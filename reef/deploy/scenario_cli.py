@@ -12,9 +12,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
-import urllib.error
-import urllib.request
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -22,6 +19,7 @@ from typing import Any
 
 from reef.config.loading import load_config
 from reef.core.errors import DeployConfigError
+from reef.deploy.recipe_cli import ReefServer, server_options
 from reef.storage.scenario.store import RECIPE_FILE_SECTIONS
 
 
@@ -49,13 +47,16 @@ def read_recipe_file(path: Path) -> RecipeFile:
     environment.
 
     Raise ``DeployConfigError`` for a file without a ``recipe`` section, for one with another section than
-    ``recipe``, ``RECIPE_FILE_SECTIONS`` and ``model``, and for a ``model`` that is no non-empty string.
+    ``recipe``, ``RECIPE_FILE_SECTIONS`` and ``model``, for a ``model`` that is no non-empty string, and for a recipe
+    directory or its manifest, with the command that runs it.
     """
+    if path.is_dir():
+        if (path / "recipe.yaml").is_file() and not (path / "recipe.yml").is_file():
+            raise DeployConfigError(f"{path} is a directory: give the recipe file, {path / 'recipe.yaml'}")
+        raise DeployConfigError(f"{path} is a directory, and a recipe file is needed. {run_hint(path)}")
     loaded = load_config(path)
-    if "run-policy" in loaded:
-        if "run_policy" in loaded:
-            raise DeployConfigError("duplicate config section: run_policy")
-        loaded["run_policy"] = loaded.pop("run-policy")
+    if "schema" in loaded:
+        raise DeployConfigError(f"{path} is the manifest of a recipe directory. {run_hint(path.parent)}")
     sections = set(loaded) - {"recipe", "model", *RECIPE_FILE_SECTIONS}
     if sections:
         raise DeployConfigError(
@@ -79,6 +80,11 @@ def read_recipe_file(path: Path) -> RecipeFile:
     return RecipeFile(mounted, None if model is None else model.strip())
 
 
+def run_hint(directory: Path) -> str:
+    """The command that takes the recipe directory ``directory``."""
+    return f"To run a recipe directory, run: reef recipe run SCENARIO {directory}"
+
+
 def recipe_object(path: Path) -> dict[str, Any]:
     """The recipe object of the recipe file ``path`` (``RecipeFile.recipe``), without its model."""
     return read_recipe_file(path).recipe
@@ -99,20 +105,7 @@ def mount(
     request_body: dict[str, Any] = {"name": scenario, "recipe": dict(recipe)}
     if model is not None:
         request_body["model"] = model
-    body = json.dumps(request_body).encode()
-    headers = {"Content-Type": "application/json"}
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
-    request = urllib.request.Request(f"{url.rstrip('/')}/reef/scenarios", data=body, headers=headers, method="POST")
-    try:
-        with urllib.request.urlopen(request, timeout=timeout_s) as response:
-            return json.loads(response.read() or b"{}")
-    except urllib.error.HTTPError as exc:
-        raise DeployConfigError(
-            f"Reef refused the recipe ({exc.code}): {exc.read().decode(errors='replace')}"
-        ) from exc
-    except urllib.error.URLError as exc:
-        raise DeployConfigError(f"cannot reach Reef at {url}: {exc.reason}") from exc
+    return ReefServer(url, token, timeout_s).send("POST", "/reef/scenarios", request_body)
 
 
 def main(argv: Sequence[str]) -> None:
@@ -120,16 +113,14 @@ def main(argv: Sequence[str]) -> None:
     refused recipe."""
     parser = argparse.ArgumentParser(prog="reef scenario", description="Manage the scenarios of a running Reef.")
     commands = parser.add_subparsers(dest="command", required=True)
-    mounting = commands.add_parser("mount", help="Mount a recipe file on a scenario, creating the scenario.")
+    mounting = commands.add_parser(
+        "mount", parents=[server_options()], help="Mount a recipe file on a scenario, creating the scenario."
+    )
     mounting.add_argument("scenario", help="The scenario's name.")
     mounting.add_argument(
         "recipe_file",
         type=Path,
         help=f"A YAML file with recipe and optional {', '.join(RECIPE_FILE_SECTIONS)} and model.",
-    )
-    mounting.add_argument("--url", default="http://127.0.0.1:8900", help="The Reef server (default: %(default)s).")
-    mounting.add_argument(
-        "--token", default=os.environ.get("REEF_TOKEN"), help="The service token (default: $REEF_TOKEN)."
     )
     mounting.add_argument(
         "--model",
@@ -151,4 +142,4 @@ def main(argv: Sequence[str]) -> None:
     print(json.dumps({"scenario": answer.get("scenario"), "recipe": answer.get("recipe")}, indent=2))
 
 
-__all__ = ["RECIPE_FILE_SECTIONS", "RecipeFile", "main", "mount", "read_recipe_file", "recipe_object"]
+__all__ = ["RecipeFile", "main", "mount", "read_recipe_file", "recipe_object"]

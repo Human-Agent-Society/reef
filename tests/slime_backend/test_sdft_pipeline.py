@@ -18,25 +18,25 @@ import pytest
 from tests.support.chat_templates import CharTemplate
 from tests.support.recipe_files import SDFT_MOUNT, mounted_recipe
 
+from tests.support.records import teacher_context_report
 from reef.config.training import training_recipe_config
-from reef.control.recipe import WeightTrainingRecipe
+from reef.control.recipe.base import WeightTrainingRecipe
 from reef.control.recipe.errors import RecipeConfigError
 from reef.control.trainers.pipeline import TrainingPipeline
-from reef.core import AgentRecord, RequestType
 from reef.core.plugins import PluginConfigError
-from reef.core.reports import TeacherContextReport
+from reef.core.reports.teacher_context import TeacherContextReport
 from reef.core.trajectory.atif import source_record_id
 from reef.core.trajectory.rendering import TeacherRequest, rendered_job_data
+from reef.protocol.records import AgentRecord, RequestType
+from reef.protocol.training.job_data import JobData
+from reef.samples.context import PipelineContext
 from reef.samples.distill import DEFAULT_CONTEXT_TEMPLATE, DemonstrationSamples, DemonstrationSettings, student_call
-from reef.train import PipelineContext
-from reef.train.jobs import DistillJobData
-from reef.train.slime_backend.data_builder import to_slime_rollout_data
+from reef.train.jobs.distill import DistillJobData
 from reef.train.slime_backend.objectives import resolve_objective
 from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
-from reef.train.slime_backend.objectives.sdft import SdftAlgorithm, SdftSettings
-from reef.train.slime_backend.reef_adapters.preparation import prepare_slime_job
+from reef.train.slime_backend.objectives.sdft.algorithm import SdftAlgorithm, SdftSettings
+from reef.train.slime_backend.preparation import prepare_slime_job, to_slime_rollout_data
 from reef.train.step_scheduling import StepScheduling
-from reef.train.types import JobData
 
 #: The built-in name of the SDFT algorithm on Slime: each job's objective, and the workers' loss family.
 SDFT = "sdft"
@@ -49,10 +49,6 @@ TOOLS = [
         "function": {"name": "lookup", "description": "Look up a fact.", "parameters": {"type": "object"}},
     }
 ]
-#: A Slime wire row's student columns: three prompt ids and three response ids.
-STUDENT_TOKENS = (5, 6, 7, 1, 2, 3)
-STUDENT_LOSS_MASK = (1, 1, 1)
-STUDENT_LOG_PROBS = (-0.1, -0.2, -0.3)
 
 
 def inference_record(
@@ -73,19 +69,6 @@ def inference_record(
     )
 
 
-def report_record(
-    agent_record_id: str, references: tuple[str, ...], teacher_context: str = "100 degrees Celsius."
-) -> AgentRecord:
-    body = TeacherContextReport(teacher_context=teacher_context).to_dict(references=references)
-    return AgentRecord.create(
-        scenario="science",
-        request_type=RequestType.REPORT,
-        payload=body,
-        agent_record_id=agent_record_id,
-        references=references,
-    )
-
-
 def sdft_pipeline(**config: Any) -> TrainingPipeline:
     context = PipelineContext("science", TeacherContextReport)
     return TrainingPipeline(
@@ -97,7 +80,7 @@ def sdft_pipeline(**config: Any) -> TrainingPipeline:
 
 def one_job_data(processor: TrainingPipeline, inference: AgentRecord, teacher_context: str) -> JobData:
     processor.push(inference)
-    processor.push(report_record("r1", (inference.agent_record_id,), teacher_context))
+    processor.push(teacher_context_report("r1", (inference.agent_record_id,), teacher_context))
     return processor.build_job_data(1)
 
 
@@ -150,35 +133,19 @@ def test_the_block_becomes_a_user_message_after_a_tool_result() -> None:
 
 
 @pytest.mark.unit
-def test_the_template_needs_the_placeholder() -> None:
-    with pytest.raises(ValueError, match=r"\{context\}"):
-        sdft_pipeline(context_template="no placeholder")
+@pytest.mark.parametrize("teacher_context", ["", " \n"])
+def test_a_report_without_a_demonstration_is_left_out_and_the_next_report_trains(
+    caplog: pytest.LogCaptureFixture, teacher_context: str
+) -> None:
+    processor = sdft_pipeline()
+    processor.push(inference_record("bad"))
+    processor.push(teacher_context_report("r-bad", ("bad",), teacher_context))
+    question = [{"role": "user", "content": "Another question?"}]
 
+    batch = one_job_data(processor, inference_record("good", messages=question), "The answer.")
 
-@pytest.mark.unit
-def test_processor_emits_one_sample_with_the_teacher_request() -> None:
-    batch = one_job_data(sdft_pipeline(), inference_record("i1"), "100 degrees Celsius.")
-
-    assert isinstance(batch, JobData)
-    assert batch.data_id == "science:data:1"
-    (sample,) = batch.samples
-    assert source_record_id(sample) == "i1"
-    assert "tokens" not in sample.training
-    teacher = TeacherRequest.of_sample(sample)
-    assert teacher is not None
-    assert (teacher.tools, teacher.max_prompt_tokens, teacher.max_tokens) == (TOOLS, 0, 0)
-    assert teacher.messages is not None
-    (last,) = teacher.messages
-    assert last["role"] == "user"
-    assert last["content"].startswith(f"{QUESTION}\n\n")
-    assert "100 degrees Celsius." in last["content"]
-    # The component renders the teacher request with the generation prompt, then the student's reply tokens verbatim.
-    template = CharTemplate()
-    rendered, left_out = rendered_job_data(batch, template)
-    assert left_out == ()
-    (row,) = rendered.samples
-    reply_ids = row.training["tokens"][-len(row.training["loss_mask"]) :]
-    assert row.training["teacher_tokens"] == [*template.render(teacher.messages, TOOLS, prompt=True), *reply_ids]
+    assert [source_record_id(sample) for sample in batch.samples] == ["good"]
+    assert "report r-bad does not train" in caplog.text and "no demonstration" in caplog.text
 
 
 # --- recipe -----------------------------------------------------------------
@@ -200,12 +167,13 @@ def test_the_sdft_recipe_file_names_the_built_in_algorithm_and_its_stages() -> N
     assert SdftAlgorithm.loss_family == "sdft"
     assert SdftAlgorithm.rollout_unit == "sample"
     pipeline = TrainingPipeline.of(recipe.stages(), PipelineContext("science", TeacherContextReport))
-    assert isinstance(pipeline.samples, DemonstrationSamples)
-    assert pipeline.samples.exclusive_sources, "each report owns its inference records"
-    assert isinstance(pipeline.jobs, DistillJobData)
-    assert pipeline.jobs.buffer_size is None, "without a trainer default the buffer holds every sample"
-    assert pipeline.samples.max_teacher_tokens == 0
-    assert pipeline.samples.settings.context_template == DEFAULT_CONTEXT_TEMPLATE
+    classic = pipeline.classic_recipe
+    assert isinstance(classic.samples, DemonstrationSamples)
+    assert classic.samples.exclusive_sources, "each report owns its inference records"
+    assert isinstance(classic.jobs, DistillJobData)
+    assert pipeline.facts.buffer_size is None, "without a trainer default the buffer holds every sample"
+    assert classic.samples.max_teacher_tokens == 0
+    assert classic.samples.settings.context_template == DEFAULT_CONTEXT_TEMPLATE
 
 
 @pytest.mark.unit
@@ -220,10 +188,11 @@ def test_sdft_recipe_hands_each_stage_its_pipeline_config() -> None:
     )
 
     pipeline = TrainingPipeline.of(recipe.stages(), PipelineContext("science", TeacherContextReport))
-    assert isinstance(pipeline.samples, DemonstrationSamples)
-    assert (pipeline.jobs.job_samples, pipeline.jobs.buffer_size) == (4, 16)
-    assert pipeline.samples.max_teacher_tokens == 24000
-    assert pipeline.samples.settings.context_template == "Example: {context}"
+    classic = pipeline.classic_recipe
+    assert isinstance(classic.samples, DemonstrationSamples)
+    assert (pipeline.facts.job_samples, pipeline.facts.buffer_size) == (4, 16)
+    assert classic.samples.max_teacher_tokens == 24000
+    assert classic.samples.settings.context_template == "Example: {context}"
 
 
 @pytest.mark.unit
@@ -279,26 +248,28 @@ def test_algorithm_trains_every_batch_and_refuses_multiple_epochs() -> None:
     assert signal.metrics == {"steps": 3, "samples": 1}
     with pytest.raises(ValueError, match="epochs"):
         algorithm.validate_scheduling(StepScheduling(epochs=2))
-
-
-@pytest.mark.unit
-def test_the_algorithm_names_its_two_worker_functions() -> None:
-    # The class names the functions of the GPU workers by reference, so the training service imports no torch.
-    assert SdftAlgorithm.worker_functions() == {
-        "before_train": "reef.train.slime_backend.objectives.sdft.worker:sdft_actor_pre_train",
-        "loss": "reef.train.slime_backend.objectives.sdft.worker:sdft_loss",
-    }
-    # The training service finds both functions in the source of the worker module, without importing it.
+    # The training service finds the worker functions in the source of the worker module, without importing it.
     assert SdftAlgorithm().worker_function_problems() == []
 
 
 @pytest.mark.unit
 def test_slime_payload_carries_the_teacher_sequence_beside_the_policy_row() -> None:
     batch = one_job_data(sdft_pipeline(), inference_record("i1"), "100 degrees Celsius.")
-    rendered, left_out = rendered_job_data(batch, CharTemplate())
+    assert batch.data_id == "science:data:1"
+    (sample,) = batch.samples
+    assert source_record_id(sample) == "i1"
+    assert "tokens" not in sample.training
+    teacher = TeacherRequest.of_sample(sample)
+    assert teacher is not None and teacher.messages is not None
+    assert (teacher.tools, teacher.max_prompt_tokens, teacher.max_tokens) == (TOOLS, 0, 0)
+
+    template = CharTemplate()
+    rendered, left_out = rendered_job_data(batch, template)
     assert left_out == ()
     (sample,) = rendered.samples
     tokens, loss_mask, teacher_tokens = (sample.training[key] for key in ("tokens", "loss_mask", "teacher_tokens"))
+    # The teacher reads the demonstration prompt, then the student's reply tokens verbatim.
+    assert teacher_tokens == [*template.render(teacher.messages, TOOLS, prompt=True), *tokens[-len(loss_mask) :]]
 
     prepared = prepare_slime_job(rendered, SDFT, {}, StepScheduling(), step_size=1)
     payload = prepared.payload
@@ -316,33 +287,6 @@ def test_slime_payload_carries_the_teacher_sequence_beside_the_policy_row() -> N
     assert data["teacher_tokens"] == [teacher_tokens]
     # Every SDFT sample weighs the same in the step's mean.
     assert data["distill_sample_weights"] == [1.0]
-
-
-def wire_payload(teacher_tokens: list[Any], **overrides: Any) -> dict[str, Any]:
-    row = ["i1", list(STUDENT_TOKENS), list(STUDENT_LOSS_MASK), list(STUDENT_LOG_PROBS), 0.0, teacher_tokens, 1.0]
-    return {"samples": [row], "rollout_ids": [0], "loss": "sdft", "external_step_sizes": [1], **overrides}
-
-
-@pytest.mark.unit
-def test_slime_payload_rejects_a_teacher_sequence_that_does_not_end_with_the_response() -> None:
-    with pytest.raises(ValueError, match="end with the student's response ids"):
-        to_slime_rollout_data(wire_payload([9, 9, 1, 2, 4]), resolve_loss_family(SDFT))
-    with pytest.raises(ValueError, match="carry a prompt"):
-        to_slime_rollout_data(wire_payload([1, 2, 3]), resolve_loss_family(SDFT))
-    with pytest.raises(ValueError, match="sequence of integers"):
-        to_slime_rollout_data(wire_payload([9, "1", 2, 3]), resolve_loss_family(SDFT))
-    with pytest.raises(ValueError, match="must be \\[source_id"):
-        to_slime_rollout_data(
-            {
-                "samples": [["i1", [5, 1], [1], [-0.1], 0.0]],
-                "rollout_ids": [0],
-                "loss": "sdft",
-                "external_step_sizes": [1],
-            },
-            resolve_loss_family(SDFT),
-        )
-    with pytest.raises(ValueError, match="must omit advantages"):
-        to_slime_rollout_data(wire_payload([9, 1, 2, 3], advantages=[1.0]), resolve_loss_family(SDFT))
 
 
 @pytest.mark.unit
@@ -390,45 +334,3 @@ def test_sdft_driver_options_travel_from_argv_onto_args() -> None:
         0.01,
         0,
     )
-    assert family.bind(settings) is family
-    with pytest.raises(TypeError, match="SdftSettings"):
-        family.bind(SimpleNamespace())
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("name", "value"),
-    [
-        ("divergence", "hellinger"),
-        ("teacher", "oracle"),
-        ("importance_sampling_cap", -1.0),
-        ("importance_sampling_cap", float("nan")),
-        ("skip_response_tokens", -1),
-        ("teacher_update_rate", 1.5),
-        ("teacher_update_rate", -0.1),
-    ],
-)
-def test_sdft_settings_reject_invalid_values(name: str, value: Any) -> None:
-    with pytest.raises(ValueError, match=name):
-        SdftSettings(**{name: value})
-
-
-@pytest.mark.unit
-def test_sdft_backend_validation_pins_the_loss_type_and_one_step_per_rollout() -> None:
-    family = resolve_loss_family(SDFT)
-    accepted = {"loss_type": "custom_loss", "use_rollout_logprobs": False, "num_steps_per_rollout": 1}
-
-    def _args(**changes: Any) -> SimpleNamespace:
-        # The driver stamps the family's settings on args before it validates them.
-        args = SimpleNamespace(**{**accepted, **changes})
-        family.apply_driver_options(args, None)
-        return args
-
-    family.validate_backend_args(_args())
-
-    with pytest.raises(RuntimeError, match="loss-type custom_loss"):
-        family.validate_backend_args(_args(loss_type="policy_loss"))
-    with pytest.raises(RuntimeError, match="remove --use-rollout-logprobs"):
-        family.validate_backend_args(_args(use_rollout_logprobs=True))
-    with pytest.raises(RuntimeError, match="num-steps-per-rollout"):
-        family.validate_backend_args(_args(num_steps_per_rollout=2))

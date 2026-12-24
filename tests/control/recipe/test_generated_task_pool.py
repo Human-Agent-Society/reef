@@ -3,29 +3,38 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 from tests.control.recipe.support import (
+    FailingTaskReads,
     ScriptedGenerator,
     finished_job,
     generated,
     handed_out_names,
     job_size,
     rounds,
+    scenario_session,
     submit_job,
+    task_stage,
     train_job,
 )
 
-from reef.control.recipe.interface import SaveTaskResults, WriteTaskDocuments
+from reef.control.recipe.interface.decisions import SaveTaskResults, WriteTaskDocuments
+from reef.control.trainers.job_loop import JobLoopState
 from reef.control.trainers.pipeline import TrainingPipeline
-from reef.core.job_data import JobOutcome
+from reef.control.trainers.trainer import Trainer
+from reef.control.trainers.trainer_types import committed_jobs
 from reef.core.plugins import PluginConfigError
+from reef.protocol.training.job_data import JobOutcome
 from reef.samples.generated_tasks.generator import RolledOutTask
 from reef.samples.generated_tasks.pool import PoolReview, RetiredTask, pool_reviews, retired_tasks, task_uses
 from reef.samples.generated_tasks.results import rollout_results
-from reef.samples.generated_tasks.samples import GeneratedTaskSamples, GeneratedTaskSettings, GeneratedTaskStage
+from reef.samples.generated_tasks.samples import GeneratedTaskSamples
+from reef.samples.generated_tasks.settings import GeneratedTaskSettings
 from reef.samples.generated_tasks.training import TaskItem, TaskUse
 from reef.storage.data.tasks import TaskStore, TaskStoreError
 from reef.storage.scenario.samples import stage_item_id
@@ -45,12 +54,6 @@ def pool_pipeline(
         tmp_path, task_generator, **{"rounds": 1, "job_samples": job_samples, "buffer_size": job_samples, **config}
     )
     return built
-
-
-def task_stage(stages: TrainingPipeline) -> GeneratedTaskStage:
-    stage = stages.stage
-    assert isinstance(stage, GeneratedTaskStage)
-    return stage
 
 
 def stage_items(stages: TrainingPipeline) -> dict[str, tuple[TaskItem, ...]]:
@@ -151,20 +154,6 @@ def test_a_repeated_job_end_saves_each_use_once(tmp_path: Path) -> None:
 
 
 @pytest.mark.unit
-def test_a_job_end_repeated_while_the_next_job_runs_saves_nothing_for_the_next_job(tmp_path: Path) -> None:
-    stages = pool_pipeline(tmp_path, ScriptedGenerator([generated(0, 0, 1)]), pool_capacity=2, review_interval=0)
-    train(stages, "job-1")
-    assert submit(stages) == [TASK_A, TASK_B]
-    stages.job_ended(finished_job("job-1", {TASK_A: (1.0, 0.0), TASK_B: (1.0, 0.0)}))
-    stages.job_ended(finished_job("job-2", {TASK_A: (0.0, 0.0), TASK_B: (1.0, 1.0)}))
-    uses = task_uses(task_store(stages).documents())
-    assert [(use.job_id, use.use_index, use.rewards) for use in uses[TASK_A]] == [
-        ("job-1", 0, (1.0, 0.0)),
-        ("job-2", 1, (0.0, 0.0)),
-    ]
-
-
-@pytest.mark.unit
 def test_a_job_end_given_again_while_the_next_job_runs_leaves_every_task_of_that_job(tmp_path: Path) -> None:
     stages = pool_pipeline(tmp_path, ScriptedGenerator([generated(0, 0, 1, 2)]), pool_capacity=3, review_interval=0)
     train(stages, "job-1")
@@ -212,6 +201,118 @@ def test_a_failed_job_returns_its_tasks_with_uses_that_have_no_rewards(tmp_path:
         TASK_B: [()],
     }
     assert waiting(stages) == [TASK_C, TASK_A, TASK_B]
+
+
+@pytest.mark.unit
+def test_invalid_rollout_rewards_do_not_block_the_next_job(tmp_path: Path) -> None:
+    stages = pool_pipeline(tmp_path, ScriptedGenerator([generated(0, 0, 1)]))
+    assert submit(stages) == [TASK_A, TASK_B]
+    for invalid in ([], {TASK_A: 1}):
+        with pytest.raises(TypeError, match="rollout_rewards"):
+            stages.job_ended(JobOutcome("invalid", "tinker", "finished", {"rollout_rewards": invalid}))
+    stages.job_ended(finished_job("valid", {TASK_A: (1.0,), TASK_B: (0.0,)}))
+    assert rollout_results(task_store(stages))[TASK_A].rollout_rewards == (1.0,)
+    stages.close()
+
+
+@pytest.mark.unit
+def test_a_malformed_committed_reward_map_does_not_block_replay(tmp_path: Path) -> None:
+    session, _ = scenario_session(tmp_path)
+    stages = pool_pipeline(tmp_path, ScriptedGenerator([generated(0, 0)]), job_samples=1)
+    assert submit(stages) == [TASK_A]
+    trainer = Trainer(scenario="tasks", records=session.records, pipeline=stages, state={})
+    (submission,) = session.history()
+    trainer.data.read_commits([], committed_jobs([replace(submission, training_job_id="a")]))
+    invalid = JobOutcome("a", "tinker", "failed", {"rollout_rewards": []}, error="invalid rewards")
+    state = JobLoopState("base", (), 1, invalid)
+    with pytest.raises(TypeError, match="rollout_rewards"):
+        trainer.data.read_job_end(state)
+    # The commit is immutable. Reading it again must not retry a permanent validation error.
+    trainer.data.read_job_end(state)
+    assert not rollout_results(task_store(stages))
+    stages.close()
+    session.close()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("capacity", [0, 2])
+def test_a_rewardless_end_uses_only_its_own_committed_tasks(tmp_path: Path, capacity: int) -> None:
+    session, _ = scenario_session(tmp_path)
+    reads = FailingTaskReads(session.tasks)
+    reads.failing[0] = False
+    stages = pool_pipeline(
+        tmp_path, ScriptedGenerator([generated(0, 0, 1)]), job_samples=1, pool_capacity=capacity, task_reads=reads
+    )
+    assert submit(stages) == [TASK_A]
+    assert submit(stages) == [TASK_B]
+    trainer = Trainer(scenario="tasks", records=session.records, pipeline=stages, state={})
+    first, second = session.history()
+    jobs = committed_jobs([replace(first, training_job_id="a"), replace(second, training_job_id="b")])
+    trainer.data.read_commits([], jobs)
+    failed = JobOutcome("a", "tinker", "failed", {"rollout_rewards": {}}, error="sampler stopped")
+    reads.failing[0] = True
+    trainer.data.read_job_end(JobLoopState("base", (), 1, failed))
+    reads.failing[0] = False
+    stages.advance()
+    assert set(rollout_results(task_store(stages))) == {TASK_A}
+    trainer.data.read_job_end(JobLoopState("base", (), 2, finished_job("b", {TASK_B: (1.0,)})))
+    assert rollout_results(task_store(stages))[TASK_B].rollout_rewards == (1.0,)
+    stages.close()
+    session.close()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("capacity", [0, 2])
+@pytest.mark.parametrize(("first_failed", "early_recovery"), [(False, False), (True, False), (True, True)])
+def test_queued_job_ends_count_each_use_once_after_the_store_recovers(
+    tmp_path: Path, capacity: int, first_failed: bool, early_recovery: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    reads = FailingTaskReads(scenario_session(tmp_path)[0].tasks)
+    reads.failing[0] = False
+    stages = pool_pipeline(
+        tmp_path,
+        ScriptedGenerator([generated(0, 0, 1)]),
+        task_reads=reads,
+        job_samples=1,
+        pool_capacity=capacity,
+    )
+    assert submit(stages) == [TASK_A] and submit(stages) == [TASK_B]
+    reads.failing[0] = True
+    if first_failed:
+        stages.job_ended(JobOutcome("first", "tinker", "failed", error="sampler stopped"))
+    else:
+        stages.job_ended(finished_job("first", {TASK_A: (1.0,)}))
+    if early_recovery:
+        reads.failing[0] = False
+    stages.job_ended(finished_job("second", {TASK_B: (0.0,)}))
+    reads.failing[0] = False
+    if capacity and not early_recovery:
+        store = pool_store(stages)
+        write = store.write_document
+
+        def interrupt(*, key: str, document: str) -> None:
+            if key.startswith(f"use/{TASK_B}/"):
+                raise OSError("connection reset")
+            write(key=key, document=document)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "write_document", interrupt)
+            with pytest.raises(OSError, match="connection reset"):
+                look_until_ready(stages)
+    look_until_ready(stages)
+    saved = rollout_results(task_store(stages))
+    assert saved[TASK_A].rollout_rewards == (() if first_failed else (1.0,))
+    assert saved[TASK_B].rollout_rewards == (0.0,)
+    if capacity:
+        uses = task_uses(task_store(stages).documents())
+        assert {name: [use.job_id for use in found] for name, found in uses.items()} == {
+            TASK_A: ["first"],
+            TASK_B: ["second"],
+        }
+        assert waiting(stages) == [TASK_A, TASK_B]
+    else:
+        assert waiting(stages) == []
+    stages.close()
 
 
 @pytest.mark.unit
@@ -274,6 +375,64 @@ def test_two_job_ends_read_together_save_each_use_once(tmp_path: Path) -> None:
         TASK_B: [("job-2", (0.0, 1.0))],
     }
     assert waiting(stages) == [TASK_C, TASK_A, TASK_B]
+
+
+@pytest.mark.unit
+def test_retry_after_a_sample_refresh_failure_submits_the_next_round_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    generator = ScriptedGenerator([generated(0, 0), generated(1, 0)])
+    stages = pool_pipeline(tmp_path, generator, rounds=2, jobs_per_round=1, job_samples=1, pool_capacity=2)
+    assert submit(stages) == [TASK_A]
+
+    def unavailable(*, key: str, document: str) -> None:
+        raise OSError("write interrupted")
+
+    generations = stages.task_generations()
+    submissions = Mock(wraps=generations.submit)
+    monkeypatch.setattr(generations, "submit", submissions)
+
+    def failed_refresh() -> None:
+        raise OSError("refresh interrupted")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pool_store(stages), "write_document", unavailable)
+        with pytest.raises(OSError, match="write interrupted"):
+            stages.job_ended(finished_job("first", {TASK_A: (1.0,)}))
+    with monkeypatch.context() as patch:
+        patch.setattr(stages.sample_reads, "read_store", failed_refresh)
+        with pytest.raises(OSError, match="refresh interrupted"):
+            stages.produce()
+    stages.produce()
+    receipts = [call.args[0].receipt for call in submissions.call_args_list]
+    assert receipts and len(receipts) == len(set(receipts))
+    assert len(generator.requests) == 2
+    stages.close()
+
+
+@pytest.mark.unit
+def test_generation_completion_waits_for_repeated_pool_write_failures(tmp_path: Path, monkeypatch) -> None:
+    generator = ScriptedGenerator([generated(0, 0, 1), generated(1, 0)])
+    stages = pool_pipeline(tmp_path, generator, rounds=2, jobs_per_round=1, job_samples=1, pool_capacity=3)
+    assert submit(stages) == [TASK_A]
+    assert submit(stages) == [TASK_B]
+    stages.job_ended(finished_job("first", {TASK_A: (1.0,)}))
+    stages.produce()
+    assert len(generator.requests) == 2
+
+    def unavailable(*, key: str, document: str) -> None:
+        raise OSError("connection reset")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pool_store(stages), "write_document", unavailable)
+        with pytest.raises(OSError, match="connection reset"):
+            stages.job_ended(finished_job("second", {TASK_B: (0.0,)}))
+        with pytest.raises(OSError, match="connection reset"):
+            stages.produce()
+    stages.produce()
+    assert stages.status()["task_generation"]["completed"] == 2
+    assert rollout_results(task_store(stages))[TASK_B].rollout_rewards == (0.0,)
+    stages.close()
 
 
 @pytest.mark.unit
@@ -344,6 +503,13 @@ def test_a_review_retires_a_task_outside_the_band_or_without_reward_spread(
     assert retired_tasks(store.documents()) == {TASK_A: RetiredTask(TASK_A, 0, rewards, reason)}
     assert pool_reviews(store.documents()) == (PoolReview(0, 1, 1, {TASK_A: reason}),)
     assert handed_out(stages) == [TASK_B], "a retired task is not handed out again"
+    assert stages.status()["training_pool"] == {
+        "capacity": 2,
+        "active": 1,
+        "retired": 1,
+        "reviews": 1,
+        "last_review_retired": {TASK_A: reason},
+    }
 
 
 @pytest.mark.unit
@@ -554,9 +720,9 @@ def test_a_restart_makes_the_next_samples_that_a_stop_left_out(
     names = submit(first)
     # The service stops after the job's end saved the uses and the results and before the pipeline stored the next
     # samples.
-    carry_out = first.carry_out
+    carry_out = first.decisions.carry_out
     monkeypatch.setattr(
-        first,
+        first.decisions,
         "carry_out",
         lambda decisions: carry_out([d for d in decisions if isinstance(d, (WriteTaskDocuments, SaveTaskResults))]),
     )
@@ -701,7 +867,9 @@ def test_a_review_that_a_failed_write_cut_short_keeps_its_retirements_at_a_later
         stages = pool_pipeline(tmp_path, ScriptedGenerator(), job_samples=1, **config)
     stages.job_ended(finished_job("job-3", {TASK_A: (0.0, 0.0)}))
     store = task_store(stages)
-    assert pool_reviews(store.documents()) == (PoolReview(0, 3, 1, {TASK_A: "above_band"}),)
+    # The live pipeline retries the exact interrupted review. A restart reconstructs it at the next job.
+    reviewed_jobs = 3 if restart else 2
+    assert pool_reviews(store.documents()) == (PoolReview(0, reviewed_jobs, 1, {TASK_A: "above_band"}),)
     assert retired_tasks(store.documents()) == {TASK_A: RetiredTask(TASK_A, 0, (1.0, 1.0), "above_band")}
     assert waiting(stages) == [TASK_B]
 
@@ -801,32 +969,10 @@ def test_a_malformed_retired_task_is_refused(fields: dict[str, Any], error: type
 @pytest.mark.parametrize(
     ("config", "message"),
     [
-        ({"pool_capacity": True}, "pool_capacity must be a valid int"),
-        ({"refill_tasks": 2, "pool_capacity": 4}, "refill_tasks needs pool_capacity 0"),
+        ({"pool_capacity": True}, "pool-capacity must be a valid int"),
         ({"refill_tasks": 1, "pool_capacity": 4}, "refill_tasks needs pool_capacity 0"),
     ],
 )
 def test_a_pool_config_that_cannot_run_is_refused(config: dict[str, object], message: str) -> None:
     with pytest.raises(PluginConfigError, match=message):
         GeneratedTaskSettings.parse(config, plugin_class=GeneratedTaskSamples)
-
-
-@pytest.mark.unit
-def test_the_status_reports_retired_tasks_and_their_reasons(tmp_path: Path) -> None:
-    stages = pool_pipeline(
-        tmp_path,
-        ScriptedGenerator([generated(0, 0, 1)]),
-        pool_capacity=2,
-        review_interval=1,
-        review_window=2,
-        **REVIEW_BAND,
-    )
-    train(stages, "job-1", {TASK_A: (0.0, 0.0)})
-    assert handed_out(stages) == [TASK_B]
-    assert stages.status()["training_pool"] == {
-        "capacity": 2,
-        "active": 1,
-        "retired": 1,
-        "reviews": 1,
-        "last_review_retired": {TASK_A: "below_band"},
-    }

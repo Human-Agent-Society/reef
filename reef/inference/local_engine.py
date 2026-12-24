@@ -21,8 +21,8 @@ from typing import Any
 from reef.artifact.artifact import ArtifactSourceError
 from reef.artifact.sources import model_directory
 from reef.core.config import config_option
+from reef.inference.contracts import InferenceRuntime
 from reef.inference.http import InferenceProxyRuntime
-from reef.inference.interfaces import InferenceRuntime
 from reef.inference.registry import RuntimeFactory, config_string
 from reef.inference.startup import StartupFailedError
 
@@ -60,7 +60,7 @@ class LocalEngineRuntime(InferenceProxyRuntime):
         ready_timeout_seconds: float,
         inference_timeout_s: float = 300.0,
     ) -> None:
-        super().__init__(base_url=base_url, inference_timeout_s=inference_timeout_s)
+        super().__init__(base_url=base_url, apis=("openai",), inference_timeout_s=inference_timeout_s)
         if not command or not all(field in command for field in MODEL_FIELDS):
             raise ValueError(f"a local engine command needs the fields {', '.join(MODEL_FIELDS)}")
         if ready_timeout_seconds <= 0:
@@ -81,7 +81,8 @@ class LocalEngineRuntime(InferenceProxyRuntime):
         if model is None:
             raise StartupFailedError(
                 f"scenario {scenario!r} names no model, and this deployment's local engine starts with the model of "
-                "its first scenario: create the scenario with a model (reef scenario mount --model)"
+                "its first scenario: create the scenario with a model (reef recipe run --model, or the model "
+                "of POST /reef/scenarios)"
             )
         with self.start_lock:
             if self.serving_model is None:

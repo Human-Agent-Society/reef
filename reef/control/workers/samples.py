@@ -2,18 +2,19 @@
 
 ``LocalSampleProducers`` runs the step of a trainer with control's loaded scenario: the trainer's stage reads the new
 records, forms record sets, and takes in their samples, which the samples service makes when it runs in another
-process (``reef.samples.service.QueuedSampleSets``). Then it wakes the trainer's worker, which builds the next job
+process (``reef.samples.service.making.QueuedSampleSets``). Then it wakes the trainer's worker, which builds the next job
 from the sample store.
 """
 
 from __future__ import annotations
 
-from reef.control.recipe.host import RecipeHostError
+from reef.control.recipe.channel import RecipeHostError
 from reef.control.scenario.registry import ScenarioRegistry
 from reef.control.workers.training import LocalTrainingWorkers
+from reef.core.work.samples import ProducedSamples
 from reef.execution.workers import ItemFailedError
-from reef.samples.service import ProducedSamples, SampleProducers, Selection
-from reef.train.service.worker import SCENARIO_DELETED_ERROR
+from reef.samples.service.worker import SampleProducers, Selection
+from reef.train.service.job_queue import SCENARIO_DELETED_ERROR
 
 
 class UndeletedSelection(Selection):
@@ -73,8 +74,7 @@ class LocalSampleProducers(SampleProducers):
                         component, UndeletedSelection(selection, self.registry, scenario)
                     )
                 except RecipeHostError:
-                    # The recipe's process failed: the rebuilt instance starts the recipe again and replays the
-                    # records, and the selection, which fails as retryable, runs again on it.
+                    # The next selection must restore a failed host from storage.
                     self.local_workers.reload_after_local_failure(current)
                     raise
         # Only new input gives the trainer's worker something to build; a selection that brought none leaves it.

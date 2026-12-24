@@ -9,20 +9,20 @@ from dataclasses import replace
 
 import pytest
 
-from reef.control.operations.evaluation_trajectories import (
+from reef.control.evaluation_trajectories import (
     READ_CALLS,
     StoredCalls,
     attempt_trajectories,
     iter_attempt_trajectories,
 )
-from reef.core.evaluation import EvaluationCall, EvaluationCallSummary, PolicyModel
+from reef.core.evaluation.calls import EvaluationCall, EvaluationCallSummary
+from reef.core.evaluation.policy import PolicyModel
 from reef.core.trajectory.atif import CONVERSATION_FIELDS
-from reef.evaluation.service.messages import EVALUATION_ROLLOUT_KIND, EvaluationRollout
-from reef.evaluation.service.worker import EVALUATIONS_QUEUE
-from reef.storage.coordination.work_queue import WorkItem
-from reef.storage.data.store import MemoryDataStore
-from reef.storage.data.tasks import LocalTaskFileStore
+from reef.core.work.evaluation import EVALUATION_ROLLOUT_KIND, EVALUATIONS_QUEUE, EvaluationRollout
+from reef.core.work.queue import WorkItem
+from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.scenario.record_items import evaluation_call_item
+from reef.storage.sql.data.store import SQLiteDataStore
 
 
 def chat_call(attempt: int, index: int, messages: list[dict[str, str]], reply: str, status: int = 200):
@@ -84,6 +84,11 @@ def test_the_calls_of_each_attempt_stitch_into_one_trajectory_and_the_scored_att
     )
     records = scored["extra"]["reef"]["records"]
     assert [record["agent_record_id"] for record in records] == ["e1:2:0:3:0", "e1:2:0:3:2"]
+    # The texts that the rollout added after the instruction are on the trajectories of the attempt that has the result.
+    hinted = replace(item, result={"score": 0.75, "extra_instructions": ["Read the lock file."]})
+    earlier_hinted, scored_hinted = attempt_trajectories("s", "e1", hinted, calls)
+    assert scored_hinted["extra"]["reef"]["evaluation"]["extra_instructions"] == ["Read the lock file."]
+    assert "extra_instructions" not in earlier_hinted["extra"]["reef"]["evaluation"]
     # Each record is the call's summary: its time and its settings, without the conversation that the steps hold.
     assert records[0]["created_at"] == 30.0
     assert not CONVERSATION_FIELDS & set(records[0]["payload"])
@@ -187,14 +192,10 @@ def test_an_attempt_is_stitched_with_one_call_at_a_time_and_can_leave_out_the_ra
     assert "records" not in lean["extra"]["reef"] and lean["extra"]["reef"]["reward"] == 1.0
 
 
-class CountedReads(MemoryDataStore):
-    """A memory data store that counts its reads of items."""
+class CountedReads(SQLiteDataStore):
+    """A memory data store that counts its reads of items: ``read`` is one ``read_many``."""
 
     reads = 0
-
-    def read(self, owner, item_id):
-        self.reads += 1
-        return super().read(owner, item_id)
 
     def read_many(self, owner, item_ids, *, content=True):
         self.reads += 1
@@ -217,7 +218,7 @@ def test_stored_calls_are_read_in_batches_and_stitched_like_calls_in_memory() ->
         name = ("Ann", "Ben")[index % 2]
         calls.append(chat_call(1, index, list(roles[name]), f"{name} {index}"))
         roles[name] += [{"role": "assistant", "content": f"{name} {index}"}, {"role": "user", "content": "go on"}]
-    store = CountedReads(LocalTaskFileStore())
+    store = CountedReads(None, LocalTaskFileStore())
     stored = store.create("o", [evaluation_call_item("s", "a1", "e1", call) for call in calls])
     store.reads = 0
     read = attempt_trajectories("s", "e1", item, StoredCalls(store, "o", stored), include_records=False)

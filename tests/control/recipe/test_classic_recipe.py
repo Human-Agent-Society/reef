@@ -10,17 +10,22 @@ from pathlib import Path
 
 import pytest
 from tests.support.interface_control import MemoryControl, StoredEntry
-from tests.support.recipe_files import SDPO_MOUNT, mounted_recipe, sft_recipe
+from tests.support.recipe_files import sft_recipe
+from tests.support.sample_entries import grouped, request_entries
 from tests.support.trajectories import recorded_trajectory
 
 from reef.control.recipe.classic import ClassicRecipe
 from reef.control.recipe.host import SubprocessHost
-from reef.control.recipe.interface import ArtifactMade, RecordArrived, ServedChanged, TimePassed, TrainingRequested
-from reef.control.trainers.pipeline import grouped
+from reef.control.recipe.interface.events import (
+    ArtifactMade,
+    RecordArrived,
+    ServedChanged,
+    TimePassed,
+    TrainingRequested,
+)
 from reef.core.activation import MadeArtifact
-from reef.core.records_types import AgentRecord, RequestType
-from reef.core.reports import GridRolloutReport
 from reef.core.training_request import TrainingRequest
+from reef.protocol.records import AgentRecord
 from reef.samples.context import PipelineContext
 from reef.samples.staleness import ServedArtifacts
 from reef.testing import OfflinePipeline
@@ -30,13 +35,16 @@ ENVIRONMENT = {"REEF_TOKEN": "test-token", "TINKER_API_KEY": "test-key", "REEF_M
 
 
 def minimal() -> OfflinePipeline:
-    example = REPO_ROOT / "recipes" / "minimal" / "examples" / "tinker"
-    return OfflinePipeline.from_deployment(example / "serve.yaml", example / "recipe.yaml")
+    """The runs that pass a check train, four a job (``data/scored_runs.recipe.yaml``), on the Tinker deployment of the
+    minimal recipe."""
+    deployment = REPO_ROOT / "recipes" / "minimal" / "examples" / "tinker" / "serve.yaml"
+    return OfflinePipeline.from_deployment(deployment, Path(__file__).with_name("data") / "scored_runs.recipe.yaml")
 
 
 def sdft() -> OfflinePipeline:
-    example = REPO_ROOT / "recipes" / "sdft" / "examples" / "quickstart"
-    return OfflinePipeline.from_deployment(example / "serve.yaml", example / "recipe.yaml")
+    """Reef's built-in SDFT classes (``data/sdft.recipe.yaml``) on the deployment of the sdft quickstart."""
+    deployment = REPO_ROOT / "recipes" / "sdft" / "examples" / "quickstart" / "serve.yaml"
+    return OfflinePipeline.from_deployment(deployment, Path(__file__).with_name("data") / "sdft.recipe.yaml")
 
 
 def sft() -> OfflinePipeline:
@@ -63,47 +71,6 @@ def demonstrations(pipeline: OfflinePipeline) -> None:
         pipeline.report([receipt], metadata={"teacher_context": f"The answer is {run + 1}."})
 
 
-def sdpo() -> OfflinePipeline:
-    config = {
-        "pipeline": {
-            "samples": {"config": {"groups_per_step": 1, "rollouts_per_group": 2}},
-            "jobs": {"config": {"job_samples": 2}},
-        }
-    }
-    return OfflinePipeline(mounted_recipe(SDPO_MOUNT, config), backend="slime", scenario="science")
-
-
-def sdpo_steps(pipeline: OfflinePipeline) -> None:
-    """Two steps of one group of two rollouts; the second rollout of each step answers correctly."""
-    for step in range(2):
-        for rollout in range(2):
-            name = f"s{step}r{rollout}"
-            pipeline.push(
-                AgentRecord.create(
-                    scenario=pipeline.scenario,
-                    request_type=RequestType.INFERENCE,
-                    agent_record_id=name,
-                    artifact_id="slime-v3",
-                    payload={
-                        "messages": [{"role": "user", "content": f"Question {step}?"}],
-                        "response": {"choices": [{"message": {"role": "assistant", "content": f"Answer {name}"}}]},
-                    },
-                )
-            )
-            body = GridRolloutReport(
-                step=step, group=0, rollout=rollout, score=float(rollout), teacher_context=""
-            ).to_dict(references=(name,))
-            pipeline.push(
-                AgentRecord.create(
-                    scenario=pipeline.scenario,
-                    request_type=RequestType.REPORT,
-                    agent_record_id=f"report-{name}",
-                    references=(name,),
-                    payload=body,
-                )
-            )
-
-
 def recorded(pipeline: OfflinePipeline, script: Callable[[OfflinePipeline], None]) -> list[AgentRecord]:
     """The records that ``script`` makes in ``pipeline``, in the order the pipeline read them."""
     script(pipeline)
@@ -113,11 +80,15 @@ def recorded(pipeline: OfflinePipeline, script: Callable[[OfflinePipeline], None
 
 @pytest.mark.unit
 @pytest.mark.parametrize(
-    ("make", "script"),
-    [(minimal, runs), (sft, demonstrations), (sdft, demonstrations), (sdpo, sdpo_steps)],
-    ids=["minimal", "sft", "sdft", "sdpo"],
+    ("make", "script", "host"),
+    [
+        pytest.param(minimal, runs, "in-process", id="minimal"),
+        pytest.param(sft, demonstrations, "in-process", id="sft"),
+        pytest.param(sdft, demonstrations, "in-process", id="sdft"),
+        # ``test_recipe_host`` runs sft in another process.
+        pytest.param(minimal, runs, "subprocess", id="minimal-subprocess"),
+    ],
 )
-@pytest.mark.parametrize("host", ["in-process", "subprocess"])
 def test_the_interface_makes_the_samples_and_jobs_of_the_pipeline(monkeypatch, make, script, host):
     for name, value in ENVIRONMENT.items():
         monkeypatch.setenv(name, value)
@@ -143,10 +114,10 @@ def test_the_interface_makes_the_samples_and_jobs_of_the_pipeline(monkeypatch, m
         if host == "in-process"
         else SubprocessHost().start(base.recipe.stages(), context)
     )
-    jobs = base.pipeline.jobs
+    jobs = base.pipeline.classic_recipe.jobs
     # Control reads the stage classes' facts from the recipe's answer, not from the classes.
-    assert recipe.describe() == base.pipeline.facts
-    assert (recipe.describe().job_samples, recipe.describe().buffer_size) == (jobs.job_samples, jobs.buffer_size)
+    assert recipe.facts == base.pipeline.facts
+    assert (recipe.facts.job_samples, recipe.facts.buffer_size) == (jobs.job_samples, jobs.buffer_size)
     control = MemoryControl(recipe, scenario=base.scenario)
     job_samples = base.pipeline.facts.job_samples
     for record in records:
@@ -236,13 +207,15 @@ def test_a_training_request_trains_the_samples_that_it_names_as_the_pipeline_doe
     data = reference.pipeline.build_job_data(None)
     # SFT's jobs class writes a request's rows in batches, so the reference data holds none: its rows are the
     # request's samples with their stored groups.
-    rows = tuple(grouped(stored, sample) for stored, sample in reference.pipeline.request_entries(stored_request))
+    rows = tuple(
+        grouped(stored, sample) for stored, sample in request_entries(reference.pipeline.sample_reads, stored_request)
+    )
     control.give(TrainingRequested(request))
 
     assert len(control.jobs) == 1
     job_data, parameters = control.jobs[0]
     assert (job_data.data_id, job_data.samples) == (data.data_id, rows)
-    assert parameters == dict(reference.pipeline.jobs.job_parameters(data, ()))
+    assert parameters == dict(reference.pipeline.classic_recipe.jobs.job_parameters(data, ()))
 
 
 @pytest.mark.unit
@@ -271,7 +244,7 @@ def test_an_upload_trains_as_the_samples_class_renders_it():
     assert control.jobs == []
     assert control.offer_job(1)
 
-    rendered = pipeline.pipeline.samples.uploaded_sample(upload)
+    rendered = pipeline.pipeline.classic_recipe.samples.uploaded_sample(upload)
     assert len(control.jobs) == 1
     assert control.jobs[0][0].samples == (rendered,)
 

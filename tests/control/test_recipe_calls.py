@@ -5,22 +5,15 @@ from collections.abc import Mapping
 import pytest
 from tests.support.threshold_pipeline import threshold_pipeline
 
-from reef.control.recipe.interface import (
-    CallFinished,
-    ControlQueries,
-    JobEnded,
-    RecipeAlgorithm,
-    RecipeDecision,
-    RecipeEvent,
-    RecipeFacts,
-    RecipeProgress,
-    RequestTraining,
-    StartEvaluation,
-)
-from reef.control.trainers.pipeline import PipelineStores
+from reef.control.recipe.interface.algorithm import ControlQueries, RecipeAlgorithm, RecipeProgress
+from reef.control.recipe.interface.decisions import RecipeDecision, RequestTraining, StartEvaluation
+from reef.control.recipe.interface.events import CallFinished, JobEnded, RecipeEvent
+from reef.control.trainers.memory_store import memory_data_store
+from reef.control.trainers.pipeline_job_data import PipelineStores
 from reef.control.trainers.recipe_calls import RecipeCall, RecipeCalls
-from reef.core.job_data import JobOutcome, TrajectorySample
-from reef.core.values import JsonValue
+from reef.protocol.base import JsonValue
+from reef.protocol.samples import TrajectorySample
+from reef.protocol.training.job_data import JobOutcome
 from reef.samples.context import PipelineContext
 from reef.storage.scenario.samples import memory_samples
 
@@ -35,9 +28,7 @@ class EvaluatingRecipe(RecipeAlgorithm):
         self.inner = inner
         self.asked = False
         self.finished: list[CallFinished | JobEnded] = []
-
-    def describe(self) -> RecipeFacts:
-        return self.inner.describe()
+        self.facts = inner.facts
 
     def handle(self, event: RecipeEvent, control: ControlQueries) -> tuple[RecipeDecision, ...]:
         decisions = self.inner.handle(event, control)
@@ -66,11 +57,10 @@ class EvaluatingRecipe(RecipeAlgorithm):
 
 @pytest.mark.unit
 def test_a_pipeline_keeps_the_evaluation_that_its_recipe_asks_for_and_gives_the_recipe_its_end() -> None:
-    pipeline = threshold_pipeline(PipelineContext("s"))
+    calls = RecipeCalls()
+    pipeline = threshold_pipeline(PipelineContext("s"), recipe_calls=calls)
     recipe = EvaluatingRecipe(pipeline.recipe)
     pipeline.recipe = recipe
-    calls = RecipeCalls()
-    pipeline.use_recipe_calls(calls)
 
     pipeline.produce()
     call = calls.submitted.get_nowait()
@@ -91,9 +81,8 @@ def test_a_pipeline_keeps_the_evaluation_that_its_recipe_asks_for_and_gives_the_
 @pytest.mark.unit
 @pytest.mark.parametrize("trainer", ["", "a:b"])
 def test_a_job_end_identifies_only_the_receiving_trainers_own_recipe_call(trainer: str) -> None:
-    pipeline = threshold_pipeline(PipelineContext("s"))
-    pipeline.use_stores(PipelineStores(samples=memory_samples("s").for_trainer(trainer)))
-    pipeline.use_recipe_calls(RecipeCalls())
+    stores = PipelineStores(samples=memory_samples("s", memory_data_store()).for_trainer(trainer))
+    pipeline = threshold_pipeline(PipelineContext("s"), stores=stores, recipe_calls=RecipeCalls())
     recipe = EvaluatingRecipe(pipeline.recipe)
     pipeline.recipe = recipe
     decision = RequestTraining("train:1", {"text": "round 1"})

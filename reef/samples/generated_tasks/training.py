@@ -20,9 +20,9 @@ from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from typing import Any
 
-from reef.core.job_data import TaskSample
-from reef.core.tasks import HarborTaskError, read_harbor_task
-from reef.core.values import canonical_json, require_integer, require_text
+from reef.core.tasks.harbor import HarborTaskError, read_harbor_task
+from reef.protocol.base import canonical_json, require_integer, require_text
+from reef.protocol.samples import TaskSample
 from reef.samples.generated_tasks.generator import check_rewards
 from reef.storage.data.tasks import GenerationState, StoredTask, TaskStore, TaskStoreError, TaskStoreReads
 from reef.storage.scenario.samples import SampleListing, stage_item_id
@@ -74,7 +74,7 @@ class TaskToStore:
     Values: ``generation`` is the non-negative generation that published ``task``, a ``StoredTask`` of the ``train``
     split, and ``use_index`` the non-negative use of the task that the sample trains (``task_item``). Purpose: the
     stage and its ``TaskTraining`` name the samples that come next; control reads the task's files and stores the
-    sample under ``sample_name`` (``reef.control.recipe.interface.StorePublishedTasks``).
+    sample under ``sample_name`` (``reef.control.recipe.interface.decisions.StorePublishedTasks``).
     """
 
     generation: int
@@ -164,6 +164,11 @@ def sample_name(task: TaskSample) -> str:
     return name if use_index == 0 else f"{name}@{use_index}"
 
 
+def task_sample_prefix(scenario: str, trainer: str) -> str:
+    """The prefix of generated sample IDs in a trainer's listing and submission records."""
+    return stage_item_id(scenario, f"{trainer}:{TASK_STORE_NAME}/" if trainer else f"{TASK_STORE_NAME}/")
+
+
 def task_items(listing: SampleListing, scenario: str, trainer: str) -> dict[str, tuple[TaskItem, ...]]:
     """The generated tasks that the scenario's items hold for ``trainer``, by task name: the samples of each task that
     its stage made, in use order, read from ``listing`` without content. Without a training pool, each task has
@@ -173,7 +178,7 @@ def task_items(listing: SampleListing, scenario: str, trainer: str) -> dict[str,
     trainer of a scenario with several, as item ``stage_item_id(scenario, ...)``; the listing gives the task and the
     use back from that ID.
     """
-    head = stage_item_id(scenario, f"{trainer}:{TASK_STORE_NAME}/" if trainer else f"{TASK_STORE_NAME}/")
+    head = task_sample_prefix(scenario, trainer)
     found: dict[str, list[TaskItem]] = {}
     after_sequence = 0
     while page := listing.listing(after_sequence=after_sequence, limit=1000, kind="task"):
@@ -398,5 +403,6 @@ __all__ = [
     "sample_name",
     "task_item",
     "task_items",
+    "task_sample_prefix",
     "train_task_names",
 ]

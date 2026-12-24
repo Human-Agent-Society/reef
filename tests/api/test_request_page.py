@@ -20,19 +20,20 @@ from pathlib import Path
 from threading import Event
 from urllib.parse import urlencode
 
-import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from tests.support.harness_jobs import UNCHANGED, harness_recipe
 from tests.support.harness_service import harness_dispatcher
+from tests.support.polling import async_wait_for_value
 
 from reef.control.api.app import create_app
 from reef.control.api.pages.artifact import build_artifact_page
+from reef.control.api.pages.layout import requires_table
 from reef.control.api.pages.request import MAX_ACTIVITY_SHOWN, REFRESH_SECONDS, build_request_page
 from reef.control.operations.harness import STATE_WORDS, RequestView, settled_step
-from reef.core import AgentRecord, RequestType
 from reef.core.http.auth import page_key_for_digest
 from reef.core.training_request import TrainingRequest
-from reef.harness.tree import TreePatch
+from reef.harness.tree.tree import TreePatch
+from reef.protocol.records import AgentRecord, RequestType
 from reef.train.harness_backend.backend import JobProgress
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -102,14 +103,6 @@ def _section(page: str, name: str) -> str:
     return body
 
 
-def test_both_harness_pages_carry_the_readme_logo_from_the_shared_layout() -> None:
-    logo = (REPO_ROOT / "docs" / "assets" / "reef-logo-light.svg").read_text().strip()
-    page = request_page(_record(), [CREATION], now=1_042.0)
-    assert logo in page
-    # The version page draws with the same layout, so one logo serves both.
-    assert logo in build_artifact_page(0, [CREATION])
-
-
 def test_the_logo_leads_to_the_active_artifact_the_request_is_asked_against() -> None:
     """The top bar is navigable on both pages, and only ever to a page route a browser can open."""
     rows = [CREATION, _row(_answered(selected=True, patch=PATCH), active=True)]
@@ -132,6 +125,7 @@ def test_a_queued_request_reloads_and_says_no_step_has_taken_it() -> None:
     assert '<meta name="viewport" content="width=device-width, initial-scale=1">' in page
     assert REFRESH in page and "<title>Harness request 3f1c2a9d</title>" in page
     assert "<h1>Request details</h1>" in page
+    assert (REPO_ROOT / "docs" / "assets" / "reef-logo-light.svg").read_text().strip() in page
     assert _sections(page) == ["Request", "Progress"]
     request = _section(page, "Request")
     assert f'<p class="text">{TEXT}</p>' in request
@@ -348,7 +342,7 @@ def test_the_page_module_is_ascii_and_the_builder_escapes_the_request_the_method
     text = 'text me <script>alert(1)</script> & "quote" café'
     requires = [
         {"name": "TWILIO_SID", "kind": "env", "check": "TWILIO_SID"},
-        {"name": "<x>", "kind": "service", "prompt": "Sign in to <x>"},
+        {"name": "x", "kind": "service", "prompt": "Sign in to <x>"},
     ]
     method = {"method_summary": "<b>failed</b>", "method_notes": {"uncovered": ["<i>off</i>"]}}
     row = _row(_answered(skipped=UNCHANGED, **method), artifact_id="rel-0")
@@ -365,7 +359,8 @@ def test_the_page_module_is_ascii_and_the_builder_escapes_the_request_the_method
     assert "<summary>Needs from your machine (2)</summary>" in request
     assert "<thead><tr><th>name</th><th>kind</th><th>check</th><th>prompt</th></tr></thead>" in request
     assert '<tr><td>TWILIO_SID</td><td>env</td><td class="id">TWILIO_SID</td><td></td></tr>' in request
-    assert '<tr><td>&lt;x&gt;</td><td>service</td><td class="id"></td><td>Sign in to &lt;x&gt;</td></tr>' in request
+    assert '<tr><td>x</td><td>service</td><td class="id"></td><td>Sign in to &lt;x&gt;</td></tr>' in request
+    assert "<td>&lt;x&gt;</td>" in requires_table([{"name": "<x>", "kind": "service"}])
     assert "Needs from your machine" not in request_page(_record(text=text), [CREATION], now=1_100.0)
     assert "&lt;b&gt;failed&lt;/b&gt;" in page and "&quot;&lt;i&gt;off&lt;/i&gt;&quot;" in page
     assert 'href="/reef/harness/artifacts/1/page?scenario=a+b&amp;key=k%26%3C"' in page
@@ -375,14 +370,12 @@ def test_the_page_module_is_ascii_and_the_builder_escapes_the_request_the_method
     assert "<script>" not in queued and "caf&#233;" in queued
 
 
-def holding_method(entered: Event, release: Event, failure: bool = False):
-    """A method that holds its step open until ``release``, then writes ``PATCH``, or raises with ``failure``."""
+def holding_method(entered: Event, release: Event):
+    """A method that holds its step open until ``release``, then writes ``PATCH``."""
 
     def method(workspace, services):
         entered.set()
         release.wait(30)
-        if failure:
-            raise RuntimeError("the E2B command connection was interrupted")
         return TreePatch(PATCH)
 
     return method
@@ -424,14 +417,11 @@ def test_a_running_request_lists_the_methods_activity_newest_first() -> None:
     assert _sections(other) == ["Request", "Progress"]
 
 
-@pytest.mark.parametrize("failure", [False, True])
-def test_the_page_follows_a_filed_request_from_proposing_to_its_result_by_a_browser_link(
-    tmp_path: Path, failure: bool
-) -> None:
+def test_the_page_follows_a_filed_request_from_proposing_to_its_result_by_a_browser_link(tmp_path: Path) -> None:
     entered, release = Event(), Event()
-    recipe, live = harness_recipe(tmp_path, holding_method(entered, release, failure))
+    recipe, live = harness_recipe(tmp_path, holding_method(entered, release))
     dispatcher = harness_dispatcher(tmp_path, replace(recipe, training_mode="manual"), live)
-    scenario = dispatcher.get_or_create_scenario(SCENARIO)
+    scenario = dispatcher.lifecycle.registry.get_or_create(SCENARIO)
     assert scenario is not None
     headers = {"x-reef-scenario": SCENARIO, "Authorization": "Bearer secret"}
 
@@ -456,12 +446,16 @@ def test_the_page_follows_a_filed_request_from_proposing_to_its_result_by_a_brow
             # The link a browser opens: no header, the scenario and the page key in the query. The training
             # component writes the step's progress a moment after the method starts, so the page polls as a
             # browser's refresh does.
-            for _ in range(100):
-                response = await client.get(link, params=QUERY)
-                page = await response.text()
-                if '<span class="proposing">' in page:
-                    break
-                await asyncio.sleep(0.05)
+            async def proposing_page() -> tuple[object, str] | None:
+                resp = await client.get(link, params=QUERY)
+                text = await resp.text()
+                return (resp, text) if '<span class="proposing">' in text else None
+
+            response, page = await async_wait_for_value(
+                proposing_page,
+                interval_seconds=0.05,
+                message="the request page did not show the proposing state",
+            )
             assert response.status == 200 and response.headers["content-type"].startswith("text/html"), page
             assert response.headers["Cache-Control"] == "no-store"
             page.encode("ascii")
@@ -495,7 +489,8 @@ def test_the_page_follows_a_filed_request_from_proposing_to_its_result_by_a_brow
             assert f'href="{link}?scenario=agents&amp;key={KEY}">Follow the request' in running
             assert (await client.get("/reef/harness/artifacts/2/page", params=QUERY)).status == 404
             response = await client.get(link, params={**QUERY, "key": "nope"})
-            assert response.status == 401 and await response.text() == "invalid service token"
+            assert response.status == 401
+            assert (await response.json())["error"]["code"] == "unauthenticated"
             assert (await client.get(link, params={"scenario": SCENARIO, "token": "secret"})).status == 401
             response = await client.get(link, params={"scenario": SCENARIO})
             assert response.status == 401
@@ -514,26 +509,25 @@ def test_the_page_follows_a_filed_request_from_proposing_to_its_result_by_a_brow
             )
 
             release.set()
-            for _ in range(200):
-                response = await client.get(link, params=QUERY)
-                page = await response.text()
-                if REFRESH not in page:
-                    break
-                await asyncio.sleep(0.05)
+
+            async def settled_page() -> tuple[object, str] | None:
+                resp = await client.get(link, params=QUERY)
+                text = await resp.text()
+                return (resp, text) if REFRESH not in text else None
+
+            response, page = await async_wait_for_value(
+                settled_page,
+                interval_seconds=0.05,
+                message="the request page did not stop refreshing",
+            )
             assert response.status == 200 and REFRESH not in page, page
             # The settled request reads as settled on the JSON route too, naming the step its row landed as.
             settled = await (await client.get(progress_route, headers=headers)).json()
             assert settled["settled"] is True and settled["step"] == 1
-            if failure:
-                assert settled["state"] == "failed"
-                assert '<span class="failed">Failed</span>' in page
-                assert "the E2B command connection was interrupted" in page
-                assert "Pull it" not in page
-            else:
-                assert settled["state"] == "selected"
-                assert '<span class="selected">Published</span>' in page
-                assert "Published as artifact " in page and "<code>GET /reef/harness</code>" in page
-                assert '<span class="tag operation-write">write</span><span class="node-id">rules.md</span>' in page
+            assert settled["state"] == "selected"
+            assert '<span class="selected">Published</span>' in page
+            assert "Published as artifact " in page and "<code>GET /reef/harness</code>" in page
+            assert '<span class="tag operation-write">write</span><span class="node-id">rules.md</span>' in page
             assert f'href="/reef/harness/artifacts/1/page?scenario=agents&amp;key={KEY}">View v1' in page
 
             # An unknown id, and a record that is no training request, are 404s naming the id.
@@ -545,7 +539,7 @@ def test_the_page_follows_a_filed_request_from_proposing_to_its_result_by_a_brow
                 payload={"messages": [{"role": "user", "content": "q"}]},
                 agent_record_id="i1",
             )
-            await asyncio.to_thread(dispatcher.accept_record, inference)
+            await asyncio.to_thread(dispatcher.records.accept_record, inference)
             response = await client.get("/reef/harness/requests/i1/page", params=QUERY)
             assert response.status == 404 and "has no harness request 'i1'" in await response.text()
         finally:

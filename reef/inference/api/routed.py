@@ -17,16 +17,22 @@ from aiohttp import web
 from aiohttp.typedefs import Handler
 
 from reef.config.settings import ServiceSettings
-from reef.core.records_types import SCENARIO_HEADER, AgentRecord
+from reef.core.errors import ServiceUnavailableError
+from reef.core.http.web import add_public_route
+from reef.core.http.wire import SCENARIO_HEADER
 from reef.inference.api.routed_chat import serve_routed_chat
 from reef.inference.api.routed_inference import InferenceRetryPolicy, RoutedInference, RoutedRecords, RoutedScenario
-from reef.inference.api.service import ServedModelsCache
-from reef.inference.interfaces import ProviderConnections
+from reef.inference.api.served_models import ServedModelsCache
+from reef.inference.api.service import KnownScenarios
+from reef.inference.connections import ProviderConnections
 from reef.observability.operations import OperationMetrics
+from reef.protocol.base import ReefError
+from reef.protocol.records import AgentRecord
+from reef.routing.adapter import RoutingAdapter
 from reef.routing.lifecycle import PendingWrites
 from reef.routing.managed.policy import RouterManagementClient, RouterPolicyError
 from reef.routing.managed.renderer import EXTERNAL_IMAGE_MESSAGE, MANAGEMENT_TOKEN_ENV, SELECTION_TOKEN_ENV
-from reef.routing.manifest import RoutingAdapter, RoutingRequestError, RoutingSnapshot, is_router_config_hash
+from reef.routing.manifest import RoutingRequestError, RoutingSnapshot, is_router_config_hash
 from reef.routing.preview import PreviewSettings, RoutingPreviewClient
 from reef.routing.selection import TargetSelector
 from reef.storage.scenario.store import ScenarioStorage
@@ -40,17 +46,30 @@ ROUTER_CHECK_INTERVAL_SECONDS = 5.0
 class ReplicaRecords(RoutedRecords):
     """The Scenarios and records of an inference replica, which reads ``cache`` and appends to ``storage``.
 
-    The replica creates no Scenario, as for its ordinary records. ``operations`` measures the replica's routed requests
-    over all Scenarios.
+    The replica registers no Scenario, as for its ordinary records. ``scenarios`` tells which Scenarios are registered:
+    a manifest can name one that is not, or that was deleted. ``operations`` measures the replica's routed requests over
+    all Scenarios.
+
+    ``open_scenario`` ignores ``create``: a request that must create nothing asks ``has_scenario`` first, because the
+    append of a record opens the storage of any name.
     """
 
-    def __init__(self, cache: ServedModelsCache, storage: ScenarioStorage) -> None:
+    def __init__(self, cache: ServedModelsCache, storage: ScenarioStorage, scenarios: KnownScenarios) -> None:
         self.cache = cache
         self.storage = storage
+        self.scenarios = scenarios
         self.operations = OperationMetrics(("serve/request",))
 
-    def open_scenario(self, name: str, model: str) -> RoutedScenario:
+    def open_scenario(self, name: str, model: str, *, create: bool) -> RoutedScenario:
         return RoutedScenario(self.operations, self.cache.serving_config(name))
+
+    def has_scenario(self, name: str) -> bool:
+        # Read for each call: a kept answer would let calls reach a provider after the Scenario's deletion.
+        try:
+            return self.scenarios.has(name)
+        except (ReefError, OSError) as exc:
+            logger.warning("Could not check scenario registration for %s: %s", name, type(exc).__name__)
+            raise ServiceUnavailableError("The registration of the scenario could not be read.") from exc
 
     def accept_record(self, item: AgentRecord) -> AgentRecord:
         store = self.storage.open(item.scenario)
@@ -86,8 +105,10 @@ class ReplicaRouter:
 
     async def verified_runtime_hash(self) -> str | None:
         """The hash of the runtime that the router serves, or None when it is not ready or not active."""
-        runtime = await asyncio.to_thread(self.management.runtime_hashes)
-        is_ready = await asyncio.to_thread(self.management.ready)
+        runtime, is_ready = await asyncio.gather(
+            asyncio.to_thread(self.management.runtime_hashes),
+            asyncio.to_thread(self.management.ready),
+        )
         if (
             not is_ready
             or runtime.activation_status != "active"
@@ -140,7 +161,7 @@ def add_replica_routing(
     deployment), or a missing router token or provider credential.
     """
     if settings.routing_manifest is None:
-        raise ValueError("replica routing requires reef.routing_manifest")
+        raise ValueError("replica routing requires reef.routing-manifest")
     environment = os.environ if environ is None else environ
     if not settings.tokens:
         raise ValueError("routing requires a service token")
@@ -161,6 +182,7 @@ def add_replica_routing(
             f"http://127.0.0.1:{policy.sr_management_port}",
             environment[SELECTION_TOKEN_ENV],
             policy.selection_timeout_seconds,
+            policy.preview_max_concurrency,
         )
     )
     writes = PendingWrites()
@@ -206,7 +228,7 @@ def add_replica_routing(
 
     # After authentication and error translation, so a routed request gets both.
     app.middlewares.append(route_manifest_scenarios)
-    app.router.add_get("/readyz", readiness)
+    add_public_route(app, "inference.get_readiness", readiness)
     # Cleanup contexts end in reverse order: the routed calls' connections close after their writes end.
     app.cleanup_ctx.append(connections.while_app_runs)
     app.cleanup_ctx.append(run_router_checks)

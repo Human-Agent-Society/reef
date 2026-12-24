@@ -13,12 +13,12 @@ from dataclasses import dataclass, field
 from typing import Any, ClassVar
 
 from reef.core.activation import MadeArtifact
-from reef.core.evaluation import PolicyEvaluation
-from reef.core.job_data import JobOutcome
-from reef.core.records_types import AgentRecord
+from reef.core.evaluation.policy import PolicyEvaluation
 from reef.core.training_request import TrainingRequest
 from reef.core.trajectory.index import RecordLink
-from reef.samples.service.making import MadeSet, SetToMake
+from reef.core.work.samples import MadeSet, SetToMake
+from reef.protocol.records import AgentRecord
+from reef.protocol.training.job_data import JobOutcome
 from reef.samples.staleness import ServedArtifacts
 
 
@@ -163,34 +163,45 @@ class JobEnded(RecipeEvent):
 class ArtifactMade(RecipeEvent):
     """Training made an artifact: ``artifact_id`` is the non-empty ID by which control names it while it decides, and
     ``made`` what changed (``MadeArtifact``). Control decides before it publishes the artifact, so for a training
-    step's artifact the ID names the commit (``<scenario>:commit:<number>``)."""
+    step's artifact the ID names the commit (``<scenario>:commit:<number>``). ``request_id`` is the non-empty ID of
+    the training request whose job made the artifact, or None for an automatic job."""
 
     kind: ClassVar[str] = "artifact_made"
     artifact_id: str
     made: MadeArtifact
+    request_id: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.artifact_id, str) or not self.artifact_id:
             raise ValueError("artifact_id is a non-empty string")
+        if self.request_id is not None and (not isinstance(self.request_id, str) or not self.request_id):
+            raise ValueError("request_id is a non-empty string or None")
 
     def fields_json(self) -> dict[str, Any]:
-        return {"artifact_id": self.artifact_id, "made": self.made.to_json()}
+        return {"artifact_id": self.artifact_id, "made": self.made.to_json(), "request_id": self.request_id}
 
 
 @dataclass(frozen=True)
 class ArtifactEvaluated(RecipeEvent):
     """An evaluation of an artifact finished: ``artifact_id`` is its non-empty ID, ``evaluation`` its scores, and
     ``mean_score`` the evaluation's mean score by its request's weighting (a collection weights its benchmarks), a
-    finite number, or None when no rollout has a score."""
+    finite number, or None when no rollout has a score. ``request_id`` is the non-empty ID of the training request whose
+    job made the artifact, or None for an artifact of an automatic job or of no job. ``source_uri`` is the non-empty
+    URI from which the artifact was imported, or None for an artifact of no import."""
 
     kind: ClassVar[str] = "artifact_evaluated"
     artifact_id: str
     evaluation: PolicyEvaluation
     mean_score: float | None = None
+    request_id: str | None = None
+    source_uri: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.artifact_id, str) or not self.artifact_id:
             raise ValueError("artifact_id is a non-empty string")
+        for name, value in (("request_id", self.request_id), ("source_uri", self.source_uri)):
+            if value is not None and (not isinstance(value, str) or not value):
+                raise ValueError(f"{name} is a non-empty string or None")
         score = self.mean_score
         if score is not None and (
             isinstance(score, bool) or not isinstance(score, (int, float)) or not math.isfinite(score)
@@ -202,6 +213,8 @@ class ArtifactEvaluated(RecipeEvent):
             "artifact_id": self.artifact_id,
             "evaluation": self.evaluation.to_json(),
             "mean_score": self.mean_score,
+            "request_id": self.request_id,
+            "source_uri": self.source_uri,
         }
 
 
@@ -269,7 +282,8 @@ class CallFinished(RecipeEvent):
 
     Values: ``call_id`` is the non-empty ID that the recipe gave the call. Exactly one of ``result``, a JSON object,
     and ``error``, a non-empty message, is not None. A training failure after acceptance can carry the
-    non-empty ``request_id`` of the committed request.
+    non-empty ``request_id`` of the committed request. On confirmed cancellation the error can carry
+    ``cancelled_id``, the non-empty ID of the cancelled job or evaluation.
     """
 
     kind: ClassVar[str] = "call_finished"
@@ -277,8 +291,13 @@ class CallFinished(RecipeEvent):
     result: Mapping[str, Any] | None = None
     error: str | None = None
     request_id: str | None = None
+    cancelled_id: str | None = None
 
     def __post_init__(self) -> None:
+        if self.cancelled_id is not None and (
+            self.error is None or not isinstance(self.cancelled_id, str) or not self.cancelled_id
+        ):
+            raise ValueError("a cancelled call needs an error and a non-empty ID")
         if self.request_id is not None and (
             self.error is None or not isinstance(self.request_id, str) or not self.request_id
         ):
@@ -295,6 +314,7 @@ class CallFinished(RecipeEvent):
             "call_id": self.call_id,
             "result": None if self.result is None else dict(self.result),
             "error": self.error,
+            **({"cancelled_id": self.cancelled_id} if self.cancelled_id else {}),
             **({"request_id": self.request_id} if self.request_id is not None else {}),
         }
 
@@ -375,10 +395,14 @@ def event_from_json(value: Mapping[str, Any]) -> RecipeEvent:
             recipe_call_id=value.get("recipe_call_id"),
         )
     if kind == ArtifactMade.kind:
-        return ArtifactMade(value["artifact_id"], MadeArtifact.from_json(value["made"]))
+        return ArtifactMade(value["artifact_id"], MadeArtifact.from_json(value["made"]), value.get("request_id"))
     if kind == ArtifactEvaluated.kind:
         return ArtifactEvaluated(
-            value["artifact_id"], PolicyEvaluation.from_json(value["evaluation"]), value.get("mean_score")
+            value["artifact_id"],
+            PolicyEvaluation.from_json(value["evaluation"]),
+            value.get("mean_score"),
+            value.get("request_id"),
+            value.get("source_uri"),
         )
     if kind == TrainingRequested.kind:
         return TrainingRequested(TrainingRequest.from_json(value["request"], request_id=value["request_id"]))
@@ -394,5 +418,11 @@ def event_from_json(value: Mapping[str, Any]) -> RecipeEvent:
     if kind == CommandGiven.kind:
         return CommandGiven(value["command"], dict(value["arguments"]))
     if kind == CallFinished.kind:
-        return CallFinished(value["call_id"], value["result"], value["error"], request_id=value.get("request_id"))
+        return CallFinished(
+            value["call_id"],
+            value["result"],
+            value["error"],
+            request_id=value.get("request_id"),
+            cancelled_id=value.get("cancelled_id"),
+        )
     raise ValueError(f"unknown recipe event kind {kind!r}")

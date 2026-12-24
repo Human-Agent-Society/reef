@@ -12,14 +12,26 @@ from typing import Any, Self
 
 import pytest
 from tests.control.recipe.support import CommittingPipeline, handed_out_names, job_data_stage, train_job
-from tests.support.samples import data_storage, sample_store
+from tests.support.coordination import memory_coordination
+from tests.support.samples import sample_store
 from tests.support.task_service_stubs import task_for
 
-from reef.control.trainers.pipeline import PipelineStores
-from reef.core import AgentRecord, RequestType
-from reef.core.job_data import TaskSample
-from reef.core.messages import MessageError
-from reef.core.tasks import HarborTask
+from reef.control.trainers.pipeline_job_data import PipelineStores
+from reef.core.plugins import class_reference
+from reef.core.tasks.harbor import HarborTask
+from reef.core.work.samples import (
+    GENERATE_TASKS_KIND,
+    GENERATE_TASKS_KIND_CONTRACT,
+    RECORD_SELECTION_KIND,
+    SAMPLES_QUEUE,
+    GeneratedTasks,
+    TaskWork,
+    selection_triggers,
+)
+from reef.protocol.base import MessageError
+from reef.protocol.records import AgentRecord, RequestType
+from reef.protocol.samples import TaskSample
+from reef.protocol.samples.generator import TaskGenerationRequest
 from reef.samples.context import PipelineContext
 from reef.samples.generated_tasks.generation import (
     DELIVERY_RECEIPT,
@@ -40,25 +52,11 @@ from reef.samples.generated_tasks.generator import (
     TaskValidationResult,
 )
 from reef.samples.generated_tasks.samples import GeneratedTaskSamples, GeneratedTaskStage
-from reef.samples.generator.inputs import TaskGenerationRequest
-from reef.samples.service import (
-    GENERATE_TASKS_KIND,
-    GENERATE_TASKS_KIND_CONTRACT,
-    RECORD_SELECTION_KIND,
-    SAMPLES_QUEUE,
-    GeneratedTasks,
-    QueuedGenerations,
-    SampleSources,
-    SamplesWorker,
-    ScenarioStores,
-    StoredSampleSources,
-    TaskGeneration,
-    TaskWork,
-    selection_triggers,
-)
-from reef.samples.service.making import class_reference
-from reef.storage.sql.coordination.store import memory_coordination
-from reef.train.jobs import JobsSettings
+from reef.samples.service.generating import QueuedGenerations, TaskGeneration
+from reef.samples.service.making import SampleSources, ScenarioStores, StoredSampleSources
+from reef.samples.service.worker import SamplesWorker
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+from reef.train.jobs.base import JobsSettings
 
 pytestmark = pytest.mark.unit
 
@@ -120,7 +118,7 @@ def queued_rounds(
 ) -> tuple:
     """A generated-task pipeline of scenario ``tasks`` whose stage queues its jobs, the queue, and a samples worker
     that runs them on the same storage. ``generator`` replaces the generator of the settings that the items carry."""
-    storage = data_storage(tmp_path / "records")
+    storage = SQLiteScenarioStorage(tmp_path / "records")
     session = storage.open("tasks")
     samples = sample_store(storage, "tasks", session)
     trainer_samples = samples.for_trainer("")
@@ -133,7 +131,7 @@ def queued_rounds(
         jobs=job_data_stage(JobsSettings(buffer_size=2), context),
         stores=PipelineStores(session.tasks, trainer_samples),
     )
-    stage = pipeline.stage
+    stage = pipeline.classic_recipe.stage
     assert isinstance(stage, GeneratedTaskStage)
     queue = memory_coordination().work_queue
     pipeline.use_generations(
@@ -176,7 +174,7 @@ def test_a_round_runs_in_the_samples_service_and_its_tasks_train_from_the_task_s
     work = GENERATE_TASKS_KIND_CONTRACT.payload_of(item)
     assert (work.generation, item.serial_key) == (0, "generate_tasks:tasks:weights")
     # A delivery that the stage asks for while the round runs waits for it.
-    pipeline.stage.deliver_later()
+    pipeline.classic_recipe.stage.deliver_later()
     assert len(generate_items(queue)) == 1
     assert not pipeline.ready(1), "the stage made nothing itself"
 
@@ -206,7 +204,7 @@ def test_a_round_whose_item_fails_for_good_is_tried_again(tmp_path: Path) -> Non
 
     pipeline.ready(1)
 
-    stage = pipeline.stage
+    stage = pipeline.classic_recipe.stage
     assert isinstance(stage, GeneratedTaskStage)
     assert stage.running_round is None and "did not finish" in stage.last_error
     assert handed_out_names(pipeline) == []
@@ -267,3 +265,55 @@ def test_an_item_of_an_older_control_runs_with_the_samples_class_that_it_names(t
     assert worker.run_once() is True
     (item,) = generate_items(queue)
     assert item.state == "failed"
+
+
+def test_a_test_runs_one_generation_of_a_generator_as_the_stage_does(tmp_path: Path) -> None:
+    import asyncio
+
+    from reef.testing.generated_tasks import generated_task_store, generator_state, run_generation
+
+    with generated_task_store(tmp_path / "scenario", "s") as store:
+        state = generator_state(store)
+        assert isinstance(state, GeneratorState)
+        outcome = asyncio.run(run_generation("s", store, CountedGenerator(2), description="shell tasks"))
+        assert outcome.is_complete and outcome.error == ""
+        # The worker published the tasks that the generator made and that passed its validation.
+        assert sorted(stored.name for stored in store.tasks(split="train")) == ["harbor-00000-000", "harbor-00000-001"]
+        assert len(outcome.tasks) == 2
+        # A generation of the store is saved: the same number gives it back and does not ask the generator again.
+        again = asyncio.run(run_generation("s", store, CountedGenerator(5), description="shell tasks"))
+        assert len(again.tasks) == 2
+        following = asyncio.run(run_generation("s", store, CountedGenerator(1), generation=1, description="more"))
+        assert following.is_complete and len(following.tasks) == 1
+        # The state of the generator is in the same store, beside the stage's own documents.
+        state.write("note", "kept")
+        assert generator_state(store).read("note") == "kept"
+
+
+def test_assigned_split_reuses_source_cache_across_calls(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from reef.samples.generated_tasks import generation as generation_module
+    from reef.testing.generated_tasks import generated_task_store, run_generation
+
+    with generated_task_store(tmp_path / "scenario", "s") as store:
+        import asyncio
+
+        asyncio.run(run_generation("s", store, CountedGenerator(2), description="shell tasks"))
+        reads: list[Path] = []
+        original_read = generation_module.read_harbor_task
+
+        def counting_read(path: Path):
+            reads.append(path)
+            return original_read(path)
+
+        monkeypatch.setattr(generation_module, "read_harbor_task", counting_read)
+        cache: dict[str, tuple[str, ...]] = {}
+        stored = store.tasks()[0]
+        new_task = original_read(store.path(stored.files_digest))
+        new_task = new_task.__class__(
+            **{**new_task.__dict__, "name": "harbor-new-task", "source_agent_record_ids": ("fresh-src",)}
+        )
+        generation_module.assigned_split(store, new_task, seed=0, eval_fraction=0.2, source_cache=cache)
+        first_reads = len(reads)
+        generation_module.assigned_split(store, new_task, seed=0, eval_fraction=0.2, source_cache=cache)
+        assert first_reads == len(store.tasks())
+        assert len(reads) == first_reads

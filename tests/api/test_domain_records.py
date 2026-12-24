@@ -9,24 +9,26 @@ from dataclasses import replace
 import httpx
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
-from tests.support.queue_transport import DEPLOYMENT, TOKENS, headers, remote
+from tests.support.coordination import memory_coordination
+from tests.support.queue_transport import DEPLOYMENT, TOKENS, headers
 from tests.support.record_import import imported
 
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.config.settings import ServiceSettings
 from reef.control.api.request_handling import RequestHandling
-from reef.control.dispatcher import Dispatcher
+from reef.control.assembly import assemble_dispatcher
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.workers.served_models import ServedModelsPublisher
+from reef.core.errors import ScenarioNotFoundError
 from reef.core.http.web import service_application
-from reef.core.records_types import AgentRecord, RequestType
+from reef.data.http_client import DataClient
 from reef.data.record_client import RemoteRecords
 from reef.data.records import record_operation
 from reef.data.routes import register_internal_routes
 from reef.deploy.server import startup
 from reef.execution.workers import ServiceWorkers
-from reef.storage.scenario.task_import import DataScenarioStorage
-from reef.storage.sql.coordination.store import SQLWorkQueue, memory_coordination
+from reef.protocol.records import AgentRecord, RequestType
+from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 from reef.storage.sql.data.store import SQLiteDataStore
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
@@ -40,14 +42,13 @@ def record_dispatchers(tmp_path):
         for component in ("control", "data"):
             storage = SQLiteScenarioStorage(tmp_path / "records")
             data = SQLiteDataStore(tmp_path / "data", storage.task_files)
-            dispatcher = Dispatcher(
+            dispatcher = assemble_dispatcher(
                 factory,
                 live=LiveObjects(data_store=data),
-                scenario_storage=DataScenarioStorage(storage, data),
-                record_storage=storage,
+                scenario_storage=storage,
                 coordination=memory_coordination(),
                 components=frozenset({component}),
-            )
+            ).start()
             dispatchers.append(dispatcher)
         yield tuple(dispatchers)
     finally:
@@ -57,8 +58,10 @@ def record_dispatchers(tmp_path):
 
 def record_app(dispatcher):
     app = service_application("public-secret")
-    assert isinstance(dispatcher.queue, SQLWorkQueue)
-    register_internal_routes(app, dispatcher.queue, deployment=DEPLOYMENT, tokens=TOKENS, dispatcher=dispatcher)
+    assert isinstance(dispatcher.coordination.work_queue, SQLWorkQueue)
+    register_internal_routes(
+        app, dispatcher.coordination.work_queue, deployment=DEPLOYMENT, tokens=TOKENS, dispatcher=dispatcher
+    )
     return app
 
 
@@ -102,23 +105,23 @@ def test_assembly_selects_record_access_for_remote_control_only(tmp_path, monkey
     dispatcher = startup.build_dispatcher(settings, environ=environment, components=frozenset({component}))
     try:
         if component == "control" and use_http:
-            assert isinstance(dispatcher.record_access, RemoteRecords)
-            assert dispatcher.record_access.queue is dispatcher.queue
+            assert isinstance(dispatcher.records.record_access, RemoteRecords)
+            assert dispatcher.records.record_access.http is dispatcher.coordination.work_queue.http
         else:
-            assert dispatcher.record_access is None
+            assert dispatcher.records.record_access is None
     finally:
         dispatcher.close()
 
 
 def test_record_resources_validate_roles_and_retry_atomically(record_dispatchers, monkeypatch):
     control, data = record_dispatchers
-    control.get_or_create_scenario("s")
-    assert data.publisher is None
+    control.lifecycle.registry.get_or_create("s")
+    assert data.lifecycle.publisher is None
 
     def unexpected_control_work(current):
         pytest.fail("Data must not schedule Control work after appending a record")
 
-    monkeypatch.setattr(data, "process_accepted_records", unexpected_control_work)
+    monkeypatch.setattr(data.records, "process_accepted_records", unexpected_control_work)
 
     async def run():
         async with TestClient(TestServer(record_app(data))) as client:
@@ -161,19 +164,23 @@ def test_record_resources_validate_roles_and_retry_atomically(record_dispatchers
                 json={"record": record("unknown", scenario="other").to_json()},
             )
             assert unknown.status == 404
-            assert not data.has_scenario("other")
+            assert not data.scenarios.has("other")
 
     asyncio.run(run())
 
 
+def control_client(server: TestServer) -> DataClient:
+    return DataClient(str(server.make_url("")), token=TOKENS["control"], deployment=DEPLOYMENT)
+
+
 def test_record_pages_resume_filter_and_isolate_scenarios(record_dispatchers):
     control, data = record_dispatchers
-    control.get_or_create_scenario("s")
-    control.get_or_create_scenario("other")
+    control.lifecycle.registry.get_or_create("s")
+    control.lifecycle.registry.get_or_create("other")
 
     async def run():
         async with TestServer(record_app(data)) as server:
-            with closing(remote(server, "control")) as transport:
+            with closing(control_client(server)) as transport:
                 records = RemoteRecords(transport)
                 stored, inserted = await asyncio.to_thread(
                     records.append_many, [record("inference"), record("feedback", references=("inference",))]
@@ -181,34 +188,31 @@ def test_record_pages_resume_filter_and_isolate_scenarios(record_dispatchers):
                 assert inserted
                 retried, inserted = await asyncio.to_thread(records.append_many, stored)
                 assert retried == stored and not inserted
-                with closing(remote(server, "control")) as reader:
-                    page = await asyncio.to_thread(
-                        reader.request_json, "GET", "/records", params={"scenario": "s", "limit": 1}
-                    )
-                    assert [item["agent_record_id"] for item in page["records"]] == ["inference"]
-                    after = page["resume_after_sequence"]
-                    assert page["next_after_sequence"] == after
-                    last = await asyncio.to_thread(
-                        reader.request_json, "GET", "/records", params={"scenario": "s", "after_sequence": after}
-                    )
-                    assert [item["agent_record_id"] for item in last["records"]] == ["feedback"]
-                    assert last["next_after_sequence"] is None
-                    empty = await asyncio.to_thread(
-                        reader.request_json,
-                        "GET",
-                        "/records",
-                        params={"scenario": "s", "after_sequence": last["resume_after_sequence"]},
-                    )
-                    assert empty["records"] == []
-                    assert empty["resume_after_sequence"] == last["resume_after_sequence"]
-                    filtered = await asyncio.to_thread(
-                        RemoteRecords(reader).read_many, "s", request_type=RequestType.REPORT
-                    )
-                    assert [item["agent_record_id"] for item in filtered["records"]] == ["feedback"]
-                    assert await asyncio.to_thread(records.read, "other", "inference") is None
-                    detail = await asyncio.to_thread(records.read, "s", "feedback")
-                    assert detail["payload"] == {"score": 1, "references": ["inference"]}
-            await asyncio.to_thread(control.delete_scenario, "s")
+                page = await asyncio.to_thread(
+                    transport.request_json, "GET", "/records", params={"scenario": "s", "limit": 1}
+                )
+                assert [item["agent_record_id"] for item in page["records"]] == ["inference"]
+                after = page["resume_after_sequence"]
+                assert page["next_after_sequence"] == after
+                last = await asyncio.to_thread(
+                    transport.request_json, "GET", "/records", params={"scenario": "s", "after_sequence": after}
+                )
+                assert [item["agent_record_id"] for item in last["records"]] == ["feedback"]
+                assert last["next_after_sequence"] is None
+                empty = await asyncio.to_thread(
+                    transport.request_json,
+                    "GET",
+                    "/records",
+                    params={"scenario": "s", "after_sequence": last["resume_after_sequence"]},
+                )
+                assert empty["records"] == []
+                assert empty["resume_after_sequence"] == last["resume_after_sequence"]
+                filtered = await asyncio.to_thread(records.read_many, "s", request_type=RequestType.REPORT)
+                assert [item["agent_record_id"] for item in filtered["records"]] == ["feedback"]
+                assert await asyncio.to_thread(records.read, "other", "inference") is None
+                detail = await asyncio.to_thread(records.read, "s", "feedback")
+                assert detail["payload"] == {"score": 1, "references": ["inference"]}
+            await asyncio.to_thread(control.lifecycle.delete_scenario, "s")
             async with TestClient(server) as client:
                 for path in ("/internal/v1/records", "/internal/v1/records/inference"):
                     deleted = await client.get(path, headers=headers(), params={"scenario": "s"})
@@ -224,11 +228,11 @@ def test_record_pages_resume_filter_and_isolate_scenarios(record_dispatchers):
 @pytest.mark.parametrize("record_id", ("../opaque/记录", " first "))
 def test_record_ids_keep_their_exact_opaque_value(record_dispatchers, record_id):
     control, data = record_dispatchers
-    control.get_or_create_scenario("s")
+    control.lifecycle.registry.get_or_create("s")
 
     async def run():
         async with TestServer(record_app(data)) as server:
-            with closing(remote(server, "control")) as transport:
+            with closing(control_client(server)) as transport:
                 records = RemoteRecords(transport)
                 await asyncio.to_thread(records.append, record(record_id))
                 detail = await asyncio.to_thread(records.read, "s", record_id)
@@ -239,11 +243,11 @@ def test_record_ids_keep_their_exact_opaque_value(record_dispatchers, record_id)
 
 def test_record_retry_after_lost_response_keeps_one_stored_record(record_dispatchers, monkeypatch):
     control, data = record_dispatchers
-    control.get_or_create_scenario("s")
+    control.lifecycle.registry.get_or_create("s")
 
     async def run():
         async with TestServer(record_app(data)) as server:
-            with closing(remote(server, "control")) as transport:
+            with closing(control_client(server)) as transport:
                 request = transport.client.request
                 lost = False
 
@@ -279,18 +283,18 @@ def test_split_control_imports_and_reads_use_data_http(record_dispatchers, monke
 
     monkeypatch.setattr("reef.data.routes.record_operation", observed)
     wakeups = []
-    monkeypatch.setattr(control, "process_accepted_records", lambda current: wakeups.append(current.name))
+    monkeypatch.setattr(control.records, "process_accepted_records", lambda current: wakeups.append(current.name))
 
     async def run():
         async with TestServer(record_app(data)) as server:
-            with closing(remote(server, "control")) as transport:
-                control.record_access = RemoteRecords(transport)
+            with closing(control_client(server)) as transport:
+                control.records.record_access = RemoteRecords(transport)
                 try:
                     handling = RequestHandling(control)
                     first = await asyncio.to_thread(
                         handling.import_record, {"x-reef-scenario": "s"}, imported("first")
                     )
-                    assert data.has_scenario("s")
+                    assert data.scenarios.has("s")
                     retried = await asyncio.to_thread(
                         handling.import_record, {"x-reef-scenario": "s"}, imported("first")
                     )
@@ -305,14 +309,35 @@ def test_split_control_imports_and_reads_use_data_http(record_dispatchers, monke
                             ]
                         },
                     )
-                    detail = await asyncio.to_thread(control.read_record, "s", "first")
+                    detail = await asyncio.to_thread(control.records.read_record, "s", "first")
                     assert detail["agent_record_id"] == first.agent_record_id
-                    page = await asyncio.to_thread(control.read_records, "s")
+                    page = await asyncio.to_thread(control.records.read_records, "s")
                     assert len(page["records"]) == 3
                     assert "resume_after_sequence" not in page
                     assert handled == ["append", "append", "append-batch", "read", "list"]
                     assert wakeups == ["s", "s"]
+                    assert await asyncio.to_thread(control.records.read_record, "s", "no-record") is None
+                    with pytest.raises(ScenarioNotFoundError, match="unknown scenario 'gone'"):
+                        await asyncio.to_thread(control.records.read_record, "gone", "first")
+                    with pytest.raises(ScenarioNotFoundError, match="unknown scenario 'gone'"):
+                        await asyncio.to_thread(control.records.read_records, "gone")
                 finally:
-                    control.record_access = None
+                    control.records.record_access = None
 
     asyncio.run(run())
+
+
+def test_public_record_headers_and_receipts() -> None:
+    from reef.core.http import wire
+    from reef.core.http.records import record_from_json as decode
+    from reef.protocol.records import AgentRecord, RequestType
+
+    parsed = wire.parse_request_headers(
+        {"X-Reef-Scenario": " example ", "X-Reef-Parent": "parent"}, RequestType.INFERENCE
+    )
+    assert parsed.scenario == "example"
+    assert wire.with_request_tags({}, parsed) == {"metadata": {"parent": "parent"}}
+    record = AgentRecord.create(
+        scenario="example", request_type=RequestType.REPORT, payload={"references": ["parent"]}
+    )
+    assert decode(record.to_json()) == record

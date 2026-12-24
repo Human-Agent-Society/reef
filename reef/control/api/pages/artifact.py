@@ -29,10 +29,10 @@ from urllib.parse import quote, urlencode
 from reef.artifact.artifact import ArtifactError, ArtifactNotFoundError
 from reef.control.api.pages.layout import document, escape, requires_table, stamp, status_label, status_span
 from reef.control.dispatcher import Dispatcher
-from reef.control.operations.harness import before_artifact_id, file_scenario, result_of, running_request_id
+from reef.control.operations.harness import before_artifact_id, locked_file_scenario, result_of, running_request_id
 from reef.control.scenario.snapshot_files import component_files
-from reef.core.evaluation import FAILED
 from reef.core.requirements import required_by
+from reef.protocol.evaluation.scores import FAILED
 
 #: The Result section shows these evaluation metrics when the row carries them.
 #: The result headline shows whether the step was published.
@@ -95,7 +95,7 @@ RESULT_WORDS = {
     "skipped": "No candidate reached the evaluation, so nothing changed.",
     "failed": "The step failed before evaluation. Nothing was published; see the error below before retrying.",
     "creation": "The tree this scenario started from, before any step ran.",
-    "import": "A person imported an artifact beside the chain. It does not serve until a person activates it.",
+    "import": "An artifact imported beside the chain, by a person or a recipe round. It does not serve until it is activated.",
     "sync": "A person synced the harness from their machine. It serves now, and the next step trains from it. "
     "Reef did not evaluate it.",
     "recovery": "The snapshot this process recovered at boot.",
@@ -305,7 +305,7 @@ def why_html(row: Mapping[str, Any], metrics: Mapping[str, Any]) -> str:
     if operation != "training":
         words = {
             "creation": "The tree this scenario started from; no step made it.",
-            "import": "A person imported this artifact; Reef checked its files and did not evaluate it.",
+            "import": "A person or a recipe round imported this artifact; Reef checked its files and did not evaluate it.",
             "sync": "A person synced the harness from their machine; Reef checked its files and did not "
             "evaluate it. It serves, and the next step trains from it.",
             "recovery": "The snapshot this process recovered at boot.",
@@ -314,7 +314,7 @@ def why_html(row: Mapping[str, Any], metrics: Mapping[str, Any]) -> str:
     request = metrics.get("training_request")
     if isinstance(request, Mapping) and request.get("text"):
         return (
-            f"<p class=\"text\">{escape(request['text'])}</p>"
+            f'<p class="text">{escape(request["text"])}</p>'
             f'<p class="origin"><span>Request <span class="id">{escape(request.get("id"))}</span></span>'
             f'<span>Session <span class="id">{escape(request.get("session"))}</span></span>'
             f'<span>Filed on artifact <span class="id">{escape(request.get("artifact_id"))}</span></span></p>'
@@ -483,7 +483,7 @@ def refused_table(entries: Sequence[Mapping[str, Any]]) -> str:
     for entry in entries:
         item = entry["item"]
         rows.append(
-            f'<tr><td>{escape(item.get("name"))}</td><td>{escape(item.get("kind"))}</td>'
+            f"<tr><td>{escape(item.get('name'))}</td><td>{escape(item.get('kind'))}</td>"
             f'<td class="id">{escape(item.get("check") or "")}</td><td>{escape(item.get("prompt") or "")}</td>'
             f"<td>{escape(entry.get('reason'))}</td></tr>"
         )
@@ -516,7 +516,7 @@ def setup_html(row: Mapping[str, Any], metrics: Mapping[str, Any], rows: Sequenc
         if isinstance(refused_requires, Sequence) and not isinstance(refused_requires, str)
         else []
     )
-    tail = f'<h3>Refused by the step</h3>{scrolled(refused_table(refused), "Refused requirements")}' if refused else ""
+    tail = f"<h3>Refused by the step</h3>{scrolled(refused_table(refused), 'Refused requirements')}" if refused else ""
     if not own and not carried:
         return '<p class="empty">this step names nothing to set up</p>' + tail
     parts = [
@@ -528,7 +528,7 @@ def setup_html(row: Mapping[str, Any], metrics: Mapping[str, Any], rows: Sequenc
     ]
     if carried:
         parts.append(
-            f'<h3>Carried from earlier steps</h3>{scrolled(requires_table(carried), "Inherited requirements")}'
+            f"<h3>Carried from earlier steps</h3>{scrolled(requires_table(carried), 'Inherited requirements')}"
         )
     parts.append('<p class="note">these must hold where the harness runs; Reef does not check them</p>')
     return "".join(parts) + tail
@@ -701,27 +701,27 @@ def harness_artifact_page(
     opened through query parameters links pages that open the same way.
     An unknown step raises ArtifactNotFoundError naming the range.
     """
-    scenario = file_scenario(dispatcher, scenario_name)
-    rows = list(reversed(scenario.harness_rows()))
-    if step == len(rows):
-        # The next step, while a request runs it: the catalog has no row yet, so the page says so and links the
-        # request's page, which follows the step live.
-        running = running_request_id(scenario)
-        if running is not None:
-            return build_running_step_page(step, running, link_query)
-    if not 0 <= step < len(rows):
-        raise ArtifactNotFoundError(
-            f"scenario {scenario.name!r} has no step {step}: the catalog holds steps 0 to {len(rows) - 1}"
-        )
-    before = before_artifact_id(rows[step])
-    component = scenario.components.files_component
-    before_files: Mapping[str, str] | None = None
-    if before is not None and component is not None:
-        try:
-            _, artifact = scenario.resolve_artifact(before, component)
-            before_files = component_files(scenario.components, artifact, component)
-        except ArtifactError:
-            before_files = None
+    with locked_file_scenario(dispatcher, scenario_name) as scenario:
+        rows = list(reversed(scenario.artifact_catalog.harness_rows()))
+        if step == len(rows):
+            # The next step, while a request runs it: the catalog has no row yet, so the page says so and links the
+            # request's page, which follows the step live.
+            running = running_request_id(scenario)
+            if running is not None:
+                return build_running_step_page(step, running, link_query)
+        if not 0 <= step < len(rows):
+            raise ArtifactNotFoundError(
+                f"scenario {scenario.name!r} has no step {step}: the catalog holds steps 0 to {len(rows) - 1}"
+            )
+        before = before_artifact_id(rows[step])
+        component = scenario.components.files_component
+        before_files: Mapping[str, str] | None = None
+        if before is not None and component is not None:
+            try:
+                _, artifact = scenario.resolve_artifact(before, component)
+                before_files = component_files(scenario.components, artifact, component)
+            except ArtifactError:
+                before_files = None
     return build_artifact_page(step, rows, before_files=before_files, link_query=link_query)
 
 

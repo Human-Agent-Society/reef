@@ -23,8 +23,9 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Self
 
-from reef.core.errors import ConfigError, ReefError
+from reef.core.errors import ConfigError
 from reef.core.plugins import Plugin, PluginConfigError
+from reef.protocol.base import ReefError
 
 #: The most bytes of one recipe source, its ``tar.gz``.
 MAX_SOURCE_BYTES = 5 * 1024 * 1024
@@ -164,13 +165,13 @@ class DirectorySources(RecipeSources):
 RECIPE_SOURCES: dict[str, type[RecipeSources]] = {"directory": DirectorySources}
 
 
-def recipe_sources(setting: object) -> RecipeSources | None:
-    """The store that a recipe host's ``sources`` config names: None for none, or ``{module, config}`` where
-    ``module`` is a key of ``RECIPE_SOURCES`` or a ``package.module:ClassName`` of a ``RecipeSources``.
-    ``PluginConfigError`` for another value."""
+def recipe_sources(setting: object, name: str = "reef.recipe-host.config.sources") -> RecipeSources | None:
+    """The store that the setting ``name`` names: None for none, or ``{module, config}`` where ``module`` is a key of
+    ``RECIPE_SOURCES`` or a ``package.module:ClassName`` of a ``RecipeSources``. ``PluginConfigError`` for another
+    value."""
     if setting is None:
         return None
-    reference = RecipeSources.reference(setting, setting="reef.recipe_host.config.sources", builtins=RECIPE_SOURCES)
+    reference = RecipeSources.reference(setting, setting=name, builtins=RECIPE_SOURCES)
     return RecipeSources.referenced_class(reference).from_config(reference.config)
 
 

@@ -18,12 +18,12 @@ from dataclasses import dataclass
 from numbers import Real
 from typing import Any
 
-from reef.core.job_data import JobData, TrajectorySample, trajectories
 from reef.core.trajectory.atif import source_record_id, trajectory_reward
+from reef.protocol.samples import TrajectorySample
+from reef.protocol.training.job_data import JobData, trajectories
+from reef.train.objectives import TrainingSignal, next_steps
 from reef.train.slime_backend.objectives.base import SlimeAlgorithm
 from reef.train.slime_backend.policy_rows import build_policy_rollout_data
-from reef.train.slime_backend.schedule import next_steps
-from reef.train.slime_backend.signals import TrainingSignal
 
 HINT_SELECTIONS = ("shortest", "token_optimal", "sequence_optimal")
 SUBSET_MODES = ("student", "overlap", "teacher")
@@ -71,8 +71,8 @@ class OpenclawrlAlgorithm(SlimeAlgorithm):
 
     Values: the attributes of ``SlimeAlgorithm``; ``name`` is ``openclawrl``, the loss is a custom loss,
     each sample has an advantage, and a job trains its data once. The settings are ``OpenclawrlSettings``.
-    Purpose: ``BUILTIN_ALGORITHMS`` holds it as ``openclawrl``, the name that ``OpenClawRLRecipe.algorithm`` gives,
-    and a job's ``objective`` parameter selects it by that name. Each worker imports the four functions that the
+    Purpose: ``BUILTIN_ALGORITHMS`` holds it as ``openclawrl``, the name that a job of ``recipes/openclawrl``
+    gives, and a job's ``objective`` parameter selects it by that name. Each worker imports the four functions that the
     class names: the frozen teacher at the worker's start (``at_worker_start``), the student's top-K and the
     teacher's passes before the worker trains the job's samples (``before_train``), the advantages
     (``token_advantages``), and the loss of each optimizer step (``loss``).

@@ -11,7 +11,8 @@ import pytest
 
 from reef.execution.sandbox.process import LocalExecutor
 from reef.harness.adapters import get_adapter
-from reef.harness.tree import HarnessTree, render_tree
+from reef.harness.tree.render import render_tree
+from reef.harness.tree.tree import HarnessTree
 from reef.train.harness_backend.methods.reefine.agent import AGENT_TOOLS, AGENT_TOOLS_PATH, launch_pi
 from reef.train.harness_backend.methods.reefine.trial import trial_script
 

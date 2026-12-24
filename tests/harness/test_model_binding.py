@@ -16,6 +16,7 @@ import pytest
 from reef.control.scenario.live_objects import LiveObjects, harness_models
 from reef.core.errors import ConfigError
 from reef.core.model_metadata import ModelMetadata
+from reef.core.work.harness import token_limits
 from reef.harness.adapters import BUILTIN_ADAPTERS, get_adapter
 from reef.harness.runs.model_binding import (
     DEFAULT_CONTEXT_WINDOW,
@@ -23,10 +24,10 @@ from reef.harness.runs.model_binding import (
     ModelBinding,
     ModelBindingError,
     ModelBindings,
-    token_limits,
     writes_model_metadata,
 )
-from reef.harness.tree import HarnessTree, render_tree
+from reef.harness.tree.render import render_tree
+from reef.harness.tree.tree import HarnessTree
 from reef.inference.http import InferenceProxyRuntime
 from reef.train.harness_backend.settings import HarnessDeploymentSettings
 
@@ -548,7 +549,7 @@ def test_a_scenarios_runs_call_the_model_that_the_scenario_names() -> None:
     models = deployment_models(InferenceProxyRuntime(base_url="http://up"), adapter="pi")
     assert models.served("code", "org/coder").model == "org/coder"
     assert models.bindings("code", "org/coder").served.model == "org/coder"
-    with pytest.raises(ConfigError, match="name the scenario's model in its recipe file"):
+    with pytest.raises(ConfigError, match="create the scenario with a model"):
         models.served("plain")
     # The scenario's model also comes before the deployment's.
     named = deployment_models(InferenceProxyRuntime(model_path="small", base_url="http://up"), adapter="pi")
@@ -641,6 +642,28 @@ def test_from_config_reads_the_key_from_the_named_environment_variable() -> None
     assert ModelBinding.from_config({"url": "http://u", "model": "m"}, {}).api_key is None
     with pytest.raises(ValueError, match=r"harness\.models\.t\.url must be a non-empty string"):
         ModelBinding.from_config({"model": "m"}, {}, where="harness.models.t")
+
+
+def test_a_model_entry_takes_both_spellings_and_refuses_a_key_that_nothing_reads() -> None:
+    entry = {"url": "http://u", "model": "m"}
+    metadata = {"context-window": 1000, "reasoning": True}
+    binding = ModelBinding.from_config(
+        {**entry, "api-key-env": "KEY", "timeout-s": 30, "metadata": metadata}, {"KEY": "sk"}
+    )
+    assert (binding.api_key, binding.timeout_s) == ("sk", 30.0)
+    assert binding.metadata == ModelMetadata(context_window=1000, reasoning=True)
+    where = "harness.models.t"
+    # Each of these was ignored: the calls had no key, or the default time limit.
+    for wrong in ("api_key_name", "timeout"):
+        with pytest.raises(ValueError, match=rf"harness\.models\.t does not take {wrong}; it takes api, api-key, "):
+            ModelBinding.from_config({**entry, wrong: "x"}, {}, where=where)
+    with pytest.raises(ValueError, match=r"harness\.models\.t names timeout-s twice, in both spellings"):
+        ModelBinding.from_config({**entry, "timeout-s": 1, "timeout_s": 2}, {}, where=where)
+    with pytest.raises(ValueError, match=r"harness\.models\.t must be an object"):
+        ModelBinding.from_config("m", {}, where=where)
+    for wrong_metadata in ({"reasoning": True}, {**metadata, "window": 1}):
+        with pytest.raises(ValueError, match="model metadata"):
+            ModelMetadata.from_config(wrong_metadata)
 
 
 def test_the_deployment_declares_named_models_under_harness_models() -> None:
@@ -799,6 +822,58 @@ def test_budgeted_binding_keeps_model_metadata() -> None:
     assert budgeted.config_overlays(get_adapter("codex")) == binding.config_overlays(get_adapter("codex"))
 
 
+def test_multi_protocol_runtime_selects_matching_dialect_per_adapter() -> None:
+    from reef.harness.runs.model_binding import ModelBindingError, select_runtime_api
+
+    runtime = InferenceProxyRuntime(
+        model_path="multi",
+        base_url="http://gateway",
+        api_key="k",
+        apis=("openai", "responses", "anthropic"),
+    )
+    assert runtime.api == "openai"
+    assert runtime.apis == ("openai", "responses", "anthropic")
+    assert select_runtime_api(runtime.apis, get_adapter("pi")) == "openai"
+    assert select_runtime_api(runtime.apis, get_adapter("opencode")) == "openai"
+    assert select_runtime_api(runtime.apis, get_adapter("hermes")) == "openai"
+    assert select_runtime_api(runtime.apis, get_adapter("claude")) == "anthropic"
+    assert select_runtime_api(runtime.apis, get_adapter("codex")) == "responses"
+
+    claude_binding = ModelBinding.from_runtime(runtime, descriptor=get_adapter("claude"))
+    codex_binding = ModelBinding.from_runtime(runtime, descriptor=get_adapter("codex"))
+    assert claude_binding.api == "anthropic"
+    assert codex_binding.api == "responses"
+    assert ModelBinding.from_runtime(runtime, api="anthropic").api == "anthropic"
+
+    openai_and_responses = InferenceProxyRuntime(
+        model_path="m", base_url="http://gateway", apis=("openai", "responses")
+    )
+    assert ModelBinding.from_runtime(openai_and_responses, descriptor=get_adapter("codex")).api == "responses"
+    with pytest.raises(ModelBindingError, match=r"runtime's API dialects \(openai, responses\)"):
+        ModelBinding.from_runtime(openai_and_responses, descriptor=get_adapter("claude"))
+    with pytest.raises(ValueError, match="not served by this runtime"):
+        ModelBinding.from_runtime(openai_and_responses, api="anthropic")
+
+
+def test_harness_models_binds_adapter_dialect_on_multi_protocol_runtime() -> None:
+    from reef.harness.runs.harness_models import HarnessModels
+
+    runtime = InferenceProxyRuntime(
+        model_path="shared-model",
+        base_url="http://gateway",
+        apis=("openai", "responses", "anthropic"),
+    )
+    claude_models = HarnessModels(runtime=runtime, adapter="claude", model_name="shared-model")
+    codex_models = HarnessModels(
+        runtime=runtime,
+        adapter="codex",
+        model_name="shared-model",
+        model_metadata={"shared-model": ModelMetadata(context_window=128_000, reasoning=False)},
+    )
+    assert claude_models.served().api == "anthropic"
+    assert codex_models.served().api == "responses"
+
+
 @pytest.mark.parametrize(
     ("failure_kind", "expected_status"),
     [
@@ -858,3 +933,19 @@ def test_opencode_runs_lift_its_own_32k_reply_cap() -> None:
     model's output limit: a run sets it above any budget, so the binding's budget is the one cap."""
     env = get_adapter("opencode").env
     assert int(env["OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX"]) >= 1048576
+
+
+def test_a_run_that_calls_reef_can_use_a_dialect_that_reef_converts() -> None:
+    from reef.core.errors import ConfigError
+    from reef.harness.runs.harness_models import HarnessModels
+
+    runtime = InferenceProxyRuntime(model_path="m", base_url="http://engine", apis=("openai",))
+    through_reef = HarnessModels(runtime=runtime, adapter="claude", service_url="http://reef", service_token="t")
+    binding = through_reef.served("s")
+    assert (binding.api, binding.base_url) == ("anthropic", "http://reef/reef/scenarios/s/evaluation")
+    # The engine's own endpoint converts nothing.
+    direct = HarnessModels(runtime=runtime, adapter="claude").served("s")
+    assert (direct.api, direct.base_url) == ("openai", "http://engine")
+    with pytest.raises(ConfigError, match="declares no model_binding"):
+        both = InferenceProxyRuntime(model_path="m", base_url="http://engine", apis=("openai", "responses"))
+        HarnessModels(runtime=both, adapter="claude").served("s")

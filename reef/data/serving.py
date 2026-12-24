@@ -8,18 +8,19 @@ from __future__ import annotations
 
 import time
 
+from reef.core.http.data import closed_fields, object_value, task_response
 from reef.core.messages import read_bool, read_int, read_number, read_object, read_text
-from reef.core.served_models import ScheduledStop, ServedArtifact
-from reef.core.values import JsonValue
-from reef.data.wire import closed_fields, object_value, task_response, verify_claim
-from reef.storage.coordination.served_models import (
-    INFERENCE_OWNER_QUEUE,
-    SERVING_QUEUE,
-    ControlLeaseConflictError,
-    ServePayload,
-)
-from reef.storage.coordination.work_queue import WorkItem, WorkLeaseLostError
-from reef.storage.sql.coordination.store import SERVED_SEQUENCE, SQLControlLease, SQLServedModels, SQLWorkQueue
+from reef.core.serving import ServedArtifact
+from reef.core.work.inference import INFERENCE_OWNER_QUEUE, SERVING_QUEUE, ScheduledStop, ServePayload
+from reef.core.work.queue import WorkItem
+from reef.data.wire import verify_claim
+from reef.protocol.base import JsonValue
+from reef.storage.coordination.served_models import ControlLeaseConflictError
+from reef.storage.coordination.work_queue import WorkLeaseLostError
+from reef.storage.sql.coordination.control_lease import SQLControlLease
+from reef.storage.sql.coordination.database import SERVED_SEQUENCE
+from reef.storage.sql.coordination.served_models import SQLServedModels
+from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 
 
 def serving_owner(queue: SQLWorkQueue, value: object, secret: str) -> WorkItem:
@@ -45,7 +46,7 @@ def serving_operation(
     every lease. The HTTP wrapper commits the result receipt with the mutation.
     """
     lease = SQLControlLease(queue.database)
-    served = SQLServedModels(queue.database, lease)
+    served = SQLServedModels(queue, lease)
     if action == "current-request":
         closed_fields(body, {"scenario"})
         item = served.current_request(read_text(body, "scenario"))

@@ -34,7 +34,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import ClassVar, Self
 
-from reef.core.errors import InternalError, ReefError
+from reef.core.errors import InternalError
 from reef.execution import owner_guard
 from reef.execution.processes import (
     CURRENT_PROCESS_SCOPE,
@@ -43,6 +43,7 @@ from reef.execution.processes import (
     ProcessScopeClosedError,
     ProcessSetup,
 )
+from reef.protocol.base import ReefError
 
 ISOLATION_ENV = "REEF_SANDBOX_ISOLATION"
 
@@ -83,9 +84,30 @@ class SandboxRequestError(ReefError):
     holds the service's reason."""
 
 
-#: The class names of the errors that say that a sandbox service has no capacity now: ``SandboxCapacityError`` and
-#: its subclasses. A trial keeps only the class name of the error that ended it, so an evaluation reads these.
-SANDBOX_CAPACITY_ERRORS = frozenset({"SandboxCapacityError", "TransientStartError"})
+class SandboxCreateError(InternalError):
+    """A create call to a sandbox service gave its caller no sandbox that it holds.
+
+    Values: the message names the call and the answer. ``status`` is the HTTP status of the service's answer, or None
+    when no answer was read: none came by the deadline, the connection was lost, or the body could not be read.
+    ``detail`` is the string ``message`` of the answer's JSON object, or empty when the body has none.
+    Purpose: a create call raises it for each answer that is neither a sandbox, a refusal for want of capacity, nor a
+    bad request; a trial raises it when it cannot connect to the sandbox of a 201. After such an answer, the service
+    can still hold a sandbox, which it deletes at the end of the sandbox's lifetime. So no caller sends the call again
+    after this error, and it is no refusal for want of capacity: a rollout does not wait in the queue for it. A caller
+    can also set one as the cause of a ``SandboxRequestError``, to keep the answer's status and detail.
+    """
+
+    def __init__(self, message: str, status: int | None = None, detail: str = "") -> None:
+        super().__init__(message)
+        self.status = status
+        self.detail = detail
+
+
+#: The class names of the errors that say that a sandbox service has no capacity now. A trial keeps only the class
+#: name of the error that ended it, and an evaluation compares that name with these. So a plugin raises
+#: ``SandboxCapacityError`` itself for a refusal for want of capacity: a subclass under another name counts as an
+#: ordinary failure.
+SANDBOX_CAPACITY_ERRORS = frozenset({"SandboxCapacityError"})
 #: The class names of the errors that say that a sandbox service refused the sandbox's request as invalid
 #: (``SandboxRequestError``), which an evaluation reads in the same way.
 SANDBOX_REQUEST_ERRORS = frozenset({"SandboxRequestError"})

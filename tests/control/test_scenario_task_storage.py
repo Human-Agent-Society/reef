@@ -7,15 +7,15 @@ from dataclasses import replace
 from pathlib import Path
 
 from tests.support.component_trainers import HARNESS, WEIGHTS, two_trainer_live, two_trainer_recipe
+from tests.support.coordination import memory_coordination
 from tests.support.runtime_stubs import StubTrainingComponent
-from tests.support.samples import data_storage, sample_store
+from tests.support.samples import sample_store
 
-from reef.artifact import InMemoryRepositoryBackend
-from reef.artifact.components import ScenarioComponents
-from reef.control.dispatcher import Dispatcher
+from reef.artifact.components import ComponentSpec, ScenarioComponents, TextFileTree
+from reef.artifact.memory import InMemoryRepositoryBackend
+from reef.control.assembly import assemble_dispatcher
 from reef.control.scenario.factory import read_trainer_specs
 from reef.control.trainers.builder import ComponentTrainerSpecs, TrainerSpec, build_trainers
-from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 
@@ -23,14 +23,14 @@ def test_a_scenario_pipeline_opens_the_task_stores_of_its_session(tmp_path: Path
     initial = tmp_path / "initial"
     initial.mkdir()
     (initial / "model.txt").write_text("initial", encoding="utf-8")
-    dispatcher = Dispatcher(
+    dispatcher = assemble_dispatcher(
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         local_artifact_dir=tmp_path / "staged",
         scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
         coordination=memory_coordination(),
-    )
+    ).start()
     try:
-        scenario = dispatcher.get_or_create_scenario("math")
+        scenario = dispatcher.lifecycle.registry.get_or_create("math")
         task_storage = scenario.trainer.pipeline.stores.task_storage
         assert task_storage is not None
         task_storage.open("tasks").begin_generation(generation=0, source_record_ids=("record-1",))
@@ -46,7 +46,7 @@ def without_jobs(specs: TrainerSpec | ComponentTrainerSpecs) -> ComponentTrainer
 
 
 def test_each_composite_component_opens_its_own_task_stores_and_shares_the_sample_store() -> None:
-    with closing(data_storage()) as storage, closing(storage.open("math")) as session:
+    with closing(SQLiteScenarioStorage()) as storage, closing(storage.open("math")) as session:
         samples = sample_store(storage, "math", session)
         trainers = build_trainers(
             # The trainers only read records here: they submit no job.
@@ -54,7 +54,10 @@ def test_each_composite_component_opens_its_own_task_stores_and_shares_the_sampl
                 read_trainer_specs(
                     two_trainer_recipe(),
                     two_trainer_live(
-                        {WEIGHTS: StubTrainingComponent(), HARNESS: StubTrainingComponent(name="harness")}
+                        {
+                            WEIGHTS: StubTrainingComponent(),
+                            HARNESS: StubTrainingComponent(name="harness", spec=ComponentSpec(files=TextFileTree())),
+                        }
                     ),
                 )
             ),

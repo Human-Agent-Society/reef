@@ -19,11 +19,12 @@ from dataclasses import dataclass
 from typing import Any, ClassVar, Self
 
 from reef.core.config import config_option
-from reef.core.job_data import JobData, Sample
 from reef.core.plugins import NoSettings, Plugin, PluginConfigError, PluginSettings
-from reef.core.records_types import RequestType
 from reef.core.values import deep_merge
-from reef.samples import Samples
+from reef.protocol.records import RequestType
+from reef.protocol.samples import Sample
+from reef.protocol.training.job_data import JobData
+from reef.samples.base import Samples
 from reef.samples.context import PipelineContext
 
 
@@ -31,6 +32,17 @@ def require_optional_positive(value: object, name: str) -> None:
     """Raise ``ValueError`` unless ``value`` is None or a positive int (not a bool)."""
     if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value <= 0):
         raise ValueError(f"{name} must be None or a positive int, got {value!r}")
+
+
+def request_over_recipe(recipe: Mapping[str, Any], request: Mapping[str, Any]) -> Mapping[str, Any]:
+    """A job's parameters: a request's ``request`` merged over the recipe's ``recipe`` (``deep_merge``). Nested
+    objects merge key by key, and every other value of the request wins. The recipe's ``algorithm_options`` belong
+    to the recipe's ``objective``: when the request names another objective, the result holds only the
+    ``algorithm_options`` that the request gives."""
+    objective = recipe.get("objective")
+    if request.get("objective", objective) != objective:
+        recipe = {key: value for key, value in recipe.items() if key != "algorithm_options"}
+    return deep_merge(recipe, request)
 
 
 @dataclass(frozen=True)
@@ -149,7 +161,7 @@ class Jobs(ABC, Plugin):
         #: The most samples that one automatic job takes; None takes every sample.
         self.buffer_size = self.job_samples if buffer_size is None else buffer_size
         #: The most samples one job's data may hold; None sets no limit. A stage whose data is one fixed grid sets it,
-        #: and a request names no more (``TrainingPipeline.request_entries``).
+        #: and a request names no more (``TrainingRequest.samples``).
         self.max_job_samples = max_job_samples
         if self.job_samples is not None and self.buffer_size is not None and self.buffer_size < self.job_samples:
             raise PluginConfigError(
@@ -195,7 +207,7 @@ class Jobs(ABC, Plugin):
     def log_metrics(self, values: Mapping[str, float], *, namespace: str) -> None:
         """Ask control to log the finite numbers ``values``, by name, to experiment tracking under the non-empty
         ``namespace``. The class writes to no tracker itself: control logs the values after the event during which
-        the class made them (``take_metrics``, ``reef.control.recipe.interface.LogMetrics``)."""
+        the class made them (``take_metrics``, ``reef.control.recipe.interface.decisions.LogMetrics``)."""
         self.pending_metrics.append((namespace, dict(values)))
 
     def take_metrics(self) -> tuple[tuple[str, dict[str, float]], ...]:
@@ -243,11 +255,7 @@ class Jobs(ABC, Plugin):
         overrides = {} if data.request is None else data.request.parameters
         if defaults is None and not overrides:
             raise ValueError(f"the recipe gives no job parameters for a job of {kind} samples")
-        defaults = defaults or {}
-        objective = defaults.get("objective")
-        if overrides.get("objective", objective) != objective:
-            defaults = {key: value for key, value in defaults.items() if key != "algorithm_options"}
-        return deep_merge(defaults, overrides)
+        return request_over_recipe(defaults or {}, overrides)
 
     def close(self) -> None:
         """Stop the stage's own work. Calling it more than one time is safe."""

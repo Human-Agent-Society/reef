@@ -18,17 +18,18 @@ from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.engine import Connection, RowMapping
 from sqlalchemy.sql.elements import ColumnElement
 
-from reef.core.errors import ReefError
-from reef.core.trajectory.payloads import provider_payload
+from reef.core.trajectory.atif_calls import provider_payload
+from reef.protocol.base import ReefError
+from reef.storage.data.items import StoredItem
 from reef.storage.data.segments import (
-    LocalSegmentStore,
+    DirectoryStore,
+    LocalDirectoryStore,
     SegmentLine,
     SegmentNotFoundError,
     SegmentPartition,
     SegmentStore,
     segment_lines,
 )
-from reef.storage.data.store import JOB_DATA_WRITERS, JOB_DIRECTORY_TTL_SECONDS, StoredItem
 from reef.storage.data.tasks import TaskFileStore
 from reef.storage.sql.data.trajectory_nodes import TrajectoryNodes, row_line
 from reef.storage.sql.tables import ScopedTable, batches
@@ -40,11 +41,9 @@ class SQLDataDatabase(ABC):
 
     Values: the tables are those of ``data_tables``, in its order, each as ``<name>_table``. ``segments`` is None, or
     the segment store that keeps the content of trajectory items and nodes in the partition of each owner.
-    ``job_directories`` keeps the job data directories: ``job_directories`` when given, else ``segments``, else a
-    local segment store in a new temporary directory, ``private_job_directory``, that the store removes when it
-    closes. ``job_directory_ttl_seconds`` is how long the store keeps a job data directory that no job used, and
-    ``job_data_writers`` the batches that it reads at once to write one. A
-    subclass gives ``transaction``, ``write_new_items``, the column expressions of its dialect and, where
+    ``job_directory_store`` keeps the job data directories: ``job_directories`` when given, else the
+    ``directories`` of ``segments``, else a local directory store in a new temporary directory,
+    ``private_job_directory``, that the store removes when it closes. A subclass gives ``transaction``, ``write_new_items``, the column expressions of its dialect and, where
     transactions run at once, ``lock_scenarios`` and ``pack_lock``.
 
     Purpose: ``SQLDataStore`` is one, and gives itself to the objects of its operations (``ItemReads``,
@@ -54,13 +53,11 @@ class SQLDataDatabase(ABC):
     def __init__(
         self,
         tables: tuple[
-            Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table
+            Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table
         ],
         task_files: TaskFileStore,
         segments: SegmentStore | None,
-        job_directories: SegmentStore | None = None,
-        job_directory_ttl_seconds: float = JOB_DIRECTORY_TTL_SECONDS,
-        job_data_writers: int = JOB_DATA_WRITERS,
+        job_directories: DirectoryStore | None = None,
     ) -> None:
         (
             self.items_table,
@@ -77,19 +74,18 @@ class SQLDataDatabase(ABC):
             self.call_totals_table,
             self.call_total_fill_table,
             self.stored_sets_table,
+            self.segment_reclaim_table,
         ) = tables
         self.task_files = task_files
         self.segments = segments
         self.private_job_directory: Path | None = None
         if job_directories is not None:
-            self.job_directories = job_directories
+            self.job_directory_store = job_directories
         elif segments is not None:
-            self.job_directories = segments
+            self.job_directory_store = segments.directories
         else:
             self.private_job_directory = Path(tempfile.mkdtemp(prefix="reef-job-directories-"))
-            self.job_directories = LocalSegmentStore(self.private_job_directory)
-        self.job_directory_ttl_seconds = job_directory_ttl_seconds
-        self.job_data_writers = job_data_writers
+            self.job_directory_store = LocalDirectoryStore(self.private_job_directory)
 
     @abstractmethod
     @contextmanager
@@ -147,7 +143,7 @@ class SQLDataDatabase(ABC):
 
     @abstractmethod
     def is_inference(self) -> ColumnElement[bool]:
-        """The condition that an item row is a record item of the source ``inference``, which ``prune_records``
+        """The condition that an item row is a record item of the source ``inference``, which ``RecordRetention.prune``
         counts and deletes (``item_is_inference``)."""
 
     @contextmanager
@@ -166,19 +162,31 @@ class SQLDataDatabase(ABC):
         return TrajectoryNodes(ScopedTable(self.nodes_table, {"owner": owner}), self.partition(owner))
 
     def rows(
-        self, connection: Connection, owner: str, item_ids: Sequence[str], *, lock: bool = False
+        self,
+        connection: Connection,
+        owner: str,
+        item_ids: Sequence[str],
+        *,
+        lock: bool = False,
+        content: bool = True,
     ) -> dict[str, RowMapping]:
         """The rows of ``item_ids`` by item ID. With ``lock``, the transaction holds them until it ends, in item ID
-        order, so that two transactions that lock the same rows do not deadlock.
+        order, so that two transactions that lock the same rows do not deadlock. With ``content=False``, select only
+        the metadata columns used by ``stored_items(..., content=False)`` and existence checks.
 
         The IDs go to the database in lists of at most ``IN_LIST_SIZE``, so the number of IDs has no limit of one
         statement's variables. On a database with row locks, the IDs go as one array in one statement instead:
         the statement takes one variable for the whole list, and only one statement locks every row in the
         database's own order of the IDs."""
         items = self.items_table
+        columns = (
+            (items,)
+            if content
+            else (items.c.sequence, items.c.owner, items.c.item_id, items.c.metadata_json, items.c.digest)
+        )
         if lock and connection.dialect.name != "sqlite":
             statement = (
-                select(items)
+                select(*columns)
                 .where(
                     items.c.owner == owner,
                     items.c.item_id == any_(bindparam("lock_item_ids", type_=ARRAY(Text), value=list(item_ids))),
@@ -189,7 +197,7 @@ class SQLDataDatabase(ABC):
             return {row["item_id"]: row for row in connection.execute(statement).mappings()}
         found: dict[str, RowMapping] = {}
         for ids in batches(item_ids):
-            statement = select(items).where(items.c.owner == owner, items.c.item_id.in_(ids))
+            statement = select(*columns).where(items.c.owner == owner, items.c.item_id.in_(ids))
             if lock:
                 statement = statement.order_by(items.c.item_id).with_for_update()
             found.update((row["item_id"], row) for row in connection.execute(statement).mappings())
@@ -241,14 +249,15 @@ class SQLDataDatabase(ABC):
     def metadata_of(self, connection: Connection, owner: str, sequences: Sequence[int]) -> dict[int, dict[str, Any]]:
         """The metadata of the items of ``owner`` with ``sequences``, by sequence."""
         items = self.items_table
-        return {
-            int(sequence): json.loads(text)
+        metadata: dict[int, dict[str, Any]] = {}
+        for batch in batches(dict.fromkeys(sequences)):
             for sequence, text in connection.execute(
                 select(items.c.sequence, items.c.metadata_json).where(
-                    items.c.owner == owner, items.c.sequence.in_(list(sequences))
+                    items.c.owner == owner, items.c.sequence.in_(batch)
                 )
-            )
-        }
+            ):
+                metadata[int(sequence)] = json.loads(text)
+        return metadata
 
     def check_segments(self, connection: Connection, owner: str, segment_ids: Iterable[str]) -> None:
         """Keep each staged file available until its publication commits.
@@ -276,24 +285,28 @@ class SQLDataDatabase(ABC):
         """Write ``lines`` as a new segment of ``partition``, and return the place of each line.
 
         The ``data_segment`` row commits before the segment is written, so ``maintain`` deletes the segment later
-        when no row comes to use it.
+        when no row comes to use it. The write holds no database transaction or lock. After it, the row must still be
+        in ``data_segment``: then a later delete of the segment finds the written bytes. Without the row, a delete
+        started while the write ran and can have ended before the bytes were there, so this call deletes them and
+        raises ``SegmentNotFoundError``.
         """
         segment_id = uuid.uuid4().hex
         data, places = segment_lines(segment_id, lines)
+        segment = self.segment_table
         with self.transaction() as connection:
             connection.execute(
-                insert(self.segment_table).values(
+                insert(segment).values(
                     owner=partition.partition, segment_id=segment_id, created_at=time.time(), byte_count=len(data)
                 )
             )
-        with self.transaction() as connection:
-            segment = self.segment_table
+        partition.store.write(partition.partition, segment_id, data)
+        with self.transaction(read_only=True) as connection:
             staged = connection.scalar(
-                select(segment.c.segment_id)
-                .where(segment.c.owner == partition.partition, segment.c.segment_id == segment_id)
-                .with_for_update(read=True)
+                select(segment.c.segment_id).where(
+                    segment.c.owner == partition.partition, segment.c.segment_id == segment_id
+                )
             )
-            if staged is None:
-                raise SegmentNotFoundError(f"segment {segment_id!r} was reclaimed before its write")
-            partition.store.write(partition.partition, segment_id, data)
+        if staged is None:
+            partition.store.delete(partition.partition, segment_id)
+            raise SegmentNotFoundError(f"segment {segment_id!r} was reclaimed during its write")
         return places

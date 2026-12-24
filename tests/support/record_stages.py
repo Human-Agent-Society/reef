@@ -6,13 +6,14 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 
-from reef.core.job_data import TrajectorySample
-from reef.core.records_types import AgentRecord, RequestType
 from reef.core.trajectory.index import RecordLink
 from reef.execution.jobs import SupportsReceipt
-from reef.samples import Samples, SampleStage, SingleRecordSet, TrajectorySamples
+from reef.protocol.records import AgentRecord, RequestType
+from reef.protocol.samples import TrajectorySample
+from reef.samples.base import Samples, SampleStage
 from reef.samples.context import PipelineContext
-from reef.samples.trajectories import TrajectorySet
+from reef.samples.sets import SingleRecordSet
+from reef.samples.trajectories import TrajectorySamples, TrajectorySet
 
 
 class EachRecordSamples(Samples, ABC):

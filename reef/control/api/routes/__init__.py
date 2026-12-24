@@ -1,6 +1,6 @@
 """HTTP routes for Control, including the shared reads used by the Data Service.
 
-A route parses the request and calls ``reef.control.api.request_handling`` or an operation of ``reef.control.operations``.
+The route templates live in ``reef.core.http.public``. A route parses the request and calls ``reef.control.api.request_handling`` or an operation of ``reef.control.operations``.
 ``register_routes`` installs the combined or Control routes. See ``reef.data.app`` for the split Data app.
 """
 
@@ -13,18 +13,20 @@ from reef.control.api.routes.artifact_imports import register_artifact_import_ro
 from reef.control.api.routes.data import register_data_routes
 from reef.control.api.routes.evaluations import register_evaluation_reads, register_evaluation_writes
 from reef.control.api.routes.harness import register_harness_routes
+from reef.control.api.routes.recipe_rounds import register_recipe_round_routes
 from reef.control.api.routes.records import register_record_routes
 from reef.control.api.routes.samples import register_next_job_route, register_sample_reads
 from reef.control.api.routes.scenario_files import register_scenario_file_routes
 from reef.control.api.routes.scenarios import register_scenario_reads, register_scenario_writes
 from reef.control.api.routes.system import register_system_routes
 from reef.control.api.routes.tasks import register_task_routes
-from reef.control.operations.artifact_evaluations import ArtifactEvaluations
+from reef.control.evaluation_reads import EvaluationReads
+from reef.control.evaluations.artifact_evaluations import ArtifactEvaluations
 from reef.control.operations.artifact_imports import ArtifactImports
-from reef.control.operations.evaluation_reads import EvaluationReads
 from reef.control.operations.harness_imports import DirectImports
 from reef.control.operations.tasks import DEFAULT_MAX_TASK_ARCHIVE_BYTES
-from reef.inference.api.service import InferenceReplica, add_inference_routes
+from reef.inference.api.app import add_inference_routes
+from reef.inference.api.service import InferenceReplica
 
 
 def register_routes(
@@ -51,12 +53,23 @@ def register_routes(
     # Control commits a harness import itself.
     register_harness_routes(app, request_handling=request_handling, imports=DirectImports(request_handling.dispatcher))
     register_record_routes(app, request_handling=request_handling)
+    # Control keeps the rounds, so it alone answers the round routes.
+    register_recipe_round_routes(
+        app, request_handling=request_handling, evaluations=evaluations, evaluation_reads=evaluation_reads
+    )
     if request_handling.dispatcher.services.runs_data:
         register_data_routes(app, request_handling=request_handling, max_task_archive_bytes=max_task_archive_bytes)
         register_scenario_file_routes(app, request_handling=request_handling)
     register_task_routes(app, request_handling=request_handling)
-    register_sample_reads(app, request_handling=request_handling)
-    register_next_job_route(app, request_handling=request_handling)
+    dispatcher = request_handling.dispatcher
+    register_sample_reads(
+        app,
+        records=dispatcher.records,
+        access=dispatcher.lifecycle.access,
+        queue=dispatcher.coordination.work_queue,
+        retention_seconds=dispatcher.work_retention_seconds,
+    )
+    register_next_job_route(app, access=dispatcher.lifecycle.access)
     register_artifact_import_routes(app, request_handling=request_handling, imports=imports)
     register_evaluation_reads(app, evaluation_reads=evaluation_reads)
     register_evaluation_writes(app, evaluations=evaluations)

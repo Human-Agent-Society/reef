@@ -9,12 +9,13 @@ from __future__ import annotations
 import copy
 import os
 import re
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from typing import Any
 
-from reef.config.loading import config_value, interpolate_config, interpolate_config_values
-from reef.config.settings import recipe_config_arguments, recipe_owned_config, service_config_arguments
+from reef.config.loading import interpolate_config_values
+from reef.config.recipe_settings import recipe_config_arguments
+from reef.config.settings import recipe_owned_config, service_config_arguments
 from reef.config.training import training_recipe_config
 from reef.control.recipe.base import Recipe, WeightTrainingRecipe
 from reef.control.recipe.composite import CompositeRecipe
@@ -24,12 +25,19 @@ from reef.control.recipe.loading import weight_training_selection
 from reef.control.recipe.registry import recipe_class_for
 from reef.control.recipe.stages import pipeline_section
 from reef.core.activation import ActivationRule
-from reef.core.config import ConfigArgument, config_arguments, config_metadata, parse_config_values
+from reef.core.config import (
+    ConfigArgument,
+    config_arguments,
+    config_metadata,
+    config_value,
+    interpolate_config,
+    parse_config_values,
+)
 from reef.core.errors import DeployConfigError
-from reef.core.plugins import PluginConfigError, PluginReference
+from reef.core.plugins import PluginConfigError, PluginReference, class_reference
 from reef.evaluation.activation import EvaluationActivation, activation_setting
 from reef.execution.executor.config import ExecutorSettings, WorkerResources, executor_settings
-from reef.inference.registry import runtime_factory_for
+from reef.inference.registry import RuntimeFactory
 from reef.storage.scenario.store import RECIPE_FILE_SECTIONS
 
 _MISSING = object()
@@ -57,25 +65,23 @@ DEPLOYMENT_SECTIONS = frozenset(
         "sandbox",
     }
 )
-#: The settings that moved to the ``sandbox`` section: each old public path, and what a deployment file sets instead.
-MOVED_SETTINGS: Mapping[tuple[str, ...], str] = {
-    ("harness", "executor"): "sandbox.harness-runs.provider (local is now none, and sandbox is now host)",
-    ("harness", "sandbox"): "sandbox.harness-runs, beside its provider",
-    ("harness", "agent", "sandbox"): "sandbox.harness-agent.provider (bwrap and seatbelt are now host)",
-    ("generator", "environment"): "sandbox.tasks.provider",
-}
-#: The deployment's model settings that RFC #1972 removed: each scenario names its model. A path matches with a hyphen
-#: or an underscore in each name.
-REMOVED_MODEL_SETTINGS = (
-    ("inference", "model_path"),
-    ("inference", "upstream_model"),
-    ("inference", "remote", "model_path"),
-)
 #: What a deployment file does in place of a removed model setting.
-MODEL_SETTING_REPLACEMENT = (
-    "each scenario names its model: the recipe file's model, reef scenario mount --model, or the model of "
-    "POST /reef/scenarios (docs/user-guide/recipes/recipe-file.rst#the-model)"
+MODEL_SETTING_REMOVED = (
+    "was removed: each scenario names its model: reef recipe run --model, or the model of POST /reef/scenarios "
+    "(docs/reference/http-api-scenarios.rst)"
 )
+#: The former settings of a deployment file: the public path of each one, and what became of it. RFC #1972 removed the
+#: model settings: each scenario names its model.
+FORMER_SETTINGS: Mapping[tuple[str, ...], str] = {
+    ("reef", "token"): "moved: set reef.tokens to a list of bearer tokens",
+    ("harness", "executor"): "moved: set sandbox.harness-runs.provider (local is now none, and sandbox is now host)",
+    ("harness", "sandbox"): "moved: set sandbox.harness-runs, beside its provider",
+    ("harness", "agent", "sandbox"): "moved: set sandbox.harness-agent.provider (bwrap and seatbelt are now host)",
+    ("generator", "environment"): "moved: set sandbox.tasks.provider",
+    ("inference", "model_path"): MODEL_SETTING_REMOVED,
+    ("inference", "upstream_model"): MODEL_SETTING_REMOVED,
+    ("inference", "remote", "model_path"): MODEL_SETTING_REMOVED,
+}
 #: Public paths whose values move to another resolved path: the recipe's own fields, and the deployment's runtime.
 SECTION_PATHS: Mapping[tuple[str, ...], tuple[str, ...]] = {
     ("recipe", "config"): ("reef", "data"),
@@ -160,26 +166,16 @@ def _unknown(values: Mapping[str, Any], prefix: str = "") -> list[str]:
     return paths
 
 
-def translate_layout(config: Mapping[str, Any], *, recipe: bool = False) -> dict[str, Any]:
-    """Translate a deployment file's public sections to the resolved deployment layout; with ``recipe``, the sections
-    of a recipe object (``RECIPE_SECTIONS``) alone.
+def reject_former_settings(config: Mapping[str, Any], flags: Iterable[str] = ()) -> None:
+    """Refuse a setting of ``FORMER_SETTINGS`` that ``config``, in the public layout, or ``flags`` sets.
 
-    Raise ``DeployConfigError`` for an unknown section or field, for a setting that moved (``MOVED_SETTINGS``), for a
-    removed model setting (``REMOVED_MODEL_SETTINGS``), and for a deployment file with a recipe section: a scenario
-    mounts its recipe.
+    ``flags`` are the keys of command-line overrides, without the leading dashes; a flag below a former setting is
+    refused too. A name matches with a hyphen or an underscore. Raise ``DeployConfigError``, which names the setting,
+    or the flag as given, and what replaces it.
     """
-    try:
-        pending = copy.deepcopy(stage_config_in_pipeline(config) if recipe else dict(config))
-    except RecipeConfigError as exc:
-        raise DeployConfigError(str(exc)) from exc
-    for path, replacement in MOVED_SETTINGS.items():
-        node: Any = pending
-        for part in path:
-            node = node.get(part) if isinstance(node, Mapping) else None
-        if node is not None:
-            raise DeployConfigError(f"{'.'.join(path)} moved: set {replacement}")
-    for path in REMOVED_MODEL_SETTINGS:
-        node = pending
+    given = [(flag, tuple(flag.replace("-", "_").split("."))) for flag in flags]
+    for path, change in FORMER_SETTINGS.items():
+        node: Any = config
         for part in path:
             node = (
                 next((value for key, value in node.items() if str(key).replace("-", "_") == part), None)
@@ -187,8 +183,24 @@ def translate_layout(config: Mapping[str, Any], *, recipe: bool = False) -> dict
                 else None
             )
         if node is not None:
-            name = ".".join(part.replace("_", "-") for part in path)
-            raise DeployConfigError(f"{name} was removed: {MODEL_SETTING_REPLACEMENT}")
+            raise DeployConfigError(f"{'.'.join(path).replace('_', '-')} {change}")
+        for flag, flag_path in given:
+            if flag_path[: len(path)] == path:
+                raise DeployConfigError(f"--{flag} {change}")
+
+
+def translate_layout(config: Mapping[str, Any], *, recipe: bool = False) -> dict[str, Any]:
+    """Translate a deployment file's public sections to the resolved deployment layout; with ``recipe``, the sections
+    of a recipe object (``RECIPE_SECTIONS``) alone.
+
+    Raise ``DeployConfigError`` for an unknown section or field, for a former setting (``FORMER_SETTINGS``), and for
+    a deployment file with a recipe section: a scenario mounts its recipe.
+    """
+    try:
+        pending = copy.deepcopy(stage_config_in_pipeline(config) if recipe else dict(config))
+    except RecipeConfigError as exc:
+        raise DeployConfigError(str(exc)) from exc
+    reject_former_settings(pending)
     # A section name, like a field name, can use a hyphen for an underscore.
     given = {section.replace("-", "_") for section in pending}
     if recipe:
@@ -197,9 +209,9 @@ def translate_layout(config: Mapping[str, Any], *, recipe: bool = False) -> dict
         moved = sorted(given & set(RECIPE_SECTIONS))
         if moved:
             raise DeployConfigError(
-                f"the deployment file holds no recipe: move its {', '.join(moved)} section{'s' if len(moved) > 1 else ''} "
-                "to a recipe file, and mount it on a scenario with reef scenario mount "
-                "(docs/user-guide/recipes/recipe-file.rst#mount-a-recipe-on-a-scenario)"
+                f"the deployment file holds no recipe: remove its {', '.join(moved)} section{'s' if len(moved) > 1 else ''}, "
+                "and run a recipe directory on a scenario with reef recipe run "
+                "(docs/user-guide/recipes/recipe-directory.rst)"
             )
         known_sections = set(DEPLOYMENT_SECTIONS)
     extra = given - known_sections
@@ -236,21 +248,6 @@ def translate_layout(config: Mapping[str, Any], *, recipe: bool = False) -> dict
     return resolved
 
 
-def translate_override_key(key: str) -> str:
-    """The resolved spelling of the command-line override ``key``: ``recipe.samples.<path>`` and
-    ``recipe.jobs.<path>`` name the config of the recipe's stages, under ``pipeline``. Another key is unchanged."""
-    for name, stage in RECIPE_STAGE_KEYS.items():
-        prefix = f"recipe.{name}."
-        if key.startswith(prefix):
-            return f"pipeline.{stage}.config.{key.removeprefix(prefix)}"
-    return key
-
-
-def public_name(argument: ConfigArgument) -> str:
-    """The hyphenated public spelling a diagnostic or error uses for one declared field."""
-    return ".".join(argument.public_path or argument.path).replace("_", "-")
-
-
 def reject_null_settings(config: Mapping[str, Any], arguments: tuple[ConfigArgument, ...]) -> None:
     """Treat an explicit ``null`` as a value: only an optional declaration accepts it.
 
@@ -263,7 +260,7 @@ def reject_null_settings(config: Mapping[str, Any], arguments: tuple[ConfigArgum
             node = node.get(key) if isinstance(node, Mapping) else None
         explicit_null = isinstance(node, Mapping) and argument.path[-1] in node and node[argument.path[-1]] is None
         if explicit_null and not argument.nullable:
-            raise DeployConfigError(f"{public_name(argument)} does not accept null; omit the field to use its default")
+            raise DeployConfigError(f"{argument.public_name} does not accept null; omit the field to use its default")
 
 
 def translate_recipe_fields(config: dict[str, Any], arguments: tuple[ConfigArgument, ...]) -> dict[str, Any]:
@@ -334,11 +331,6 @@ def translate_references(config: dict[str, Any], arguments: tuple[ConfigArgument
 
 
 _EXECUTION_ROLES = ("training", "rollout", "evolution", "generator")
-
-
-def class_reference(declared: type) -> str:
-    """The ``package.module:ClassName`` of the class ``declared``."""
-    return f"{declared.__module__}:{declared.__qualname__}"
 
 
 def named_stages(pipeline: object, recipe_type: type[Recipe]) -> dict[str, Any]:
@@ -422,17 +414,6 @@ def name_recipe_classes(config: Mapping[str, Any]) -> dict[str, Any]:
     return named
 
 
-def selected_weight_training(
-    recipe_type: type[Recipe], config: Mapping[str, Any]
-) -> type[WeightTrainingRecipe] | None:
-    """The class a deployment of ``recipe_type`` trains weights with: itself, or a component it names."""
-    reef = config.get("reef", {})
-    if not isinstance(reef, Mapping):
-        return None
-    selected = weight_training_selection(recipe_type, reef)
-    return None if selected is None else selected[0]
-
-
 def _recipe_definition(config: Mapping[str, Any]) -> tuple[type[Recipe] | None, tuple[str, ...]]:
     reference = config_value(config, "reef", "recipe", expand=False)
     if isinstance(reference, str) and (":" in reference or reference == "recipe"):
@@ -483,7 +464,7 @@ def component_config_arguments(config: Mapping[str, Any]) -> tuple[ConfigArgumen
     )
     runtime = config.get("reef", {}).get("runtime", {})
     if isinstance(runtime, Mapping) and isinstance(runtime.get("type"), str):
-        factory = runtime_factory_for(runtime["type"])
+        factory = RuntimeFactory.named(runtime["type"])
         settings_type = factory.config_type()
         if settings_type is not None:
             arguments.extend(
@@ -542,7 +523,7 @@ def normalize_component_config(config: Mapping[str, Any], arguments: tuple[Confi
             raise ValueError("reef.runtime must be an object with a runtime type")
         runtime = dict(runtime)
         runtime["type"] = interpolate_config(normalized, runtime["type"])
-        factory = runtime_factory_for(runtime["type"])
+        factory = RuntimeFactory.named(runtime["type"])
         factory.parse_config(runtime, os.environ)
     execution = normalized.get("execution", {})
     if not isinstance(execution, Mapping) or set(execution) - set(_EXECUTION_ROLES):

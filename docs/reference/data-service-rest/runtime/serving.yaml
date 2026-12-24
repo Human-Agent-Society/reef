@@ -551,6 +551,9 @@ components:
         properties:
           selection: {$ref: ../messages.schema.json#/$defs/ServeArtifactRequest/properties/selection}
           component: {$ref: ../messages.schema.json#/$defs/ServeArtifactRequest/properties/component}
+          evaluation_id: {$ref: ../messages.schema.json#/$defs/ServeArtifactRequest/properties/evaluation_id}
+          serving_config: {$ref: ../messages.schema.json#/$defs/ServeArtifactRequest/properties/serving_config}
+          rollout_seed: {$ref: ../messages.schema.json#/$defs/ServeArtifactRequest/properties/rollout_seed}
           scenario: {$ref: common.yaml#/components/schemas/Identifier}
           serving_request_id: {$ref: common.yaml#/components/schemas/Identifier}
           ordering_key: {$ref: common.yaml#/components/schemas/Identifier}

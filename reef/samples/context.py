@@ -14,11 +14,11 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any
 
-from reef.core.job_data import SAMPLE_KINDS, SampleKind
-from reef.core.records_types import AgentRecord
-from reef.core.reports import Report
 from reef.core.trajectory.index import RecordLink
-from reef.observability import ExperimentLogger, NullExperimentLogger
+from reef.observability.base import ExperimentLogger, NullExperimentLogger
+from reef.protocol.records import AgentRecord
+from reef.protocol.reports import Report
+from reef.protocol.samples import SAMPLE_KINDS, SampleKind
 from reef.storage.data.tasks import TaskReads
 from reef.storage.scenario.samples import SampleListing
 
@@ -66,7 +66,7 @@ class RecordReader(ABC):
 class PipelineContext:
     """What the training pipeline and its stages read for one scenario: its report contract, logger, and mode.
     It holds no store: the stages read through ``task_reads``, ``sample_listing`` and ``records``, and control writes
-    the stores (``reef.control.trainers.pipeline.PipelineStores``).
+    the stores (``reef.control.trainers.pipeline_job_data.PipelineStores``).
 
     Values: ``training_mode`` is ``auto`` or ``manual``. ``job_parameters``
     maps a subset of the sample kinds to mappings that encode as JSON; the

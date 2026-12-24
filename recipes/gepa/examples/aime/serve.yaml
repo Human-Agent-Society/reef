@@ -1,30 +1,31 @@
-# The deployment the AIME driver boots: run.py loads this file and the recipe
-# file beside it, recipe.yaml, fills the recipe's
-# evolution.evaluation.tasks with the pinned validation split, builds the
-# recipe, and serves it from its own embedded Reef server. The Pi runs the
-# driver runs point at that service, so the problems it solves are recorded
-# traffic and the method reflects on the served tree's own transcripts.
-#
-# ${REEF_*} values interpolate from the environment through reef's config
-# loader; run.sh exports the defaults.
+# The deployment of the AIME example of GEPA's recipe directory: a pi harness on one served model. Run it from the
+# repository root; README.md in this directory gives the commands. All state stays under recipes/gepa/work/.
+reef:
+  host: 127.0.0.1
+  port: 8900
+  tokens: ["${REEF_TOKEN:?}"]
+  run-dir: recipes/gepa/work/stack
+  # Reef keeps each uploaded recipe directory here (reef recipe run uploads it).
+  recipe-sources:
+    module: reef.plugins.recipe_host:DirectorySources
+    config:
+      path: recipes/gepa/work/recipe-sources
+  # The Docker container of each round reaches Reef here. On Linux, change this and host: see README.md.
+  recipe-api-url: http://host.docker.internal:8900
 
 harness:
   adapter: pi
-  # The harness binary the evaluation tasks run headless, from the environment.
-  binary: ${REEF_PI_BINARY}
-  # The scenario's history (every candidate, run and decision) and its
-  # step records. A resumed run reads the history from here.
-  state_dir: ${REEF_WORK}/harness
-  models:
-    # GEPA's reflection model. The key stays out of this file and out of every
-    # published tree; only the named environment variable carries it.
-    reflection:
-      url: https://api.openai.com
-      model: gpt-5-2025-08-07
-      api_key_env: OPENAI_API_KEY
+  state_dir: recipes/gepa/work/harness
 
-execution:
-  evolution:
-    # auto selects uni for one worker, mp for multiple workers; ray is explicit.
-    backend: ${REEF_GEPA_EXECUTOR}
-    workers: ${REEF_GEPA_WORKERS}  # Default 128; override to fit host memory or Ray cluster capacity.
+evaluation:
+  # The tasks that run at once, each in a Docker container.
+  max-sandboxes: 8
+
+inference:
+  upstream-url: ${REEF_UPSTREAM_URL:?}
+  upstream-api-key: ${REEF_UPSTREAM_API_KEY}
+storage:
+  agent-record-dir: recipes/gepa/work/agent-record
+  artifact-repository: recipes/gepa/work/artifacts.git
+  artifact-work-dir: recipes/gepa/work/artifact-work
+  artifact-cache-dir: recipes/gepa/work/artifact-cache

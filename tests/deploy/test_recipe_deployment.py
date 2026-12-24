@@ -1,4 +1,4 @@
-"""Reef owns inference/training; recipes consume independently managed endpoints."""
+"""Reef starts the processes of inference and training; a recipe that a scenario mounts starts none."""
 
 import http.client
 import json
@@ -8,31 +8,27 @@ import sys
 from types import SimpleNamespace
 
 import pytest
+from tests.support.slime_builtin_recipe import SLIME_BUILTIN_RECIPE, SlimeBuiltinRecipe
 
-from reef.config.loading import DeployConfigError
 from reef.config.parsing import service_config_from_mapping
-from reef.deploy import orchestrator
+from reef.core.errors import DeployConfigError
+from reef.deploy import stack
 from reef.deploy.execution import validate_processes
 from reef.deploy.inference import INFERENCE_COMPONENT_PROCESS, command_line_config
-from reef.deploy.orchestrator import _Stack, resolve_deployment_config
-from reef.deploy.server.startup import DeploymentRecipes, deployment_objects
-
-OPENCLAW = "recipes.openclawrl.recipe:OpenClawRLRecipe"
+from reef.deploy.orchestrator import resolve_deployment_config
+from reef.deploy.server.startup_recipes import DeploymentRecipes, deployment_objects
+from reef.deploy.stack import _Stack
 
 
 def method_config():
     return {"training": {"backend": "slime", "options": {"micro-batch-size": 1}}}
 
 
-#: The recipe that a scenario mounts: OpenClaw-RL, whose process reward model is an external endpoint.
-OPENCLAW_RECIPE = {
-    "implementation": OPENCLAW,
+#: The recipe that a scenario mounts, with a setting of its samples class.
+MOUNTED_RECIPE = {
+    "implementation": SLIME_BUILTIN_RECIPE,
     "config": {},
-    "pipeline": {
-        "samples": {
-            "config": {"prm_url": "http://external:23001", "prm_tokenizer_path": "/models/judge"},
-        },
-    },
+    "pipeline": {"samples": {"config": {"realign_threshold": 2}}},
 }
 
 
@@ -58,9 +54,7 @@ def test_cli_cannot_reintroduce_process_configuration(tmp_path, flag, from_file)
         resolve_deployment_config(raw, {flag: "uni"}, tmp_path / "serve.yaml")
 
 
-def test_recipe_endpoint_launches_no_process(tmp_path):
-    from recipes.openclawrl.recipe import OpenClawRLRecipe
-
+def test_a_mounted_recipe_launches_no_process(tmp_path):
     config, _ = resolve_deployment_config(method_config(), None, tmp_path / "serve.yaml")
     component, http = validate_processes(config, "test")
     assert component["name"] == INFERENCE_COMPONENT_PROCESS
@@ -68,19 +62,15 @@ def test_recipe_endpoint_launches_no_process(tmp_path):
     assert not component.get("depends_on")
     assert component["executor"] == http["executor"] == "uni"
     assert http["depends_on"] == [component["name"]]
-    recipe = DeploymentRecipes(service_config_from_mapping(config), {}).load(OPENCLAW_RECIPE)
-    assert isinstance(recipe, OpenClawRLRecipe)
-    # The samples stage of the recipe reads the endpoint.
-    assert recipe.stages().samples.config == {
-        "prm_url": "http://external:23001",
-        "prm_tokenizer_path": "/models/judge",
-    }
+    recipe = DeploymentRecipes(service_config_from_mapping(config), {}).load(MOUNTED_RECIPE)
+    assert isinstance(recipe, SlimeBuiltinRecipe)
+    assert recipe.stages().samples.config == {"realign_threshold": 2}
 
 
 @pytest.mark.parametrize("field", ["prm", "user-simulator"])
 def test_recipe_rejects_model_service_launch_options(tmp_path, field):
     config, _ = resolve_deployment_config(method_config(), None, tmp_path / "serve.yaml")
-    recipe = {**OPENCLAW_RECIPE, "config": {field: {"model-path": "/models/auxiliary"}}}
+    recipe = {**MOUNTED_RECIPE, "config": {field: {"model-path": "/models/auxiliary"}}}
     with pytest.raises(DeployConfigError, match="unknown"):
         DeploymentRecipes(service_config_from_mapping(config), {}).load(recipe)
 
@@ -99,7 +89,7 @@ def test_reef_shutdown_and_startup_failure_leave_external_prm_running(tmp_path, 
     monkeypatch.delenv("RAY_ADDRESS", raising=False)
     closed = []
     monkeypatch.setattr(
-        orchestrator,
+        stack,
         "acquire_ray_runtime",
         lambda address: SimpleNamespace(address="127.0.0.1:6379", close=lambda: closed.append(True)),
     )

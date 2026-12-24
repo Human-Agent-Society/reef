@@ -15,19 +15,12 @@ from typing import Any, NamedTuple
 from sqlalchemy import BigInteger, Column, Index, MetaData, String, Table, Text, select, update
 from sqlalchemy.engine import Connection, RowMapping
 
-from reef.core.errors import ReefError
+from reef.core.trajectory.atif_calls import AtifCall, CallShape, atif_entries, atif_reply, call_shape
 from reef.core.trajectory.index import CallKey, ParentCandidate, best_parent
-from reef.core.trajectory.payloads import (
-    AtifCall,
-    CallShape,
-    atif_agent,
-    atif_entries,
-    atif_reply,
-    call_shape,
-    canonical_json,
-)
+from reef.core.trajectory.payloads import atif_agent
+from reef.protocol.base import ReefError, canonical_json
 from reef.storage.data.segments import SegmentLine, SegmentPartition
-from reef.storage.sql.tables import ScopedTable, batches
+from reef.storage.sql.tables import ScopedTable, batches, item_row_batches
 
 #: The columns that place a row's content in a segment, NULL for content in the row itself.
 SEGMENT_COLUMNS = ("segment_id", "segment_offset", "segment_length")
@@ -153,7 +146,7 @@ class TrajectoryNodes:
     ``scenario``, ``agent_record_id``, ``entry_count``, ``list_sha256``, ``reply_count``, ``reply_sha256``,
     ``entries_json``, ``shape_json``, ``call_json``, ``body_bytes`` and ``record_count``. Each row of the scope is
     the node of one record whose payload has a message list, keyed by the record's sequence, which no later record
-    reuses. The node holds the record's ATIF call (``reef.core.trajectory.payloads.atif_call``):
+    reuses. The node holds the record's ATIF call (``reef.core.trajectory.atif_calls.atif_call``):
 
     * ``parent_sequence`` is ``NULL`` or a node of the scope with the same ``scenario`` and the same trajectory
       hash, a smaller sequence and an ``entry_count`` at most this node's. The entries of a node are the entries of
@@ -217,26 +210,28 @@ class TrajectoryNodes:
         table = self.nodes.table
         candidates: dict[tuple[str, str], list[ParentCandidate]] = {}
         hashes = sorted({prefix for node in new_nodes for prefix in node.key.prefix_sha256})
-        for batch in batches(hashes):
-            rows = connection.execute(
-                select(
-                    table.c.scenario,
-                    table.c.list_sha256,
-                    table.c.node_sequence,
-                    table.c.entry_count,
-                    table.c.reply_count,
-                    table.c.reply_sha256,
-                    table.c.agent_record_id,
-                ).where(
-                    self.nodes.condition(),
-                    table.c.scenario.in_({node.scenario for node in new_nodes}),
-                    table.c.list_sha256.in_(batch),
+        scenarios = sorted({node.scenario for node in new_nodes})
+        for scenario_batch in batches(scenarios):
+            for batch in batches(hashes):
+                rows = connection.execute(
+                    select(
+                        table.c.scenario,
+                        table.c.list_sha256,
+                        table.c.node_sequence,
+                        table.c.entry_count,
+                        table.c.reply_count,
+                        table.c.reply_sha256,
+                        table.c.agent_record_id,
+                    ).where(
+                        self.nodes.condition(),
+                        table.c.scenario.in_(scenario_batch),
+                        table.c.list_sha256.in_(batch),
+                    )
                 )
-            )
-            for scenario, list_sha256, sequence, count, reply_count, reply, record_id in rows:
-                candidates.setdefault((scenario, list_sha256), []).append(
-                    ParentCandidate(int(sequence), int(count), int(reply_count), reply, record_id)
-                )
+                for scenario, list_sha256, sequence, count, reply_count, reply, record_id in rows:
+                    candidates.setdefault((scenario, list_sha256), []).append(
+                        ParentCandidate(int(sequence), int(count), int(reply_count), reply, record_id)
+                    )
         return candidates
 
     def append_many(
@@ -313,18 +308,20 @@ class TrajectoryNodes:
                     node.agent_record_id,
                 )
             )
-        connection.execute(table.insert().values(values))
+        for chunk in item_row_batches(values):
+            connection.execute(table.insert().values(chunk))
         # A parent that is new in this call gets its children here too. Most parents have one child, so this is
         # usually one statement.
         by_count: dict[int, list[int]] = {}
         for sequence, count in children.items():
             by_count.setdefault(count, []).append(sequence)
         for count, sequences in by_count.items():
-            connection.execute(
-                update(table)
-                .where(self.nodes.condition(), table.c.node_sequence.in_(sequences))
-                .values(record_count=table.c.record_count + count)
-            )
+            for batch in batches(sequences):
+                connection.execute(
+                    update(table)
+                    .where(self.nodes.condition(), table.c.node_sequence.in_(batch))
+                    .values(record_count=table.c.record_count + count)
+                )
 
     def paths(self, connection: Connection, node_sequences: Iterable[int], *columns: str) -> list[RowMapping]:
         """The nodes on the paths from ``node_sequences`` to their roots, each once, with ``node_sequence``,

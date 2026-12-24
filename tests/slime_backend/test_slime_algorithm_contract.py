@@ -36,12 +36,6 @@ class _Group:
         return self.result
 
 
-class _Teacher:
-    def score(self, tokens, response_lengths):
-        del tokens, response_lengths
-        return [[-0.5, -0.6]]
-
-
 def _resolve(value):
     return value
 
@@ -139,6 +133,7 @@ def test_a_built_in_family_resolves_by_its_name() -> None:
         "sao",
         "sdft",
         "opd",
+        "opsd",
         "sdpo",
         "tttd",
         "openclawrl",
@@ -184,7 +179,7 @@ def test_an_unknown_family_lists_the_built_in_names() -> None:
         UnknownLossFamilyError,
         match=(
             r"unsupported Slime loss family 'missing': the built-in ones are importance_sampling, opd, openclawrl, "
-            r"sao, sdft, sdpo, sft, slime, tttd; or name a 'package\.module:SPEC' class"
+            r"opsd, sao, sdft, sdpo, sft, slime, tttd; or name a 'package\.module:SPEC' class"
         ),
     ):
         resolve_loss_family("missing")
@@ -192,7 +187,7 @@ def test_an_unknown_family_lists_the_built_in_names() -> None:
 
 @pytest.mark.unit
 def test_sft_spec_refuses_advantages_instead_of_silently_dropping_them() -> None:
-    from reef.train.slime_backend.data_builder import to_slime_rollout_data
+    from reef.train.slime_backend.preparation import to_slime_rollout_data
 
     sample = ["a", [10, 11, 12], [1, 1], [], 0.5]
     payload = {
@@ -205,9 +200,7 @@ def test_sft_spec_refuses_advantages_instead_of_silently_dropping_them() -> None
 
     # A reward-weighted-SFT author must hear that sft trains unweighted and
     # where the weighted objective lives, not train silently unweighted.
-    with pytest.raises(ValueError, match="sft ignores advantages"):
-        to_slime_rollout_data(payload, resolve_loss_family("sft"))
-    with pytest.raises(ValueError, match="use a loss family that reads advantages"):
+    with pytest.raises(ValueError, match=r"(?s)sft ignores advantages.*use a loss family that reads advantages"):
         to_slime_rollout_data(payload, resolve_loss_family("sft"))
 
     del payload["advantages"]
@@ -281,9 +274,17 @@ def test_openclawrl_knobs_travel_from_argv_onto_args() -> None:
     # An argv naming none of the options stamps the paper defaults rather than leaving args bare.
     defaults = SimpleNamespace()
     topk.apply_driver_options(defaults, None)
-    assert defaults.openclawrl_w_rl == 1.0
-    assert defaults.openclawrl_hint_selection == "sequence_optimal"
-    assert defaults.openclawrl_topk == 4
+    assert vars(defaults) == {
+        "loss_family": "openclawrl",
+        "openclawrl_w_rl": 1.0,
+        "openclawrl_w_opd": 1.0,
+        "openclawrl_adv_diff_clip": 1.0,
+        "openclawrl_hint_selection": "sequence_optimal",
+        "openclawrl_subset_mode": "student",
+        "openclawrl_topk": 4,
+    }
+    # A weight of zero or less and a negative clip are valid settings.
+    OpenclawrlSettings(w_rl=0.0, w_opd=-0.5, adv_diff_clip=-1.0)
 
     # The driver forwards the parsed Settings into bind on every real boot.
     assert topk.bind(settings) is topk
@@ -330,22 +331,6 @@ def test_openclawrl_settings_validate_on_the_cli_path_too() -> None:
         topk.parse_driver_options(["--openclawrl-w-rl=nan"])
     with pytest.raises(ValueError, match="adv_diff_clip"):
         topk.parse_driver_options(["--openclawrl-adv-diff-clip=inf"])
-
-
-@pytest.mark.unit
-def test_openclawrl_keeps_valid_configurations() -> None:
-    from reef.train.slime_backend.objectives.openclawrl.algorithm import OpenclawrlSettings
-
-    assert OpenclawrlSettings() == OpenclawrlSettings(
-        w_rl=1.0,
-        w_opd=1.0,
-        adv_diff_clip=1.0,
-        hint_selection="sequence_optimal",
-        subset_mode="student",
-        topk=4,
-    )
-    disabled = OpenclawrlSettings(w_rl=0.0, w_opd=-0.5, adv_diff_clip=-1.0)
-    assert disabled.adv_diff_clip == -1.0
 
 
 @pytest.mark.unit
@@ -432,7 +417,7 @@ def test_sao_config_freezes_critic_attention_only_for_moe() -> None:
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _ADAPTERS_ROOT = _REPO_ROOT / "reef" / "train" / "slime_backend" / "reef_adapters"
-_BUNDLED_FAMILIES = ("opd", "openclawrl", "sao", "sdft", "sdpo", "tttd")
+_BUNDLED_FAMILIES = ("opd", "openclawrl", "opsd", "sao", "sdft", "sdpo", "tttd")
 #: Argument of a worker function -> required function name for package <pkg>.
 _OBJECTIVE_ENTRY_NAMES = {
     "custom_loss_function_path": "{pkg}_loss",
@@ -451,6 +436,7 @@ _EXPECTED_OBJECTIVE_CHANNELS = {
             "reef_actor_pre_train_hook_path",
         }
     ),
+    "opsd": frozenset({"custom_loss_function_path", "reef_actor_pre_train_hook_path"}),
     "sao": frozenset({"custom_advantage_function_path", "custom_pg_loss_function_path"}),
     "sdft": frozenset({"custom_loss_function_path", "reef_actor_pre_train_hook_path"}),
     "sdpo": frozenset({"custom_loss_function_path", "reef_actor_pre_train_hook_path"}),

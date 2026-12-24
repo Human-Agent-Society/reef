@@ -16,7 +16,7 @@ processes on several hosts, SQLite for processes on one host. The services are:
   import (``reef.control.operations.harness_imports``). It needs no control lease.
 
 A service that only takes work from a queue answers ``/healthz`` alone. ``reef serve`` without ``--service`` runs
-all of them in one process, on the same interfaces. ``reef.data.contracts`` describes each service and each work
+all of them in one process, on the same interfaces. ``reef.deploy.server.service_contracts`` describes each service and each work
 queue between them.
 """
 
@@ -24,19 +24,21 @@ from __future__ import annotations
 
 import asyncio
 import os
+import threading
 from abc import ABC, abstractmethod
-from collections.abc import Mapping
-from contextlib import suppress
+from collections.abc import AsyncIterator, Mapping
+from contextlib import ExitStack, suppress
 from dataclasses import replace
 from pathlib import Path
 
 from aiohttp import web
 
+from reef.artifact.backend import ArtifactBackend
 from reef.config.settings import ServiceSettings
-from reef.control.api.app import create_harness_app
+from reef.control.api.app import create_harness_app, own_dispatcher
 from reef.control.scenario.live_objects import ServedEndpoint, close_runtimes, deployment_checks, harness_adapter
 from reef.control.workers.serving import ServingWorker
-from reef.core.http.auth import evaluation_token_for
+from reef.core.http.auth import RequestAuthorizer, evaluation_token_for
 from reef.core.http.web import service_application
 from reef.data.app import create_data_app
 from reef.data.transport import configure_queue_transport, data_queue_settings
@@ -46,22 +48,26 @@ from reef.deploy.server.startup import (
     build_data_store,
     build_dispatcher,
     build_task_files,
-    composes_components,
     default_served_url,
-    deployment_adapter,
-    deployment_objects,
-    harness_components,
     open_scenario_storage,
     open_service_coordination,
 )
-from reef.execution.workers import SERVICE_NAMES
+from reef.deploy.server.startup_recipes import (
+    composes_components,
+    deployment_adapter,
+    deployment_objects,
+    harness_components,
+)
+from reef.execution.workers import SERVICE_NAMES, ServiceWorkers
+from reef.inference.api.app import add_inference_routes, deployment_replica
 from reef.inference.api.routed import ReplicaRecords, add_replica_routing
-from reef.inference.api.service import ServedModelsCache, add_inference_routes, deployment_replica
-from reef.observability import build_record_observer
+from reef.inference.api.served_models import ServedModelsCache
+from reef.inference.api.service import KnownScenarios, RegisteredScenarios
+from reef.inference.named_models import NamedModels
+from reef.observability.factory import build_record_observer
 from reef.storage.coordination.store import Coordination, instance_id
 from reef.storage.data.store import DataStore
 from reef.storage.data.tasks import TaskFileStore
-from reef.storage.scenario.observer import ObservedScenarioStorage
 from reef.train.service.worker import TrainingCheckWorker, TrainingJobWorker
 
 
@@ -73,14 +79,49 @@ class ServiceApp(ABC):
     """
 
     @abstractmethod
-    def build(self, settings: ServiceSettings, environ: Mapping[str, str]) -> web.Application: ...
+    def build(
+        self,
+        settings: ServiceSettings,
+        environ: Mapping[str, str],
+        *,
+        authorizer: RequestAuthorizer | None = None,
+    ) -> web.Application: ...
 
 
 class ControlApp(ServiceApp):
     """Control: the Reef HTTP API except the model routes and the data routes."""
 
-    def build(self, settings: ServiceSettings, environ: Mapping[str, str]) -> web.Application:
-        return build_app(settings, environ=environ, components=frozenset({"control"}))
+    def build(
+        self,
+        settings: ServiceSettings,
+        environ: Mapping[str, str],
+        *,
+        authorizer: RequestAuthorizer | None = None,
+    ) -> web.Application:
+        return build_app(settings, environ=environ, components=frozenset({"control"}), authorizer=authorizer)
+
+
+class LazyRegisteredScenarios(KnownScenarios):
+    """Registered scenarios backed by an ``ArtifactBackend`` initialized on the first lookup.
+
+    Values: ``settings`` configures the deployment's artifact backend. ``lock`` guards lazy initialization of
+    ``backend``, which starts as None and holds the opened ``ArtifactBackend`` after the first ``has`` call.
+
+    Purpose: standalone ``InferenceApp`` replicas that do not run a ``ServingWorker`` pass it to
+    ``deployment_replica`` so HTTP startup does not require initializing the artifact backend up front.
+    """
+
+    def __init__(self, settings: ServiceSettings) -> None:
+        self.settings = settings
+        self.lock = threading.Lock()
+        self.backend: ArtifactBackend | None = None
+
+    def has(self, scenario: str) -> bool:
+        with self.lock:
+            if self.backend is None:
+                self.backend = build_artifact_backend(self.settings)
+            backend = self.backend
+        return backend.has_registration(scenario, fresh=True)
 
 
 class InferenceApp(ServiceApp):
@@ -89,38 +130,60 @@ class InferenceApp(ServiceApp):
     It runs no training job, so it builds no training component: it reads the backend's facts
     (``deployment_objects``)."""
 
-    def build(self, settings: ServiceSettings, environ: Mapping[str, str]) -> web.Application:
+    def build(
+        self,
+        settings: ServiceSettings,
+        environ: Mapping[str, str],
+        *,
+        authorizer: RequestAuthorizer | None = None,
+    ) -> web.Application:
         live = deployment_objects(settings, environ, runs_training=False)
         runtime = live.runtime
-        coordination = open_service_coordination(settings)
+        resources = ExitStack()
+        resources.callback(close_runtimes, live.job_components(), live.runtime_lifecycle)
         try:
+            coordination = open_service_coordination(settings)
+            resources.callback(coordination.close)
             configure_queue_transport(coordination, environ, components=frozenset({"inference"}))
-            backends = build_artifact_backend(settings) if runtime is not None and runtime.serves_requests else None
+            scenarios: KnownScenarios
+            if runtime is not None and runtime.serves_requests:
+                backends = build_artifact_backend(settings)
+                scenarios = RegisteredScenarios(backends)
+            else:
+                backends = None
+                scenarios = LazyRegisteredScenarios(settings)
             # Records that this service appends are record items (RFC #1219), traced as the records that control
             # appends are.
-            storage, data_store = open_scenario_storage(settings)
             record_observer = build_record_observer(settings.tracing_config, environ=environ)
-            if record_observer is not None:
-                storage = ObservedScenarioStorage(storage, record_observer)
-        except BaseException:
-            coordination.close()
-            close_runtimes(live.job_components(), runtime)
-            raise
-        app = service_application(settings.tokens, evaluation_tokens=evaluation_token_for(settings.tokens))
-        add_inference_routes(
-            app,
-            deployment_replica(
-                coordination.served_models,
-                storage,
-                runtime,
-                upstream_api_key=settings.upstream_api_key,
-                inference_timeout_s=settings.inference_timeout_s,
-                for_codex=deployment_adapter(settings) == "codex",
-                connection_limit=settings.inference_connection_limit,
-            ),
-        )
-        if settings.routing_manifest is not None:
-            try:
+            storage, data_store = open_scenario_storage(
+                settings, () if record_observer is None else (record_observer,)
+            )
+            # Data shares the task file store with scenario storage and must close first. The storage closes the
+            # record observer with itself.
+            resources.callback(storage.close)
+            resources.callback(data_store.close)
+            app = service_application(
+                settings.tokens,
+                evaluation_tokens=evaluation_token_for(settings.tokens),
+                authorizer=authorizer,
+            )
+            add_inference_routes(
+                app,
+                deployment_replica(
+                    coordination,
+                    storage,
+                    runtime,
+                    upstream_api_key=settings.upstream_api_key,
+                    inference_timeout_s=settings.inference_timeout_s,
+                    for_codex=deployment_adapter(settings) == "codex",
+                    connection_limit=settings.inference_connection_limit,
+                    scenarios=scenarios,
+                    named_models=NamedModels.from_config(
+                        settings.inference_models, environ, is_routed=settings.routing_manifest is not None
+                    ),
+                ),
+            )
+            if settings.routing_manifest is not None:
                 if live.training_facts is not None or live.harness_facts is not None:
                     raise ValueError(
                         "routing requires a deployment that trains nothing: no training.backend and no harness section"
@@ -128,45 +191,43 @@ class InferenceApp(ServiceApp):
                 add_replica_routing(
                     app,
                     settings,
-                    ReplicaRecords(ServedModelsCache(coordination.served_models), storage),
+                    ReplicaRecords(ServedModelsCache(coordination.served_models), storage, scenarios),
                     for_codex=harness_adapter(live) == "codex",
                     environ=environ,
                 )
-            except BaseException:
-                data_store.close()
-                storage.close()
-                coordination.close()
-                close_runtimes(live.job_components(), runtime)
-                raise
+            if runtime is not None and runtime.serves_requests and backends is not None:
+                worker = ServingWorker(
+                    live,
+                    backends,
+                    coordination,
+                    worker_id=instance_id("inference-startup"),
+                    local_artifact_dir=Path(settings.artifact_cache_dir) / "staged",
+                )
+                worker.start()
+                resources.callback(worker.stop)
+        except BaseException:
+            with suppress(Exception):
+                resources.close()
+            raise
 
-        worker = None
-        if backends is not None:
-            worker = ServingWorker(
-                live,
-                backends,
-                coordination,
-                worker_id=instance_id("inference-startup"),
-                local_artifact_dir=Path(settings.artifact_cache_dir) / "staged",
-            )
-            worker.start()
+        async def inference_lifetime(app: web.Application) -> AsyncIterator[None]:
+            yield
+            await asyncio.to_thread(resources.close)
 
-        async def close_inference(app: web.Application) -> None:
-            if worker is not None:
-                await asyncio.to_thread(worker.stop)
-            # The data store shares the storage's task file store, so it closes first.
-            data_store.close()
-            storage.close()
-            coordination.close()
-            close_runtimes(live.job_components(), runtime)
-
-        app.on_cleanup.append(close_inference)
+        app.cleanup_ctx.insert(0, inference_lifetime)
         return app
 
 
 class DataServer(ServiceApp):
     """Open the data dispatcher and give it to the Data Service application."""
 
-    def build(self, settings: ServiceSettings, environ: Mapping[str, str]) -> web.Application:
+    def build(
+        self,
+        settings: ServiceSettings,
+        environ: Mapping[str, str],
+        *,
+        authorizer: RequestAuthorizer | None = None,
+    ) -> web.Application:
         internal_api = data_queue_settings(environ, public_tokens=settings.tokens)
         dispatcher = build_dispatcher(settings, environ=environ, components=frozenset({"data"}))
         try:
@@ -176,9 +237,11 @@ class DataServer(ServiceApp):
                 internal_api=internal_api,
                 console_origins=settings.console_origins,
                 max_task_archive_bytes=settings.max_task_archive_bytes,
+                authorizer=authorizer,
             )
         except BaseException:
-            dispatcher.close()
+            with suppress(Exception):
+                dispatcher.close()
             raise
 
 
@@ -186,17 +249,28 @@ class HarnessApp(ServiceApp):
     """The harness service: a dispatcher that loads each scenario on demand, without activating it, and serves the
     routes that a harness client calls."""
 
-    def build(self, settings: ServiceSettings, environ: Mapping[str, str]) -> web.Application:
+    def build(
+        self,
+        settings: ServiceSettings,
+        environ: Mapping[str, str],
+        *,
+        authorizer: RequestAuthorizer | None = None,
+    ) -> web.Application:
         dispatcher = build_dispatcher(settings, environ=environ, components=frozenset({"harness"}))
-        if harness_adapter(dispatcher.live) is None:
-            dispatcher.close()
-            raise ValueError("the deployment has no harness section, so it has no harness service")
-        return create_harness_app(
-            dispatcher,
-            tokens=settings.tokens,
-            console_origins=settings.console_origins,
-            inference_url=settings.harness_inference_url,
-        )
+        try:
+            if harness_adapter(dispatcher.live) is None:
+                raise ValueError("the deployment has no harness section, so it has no harness service")
+            return create_harness_app(
+                dispatcher,
+                tokens=settings.tokens,
+                console_origins=settings.console_origins,
+                inference_url=settings.harness_inference_url,
+                authorizer=authorizer,
+            )
+        except BaseException:
+            with suppress(Exception):
+                dispatcher.close()
+            raise
 
 
 class TrainingApp(ServiceApp):
@@ -212,7 +286,13 @@ class TrainingApp(ServiceApp):
     (``reef.train.service.worker.resolved_job``).
     """
 
-    def build(self, settings: ServiceSettings, environ: Mapping[str, str]) -> web.Application:
+    def build(
+        self,
+        settings: ServiceSettings,
+        environ: Mapping[str, str],
+        *,
+        authorizer: RequestAuthorizer | None = None,
+    ) -> web.Application:
         live = deployment_objects(settings, environ, runs_training=True)
         if composes_components(settings):
             live = replace(
@@ -221,12 +301,11 @@ class TrainingApp(ServiceApp):
                     url=settings.served_url or default_served_url(settings.host, settings.port), token=None
                 ),
             )
-        runtime = live.runtime
         try:
             # The harness training component reads the served endpoint, so it is built after ``live`` has it.
             live = harness_components(live, settings, environ, runs_training=True)
         except BaseException:
-            close_runtimes(live.job_components(), runtime)
+            close_runtimes(live.job_components(), live.runtime_lifecycle)
             raise
         components = live.job_components()
         coordination: Coordination | None = None
@@ -251,7 +330,7 @@ class TrainingApp(ServiceApp):
                     # A failed stop can precede component.close, for example when its thread never started.
                     unclosed_components.append(worker.component)
             try:
-                errors.extend(close_runtimes(unclosed_components, runtime))
+                errors.extend(close_runtimes(unclosed_components, live.runtime_lifecycle))
             except BaseException as exc:
                 errors.append(exc)
             # The data store does not own the task file store, so the task files close after it.
@@ -283,7 +362,7 @@ class TrainingApp(ServiceApp):
                     data_store,
                     backends,
                     checks=deployment_checks(live),
-                    worker_id=instance_id(f"training-{component.name}"),
+                    worker_id=instance_id(f"training-{component.facts.name}"),
                     local_artifact_dir=local_artifact_dir,
                     slots=settings.training_max_jobs,
                 )
@@ -295,7 +374,7 @@ class TrainingApp(ServiceApp):
                     coordination.work_queue,
                     data_store,
                     backends,
-                    worker_id=instance_id(f"training-check-{component.name}"),
+                    worker_id=instance_id(f"training-check-{component.facts.name}"),
                     local_artifact_dir=local_artifact_dir,
                 )
                 for component in components
@@ -303,16 +382,17 @@ class TrainingApp(ServiceApp):
             # The job worker starts the component's jobs first (``TrainingComponent.start_jobs``).
             for worker in (*workers, *check_workers):
                 worker.start()
-            app = service_application(settings.tokens)
+            app = service_application(settings.tokens, authorizer=authorizer)
         except BaseException:
             with suppress(Exception):
                 close_training()
             raise
 
-        async def cleanup(app: web.Application) -> None:
+        async def training_lifetime(app: web.Application) -> AsyncIterator[None]:
+            yield
             await asyncio.to_thread(close_training)
 
-        app.on_cleanup.append(cleanup)
+        app.cleanup_ctx.insert(0, training_lifetime)
         return app
 
 
@@ -327,20 +407,30 @@ class QueueServiceApp(ServiceApp):
     def __init__(self, name: str) -> None:
         self.name = name
 
-    def build(self, settings: ServiceSettings, environ: Mapping[str, str]) -> web.Application:
+    def build(
+        self,
+        settings: ServiceSettings,
+        environ: Mapping[str, str],
+        *,
+        authorizer: RequestAuthorizer | None = None,
+    ) -> web.Application:
+        workers_ref: list[ServiceWorkers] = []
+
+        def health_check() -> dict[str, object]:
+            if not workers_ref:
+                return {"ok": True, "workers": []}
+            return workers_ref[0].health()
+
+        app = service_application(settings.tokens, health_check=health_check, authorizer=authorizer)
         dispatcher = build_dispatcher(settings, environ=environ, components=frozenset({self.name}))
-        app = service_application(settings.tokens)
+        workers_ref.append(dispatcher.workers)
 
         async def stop_taking_work(app: web.Application) -> None:
             # Shutdown hooks run right after the signal and before the HTTP drain, so a stop deadline starts here.
             dispatcher.workers.begin_stop()
 
-        async def close_dispatcher(app: web.Application) -> None:
-            # The workers can take long to stop, so the event loop does not wait on them.
-            await asyncio.to_thread(dispatcher.close)
-
         app.on_shutdown.append(stop_taking_work)
-        app.on_cleanup.append(close_dispatcher)
+        own_dispatcher(app, dispatcher)
         return app
 
 
@@ -361,11 +451,12 @@ def build_service_app(
     settings: ServiceSettings,
     *,
     environ: Mapping[str, str] | None = None,
+    authorizer: RequestAuthorizer | None = None,
 ) -> web.Application:
     """The app of the service ``service`` (one of ``SERVICE_NAMES``), which owns what it opens.
 
     Every service of a deployment reads the same settings. With ``external`` routing only ``inference`` routes; the
-    other services ignore the manifest.
+    other services ignore the manifest. ``authorizer`` replaces the default bearer-token authorizer when given.
 
     Raise ``ValueError`` for an unknown service or a managed routing manifest, which requires the orchestrator.
     """
@@ -376,7 +467,7 @@ def build_service_app(
         raise ValueError("managed routing requires reef serve without --service")
     if service != "inference":
         settings = replace(settings, routing_manifest=None)
-    return builder.build(settings, os.environ if environ is None else environ)
+    return builder.build(settings, os.environ if environ is None else environ, authorizer=authorizer)
 
 
 __all__ = ["SERVICE_APPS", "ServiceApp", "build_service_app"]

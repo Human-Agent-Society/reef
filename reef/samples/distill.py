@@ -3,16 +3,14 @@
 The distillation algorithms make a teacher score the student's own reply. What the teacher reads beyond the student's
 request is the samples class's policy (:meth:`DistillSamples.teacher_request`: a demonstration, environment feedback,
 nothing). A sample is the student's call as an ATIF trajectory with the teacher's request in its metadata
-(``reef.core.trajectory.rendering.TeacherRequest``); the training component renders both with the model's chat template:
-the teacher sequence is the teacher's request followed by the student's reply tokens verbatim. When the teacher
-context comes from other samples of the same job data, as a correct sibling's reply does
-(``reef.train.jobs.grid``), the jobs class writes the request in ``make_job_data``.
+(``reef.core.trajectory.rendering.TeacherRequest``); the teacher reads its request followed by the
+student's reply tokens verbatim. When the teacher reads the student's own sequence, the training component can
+use the token IDs recorded at inference. When the teacher context comes from other records of the same job, as a
+correct sibling's reply does in SDPO, a recipe's round script writes the request with each record of its set
+(``register_set``).
 
-Two samples classes of this module make one sample of each report:
-
-- ``DemonstrationSamples``: the teacher reads the student's request with the report's demonstration added. The
-  ``sdft`` algorithm trains its samples.
-- ``StudentSequenceSamples``: the teacher reads the student's own sequence. The ``opd`` algorithm trains its samples.
+``DemonstrationSamples`` makes one sample of each report: its teacher reads the student's request with the report's
+demonstration added, and the ``sdft`` algorithm trains the samples.
 """
 
 from __future__ import annotations
@@ -21,17 +19,17 @@ from dataclasses import dataclass
 from typing import Any, ClassVar
 
 from reef.core.config import config_option
-from reef.core.job_data import TrajectorySample
-from reef.core.reports import TeacherContextReport
-from reef.core.trajectory.atif import atif_messages, make_trajectory
+from reef.core.reports.teacher_context import TeacherContextReport
+from reef.core.trajectory.atif import atif_messages
 from reef.core.trajectory.rendering import (
     TeacherRequest,
     flatten_content,
     normalize_messages_for_template,
     trajectory_tools,
 )
-from reef.samples.assembly import SampleAssembly, SampleAssemblySettings
-from reef.samples.reports import ReportContext, ReportSamples
+from reef.protocol.samples import TrajectorySample
+from reef.samples.recorded import SampleAssembly, SampleAssemblySettings, last_call_sample
+from reef.samples.reports import ReportContext, ReportSamples, SkippedReport
 
 
 @dataclass(frozen=True)
@@ -59,7 +57,8 @@ class StudentCall:
     """The student's call of a distillation sample, as chat messages that a chat template takes.
 
     Values: ``messages`` is the request of the call, normalized for a chat template
-    (``normalize_messages_for_template``); ``tools`` its tools, or None; ``reply`` the text of its reply.
+    (``normalize_messages_for_template``); ``tools`` its tools, or None; ``reply`` the text of its reply; ``reply_message`` the reply as an assistant message
+    normalized for a chat template, with its reasoning and tool calls.
     Purpose: ``student_call`` makes it from the sample's ATIF trajectory; a recipe composes the teacher's request
     from it.
     """
@@ -67,6 +66,7 @@ class StudentCall:
     messages: list[dict[str, Any]]
     tools: list[dict[str, Any]] | None
     reply: str
+    reply_message: dict[str, Any]
 
 
 def student_call(sample: TrajectorySample) -> StudentCall:
@@ -78,21 +78,19 @@ def student_call(sample: TrajectorySample) -> StudentCall:
     if not conversation or conversation[-1]["role"] != "assistant":
         raise ValueError("a distillation sample ends with the student's reply")
     return StudentCall(
-        conversation[:-1], trajectory_tools(sample.trajectory), flatten_content(conversation[-1].get("content"))
+        conversation[:-1],
+        trajectory_tools(sample.trajectory),
+        flatten_content(conversation[-1].get("content")),
+        conversation[-1],
     )
 
 
-def student_sample(assembly: SampleAssembly, context: ReportContext, score: float) -> TrajectorySample:
+def student_sample(assembly: SampleAssembly, context: ReportContext, score: float) -> TrajectorySample | SkippedReport:
     """The student's sample: the last call of the report's one trajectory, with ``score`` and the report's metadata.
-
-    ``ValueError``: the report references more than one trajectory.
-    """
-    if len(context.ends) != 1:
-        raise ValueError(
-            f"a teacher sequence covers one recorded request per report; report "
-            f"{context.report.agent_record_id} references {len(context.ends)}"
-        )
-    return assembly.with_report(make_trajectory(context.ends, score), context)
+    ``SkippedReport`` when a teacher cannot score it: the report references several trajectories, or the call has no
+    reply (``last_call_sample``)."""
+    sample = last_call_sample(context, score)
+    return sample if isinstance(sample, SkippedReport) else assembly.with_report(sample, context)
 
 
 class DistillSamples(ReportSamples):
@@ -137,12 +135,14 @@ class DistillSamples(ReportSamples):
         """
         return messages, tools
 
-    def make_sample(self, context: ReportContext) -> TrajectorySample:
+    def make_sample(self, context: ReportContext) -> TrajectorySample | SkippedReport:
         parsed = context.parsed_report
         if not isinstance(parsed, TeacherContextReport):
             raise ValueError(f"{type(self).__name__} requires the TeacherContextReport schema")
         # The teacher's distribution is the signal; a reported score is metadata only.
         sample = student_sample(self.assembly, context, 0.0 if context.score is None else context.score)
+        if isinstance(sample, SkippedReport):
+            return sample
         call = student_call(sample)
         messages, tools = self.teacher_request(call.messages, call.tools, call.reply, parsed.teacher_context)
         teacher = TeacherRequest(messages, tools, max_tokens=self.max_teacher_tokens)
@@ -183,22 +183,27 @@ class DemonstrationSamples(DistillSamples):
     Values: the fields of ``DistillSamples``; ``settings`` is a ``DemonstrationSettings``.
     Purpose: a recipe file names it in ``pipeline.samples``, for the ``sdft`` algorithm. ``make_sample`` returns the
     student's call as a trajectory sample whose metadata holds the teacher's request (``TeacherRequest``): the
-    student's request with the report's ``teacher_context`` in the ``context_template`` block. It raises
-    ``ValueError`` for a report that is no ``TeacherContextReport``, for one that references more than one call, and
-    for a call without a reply. Each report trains by itself and owns its inference records.
+    student's request with the report's ``teacher_context`` in the ``context_template`` block. A report whose
+    ``teacher_context`` is missing or blank, that references more than one call, or whose call has no reply does not
+    train (``SkippedReport``). It raises ``ValueError`` for a report that is no ``TeacherContextReport``, a fault of
+    the recipe file. Each report trains by itself and owns its inference records.
     """
 
     settings_type = DemonstrationSettings
     settings: DemonstrationSettings
 
-    def make_sample(self, context: ReportContext) -> TrajectorySample:
+    def make_sample(self, context: ReportContext) -> TrajectorySample | SkippedReport:
         report = context.parsed_report
         if not isinstance(report, TeacherContextReport):
             raise ValueError(f"{type(self).__name__} requires the TeacherContextReport schema")
+        if not report.teacher_context.strip():
+            return SkippedReport("it has no demonstration in metadata.teacher_context")
 
         # 1. The student's call is the sample: the request that the served model read, and its own reply.
         #    The teacher's distribution is the training signal, so a reported score is metadata only.
         sample = student_sample(self.assembly, context, 0.0 if context.score is None else context.score)
+        if isinstance(sample, SkippedReport):
+            return sample
         call = student_call(sample)
 
         # 2. The teacher's request is the student's request with the demonstration block added. The block goes
@@ -221,38 +226,6 @@ class DemonstrationSamples(DistillSamples):
         return sample.with_metadata(teacher=teacher.as_json())
 
 
-class StudentSequenceSamples(DistillSamples):
-    """One report becomes one distillation sample, whose own sequence the teacher scores.
-
-    Values: the fields of ``DistillSamples``; ``settings`` is a ``DistillSamplesSettings``, which a recipe file sets
-    under ``recipe.samples``. Its ``max_teacher_tokens`` is the longest sequence that trains.
-    Purpose: a recipe file names it in ``pipeline.samples``, for the ``opd`` algorithm, whose teacher is another,
-    frozen model that reads no demonstration. ``make_sample`` returns the student's call as a trajectory sample with
-    the score 0, whose metadata holds a teacher request without messages (``TeacherRequest``). It raises
-    ``ValueError`` for a report that is no ``TeacherContextReport``, for one whose ``teacher_context`` is not empty,
-    and for one that references more than one call. Each report trains by itself and owns its inference records.
-    """
-
-    def make_sample(self, context: ReportContext) -> TrajectorySample:
-        report = context.parsed_report
-        if not isinstance(report, TeacherContextReport):
-            raise ValueError(f"{type(self).__name__} requires the TeacherContextReport schema")
-        # The teacher reads what the student read. A report that brings a text for the teacher is another method's.
-        if report.teacher_context:
-            raise ValueError(
-                f"{type(self).__name__}: teacher_context must be empty: the teacher reads the student's sequence"
-            )
-
-        # 1. The student's call is the sample: the request that the served model read, and its own reply. The
-        #    teacher's distribution is the training signal, so the sample's score is 0 whatever the report says.
-        sample = student_sample(self.assembly, context, 0.0)
-
-        # 2. The teacher's request names no messages: the training service then gives the teacher the student's
-        #    rendered sequence, token for token. A sequence longer than ``max_teacher_tokens`` does not train.
-        teacher = TeacherRequest(max_tokens=self.settings.max_teacher_tokens)
-        return sample.with_metadata(teacher=teacher.as_json())
-
-
 __all__ = [
     "CONTEXT_PLACEHOLDER",
     "DEFAULT_CONTEXT_TEMPLATE",
@@ -261,7 +234,6 @@ __all__ = [
     "DistillSamples",
     "DistillSamplesSettings",
     "StudentCall",
-    "StudentSequenceSamples",
     "student_call",
     "student_sample",
 ]

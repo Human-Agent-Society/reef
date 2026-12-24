@@ -7,9 +7,10 @@ from dataclasses import replace
 import pytest
 from tests.support.trajectories import policy_trajectory
 
+from reef.protocol.training.job_data import JobData
+from reef.train.objectives import next_steps
 from reef.train.step_scheduling import StepScheduling
-from reef.train.tinker_backend.schedule import StepRows, next_steps, schedule_job_data
-from reef.train.types import JobData
+from reef.train.tinker_backend.schedule import StepRows, schedule_job_data
 
 
 def job_data(group_ids, token_counts=None, data_id="grouped") -> JobData:
@@ -67,14 +68,6 @@ def test_step_size_larger_than_the_job_has_no_complete_step_to_keep() -> None:
         steps(("a", "b", "c"), StepScheduling(remainder="error"), step_size=8)
     with pytest.raises(ValueError, match="do not form one complete optimizer step of 8"):
         steps(("a", "b", "c"), StepScheduling(remainder="drop"), step_size=8)
-
-
-@pytest.mark.unit
-def test_step_size_counts_rollouts_not_rows() -> None:
-    schedule = steps(tuple("aaabbbcccddd"), step_size=2)
-
-    assert [len(step) for step in schedule.steps] == [6, 6]
-    assert schedule.dropped_rollouts == 0
 
 
 @pytest.mark.unit

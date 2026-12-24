@@ -1,0 +1,44 @@
+{
+  "seeds": "tmax-seeds",
+  "jobs_per_batch": 1,
+  "designer_concurrency": 4,
+  "calibration": "refuse",
+  "calibration_agent": {
+    "enable_thinking": false,
+    "max_reply_tokens": 16384,
+    "enable_summarize": false,
+    "score_full_context": true
+  },
+  "job_parameters": {
+    "rollout": {
+      "rollouts_per_task": 8,
+      "concurrency": 8,
+      "sandbox": "e2b",
+      "scaffold_tolerance": 8,
+      "agent": {
+        "import_path": "reef.plugins.task_generator:VerifiedTerminus2",
+        "model_name": "openai/{model}",
+        "kwargs": {
+          "api_base": "{base_url}/v1",
+          "record_terminal_session": false,
+          "enable_summarize": false,
+          "model_info": {
+            "max_input_tokens": 48000,
+            "max_output_tokens": 16384,
+            "input_cost_per_token": 0.0,
+            "output_cost_per_token": 0.0
+          },
+          "llm_kwargs": {
+            "api_key": "{api_key}",
+            "max_tokens": 16384,
+            "extra_body": {
+              "chat_template_kwargs": {
+                "enable_thinking": false
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

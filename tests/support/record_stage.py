@@ -5,7 +5,7 @@ from __future__ import annotations
 from tests.support.runtime_stubs import RecordingComponent
 
 from reef.control.trainers.job_loop import JobLoop
-from reef.core import AgentRecord, RequestType
+from reef.protocol.records import AgentRecord, RequestType
 
 
 def counting_jobs() -> JobLoop:

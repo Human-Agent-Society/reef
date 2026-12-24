@@ -9,25 +9,63 @@ worker begins to stop (``ServiceWorker.begin_stop``) before the group waits for 
 from __future__ import annotations
 
 import logging
+import math
 import threading
 import time
+import weakref
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 
 from reef.core.errors import ConfigError, InternalError
 from reef.core.plugins import PluginConfigError
+from reef.core.work.queue import RUN_SCOPE, WorkItem
 from reef.execution.work_logs import capture_log
-from reef.storage.coordination.work_queue import (
-    RUN_SCOPE,
-    JsonValue,
-    LeaseExtender,
-    WorkItem,
-    WorkLeaseLostError,
-    WorkQueue,
-)
+from reef.protocol.base import JsonValue
+from reef.storage.coordination.work_queue import FairGroup, LeasePool, WorkLeaseLostError, WorkMaintenance, WorkQueue
 
 logger = logging.getLogger(__name__)
+
+
+class RequeueSchedule:
+    """Shared cooldown for ``requeue_expired()`` across workers using the same ``WorkMaintenance``.
+
+    Values: ``lock`` serializes reads and updates of ``next_at`` (monotonic seconds).
+    Purpose: ``QueueWorker.run_once`` checks and advances ``next_at`` so sibling workers do not run duplicate scans.
+    """
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.next_at = 0.0
+
+
+#: Reentrant: the cyclic garbage collector can run ``forget_requeue_schedule`` on a thread that holds the lock.
+REQUEUE_SCHEDULES_LOCK = threading.RLock()
+#: ``id(maintenance)`` to a weak reference to that object and its schedule. The key is the identity, not the hash:
+#: a ``WorkMaintenance`` plugin can define ``__eq__`` without ``__hash__``, and two equal objects keep two schedules.
+REQUEUE_SCHEDULES: dict[int, tuple[weakref.ref[WorkMaintenance], RequeueSchedule]] = {}
+
+
+def requeue_schedule_for(maintenance: WorkMaintenance) -> RequeueSchedule:
+    """Return the shared ``RequeueSchedule`` for the object ``maintenance``. The entry goes when the object goes."""
+    key = id(maintenance)
+    with REQUEUE_SCHEDULES_LOCK:
+        entry = REQUEUE_SCHEDULES.get(key)
+        if entry is not None and entry[0]() is maintenance:
+            return entry[1]
+        schedule = RequeueSchedule()
+        REQUEUE_SCHEDULES[key] = (weakref.ref(maintenance), schedule)
+    weakref.finalize(maintenance, forget_requeue_schedule, key, schedule)
+    return schedule
+
+
+def forget_requeue_schedule(key: int, schedule: RequeueSchedule) -> None:
+    """Remove the entry ``key`` of ``REQUEUE_SCHEDULES`` if it still holds ``schedule``."""
+    with REQUEUE_SCHEDULES_LOCK:
+        entry = REQUEUE_SCHEDULES.get(key)
+        if entry is not None and entry[1] is schedule:
+            REQUEUE_SCHEDULES.pop(key)
+
 
 #: The services of a deployment. ``reef serve --service NAME`` runs one in a process; the one-process layout runs
 #: all of them in one process, on the same interfaces.
@@ -116,9 +154,81 @@ class ServiceWorker(ABC):
         ``stop`` alone stops the worker."""
         return
 
+    def health_snapshot(self, *, max_poll_age_seconds: float | None = None) -> dict[str, object]:
+        """Report this worker's health for service ``/healthz`` probes."""
+        return {"alive": True, "healthy": True}
+
     @abstractmethod
     def stop(self) -> None:
         """Stop, wait for the thread, and release what the worker owns."""
+
+
+class IntervalWorker(ServiceWorker):
+    """A worker that runs ``run_round`` on one background thread, and again ``interval_seconds`` after each round
+    ends, until it stops.
+
+    Values: ``thread_name`` names the thread. ``interval_seconds`` is positive. ``round_error`` is the log message of
+    a round that raises: the error goes to the log of the subclass's module, and the next round runs after the
+    interval. ``stopped`` is set from ``begin_stop`` until the next ``start``. ``woken`` is set by ``wake`` and
+    ``begin_stop``: the thread then starts its next round at once, or ends. ``thread`` is the running thread, or None
+    before ``start`` and after ``stop``.
+
+    Purpose: a control worker that polls the shared store subclasses it and implements ``run_round``.
+    """
+
+    def __init__(self, *, thread_name: str, interval_seconds: float, round_error: str) -> None:
+        if interval_seconds <= 0:
+            raise ValueError("interval_seconds is positive")
+        self.thread_name = thread_name
+        self.interval_seconds = interval_seconds
+        self.round_error = round_error
+        self.stopped = threading.Event()
+        self.woken = threading.Event()
+        self.thread: threading.Thread | None = None
+
+    @abstractmethod
+    def run_round(self) -> None:
+        """Do one round of the worker's work."""
+
+    def start(self) -> None:
+        """Start the thread, or do nothing when it runs."""
+        if self.thread is not None:
+            return
+        # A wake that the last stop left must not shorten the new thread's first wait.
+        self.stopped.clear()
+        self.woken.clear()
+        self.thread = threading.Thread(target=self.run, name=self.thread_name, daemon=True)
+        self.thread.start()
+
+    def wake(self) -> None:
+        """Let the thread start its next round now, not at the end of its interval."""
+        self.woken.set()
+
+    def begin_stop(self) -> None:
+        """Let the thread end after its current round, without waiting for it."""
+        self.stopped.set()
+        self.woken.set()
+
+    def stop(self) -> None:
+        """End the thread after its current round, and wait for it. A subclass whose ``begin_stop`` does more
+        calls it first."""
+        self.stopped.set()
+        self.woken.set()
+        if self.thread is not None:
+            # Thread.start can fail before the operating system assigns an identifier.
+            if self.thread.ident is not None:
+                self.thread.join()
+            self.thread = None
+
+    def run(self) -> None:
+        """Run rounds until the worker stops; log the error of a round that raises."""
+        while not self.stopped.is_set():
+            try:
+                self.run_round()
+            except Exception:
+                logging.getLogger(type(self).__module__).exception(self.round_error)
+            self.woken.wait(self.interval_seconds)
+            self.woken.clear()
 
 
 class WorkerStoppedError(InternalError):
@@ -218,6 +328,13 @@ class QueueWorker(ServiceWorker):
     keeps_log = False
     first_deferral_seconds = 30.0
     max_deferral_seconds = 600.0
+    #: Exponential retry backoff after a retryable failure; 0.0 requeues immediately.
+    retry_delay_seconds = 0.0
+    retry_delay_max_seconds = 600.0
+    #: Move retried failures to the back of the queue so they do not starve newer items.
+    requeue_failed_at_back = False
+    #: Optional fair-share grouping key passed to ``WorkQueue.take``.
+    fair_group: FairGroup | None = None
 
     def __init__(
         self,
@@ -244,8 +361,15 @@ class QueueWorker(ServiceWorker):
         self.free_slots = threading.BoundedSemaphore(slots)
         #: The threads of the items in progress, when the worker has more than one slot.
         self.item_threads: list[threading.Thread] = []
+        self._item_threads_lock = threading.Lock()
         self.stopped = threading.Event()
+        self.slot_freed = threading.Event()
         self.thread: threading.Thread | None = None
+        self.last_poll_at: float | None = None
+        self.last_lease_at: float | None = None
+        self.lease_pool = LeasePool(self.queue, self.worker_id, max_concurrency=self.slots)
+        self._active_items = 0
+        self._active_items_lock = threading.Lock()
 
     @abstractmethod
     def run_item(self, item: WorkItem, lease_lost: threading.Event) -> Mapping[str, JsonValue]:
@@ -267,14 +391,89 @@ class QueueWorker(ServiceWorker):
         self.thread = threading.Thread(target=self.run, name=f"reef-{self.worker_id}", daemon=True)
         self.thread.start()
 
-    def stop(self) -> None:
+    def is_healthy(self, *, max_poll_age_seconds: float | None = None) -> bool:
+        """Return False if a started worker thread died or an idle worker's poll loop exceeded
+        ``max_poll_age_seconds``."""
+        thread = self.thread
+        if thread is None or self.stopped.is_set():
+            return True
+        if not thread.is_alive():
+            return False
+        if max_poll_age_seconds is not None and self.last_poll_at is not None:
+            with self._active_items_lock:
+                all_slots_busy = self._active_items >= self.slots
+            if not all_slots_busy:
+                return (time.monotonic() - self.last_poll_at) <= max_poll_age_seconds
+        return True
+
+    def health_snapshot(self, *, max_poll_age_seconds: float | None = None) -> dict[str, object]:
+        """Report thread liveness and monotonic poll/lease ages for ``/healthz`` probes."""
+        now = time.monotonic()
+        thread = self.thread
+        started = thread is not None
+        alive = thread.is_alive() if thread is not None else False
+        poll_age = None if self.last_poll_at is None else round(max(0.0, now - self.last_poll_at), 3)
+        lease_age = None if self.last_lease_at is None else round(max(0.0, now - self.last_lease_at), 3)
+        return {
+            "worker_id": self.worker_id,
+            "started": started,
+            "alive": alive,
+            "healthy": self.is_healthy(max_poll_age_seconds=max_poll_age_seconds),
+            "stopping": self.stopped.is_set(),
+            "last_poll_age_seconds": poll_age,
+            "last_lease_age_seconds": lease_age,
+        }
+
+    def begin_stop(self) -> None:
         self.stopped.set()
-        if self.thread is not None:
-            self.thread.join()
+        self.slot_freed.set()
+
+    def drain(self, grace_seconds: float) -> bool:
+        """Stop taking new work and wait up to ``grace_seconds`` for running threads to finish.
+
+        Return True when the worker thread and all item threads exited before the deadline.
+        """
+        if (
+            isinstance(grace_seconds, bool)
+            or not isinstance(grace_seconds, (int, float))
+            or not math.isfinite(grace_seconds)
+            or grace_seconds < 0
+        ):
+            raise ValueError(f"grace_seconds must be a finite non-negative number, got {grace_seconds!r}")
+        self.begin_stop()
+        deadline = time.monotonic() + float(grace_seconds)
+        worker_thread = self.thread
+        if worker_thread is not None:
+            worker_thread.join(timeout=max(0.0, deadline - time.monotonic()))
+            if not worker_thread.is_alive():
+                self.thread = None
+        with self._item_threads_lock:
+            threads = list(self.item_threads)
+        for thread in threads:
+            thread.join(timeout=max(0.0, deadline - time.monotonic()))
+        with self._item_threads_lock:
+            self.item_threads = [thread for thread in self.item_threads if thread.is_alive()]
+            has_running_items = bool(self.item_threads)
+        if self.thread is not None or has_running_items:
+            return False
+        return self.lease_pool.close(timeout=max(0.0, deadline - time.monotonic()))
+
+    def stop(self) -> None:
+        self.begin_stop()
+        worker_thread = self.thread
+        if worker_thread is not None:
+            worker_thread.join()
             self.thread = None
-        for thread in self.item_threads:
-            thread.join()
-        self.item_threads = []
+        while True:
+            with self._item_threads_lock:
+                threads = list(self.item_threads)
+                if not threads:
+                    break
+            for thread in threads:
+                thread.join()
+            with self._item_threads_lock:
+                self.item_threads = [thread for thread in self.item_threads if thread.is_alive()]
+        self.lease_pool.close()
 
     def run(self) -> None:
         while not self.stopped.is_set():
@@ -284,12 +483,18 @@ class QueueWorker(ServiceWorker):
                 logger.exception("worker %s could not read the %s queue", self.worker_id, self.queue_name)
                 took = False
             if not took:
-                self.stopped.wait(self.poll_seconds)
+                with self._active_items_lock:
+                    all_slots_busy = self._active_items >= self.slots
+                if all_slots_busy and not self.stopped.is_set():
+                    self.slot_freed.wait(timeout=self.poll_seconds)
+                    self.slot_freed.clear()
+                else:
+                    self.stopped.wait(self.poll_seconds)
 
     def requeue_expired(self) -> None:
-        """Return the expired items of every queue (``WorkQueue.requeue_expired``) and log a warning for each one
+        """Return the expired items of every queue (``WorkMaintenance.requeue_expired``) and log a warning for each one
         that failed because it has no attempts left."""
-        for item in self.queue.requeue_expired():
+        for item in self.queue.maintenance.requeue_expired():
             if item.state == "failed":
                 log_failed_item(item)
 
@@ -299,9 +504,36 @@ class QueueWorker(ServiceWorker):
         item, and gives back an item that it took while it began to stop (``WorkQueue.give_back``)."""
         if self.stopped.is_set() or not self.free_slots.acquire(blocking=False):
             return False
+        now = time.monotonic()
+        self.last_poll_at = now
         try:
-            self.requeue_expired()
-            item = self.queue.take(self.queue_name, self.worker_id, list(self.kinds), run_scope=self.run_scope)
+            # The schedule is shared, so its interval does not depend on the poll interval of one worker: a slow
+            # worker must not delay the scans of a fast sibling.
+            interval = min(self.queue.lease_seconds / 4.0, 5.0)
+            schedule = requeue_schedule_for(self.queue.maintenance)
+            with schedule.lock:
+                if now >= schedule.next_at:
+                    schedule.next_at = now + interval
+                    should_requeue = True
+                else:
+                    should_requeue = False
+            if should_requeue:
+                try:
+                    self.requeue_expired()
+                except Exception:
+                    # A scan that failed did not recover anything: let this worker and its siblings retry it.
+                    with schedule.lock:
+                        schedule.next_at = 0.0
+                    raise
+            item = self.queue.take(
+                self.queue_name,
+                self.worker_id,
+                list(self.kinds),
+                run_scope=self.run_scope,
+                fair_group=self.fair_group,
+            )
+            if item is not None:
+                self.last_lease_at = time.monotonic()
             if item is not None and self.stopped.is_set():
                 # The stop began during the take: the item has not started, so another worker runs it at once.
                 self.queue.give_back(self.queue_name, item.id, self.worker_id, claim=item)
@@ -315,16 +547,19 @@ class QueueWorker(ServiceWorker):
         if self.slots == 1:
             self.run_in_slot(item)
             return True
-        self.item_threads = [thread for thread in self.item_threads if thread.is_alive()]
         thread = threading.Thread(
             target=self.run_in_slot, args=(item,), name=f"reef-{self.worker_id}-{item.id}", daemon=True
         )
-        self.item_threads.append(thread)
-        thread.start()
+        with self._item_threads_lock:
+            self.item_threads = [existing for existing in self.item_threads if existing.is_alive()]
+            thread.start()
+            self.item_threads.append(thread)
         return True
 
     def run_in_slot(self, item: WorkItem) -> None:
         """Run the item that this worker took and end it, then free its slot."""
+        with self._active_items_lock:
+            self._active_items += 1
         try:
             if self.keeps_log:
                 with capture_log(self.queue, item):
@@ -332,14 +567,20 @@ class QueueWorker(ServiceWorker):
             else:
                 self.run_taken(item)
         finally:
+            # The thread stays in ``item_threads`` until another thread sees it end (``run_once``, ``drain``,
+            # ``stop``), so a stop still waits for this cleanup.
+            with self._active_items_lock:
+                self._active_items -= 1
             self.free_slots.release()
+            self.slot_freed.set()
 
     def run_taken(self, item: WorkItem) -> None:
         """Run the item that this worker took, and end it."""
         try:
-            with LeaseExtender(self.queue, item, self.worker_id) as extender:
+            with self.lease_pool.extend(item, wait_on_exit=True) as lease_lost:
                 self.queue.start(self.queue_name, item.id, self.worker_id, claim=item)
-                result = self.run_item(item, extender.lease_lost)
+                self.last_lease_at = time.monotonic()
+                result = self.run_item(item, lease_lost)
             self.finish_item(item, result)
         except WorkLeaseLostError:
             logger.warning("worker %s lost %s", self.worker_id, item.id)
@@ -416,6 +657,13 @@ class QueueWorker(ServiceWorker):
         doublings = min(item.deferred_attempt_count, 32)
         return min(self.first_deferral_seconds * 2**doublings, self.max_deferral_seconds)
 
+    def retry_delay(self, item: WorkItem) -> float:
+        """The wait after a retryable failure of ``item``: ``retry_delay_seconds * 2**(attempt - 1)``, capped."""
+        if self.retry_delay_seconds <= 0:
+            return 0.0
+        doublings = min(max(item.attempt_count - 1, 0), 32)
+        return min(self.retry_delay_seconds * 2**doublings, self.retry_delay_max_seconds)
+
     def fail(
         self, item: WorkItem, error: str, *, retryable: bool, metadata: Mapping[str, JsonValue] | None = None
     ) -> None:
@@ -424,9 +672,19 @@ class QueueWorker(ServiceWorker):
         error text with surrounding spaces or none, and an exception's message can have them, so the worker strips
         ``error`` first."""
         error = error.strip() or "the work item failed"
+        delay = self.retry_delay(item) if retryable else 0.0
+        available_at = time.time() + delay if delay > 0 else None
         try:
             failed = self.queue.fail(
-                self.queue_name, item.id, self.worker_id, error, retryable=retryable, claim=item, metadata=metadata
+                self.queue_name,
+                item.id,
+                self.worker_id,
+                error,
+                retryable=retryable,
+                claim=item,
+                metadata=metadata,
+                available_at=available_at,
+                requeue_at_back=self.requeue_failed_at_back,
             )
         except WorkLeaseLostError:
             logger.warning("worker %s lost %s", self.worker_id, item.id)
@@ -472,32 +730,76 @@ class ServiceWorkers:
             for worker in self.workers:
                 worker.start()
 
+    def snapshot(self) -> tuple[ServiceWorker, ...]:
+        """Capture the registered workers in addition order under the group lock.
+
+        A caller can inspect or drain the captured workers without holding the lock. Changes
+        to the group after this read leave the returned sequence unchanged.
+        """
+        with self.lock:
+            return tuple(self.workers)
+
     def begin_stop(self) -> None:
         """Let every worker begin to stop (``ServiceWorker.begin_stop``), the last added first, without waiting. A
         process calls it as soon as it begins to stop, before it calls ``stop``. A failure is logged, and the next
         worker still begins to stop; ``stop`` begins each worker again and raises the error."""
-        with self.lock:
-            workers = list(self.workers)
-        for worker in reversed(workers):
+        for worker in reversed(self.snapshot()):
             try:
                 worker.begin_stop()
             except Exception:
                 # A shutdown hook calls this, and a hook that raises would skip the cleanup that stops the workers.
                 logger.exception("a service worker could not begin to stop")
 
-    def stop(self) -> None:
+    def health(self, *, max_poll_age_seconds: float | None = None) -> dict[str, object]:
+        """Aggregate worker health for HTTP ``/healthz`` responses."""
+        snapshots = [worker.health_snapshot(max_poll_age_seconds=max_poll_age_seconds) for worker in self.snapshot()]
+        healthy = all(bool(snapshot.get("healthy", True)) for snapshot in snapshots)
+        return {"ok": healthy, "workers": snapshots}
+
+    def stop(self, *, grace_seconds: float | None = None) -> None:
         """Stop every worker and empty the group. Every worker begins to stop first, the last added first; then each
         one stops in the same order. So a worker whose stop waits does not delay ``begin_stop`` of a worker added
-        before it. Raise the first error after all attempts."""
+        before it. When ``grace_seconds`` is set, share one drain deadline across ``QueueWorker`` instances.
+        Raise the first error after all attempts."""
+        if grace_seconds is not None and (
+            isinstance(grace_seconds, bool)
+            or not isinstance(grace_seconds, (int, float))
+            or not math.isfinite(grace_seconds)
+            or grace_seconds < 0
+        ):
+            raise ValueError(f"grace_seconds must be a finite non-negative number, got {grace_seconds!r}")
         with self.lock:
             workers, self.workers, self.started = list(self.workers), [], False
+        deadline = None if grace_seconds is None else time.monotonic() + float(grace_seconds)
         errors: list[BaseException] = []
-        steps = [worker.begin_stop for worker in reversed(workers)] + [worker.stop for worker in reversed(workers)]
-        for step in steps:
+        incomplete: list[ServiceWorker] = []
+        for worker in reversed(workers):
             try:
-                step()
+                worker.begin_stop()
             except BaseException as exc:
                 errors.append(exc)
+        for worker in reversed(workers):
+            try:
+                if deadline is not None and isinstance(worker, QueueWorker):
+                    try:
+                        drained = worker.drain(max(0.0, deadline - time.monotonic()))
+                    except BaseException:
+                        incomplete.append(worker)
+                        raise
+                    if drained:
+                        worker.stop()
+                    else:
+                        incomplete.append(worker)
+                        errors.append(
+                            TimeoutError(f"worker {worker.worker_id} did not drain within {grace_seconds} seconds")
+                        )
+                else:
+                    worker.stop()
+            except BaseException as exc:
+                errors.append(exc)
+        if incomplete:
+            with self.lock:
+                self.workers = list(reversed(incomplete)) + self.workers
         if errors:
             raise errors[0]
 

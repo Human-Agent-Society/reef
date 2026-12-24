@@ -1,5 +1,6 @@
 """Samples: the classes that decide which records Reef trains on, and turn them into samples.
 
+The stage returns ``SampleResult`` from ``reef.protocol.samples``.
 Reef reuses records in a pipeline of two steps::
 
     record ─► samples ─► sample ─► jobs ─► job data
@@ -18,9 +19,10 @@ Entry point: ``Samples`` in ``base.py``.
   (``Samples.make_samples``) through the stage's ``SampleRequests``: in this process, or later from the samples
   service, which the recipe asks control for (``LaterSampleRequests``): the stage touches no queue. It holds them in a ``RecordSetUnit``, the record sets that train together, until the unit is ready. The pipeline takes the ready units with their samples (``take_ready_units``),
   stores the samples, and the stage ends the unit (``consume``). The stage never calls the pipeline.
-* Before sample creation, ``form`` rejects any set containing an incomplete inference
-  (``reef.core.errors.inference_incomplete``): an engine abort, or a stream whose delivery did not complete. This
-  includes report references. Replay applies the same check; stored response data stays unchanged.
+* A call with an unfinished reply (``is_unfinished_call`` in ``base.py``) does not train: the user interrupted it, the
+  engine aborted it, or its stream failed. The other calls of its trajectory train, because the request of the next
+  call holds what the client kept of the reply. A report that references such a call as its end does not train.
+  Replay applies the same rule; stored response data stays unchanged.
 * A sample records where its data came from (``TrajectorySample.artifact_id``, ``policy_sampled``). How old a sample
   may be is the recipe's algorithm's decision (``WeightAlgorithm.max_artifact_lag``): control's trainer compares
   each stored sample with the artifacts that the scenario served (``staleness.lags_behind``) and marks the stale
@@ -43,11 +45,8 @@ Samples classes, each with its stage:
   as served, into one unscored trace sample, for harness evolution without reports. ``FinishedRunSamples``, in the
   same module, keeps only the calls that end a run with a final reply.
 * ``DistillSamples`` (``distill.py``): one report into one distillation sample, the student's sample plus the
-  teacher sequence. ``TeacherRenderer`` renders the teacher's request with the served model's chat template.
-  ``DemonstrationSamples`` adds the report's demonstration to the teacher's request, and ``StudentSequenceSamples``
-  gives the teacher the student's own sequence.
-* ``GridSamples`` (``grid.py``): the reports of one complete sampling grid (``GridRolloutReport``), one sample for
-  each rollout; ``reef.train.jobs.grid`` writes each teacher's request from a correct sibling.
+  teacher's request (``TeacherRequest``), which the training component renders with the chat template.
+  ``DemonstrationSamples`` adds the report's demonstration to the teacher's request.
 * ``SFTSamples`` (``sft.py``): the samples class of supervised fine-tuning: one report into the recorded request with
   its target response.
 * ``ScoredRolloutSamples`` (``scored_rollout.py``): one scored rollout into one trajectory sample that trains by
@@ -63,8 +62,9 @@ Values and shared parts:
   sets whose samples the pipeline stores as one group, which trains together.
 * ``ServedArtifacts`` and ``lags_behind`` (``staleness.py``): the artifacts that the scenario served, and whether
   training data lags more than a given number of them behind the served one.
-* ``SampleAssembly`` (``assembly.py``): a report and its inference records into one policy sample, or one
-  multi-turn sample. ``samples.py``: readers of recorded inferences and the policy sample builders.
+* ``recorded.py``: readers of recorded inferences and the policy sample builders. Its ``SampleAssembly`` makes a
+  report and its inference records, or the calls of a task rollout, into one policy sample, or one multi-turn
+  sample.
 
 The subpackage ``generator``, which this module does not import, is the generator process. It runs the slow steps
 that need containers (the designer prompt, the authoring rules, the oracle check, and the task rollouts) in a
@@ -77,43 +77,3 @@ runner, the training pool and the task results. It also reads and writes the sce
 The modules in this directory depend only on ``reef.core``, ``reef.execution.jobs``
 and ``reef.samples.context``. Thus the trainer can use them without the generator.
 """
-
-from reef.samples.base import NoSamples, NoStage, ReadyUnit, SampleResult, Samples, SampleStage, SampleStatus
-from reef.samples.reports import (
-    GroupDecision,
-    ReportCandidate,
-    ReportContext,
-    ReportGrouping,
-    ReportSamples,
-    ReportSet,
-    ReportStage,
-    SkippedReport,
-)
-from reef.samples.sets import RecordSet, RecordSetUnit, SingleRecordSet, SingleSetUnit
-from reef.samples.trajectories import TrajectorySamples, TrajectorySet, TrajectorySettings, TrajectoryStage
-
-__all__ = [
-    "GroupDecision",
-    "NoSamples",
-    "NoStage",
-    "ReadyUnit",
-    "RecordSet",
-    "RecordSetUnit",
-    "ReportCandidate",
-    "ReportContext",
-    "ReportGrouping",
-    "ReportSamples",
-    "ReportSet",
-    "ReportStage",
-    "SampleResult",
-    "SampleStage",
-    "SampleStatus",
-    "Samples",
-    "SingleRecordSet",
-    "SingleSetUnit",
-    "SkippedReport",
-    "TrajectorySamples",
-    "TrajectorySet",
-    "TrajectorySettings",
-    "TrajectoryStage",
-]

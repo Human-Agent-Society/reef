@@ -82,9 +82,18 @@ curl http://127.0.0.1:8900/reef/report -H "$H" -H "x-reef-scenario: hello" \
 curl http://127.0.0.1:8900/reef/scenarios/hello/records -H "$H"
 ```
 
-You see two records: the call, and your report linked to it by the receipt. The scenario mounts no recipe, so Reef
-trains nothing yet. [Quickstart](docs/getting-started/quickstart.rst) explains each step; to train, continue with
-[Use Reef](docs/user-guide/use-reef.rst).
+You see two records: the call, and your report linked to it by the receipt. These are their main fields:
+
+```json
+{"scenario": "hello", "records": [
+  {"agent_record_id": "b6eaa1721368498aa363f062b38991c2", "request_type": "inference", "score": null},
+  {"agent_record_id": "0c1f6f0e7d5b4a2e9a3b8c7d6e5f4a3b", "request_type": "report", "score": 1.0,
+   "references": ["b6eaa1721368498aa363f062b38991c2"]}
+]}
+```
+
+The scenario has no recipe, so Reef trains nothing yet. [Quickstart](docs/getting-started/quickstart.rst) explains
+each step; to train, continue with [Use Reef](docs/user-guide/use-reef.rst).
 
 ## 📰 News
 
@@ -171,54 +180,79 @@ python3 -c "import reef; print(reef.__version__)"
 
 ## 🔧 Using Reef
 
-To train, Reef reads two more files. The deployment file (`serve.yaml`) says what Reef runs: the GPUs, the training
-backend and the storage. The recipe file (`recipe.yaml`) says how one scenario learns and names the scenario's model;
-you mount it on a scenario while Reef runs. [How Reef works](docs/getting-started/concepts.rst) explains these ideas in five minutes.
+To train, Reef reads two more things. The deployment file (`serve.yaml`) says what Reef runs: the GPUs, the training
+backend and the storage. The recipe says how one scenario learns; you start it on a scenario while Reef runs.
+[How Reef works](docs/getting-started/concepts.rst) explains these ideas in five minutes.
 
-The smallest example is the `minimal` recipe, in
-[`recipes/minimal/examples/slime/serve.yaml`](recipes/minimal/examples/slime/serve.yaml) and
-[`recipe.yaml`](recipes/minimal/examples/slime/recipe.yaml). On two GPUs, in the
-[Reef GPU image](docs/getting-started/installation.rst#build-the-gpu-image-for-weight-training), start the
-deployment. `REEF_MINIMAL_STATE_DIR` is the directory of its state, logs and checkpoints:
+A recipe is a directory with a manifest, an image and a script. Reef runs the script in rounds, each in a Docker
+container. This is the smallest one, [`minimal`](recipes/minimal/README.md), which trains on the runs that pass your
+check:
 
-```bash
-export REEF_TOKEN=reef-local
-export REEF_MINIMAL_STATE_DIR="$PWD/work/minimal"
-reef serve -c recipes/minimal/examples/slime/serve.yaml
+```text
+minimal/recipe/
+  recipe.yml       the manifest: the script, its config, and what it may do
+  environment/
+    Dockerfile     the image of each round
+  src/
+    run.py         the script of each round: reads reports, trains, proposes versions
 ```
 
-In a second terminal, when `/healthz` answers, mount the recipe on the scenario `demo`:
+[The recipe format](docs/user-guide/recipes/recipe-directory.rst) explains each file.
+The catalog of the recipes is further down on this page.
+
+To run `minimal`, you need two GPUs and the
+[Reef GPU image](docs/getting-started/installation.rst#build-the-gpu-image-for-weight-training), with
+[access to Docker](docs/getting-started/installation.rst#run-recipe-rounds-from-the-image). In the image's shell, start
+Reef with the deployment file [`examples/slime/serve.yaml`](recipes/minimal/examples/slime/serve.yaml).
+`REEF_MINIMAL_STATE_DIR` is the directory of its state, logs and checkpoints:
 
 ```bash
-export REEF_TOKEN=reef-local
+touch ~/.reef-token && chmod 600 ~/.reef-token
+[ -s ~/.reef-token ] || openssl rand -hex 32 > ~/.reef-token
+export REEF_TOKEN=$(cat ~/.reef-token)
+export REEF_MINIMAL_STATE_DIR="$PWD/work/minimal"
+reef serve -c recipes/minimal/examples/slime/serve.yaml \
+  --reef.host 0.0.0.0 --reef.recipe-api-url http://172.17.0.1:8900
+```
+
+The two flags are for Linux, where the container of a round does not reach a Reef that listens on `127.0.0.1`: the
+second address is that of Docker's bridge. Other machines may then reach Reef, and the token opens every route. So the
+first lines make a random token, in a file that only you can read. With Docker Desktop, leave out the two flags.
+
+In a second terminal, when `/healthz` answers, run the recipe on the scenario `demo`, which serves and trains the
+model of `--model`:
+
+```bash
+export REEF_TOKEN=$(cat ~/.reef-token)
 curl -f http://127.0.0.1:8900/healthz          # the Reef server is up
-reef scenario mount demo recipes/minimal/examples/slime/recipe.yaml
+reef recipe run demo recipes/minimal/recipe --model Qwen/Qwen2.5-1.5B-Instruct \
+  --config @recipes/minimal/examples/slime/config.json
 ```
 
 [Use Reef](docs/user-guide/use-reef.rst) runs this example through the whole loop, on two GPUs or with a Tinker key:
-start Reef, mount the recipe, call the model, report on each run, and see a new version serve.
+start Reef, run the recipe, call the model, report on each run, and see a new version serve.
 
 ### Evolve a harness instead
 
-To improve a coding agent's skills and rules with a model API and no GPU, use a harness recipe. It keeps the harness as
-a tree of text files.
+To improve a coding agent's skills and rules with a model API, Docker and no GPU, use a harness recipe. It keeps the
+harness as a tree of text files.
 
-Each step edits a copy of the tree from the step's runs, and runs the real agent on tasks to evaluate the candidate. A
-candidate that wins becomes a version that any client can pull.
+A harness recipe writes a new tree from the agent's runs, and can run the real agent on tasks to score it. A tree that
+wins becomes a version that any client can pull.
 
-[Evolve a harness](docs/user-guide/evolve-your-harness.rst) explains GEPA, a built-in harness method. Its example evolves
-the system prompt of a pi agent on AIME problems, and needs the pi harness and an OpenAI API key:
+[Evolve a harness](docs/user-guide/evolve-your-harness.rst) explains one of them, GEPA. Its example evolves the rules of
+a pi agent on AIME problems. Set `REEF_UPSTREAM_URL` to the address of your model endpoint, without `/v1`:
 
 ```bash
-cd recipes/gepa/examples/aime
-uv pip install -e .
-REEF_PI_BINARY=/path/to/pi ./run.sh --dry-run
-export OPENAI_API_KEY=...
-REEF_PI_BINARY=/path/to/pi ./run.sh
+uv pip install datasets
+PYTHONPATH="$PWD" python recipes/gepa/examples/aime/tasks.py recipes/gepa/work/aime
+export REEF_TOKEN=reef-local REEF_UPSTREAM_URL=https://api.openai.com REEF_UPSTREAM_API_KEY=sk-... GEPA_MODEL=gpt-4o-mini
+reef serve -c recipes/gepa/examples/aime/serve.yaml
 ```
 
-The dry run checks the pi version and the pinned AIME splits, and makes no model calls. The
-[example's README](recipes/gepa/examples/aime/README.md) describes the run and its output.
+The second command downloads the problems and writes them as tasks. The
+[example's README](recipes/gepa/examples/aime/README.md) gives the change for Linux and the other commands: create
+the scenario, upload the tasks, and start the recipe.
 
 `GET /reef/harness` serves the published tree for the deployment's adapter. The files hold no endpoint, key or model: a
 client writes them where the agent reads them, and points the harness's model calls at Reef ([Connect an
@@ -229,42 +263,43 @@ the next session runs.
 
 ## 📚 Recipes and examples
 
-A scenario learns with a **recipe** and a **training algorithm**. The recipe is control's part: what a report becomes,
-when a job starts, and which version serves. The algorithm trains each job: a loss on Slime or Tinker, or a harness
-evolution method. Each algorithm is a built-in of its training backend and ships with `reef-infra`. A recipe file
-names one: `job-parameters.objective` for weights, and `evolution.method` for a harness.
+A scenario learns with a **recipe** and, for weights, a **training algorithm**. The recipe decides which reports train,
+when a job starts, and which version serves. The algorithm is the loss that trains each job. Each algorithm below is a
+built-in of its training backend and ships with `reef-infra`. The recipe names it, such as `sft`.
 
-- Weight algorithms need the GPU training stack or Tinker. Harness methods need only a model endpoint.
+- Weight recipes need the GPU training stack or Tinker. Harness recipes need a model endpoint and no GPU. The rounds of
+  a recipe run in Docker by default.
 - The recipes and the examples are in the [`recipes/`](recipes/) cookbook of this repository, and do not ship in the
   wheel. The [full catalog](https://reefinfra.ai/docs/user-guide/recipes/) lists every recipe and algorithm, the beta
   ones included.
-- To write a recipe, start from [`recipes/minimal/`](recipes/minimal/) and read
-  [Write a recipe](docs/developer-guide/write-a-recipe.rst). A new training algorithm goes into its backend: read
-  [Write an algorithm](docs/developer-guide/write-an-algorithm.rst).
+- To [write a recipe](docs/developer-guide/write-a-recipe.rst), copy [`recipes/minimal/`](recipes/minimal/).
+  You can also [write an algorithm](docs/developer-guide/write-an-algorithm.rst).
 
 **Recipes**
 
+Each one is a recipe directory. The algorithms `sao`, `sdft`, `sdpo` and `opd` below each have a recipe of the same name.
+
 | Recipe | Task type | What the recipe decides | Algorithm |
 |---|---|---|---|
-| [minimal](recipes/minimal/README.md) | Every task type | A reported run that passes your check is one sample. Each new version serves at once. | `sft` |
+| [minimal](recipes/minimal/README.md) | Every task type | A round trains on the reported runs that pass your check, and the next round serves the new version. | `sft` |
 | [TTT-Discover](https://reefinfra.ai/docs/user-guide/recipes/tttd/) | Open-ended discovery | The scored attempts at one problem form a grid of groups. One complete grid is one job. | `tttd` |
 | [OpenClaw-RL](https://reefinfra.ai/docs/user-guide/recipes/openclawrl/) | Online learning from usage | A judge model scores each turn from what follows it. Each judged turn is one sample. | `openclawrl` |
+| [Meta-Harness](recipes/meta_harness/README.md) | Offline tasks with a known answer | For a harness. A model reads the whole search and writes one new harness tree, code included. The tree serves when its mean score on your tasks is higher. | None: its script runs the search |
+| [GEPA](recipes/gepa/README.md) | Offline tasks with a known answer | For a harness. In each iteration, a model rewrites one text of an earlier harness from its runs on a few tasks. The new harness serves when its mean score on your tasks is higher. | None: its script runs the search |
+| [ACE](recipes/ace/README.md) | Online learning from usage | For a harness. Each round writes lessons from reported sessions into a playbook in the harness rules. | None: its script learns |
+| [ReasoningBank](recipes/reasoning_bank/README.md) | Online learning from usage | For a harness. Each round writes memory items from finished runs, served as harness skills. | None: its script learns |
 
 **Algorithms**
 
 | Algorithm | Backend | Task type | Trains | Example and measured results |
 |---|---|---|---|---|
-| `sft` | Slime, Tinker | Every task type | Weights, on demonstrations or imported examples | [SFT](https://reefinfra.ai/docs/user-guide/recipes/sft/) |
+| `sft` | Slime, Tinker | Every task type | Weights, on runs that passed a check, target responses or whole conversations | [minimal](recipes/minimal/README.md) |
 | `tttd` | Slime, Tinker | Open-ended discovery | Weights (LoRA) | [TTT-Discover](recipes/tttd/README.md): [circle packing and Erdős minimum overlap](recipes/tttd/examples/tttd/README.md#formal-8x64-results); [Guidance-TTT](recipes/tttd/examples/guidance_ttt/README.md): [TriMul](recipes/tttd/examples/guidance_ttt/results/README.md) |
 | `sao` | Slime | Offline tasks with a known answer | Weights | [SAO](https://reefinfra.ai/docs/user-guide/recipes/sao/): [IMOAnswerBench](recipes/sao/examples/imo_answerbench/README.md#results) |
 | `sdft` | Slime | Offline tasks with a known answer | Weights | [SDFT](https://reefinfra.ai/docs/user-guide/recipes/sdft/): [ToolAlpaca](recipes/sdft/examples/skill_stream/README.md#results) |
 | `sdpo` | Slime | Offline tasks with a known answer | Weights | [SDPO](https://reefinfra.ai/docs/user-guide/recipes/sdpo/): [SciKnowEval](recipes/sdpo/examples/sciknoweval/README.md#results) |
 | `opd` | Slime | Offline tasks with a known answer | Weights | [OPD](https://reefinfra.ai/docs/user-guide/recipes/opd/): [AIME 2024](recipes/opd/examples/math/README.md#results) |
 | `openclawrl` | Slime | Online learning from usage | Weights | [OpenClaw-RL](recipes/openclawrl/README.md): [GSM8K with a simulated student user](recipes/openclawrl/examples/openclawrl/README.md#results) |
-| `gepa` | Harness | Offline tasks with a known answer | Harness text: rules, skills and agent commands | [GEPA](recipes/gepa/README.md): [AIME 2025](recipes/gepa/examples/aime/README.md#the-validation-contract) |
-| `meta_harness` | Harness | Offline tasks with a known answer | Complete harness trees | [Meta-Harness](recipes/meta_harness/README.md): [Terminal-Bench](recipes/meta_harness/examples/terminal_bench/README.md#results) |
-| `ace` | Harness | Online learning from usage | A playbook of lessons in the harness rules | [ACE](recipes/ace/README.md) |
-| `reasoning_bank` | Harness | Online learning from usage | Memory items, served as harness skills | [ReasoningBank](recipes/reasoning_bank/README.md) |
 
 The task types:
 
@@ -272,7 +307,7 @@ The task types:
 - **Offline tasks with a known answer**: independent tasks from a fixed set, each with a reference answer.
 - **Online learning from usage**: sessions with a user, where the interaction itself is the signal.
 
-[`recipes/basic/`](recipes/basic/) is the record-only starting stack, outside the catalog. Each results page gives
+[`recipes/basic/`](recipes/basic/) is the simplest recipe: it reads reports and trains nothing. Each results page gives
 its task, evaluation setup, measurements and limits.
 
 ## 📐 Architecture
@@ -280,9 +315,12 @@ its task, evaluation setup, measurements and limits.
 <div align="center">
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-dark.svg">
-  <img src="docs/assets/architecture-light.svg" alt="Reef architecture: your harness calls the model through Reef inference, which records each call, and reports each run. The four parts of a recipe learn from them: the report type checks each report, the samples class turns reports and calls into samples and a job, the algorithm, a built-in of the training backend, trains the job, and the evaluation accepts the candidate as the new version or keeps the current one serving." width="1200">
+  <img src="docs/assets/architecture-light.svg" alt="Reef architecture: your agent calls the model through Reef inference, which records each call, and reports each run. A recipe learns from these records in rounds: its script picks runs and starts a job, or edits the harness; the algorithm, a built-in of the training backend, trains the job; and its tests pick the candidate that serves, or none." width="1200">
 </picture>
 </div>
+
+The figure shows one round of a recipe. A recipe is a directory: its script `src` picks the runs and starts the job, and
+its optional `tests` pick the candidate that serves. Without tests, the last candidate of the round serves.
 
 ## 📖 Learn more
 
@@ -290,9 +328,9 @@ Read [How Reef works](docs/getting-started/concepts.rst) first. Then six guides 
 production:
 
 1. [Use Reef](docs/user-guide/use-reef.rst): one workload through the whole loop, from a model call to a trained version that serves.
-2. [Write a recipe](docs/developer-guide/write-a-recipe.rst): define your own recipe: the report and samples classes that you write, and the algorithm and evaluation that it names.
-3. [Evolve a model](docs/user-guide/evolve-your-model.rst): the classes that a weight recipe file names, with the SDFT algorithm.
-4. [Evolve a harness](docs/user-guide/evolve-your-harness.rst): the classes that a harness recipe file names, with the GEPA method.
+2. [Write a recipe](docs/developer-guide/write-a-recipe.rst): define your own recipe directory: its manifest, its image and the script of its rounds.
+3. [Evolve a model](docs/user-guide/evolve-your-model.rst): a weight recipe directory, with the SDFT recipe: its rounds, the samples that Reef makes of a demonstration, and the `sdft` loss.
+4. [Evolve a harness](docs/user-guide/evolve-your-harness.rst): a harness recipe directory, with the GEPA recipe: its rounds, its search and its evaluations.
 5. [Connect an agent](docs/user-guide/connect-an-agent.rst): any OpenAI-compatible client, the Python client, or a coding agent such as Claude Code, Codex, OpenCode or pi.
 6. [Run Reef in production](docs/user-guide/production.rst): PostgreSQL, your GPUs or Tinker, sandboxes on E2B or Modal, and the interfaces that you can replace.
 

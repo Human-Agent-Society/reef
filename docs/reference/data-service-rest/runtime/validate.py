@@ -1,13 +1,12 @@
 """Check the business REST contracts, local references, examples and source mappings.
 
-Run this file directly, or run the parent validate.py to include the earlier design.
+The parent validate.py runs these checks.
 The source checks use isolated in-memory SQLite admission, not a running HTTP server.
 Network behavior, authorization and transaction races remain integration-test concerns.
 """
 
 from __future__ import annotations
 
-import importlib.util
 import json
 import re
 import textwrap
@@ -15,18 +14,18 @@ from contextlib import closing
 from pathlib import Path
 from typing import cast
 
-import yaml
 from jsonschema import Draft202012Validator, FormatChecker
 from referencing import Registry
-from referencing.jsonschema import DRAFT202012
 
-from reef.core.values import JsonValue
-from reef.data.contracts import QUEUES
-from reef.data.record_client import record_from_json
-from reef.data.resources import RESOURCES
+from reef.core.http.data import response_schemas, work_item
+from reef.core.http.records import record_from_json
+from reef.core.http.resources import DATA_ROUTES, RESOURCES
+from reef.core.work.catalog import CONTRACTS
+from reef.core.work.inference import SERVING_QUEUE
 from reef.data.tasks import read_tasks, submit_task
-from reef.data.wire import work_item
-from reef.storage.sql.coordination.store import SQLiteCoordinationDatabase, SQLWorkQueue
+from reef.protocol.base import JsonValue
+from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
+from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 
 DIRECTORY = Path(__file__).resolve().parent
 
@@ -42,7 +41,22 @@ def schema_validator(path: Path, name: str, registry: Registry) -> Draft202012Va
 
 def validate_runtime(documents: dict[Path, dict[str, JsonValue]], registry: Registry) -> tuple[int, int]:
     """Check collection coverage, actual admission, response decoding and important limits."""
-    contracts = {contract.name: contract for contract in QUEUES}
+    schemas = cast(dict, documents[DIRECTORY / "common.yaml"]["components"])["schemas"]
+    for name, expected in response_schemas().items():
+        actual = {key: value for key, value in schemas[name].items() if key != "description"}
+        if actual != expected:
+            raise ValueError(f"Common OpenAPI schema differs from Data: {name}")
+    documented = {
+        (method.upper(), path)
+        for source, document in documents.items()
+        if source.parent == DIRECTORY
+        for path, item in cast(dict, document.get("paths", {})).items()
+        for method in item
+        if method in {"get", "post", "put", "delete", "patch", "options", "head", "trace"}
+    }
+    registered = {(route.method, route.path) for route, _, _ in DATA_ROUTES}
+    if documented != registered:
+        raise ValueError(f"Runtime routes differ from Data operations: {sorted(documented ^ registered)}")
     resources = {resource.path: (name, resource) for name, resource in RESOURCES.items()}
     covered: set[str] = set()
     example_count = 0
@@ -66,8 +80,8 @@ def validate_runtime(documents: dict[Path, dict[str, JsonValue]], registry: Regi
         batch_response = schema_validator(path, "BatchResponse", registry)
         for example in schemas["Submit"]["examples"]:
             submit.validate(example)
-            role = contracts[name].producers[0]
-            if name == "serving":
+            role = CONTRACTS[name].producers[0]
+            if name == SERVING_QUEUE:
                 role = "evaluation" if example["operation"] == "candidate" else "inference"
             with closing(SQLiteCoordinationDatabase(None)) as database:
                 queue = SQLWorkQueue(database)
@@ -84,7 +98,7 @@ def validate_runtime(documents: dict[Path, dict[str, JsonValue]], registry: Regi
                 probe_count += 1
         for example in schemas["Resource"]["examples"]:
             parsed = work_item(example)
-            contract = contracts[name].work_kind(parsed.kind)
+            contract = CONTRACTS[name].work_kind(parsed.kind)
             if contract.payload_of(parsed).to_json() != parsed.payload:
                 raise ValueError(f"{path.name}: resource has a noncanonical typed input")
             example_count += 1
@@ -150,29 +164,3 @@ def validate_training_walkthrough(documents: dict[Path, dict[str, JsonValue]], r
         except ValueError as error:
             raise ValueError(f"runtime-training.rst body {index}: {error}") from error
     return len(blocks)
-
-
-def main() -> None:
-    """Reuse the existing OpenAPI validator with only the independent runtime documents."""
-    source = importlib.util.spec_from_file_location("reef_contract_validation", DIRECTORY.parent / "validate.py")
-    if source is None or source.loader is None:
-        raise RuntimeError("cannot load shared OpenAPI validation")
-    shared = importlib.util.module_from_spec(source)
-    source.loader.exec_module(shared)
-    documents = {}
-    for path in [*sorted(DIRECTORY.glob("*.yaml")), DIRECTORY.parent / "messages.schema.json"]:
-        documents[path] = json.loads(path.read_text()) if path.suffix == ".json" else yaml.safe_load(path.read_text())
-    registry = Registry().with_resources(
-        (path.as_uri(), DRAFT202012.create_resource(document)) for path, document in documents.items()
-    )
-    examples = shared.validate_documents(documents, registry)
-    source_examples, probes = validate_runtime(documents, registry)
-    walkthrough = validate_training_walkthrough(documents, registry)
-    print(
-        f"Validated {len(documents) - 1} independent OpenAPI files, {examples} examples, "
-        f"{source_examples} source examples, {probes} boundary probes and {walkthrough} training HTTP bodies."
-    )
-
-
-if __name__ == "__main__":
-    main()

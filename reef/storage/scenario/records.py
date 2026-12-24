@@ -12,13 +12,19 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 from reef.core.errors import ResourceConflictError
-from reef.core.records_types import AgentRecord, RecordLoss, RequestType
+from reef.core.records_types import RecordLoss
 from reef.core.trajectory.index import RecordLink
-from reef.core.values import JsonValue
+from reef.protocol.base import JsonValue
+from reef.protocol.records import AgentRecord, RequestType
 
 
 class RecordConflictError(ResourceConflictError):
-    """A record id already identifies different content."""
+    """A record id already identifies different content.
+
+    Its code is ``record_conflict``.
+    """
+
+    code = "record_conflict"
 
 
 class RecordAccess(ABC):
@@ -86,7 +92,7 @@ class RecordRetention:
 
     Retry metadata, indexes and database overhead are outside the body budget.
     Capacity alone triggers automatic eviction; records do not expire by age.
-    A sweep applies the budget (``DataStore.prune_records``), so the bodies can exceed it between two sweeps.
+    A sweep applies the budget (``RecordRetentionStore.prune``), so the bodies can exceed it between two sweeps.
     """
 
     max_bytes: int = 20 * 1024**3
@@ -166,6 +172,10 @@ class RecordStore(ABC):
     def count(self, scenario: str, *, request_type: RequestType | None = None, after_sequence: int = 0) -> int:
         """Count training-visible records by optional type and append sequence."""
 
+    def has_records(self, scenario: str, *, request_type: RequestType | None = None, after_sequence: int = 0) -> bool:
+        """Return whether at least one training-visible record matches the optional type and append sequence."""
+        return self.count(scenario, request_type=request_type, after_sequence=after_sequence) > 0
+
     @abstractmethod
     def last_sequence(self, scenario: str) -> int:
         """The append sequence of the newest training-visible record of ``scenario``; 0 when it has none."""
@@ -213,14 +223,4 @@ class RecordStore(ABC):
         """Release resources; repeated closes are harmless."""
 
 
-__all__ = [
-    "AgentRecord",
-    "AppendResult",
-    "RecordAccess",
-    "RecordConflictError",
-    "RecordLoss",
-    "RecordRetention",
-    "RecordStore",
-    "RequestType",
-    "StoredRecord",
-]
+__all__ = ["AppendResult", "RecordAccess", "RecordConflictError", "RecordRetention", "RecordStore", "StoredRecord"]

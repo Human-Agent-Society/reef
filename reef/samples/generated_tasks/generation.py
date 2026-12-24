@@ -2,7 +2,7 @@
 
 ``GeneratedTaskSamples`` (``samples.py``) submits a ``GenerationJob`` when a round is due, through its
 ``GenerationRequests``: the samples service runs the job with ``GenerationRunner``
-(``reef.samples.service.QueuedGenerations``), or, without a queue, ``LocalGenerations`` runs it at once. A generation
+(``reef.samples.service.generating.QueuedGenerations``), or, without a queue, ``LocalGenerations`` runs it at once. A generation
 job:
 
 1. Asks the generator for tasks, with the round's source sessions when the round has any.
@@ -35,12 +35,13 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from reef.core import AgentRecord
-from reef.core.job_data import TaskSample, sample_from_dict, sample_to_dict
-from reef.core.tasks import HarborTask, read_harbor_task, write_harbor_task
+from reef.core.tasks.harbor import HarborTask, read_harbor_task, write_harbor_task
 from reef.core.tasks.split import TaskSplit, TaskSplitConflictError, extend_split_by_source
-from reef.core.values import require_integer
 from reef.execution.jobs import Failed, SupportsReceipt
+from reef.protocol.base import require_integer
+from reef.protocol.records import AgentRecord
+from reef.protocol.samples import TaskSample, sample_from_dict, sample_to_dict
+from reef.protocol.samples.generator import TaskGenerationRequest
 from reef.samples.generated_tasks.generator import GeneratedTaskResult, HeldOutTask, RejectedTask, TaskGenerator
 from reef.samples.generated_tasks.results import (
     TaskRolloutResult,
@@ -50,7 +51,6 @@ from reef.samples.generated_tasks.results import (
     save_rollout_result,
 )
 from reef.samples.generated_tasks.training import published_train_tasks, task_item, train_task_names
-from reef.samples.generator.inputs import TaskGenerationRequest
 from reef.storage.data.tasks import (
     GenerationState,
     SplitName,
@@ -73,11 +73,20 @@ def split_source_ids(task: HarborTask) -> tuple[str, ...]:
     return tuple(record_id for record_id in task.source_agent_record_ids if record_id != designer_record_id)
 
 
-def assigned_split(store: TaskStore, task: HarborTask, *, seed: int, eval_fraction: float) -> SplitName:
+def assigned_split(
+    store: TaskStore,
+    task: HarborTask,
+    *,
+    seed: int,
+    eval_fraction: float,
+    source_cache: dict[str, tuple[str, ...]] | None = None,
+) -> SplitName:
     """Return the split of a task: the split of its published name, or else the split of its source records.
 
-    Tasks that share a source record get the same split, and a published task keeps its split. Raises
-    ``TaskSplitConflictError`` if the sources of the task join tasks of both splits.
+    Tasks that share a source record get the same split, and a published task keeps its split. When
+    ``source_cache`` is given, it caches ``files_digest -> source_record_ids`` across calls so already-published
+    tasks are not re-read from disk. Raises ``TaskSplitConflictError`` if the sources of the task join tasks of
+    both splits.
     """
     published = {stored.name: stored for stored in store.tasks()}
     existing = published.get(task.name)
@@ -89,12 +98,19 @@ def assigned_split(store: TaskStore, task: HarborTask, *, seed: int, eval_fracti
         seed=seed,
         eval_fraction=eval_fraction,
     )
+    previous_sources: dict[str, tuple[str, ...]] = {}
+    for name, stored in published.items():
+        digest = stored.files_digest
+        if source_cache is not None and digest in source_cache:
+            previous_sources[name] = source_cache[digest]
+        else:
+            sources = split_source_ids(read_harbor_task(store.path(digest)))
+            if source_cache is not None:
+                source_cache[digest] = sources
+            previous_sources[name] = sources
     assigned = extend_split_by_source(
         previous=previous,
-        previous_sources={
-            name: split_source_ids(read_harbor_task(store.path(stored.files_digest)))
-            for name, stored in published.items()
-        },
+        previous_sources=previous_sources,
         sources={task.name: split_source_ids(task)},
     )
     return "eval" if task.name in assigned.eval else "train"
@@ -336,7 +352,7 @@ class GenerationRunner:
     failed; it may be empty and contain repeated task names, since the store keeps only each task's first result.
 
     Purpose: the samples service runs each job of a ``generate_tasks`` item with a runner that it builds for the item
-    (``reef.samples.service.TaskGeneration``); ``LocalGenerations`` runs them with the stage's own runner. The runner
+    (``reef.samples.service.generating.TaskGeneration``); ``LocalGenerations`` runs them with the stage's own runner. The runner
     writes candidates, validation results, task publications and delivery markers. The stage reads them to schedule
     rounds and emit samples. The stage's job-end path calls ``save_result`` on its own runner, and saves the results
     that failed again before it asks for a delivery (``save_unsaved_results``). The scenario session owns and closes
@@ -522,6 +538,8 @@ class GenerationRunner:
         check_slots = asyncio.Semaphore(self.validation_concurrency)
         # The files of the published tasks, read once: each candidate that this attempt publishes adds its own.
         published_digests = {stored.files_digest for stored in task_store.tasks()}
+        source_cache: dict[str, tuple[str, ...]] = {}
+        publication = asyncio.Lock()
 
         async def publish_or_reject(index: int) -> None:
             candidate = candidates[index]
@@ -531,15 +549,25 @@ class GenerationRunner:
             if candidate.files_digest in published_digests:
                 task_store.reject_task(generation=job.generation, index=index, reason=refusal)
                 return
-            task = read_harbor_task(task_store.path(candidate.files_digest))
+            task = await asyncio.to_thread(read_harbor_task, task_store.path(candidate.files_digest))
             validation = await task_generator.validate(task)
             if not validation.is_valid:
                 task_store.reject_task(generation=job.generation, index=index, reason="; ".join(validation.errors))
             else:
                 try:
-                    split = assigned_split(task_store, task, seed=self.split_seed, eval_fraction=self.eval_fraction)
-                    task_store.publish_task(generation=job.generation, index=index, split=split)
-                    published_digests.add(candidate.files_digest)
+                    # One split and its publication at a time: the next split reads the tasks that this one published.
+                    async with publication:
+                        split = await asyncio.to_thread(
+                            assigned_split,
+                            task_store,
+                            task,
+                            seed=self.split_seed,
+                            eval_fraction=self.eval_fraction,
+                            source_cache=source_cache,
+                        )
+                        task_store.publish_task(generation=job.generation, index=index, split=split)
+                        published_digests.add(candidate.files_digest)
+                        source_cache[candidate.files_digest] = split_source_ids(task)
                 except (TaskConflictError, TaskSplitConflictError) as conflict:
                     task_store.reject_task(generation=job.generation, index=index, reason=str(conflict))
 
@@ -641,7 +669,7 @@ class GenerationRequests(ABC):
     ``GenerationOutcome`` or ``DeliveryOutcome`` with the job's receipt, or ``Failed`` for a job that did not finish.
     Purpose: the stage submits jobs (``GeneratedTaskStage.start_round``, ``deliver_later``) to its
     ``LaterGenerations`` and polls them (``finished_rounds``). Control runs them: ``LocalGenerations`` runs each job in
-    control's process, and ``reef.samples.service.QueuedGenerations`` sends it to the samples service.
+    control's process, and ``reef.samples.service.generating.QueuedGenerations`` sends it to the samples service.
     """
 
     @abstractmethod
@@ -664,7 +692,7 @@ class LaterGenerations(GenerationRequests):
     ``outcomes`` the outcomes that ``deliver`` took and ``poll`` has not given, in order. After ``close``, ``submit``
     takes no job.
     Purpose: a generated-task stage with rounds holds one, so the stage runs no job and opens no queue. The recipe
-    asks control to run each job (``reef.control.recipe.interface.GenerateTasks``), and gives the stage each outcome
+    asks control to run each job (``reef.control.recipe.interface.decisions.GenerateTasks``), and gives the stage each outcome
     (``CallFinished``).
     """
 

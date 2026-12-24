@@ -78,14 +78,14 @@ class TrainingStatus:
         # The stepping trainer's status is read once and reported again in its component block.
         stepping_pipeline_status = stepping_trainer.pipeline_status()
         pipeline = dict(stepping_pipeline_status)
-        if "manual" in stepping_trainer.pipeline.supported_training_modes:
+        if "manual" in stepping_trainer.pipeline.facts.training_modes:
             pipeline["pending_requests"] = current.pending_requests()
         block: dict[str, Any] = {
-            **current.commit_status,
+            **current.commits.commit_status,
             # The artifact that answers the scenario's requests now: the one that served_models names.
             "served_artifact_id": current.served_artifact_id(),
             "job_data_ready": job_data_ready,
-            "training_mode": stepping_trainer.pipeline.training_mode,
+            "training_mode": stepping_trainer.pipeline.context.training_mode,
             "pipeline": pipeline,
             "inference_admission": runtime.inference_admission_status if runtime is not None else None,
             # Each component's active artifact and training start, by artifact_id.
@@ -94,7 +94,7 @@ class TrainingStatus:
         if stepping_trainer.job_loop is not None:
             # The jobs the trainer waits on.
             state = JobLoopState.from_dict(stepping_trainer.state)
-            backend = stepping_trainer.job_loop.component.name
+            backend = stepping_trainer.job_loop.component.facts.name
             block["training_jobs"] = [{**job.to_dict(), "backend": backend} for job in state.jobs]
             block["finished_jobs"] = state.finished_jobs
         if runtime is not None and runtime.per_scenario_adapters:
@@ -102,11 +102,16 @@ class TrainingStatus:
         if len(current.trainers) > 1:
             # Each component's trainer commits on its own; report each one beside the scenario-wide commit number.
             components: dict[str, Any] = {}
+            latest = {
+                record.component: record
+                for record in current.snapshot_queries.records()
+                if record.operation == "training"
+            }
             for component_trainer in current.trainers:
-                last = current.last_commit_for(component_trainer.component)
+                last = latest.get(component_trainer.component)
                 components[str(component_trainer.component)] = {
                     "job_data_ready": component_trainer.trainer.job_data_ready(),
-                    "training_mode": component_trainer.trainer.pipeline.training_mode,
+                    "training_mode": component_trainer.trainer.pipeline.context.training_mode,
                     "pipeline": dict(
                         stepping_pipeline_status
                         if component_trainer.trainer is stepping_trainer

@@ -6,16 +6,14 @@ from contextlib import closing
 
 import pytest
 
-from reef.control.workers.scenario_deletes import (
-    DELETE_KIND,
-    DELETES_QUEUE,
-    SCENARIO_DELETES_CONTRACT,
-    ScenarioCleanupResult,
-    request_cleanup,
-)
-from reef.core.messages import EmptyMessage, MessageError
-from reef.storage.coordination.work_queue import WorkItem
-from reef.storage.sql.coordination.store import SQLiteCoordinationDatabase, SQLWorkQueue
+from reef.control.workers.scenario_deletes import request_cleanup
+from reef.core.messages import EmptyMessage
+from reef.core.work import scenario
+from reef.core.work.queue import WorkItem
+from reef.core.work.scenario import DELETE_KIND, DELETES_QUEUE, SCENARIO_DELETES_CONTRACT, ScenarioCleanupResult
+from reef.protocol.base import MessageError
+from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
+from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 
 
 @pytest.mark.unit
@@ -52,3 +50,12 @@ def test_a_cleanup_item_has_the_empty_payload() -> None:
         (item,) = queue.items(DELETES_QUEUE)
         assert item.id.startswith("scenario:math:") and (item.serial_key, dict(item.payload)) == ("scenario:math", {})
         assert SCENARIO_DELETES_CONTRACT.work_kind(DELETE_KIND).payload_of(item) == EmptyMessage()
+
+
+@pytest.mark.unit
+def test_cleanup_key_and_result_validation() -> None:
+    assert scenario.cleanup_key("math") == "scenario:math"
+    with pytest.raises(MessageError, match="deleted must be true or false"):
+        ScenarioCleanupResult(1, ())
+    with pytest.raises(MessageError, match="archived must be a list"):
+        ScenarioCleanupResult(True, (1,))

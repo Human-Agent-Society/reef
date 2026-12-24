@@ -12,11 +12,12 @@ import pytest
 from tests.support.runtime_stubs import StubTrainingComponent
 
 from reef.control.trainers.job_loop import JobLoop, JobLoopState
-from reef.core.job_data import JobData, TaskSample, TrajectorySample
 from reef.core.plugins import PluginConfigError
 from reef.core.training_request import TrainingRequest
+from reef.protocol.samples import TaskSample, TrajectorySample
+from reef.protocol.training.job_data import JobData
 from reef.samples.context import PipelineContext
-from reef.train.jobs import DistillJobData
+from reef.train.jobs.distill import DistillJobData
 
 TRAJECTORY = TrajectorySample({"schema_version": "ATIF-v1.4", "agent": {"name": "fixture"}, "steps": [{"step_id": 1}]})
 TASK = TaskSample(Path("task-a"))

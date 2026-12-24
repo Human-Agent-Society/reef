@@ -16,29 +16,25 @@ from tests.support.interface_control import MemoryControl
 from tests.support.recipe_host import EnvironSamples, PrintingSamples, ReadBackSamples
 
 from reef.config.settings import ServiceSettings
-from reef.control.recipe.host import (
-    CHILD_VARIABLES,
-    InProcessHost,
+from reef.control.recipe.channel import (
     ProcessConnection,
     RecipeChannel,
     RecipeFailedError,
     RecipeHostError,
     SocketConnection,
-    SubprocessHost,
     read_frame,
-    recipe_host,
     stages_json,
     write_frame,
 )
-from reef.control.recipe.interface import RecordArrived
+from reef.control.recipe.host import CHILD_VARIABLES, TLS_TRUST_VARIABLES, InProcessHost, SubprocessHost, recipe_host
+from reef.control.recipe.interface.events import RecordArrived
 from reef.control.recipe.stages import PipelineSettings
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core.plugins import PluginConfigError
-from reef.core.records_types import AgentRecord, RequestType
-from reef.samples import Samples
-from reef.samples.base import NoSamples
+from reef.protocol.records import AgentRecord, RequestType
+from reef.samples.base import NoSamples, Samples
 from reef.samples.context import PipelineContext, RecordReader
-from reef.train.jobs import Jobs, NoJobData
+from reef.train.jobs.base import Jobs, NoJobData
 
 
 def stages(samples: type[Samples] = NoSamples, config: dict | None = None) -> PipelineSettings:
@@ -131,10 +127,12 @@ def test_a_recipe_in_its_own_process_gets_no_variable_of_controls_environment() 
 
 def test_a_recipe_in_its_own_process_answers_and_gets_no_credential(monkeypatch) -> None:
     monkeypatch.setenv("REEF_SECRET_FOR_THE_TEST", "do-not-pass")
+    monkeypatch.setenv("SSL_CERT_FILE", "/etc/ssl/custom-ca.pem")
+    monkeypatch.setenv("SSL_CERT_DIR", "/etc/ssl/custom-certs")
     channel = SubprocessHost().start(stages(PrintingSamples), PipelineContext("s"))
     try:
         # A line that the recipe's code printed went to stderr, so the frames still read.
-        assert channel.describe().samples_class.endswith("PrintingSamples")
+        assert channel.facts.samples_class.endswith("PrintingSamples")
         record = AgentRecord.create(scenario="s", request_type=RequestType.INFERENCE, payload={})
         assert channel.handle(RecordArrived(record), MemoryControl(channel)) == ()
         assert channel.progress().due_in_seconds is None
@@ -143,7 +141,42 @@ def test_a_recipe_in_its_own_process_answers_and_gets_no_credential(monkeypatch)
     assert not channel.alive()
     environment = SubprocessHost.child_environment()
     assert "REEF_SECRET_FOR_THE_TEST" not in environment
+    assert "SSL_CERT_FILE" not in environment
+    assert "SSL_CERT_DIR" not in environment
     assert set(environment) <= {*CHILD_VARIABLES, "PYTHONPATH"}
+    tls_environment = SubprocessHost.child_environment(include_tls_trust=True)
+    assert "REEF_SECRET_FOR_THE_TEST" not in tls_environment
+    assert tls_environment["SSL_CERT_FILE"] == "/etc/ssl/custom-ca.pem"
+    assert tls_environment["SSL_CERT_DIR"] == "/etc/ssl/custom-certs"
+    assert set(tls_environment) <= {*CHILD_VARIABLES, *TLS_TRUST_VARIABLES, "PYTHONPATH"}
+
+
+def test_subprocess_host_forwards_tls_trust_only_with_data_service_reads(monkeypatch) -> None:
+    from reef.storage.scenario.data_service import DataServiceReads, StaticDataServiceCredentials
+
+    captured: list[bool] = []
+
+    class RecordingSubprocessHost(SubprocessHost):
+        def connect(self, context: PipelineContext, *, include_tls_trust: bool = False) -> ProcessConnection:
+            captured.append(include_tls_trust)
+            raise RecipeHostError("stop before spawning")
+
+    host = RecordingSubprocessHost()
+    reads = DataServiceReads("https://data.example.test", StaticDataServiceCredentials("token"))
+    with pytest.raises(RecipeHostError, match="stop before spawning"):
+        host.start(stages(NoSamples), PipelineContext("s"))
+    with pytest.raises(RecipeHostError, match="stop before spawning"):
+        host.start(stages(NoSamples), PipelineContext("s"), reads=reads)
+    assert captured == [False, True]
+
+
+def test_a_recipe_in_its_own_process_takes_the_plain_http_hosts_of_the_deployment() -> None:
+    from reef.storage.scenario.data_service import DataServiceReads, StaticDataServiceCredentials
+
+    credentials = StaticDataServiceCredentials("token")
+    reads = DataServiceReads("http://cell-data.reef.svc", credentials, http_hosts=frozenset({"cell-data.reef.svc"}))
+    channel = SubprocessHost().start(stages(NoSamples), PipelineContext("s"), reads=reads)
+    channel.close()
 
 
 def test_a_config_that_the_recipe_refuses_stops_its_start() -> None:
@@ -160,29 +193,29 @@ def stand_in(code: str, timeout_seconds: float = 5.0) -> RecipeChannel:
 def test_a_recipe_that_sends_no_frame_in_time_is_stopped() -> None:
     channel = stand_in("import time; time.sleep(60)", timeout_seconds=0.5)
     with pytest.raises(RecipeHostError, match=r"no frame in 0\.5 s"):
-        channel.describe()
+        channel.progress()
     assert not channel.alive()
 
 
 def test_a_recipe_that_exits_fails_its_request() -> None:
     channel = stand_in("import sys; sys.stdin.buffer.read(4)")
     with pytest.raises(RecipeHostError, match="stream ended"):
-        channel.describe()
+        channel.progress()
     assert not channel.alive()
 
 
 def test_a_failure_of_a_known_type_crosses_as_itself_and_a_query_outside_a_read_is_refused() -> None:
     code = (
         "import sys, json, struct\n"
-        "from reef.control.recipe.host import read_frame, write_frame\n"
+        "from reef.control.recipe.channel import read_frame, write_frame\n"
         "read_frame(sys.stdin.buffer)\n"
-        "write_frame(sys.stdout.buffer, {'query': 'served', 'arguments': {}})\n"
+        "write_frame(sys.stdout.buffer, {'query': 'running_job_ids', 'arguments': {}})\n"
         "answer = read_frame(sys.stdin.buffer)\n"
         "write_frame(sys.stdout.buffer, {'failure': {'type': 'ValueError', 'message': json.dumps(answer)}})\n"
     )
     channel = stand_in(code)
     with pytest.raises(ValueError, match="reads nothing of the scenario"):
-        channel.describe()
+        channel.progress()
     channel.kill()
 
 
@@ -191,13 +224,13 @@ def test_the_deployment_names_its_recipe_host() -> None:
     assert isinstance(recipe_host("in_process"), InProcessHost)
     assert recipe_host({"module": "subprocess", "config": {"timeout_seconds": 5}}).timeout_seconds == 5.0
     for setting, message in (
-        ("elsewhere", r"unknown reef\.recipe_host 'elsewhere'"),
+        ("elsewhere", r"unknown reef\.recipe-host 'elsewhere'"),
         ({"module": "subprocess", "config": {"timeout_seconds": 0}}, "timeout_seconds, a positive number"),
         ({"module": "in_process", "config": {"x": 1}}, "x"),
     ):
         with pytest.raises(PluginConfigError, match=message):
             recipe_host(setting)
-    with pytest.raises(PluginConfigError, match=r"reef\.recipe_host"):
+    with pytest.raises(PluginConfigError, match=r"reef\.recipe-host"):
         ServiceSettings(recipe_host="elsewhere")
 
 
@@ -210,7 +243,7 @@ def trained_jobs(pipeline: TrainingPipeline, records: list[AgentRecord], job_sam
         while pipeline.ready(job_samples):
             data = pipeline.build_job_data(job_samples)
             jobs.append((data.data_id, data.samples))
-            pipeline.acknowledge(data.data_id)
+            pipeline.job_data.acknowledge(data.data_id)
     return jobs
 
 
@@ -228,7 +261,7 @@ def test_a_pipeline_trains_the_same_jobs_with_its_recipe_in_another_process(monk
         assert isinstance(remote.recipe, RecipeChannel)
         assert remote.facts == in_process.facts
         with pytest.raises(TypeError, match="runs in another process"):
-            assert remote.samples is not None
+            assert remote.classic_recipe is not None
         expected = trained_jobs(in_process, records, 3)
         assert expected, "the script makes at least one job"
         assert trained_jobs(remote, records, 3) == expected
@@ -278,7 +311,7 @@ def test_a_recipe_that_listens_on_a_port_answers_over_a_socket() -> None:
     try:
         connection = SocketConnection.connect("127.0.0.1", port, timeout_seconds=30)
         channel = RecipeChannel.started(connection, stages(), PipelineContext("s"), None, timeout_seconds=10)
-        assert channel.describe().samples_class.endswith("NoSamples")
+        assert channel.facts.samples_class.endswith("NoSamples")
         channel.close()
         assert not channel.alive()
         # The recipe's process ends with its connection.
@@ -289,8 +322,9 @@ def test_a_recipe_that_listens_on_a_port_answers_over_a_socket() -> None:
 
 
 def test_a_recipe_port_that_no_recipe_opens_fails_to_connect() -> None:
+    # The socket holds the port without listening, so no other process can open it while the test connects.
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
-    with pytest.raises(RecipeHostError, match="did not connect"):
-        SocketConnection.connect("127.0.0.1", port, timeout_seconds=0.5)
+        with pytest.raises(RecipeHostError, match="did not connect"):
+            SocketConnection.connect("127.0.0.1", port, timeout_seconds=0.5)

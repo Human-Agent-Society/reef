@@ -1,8 +1,8 @@
 """``ScoredRolloutProcessor``: Reef's own trajectory processor, which keeps the scored rollouts of an evaluation.
 
-A recipe's procedure asks control for a processing of the rollouts of an evaluation (``ProcessTrajectories``). A
-deployment can give control a processor of its own (``RecipeCallRunner.use_processor``). Without one, a Reef service
-uses this processor, so that a procedure such as ``reef.control.recipe.rounds.Rounds`` runs on Reef alone.
+A recipe asks control for a processing of the rollouts of an evaluation (``ProcessTrajectories``). A deployment can
+give control a processor of its own (``RecipeCallRunner.use_processor``). Without one, a Reef service uses this
+processor, so that such a recipe runs on Reef alone.
 
 The request is ``{evaluation_id, name, min_score?}``:
 
@@ -20,13 +20,13 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
-from reef.control.dispatcher import Dispatcher
-from reef.control.operations.evaluation_reads import EvaluationReads
-from reef.control.operations.recipe_calls import TrajectoryProcessor
-from reef.core.errors import ReefError
-from reef.core.values import JsonValue
-from reef.evaluation.service.worker import EVALUATION_ROLLOUT_KIND_CONTRACT, rollout_of
-from reef.storage.data.store import NewItem
+from reef.control.evaluation_reads_calls import EvaluationCallReads
+from reef.control.operations.trajectory_processor import TrajectoryProcessor
+from reef.core.work.evaluation import EVALUATION_ROLLOUT_KIND_CONTRACT, rollout_of
+from reef.protocol.base import JsonValue, ReefError
+from reef.storage.data.items import NewItem
+from reef.storage.data.sets import RECIPE_RUN_SOURCE_KEY_PREFIX
+from reef.storage.data.store import DataStore
 
 REQUEST_KEYS = frozenset({"evaluation_id", "name", "min_score"})
 #: The kind of the stored set that a run writes.
@@ -36,23 +36,24 @@ TRAJECTORY_SET = "trajectory_set"
 class ScoredRolloutProcessor(TrajectoryProcessor):
     """Writes the scored rollouts of an evaluation, with a score of at least ``min_score``, into a trajectory set.
 
-    Values: ``dispatcher`` holds the scenarios and the data store. ``reads`` reads an evaluation and the trajectories
-    of its rollouts. ``results`` holds the result of each run that ``start`` did since the processor was built, by
-    scenario and run ID.
+    Values: ``store`` is the destination data store or None when the deployment has none. ``reads``
+    provides evaluations and rollout trajectories. ``results`` maps each completed (scenario, owner,
+    run ID) to the set name and counts of scored rollouts read, kept and trajectories written.
 
-    Operations: ``start`` does the whole run before it returns. The set of a run is the stored set with the source
-    key ``recipe-run:<scenario>:<run_id>``, and each item's ID comes from the set and the rollout, so a second
-    ``start`` of a run writes the same set and the same items again and changes nothing. ``end`` gives the result
-    of a run that ``start`` did in this process. Control asks for a run again after a restart, so ``start`` comes
-    before each ``end``.
+    Operations: ``start`` requires a data store and an ended evaluation. It processes the current
+    rollouts on each call. The owner and source key ``recipe-run:<scenario>:<run_id>`` select the
+    set. Replaying unchanged input reuses each item by set, rollout and conversation index.
+    A new score can change the selection. A different body for an existing item ID raises
+    ``ItemConflictError``. ``end`` returns the latest successful result in this process or raises
+    ``ReefError`` when the process has no result for this run.
 
     Purpose: the service assembly gives it to the runner of the recipes' calls of a Reef service.
     """
 
-    def __init__(self, dispatcher: Dispatcher, reads: EvaluationReads) -> None:
-        self.dispatcher = dispatcher
+    def __init__(self, store: DataStore | None, reads: EvaluationCallReads) -> None:
+        self.store = store
         self.reads = reads
-        self.results: dict[tuple[str, str], Mapping[str, JsonValue]] = {}
+        self.results: dict[tuple[str, str, str], Mapping[str, JsonValue]] = {}
 
     def start(self, scenario: str, owner: str, run_id: str, request: Mapping[str, JsonValue]) -> None:
         if not set(request) <= REQUEST_KEYS:
@@ -64,7 +65,7 @@ class ScoredRolloutProcessor(TrajectoryProcessor):
             raise ValueError("name is the non-empty title of the set that the run writes")
         if min_score is not None and (isinstance(min_score, bool) or not isinstance(min_score, (int, float))):
             raise ValueError("min_score is a number")
-        store = self.dispatcher.data_store
+        store = self.store
         if store is None:
             raise ValueError("this deployment has no data store to write a trajectory set to")
         evaluation = self.reads.get(scenario, evaluation_id)
@@ -73,10 +74,10 @@ class ScoredRolloutProcessor(TrajectoryProcessor):
         if evaluation.finished_at is None:
             raise ValueError(f"evaluation {evaluation_id!r} is {evaluation.state}")
         source = {"kind": "recipe_run", "scenario": scenario, "evaluation_id": evaluation_id}
-        written, _ = store.create_set(
+        written, _ = store.stored_sets.create(
             owner,
             TRAJECTORY_SET,
-            source_key=f"recipe-run:{scenario}:{run_id}",
+            source_key=f"{RECIPE_RUN_SOURCE_KEY_PREFIX}{scenario}:{run_id}",
             attributes={"title": name, "source": source},
         )
         read = kept = trajectory_count = 0
@@ -106,7 +107,7 @@ class ScoredRolloutProcessor(TrajectoryProcessor):
                 ],
             )
             trajectory_count += len(scored)
-        self.results[(scenario, run_id)] = {
+        self.results[(scenario, owner, run_id)] = {
             "set": written.name,
             "read": read,
             "kept": kept,
@@ -114,7 +115,7 @@ class ScoredRolloutProcessor(TrajectoryProcessor):
         }
 
     def end(self, scenario: str, owner: str, run_id: str) -> Mapping[str, JsonValue] | None:
-        result = self.results.get((scenario, run_id))
+        result = self.results.get((scenario, owner, run_id))
         if result is None:
             raise ReefError(f"no trajectory processing run {run_id!r} of scenario {scenario!r} ran in this process")
         return result

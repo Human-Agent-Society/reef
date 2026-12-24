@@ -18,18 +18,9 @@ import queue
 import threading
 from dataclasses import dataclass
 
-from reef.control.recipe.interface import CallFinished, ProcessTrajectories, RequestTraining, StartEvaluation
-
-#: Client-supplied training request IDs cannot use the namespace of calls from control.
-RECIPE_CALL_PREFIX = "recipe:"
-TRAINING_PREFIX = "training:"
-
-
-def reserved_request_id(request_id: str) -> bool:
-    """Reserve both legacy local keys and the scenario-qualified keys of recipe training requests."""
-    return request_id.startswith(RECIPE_CALL_PREFIX) or (
-        request_id.startswith(TRAINING_PREFIX) and f":{RECIPE_CALL_PREFIX}" in request_id
-    )
+from reef.control.recipe.interface.decisions import ProcessTrajectories, RequestTraining, StartEvaluation
+from reef.control.recipe.interface.events import CallFinished
+from reef.core.http.records import RECIPE_CALL_PREFIX, TRAINING_PREFIX
 
 
 @dataclass(frozen=True)
@@ -94,7 +85,7 @@ class RecipeCalls:
     ``close()`` adds None to ``submitted``. Every operation is safe from any thread.
 
     Purpose: the service assembly makes one for a process that makes the calls, and gives it to the trainers
-    (``TrainingPipeline.use_recipe_calls``) and to ``RecipeCallRunner``.
+    (``TrainingPipeline.recipe_calls``) and to ``RecipeCallRunner``.
     """
 
     def __init__(self) -> None:
@@ -117,4 +108,4 @@ class RecipeCalls:
         self.submitted.put(None)
 
 
-__all__ = ["RecipeCall", "RecipeCalls", "reserved_request_id"]
+__all__ = ["RecipeCall", "RecipeCalls"]

@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import os
 import shutil
+import stat
 import uuid
 from collections.abc import Mapping
 from pathlib import Path
 
-from reef.artifact.artifact import LOCAL_SNAPSHOT_PREFIX, Artifact, ArtifactPublicationError, SnapshotRef
+from reef.artifact.artifact import Artifact, ArtifactPublicationError
 from reef.core.components import COMPONENTS_METADATA_KEY, ComponentEntry, SnapshotComponents
+from reef.core.snapshot import LOCAL_SNAPSHOT_PREFIX, SnapshotRef
 
 
 def link_or_copy(source: str, destination: str) -> None:
@@ -21,6 +23,19 @@ def link_or_copy(source: str, destination: str) -> None:
     try:
         os.link(os.path.realpath(source), destination)
     except OSError:
+        shutil.copy2(source, destination)
+
+
+def link_immutable_or_copy(source: str, destination: str) -> None:
+    """Hard-link read-only regular files and copy writable files or symlinks.
+
+    Materialized LFS objects are stored read-only (``0o444``), so linking them preserves inode identity without
+    exposing mutable caller files to aliasing.
+    """
+    status = os.lstat(source)
+    if stat.S_ISREG(status.st_mode) and (status.st_mode & 0o222) == 0:
+        link_or_copy(source, destination)
+    else:
         shutil.copy2(source, destination)
 
 
@@ -69,4 +84,4 @@ def compose_snapshot(components: Mapping[str, Artifact], *, directory: Path) -> 
     )
 
 
-__all__ = ["compose_snapshot", "link_or_copy"]
+__all__ = ["compose_snapshot", "link_immutable_or_copy", "link_or_copy"]

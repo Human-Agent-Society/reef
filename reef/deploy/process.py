@@ -21,7 +21,7 @@ from typing import Any, TextIO
 
 import yaml
 
-from reef.config.loading import interpolate_config
+from reef.core.config import interpolate_config
 from reef.execution import owner_guard
 from reef.execution.listener import LISTENER_FD_ENV
 

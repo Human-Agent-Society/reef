@@ -9,8 +9,8 @@ from reef.control.api.pages.artifact import harness_artifact_page
 from reef.control.api.pages.request import harness_request_page
 from reef.control.api.request_handling import RequestHandling
 from reef.control.operations.harness import harness_request_progress, harness_step_records
-from reef.core.http.wire import scenario_header
-from reef.core.records_types import SCENARIO_HEADER
+from reef.core.http.web import add_public_route
+from reef.core.http.wire import SCENARIO_HEADER, scenario_header
 
 
 def page_headers(headers: Mapping[str, str], query: Mapping[str, str]) -> dict[str, str]:
@@ -20,9 +20,9 @@ def page_headers(headers: Mapping[str, str], query: Mapping[str, str]) -> dict[s
     header; the header wins when both are present. The page key stands in for
     the token in :mod:`reef.core.http.auth`, for the page routes alone.
     """
-    merged = dict(headers.items())
+    merged = {key.lower(): value for key, value in headers.items()}
     scenario = query.get("scenario", "").strip()
-    if scenario and not any(key.lower() == SCENARIO_HEADER for key in merged):
+    if scenario and SCENARIO_HEADER not in merged:
         merged[SCENARIO_HEADER] = scenario
     return merged
 
@@ -68,15 +68,15 @@ def register_system_routes(app: web.Application, *, request_handling: RequestHan
         return web.json_response(result, headers={"Cache-Control": "no-store"})
 
     async def status(request: web.Request) -> web.Response:
-        value = await asyncio.to_thread(lambda: dispatcher.build_training_status())
+        value = await asyncio.to_thread(lambda: dispatcher.training_status.build())
         return web.json_response(value)
 
     # One to nine digits: a step that is no number, or longer than any catalog, is no row; the router's own 404 answers it.
-    app.router.add_get(r"/reef/harness/artifacts/{step:\d{1,9}}/page", artifact_page)
-    app.router.add_get(r"/reef/harness/artifacts/{step:\d{1,9}}/records", step_records)
-    app.router.add_get("/reef/harness/requests/{record_id}/page", request_page)
-    app.router.add_get("/reef/harness/requests/{record_id}/progress", request_progress)
-    app.router.add_get("/reef/status", status)
+    add_public_route(app, "system.get_artifact_page", artifact_page)
+    add_public_route(app, "system.get_step_records", step_records)
+    add_public_route(app, "system.get_request_page", request_page)
+    add_public_route(app, "system.get_request_progress", request_progress)
+    add_public_route(app, "system.get_status", status)
 
 
 __all__ = ["register_system_routes"]

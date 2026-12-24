@@ -20,7 +20,7 @@ is what Reef adds around that agent:
   weeks left) and the discounted changes of the weeks after it, scaled
   against the weeks before;
 - the pace of the game: every model call waits until the batches the
-  reported turns filled have committed a training snapshot.
+  reported turns filled have trained, and their versions serve.
 
 What the model is asked, what it may call, and what its tools return are
 the benchmark's; what this module decides is where the calls go, when a
@@ -28,7 +28,7 @@ week is credited, and how long the game waits for the trainer.
 
 Connection settings come from the environment set by ``run.sh``:
 
-- ``REEF_SERVICE_URL`` (required), ``REEF_SCENARIO``, ``REEF_TOKEN``,
+- ``REEF_SERVICE_URL`` and ``REEF_TOKEN`` (required), ``REEF_SCENARIO``,
   ``REEF_TIMEOUT_S``
 - ``CEOBENCH_LLM_TIMEOUT_S`` (default 1800): how long one model call may
   take, a paced hold included; the benchmark's loop retries a timeout.
@@ -67,8 +67,8 @@ report is posted, so the stack serves the base model for the whole rollout
 and trains nothing. The pacer is off with it.
 
 ``CEOBENCH_PACE_BATCH`` (0 or unset: off) paces the game to the trainer. Set
-to the recipe's batch size, every model call waits until each batch the
-reported turns filled has committed a training snapshot, so a week is played
+to the ``job_samples`` of the recipe run, every model call waits until the
+version of each batch the reported turns filled serves, so a week is played
 by a policy trained on every week the credit window has closed, and no turn
 is generated while a step publishes its adapter.
 ``CEOBENCH_PACE_TIMEOUT_S`` (default 1800) bounds one such wait.
@@ -110,6 +110,7 @@ from .report import (
     WeekStart,
     dashboards,
     post_week_reports,
+    turn_trains,
 )
 from .tools import DEFAULT_BASH_TIMEOUT_S, ContainerTools
 from .values import JsonValue
@@ -355,7 +356,7 @@ class HarborAgent(BaseAgent):
         if not self.service_url:
             raise ValueError("the ceobench harness requires REEF_SERVICE_URL")
         self.scenario = environ.get("REEF_SCENARIO", "ceobench-sao")
-        self.token = environ.get("REEF_TOKEN", "reef-local")
+        self.token = environ["REEF_TOKEN"]
         self.seed = int(seed)
         self.days = int(days)
         self.client = ReefClient(
@@ -620,11 +621,10 @@ class HarborAgent(BaseAgent):
         if self.pacer is None:
             return
         posted = sum(
-            1
+            turn_trains(turn, self.max_tokens)
             for posted_week, entry in self.records.weeks.items()
             if posted_week in self.records.posted
-            for receipt, tokens, decision in entry.turns
-            if decision is not None and (not self.max_tokens or tokens <= self.max_tokens)
+            for turn in entry.turns
         )
         waited = self.pacer.wait(week, posted)
         if waited > 1.0:
@@ -705,7 +705,7 @@ class HarborAgent(BaseAgent):
                 start.cash,
                 cash_end,
                 len(posted),
-                sum(1 for receipt, tokens, decision in entry.turns if decision is not None),
+                sum(1 for turn in entry.turns if turn["decision"] is not None),
                 len(entry.turns),
             )
         return len(finished)

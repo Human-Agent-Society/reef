@@ -10,8 +10,9 @@ import pytest
 import tests
 from tests.support.harness_jobs import PI_SEED, harness_backend
 
-from reef.evaluation.harness import HarnessCandidate, TaskScorer
-from reef.execution.executor import Executor, ExecutorLaunch, WorkerSpec
+from reef.evaluation.harness.evaluator import HarnessCandidate
+from reef.evaluation.harness.scoring import TaskScorer
+from reef.execution.executor.base import Executor, ExecutorLaunch, WorkerSpec
 from reef.execution.executor.config import executor_settings
 from reef.execution.executor.requirements import ExecutionRequirements
 

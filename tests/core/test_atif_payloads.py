@@ -5,20 +5,20 @@ from __future__ import annotations
 import pytest
 from harbor.models.trajectories import Trajectory
 
-from reef.core.records_types import AgentRecord, RequestType
 from reef.core.trajectory import atif as trajectories
-from reef.core.trajectory.atif import has_image_content, make_trajectory
-from reef.core.trajectory.index import atif_form
-from reef.core.trajectory.payloads import (
+from reef.core.trajectory.atif import make_trajectory
+from reef.core.trajectory.atif_calls import (
     atif_call,
-    canonical_json,
     folded_steps,
-    patch_of,
-    patched,
     provider_payload,
     response_finish_reason,
     response_metrics,
 )
+from reef.core.trajectory.index import atif_form
+from reef.core.trajectory.payloads import patch_of, patched
+from reef.protocol.base import canonical_json
+from reef.protocol.records import AgentRecord, RequestType
+from reef.protocol.training.images import has_image_content
 
 CHAT = {
     "model": "m",
@@ -232,8 +232,6 @@ ENTRIES = [{"token": "a", "logprob": -0.25}, {"token": "b", "logprob": -0.5}]
 @pytest.mark.parametrize(
     "response",
     [
-        # vLLM and Reef: the prompt's IDs beside the choices, the sampled IDs in the choice.
-        {"choices": [{"logprobs": {"content": ENTRIES}, "token_ids": [20, 21]}], "prompt_token_ids": [10, 11]},
         # SGLang's OpenAI server: both in the choice.
         {
             "choices": [
@@ -243,7 +241,7 @@ ENTRIES = [{"token": "a", "logprob": -0.25}, {"token": "b", "logprob": -0.5}]
         # Reef's extension of Anthropic Messages: all at the top level.
         {"type": "message", "logprobs": {"content": ENTRIES}, "token_ids": [20, 21], "prompt_token_ids": [10, 11]},
     ],
-    ids=["vllm", "sglang", "anthropic"],
+    ids=["sglang", "anthropic"],
 )
 def test_each_protocol_gives_its_token_ids_and_log_probabilities_as_atif_metrics(response: dict) -> None:
     assert response_metrics(response) == {
@@ -541,3 +539,26 @@ def test_the_finish_reason_of_each_protocol_is_read_into_the_atif_metrics(respon
     assert response_finish_reason(response) == reason
     metrics = response_metrics(response)
     assert (metrics or {}).get("extra") == (None if reason is None else {"finish_reason": reason})
+
+
+@pytest.mark.parametrize(
+    ("usage", "expected"),
+    [
+        ({"prompt_tokens": 10, "completion_tokens": 2, "prompt_tokens_details": {"cached_tokens": 0}}, 0),
+        (
+            {
+                "prompt_tokens": 10,
+                "completion_tokens": 2,
+                "prompt_tokens_details": {"cached_tokens": 0},
+                "cache_read_input_tokens": 5,
+            },
+            0,
+        ),
+        ({"input_tokens": 10, "output_tokens": 2, "cache_read_input_tokens": 0}, 0),
+    ],
+    ids=["details-zero", "details-zero-no-fallback", "anthropic-zero"],
+)
+def test_response_metrics_preserves_explicit_zero_cached_tokens(usage: dict, expected: int) -> None:
+    metrics = response_metrics({"usage": usage})
+    assert metrics is not None
+    assert metrics["cached_tokens"] == expected

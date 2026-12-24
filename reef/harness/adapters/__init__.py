@@ -12,13 +12,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from reef.harness.adapters.descriptor import (
-    ADAPTER_FILE,
-    AdapterDescriptor,
-    DescriptorError,
-    external_descriptors,
-    load_descriptor,
-)
+from reef.harness.adapters.descriptor import ADAPTER_FILE, AdapterDescriptor, DescriptorError
+from reef.harness.adapters.descriptor_parser import external_descriptors, load_descriptor
 
 BUILTIN_ADAPTERS = ("claude", "codex", "dsh", "hermes", "native", "opencode", "pi", "python")
 

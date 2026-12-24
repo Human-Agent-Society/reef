@@ -18,16 +18,20 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-import yaml
 from aiohttp.test_utils import TestServer
 from reef_client.client import ReefClientError
-from tests.support.task_service_stubs import generator_state
+from tests.support.proposing_generator import ProposingGenerator, tinker_deployment
 
-from recipes.beta.spade import SpadeTaskGenerator
 from reef.config.parsing import service_config_from_mapping
-from reef.core import AgentRecord, RequestType
-from reef.core.served_models import ACTIVE
-from reef.core.tasks import HarborTask, read_harbor_task
+from reef.core.http.generator import (
+    WireError,
+    designer_request_document,
+    rollout_document,
+    rollout_from_document,
+    source_records_from_document,
+)
+from reef.core.tasks.harbor import HarborTask, read_harbor_task
+from reef.core.work.inference import ACTIVE
 from reef.deploy.generator import GeneratorSettings
 from reef.deploy.generator_process import generator_server
 from reef.deploy.orchestrator import resolve_deployment_config
@@ -37,40 +41,37 @@ from reef.execution.sandbox.task_environment import (
     DockerProbe,
     EnvironmentVariableProbe,
     ModuleProbe,
+    ReadinessProbe,
 )
-from reef.harness.harbor.rollouts import ReefEvalLab, RolloutTurn, TaskRollout, TaskRolloutRunner, rewards_of
-from reef.samples.generated_tasks.results import TaskRolloutResult
-from reef.samples.generator import (
-    Designer,
-    DesignerAnswer,
-    DesignerError,
+from reef.harness.harbor.rollouts import ReefEvalLab, TaskRolloutRunner
+from reef.protocol.records import AgentRecord, RequestType
+from reef.protocol.samples.generator import (
     DesignerRequest,
+    OracleResult,
+    RolloutTurn,
+    TaskGenerationRequest,
+    TaskRollout,
+)
+from reef.samples.generated_tasks.results import TaskRolloutResult
+from reef.samples.generator.client import (
     DuplicateTaskError,
     GeneratorError,
+    HttpGenerator,
+    TaskNameConflictError,
+    WrittenTask,
+)
+from reef.samples.generator.designer import Designer, DesignerAnswer, DesignerError
+from reef.samples.generator.harbor import OracleUnavailableError
+from reef.samples.generator.server import (
     GeneratorRollouts,
     GeneratorServer,
     HarborChecks,
-    HttpGenerator,
-    OracleResult,
-    OracleUnavailableError,
-    ReadinessProbe,
+    HarborProbe,
     ReefGeneratorRollouts,
     TaskChecks,
-    TaskNameConflictError,
-    WrittenTask,
     readiness_probes,
 )
-from reef.samples.generator.inputs import TaskGenerationRequest
-from reef.samples.generator.server import HarborProbe
-from reef.samples.generator.wire import (
-    WireError,
-    designer_request_document,
-    rollout_document,
-    rollout_from_document,
-    source_records_from_document,
-    task_document,
-    task_from_document,
-)
+from reef.samples.generator.wire import task_document, task_from_document
 
 pytestmark = pytest.mark.unit
 
@@ -225,7 +226,7 @@ def request() -> DesignerRequest:
 
 async def propose_and_write(generator: HttpGenerator) -> tuple[HarborTask, WrittenTask]:
     """Propose the task of generation 1, index 0, and write it under the service's task root."""
-    proposed = await generator.propose(request(), scenario="spade", generation=1, index=0, tags={})
+    proposed = await generator.propose(request(), scenario="demo", generation=1, index=0, tags={})
     assert proposed.task is not None
     return proposed.task, await generator.write_task(proposed.task)
 
@@ -235,7 +236,7 @@ def test_a_proposal_comes_back_as_a_task_with_the_designers_record_id(tmp_path: 
 
     async def body(generator: HttpGenerator) -> object:
         return await generator.propose(
-            request(), scenario="spade", generation=3, index=1, tags={"role": "designer"}, model="m"
+            request(), scenario="demo", generation=3, index=1, tags={"role": "designer"}, model="m"
         )
 
     proposed = run_with(built, body)
@@ -246,7 +247,7 @@ def test_a_proposal_comes_back_as_a_task_with_the_designers_record_id(tmp_path: 
     )
     assert proposed.task.files["solution/hint.txt"] == DOCUMENT["hint"] + "\n"
     call = designer.calls[0]
-    assert call["scenario"] == "spade" and call["model"] == "m" and call["tags"] == {"role": "designer"}
+    assert call["scenario"] == "demo" and call["model"] == "m" and call["tags"] == {"role": "designer"}
     assert "LAST TIME: ok" in call["messages"][1]["content"] and "inspection" in call["messages"][1]["content"]
 
 
@@ -254,7 +255,7 @@ def test_a_reply_that_is_no_task_is_a_refusal_with_the_record_id(tmp_path: Path)
     built, _, _, _ = service(tmp_path, designer=StandInDesigner(scripted=["no json here"]))
 
     async def body(generator: HttpGenerator) -> object:
-        return await generator.propose(request(), scenario="spade", generation=0, index=0, tags={})
+        return await generator.propose(request(), scenario="demo", generation=0, index=0, tags={})
 
     proposed = run_with(built, body)
     assert proposed.task is None and proposed.record_id == "designer-1"
@@ -265,10 +266,10 @@ def test_a_proposal_without_a_model_asks_for_the_active_model_and_a_blank_model_
     built, designer, _, _ = service(tmp_path)
 
     async def body(generator: HttpGenerator) -> object:
-        return await generator.propose(request(), scenario="spade", generation=0, index=0, tags={})
+        return await generator.propose(request(), scenario="demo", generation=0, index=0, tags={})
 
     async def blank(generator: HttpGenerator) -> object:
-        return await generator.propose(request(), scenario="spade", generation=0, index=1, tags={}, model="")
+        return await generator.propose(request(), scenario="demo", generation=0, index=1, tags={}, model="")
 
     run_with(built, body)
     assert designer.calls[0]["model"] == ACTIVE
@@ -276,35 +277,26 @@ def test_a_proposal_without_a_model_asks_for_the_active_model_and_a_blank_model_
         run_with(built, blank)
 
 
-def test_the_spade_example_asks_for_the_model_of_its_scenario(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The SPADE example names its model in the recipe file, so its deployment names none and sets no served_model."""
-    monkeypatch.setenv("REEF_TOKEN", "t")
+def test_a_deployment_that_names_no_model_asks_for_the_model_of_the_scenario(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.setenv("TINKER_API_KEY", "tinker-test")
-    monkeypatch.setenv("REEF_SPADE_STATE_DIR", str(tmp_path))
-    example = Path(__file__).parents[2] / "recipes/beta/spade/examples/tinker"
-    resolved, _ = resolve_deployment_config(
-        yaml.safe_load((example / "serve.yaml").read_text()), None, example / "serve.yaml"
-    )
+    resolved, _ = resolve_deployment_config(tinker_deployment(tmp_path), None, tmp_path / "serve.yaml")
     settings = service_config_from_mapping(resolved)
     assert settings.generator_settings is not None and settings.model_path is None
     built = generator_server(settings, GeneratorSettings.from_config(settings.generator_settings, setting="generator"))
     designer, rollouts = StandInDesigner(), StandInRollouts()
     built.designer, built.rollouts = designer, rollouts
-    recipe = yaml.safe_load((example / "recipe.yaml").read_text())
-    config = recipe["recipe"]["samples"]["generator"]["config"]
-    assert "served_model" not in config
 
     async def body(generator: HttpGenerator) -> object:
-        task_generator = SpadeTaskGenerator.from_config(
-            {**config, "generator_url": generator.url, "count": 1},
-            scenario="spade",
-            environ={},
-            state=generator_state(tmp_path / "state", "spade"),
+        (task,) = await proposing_generator(generator).generate(TaskGenerationRequest((), "shell tasks"))
+        written = await generator.write_task(task)
+        return await generator.run_rollouts(
+            written.path, scenario="demo", arm="plain", count=2, extra_instruction_files=(), tags={}
         )
-        (task,) = await task_generator.generate(TaskGenerationRequest((), recipe["recipe"]["samples"]["description"]))
-        return await task_generator.hint_rewards(task, generation=0)
 
-    assert run_with(built, body) == (0.5, 0.5)
+    ran = run_with(built, body)
+    assert [rollout.reward for rollout in ran] == [0.5, 0.5]  # type: ignore[attr-defined]
     assert designer.calls[0]["model"] == ACTIVE and rollouts.calls[0]["model"] == ACTIVE
 
 
@@ -312,13 +304,13 @@ def test_a_generator_with_a_designer_model_asks_the_designer_for_it_whatever_the
     built, designer, _, rollouts = service(tmp_path, designer_model="strong")
 
     async def body(generator: HttpGenerator) -> object:
-        proposed = await generator.propose(request(), scenario="spade", generation=1, index=0, tags={}, model="m")
-        await generator.propose(request(), scenario="spade", generation=1, index=1, tags={})
+        proposed = await generator.propose(request(), scenario="demo", generation=1, index=0, tags={}, model="m")
+        await generator.propose(request(), scenario="demo", generation=1, index=1, tags={})
         assert proposed.task is not None
         written = await generator.write_task(proposed.task)
         await generator.run_rollouts(
             written.path,
-            scenario="spade",
+            scenario="demo",
             arm="bare",
             count=1,
             extra_instruction_files=(),
@@ -334,7 +326,7 @@ def test_a_generator_with_a_designer_model_asks_the_designer_for_it_whatever_the
     built, designer, _, _ = service(tmp_path / "without")
 
     async def body_without(generator: HttpGenerator) -> object:
-        return await generator.propose(request(), scenario="spade", generation=1, index=0, tags={}, model="m")
+        return await generator.propose(request(), scenario="demo", generation=1, index=0, tags={}, model="m")
 
     run_with(built, body_without)
     assert designer.calls[0]["model"] == "m"
@@ -433,7 +425,7 @@ def test_a_check_and_a_second_rollout_job_run_while_a_rollout_job_waits(tmp_path
 
     async def body(generator: HttpGenerator) -> object:
         _, written = await propose_and_write(generator)
-        arguments = {"scenario": "spade", "arm": "plain", "count": 1}
+        arguments = {"scenario": "demo", "arm": "plain", "count": 1}
         running = [
             asyncio.ensure_future(
                 generator.run_rollouts(written.path, extra_instruction_files=(), tags={}, **arguments)
@@ -573,7 +565,7 @@ def test_a_rollout_job_runs_the_arm_with_its_files_and_comes_back_as_rollouts(tm
         _, written = await propose_and_write(generator)
         ran = await generator.run_rollouts(
             written.path,
-            scenario="spade",
+            scenario="demo",
             arm="hint",
             count=2,
             extra_instruction_files=("solution/hint.txt",),
@@ -583,12 +575,18 @@ def test_a_rollout_job_runs_the_arm_with_its_files_and_comes_back_as_rollouts(tm
         with pytest.raises(GeneratorError, match="extra instruction files do not exist"):
             await generator.run_rollouts(
                 written.path,
-                scenario="spade",
+                scenario="demo",
                 arm="hint",
                 count=1,
                 extra_instruction_files=("solution/missing.txt",),
                 tags={},
             )
+        # The rollout returns the text of each file, so a caller names only files of the task.
+        for outside in ("../../outside.txt", "/etc/hosts"):
+            with pytest.raises(GeneratorError, match="must be inside the task"):
+                await generator.run_rollouts(
+                    written.path, scenario="demo", arm="hint", count=1, extra_instruction_files=(outside,), tags={}
+                )
         for tags, message in (
             ({"arm": "plain"}, "may not name 'arm'"),
             ({"task": "other"}, "rollout runner's own tag"),
@@ -597,7 +595,7 @@ def test_a_rollout_job_runs_the_arm_with_its_files_and_comes_back_as_rollouts(tm
             with pytest.raises(GeneratorError, match=rf"refused \(400\).*{message}"):
                 await generator.run_rollouts(
                     written.path,
-                    scenario="spade",
+                    scenario="demo",
                     arm="plain",
                     count=1,
                     extra_instruction_files=(),
@@ -609,7 +607,7 @@ def test_a_rollout_job_runs_the_arm_with_its_files_and_comes_back_as_rollouts(tm
     assert len(rollouts.calls) == 1, "a rollout request with labels that cannot ride as tags never runs"
     call = rollouts.calls[0]
     assert call["task"] == "harbor-00001-000-inspection" and call["arm"] == "hint" and call["count"] == 2
-    assert call["model"] == ACTIVE and call["scenario"] == "spade" and call["tags"] == {"generation": "1"}
+    assert call["model"] == ACTIVE and call["scenario"] == "demo" and call["tags"] == {"generation": "1"}
     assert call["extra"] == [tmp_path / "tasks" / "harbor-00001-000-inspection" / "solution" / "hint.txt"]
 
 
@@ -617,11 +615,11 @@ def test_a_proposal_report_reaches_the_designer(tmp_path: Path) -> None:
     built, designer, _, _ = service(tmp_path)
 
     async def body(generator: HttpGenerator) -> object:
-        return await generator.report_proposal("designer-9", scenario="spade", score=0.25, metadata={"regret": 0.25})
+        return await generator.report_proposal("designer-9", scenario="demo", score=0.25, metadata={"regret": 0.25})
 
     assert run_with(built, body) == "report-1"
     assert designer.reports == [
-        {"record_id": "designer-9", "scenario": "spade", "score": 0.25, "metadata": {"regret": 0.25}}
+        {"record_id": "designer-9", "scenario": "demo", "score": 0.25, "metadata": {"regret": 0.25}}
     ]
 
 
@@ -638,7 +636,7 @@ def test_a_refused_proposal_report_answers_with_the_reason(tmp_path: Path, failu
 
     async def body(generator: HttpGenerator) -> object:
         with pytest.raises(GeneratorError, match=r"refused \(502\).*no record designer-9"):
-            await generator.report_proposal("designer-9", scenario="spade", score=0.0, metadata={})
+            await generator.report_proposal("designer-9", scenario="demo", score=0.0, metadata={})
         return None
 
     run_with(built, body)
@@ -833,6 +831,11 @@ def test_the_wire_forms_round_trip(tmp_path: Path) -> None:
     assert rollout_from_document(rollout_document(rollout)) == rollout
     with pytest.raises(WireError, match="aborted_calls"):
         rollout_from_document({**rollout_document(rollout), "aborted_calls": -1})
+    hinted = replace(rollout, extra_instructions=("Read the lock file first.",))
+    assert rollout_from_document(rollout_document(hinted)) == hinted
+    assert "extra_instructions" not in rollout_document(rollout)
+    with pytest.raises(WireError, match="extra_instructions"):
+        rollout_from_document({**rollout_document(rollout), "extra_instructions": [""]})
     with pytest.raises(ValueError, match="failed_calls"):
         rollout_from_document({**rollout_document(rollout), "failed_calls": "2"})
     with pytest.raises(WireError, match="rewards must map names to numbers"):
@@ -853,7 +856,7 @@ def test_the_generator_section_is_parsed_in_either_spelling_and_unknown_fields_a
     assert settings.tasks_root == "/tmp/t" and settings.designer_timeout_s == 60.0 and settings.port == 8910
     assert GeneratorSettings.from_config({"tasks_root": "/tmp/t"}, setting="generator").tasks_root == "/tmp/t"
     for section, message in (
-        ({}, "tasks_root is required"),
+        ({}, "generator.tasks-root is required"),
         ({"tasks-root": "/tmp/t", "bogus": 1}, "unknown config fields: bogus"),
         ({"tasks-root": "/tmp/t", "concurrency": 0}, "concurrency must be at least 1"),
         ({"tasks-root": "/tmp/t", "agent": {"kwargs": {}}}, "Harbor agent name"),
@@ -872,7 +875,7 @@ def source_records() -> tuple[AgentRecord, ...]:
     return (
         AgentRecord.create(
             agent_record_id="original-inference",
-            scenario="spade",
+            scenario="demo",
             request_type=RequestType.INFERENCE,
             payload={"messages": [{"role": "user", "content": "Recover the service port from its state file."}]},
             created_at=123.0,
@@ -880,7 +883,7 @@ def source_records() -> tuple[AgentRecord, ...]:
         ),
         AgentRecord.create(
             agent_record_id="original-report",
-            scenario="spade",
+            scenario="demo",
             request_type=RequestType.REPORT,
             payload={"score": 1, "feedback": "The port was recovered."},
             references=("original-inference",),
@@ -889,10 +892,8 @@ def source_records() -> tuple[AgentRecord, ...]:
     )
 
 
-def spade(generator: HttpGenerator, tmp_path: Path) -> SpadeTaskGenerator:
-    return SpadeTaskGenerator(
-        scenario="spade", generator_client=generator, state=generator_state(tmp_path / "state", "spade"), count=1
-    )
+def proposing_generator(generator: HttpGenerator) -> ProposingGenerator:
+    return ProposingGenerator(scenario="demo", generator_client=generator)
 
 
 def test_history_and_materials_reach_the_designer_and_feedback_uses_its_receipt(tmp_path: Path) -> None:
@@ -904,7 +905,7 @@ def test_history_and_materials_reach_the_designer_and_feedback_uses_its_receipt(
     generation_request = TaskGenerationRequest(sources, "Rebuild this port recovery task", (material,))
 
     async def body(generator: HttpGenerator) -> None:
-        task_generator = spade(generator, tmp_path)
+        task_generator = proposing_generator(generator)
         (task,) = await task_generator.generate(generation_request)
         assert task.source_agent_record_ids == ("original-inference", "original-report")
         assert task.metadata["designer_record_id"] == "designer-1"
@@ -913,9 +914,9 @@ def test_history_and_materials_reach_the_designer_and_feedback_uses_its_receipt(
         # Two rollouts of the staged task, as a training rollout runs them, give the Designer its result.
         written = await generator.write_task(task)
         training = await generator.run_rollouts(
-            written.path, scenario="spade", arm="plain", count=2, extra_instruction_files=(), tags={"round": "0"}
+            written.path, scenario="demo", arm="plain", count=2, extra_instruction_files=(), tags={"round": "0"}
         )
-        result = TaskRolloutResult(task.name, rewards_of(training))
+        result = TaskRolloutResult(task.name, tuple(rollout.reward for rollout in training))
         assert len(result.rollout_rewards) == 2
         assert read_harbor_task(tmp_path / "tasks" / task.name).source_agent_record_ids == task.source_agent_record_ids
         await task_generator.record_results((result.generated(task),), generation=0)
@@ -927,7 +928,7 @@ def test_history_and_materials_reach_the_designer_and_feedback_uses_its_receipt(
     assert "asset-0/state/app.port" in prompt and "8472" in prompt
     assert str(material) not in prompt
     assert "before the task was solved" in prompt
-    assert len(checks.calls) == 1 and len(rollouts.calls) == 2
+    assert len(checks.calls) == 1 and len(rollouts.calls) == 1
     assert [report["record_id"] for report in designer.reports] == ["designer-1"]
 
 
@@ -935,7 +936,7 @@ def test_a_history_proposal_keeps_a_written_loop_task(tmp_path: Path) -> None:
     built, _, _, _ = service(tmp_path)
 
     async def body(generator: HttpGenerator) -> None:
-        task_generator = spade(generator, tmp_path)
+        task_generator = proposing_generator(generator)
         (loop,) = await task_generator.generate(TaskGenerationRequest((), "shell tasks"))
         written = await generator.write_task(loop)
 
@@ -951,14 +952,14 @@ def test_history_write_refuses_a_name_conflict_without_replacing_the_task(tmp_pa
     built, _, _, _ = service(tmp_path)
 
     async def body(generator: HttpGenerator) -> None:
-        task_generator = spade(generator, tmp_path)
+        task_generator = proposing_generator(generator)
         (item,) = await task_generator.generate(TaskGenerationRequest(source_records(), "rebuild"))
-        written = await task_generator.write(item)
+        written = await generator.write_task(item)
         instruction = f"{item.files['instruction.md']}Use the supplied state file.\n"
         conflicting = replace(item, files={**item.files, "instruction.md": instruction})
 
         with pytest.raises(TaskNameConflictError):
-            await task_generator.write(conflicting)
+            await generator.write_task(conflicting)
 
         assert read_harbor_task(written.path).digest == item.digest
 
@@ -968,7 +969,7 @@ def test_history_write_refuses_a_name_conflict_without_replacing_the_task(tmp_pa
 def test_source_record_wire_roundtrip_preserves_payload_and_version() -> None:
     sources = source_records()
     document = designer_request_document(DesignerRequest(TaskGenerationRequest(sources, "rebuild")))
-    assert source_records_from_document(document, scenario="spade") == sources
+    assert source_records_from_document(document, scenario="demo") == sources
 
 
 @pytest.mark.parametrize("invalid", ["cross-scenario", "duplicate", "payload", "timestamp", "asset-path", "size"])
@@ -989,7 +990,7 @@ def test_invalid_sources_are_refused_before_the_designer_call(tmp_path: Path, in
         fields["source_records"][0]["payload"] = {"text": "x" * (512 * 1024)}
 
     async def body(generator: HttpGenerator) -> None:
-        status, result = await generator.request("POST", "/proposals", body={"scenario": "spade", "request": fields})
+        status, result = await generator.request("POST", "/proposals", body={"scenario": "demo", "request": fields})
         assert status == 400 and result["error"]
 
     run_with(built, body)
@@ -1000,7 +1001,7 @@ def test_source_based_refusal_reports_the_designer_receipt(tmp_path: Path) -> No
     built, designer, _, _ = service(tmp_path, designer=StandInDesigner(["Missing original input files."]))
 
     async def body(generator: HttpGenerator) -> None:
-        task_generator = spade(generator, tmp_path)
+        task_generator = proposing_generator(generator)
         assert await task_generator.generate(TaskGenerationRequest(source_records(), "rebuild")) == ()
         await task_generator.record_results((), generation=0)
 
@@ -1015,7 +1016,7 @@ def test_legacy_proposal_without_source_fields_still_works(tmp_path: Path) -> No
     async def body(generator: HttpGenerator) -> None:
         result = await generator.job_result(
             await generator.call(
-                "POST", "/proposals", body={"scenario": "spade", "request": {"target": "shell inspection"}}
+                "POST", "/proposals", body={"scenario": "demo", "request": {"target": "shell inspection"}}
             )
         )
         task = task_from_document(result["task"])
@@ -1055,7 +1056,7 @@ def test_invalid_materials_fail_before_proposing(tmp_path: Path, failure: str, m
         with pytest.raises(ValueError, match=message):
             await generator.propose(
                 DesignerRequest(TaskGenerationRequest((), "rebuild", (material,))),
-                scenario="spade",
+                scenario="demo",
                 generation=0,
                 index=0,
                 tags={},
@@ -1079,7 +1080,7 @@ def test_generator_accepts_the_shared_request_without_a_processor(tmp_path: Path
 
     async def body(generator: HttpGenerator) -> None:
         proposal = await generator.propose(
-            DesignerRequest(inputs, difficulty="hard"), scenario="spade", generation=0, index=0, tags={}
+            DesignerRequest(inputs, difficulty="hard"), scenario="demo", generation=0, index=0, tags={}
         )
         assert proposal.task.source_agent_record_ids == ("original-inference", "original-report")
         assert proposal.task.metadata["difficulty"] == "hard"
@@ -1122,3 +1123,82 @@ def test_worker_scope_stops_harbor_without_a_shared_registry(tmp_path: Path, mon
     job = built.jobs.get(job_id)
     assert job is not None and job.state == "failed" and job.result is None
     assert built.jobs.worker.wait_closed(0)
+
+
+def test_generator_contracts_decode_without_a_task_loader():
+    from reef.core.http import generator
+    from reef.core.http.generator import task_document
+    from reef.protocol.samples.generator import DesignerRequest, TaskGenerationRequest
+
+    request = DesignerRequest(TaskGenerationRequest((), "compare two rows", asset_files={"table.txt": "a"}))
+    body = generator.propose_body(request, scenario="s", generation=1, index=2, tags={}, model=None)
+    assert generator.designer_request(body) == ("s", request)
+    document = task_document("demo", {"binary": b"\xff"}, {}, {}, ())
+    assert generator.task_fields(document)["files"] == {"binary": b"\xff"}
+    with pytest.raises(generator.WireError, match="valid base64"):
+        generator.task_fields({"name": "demo", "files": {"binary": {"base64": "!"}}})
+
+
+def test_generator_server_caches_hashes_and_evicts_on_delete(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from reef.samples.generator import server as server_module
+
+    built, _, _, _ = service(tmp_path)
+    reads = 0
+    original_read = server_module.read_harbor_task
+
+    def counting_read(path: Path):
+        nonlocal reads
+        reads += 1
+        return original_read(path)
+
+    monkeypatch.setattr(server_module, "read_harbor_task", counting_read)
+
+    async def body(client: HttpGenerator) -> None:
+        _, first = await propose_and_write(client)
+        # Initial write hydrated an empty cache and recorded first's hash with zero reads.
+        assert reads == 0
+        dup_task = replace(original_read(first.path), name="second-copy")
+        with pytest.raises(DuplicateTaskError):
+            await client.write_task(dup_task)
+        assert reads == 0
+        # Deleting the first task evicts its hash so the copy now writes cleanly.
+        await client.call("DELETE", f"/tasks/{first.name}")
+        written = await client.write_task(dup_task)
+        assert written.name == "second-copy"
+        assert reads == 0
+        # A fresh server instance over the same tasks_root reads each task once into cache.
+        fresh = GeneratorServer(
+            tasks_root=built.tasks_root,
+            designer=built.designer,
+            checks=built.checks,
+            rollouts=built.rollouts,
+        )
+        assert len(fresh.known_hashes()) == 1
+        assert reads == 1
+        assert len(fresh.known_hashes()) == 1
+        assert reads == 1
+
+    run_with(built, body)
+
+
+def test_a_failed_task_delete_keeps_the_hash_of_the_task_that_stays(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from reef.samples.generator import server as server_module
+
+    built, _, _, _ = service(tmp_path)
+
+    def refused_rmtree(path: Path, *_args: object) -> None:
+        raise PermissionError(f"cannot remove {path}")
+
+    async def body(client: HttpGenerator) -> None:
+        _, first = await propose_and_write(client)
+        monkeypatch.setattr(server_module.shutil, "rmtree", refused_rmtree)
+        with pytest.raises(GeneratorError, match=r"\(500\)"):
+            await client.call("DELETE", f"/tasks/{first.name}")
+        monkeypatch.undo()
+        # The task is still there, so a copy of it under another name is still a duplicate.
+        with pytest.raises(DuplicateTaskError):
+            await client.write_task(replace(server_module.read_harbor_task(first.path), name="second-copy"))
+
+    run_with(built, body)

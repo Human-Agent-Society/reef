@@ -18,18 +18,19 @@ from tests.support.job_data import job_data_ref
 from tests.support.slime_component import finished
 from tests.support.slime_stack import Stack, batch_for, parameters
 
-from reef.core.job_data import JobData, TaskSample
 from reef.execution.executor.placement import GpuBundles
+from reef.protocol.samples import TaskSample
+from reef.protocol.training.job_data import JobData
 from reef.storage.data.job_data import LocalJobData
+from reef.storage.data.training_job import TrainingJob
 from reef.storage.durable_files import read_json
-from reef.train.component import TrainingJob
 from reef.train.slime_backend import rollout_group as rollout_group_module
 from reef.train.slime_backend.dataset import DATASET_FILE
 from reef.train.slime_backend.objectives.base import SlimeAlgorithm
 from reef.train.slime_backend.objectives.importance_sampling import ImportanceSamplingAlgorithm
 from reef.train.slime_backend.reef_adapters.training_job.storage import RetentionSettings
 from reef.train.slime_backend.rollout_group import SlimeRolloutGroup
-from reef.train.slime_backend.rollouts import TASK_ROLLOUTS_FILE, TaskJobSource
+from reef.train.slime_backend.rollout_state import TASK_ROLLOUTS_FILE, TaskJobSource
 
 OBJECTIVE = "slime_dataset"
 FAMILY = "reef.train.slime_backend.objectives.native:SlimeNativeAlgorithm"
@@ -283,6 +284,9 @@ def test_failed_generation_releases_engines_and_keeps_the_original_error(tmp_pat
 def test_a_resumed_task_job_skips_the_rollouts_it_saved(tmp_path, task_stack, monkeypatch) -> None:
     stack, _, group = task_stack
     job = task_job(stack, tmp_path, count=4, save_interval=1)
+    # An earlier Reef accepted this key of Tinker's rollouts for a Slime job; the job goes on without it.
+    harbor = {**HARBOR, "step_deadline_seconds": 30}
+    job = replace(job, parameters={**job.parameters, "harbor": harbor})
     directory = stack.component.job_directory("job-0")
     directory.mkdir(parents=True)
     # The first driver stops after its first checkpoint, one of the job's two rollouts.

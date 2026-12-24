@@ -3,13 +3,13 @@
 An artifact item is a reference: its content says what the artifact is and where its files are, and the files stay
 where they are. There are two kinds of artifact item of an owner ``o``.
 
-* The item of an artifact that a scenario ``s`` of ``o`` lists (``Scenario.artifacts``). Let ``a`` be that row. Its
+* The item of an artifact that a scenario ``s`` of ``o`` lists (``ScenarioArtifactCatalog.artifacts``). Let ``a`` be that row. Its
   item has the ID ``<s>/<a.artifact_id>``, unique within ``o`` because a scenario name has no ``/`` and an artifact
   ID is unique within its scenario. Its metadata is ``kind: artifact`` and ``origin: {scenario: s, artifact_id}``
   of ``a``. Its content is ``{source_uri, kind, component}``: ``component`` of ``a``, ``kind`` the ``ArtifactKind`` of the component (null when the scenario declares none), and
   ``source_uri`` the URI of the component's files in the scenario's repository (``Repository.snapshot_uri``), or null
-  when the repository gives none. An item of the kind ``harness_plugin`` also has ``adapter`` in its metadata: the
-  adapter that its tree renders for.
+  when the repository gives none. When a harness tree names an adapter, its item keeps the name in
+  ``metadata.adapter``.
 * An item that a client creates for files that it stored, such as an upload. It has no ``origin``. Its content
   holds a ``source_uri``, a non-empty string, and may hold ``kind``; ``component`` is null. The client gives
   ``adapter`` in its metadata for a harness tree.
@@ -29,14 +29,17 @@ it again, so the service refuses to delete it.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+import hashlib
+import json
+from collections.abc import Mapping, Sequence
 from typing import Any
+from urllib.parse import quote
 
-from reef.core.messages import EmptyMessage
-from reef.storage.coordination.work_queue import WorkItem, WorkQueue
+from reef.core.work.data import ARTIFACT_COPY_KIND, DATA_QUEUE, ArtifactCopyRequest
+from reef.core.work.queue import WorkItem
+from reef.storage.coordination.work_queue import WorkQueue
 from reef.storage.data.item_kinds import check_artifact_content
-from reef.storage.data.queue import ARTIFACT_COPY_KIND, DATA_QUEUE
-from reef.storage.data.store import NewItem
+from reef.storage.data.items import NewItem
 
 
 def artifact_item(
@@ -48,7 +51,7 @@ def artifact_item(
 ) -> NewItem:
     """The artifact item of ``row``, one artifact that ``scenario`` lists, as the module docstring defines it.
 
-    ``adapter`` is the adapter that a harness tree renders for; only an item of the kind ``harness_plugin`` keeps it.
+    ``adapter`` is the adapter that a harness tree renders for; only an item of the kind ``harness`` keeps it.
     """
     content = {
         "source_uri": source_uri,
@@ -62,20 +65,33 @@ def artifact_item(
         {
             "kind": "artifact",
             "origin": {"scenario": scenario, "artifact_id": row["artifact_id"]},
-            **({"adapter": adapter} if kind == "harness_plugin" and adapter is not None else {}),
+            **({"adapter": adapter} if kind == "harness" and adapter is not None else {}),
         },
     )
 
 
-def artifact_copy_key(scenario: str) -> str:
+def artifact_copy_key(scenario: str, artifact_ids: Sequence[str] | None = None) -> str:
     """The serial key of the ``artifact_copy`` items of ``scenario``."""
-    return f"{ARTIFACT_COPY_KIND}:{scenario}"
+    if not artifact_ids:
+        return f"{ARTIFACT_COPY_KIND}:{scenario}"
+    unique = tuple(dict.fromkeys(artifact_ids))
+    if len(unique) == 1:
+        encoded = quote(unique[0], safe="")
+        key = f"{ARTIFACT_COPY_KIND}:{scenario}/id:{encoded}"
+        if len(key) <= 1024:
+            return key
+        digest = hashlib.sha256(unique[0].encode()).hexdigest()[:16]
+        return f"{ARTIFACT_COPY_KIND}:{scenario}/id-sha256:{digest}"
+    digest = hashlib.sha256(json.dumps(sorted(unique), separators=(",", ":")).encode()).hexdigest()[:16]
+    return f"{ARTIFACT_COPY_KIND}:{scenario}/set:{digest}"
 
 
-def request_artifact_copy(queue: WorkQueue, scenario: str) -> WorkItem:
-    """Ask the data service to copy the artifacts of ``scenario``; return the item that will copy them."""
+def request_artifact_copy(queue: WorkQueue, scenario: str, *, artifact_ids: Sequence[str] | None = None) -> WorkItem:
+    """Ask the data service to copy artifacts of ``scenario``; return the queued work item."""
+    normalized = tuple(dict.fromkeys(artifact_ids)) if artifact_ids else None
+    request = ArtifactCopyRequest(normalized)
     return queue.request(
-        DATA_QUEUE, scenario, ARTIFACT_COPY_KIND, artifact_copy_key(scenario), EmptyMessage().to_json()
+        DATA_QUEUE, scenario, ARTIFACT_COPY_KIND, artifact_copy_key(scenario, normalized), request.to_json()
     )
 
 

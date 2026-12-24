@@ -25,12 +25,15 @@ that the service imports.
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
-from typing import Any, Self
+from collections.abc import Mapping, Sequence
+from fractions import Fraction
+from typing import Any, Literal, Self
 
 from reef.core.activation import ActivationRule, MadeArtifact
-from reef.core.evaluation import Evaluation, PolicyEvaluation, RolloutScores, VersionScores
-from reef.core.plugins import PluginConfigError, PluginReference, import_plugin_class
+from reef.core.evaluation.policy import PolicyEvaluation
+from reef.core.plugins import PluginConfigError, PluginReference, class_reference, import_plugin_class
+from reef.protocol.evaluation.scores import RolloutScores
+from reef.protocol.evaluation.selection import Evaluation, VersionScores
 
 
 class AlwaysActivate(ActivationRule):
@@ -143,6 +146,94 @@ class EvaluatedActivation(ActivationRule):
         """Whether enough of the rollouts of ``scores`` have a score."""
         return scores.scored_share() >= self.min_scored_share
 
+    def decided_outcome(
+        self,
+        total: int,
+        ended_scores: Sequence[float | None],
+        *,
+        score_bounds: tuple[float, float] | None = (0.0, 1.0),
+    ) -> Literal["pass", "fail"] | None:
+        """Return ``"pass"`` or ``"fail"`` when remaining rollouts cannot change this rule's decision, else None.
+
+        ``None`` entries in ``ended_scores`` represent failed (unscored) rollouts. When ``min_scored_share`` is
+        already unreachable, returns ``"fail"`` for any score range. When ``score_bounds`` is ``None``, only
+        ``min_scored_share`` is checked and no bound is assumed for ``min_mean_score``. Otherwise uses
+        ``score_bounds`` (default ``(0.0, 1.0)``) and falls back to ``None`` if any observed score lies outside
+        those bounds.
+        """
+        if isinstance(total, bool) or not isinstance(total, int) or total < 1:
+            raise ValueError(f"total must be a positive integer, got {total!r}")
+        if len(ended_scores) > total:
+            raise ValueError(f"ended_scores length {len(ended_scores)} exceeds total {total}")
+        if score_bounds is not None:
+            low, high = score_bounds
+            if (
+                isinstance(low, bool)
+                or isinstance(high, bool)
+                or not isinstance(low, int | float)
+                or not isinstance(high, int | float)
+                or not math.isfinite(low)
+                or not math.isfinite(high)
+                or low > high
+            ):
+                raise ValueError(f"score_bounds must be finite (low, high) with low <= high, got {score_bounds!r}")
+
+        scored: list[float] = []
+        n_failed = 0
+        out_of_bounds = False
+        for value in ended_scores:
+            if value is None:
+                n_failed += 1
+                continue
+            if isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value):
+                raise ValueError(f"observed score must be a finite number or None, got {value!r}")
+            score = float(value)
+            scored.append(score)
+            if score_bounds is not None and (score < score_bounds[0] or score > score_bounds[1]):
+                out_of_bounds = True
+
+        n_scored = len(scored)
+        if (total - n_failed) / total < self.min_scored_share:
+            return "fail"
+        if score_bounds is None or out_of_bounds:
+            return None
+
+        low, high = score_bounds
+        remaining = total - len(ended_scores)
+        s_sum = math.fsum(scored)
+        s_sum_exact = sum((Fraction(score) for score in scored), Fraction(0))
+        low_exact = Fraction(float(low))
+        high_exact = Fraction(float(high))
+        if n_scored > 0 and n_scored / total >= self.min_scored_share:
+            worst_remaining = (
+                s_sum / n_scored
+                if remaining == 0
+                else math.nextafter(float((s_sum_exact + remaining * low_exact) / (n_scored + remaining)), -math.inf)
+            )
+            if min(s_sum / n_scored, worst_remaining) >= self.min_mean_score:
+                return "pass"
+
+        # Find the smallest number k of remaining rollouts that must succeed to meet min_scored_share.
+        k = max(0, int(self.min_scored_share * total) - n_scored - 1)
+        while k <= remaining and (n_scored + k == 0 or (n_scored + k) / total < self.min_scored_share):
+            k += 1
+        if k > remaining:
+            return "fail"
+        best_k = (
+            s_sum / n_scored
+            if k == 0
+            else math.nextafter(float((s_sum_exact + k * high_exact) / (n_scored + k)), math.inf)
+        )
+        best_remaining = (
+            s_sum / n_scored
+            if remaining == 0
+            else math.nextafter(float((s_sum_exact + remaining * high_exact) / (n_scored + remaining)), math.inf)
+        )
+        best_possible = max(best_k, best_remaining)
+        if best_possible < self.min_mean_score:
+            return "fail"
+        return None
+
 
 class EvaluationActivation(ActivationRule):
     """The activation rule of a weight recipe whose ``evaluation`` is an ``Evaluation`` that is no rule itself.
@@ -234,7 +325,7 @@ def activation_setting(reference: PluginReference | None) -> dict[str, object]:
         return {"module": "always", "config": {}}
     plugin_class = ActivationRule.referenced_class(reference)
     names = {rule_class: name for name, rule_class in BUILT_IN_RULES.items()}
-    module = names.get(plugin_class, f"{plugin_class.__module__}:{plugin_class.__qualname__}")
+    module = names.get(plugin_class, class_reference(plugin_class))
     config = dict(reference.config)
     if plugin_class is EvaluatedActivation and config.get("min_scored_share") == 0:
         config.pop("min_scored_share")
@@ -248,6 +339,23 @@ def build_activation_rule(reference: PluginReference | None) -> ActivationRule:
     return ActivationRule.referenced_class(reference).from_config(reference.config)
 
 
+def check_rule_can_activate(rule: ActivationRule) -> None:
+    """Raise ``PluginConfigError`` when ``rule`` reads scores (``reads_scores``) but keeps the default
+    ``activates_evaluated``, which is always false: Reef would evaluate each artifact, and use no result. The
+    contract of ``ActivationRule`` excludes such a rule, whatever its ``activates`` answers.
+
+    A mount and a new ``activation`` setting check it. A scenario that stored such a rule still loads and serves
+    (``ScenarioRegistry.apply_stored_settings``), so building the rule does not check it.
+    """
+    if rule.reads_scores() and type(rule).activates_evaluated is ActivationRule.activates_evaluated:
+        name = type(rule).__name__
+        raise PluginConfigError(
+            f"{name} activates no version after its evaluation: it reads scores (sides is {rule.sides!r}), but it does "
+            "not override activates_evaluated. Reef does not ask a rule's accepts: decide in activates_evaluated, or "
+            f"make {name} an Evaluation, which decides in accepts"
+        )
+
+
 __all__ = [
     "BUILT_IN_RULES",
     "AlwaysActivate",
@@ -257,5 +365,6 @@ __all__ = [
     "activation_reference",
     "activation_setting",
     "build_activation_rule",
+    "check_rule_can_activate",
     "scenario_activation_reference",
 ]

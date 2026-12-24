@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 import urllib.error
 import urllib.request
 from collections.abc import Iterator, Mapping, Sequence
@@ -33,14 +34,41 @@ from typing import Any
 
 from reef_client.provider_protocol import fold_stream, provider_headers, stream_events, usage_of
 
-from reef.core.errors import ReefError
 from reef.core.model_metadata import ModelMetadata
+from reef.core.work.harness import token_limits
 from reef.harness.adapters.descriptor import AdapterDescriptor
-from reef.inference.interfaces import InferenceRuntime
+from reef.inference.contracts import InferenceRuntime
+from reef.inference.model_entry import ModelEntry
+from reef.inference.types import PROVIDER_APIS
+from reef.protocol.base import ReefError
 
 #: The API dialects a binding can speak. ``openai`` is Chat Completions,
 #: ``responses`` is OpenAI Responses, and ``anthropic`` is Messages.
-MODEL_APIS = ("openai", "responses", "anthropic")
+MODEL_APIS = PROVIDER_APIS
+
+
+def select_runtime_api(apis: Sequence[str], descriptor: AdapterDescriptor) -> str:
+    """Select the first dialect in ``apis``, those of a runtime, that ``descriptor`` declares a ``model_binding`` for.
+
+    Raises :class:`ModelBindingError` when ``descriptor`` supports none of them.
+    """
+    for dialect in apis:
+        if dialect in descriptor.model_binding:
+            return dialect
+    declared = sorted(descriptor.model_binding)
+    known = ", ".join(declared) or "none"
+    served = ", ".join(apis)
+    hint = (
+        f": serve with --inference.upstream-api {declared[0]} (or include it in --inference.upstream-apis) "
+        "on an upstream that speaks it"
+        if declared
+        else ""
+    )
+    raise ModelBindingError(
+        f"adapter {descriptor.name!r} declares no model_binding for this runtime's API dialects ({served}) "
+        f"(declared: {known}); runs cannot reach a model{hint}"
+    )
+
 
 #: What a run's rendered config carries where the key goes when the
 #: endpoint needs none (a local vllm or ollama, the tutorial's case). Agent
@@ -65,11 +93,6 @@ DEFAULT_MAX_OUTPUT_TOKENS = 128_000
 #: budget together pass its window, and opencode compacts once the history passes the window less the budget. A
 #: window of 128k tokens keeps a budget of 32k.
 DEFAULT_OUTPUT_SHARE = 4
-
-#: The variables of a run's environment that set the binding's token limits for the harness: ``REEF_CONTEXT_WINDOW``
-#: the context window and ``REEF_MAX_OUTPUT_TOKENS`` the reply budget, each a positive number of tokens.
-CONTEXT_WINDOW_ENV = "REEF_CONTEXT_WINDOW"
-MAX_OUTPUT_TOKENS_ENV = "REEF_MAX_OUTPUT_TOKENS"
 
 
 class ModelBindingError(ReefError):
@@ -109,6 +132,25 @@ def provider_model_metadata(base_url: str, model: str, api_key: str | None) -> M
     return None
 
 
+class CallState(threading.local):
+    """Per-thread response and token usage of the latest ``ModelBinding.complete`` call.
+
+    Values: ``last_response`` is the raw response dict from this thread's latest successful ``complete`` call, or
+    None before a call, after ``clear_last_call``, or after a failed request. ``last_usage`` is the parsed token
+    counts dict from that response, or None.
+    Purpose: ``ModelBinding`` holds one instance so concurrent callers sharing a binding never overwrite or read each
+    other's response or usage.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.last_response: dict[str, Any] | None = None
+        self.last_usage: dict[str, int] | None = None
+
+    def __reduce__(self) -> tuple[type[CallState], tuple[()]]:
+        return (CallState, ())
+
+
 @dataclass(frozen=True)
 class ModelBinding:
     """One model endpoint plus the model name to request from it.
@@ -130,6 +172,7 @@ class ModelBinding:
     #: The context window a harness bound to this endpoint assumes, in tokens: a positive int, or None for the
     #: metadata's window, else ``DEFAULT_CONTEXT_WINDOW`` (``context_window_tokens``).
     context_window: int | None = None
+    call_state: CallState = field(default_factory=CallState, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if not self.base_url:
@@ -155,20 +198,49 @@ class ModelBinding:
         object.__setattr__(self, "base_url", self.base_url.rstrip("/"))
 
     @classmethod
-    def from_runtime(cls, runtime: InferenceRuntime, *, model: str | None = None) -> ModelBinding:
-        """Bind to ``runtime``'s endpoint; ``model`` overrides its model path."""
+    def from_runtime(
+        cls,
+        runtime: InferenceRuntime,
+        *,
+        model: str | None = None,
+        api: str | None = None,
+        descriptor: AdapterDescriptor | None = None,
+        through_reef: bool = False,
+    ) -> ModelBinding:
+        """Bind to ``runtime``'s endpoint; ``model`` overrides its model path.
+
+        The dialects of the runtime are ``runtime.client_apis`` when the caller then points the binding at a model
+        route of Reef (``through_reef``), which converts calls, else ``runtime.apis``.
+        When ``api`` is given, it must be one of them (and supported by ``descriptor`` when provided).
+        When ``api`` is omitted and ``descriptor`` is given, picks the first of them that
+        ``descriptor`` supports (:func:`select_runtime_api`). Otherwise uses ``runtime.api``.
+        """
 
         name = model or runtime.model_path
         if not name:
             raise ValueError(
-                "model binding requires a model name: name the scenario's model in its recipe file, or set "
-                "inference.upstream-model"
+                "model binding requires a model name: create the scenario with a model (reef recipe run --model, or the "
+                "model of POST /reef/scenarios)"
             )
+        apis = runtime.client_apis if through_reef else runtime.apis
+        if api is not None:
+            if api not in apis:
+                raise ValueError(f"requested api {api!r} is not served by this runtime (supported: {', '.join(apis)})")
+            if descriptor is not None and api not in descriptor.model_binding:
+                declared = ", ".join(sorted(descriptor.model_binding)) or "none"
+                raise ModelBindingError(
+                    f"adapter {descriptor.name!r} declares no model_binding for the {api!r} api (declared: {declared})"
+                )
+            selected_api = api
+        elif descriptor is not None:
+            selected_api = select_runtime_api(apis, descriptor)
+        else:
+            selected_api = runtime.api
         return cls(
             base_url=runtime.base_url,
             model=name,
             api_key=runtime.provider_key,
-            api=runtime.api,
+            api=selected_api,
             timeout_s=float(runtime.inference_timeout_s),
         )
 
@@ -180,39 +252,18 @@ class ModelBinding:
         *,
         where: str = "model",
     ) -> ModelBinding:
-        """A binding from a config section: ``url``, ``model``, optional
-        ``api`` (default ``openai``), ``timeout_s``, and the credential as a
-        literal ``api_key`` or the name of an environment variable in
-        ``api_key_env`` (so the key itself stays out of the file)."""
-
-        def text(key: str, *, required: bool = True) -> str | None:
-            value = config.get(key)
-            if value is None and not required:
-                return None
-            if not isinstance(value, str) or not value.strip():
-                raise ValueError(f"{where}.{key} must be a non-empty string")
-            return value.strip()
-
-        api_key = text("api_key", required=False)
-        env_name = text("api_key_env", required=False)
-        if api_key is None and env_name is not None:
-            api_key = environ.get(env_name, "").strip() or None
-        timeout_raw = config.get("timeout_s", 600.0)
-        try:
-            timeout_s = float(timeout_raw)
-        except (TypeError, ValueError) as exc:
-            raise ValueError(f"{where}.timeout_s must be a number") from exc
-        try:
-            return cls(
-                base_url=text("url") or "",
-                model=text("model") or "",
-                api_key=api_key,
-                api=text("api", required=False) or "openai",
-                timeout_s=timeout_s,
-                metadata=ModelMetadata.from_config(config["metadata"]) if "metadata" in config else None,
-            )
-        except ValueError as exc:
-            raise ValueError(f"{where}: {exc}") from exc
+        """The binding of a model entry of the configuration, such as one of ``harness.models``; ``where`` names the
+        section in errors, and ``environ`` holds the variable of ``api_key_env``. Raise ``ValueError`` as
+        ``ModelEntry.from_config``, which describes the keys."""
+        entry = ModelEntry.from_config(config, environ, where=where)
+        return cls(
+            base_url=entry.base_url,
+            model=entry.model,
+            api_key=entry.api_key,
+            api=entry.api,
+            timeout_s=entry.timeout_s,
+            metadata=entry.metadata,
+        )
 
     def with_metadata(self, metadata: ModelMetadata | None = None) -> ModelBinding:
         """Resolve capabilities before replacing the provider URL with Reef's evaluation route."""
@@ -222,7 +273,7 @@ class ModelBinding:
                 selected = provider_model_metadata(self.base_url, self.model, self.api_key)
             except (IncompleteRead, OSError, ValueError):
                 logging.getLogger(__name__).warning(
-                    "Could not read metadata for model %r; configure harness.model_metadata", self.model
+                    "Could not read metadata for model %r; configure harness.model-metadata", self.model
                 )
         return replace(self, metadata=selected)
 
@@ -310,18 +361,23 @@ class ModelBinding:
             raise ModelBindingError("model endpoint returned non-text content")
         return content
 
+    def clear_last_call(self) -> None:
+        """Clear this thread's saved response and usage before a new call."""
+        self.call_state.last_response = None
+        self.call_state.last_usage = None
+
     def last_usage(self) -> dict[str, int] | None:
-        """The tokens the latest ``complete`` reported (``usage_of`` of its response), or None."""
-        return getattr(self, "_last_usage", None)
+        """The tokens this thread's latest ``complete`` reported (``usage_of`` of its response), or None."""
+        return self.call_state.last_usage
 
     def last_response(self) -> dict[str, Any] | None:
-        """The latest ``complete`` response, including provider reasoning when returned.
+        """This thread's latest ``complete`` response, including provider reasoning when returned.
 
         ``chat`` still returns only assistant text. A recording wrapper can
         retain this response without making a second call or losing native
         provider fields. None before a call or after a failed request.
         """
-        return getattr(self, "_last_response", None)
+        return self.call_state.last_response
 
     def complete(self, body: Mapping[str, Any], *, timeout_s: float | None = None) -> dict[str, Any]:
         """POST one request in the binding's native dialect and return the
@@ -332,8 +388,7 @@ class ModelBinding:
         way. Prefer :meth:`chat` unless the method needs the raw response.
         """
 
-        object.__setattr__(self, "_last_response", None)
-        object.__setattr__(self, "_last_usage", None)
+        self.clear_last_call()
         request_body = {"model": self.model, **body}
         if self.api == "anthropic":
             path = "/v1/messages"
@@ -356,8 +411,8 @@ class ModelBinding:
                         raise ModelBindingError("model endpoint returned a stream without a reply")
                     result = folded
             # The tokens this call reported, for a wrapper of ``chat`` that never sees the response body.
-            object.__setattr__(self, "_last_usage", usage_of(result))
-            object.__setattr__(self, "_last_response", result)
+            self.call_state.last_usage = usage_of(result)
+            self.call_state.last_response = result
             return result
         except urllib.error.HTTPError as exc:
             try:
@@ -450,22 +505,6 @@ def writes_model_metadata(descriptor: AdapterDescriptor) -> bool:
     )
 
 
-def token_limits(env: Mapping[str, str]) -> tuple[int | None, int | None]:
-    """The ``(context window, reply budget)`` in tokens that ``env`` sets with ``CONTEXT_WINDOW_ENV`` and
-    ``MAX_OUTPUT_TOKENS_ENV``, None for a variable it does not set. ``ValueError`` for a value that is not a positive
-    integer."""
-    limits: list[int | None] = []
-    for name in (CONTEXT_WINDOW_ENV, MAX_OUTPUT_TOKENS_ENV):
-        value = env.get(name)
-        if value is None:
-            limits.append(None)
-            continue
-        if not value.strip().isdecimal() or int(value) <= 0:
-            raise ValueError(f"{name} must be a positive number of tokens, not {value!r}")
-        limits.append(int(value))
-    return limits[0], limits[1]
-
-
 @dataclass(frozen=True)
 class ModelBindings(Mapping[str, ModelBinding]):
     """The models a method may call: ``served`` plus the method's named ones.
@@ -545,13 +584,11 @@ def _substitute(value: Any, values: Mapping[str, Any], models: Sequence[str] = (
 
 
 __all__ = [
-    "CONTEXT_WINDOW_ENV",
     "DEFAULT_CONTEXT_WINDOW",
-    "MAX_OUTPUT_TOKENS_ENV",
     "MODEL_APIS",
     "ModelBinding",
     "ModelBindingError",
     "ModelBindings",
-    "token_limits",
+    "select_runtime_api",
     "writes_model_metadata",
 ]

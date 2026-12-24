@@ -14,7 +14,7 @@ import math
 import time
 import zlib
 from abc import ABC, abstractmethod
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC
 from typing import Any
@@ -25,18 +25,19 @@ from reef_client.provider_protocol import provider_headers
 from reef.artifact.artifact import Artifact
 from reef.core.config import config_option
 from reef.core.errors import UpstreamLimit, UpstreamStatusError
-from reef.core.served_models import ServedArtifact
-from reef.inference.interfaces import (
-    FULL_WEIGHT_NAME_PREFIX,
-    ConnectionUse,
-    InferenceArtifact,
-    InferenceHandler,
-    InferenceRuntime,
-    InferenceStream,
-    ProviderConnections,
-)
+from reef.core.http.wire import ARTIFACT_HEADER, SERVED_MODEL_HEADER
+from reef.core.serving import ServedArtifact
+from reef.inference.connections import REQUEST_PROVIDER_CONNECTIONS, ConnectionUse, ProviderConnections
+from reef.inference.contracts import InferenceHandler, InferenceRuntime
 from reef.inference.registry import RuntimeFactory, RuntimeRegistry, config_secret, config_string
 from reef.inference.residency import ADAPTER_NAME_PREFIX
+from reef.inference.types import (
+    FULL_WEIGHT_NAME_PREFIX,
+    InferenceArtifact,
+    InferenceStream,
+    converted_apis,
+    normalize_provider_apis,
+)
 
 #: Hop-by-hop headers that describe one connection and must not be forwarded.
 HOP_BY_HOP_HEADERS = frozenset(
@@ -52,13 +53,6 @@ HOP_BY_HOP_HEADERS = frozenset(
         "upgrade",
     }
 )
-
-#: Provider API dialects the proxy can describe to the training side.
-PROVIDER_APIS = ("openai", "responses", "anthropic")
-
-#: The request header with the engine-side name of the weights that a request selects. A remote inference
-#: component that keeps each request on its weights admits the request only while it serves that name.
-SERVED_MODEL_HEADER = "x-reef-served-model"
 
 #: The ``error.metadata.limit_source`` of OpenRouter's temporary limit on the requests of a key in flight.
 OPENROUTER_IN_FLIGHT_LIMIT = "openrouter_in_flight_budget"
@@ -146,7 +140,7 @@ def upstream_limit(status: int, body: str, *, retry_after: float | None) -> Upst
 # -- Request headers ----------------------------------------------------------
 
 
-class RequestHeadersFactory(ABC):
+class UpstreamRequestHeaders(ABC):
     """Produce request headers for one artifact-bound upstream call."""
 
     @abstractmethod
@@ -165,7 +159,7 @@ def artifact_identity_headers(artifact: InferenceArtifact) -> dict[str, str]:
     carries ``served_model`` when that is a full-weight or adapter name that Reef gave the engines; a provider's
     own model name stays in the request body only.
     """
-    headers = {"x-reef-artifact-id": artifact.artifact_id}
+    headers = {ARTIFACT_HEADER: artifact.artifact_id}
     if artifact.served_model is not None and artifact.served_model.startswith(
         (FULL_WEIGHT_NAME_PREFIX, ADAPTER_NAME_PREFIX)
     ):
@@ -175,14 +169,14 @@ def artifact_identity_headers(artifact: InferenceArtifact) -> dict[str, str]:
     return headers
 
 
-class ArtifactRequestHeaders(RequestHeadersFactory):
+class ArtifactRequestHeaders(UpstreamRequestHeaders):
     """Attach the selected Reef artifact identity."""
 
     def headers(self, artifact: InferenceArtifact, path: str) -> Mapping[str, str]:
         return artifact_identity_headers(artifact)
 
 
-class ProviderRequestHeaders(RequestHeadersFactory):
+class ProviderRequestHeaders(UpstreamRequestHeaders):
     """Attach artifact identity and provider authentication.
 
     Values: the object holds ``api_key``, a non-empty provider credential.
@@ -204,21 +198,16 @@ class ProviderRequestHeaders(RequestHeadersFactory):
         return provider_headers(path, self._api_key)
 
 
-def provider_request_headers(api_key: str) -> RequestHeadersFactory:
-    """Build provider-native authentication with Reef artifact identity."""
-    return ProviderRequestHeaders(api_key)
-
-
 # -- HTTP handler -------------------------------------------------------------
 
 
 class HttpInferenceHandler(InferenceHandler):
     """POST native inference requests to an HTTP provider.
 
-    RequestHeadersFactory implementations provide artifact identity, provider
+    UpstreamRequestHeaders implementations provide artifact identity, provider
     authentication, or deployment-specific headers.
 
-    ``inference`` returns the provider's JSON object. A provider status of 400 or more raises
+    ``inference`` returns the provider's JSON object. A provider status of 300 or more, after redirects, raises
     ``UpstreamStatusError`` with that status, the provider's ``Retry-After`` wait (``retry_after_seconds``) and the
     limit that its reply names (``upstream_limit``); the handler sends each request once. A successful status
     whose body is not one JSON object raises ``UpstreamStatusError`` with status 502 and ``is_unusable_answer``,
@@ -232,15 +221,17 @@ class HttpInferenceHandler(InferenceHandler):
     cancellation before then it releases them and re-raises. The returned ``InferenceStream`` then owns them, and its
     ``close`` releases the response, which gives a completely read connection back to the shared session, and closes
     a session of its own.
+    ``native_apis`` are the dialects that the provider is known to serve (``InferenceHandler.native_apis``), or None.
     """
 
     def __init__(
         self,
         upstream_url: str,
         *,
-        request_headers: RequestHeadersFactory | None = None,
+        request_headers: UpstreamRequestHeaders | None = None,
         timeout_s: float = 300.0,
         error_label: str = "inference upstream",
+        native_apis: tuple[str, ...] | None = None,
     ) -> None:
         upstream = upstream_url.rstrip("/")
         if not upstream:
@@ -251,7 +242,12 @@ class HttpInferenceHandler(InferenceHandler):
         self._request_headers = request_headers if request_headers is not None else ArtifactRequestHeaders()
         self._timeout_s = timeout_s
         self._error_label = error_label
+        self._native_apis = native_apis
         self.connections: ProviderConnections | None = None
+
+    @property
+    def native_apis(self) -> tuple[str, ...] | None:
+        return self._native_apis
 
     def use_connections(self, connections: ProviderConnections) -> None:
         self.connections = connections
@@ -279,12 +275,14 @@ class HttpInferenceHandler(InferenceHandler):
             "headers": dict(headers),
         }
 
-    def _status_error(self, status: int, body: str, retry_after: str | None = None) -> UpstreamStatusError:
+    def status_error(self, status: int, body: str, retry_after: str | None = None) -> UpstreamStatusError:
+        """The error of a provider's answer with ``status``, 300 or more, the text ``body`` and the ``Retry-After``
+        header value. A redirect that the handler did not follow is the provider's failure, with status 502."""
         # Only the wait of the header leaves the reply: no other provider header reaches the error.
         wait_seconds = retry_after_seconds(retry_after, time.time())
         return UpstreamStatusError(
             f"{self._error_label} returned {status}: {body[:400]}",
-            status=status,
+            status=status if status >= 400 else 502,
             retry_after_seconds=wait_seconds,
             limit=upstream_limit(status, body, retry_after=wait_seconds),
         )
@@ -315,19 +313,26 @@ class HttpInferenceHandler(InferenceHandler):
                 raise
         return await session.post(**arguments, timeout=aiohttp.ClientTimeout(total=remaining_seconds))
 
+    def _shared_session(self) -> aiohttp.ClientSession | None:
+        shared = None if self.connections is None else self.connections.session_on_running_loop()
+        if shared is not None:
+            return shared
+        scoped = REQUEST_PROVIDER_CONNECTIONS.get()
+        return None if scoped is None else scoped.session_on_running_loop()
+
     async def post_json(
         self, path: str, payload: dict[str, Any], *, artifact: InferenceArtifact | None = None
     ) -> dict[str, Any]:
         """POST to the provider. External models omit the Reef artifact."""
-        shared = None if self.connections is None else self.connections.session_on_running_loop()
+        shared = self._shared_session()
         session = shared if shared is not None else aiohttp.ClientSession()
         try:
             response = await self.send(session, self.post_arguments(artifact, path, payload))
             async with response:
-                if response.status >= 400:
+                if response.status >= 300:
                     # An error body that is not UTF-8 keeps the provider's status, as a stream's error body does.
                     body = (await response.read()).decode(errors="replace")
-                    raise self._status_error(response.status, body, response.headers.get("Retry-After"))
+                    raise self.status_error(response.status, body, response.headers.get("Retry-After"))
                 try:
                     value = await response.json()
                 except (aiohttp.ContentTypeError, ValueError) as exc:
@@ -353,7 +358,7 @@ class HttpInferenceHandler(InferenceHandler):
         self, path: str, payload: dict[str, Any], *, artifact: InferenceArtifact | None = None
     ) -> InferenceStream:
         """Open the provider stream. Its owner closes it after consuming or cancelling it."""
-        shared = None if self.connections is None else self.connections.session_on_running_loop()
+        shared = self._shared_session()
         # A session of this call outlives it: the stream owns it until closed.
         session = shared if shared is not None else aiohttp.ClientSession()
         try:
@@ -372,13 +377,13 @@ class HttpInferenceHandler(InferenceHandler):
             if shared is None:
                 await session.close()
 
-        if response.status >= 400:
+        if response.status >= 300:
             retry_after = response.headers.get("Retry-After")
             try:
                 body = error_text(await response.read(), response.headers.get("Content-Encoding"))
             finally:
                 await close()
-            raise self._status_error(response.status, body, retry_after)
+            raise self.status_error(response.status, body, retry_after)
         return InferenceStream(
             status=response.status,
             headers={
@@ -429,20 +434,21 @@ class InferenceProxyRuntime(InferenceRuntime):
         model_path: str = "",
         base_url: str,
         api_key: str | None = None,
-        api: str = "openai",
+        api: str | None = None,
+        apis: Sequence[str] | None = None,
         inference_timeout_s: float = 300.0,
     ) -> None:
         super().__init__(base_url=base_url, inference_timeout_s=inference_timeout_s)
-        if api not in PROVIDER_APIS:
-            raise ValueError(f"inference proxy api must be one of {PROVIDER_APIS}, got {api!r}")
+        self._apis = normalize_provider_apis(api=api, apis=apis, label="inference proxy api")
+        self._api = self._apis[0]
         self._model_path = model_path
         self._api_key = api_key
-        self._api = api
         self._inference_handler = HttpInferenceHandler(
             self.base_url,
             request_headers=ProviderRequestHeaders(api_key) if api_key else None,
             timeout_s=self.inference_timeout_s,
             error_label="inference provider",
+            native_apis=None if apis is None else self._apis,
         )
 
     @property
@@ -455,11 +461,20 @@ class InferenceProxyRuntime(InferenceRuntime):
 
     @property
     def api(self) -> str:
-        """The provider's API dialect (``openai``, ``responses``, or
+        """The provider's primary API dialect (``openai``, ``responses``, or
         ``anthropic``). The proxy forwards whatever path a client calls; this
-        tells the training side which dialect to speak when it calls the model
-        itself."""
+        tells single-dialect callers which dialect to speak."""
         return self._api
+
+    @property
+    def apis(self) -> tuple[str, ...]:
+        """The API dialects the upstream proxy endpoint serves, in preference order, starting with ``api``."""
+        return self._apis
+
+    @property
+    def client_apis(self) -> tuple[str, ...]:
+        native = self._inference_handler.native_apis
+        return self._apis if native is None else converted_apis(native)
 
     @property
     def inference_handler(self) -> InferenceHandler:
@@ -485,10 +500,17 @@ class InferenceProxyRuntime(InferenceRuntime):
 
 @dataclass(frozen=True)
 class InferenceProxySettings:
-    """Connection configuration owned by the inference proxy adapter."""
+    """Connection configuration owned by the inference proxy adapter.
+
+    Values: ``base_url`` is a non-empty provider base URL; ``api`` is None or one of ``PROVIDER_APIS``;
+    ``apis`` is a tuple of supported dialects from ``PROVIDER_APIS`` (empty when unset, in which case ``api`` or
+    ``openai`` applies alone); ``timeout_s`` > 0. Purpose: ``InferenceProxyRuntimeFactory`` parses and builds
+    an ``InferenceProxyRuntime`` from it.
+    """
 
     base_url: str = config_option("", help="Inference provider base URL.")
-    api: str = config_option("openai", help="Provider API format.")
+    api: str | None = config_option(None, help="Primary provider API format.")
+    apis: tuple[str, ...] = config_option((), help="Supported provider API formats, in preference order.")
     api_key: str | None = config_option(None, help="Provider credential.")
     api_key_env: str | None = config_option(None, help="Environment variable containing the provider credential.")
     timeout_s: float = config_option(300.0, help="Inference request timeout in seconds.")
@@ -498,6 +520,7 @@ class InferenceProxySettings:
             raise ValueError("runtime.base_url must be a non-empty string")
         if self.timeout_s <= 0:
             raise ValueError("runtime.timeout_s must be positive")
+        normalize_provider_apis(api=self.api, apis=self.apis or None, label="runtime.api")
 
 
 class InferenceProxyRuntimeFactory(RuntimeFactory):
@@ -515,11 +538,13 @@ class InferenceProxyRuntimeFactory(RuntimeFactory):
         recipe_config: Mapping[str, Any],
         environ: Mapping[str, str],
     ) -> InferenceRuntime:
+        configured_apis = config["apis"]
         return InferenceProxyRuntime(
             model_path=model_path,
             base_url=config_string(config, "base_url"),
             api_key=config_secret(config, environ, "api_key", "api_key_env"),
             api=config["api"],
+            apis=configured_apis or None,
             inference_timeout_s=config["timeout_s"],
         )
 
@@ -539,10 +564,15 @@ def resolve_proxy_runtime(
     if base_url is None:
         return None
     config: dict[str, object] = {"type": "inference_proxy", "base_url": base_url}
-    # REEF_API_KEY is the pre-rename spelling; drop it once no deployment sets it.
-    api_key = _env_value(values, "REEF_UPSTREAM_API_KEY") or _env_value(values, "REEF_API_KEY")
+    api_key = _env_value(values, "REEF_UPSTREAM_API_KEY")
     if api_key is not None:
         config["api_key"] = api_key
+    api = _env_value(values, "REEF_UPSTREAM_API")
+    if api is not None:
+        config["api"] = api
+    apis_raw = _env_value(values, "REEF_UPSTREAM_APIS")
+    if apis_raw is not None:
+        config["apis"] = [entry.strip() for entry in apis_raw.split(",") if entry.strip()]
     timeout_raw = _env_value(values, "REEF_INFERENCE_TIMEOUT_S")
     if timeout_raw is not None:
         config["timeout_s"] = float(timeout_raw)
@@ -557,17 +587,14 @@ def _env_value(values: Mapping[str, str], name: str) -> str | None:
 
 
 __all__ = [
-    "PROVIDER_APIS",
-    "SERVED_MODEL_HEADER",
     "ArtifactRequestHeaders",
     "HttpInferenceHandler",
     "InferenceProxyRuntime",
     "InferenceProxyRuntimeFactory",
     "InferenceProxySettings",
     "ProviderRequestHeaders",
-    "RequestHeadersFactory",
+    "UpstreamRequestHeaders",
     "artifact_identity_headers",
-    "provider_request_headers",
     "resolve_proxy_runtime",
     "retry_after_seconds",
     "upstream_limit",

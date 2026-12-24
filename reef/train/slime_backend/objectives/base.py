@@ -82,8 +82,8 @@ module, which imports torch. The class checks the form of each reference when
 Python defines it. The training service checks, without importing it, that the
 module's source file defines each function, when it resolves the algorithm
 (:meth:`SlimeAlgorithm.worker_function_problems`), so a misspelt reference
-fails at ``reef serve`` and not on a GPU. Each worker imports the functions
-when it starts.
+refuses the job when it is submitted, and does not fail on a GPU. Each worker
+imports the functions when it starts.
 
 The recipe names the class in ``WeightTrainingRecipe.algorithm``. The recipe's
 module therefore imports the algorithm's module, which imports no torch, Ray or
@@ -114,8 +114,8 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, ClassVar, Literal
 
-from reef.core.job_data import TrajectorySample
 from reef.core.trajectory.atif import source_record_id, trajectory_reward
+from reef.protocol.samples import TrajectorySample
 from reef.train.objectives import WeightAlgorithm
 from reef.train.slime_backend.policy_rows import build_policy_rollout_data
 
@@ -562,6 +562,10 @@ class SlimeAlgorithm(WeightAlgorithm, ABC):
     def prepare_rollout(self, rollout_data: dict[str, Any]) -> dict[str, Any]:
         """Pre-training work in the training component (teacher scoring, etc.). Default: no-op."""
         return {}
+
+    def close(self) -> None:
+        """Release resources held by a bound algorithm instance. Default: no-op."""
+        return
 
     def configure_critic_args(self, critic_args: Namespace) -> None:
         """Adjust the critic role's args (lambda, freeze patterns, etc.). Default: no-op."""

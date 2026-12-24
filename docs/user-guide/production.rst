@@ -64,10 +64,12 @@ Start from the deployment file of one host, such as
      artifact-repository: /mnt/reef/artifacts.git   # the versions, on a disk that every host mounts
      agent-record-dir: /mnt/reef/agent-record
 
-The recipe file does not change. If a person should approve each new version before it serves, add
-``activation: {module: never}`` to the recipe file. Then start one process for each service, as the next section
-shows. A test checks that the settings on this page are settings of Reef. A deployment on several hosts was not run
-for this page.
+``${REEF_TOKEN}`` comes from the environment. When it is unset, the list is empty, and Reef refuses to start on a
+public address.
+
+The recipes do not change. To let a person approve each new version before it serves, see
+`Hold new versions back <operate.rst#hold-new-versions-back>`__. Then start one process for each service, as the next
+section shows. A deployment on several hosts was not run for this page.
 
 Split the services
 ------------------
@@ -82,6 +84,11 @@ each service in its own process, with the same deployment file:
    reef serve -c serve.yaml --service samples    --reef.port 8903
    reef serve -c serve.yaml --service training   --reef.port 8904
    reef serve -c serve.yaml --service evaluation --reef.port 8905
+   reef serve -c serve.yaml --service data       --reef.port 8906
+   reef serve -c serve.yaml --service harness    --reef.port 8907
+
+Leave out a service that the deployment does not use. The harness service starts only with a ``harness`` section, and
+the training service only with ``training.backend`` or a ``harness`` section.
 
 Control holds the control lease and puts work in shared queues. By default each service opens those queues
 directly. For an isolated trial, split services can use the
@@ -96,19 +103,20 @@ The other services take work from their queues, so you can run several copies of
      - Needs
    * - control
      - One active, and standbys that take over
-     - The state, and the recipe's package
+     - The state, with the directory of ``reef.recipe-sources``
    * - inference
      - Any number. One of them starts the engines
      - The GPUs, or the address of the engines
    * - samples
-     - Any number. They share the record sets that control sends, and keep nothing between them
-     - The state, and the recipe's package: it imports the samples class
+     - Any number. They share the work that control sends, and keep nothing between items
+     - The state
    * - training
      - ``training.max-jobs`` jobs for each process
-     - The training backend's credentials, write access to the checkpoints, and the recipe's package
+     - The training backend's credentials, and write access to the checkpoints
    * - evaluation
      - ``evaluation.max-sandboxes`` sandboxes for each process
-     - The sandbox provider's credentials
+     - The sandbox provider's credentials. For the rounds of recipes, also Harbor, the directory of
+       ``reef.recipe-sources`` and the secrets that the recipes name
    * - data, harness
      - Any number
      - The state
@@ -118,14 +126,65 @@ Each process needs its own port, ``storage.artifact-work-dir`` and ``storage.art
 process, call ``curl -f http://<host>:<port>/healthz``. ``GET /reef/status`` on control shows the state of each
 scenario.
 
+Embed Reef in a Python service
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+If you run your own aiohttp server, use the same settings for both layouts.
+Call ``reef.assembly.build_app(settings)`` for one process. For a split deployment,
+pass the name you would give to ``reef serve --service``.
+
+.. code-block:: python
+
+   from aiohttp import web
+   from reef.assembly import ServiceSettings, build_app
+
+
+   def data_service(settings: ServiceSettings) -> web.Application:
+       return build_app(settings, service="data")
+
+Add routes and middleware before you start the app. Use ``app.cleanup_ctx`` for
+background tasks that need Reef. They stop before Reef closes its stores.
+If you manage an ``AppRunner``, call ``await runner.cleanup()`` in a ``finally`` block
+even if ``await runner.setup()`` fails. You own any inference handler you pass
+to the combined app.
+
 Route the requests
 ~~~~~~~~~~~~~~~~~~
 
-Each request goes to the service that answers its route
-(`Services <../reference/services.rst#the-services>`__). Model calls go to inference, and scenarios and reports go to
-control. Point ``reef-client harness connect`` at control, because it also lists and creates scenarios. Set
-``harness.inference-url`` to an inference address that harness clients reach. For a composite recipe, set
-``reef.served-url`` to an inference address that the other services reach. Keep the engine addresses private.
+Each request goes to the service that answers its route (`Services <../reference/services.rst#the-services>`__):
+
+.. list-table::
+   :header-rows: 1
+
+   * - Request
+     - Service
+   * - Model calls (``/v1/*``, ``/reef/scenarios/{scenario}/v1/*``) and the inference status
+     - inference
+   * - Scenarios, reports, training requests, evaluations and recipe runs
+     - control
+   * - Uploads and data items (``/reef/namespaces/{owner}/*``)
+     - data
+   * - ``/reef/harness*``
+     - harness, or control. Point ``reef-client harness connect --reef`` at control, because it also lists and creates
+       scenarios
+
+Tell Reef the addresses that others use, and keep the engine addresses private:
+
+.. list-table::
+   :header-rows: 1
+
+   * - Setting
+     - Default
+     - Set it to
+   * - ``harness.inference-url``
+     - Unset
+     - An inference address that harness clients reach
+   * - ``reef.served-url``
+     - For the rounds of a recipe, ``reef.recipe-api-url``
+     - An inference address that the other services and the sandboxes of the rounds reach
+   * - ``reef.recipe-api-url``
+     - Unset: Reef refuses the start of a run
+     - A control address that the sandboxes of the rounds reach
 
 Restart a service
 ~~~~~~~~~~~~~~~~~
@@ -148,7 +207,7 @@ A service that stops loses no work: its work waits in the queues until a process
        `the startup status <../reference/http-api-inference.rst#get-reef-scenarios-scenario-inference-status>`__
        before you send traffic. Restart inference after a reset of the coordination store
    * - samples
-     - The records that control sent wait in the samples queue, so no new sample and no new job
+     - The work that control sent waits in the samples queue
      - The process takes the waiting items. It keeps nothing between items, so more replicas share the queue
    * - training
      - Jobs wait and use no samples. Tinker and Spindle imports return 503 after 60 seconds
@@ -177,8 +236,8 @@ things:
      - Each version of each scenario
      - A Git LFS repository on a shared disk, or on Hugging Face: ``storage.artifact-backend``
    * - Files
-     - Task files, job directories and checkpoints
-     - A shared disk under ``storage.agent-record-dir``
+     - Task files, job directories, checkpoints and uploaded recipe directories
+     - A shared disk under ``storage.agent-record-dir``. Put the path of ``reef.recipe-sources`` on it too
 
 For PostgreSQL, install ``reef-infra[postgres]`` and give the database role the right to create schemas. At the
 start, Reef creates the schemas ``reef_records``, ``reef_records_coordination`` and ``reef_data``.
@@ -190,7 +249,7 @@ mount of an object store does not. A repository on Hugging Face:
 
    storage:
      artifact-backend:
-       module: reef.artifact.git_lfs:GitLFSRepositoryBackendFactory
+       module: reef.plugins.artifact_backend:GitLFSArtifactBackend
        config:
          repository: https://huggingface.co/org/my-versions
          refs: branches-and-tags
@@ -210,11 +269,9 @@ database share the schema ``reef_data``. To give a deployment its own schema:
 .. code:: yaml
 
    storage:
-     data-store:
-       module: reef.storage.sql.data.store:PostgresDataStore
-       config:
-         database_url: ${REEF_DATA_DATABASE_URL}
-         schema: reef_data_acme
+     data-store: postgres
+     data-database-url: ${REEF_DATA_DATABASE_URL}
+     data-database-schema: reef_data_acme
 
 Once content is in segments, keep ``storage.segment-backend`` set, or Reef cannot read it.
 
@@ -222,8 +279,8 @@ Record retention
 ~~~~~~~~~~~~~~~~
 
 ``storage.agent-record-retention-max-bytes`` limits the bytes of the record bodies. It does not limit the disk use:
-indexes and delayed cleanup take more, and SQLite does not shrink its file. Reef skips a waiting report whose records
-were removed and logs a warning. The ``pipeline`` object of ``/reef/status`` counts the removed records.
+indexes and delayed cleanup take more, and SQLite does not shrink its file. A recipe's
+script can no longer read a record that Reef removed. So set a limit that keeps the reports until a round reads them.
 
 Back up a deployment
 ~~~~~~~~~~~~~~~~~~~~
@@ -233,23 +290,42 @@ Stop all writers, then copy:
 - the scenario, data and coordination databases, with any custom schemas;
 - the artifact repository with its Git LFS objects, or the storage of your plugin;
 - the task files, the segment files and the job directories;
-- the training checkpoints, the backend's ``state-dir`` and the harness ``harness.state-dir``.
+- the training checkpoints, the backend's ``state-dir`` and the harness ``harness.state-dir``;
+- the directory of ``reef.recipe-sources``: a run reads its recipe from it in each round.
 
 Working copies and caches can be built again. A Tinker artifact also needs its remote checkpoint and service.
 
 Upgrade from a Reef that wrote older formats
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Back up first: the data store upgrades in one transaction, and older Reef versions then refuse it. A data store or
-record schema that is newer than this version fails, and Reef changes nothing. This version reads only
-``reef-commit/9`` commits and ``reef-scenario/8`` scenario metadata, with no migration. For older formats, use a new
-deployment directory or schema, and create the scenarios again. Reef leaves the old data.
+Back up first. The data store and each scenario database upgrade in one transaction when Reef first opens them.
+The upgrade rewrites old names in stored settings and evaluations to the current names. An older Reef then refuses
+the data store and a PostgreSQL record schema, so upgrade all services of the deployment together. A data store,
+record schema or SQLite scenario database that is newer than this version fails, and Reef changes nothing. To roll
+back, restore the backup.
+
+This version reads only ``reef-commit/9`` commits and ``reef-scenario/8`` scenario metadata, with no migration. For
+older formats, use a new deployment directory or schema, and create the scenarios again. Reef leaves the old data.
+
+A deployment file that named the data store by its class (``module: ...PostgresDataStore`` with ``config``) fails at
+startup. Replace that mapping with ``data-store: postgres``, ``data-database-url`` (the old ``database_url``) and
+``data-database-schema`` (the old ``schema``). Keep ``data-database-url``: without it, the store uses
+``record-database-url``, which is not the database that holds the old items.
+
+A file that named the SQLite store by its class (``module: ...SQLiteDataStore``) kept the items in
+``<agent-record-dir>/data-store.sqlite3``; ``data-store: sqlite`` keeps them in
+``<agent-record-dir>/data/data-store.sqlite3``. Stop every Reef process of the deployment, create the directory
+``data/`` if it does not exist, move the file (with its ``-wal`` and ``-shm`` files, if they exist) into it, and then
+start Reef with ``data-store: sqlite``.
+
+Keep the directory of ``reef.recipe-sources``. A run whose source is missing fails, and its scenario still loads. Start
+a new run with ``reef recipe run``, which uploads the directory again.
 
 Train
 -----
 
-A weight recipe needs a training backend, and ``training.backend`` selects it. There is no default: without it, Reef
-refuses to mount a weight recipe. The recipe file does not change with the backend.
+A recipe that trains weights needs a training backend, and ``training.backend`` selects it. There is no default: without
+it, Reef refuses the start of such a recipe. The recipe names its algorithm, and the backend defines the job parameters.
 
 .. list-table::
    :header-rows: 1
@@ -287,14 +363,28 @@ Slime trains on your own GPUs. Give it the GPUs that inference does not use:
        actor-num-gpus-per-node: 4  # the training GPUs, apart from the serving GPUs
        num-gpus-per-node: 8
 
-The deployment file sets only where Slime trains. Each scenario's recipe file sets how its jobs train: the batch
-size, the optimizer and the loss (`Set Slime's options <../reference/configuration-training.rst#set-slime-s-options>`__).
+The deployment file sets only where Slime trains. The job parameters set how a job trains: the batch size, the
+optimizer and the loss. The recipe's script gives them, most often from ``config`` of its ``recipe.yml``
+(`Set Slime's options <../reference/configuration-training.rst#set-slime-s-options>`__).
 
 Slime trains on a Ray cluster: the one that Reef starts on this host, or yours at ``training.ray-address``. The
-scenarios of a deployment take turns on its training GPUs, each in a save root of its own. Of the built-in
-algorithms, Tinker has only ``sft`` and ``tttd`` (`TTT-Discover <../../recipes/tttd/README.md>`__). ``sao``,
-``sdft``, ``sdpo``, ``opd``, ``openclawrl`` and ``slime_dataset`` need Slime. Reef refuses to mount a recipe file
-that names an algorithm that the backend does not have.
+scenarios of a deployment take turns on its training GPUs, each in a save root of its own.
+
+Each backend has its own built-in algorithms. Reef refuses a recipe that names an algorithm that the backend does not
+have:
+
+.. list-table::
+   :header-rows: 1
+
+   * - Algorithm
+     - Backend
+   * - ``sft``, ``tttd`` (`TTT-Discover <../../recipes/tttd/README.md>`__)
+     - Slime, Tinker or Spindle
+   * - ``sao``, ``sdft``, ``sdpo``, ``opd``, ``opsd``, ``openclawrl``, ``slime_dataset``
+     - Slime
+   * - ``group_mean_baseline``
+     - Tinker or Spindle
+
 `Evolve a model <evolve-your-model.rst>`__ has the GPU image and the checkpoint settings,
 `Training backends <../developer-guide/production-interfaces.rst#training-backend>`__ the base class of your own
 backend, and `Training settings <../reference/configuration-settings.rst#training>`__ every key.
@@ -303,8 +393,9 @@ Train with Tinker
 ~~~~~~~~~~~~~~~~~
 
 Tinker trains LoRA adapters on its service, so the Reef host needs no GPU. Set the backend and a state directory
-that this deployment alone uses. Each scenario names its model in its recipe file
-(`The model <recipes/recipe-file.rst#the-model>`__), and Tinker trains a LoRA of that model:
+that this deployment alone uses. ``--model`` of ``reef recipe run`` names the model of a new
+scenario. Tinker trains a LoRA
+of that model:
 
 .. code:: yaml
 
@@ -314,19 +405,31 @@ that this deployment alone uses. Each scenario names its model in its recipe fil
        state-dir: /var/lib/reef/tinker   # keep it, and use it for this deployment only
        lora-rank: 32
 
-Run the paid smoke test once for each new state directory. It trains one step on synthetic rewards and prints
-``Committed one Tinker update`` (`the example <../../tutorials/tinker/README.md>`__):
+Run the paid smoke test once for each new state directory (`the example <../../tutorials/tinker/README.md>`__). It runs
+a recipe directory, so it needs Docker on the host of Reef. The two flags are for Linux: with Docker Desktop, leave
+them out. With them, other machines can reach Reef, so the token is random:
 
 .. code:: bash
 
    uv pip install -e '.[tinker]'
-   export TINKER_API_KEY="..." REEF_TOKEN=reef-local REEF_TINKER_STATE_DIR="$PWD/work/tinker-smoke"
-   reef serve -c tutorials/tinker/serve.yaml
-   python tutorials/tinker/smoke.py      # in another terminal, when /healthz answers
+   touch ~/.reef-token && chmod 600 ~/.reef-token
+   [ -s ~/.reef-token ] || openssl rand -hex 32 > ~/.reef-token
+   export REEF_TOKEN=$(cat ~/.reef-token) TINKER_API_KEY="..." REEF_TINKER_STATE_DIR="$PWD/work/tinker-smoke"
+   reef serve -c tutorials/tinker/serve.yaml \
+     --reef.host 0.0.0.0 --reef.recipe-api-url http://172.17.0.1:8900
 
-A new scenario serves its base model. Each job restores the weights and the optimizer state, and saves at its end.
-``recipe.config.job-parameters.save_interval`` of the recipe file also saves at that interval of optimizer steps. The
-next job, and a restart, continue from the last save, served or not
+In another terminal, when ``/healthz`` answers:
+
+.. code:: bash
+
+   export REEF_TOKEN=$(cat ~/.reef-token)
+   python tutorials/tinker/smoke.py
+
+It trains one step on synthetic rewards, and prints ``Committed one Tinker update``.
+
+A new scenario serves its base model. Each job restores the weights and the optimizer state, and saves at its end. The
+job parameter ``save_interval`` also saves at that interval of optimizer steps (`Set the checkpoint cadence
+<operate.rst#set-the-checkpoint-cadence>`__). The next job, and a restart, continue from the last save, served or not
 (`train-from <operate.rst#train-from-an-artifact>`__ changes this). An artifact references a remote checkpoint, so
 keep the account, the project, the service and the checkpoints. Reef never deletes them, and refuses the checkpoints
 of another service. An API call with an unknown result can cost credits, or leave a checkpoint that no artifact names.
@@ -355,7 +458,7 @@ To serve without the sampler's limits, serve the adapters on your own SGLang eng
        state-dir: /var/lib/reef/tinker
        lora-rank: 32
 
-Each scenario names its base model, such as ``Qwen/Qwen3-8B``, in its recipe file. Reef converts each checkpoint to
+Each scenario names its base model, such as ``Qwen/Qwen3-8B``. Reef converts each checkpoint to
 a PEFT adapter. Use the same base model, tokenizer and chat template on both sides,
 and an SGLang that supports ``lm_head`` adapters. Spindle checkpoints cannot serve this way. Only tests with a stub
 engine cover this setup.
@@ -405,7 +508,7 @@ Inference serves the current version of each scenario. Choose where the model ru
      - ``training.backend: tinker``
      - The default with Tinker (`Train with Tinker`_)
    * - An upstream provider
-     - ``inference.upstream-url``; each scenario's recipe file names its model
+     - ``inference.upstream-url``; each scenario names its model
      - For a deployment without ``training.backend``: Reef records the calls, or evolves a harness
    * - Your own runtime
      - ``inference.serving: package.module:Factory``
@@ -437,9 +540,11 @@ row.
 Run tasks in sandboxes
 ----------------------
 
-Reef runs tasks in sandboxes in three places: the evaluation of a new version, the generator's checks and rollouts,
-and the evaluation runs of a harness recipe. The ``sandbox`` section of the deployment file chooses the provider of
-each. Choose a provider:
+The evaluation service runs the tasks of each evaluation and the rounds of the recipes in sandboxes. ``sandbox.tasks``
+of the deployment file chooses the provider: ``docker`` (the default), ``e2b`` or ``modal``. A task job names the
+sandboxes of its own rollouts in its job parameters (`Tasks <recipes/recipe-data.rst#tasks>`__).
+
+Each provider needs its install and its credentials on the evaluation host:
 
 .. list-table::
    :header-rows: 1
@@ -455,15 +560,14 @@ each. Choose a provider:
    * - E2B
      - ``reef-infra[e2b]``
      - ``E2B_API_KEY``
-     - Starts the task's own image. A task with several Compose services needs an AgentENV deployment. Its
-       Compose file can read only the host variables that ``REEF_E2B_COMPOSE_VARIABLES`` lists, separated by
-       commas. Every task can read them.
+     - Starts the task's own image. A deployment on another E2B-compatible service names its subclass of
+       ``E2BTrialEnvironment`` in ``REEF_E2B_TRIAL_ENVIRONMENT`` (``module:Class``).
    * - Modal
      - ``reef-infra[modal]``
      - ``MODAL_TOKEN_ID``, ``MODAL_TOKEN_SECRET``
      - A sandbox lives 24 hours at most
 
-``sandbox.tasks.provider`` sets the provider of the evaluations and the generator:
+For example, to run the tasks on E2B:
 
 .. code:: yaml
 
@@ -479,26 +583,105 @@ An evaluation can name another provider in ``sandbox``:
      "$REEF_URL/reef/scenarios/demo/evaluations" \
      -d '{"artifact_id": "<artifact_id>", "harness": {"name": "terminus-2"}, "sandbox": "e2b"}'
 
-A harness recipe uses ``sandbox.harness-runs.provider`` of the deployment file: ``none``, ``host``, ``e2b`` or
-``modal``.
-
 One evaluation process runs ``evaluation.max-sandboxes`` sandboxes at once, 4 by default. Set it to the provider's
-quota divided by the number of evaluation processes. E2B and Modal refuse ``egress_hosts`` and ``limits`` in
-``sandbox.harness-runs``. `Evaluation <../reference/http-api-evaluation.rst>`__ gives the request in full,
-`Harness settings <../reference/configuration-harness.rst>`__ the harness sandbox keys, and
+quota divided by the number of evaluation processes. `Evaluation
+<../reference/http-api-evaluation.rst>`__ gives the request in full, and
 `Sandboxes <../developer-guide/production-interfaces.rst#sandbox>`__ the base class for another provider.
+
+Run recipe directories
+~~~~~~~~~~~~~~~~~~~~~~
+
+``reef recipe run`` uploads a recipe directory to control. For each round, the evaluation service takes the directory
+from the store, and runs its scripts with Harbor in a sandbox. The scripts call control back. This needs four things:
+
+.. code:: yaml
+
+   reef:
+     tokens:
+       - ${REEF_TOKEN}
+     recipe-sources:
+       module: reef.plugins.recipe_host:DirectorySources
+       config:
+         path: /mnt/reef/recipe-sources        # on the disk that control and evaluation share
+     recipe-api-url: https://reef.example.com  # control, as the sandboxes reach it
+     recipe-harbor: harbor                     # the default
+
+.. list-table::
+   :header-rows: 1
+
+   * - Setting
+     - Default
+     - Meaning
+   * - ``reef.recipe-sources``
+     - Unset: Reef refuses an upload and the start of a run
+     - Where control keeps the uploaded directories. The evaluation service reads them there, so on several hosts the
+       path is on the shared disk
+   * - ``reef.recipe-api-url``
+     - Unset: Reef refuses the start of a run
+     - The ``http`` or ``https`` URL at which a sandbox reaches control. For E2B and Modal, it must be reachable from
+       their cloud: use HTTPS. For Docker, see the addresses below
+   * - ``reef.recipe-harbor``
+     - ``harbor``
+     - The Harbor program of the evaluation service: a name on its ``PATH``, or a path. Harbor installs with Reef
+   * - ``reef.tokens``
+     - Empty: every round fails
+     - Reef makes the tokens of each round from the service tokens
+
+With Docker on the same host as Reef, the URL depends on the system:
+
+- **Docker Desktop:** ``http://host.docker.internal:8900``.
+- **Linux:** the address of the host on Docker's bridge, usually ``http://172.17.0.1:8900``, with
+  ``reef.host: 0.0.0.0``. Other machines can then reach Reef too, so use a random token, for example of
+  ``openssl rand -hex 32``.
+
+Set the variables that a recipe names in ``src.secrets`` in the environment of the evaluation service. Docker does not
+limit which hosts a script reaches; E2B and Modal do (`Network and secrets
+<recipes/recipe-scripts.rst#network-and-secrets>`__).
 
 Secure and observe
 ------------------
 
-Set ``reef.tokens`` before Reef listens on a public address. Every token opens every route; several tokens let you
-change one without downtime. For permissions per user, put a gateway in front of Reef. Reef serves HTTP, so put a
-proxy that ends TLS in front of it. ``reef.console-origins`` lists the browser origins that may call Reef.
+Set ``reef.tokens`` before Reef listens on a public address. Every service token opens every route. A holder of the
+token can also run code: a recipe runs its scripts in a sandbox, and reads the secrets that it names from the
+evaluation service. So give the token to nobody who must not do that. Give a client a client token (`Give a client a
+token`_). For permissions per user, put a gateway in front of Reef.
+
+Reef serves HTTP, so put a proxy that ends TLS in front of it. ``reef.console-origins`` lists the browser origins that
+may call Reef.
+
+To change a token, use two tokens for a time. Each process reads ``reef.tokens`` once, at start:
+
+#. Add the new token to ``reef.tokens``, and restart every process.
+#. Move the clients to the new token.
+#. Remove the old token, and restart every process.
+
+Reef derives the tokens of its evaluations and of recipe rounds from the first service token in sorted order. While
+the processes hold different lists, one can refuse a derived token of another. A round or a rollout that runs during
+the change can then fail. A client token ends when you remove the service token that signed it.
 
 To watch a deployment, read ``GET /reef/status`` on control: it gives the state of each scenario. Each process writes
 ``<reef.run-dir>/<process>.log``. ``observability.wandb`` sends metrics to Weights & Biases (``reef-infra[wandb]``),
 and ``observability.tracing`` sends the records as OpenTelemetry traces, message content included
 (``reef-infra[opentelemetry]``). `Observability <../reference/configuration-observability.rst>`__ lists the keys.
+
+Give a client a token
+~~~~~~~~~~~~~~~~~~~~~
+
+An agent or an application calls the model and sends reports. For that it needs one scenario, not the service token.
+Make it a client token:
+
+.. code:: bash
+
+   export REEF_CLIENT_TOKEN=$(REEF_TOKEN="$CLIENT_SIGNING_TOKEN" reef token create demo --expires-in 30d)
+
+The client uses it as its Reef token, for example ``ReefClient(url, token=...)``. `Client tokens
+<../reference/http-api.rst#client-tokens>`__ lists what it opens. It reads every record of its scenario, so clients that
+must not read each other's calls need separate scenarios.
+
+Reef does not store client tokens, so it cannot end a single one. A token ends when it expires, or when you remove the
+service token that signed it. Therefore, keep a second service token in ``reef.tokens`` that only signs client tokens,
+as ``CLIENT_SIGNING_TOKEN`` in the example. To end all client tokens, replace that one and restart every process. The
+service token of your own tools stays.
 
 On AWS and Google Cloud
 -----------------------
@@ -545,6 +728,8 @@ Before you go live
 
 #. The state is on PostgreSQL, and a repository that every host reaches.
 #. ``reef.tokens`` is set, and a proxy ends TLS.
+#. For recipe directories: a sandbox reaches ``reef.recipe-api-url``, and control and evaluation share the directory of
+   ``reef.recipe-sources``.
 #. Each process answers ``/healthz``, and ``GET /reef/status`` shows no ``error``.
 #. A test scenario went through the whole loop (`Use Reef <use-reef.rst>`__, steps 2 to 5).
 #. You stopped the writers and copied the state once (`Back up a deployment`_).

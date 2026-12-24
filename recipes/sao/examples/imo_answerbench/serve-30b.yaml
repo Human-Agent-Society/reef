@@ -9,16 +9,25 @@
 # step is out of reach on this budget; 8 is what fits the generation budget.
 # Checkpoints and artifacts go to SAO_CKPT_DIR. The training node writes the
 # checkpoints and the Reef server reads them, so both must see that directory.
+# Reef also writes the files of each recipe round there, which the host's Docker
+# reads: give a container of this file SAO_CKPT_DIR at its path on the host.
 #
-# Started by run.sh with SAO_SERVE_YAML=serve-30b.yaml SAO_DRIVER=stream.py; run.sh then mounts recipe-30b.yaml,
-# the recipe file of the sao algorithm, on the drivers' scenario.
+# Started by run.sh with SAO_SERVE_YAML=serve-30b.yaml SAO_DRIVER=stream.py; run.sh then runs the recipe directory
+# recipes/sao/recipe on the drivers' scenario, with the Slime job options of config-30b.json.
 
 reef:
-  host: 127.0.0.1
+  host: 0.0.0.0                        # a round's container reaches Reef by the address of this host
   port: 8900
-  token: reef-local
+  tokens: ["${REEF_TOKEN:?}"]          # run.sh makes a random one
   run-dir: work/stack
   ready-timeout: 3600
+  # Reef keeps each uploaded recipe directory here (reef recipe run uploads it).
+  recipe-sources:
+    module: reef.plugins.recipe_host:DirectorySources
+    config:
+      path: work/recipe-sources
+  # Each round of the recipe runs in a Docker container on this host and reaches Reef here.
+  recipe-api-url: ${SAO_RECIPE_API_URL:?}
 
 inference:
   num-gpus: "8"
@@ -78,6 +87,14 @@ training:
     recompute-num-layers: "1"
     # Paper generation window (61,440 of a 65,536 sequence).
     seq-length: "65536"
+    # Samples above ~35k tokens need the actor optimizer off the GPU (the
+    # August paper-scale configuration). The offloaded optimizer cannot be
+    # checkpointed before its first step, and SAO's critic-only warmup saves
+    # the actor at step 0, so optimizer state is not saved. The cost: each
+    # job's new driver rebuilds the fp32 master weights of the actor and the
+    # critic from the saved bf16 weights and starts Adam again. One 1e-6 step
+    # does not change a bf16 weight larger than about 5e-4, so while each job
+    # is one step, those actor weights do not move.
     optimizer-cpu-offload: true
     optimizer-offload-fraction: "1.0"
     use-precision-aware-optimizer: true

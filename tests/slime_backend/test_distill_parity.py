@@ -5,7 +5,7 @@ divergences and the importance-sampling weight of
 ``reef/train/slime_backend/objectives/distill/objective.py``. These tests run both on
 the same inputs at tensor-parallel world size one, on CPU tensors, so they
 are cheap enough for the minimal CI gate that installs CPU torch; the
-sharded tests spawn four gloo ranks on the CPU. The teacher's weights are
+sharded test spawns two gloo ranks on the CPU. The teacher's weights are
 exercised through a fake actor: a dict of bfloat16 tensors as the model, a
 backuper that copies and restores them by tag, and a tagged checkpoint
 loader that fills the model. No Megatron is needed: the kernels take the
@@ -24,7 +24,7 @@ from tests.support.distill_cpu import FakeActor
 from tests.support.distill_cpu import student_and_teacher_rows as _rows
 from tests.support.reference_algorithms import distill
 
-from reef.train.slime_backend.objectives.distill import DistillAlgorithmSettings
+from reef.train.slime_backend.objectives.distill.algorithm import DistillAlgorithmSettings
 from reef.train.slime_backend.objectives.distill.objective import (
     chunked_token_divergence,
     restricted_divergence,
@@ -251,12 +251,11 @@ def test_teacher_weights_move_toward_the_actor_in_float32() -> None:
     # The reference's ref = 0.99 * ref + 0.01 * policy, accumulated where a
     # 1% step of a small change survives (bfloat16 would round it away).
     teacher = {"w": torch.full((4,), 1.0, dtype=torch.float32), "steps": torch.tensor([3])}
-    actor = {"w": torch.full((4,), 1.0 + 1e-3, dtype=torch.bfloat16), "steps": torch.tensor([9])}
+    actor = {"w": torch.full((4,), 1.0 + 2**-7, dtype=torch.bfloat16), "steps": torch.tensor([9])}
 
     mix_teacher_weights(teacher, actor, 0.01)
 
-    expected = 0.99 * 1.0 + 0.01 * torch.full((4,), 1.0 + 1e-3, dtype=torch.bfloat16).float()
-    assert torch.allclose(teacher["w"], expected)
+    assert torch.allclose(teacher["w"], torch.full((4,), 1.0 + 0.01 * 2**-7), rtol=0, atol=1e-6)
     assert teacher["w"].dtype == torch.float32
     assert teacher["steps"].tolist() == [3]
     with pytest.raises(ValueError, match=r"\[0, 1\]"):
@@ -266,26 +265,49 @@ def test_teacher_weights_move_toward_the_actor_in_float32() -> None:
 # --- the vocab shards -----------------------------------------------------------
 
 
-def _sharded_worker(rank: int, world: int, rendezvous_file: str, divergence: str, seed: int) -> None:
-    """One tensor-parallel rank: its vocab shard's divergences and gradients must match the dense computation."""
+def _sharded_worker(rank: int, world: int, rendezvous_file: str, seed: int) -> None:
+    """One tensor-parallel rank: for each divergence, its vocab shard's values and gradients must match the dense computation."""
     import torch.distributed as dist
 
     dist.init_process_group("gloo", init_method=f"file://{rendezvous_file}", rank=rank, world_size=world)
+    original_all_reduce = dist.all_reduce
+    original_all_gather = dist.all_gather
+    counts = {"all_reduce": 0, "all_gather": 0}
+
+    def counted_all_reduce(*args, **kwargs):
+        counts["all_reduce"] += 1
+        return original_all_reduce(*args, **kwargs)
+
+    def counted_all_gather(*args, **kwargs):
+        counts["all_gather"] += 1
+        return original_all_gather(*args, **kwargs)
+
+    dist.all_reduce = counted_all_reduce
+    dist.all_gather = counted_all_gather
     try:
         group = dist.group.WORLD
         vocab = 24
         student, teacher = _rows(seed, vocab=vocab, scale=3.0)
         shard = slice(rank * vocab // world, (rank + 1) * vocab // world)
 
-        # The exact representation: the shard's rows against the dense value and gradient.
-        dense = student.clone().requires_grad_(True)
-        dense_value = token_divergence(dense, teacher, divergence=divergence, tp_group=None, tp_world=1)
-        dense_value.sum().backward()
-        local = student[:, shard].clone().requires_grad_(True)
-        value = token_divergence(local, teacher[:, shard], divergence=divergence, tp_group=group, tp_world=world)
-        value.sum().backward()
-        assert torch.allclose(value, dense_value.detach(), atol=1e-9), (rank, value, dense_value)
-        assert torch.allclose(local.grad, dense.grad[:, shard], atol=1e-9), (rank, local.grad, dense.grad[:, shard])
+        # The exact representation: the shard's rows against the dense value and gradient, with 0 backward collectives.
+        for divergence in _DIVERGENCES:
+            dense = student.clone().requires_grad_(True)
+            dense_value = token_divergence(dense, teacher, divergence=divergence, tp_group=None, tp_world=1)
+            dense_value.sum().backward()
+            local = student[:, shard].clone().requires_grad_(True)
+            counts["all_reduce"] = 0
+            value = chunked_token_divergence(
+                local, teacher[:, shard], divergence=divergence, chunk_size=2, tp_group=group, tp_world=world
+            )
+            expected_forward = 2 if divergence == "forward" else 3
+            assert counts["all_reduce"] == expected_forward, (rank, divergence, counts)
+            counts["all_reduce"] = 0
+            value.sum().backward()
+            assert counts["all_reduce"] == 0, (rank, divergence, counts)
+            assert torch.allclose(value, dense_value.detach(), atol=1e-9), (rank, divergence, value, dense_value)
+            expected = dense.grad[:, shard]
+            assert torch.allclose(local.grad, expected, atol=1e-9), (rank, divergence, local.grad, expected)
 
         # The top-K representation: the gathered log-probs are replicated, their gradient lands on the owner.
         ids = native_topk_ids(teacher[:, shard], 4, group, world, rank)
@@ -298,13 +320,105 @@ def _sharded_worker(rank: int, world: int, rendezvous_file: str, divergence: str
         at_ids.sum().backward()
         assert torch.allclose(at_ids, dense_at.detach(), atol=1e-9), (rank, at_ids, dense_at)
         assert torch.allclose(local.grad, dense.grad[:, shard], atol=1e-9), (rank, local.grad, dense.grad[:, shard])
+
+        # Batched teacher callbacks across a multi-sample micro-batch including an empty response.
+        import sys
+        from types import SimpleNamespace
+
+        from reef.train.slime_backend.objectives.distill.teacher import gather_teacher_log_probs, gather_teacher_topk
+
+        prev_megatron = sys.modules.get("megatron")
+        prev_core = sys.modules.get("megatron.core")
+        mpu = SimpleNamespace(get_tensor_model_parallel_group=lambda: group, get_context_parallel_world_size=lambda: 1)
+        sys.modules["megatron"] = SimpleNamespace(core=SimpleNamespace(mpu=mpu))
+        sys.modules["megatron.core"] = SimpleNamespace(mpu=mpu)
+        try:
+            packed = torch.cat(
+                [student[:3], torch.zeros(1, vocab), torch.zeros(1, vocab), student[3:5], torch.zeros(1, vocab)]
+            )
+            total_lengths = [4, 1, 3]
+            response_lengths = [3, 0, 2]
+            unconcat_tokens = [
+                torch.tensor([0, 1, 9, 17], dtype=torch.long),
+                torch.tensor([5], dtype=torch.long),
+                torch.tensor([0, 4, 21], dtype=torch.long),
+            ]
+            cb_args = SimpleNamespace(rollout_temperature=1.0, distill_top_k=4, log_probs_chunk_size=2)
+            counts["all_reduce"] = 0
+            counts["all_gather"] = 0
+            _, sharded_lp = gather_teacher_log_probs(
+                packed[:, shard][None],
+                args=cb_args,
+                unconcat_tokens=unconcat_tokens,
+                total_lengths=total_lengths,
+                response_lengths=response_lengths,
+            )
+            assert counts == {"all_reduce": 2, "all_gather": 0}, (rank, counts)
+            dense_lp = torch.log_softmax(student.float(), dim=-1).clamp_min(-1.0e4).to(torch.float16)
+            torch.testing.assert_close(
+                sharded_lp["distill_teacher_log_probs"][0], dense_lp[:3, shard], atol=1e-2, rtol=1e-2
+            )
+            assert sharded_lp["distill_teacher_log_probs"][1].shape == (0, vocab // world)
+            torch.testing.assert_close(
+                sharded_lp["distill_teacher_log_probs"][2], dense_lp[3:5, shard], atol=1e-2, rtol=1e-2
+            )
+
+            counts["all_reduce"] = 0
+            counts["all_gather"] = 0
+            _, sharded_topk = gather_teacher_topk(
+                packed[:, shard][None],
+                args=cb_args,
+                unconcat_tokens=unconcat_tokens,
+                total_lengths=total_lengths,
+                response_lengths=response_lengths,
+            )
+            assert counts == {"all_reduce": 2, "all_gather": 2}, (rank, counts)
+            full_lp = torch.log_softmax(student.float(), dim=-1)
+            full_vals, full_ids = torch.topk(full_lp, 4, dim=-1)
+            assert torch.equal(sharded_topk["distill_teacher_topk_ids"][0], full_ids[:3])
+            assert sharded_topk["distill_teacher_topk_ids"][1].shape == (0, 4)
+            assert torch.equal(sharded_topk["distill_teacher_topk_ids"][2], full_ids[3:5])
+            assert torch.allclose(sharded_topk["distill_teacher_topk_log_probs"][0], full_vals[:3], atol=1e-5)
+            assert torch.allclose(sharded_topk["distill_teacher_topk_log_probs"][2], full_vals[3:5], atol=1e-5)
+            sampled_expected_0 = full_lp[:3].gather(-1, torch.tensor([[1], [9], [17]])).squeeze(-1)
+            sampled_expected_2 = full_lp[3:5].gather(-1, torch.tensor([[4], [21]])).squeeze(-1)
+            assert torch.allclose(sharded_topk["distill_teacher_sampled_log_probs"][0], sampled_expected_0, atol=1e-5)
+            assert sharded_topk["distill_teacher_sampled_log_probs"][1].shape == (0,)
+            assert torch.allclose(sharded_topk["distill_teacher_sampled_log_probs"][2], sampled_expected_2, atol=1e-5)
+
+            selected = [full_ids[:3], torch.empty((0, 4), dtype=torch.long), full_ids[3:5]]
+            counts["all_reduce"] = 0
+            counts["all_gather"] = 0
+            _, sharded_selected = gather_teacher_topk(
+                packed[:, shard][None],
+                args=cb_args,
+                unconcat_tokens=unconcat_tokens,
+                total_lengths=total_lengths,
+                response_lengths=response_lengths,
+                topk_indices=selected,
+            )
+            assert counts == {"all_reduce": 2, "all_gather": 0}, (rank, counts)
+            assert torch.allclose(sharded_selected["distill_teacher_topk_log_probs"][0], full_vals[:3], atol=1e-5)
+            assert torch.allclose(
+                sharded_selected["distill_teacher_sampled_log_probs"][2], sampled_expected_2, atol=1e-5
+            )
+        finally:
+            if prev_megatron is None:
+                sys.modules.pop("megatron", None)
+            else:
+                sys.modules["megatron"] = prev_megatron
+            if prev_core is None:
+                sys.modules.pop("megatron.core", None)
+            else:
+                sys.modules["megatron.core"] = prev_core
     finally:
+        dist.all_reduce = original_all_reduce
+        dist.all_gather = original_all_gather
         dist.destroy_process_group()
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("divergence", _DIVERGENCES)
-def test_sharded_divergences_match_the_dense_computation_across_vocab_shards(divergence: str, tmp_path) -> None:
+def test_sharded_divergences_match_the_dense_computation_across_vocab_shards(tmp_path) -> None:
     # Every rank sees one vocab shard and the all-reduced totals, the way
     # tensor-parallel Megatron hands the loss its logits; the gradient on a
     # shard must be the dense gradient's slice, coupling through the global
@@ -314,7 +428,7 @@ def test_sharded_divergences_match_the_dense_computation_across_vocab_shards(div
     # The ranks meet through a file of this test alone. A TCP rendezvous needs a port chosen before rank 0 binds
     # it, and another test process can take that port in between.
     rendezvous_file = str(tmp_path / "ranks")
-    multiprocessing.spawn(_sharded_worker, args=(4, rendezvous_file, divergence, 3), nprocs=4, join=True)
+    multiprocessing.spawn(_sharded_worker, args=(2, rendezvous_file, 3), nprocs=2, join=True)
 
 
 # --- the teacher's weights -----------------------------------------------------------
@@ -323,7 +437,7 @@ def test_sharded_divergences_match_the_dense_computation_across_vocab_shards(div
 @pytest.mark.unit
 def test_the_moving_copy_is_seeded_from_the_actor_then_moves_toward_it_in_float32() -> None:
     actor = FakeActor()
-    teacher = MovingCopy(0.01)
+    teacher = MovingCopy(0.001)
 
     teacher.switch_in(actor)
     assert actor.active == TEACHER_TAG
@@ -332,10 +446,13 @@ def test_the_moving_copy_is_seeded_from_the_actor_then_moves_toward_it_in_float3
     assert actor.active == ACTOR_TAG
 
     actor.train_step(1.0)
+    for _ in range(19):
+        teacher.switch_in(actor)
+        teacher.switch_out(actor)
     teacher.switch_in(actor)
-    # ref = 0.99 * ref + 0.01 * policy: a step the bfloat16 copy alone would round away.
-    expected = 0.99 * 1.0 + 0.01 * 2.0
-    assert torch.allclose(actor.model["w"].float(), torch.full((3,), expected), atol=1e-2)
+    # Each step of 0.001 is below half a bfloat16 unit: a bfloat16 accumulator would stay at the seed.
+    expected = 1.0 + (1.0 - 0.999**20)
+    assert torch.equal(actor.model["w"], torch.full((3,), expected, dtype=torch.bfloat16))
     assert actor.weights_backuper.get(TEACHER_TAG)["w"].dtype == torch.bfloat16
     assert actor.model["steps"].tolist() == [0]  # integer buffers stay the seed's, unmixed
     teacher.switch_out(actor)
@@ -366,6 +483,8 @@ def test_a_separate_checkpoint_is_loaded_once_beside_the_actor() -> None:
 
     teacher.switch_in(actor)
     assert actor.loaded == [(TEACHER_TAG, "/models/teacher")]
+    # As frozen weights: the step that the actor resumed (``--ckpt-step``) names no iteration of the teacher.
+    assert len(actor.frozen_load_steps) == 1
     assert actor.model["w"].tolist() == [7.0, 7.0, 7.0]
     teacher.switch_out(actor)
     assert actor.model["w"].tolist() == [1.0, 1.0, 1.0]
@@ -397,3 +516,293 @@ def test_the_settings_pick_the_teacher_weights() -> None:
     assert isinstance(teacher_weights(DistillAlgorithmSettings(teacher_update_rate=0.0)), MovingCopy)
     separate = teacher_weights(DistillAlgorithmSettings(teacher="separate", teacher_checkpoint="/models/teacher"))
     assert isinstance(separate, SeparateCheckpoint)
+
+
+@pytest.mark.unit
+def test_forward_kl_stacks_tp_all_reduces_into_max_plus_single_sum(monkeypatch: pytest.MonkeyPatch) -> None:
+    import torch.distributed as dist
+
+    ops: list[object] = []
+
+    def fake_all_reduce(tensor, op, group=None):
+        ops.append((op, tuple(tensor.shape)))
+
+    monkeypatch.setattr(dist, "all_reduce", fake_all_reduce)
+    student, teacher_lp = _rows(12)
+    token_divergence(student, teacher_lp, divergence="forward", tp_group="fake-tp", tp_world=2)
+    assert ops == [(dist.ReduceOp.MAX, (_ROWS,)), (dist.ReduceOp.SUM, (4, _ROWS))]
+
+
+@pytest.mark.unit
+def test_batched_full_vocab_and_topk_divergences_use_constant_collectives(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+    from types import SimpleNamespace
+
+    import torch.distributed as dist
+
+    from reef.train.slime_backend.objectives.distill.objective import (
+        full_vocabulary_divergences,
+        top_k_divergences_with_stats,
+    )
+
+    mpu = SimpleNamespace(get_tensor_model_parallel_group=lambda: "fake-tp")
+    monkeypatch.setitem(sys.modules, "megatron.core", SimpleNamespace(mpu=mpu))
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_world_size", lambda group=None: 2)
+    monkeypatch.setattr(dist, "get_rank", lambda group=None: 0)
+    ops: list[object] = []
+    monkeypatch.setattr(dist, "all_reduce", lambda tensor, op, group=None: ops.append(op))
+
+    student, teacher_lp = _rows(13)
+    student_rows = [
+        (student[:2], torch.tensor([0, 1])),
+        (student[2:], torch.tensor([2, 3, 4])),
+    ]
+    full_batch = {"distill_teacher_log_probs": [teacher_lp[:2], teacher_lp[2:]]}
+    full_args = SimpleNamespace(log_probs_chunk_size=0)
+    full_divs = full_vocabulary_divergences(full_args, full_batch, student_rows, divergence="forward")
+    assert [d.shape for d in full_divs] == [(2,), (3,)]
+    assert ops == [dist.ReduceOp.MAX, dist.ReduceOp.SUM]
+    # With a row limit, ChunkedTokenDivergence still coalesces into a single MAX + SUM across the micro-batch.
+    ops.clear()
+    full_vocabulary_divergences(
+        SimpleNamespace(log_probs_chunk_size=4), full_batch, student_rows, divergence="forward"
+    )
+    assert ops == [dist.ReduceOp.MAX, dist.ReduceOp.SUM]
+
+    ops.clear()
+    topk_ids = torch.tensor([[0, 1], [2, 3], [4, 5], [1, 2], [3, 4]])
+    topk_lp = torch.gather(teacher_lp, -1, topk_ids)
+    sampled_lp = torch.gather(teacher_lp, -1, torch.tensor([[0], [1], [2], [3], [4]]))[:, 0]
+    topk_batch = {
+        "distill_teacher_topk_ids": [topk_ids[:2], topk_ids[2:]],
+        "distill_teacher_topk_log_probs": [topk_lp[:2], topk_lp[2:]],
+        "distill_teacher_sampled_log_probs": [sampled_lp[:2], sampled_lp[2:]],
+    }
+    topk_divs, sampled, lse = top_k_divergences_with_stats(
+        DistillAlgorithmSettings(divergence="forward", top_k=2), topk_batch, student_rows
+    )
+    assert [d.shape for d in topk_divs] == [(2,), (3,)]
+    assert [s.shape for s in sampled] == [(2,), (3,)]
+    assert lse.shape == (5,)
+    # 1 MAX + 1 SUM for global_lse, plus 1 SUM for GatherAcrossVocabShards (independent of batch size = 2).
+    assert ops == [dist.ReduceOp.MAX, dist.ReduceOp.SUM, dist.ReduceOp.SUM]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("chunk_size", [0, 1, 2, 3, 7])
+def test_full_vocabulary_divergences_cut_rows_across_samples_and_keep_values_and_gradients(
+    monkeypatch: pytest.MonkeyPatch, chunk_size: int
+) -> None:
+    import sys
+    from types import SimpleNamespace
+
+    from reef.train.slime_backend.objectives.distill.objective import full_vocabulary_divergences
+
+    monkeypatch.setitem(
+        sys.modules,
+        "megatron.core",
+        SimpleNamespace(mpu=SimpleNamespace(get_tensor_model_parallel_group=lambda: None)),
+    )
+    student, teacher_lp = _rows(17)
+    # Samples of 2, 0, 2 and 1 rows, so chunks start and end inside samples and an empty sample sits in between.
+    bounds = [(0, 2), (2, 2), (2, 4), (4, 5)]
+    expected_student = student.clone().requires_grad_(True)
+    expected = [
+        token_divergence(expected_student[a:b], teacher_lp[a:b], divergence="forward", tp_group=None, tp_world=1)
+        for a, b in bounds
+    ]
+    torch.cat(expected).sum().backward()
+
+    batched_student = student.clone().requires_grad_(True)
+    student_rows = [(batched_student[a:b], torch.arange(b - a)) for a, b in bounds]
+    batch = {"distill_teacher_log_probs": [teacher_lp[a:b] for a, b in bounds]}
+    divergences = full_vocabulary_divergences(
+        SimpleNamespace(log_probs_chunk_size=chunk_size), batch, student_rows, divergence="forward"
+    )
+    assert [d.shape for d in divergences] == [(2,), (0,), (2,), (1,)]
+    for got, want in zip(divergences, expected, strict=True):
+        torch.testing.assert_close(got, want)
+    torch.cat(divergences).sum().backward()
+    torch.testing.assert_close(batched_student.grad, expected_student.grad)
+
+
+@pytest.mark.unit
+def test_unlimited_chunk_size_reads_at_most_the_longest_sample_rows_at_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+    from types import SimpleNamespace
+
+    from reef.train.slime_backend.objectives.distill import objective, teacher
+
+    mpu = SimpleNamespace(get_tensor_model_parallel_group=lambda: None, get_context_parallel_world_size=lambda: 1)
+    monkeypatch.setitem(sys.modules, "megatron.core", SimpleNamespace(mpu=mpu))
+    chunk_rows: list[int] = []
+    original_chunk_slice = objective.chunk_slice
+    original_tempered = teacher._tempered
+
+    def recorded_chunk_slice(samples, spans, work_dtype):  # type: ignore[no-untyped-def]
+        chunk = original_chunk_slice(samples, spans, work_dtype)
+        chunk_rows.append(chunk.size(0))
+        return chunk
+
+    def recorded_tempered(rows, args):  # type: ignore[no-untyped-def]
+        chunk_rows.append(rows.size(0))
+        return original_tempered(rows, args)
+
+    monkeypatch.setattr(objective, "chunk_slice", recorded_chunk_slice)
+    monkeypatch.setattr(teacher, "_tempered", recorded_tempered)
+    student, teacher_lp = _rows(19)
+    # Samples of 2 and 3 response rows: the longest sample has 3 rows, the micro-batch 5.
+    bounds = [(0, 2), (2, 5)]
+    student_rows = [(student[a:b], torch.arange(b - a)) for a, b in bounds]
+    batch = {"distill_teacher_log_probs": [teacher_lp[a:b] for a, b in bounds]}
+    args = SimpleNamespace(log_probs_chunk_size=0, rollout_temperature=1.0, distill_top_k=2)
+    objective.full_vocabulary_divergences(args, batch, student_rows, divergence="forward")
+    assert chunk_rows and max(chunk_rows) == 3
+
+    chunk_rows.clear()
+    # Each sequence has a prompt token before its response, so the teacher logits hold 3 + 4 packed rows.
+    packed = torch.cat([student[:3], student[1:5]])[None]
+    callback_inputs = {
+        "unconcat_tokens": [torch.tensor([0, 1, 2]), torch.tensor([0, 1, 2, 3])],
+        "total_lengths": [3, 4],
+        "response_lengths": [2, 3],
+    }
+    teacher.gather_teacher_log_probs(packed, args=args, **callback_inputs)
+    teacher.gather_teacher_topk(packed, args=args, **callback_inputs)
+    assert chunk_rows and max(chunk_rows) == 3
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("chunk_size", [0, 1, 2, 3, 7])
+def test_full_vocabulary_divergences_with_sampled_matches_values_and_gradients(
+    monkeypatch: pytest.MonkeyPatch, chunk_size: int
+) -> None:
+    import sys
+    from types import SimpleNamespace
+
+    from reef.train.slime_backend.objectives.distill.objective import full_vocabulary_divergences_with_sampled
+
+    monkeypatch.setitem(
+        sys.modules,
+        "megatron.core",
+        SimpleNamespace(mpu=SimpleNamespace(get_tensor_model_parallel_group=lambda: None)),
+    )
+    student, teacher_lp = _rows(23)
+    bounds = [(0, 2), (2, 2), (2, 4), (4, 5)]
+    sampled_ids = torch.tensor([0, 3, 1, 2, 4], dtype=torch.long)
+
+    expected_student = student.clone().requires_grad_(True)
+    expected_divs = [
+        token_divergence(expected_student[a:b], teacher_lp[a:b], divergence="forward", tp_group=None, tp_world=1)
+        for a, b in bounds
+    ]
+    torch.cat(expected_divs).sum().backward()
+    expected_log_probs = torch.log_softmax(student, dim=-1).gather(-1, sampled_ids[:, None]).squeeze(-1)
+
+    batched_student = student.clone().requires_grad_(True)
+    student_rows = [(batched_student[a:b], sampled_ids[a:b]) for a, b in bounds]
+    batch = {"distill_teacher_log_probs": [teacher_lp[a:b] for a, b in bounds]}
+    divergences, sampled_lp = full_vocabulary_divergences_with_sampled(
+        SimpleNamespace(log_probs_chunk_size=chunk_size), batch, student_rows, divergence="forward"
+    )
+    assert [d.shape for d in divergences] == [(2,), (0,), (2,), (1,)]
+    assert [s.shape for s in sampled_lp] == [(2,), (0,), (2,), (1,)]
+    for got, want in zip(divergences, expected_divs, strict=True):
+        torch.testing.assert_close(got, want)
+    torch.testing.assert_close(torch.cat(sampled_lp), expected_log_probs)
+    torch.cat(divergences).sum().backward()
+    torch.testing.assert_close(batched_student.grad, expected_student.grad)
+
+
+@pytest.mark.unit
+def test_chunked_token_divergence_zero_rows_keeps_gradient_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+    from types import SimpleNamespace
+
+    from reef.train.slime_backend.objectives.distill.objective import (
+        ChunkedTokenDivergence,
+        full_vocabulary_divergences_with_sampled,
+    )
+
+    monkeypatch.setitem(
+        sys.modules,
+        "megatron.core",
+        SimpleNamespace(mpu=SimpleNamespace(get_tensor_model_parallel_group=lambda: None)),
+    )
+    empty_student = torch.empty((0, 8), dtype=torch.float32, requires_grad=True)
+    empty_teacher = torch.empty((0, 8), dtype=torch.float32)
+    empty_sampled = torch.empty((0,), dtype=torch.long)
+
+    values, sampled = ChunkedTokenDivergence.apply(
+        1, empty_sampled, "forward", 0.5, 4, None, 1, 0, empty_student, empty_teacher
+    )
+    assert values.requires_grad
+    assert not sampled.requires_grad
+    values.sum().backward()
+    assert empty_student.grad is not None
+    assert empty_student.grad.shape == (0, 8)
+
+    zero_student = torch.empty((0, 8), dtype=torch.float32, requires_grad=True)
+    divs, lps = full_vocabulary_divergences_with_sampled(
+        SimpleNamespace(log_probs_chunk_size=4),
+        {"distill_teacher_log_probs": [empty_teacher]},
+        [(zero_student, empty_sampled)],
+        divergence="reverse",
+    )
+    assert divs[0].requires_grad
+    assert not lps[0].requires_grad
+    divs[0].sum().backward()
+    assert zero_student.grad is not None
+
+
+@pytest.mark.unit
+def test_full_vocabulary_chunking_never_concatenates_past_chunk_size(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+    from types import SimpleNamespace
+
+    from reef.train.slime_backend.objectives.distill.objective import (
+        full_vocabulary_divergences,
+        full_vocabulary_divergences_with_sampled,
+    )
+
+    monkeypatch.setitem(
+        sys.modules,
+        "megatron.core",
+        SimpleNamespace(mpu=SimpleNamespace(get_tensor_model_parallel_group=lambda: None)),
+    )
+    student, teacher_lp = _rows(29)
+    bounds = [(0, 2), (2, 4), (4, 5)]
+    sampled_ids = torch.tensor([0, 1, 2, 3, 4], dtype=torch.long)
+    original_cat = torch.cat
+    max_vocab_cat_rows = 0
+
+    def tracking_cat(tensors, dim=0, *args, **kwargs):
+        nonlocal max_vocab_cat_rows
+        if tensors and tensors[0].ndim == 2:
+            max_vocab_cat_rows = max(max_vocab_cat_rows, sum(t.size(0) for t in tensors))
+        return original_cat(tensors, dim, *args, **kwargs)
+
+    monkeypatch.setattr(torch, "cat", tracking_cat)
+    batched_a = student.clone().requires_grad_(True)
+    rows_a = [(batched_a[a:b], sampled_ids[a:b]) for a, b in bounds]
+    divs_a = full_vocabulary_divergences(
+        SimpleNamespace(log_probs_chunk_size=2),
+        {"distill_teacher_log_probs": [teacher_lp[a:b] for a, b in bounds]},
+        rows_a,
+        divergence="reverse",
+    )
+    original_cat(divs_a).sum().backward()
+    assert max_vocab_cat_rows <= 2
+
+    max_vocab_cat_rows = 0
+    batched_b = student.clone().requires_grad_(True)
+    rows_b = [(batched_b[a:b], sampled_ids[a:b]) for a, b in bounds]
+    divs_b, _lps_b = full_vocabulary_divergences_with_sampled(
+        SimpleNamespace(log_probs_chunk_size=2),
+        {"distill_teacher_log_probs": [teacher_lp[a:b] for a, b in bounds]},
+        rows_b,
+        divergence="jsd",
+    )
+    original_cat(divs_b).sum().backward()
+    assert max_vocab_cat_rows <= 2

@@ -13,26 +13,18 @@ import pytest
 
 from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.core.activation import MadeArtifact
-from reef.core.evaluation import (
-    EVALUATION_SIDES,
-    Evaluation,
-    EvaluationResult,
-    PairedMeans,
-    RolloutScore,
-    RolloutScores,
-    UpdateCandidate,
-    VersionScores,
-)
-from reef.evaluation import AlwaysActivate, EvaluatedActivation, NeverActivate
-from reef.evaluation.activation import EvaluationActivation
-from reef.evaluation.harness import (
+from reef.core.evaluation.selection import EvaluationResult, UpdateCandidate
+from reef.evaluation.activation import AlwaysActivate, EvaluatedActivation, EvaluationActivation, NeverActivate
+from reef.evaluation.harness.evaluator import HarnessCandidateEvaluator
+from reef.evaluation.harness.policy import (
     ComparePolicy,
     EvaluationPolicy,
     FloorPolicy,
-    HarnessCandidateEvaluator,
     NoEvaluationPolicy,
     policy_name_of,
 )
+from reef.protocol.evaluation.scores import PairedMeans, RolloutScore, RolloutScores
+from reef.protocol.evaluation.selection import EVALUATION_SIDES, Evaluation, VersionScores
 
 
 def scores(*values: float) -> RolloutScores:

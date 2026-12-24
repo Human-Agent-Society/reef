@@ -11,35 +11,36 @@ from pathlib import Path
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
+from tests.support.coordination import memory_coordination
 from tests.support.job_data import job_data_ref
-from tests.support.runtime_stubs import StubFacts, StubInferenceRuntime, StubTrainingComponent
+from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent
+from tests.support.serving import serve_payload
 
-from reef.artifact import Artifact
+from reef.artifact.artifact import Artifact
 from reef.config.settings import ServiceSettings
 from reef.control.api.app import get_dispatcher
-from reef.control.recipe import Recipe
+from reef.control.recipe.base import Recipe
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.workers.served_models import ServedModelsPublisher
 from reef.control.workers.serving import ServingWorker
-from reef.core.errors import ReefError
-from reef.core.job_data import JobData
+from reef.core.http.data import task_response
+from reef.core.work.samples import SAMPLES_QUEUE
+from reef.core.work.training import CHECKS_QUEUE, JOBS_QUEUE
 from reef.data.client import RemoteWorkQueue
-from reef.data.serving_client import RemoteServedModels
+from reef.data.serving_client import RemoteServingRequests
 from reef.data.transport import QueueTransportResources, configure_queue_transport, data_queue_settings
 from reef.deploy.server import services
 from reef.deploy.server import startup as server
+from reef.deploy.server import startup_recipes
 from reef.execution.workers import SERVICE_NAMES, QueueWorker, ServiceWorkers
-from reef.samples.service import SAMPLES_QUEUE, request_selection
+from reef.protocol.base import ReefError
+from reef.protocol.training.job_data import JobData
+from reef.samples.service.worker import request_selection
 from reef.storage.coordination.store import CoordinationResource
-from reef.storage.sql.coordination.store import memory_coordination
-from reef.train.component import JobCheckPendingError, TrainingJob
-from reef.train.service.worker import (
-    CHECKS_QUEUE,
-    JOBS_QUEUE,
-    JobQueueComponent,
-    TrainingCheckWorker,
-    TrainingJobWorker,
-)
+from reef.storage.data.training_job import TrainingJob
+from reef.train.component import JobCheckPendingError
+from reef.train.service.job_queue import JobQueueComponent
+from reef.train.service.worker import TrainingCheckWorker, TrainingJobWorker
 
 CLIENT_ENV = {
     "REEF_QUEUE_URL": "https://data.example.test/reef",
@@ -56,14 +57,14 @@ def test_recipe_loading_and_stages_do_not_receive_queue_credentials(
         "REEF_QUEUE_TOKENS": '{"control":"server-role-secret"}',
         "MODEL_API_KEY": "recipe-provider-secret",
     }
-    loader = server.DeploymentRecipes(service_settings(tmp_path), environment)
+    loader = startup_recipes.DeploymentRecipes(service_settings(tmp_path), environment)
     received: list[dict[str, str]] = []
 
     def load_recipe(recipe, settings, environ):
         received.append(dict(environ))
         return Recipe()
 
-    monkeypatch.setattr(server, "recipe_of", load_recipe)
+    monkeypatch.setattr(startup_recipes, "recipe_of", load_recipe)
     loader.load({"implementation": "recipe"})
     assert received == [dict(loader.stage_environ())]
     assert "REEF_QUEUE_TOKEN" not in received[0]
@@ -174,24 +175,32 @@ def test_dispatcher_captures_remote_queue_before_building_workers(
     # Worker transport behavior is covered by the HTTP integration tests. Here,
     # build real dispatchers without starting polling against an external host.
     monkeypatch.setattr(ServiceWorkers, "start", lambda self: None)
-    monkeypatch.setattr(ServedModelsPublisher, "start", lambda self: None)
     dispatcher = server.build_dispatcher(
         replace(service_settings(tmp_path), work_max_attempts=7), environ=CLIENT_ENV, components=frozenset({service})
     )
     resources = dispatcher.coordination.database
     try:
-        assert isinstance(dispatcher.queue, RemoteWorkQueue)
+        assert isinstance(dispatcher.coordination.work_queue, RemoteWorkQueue)
         assert isinstance(resources, QueueTransportResources)
-        assert dispatcher.queue is resources.queue
-        assert dispatcher.queue.base_url == "https://data.example.test/reef/internal/v1"
-        assert dispatcher.queue.client.headers["X-Reef-Deployment"] == CLIENT_ENV["REEF_QUEUE_DEPLOYMENT"]
-        assert dispatcher.queue.client.headers["Authorization"] == "Bearer private-queue-token"
-        assert dispatcher.queue.default_attempts == 7
-        assert dispatcher.queue.lock_queue is not None
-        assert dispatcher.queue.lease_seconds == dispatcher.queue.lock_queue.lease_seconds
-        assert dispatcher.queue.max_attempts == dispatcher.queue.lock_queue.max_attempts
-        queue_workers = [worker for worker in dispatcher.workers.workers if isinstance(worker, QueueWorker)]
-        assert all(worker.queue is dispatcher.queue for worker in queue_workers)
+        assert dispatcher.coordination.work_queue is resources.queue
+        assert dispatcher.coordination.work_queue.http.base_url == "https://data.example.test/reef/internal/v1"
+        assert (
+            dispatcher.coordination.work_queue.http.client.headers["X-Reef-Deployment"]
+            == CLIENT_ENV["REEF_QUEUE_DEPLOYMENT"]
+        )
+        assert dispatcher.coordination.work_queue.http.client.headers["Authorization"] == "Bearer private-queue-token"
+        assert dispatcher.coordination.work_queue.default_attempts == 7
+        assert dispatcher.coordination.work_queue.lock_queue is not None
+        assert (
+            dispatcher.coordination.work_queue.lease_seconds
+            == dispatcher.coordination.work_queue.lock_queue.lease_seconds
+        )
+        assert (
+            dispatcher.coordination.work_queue.max_attempts
+            == dispatcher.coordination.work_queue.lock_queue.max_attempts
+        )
+        queue_workers = [worker for worker in dispatcher.workers.snapshot() if isinstance(worker, QueueWorker)]
+        assert all(worker.queue is dispatcher.coordination.work_queue for worker in queue_workers)
         if service == "control":
             assert dispatcher.coordination.control_lease.current() is not None
         else:
@@ -199,7 +208,7 @@ def test_dispatcher_captures_remote_queue_before_building_workers(
     finally:
         dispatcher.close()
     assert resources.closed
-    assert resources.queue.client.is_closed
+    assert resources.queue.http.client.is_closed
 
 
 @pytest.mark.parametrize("service", ["inference", "training"])
@@ -208,7 +217,7 @@ def test_standalone_workers_receive_remote_queue_and_app_cleanup_closes_it(
 ) -> None:
     component = StubTrainingComponent()
     runtime = StubInferenceRuntime()
-    live = LiveObjects(runtime=runtime, training_component=component, training_facts=StubFacts(component))
+    live = LiveObjects(runtime=runtime, training=component)
     monkeypatch.setattr(services, "deployment_objects", lambda settings, environ, runs_training: live)
     workers: list[QueueWorker] = []
     monkeypatch.setattr(ServingWorker, "start", lambda worker: workers.append(worker))
@@ -216,6 +225,7 @@ def test_standalone_workers_receive_remote_queue_and_app_cleanup_closes_it(
     monkeypatch.setattr(TrainingCheckWorker, "start", lambda worker: workers.append(worker))
     coordination = memory_coordination()
     local_routes, local_lease = coordination.served_models, coordination.control_lease
+    local_requests = coordination.serving_requests
     monkeypatch.setattr(services, "open_service_coordination", lambda settings: coordination)
 
     async def run() -> None:
@@ -224,15 +234,37 @@ def test_standalone_workers_receive_remote_queue_and_app_cleanup_closes_it(
             assert (await client.get("/healthz")).status == 200
             assert workers and all(worker.queue is coordination.work_queue for worker in workers)
             assert isinstance(coordination.work_queue, RemoteWorkQueue)
-            assert isinstance(coordination.served_models, RemoteServedModels)
-            assert coordination.served_models.local is local_routes
-            assert coordination.served_models.queue is coordination.work_queue
+            assert isinstance(coordination.serving_requests, RemoteServingRequests)
+            assert coordination.served_models is local_routes
+            assert coordination.serving_requests.queue is coordination.work_queue
             assert coordination.control_lease is local_lease
+            if service == "inference":
+
+                def unavailable(method, path, body):
+                    raise OSError("Data is unavailable")
+
+                def malformed(method, path, body):
+                    return {}
+
+                lease = local_lease.acquire("control")
+                other = local_requests.request("other", serve_payload("private"), control_lease_number=lease.number)
+
+                def wrong_scenario(method, path, body):
+                    return {"current": task_response(other)}
+
+                for request_json in (unavailable, malformed, wrong_scenario):
+                    monkeypatch.setattr(coordination.work_queue.http, "request_json", request_json)
+                    response = await client.get(
+                        "/reef/scenarios/math/inference/status",
+                        headers={"Authorization": "Bearer public-service-token"},
+                    )
+                    assert response.status == 503
+                    assert (await response.json())["error"]["message"] == "Inference startup status is unavailable."
 
     asyncio.run(run())
     assert isinstance(coordination.database, QueueTransportResources)
     assert coordination.database.closed
-    assert coordination.database.queue.client.is_closed
+    assert coordination.database.queue.http.client.is_closed
 
 
 @pytest.mark.parametrize("enabled", [False, True])
@@ -250,7 +282,7 @@ def test_data_app_only_registers_internal_routes_when_configured(
         settings = replace(service_settings(tmp_path), console_origins=("https://console.example.test",))
         app = services.build_service_app("data", settings, environ=environment)
         dispatcher = get_dispatcher(app)
-        assert not isinstance(dispatcher.queue, RemoteWorkQueue)
+        assert not isinstance(dispatcher.coordination.work_queue, RemoteWorkQueue)
         internal_routes = [
             route
             for route in app.router.routes()
@@ -284,10 +316,9 @@ def test_split_control_and_training_exchange_work_through_the_data_app(
     monkeypatch.setattr(ServiceWorkers, "start", lambda self: None)
     monkeypatch.setattr(ServedModelsPublisher, "start", lambda self: None)
     component = StubTrainingComponent(tmp_path / "checkpoints")
-    facts = StubFacts(component)
     checked = []
     monkeypatch.setattr(component, "check_remote_artifact", checked.append)
-    live = LiveObjects(training_component=component, training_facts=facts)
+    live = LiveObjects(training=component)
     monkeypatch.setattr(services, "deployment_objects", lambda settings, environ, runs_training: live)
     backends = server.build_artifact_backend(service_settings(tmp_path / "artifacts"))
     root = tmp_path / "root"
@@ -322,17 +353,17 @@ def test_split_control_and_training_exchange_work_through_the_data_app(
                 components=frozenset({"control"}),
             )
             try:
-                assert isinstance(control.queue, RemoteWorkQueue)
+                assert isinstance(control.coordination.work_queue, RemoteWorkQueue)
                 queued = await asyncio.to_thread(
-                    request_selection, control.queue, "demo", "weights", trigger="records"
+                    request_selection, control.coordination.work_queue, "demo", "weights", trigger="records"
                 )
-                observed = await asyncio.to_thread(control.queue.read, SAMPLES_QUEUE, queued.id)
+                observed = await asyncio.to_thread(control.coordination.work_queue.read, SAMPLES_QUEUE, queued.id)
                 assert observed == queued
-                assert data.queue.read(SAMPLES_QUEUE, queued.id) == observed
-                assert control.queue.lock_queue is not None
+                assert data.coordination.work_queue.read(SAMPLES_QUEUE, queued.id) == observed
+                assert control.coordination.work_queue.lock_queue is not None
                 # Separate database files make accidental local submission observable.
-                assert control.queue.lock_queue.read(SAMPLES_QUEUE, queued.id) is None
-                assert not control.queue.lock_queue.items(SAMPLES_QUEUE)
+                assert control.coordination.work_queue.lock_queue.read(SAMPLES_QUEUE, queued.id) is None
+                assert not control.coordination.work_queue.lock_queue.items(SAMPLES_QUEUE)
                 training = services.build_service_app(
                     "training",
                     service_settings(tmp_path / "training"),
@@ -344,22 +375,22 @@ def test_split_control_and_training_exchange_work_through_the_data_app(
                 )
                 async with TestServer(training):
                     # Use Control's real queue component and the training service's own worker thread.
-                    producer = JobQueueComponent(facts, control.queue, answer_seconds=15)
+                    producer = JobQueueComponent(component.facts, control.coordination.work_queue, answer_seconds=15)
                     await asyncio.to_thread(producer.check_remote_artifact, {"model": "test/model"})
                     assert checked == [{"model": "test/model"}]
-                    (answer,) = data.queue.items(CHECKS_QUEUE)
+                    (answer,) = data.coordination.work_queue.items(CHECKS_QUEUE)
                     assert answer.state == "finished" and answer.attempt_count == 1
-                    assert not control.queue.lock_queue.items(CHECKS_QUEUE)
+                    assert not control.coordination.work_queue.lock_queue.items(CHECKS_QUEUE)
                     job = TrainingJob(
                         "assembled-job",
-                        component.name,
+                        component.facts.name,
                         component.base_start,
                         job_data_ref(JobData("training-data")),
                         {},
                         scenario="demo",
                     )
                     deadline = asyncio.get_running_loop().time() + 15
-                    while data.queue.read(JOBS_QUEUE, job.job_id) is None:
+                    while data.coordination.work_queue.read(JOBS_QUEUE, job.job_id) is None:
                         assert asyncio.get_running_loop().time() < deadline, "Training did not admit Control's job"
                         with suppress(JobCheckPendingError):
                             await asyncio.to_thread(producer.submit, job)
@@ -370,7 +401,7 @@ def test_split_control_and_training_exchange_work_through_the_data_app(
                         await asyncio.sleep(0.02)
                     assert component.submitted[0].job_id == job.job_id
                     assert len(status.checkpoints) == 1
-                    assert not control.queue.lock_queue.items(JOBS_QUEUE)
+                    assert not control.coordination.work_queue.lock_queue.items(JOBS_QUEUE)
                     assert ("POST", "/internal/v1/samples/generations") in requests
                     assert ("POST", "/internal/v1/training/checks") in requests
                     assert ("POST", "/internal/v1/training/checks/claim") in requests
@@ -399,7 +430,7 @@ def test_dispatcher_setup_failure_closes_both_queue_resources(tmp_path: Path, mo
         server.build_dispatcher(service_settings(tmp_path), environ=CLIENT_ENV, components=frozenset({"samples"}))
     assert isinstance(coordination.database, QueueTransportResources)
     assert coordination.database.closed
-    assert coordination.database.queue.client.is_closed
+    assert coordination.database.queue.http.client.is_closed
     with pytest.raises(ReefError, match="closed"):
         local_queue.items("samples")
 

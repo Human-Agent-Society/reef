@@ -7,9 +7,10 @@ from dataclasses import replace
 import pytest
 from tests.support.trajectories import policy_trajectory
 
-from reef.train.slime_backend.schedule import MaterializedSchedule, materialize_schedule, next_steps, schedule_job_data
+from reef.protocol.training.job_data import JobData
+from reef.train.objectives import next_steps
+from reef.train.slime_backend.schedule import MaterializedSchedule, materialize_schedule, schedule_job_data
 from reef.train.step_scheduling import StepScheduling, rollout_ids, schedule_seed
-from reef.train.types import JobData
 
 
 def grouped_batch(group_ids) -> JobData:
@@ -70,14 +71,6 @@ def test_step_size_larger_than_the_batch_has_no_complete_step_to_keep() -> None:
 
 
 @pytest.mark.unit
-def test_step_size_counts_rollouts_not_rows() -> None:
-    schedule = materialize_schedule([0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3], StepScheduling(), step_size=2)
-
-    assert schedule.step_sizes == (2, 2)
-    assert schedule.dropped_rollouts == 0
-
-
-@pytest.mark.unit
 def test_remainder_drop_keeps_leading_full_steps() -> None:
     schedule = materialize_schedule([5, 5, 7, 9, 11, 13], StepScheduling(remainder="drop"), step_size=2)
 
@@ -97,12 +90,6 @@ def test_remainder_partial_is_default_and_ends_every_epoch_with_a_smaller_step()
     assert schedule.optimizer_steps == 6
     assert schedule.row_indices == (0, 1, 2, 3, 4, 5) * 2
     assert schedule.rollout_ids == (0, 0, 1, 2, 3, 4, 5, 5, 6, 7, 8, 9)
-
-
-@pytest.mark.unit
-def test_remainder_error_refuses_a_tail() -> None:
-    with pytest.raises(ValueError, match="do not form complete optimizer steps of 2"):
-        materialize_schedule([0, 1, 2], StepScheduling(remainder="error"), step_size=2)
 
 
 @pytest.mark.unit

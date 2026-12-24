@@ -16,43 +16,57 @@ Module responsibilities (the configuration itself, its settings, loading and lay
     process / guard: Worker process lifecycle and remote-owner cleanup.
     server: Builds the selected service or the combined application from resolved settings.
     orchestrator: Launch coordination and supervision. ``service_process`` is the Reef server's entrypoint.
+    scenario_cli / recipe_cli: ``reef scenario mount`` and ``reef recipe run|status|stop``, which act on a running
+        Reef over HTTP.
+    token_cli: ``reef token create``, which signs a client token locally and calls no Reef.
 
 Shared type conversion lives in ``reef.core.config``; native argument encoding
 lives in ``reef.execution.executor.arguments``. Import those owners directly.
 """
 
-from reef.artifact.git_lfs import GitLFSRepositoryBackend
-from reef.config.loading import PROJECT_ROOT, DeployConfigError, load_config
-from reef.config.parsing import service_config_from_mapping
+from collections.abc import Mapping
+
+from aiohttp import web
+
 from reef.config.settings import ServiceSettings
-from reef.deploy.cli import build_parser
-from reef.deploy.orchestrator import DeployStartupError, load_service_settings, main, run_service
+from reef.core.http.auth import RequestAuthorizer
+from reef.execution.workers import ServiceSet
+from reef.inference.contracts import InferenceHandler
+from reef.routing.lifecycle import LifecycleSettings
 
 
-def build_app(settings, **kwargs):
-    from reef.deploy.server.startup import build_app as _build_app
+def build_app(
+    settings: ServiceSettings,
+    *,
+    service: str | None = None,
+    environ: Mapping[str, str] | None = None,
+    inference_handler: InferenceHandler | None = None,
+    lifecycle: LifecycleSettings | None = None,
+    components: frozenset[str] | None = None,
+    authorizer: RequestAuthorizer | None = None,
+) -> web.Application:
+    """Build the combined Reef app or the app for one named service.
 
-    return _build_app(settings, **kwargs)
+    Pass the same service name as in ``reef serve --service``. Only a combined app
+    accepts a component selection, a borrowed inference handler or managed routing.
+    ``authorizer`` replaces the default bearer-token authorizer when given.
+    Add routes and middleware before startup. The app closes the resources it
+    opens when its runner cleans up, including after a failed startup.
+    """
+    if service is not None:
+        if components is not None or inference_handler is not None or lifecycle is not None:
+            raise ValueError("components, inference_handler and lifecycle require the combined app")
+        from reef.deploy.server.services import build_service_app
 
+        return build_service_app(service, settings, environ=environ, authorizer=authorizer)
 
-def build_dispatcher(settings, **kwargs):
-    from reef.deploy.server.startup import build_dispatcher as _build_dispatcher
+    from reef.deploy.server.startup import build_app as build_combined_app
 
-    return _build_dispatcher(settings, **kwargs)
-
-
-__all__ = [
-    "PROJECT_ROOT",
-    "DeployConfigError",
-    "DeployStartupError",
-    "GitLFSRepositoryBackend",
-    "ServiceSettings",
-    "build_app",
-    "build_dispatcher",
-    "build_parser",
-    "load_config",
-    "load_service_settings",
-    "main",
-    "run_service",
-    "service_config_from_mapping",
-]
+    return build_combined_app(
+        settings,
+        environ=environ,
+        inference_handler=inference_handler,
+        lifecycle=lifecycle,
+        components=ServiceSet.every().names if components is None else components,
+        authorizer=authorizer,
+    )

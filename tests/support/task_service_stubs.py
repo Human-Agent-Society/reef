@@ -3,26 +3,34 @@ generator in a SQLite scenario storage."""
 
 from __future__ import annotations
 
+import base64
+import gzip
+import io
 import json
 import shutil
+import tarfile
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
-from reef.core.tasks import HarborTask, HarborTaskConflictError, HarborTaskError, read_harbor_task, write_harbor_task
-from reef.harness.harbor.rollouts import RolloutTurn, TaskRollout
-from reef.samples.generated_tasks.samples import StoredGeneratorState
+from reef.core.tasks.harbor import (
+    HarborTask,
+    HarborTaskConflictError,
+    HarborTaskError,
+    read_harbor_task,
+    write_harbor_task,
+)
+from reef.protocol.samples.generator import DesignerRequest, OracleResult, RolloutTurn, TaskRollout
+from reef.samples.generated_tasks.settings import StoredGeneratorState
 from reef.samples.generated_tasks.training import TASK_STORE_NAME
-from reef.samples.generator import (
-    DesignerRequest,
+from reef.samples.generator.client import (
     DuplicateTaskError,
     Generator,
     GeneratorError,
-    OracleResult,
     ProposedTask,
     TaskNameConflictError,
     WrittenTask,
-    content_hash,
 )
+from reef.samples.generator.harbor import content_hash
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 DOCUMENT = {
@@ -242,3 +250,25 @@ def generator_state(directory: Path, scenario: str = "tasks") -> StoredGenerator
     """
     session = SQLiteScenarioStorage(directory).open(scenario)
     return StoredGeneratorState(session.tasks.open(TASK_STORE_NAME))
+
+
+def packed(root: Path, *names: str, port: int = 9000, mtime: int = 0, **files: str) -> str:
+    """The base64 tar.gz of one Harbor task for each name, packed at ``mtime``; ``files`` maps a path of the archive to
+    more text."""
+    buffer = io.BytesIO()
+    with (
+        gzip.GzipFile(fileobj=buffer, mode="wb", mtime=mtime) as unpacked,
+        tarfile.open(fileobj=unpacked, mode="w") as tar,
+    ):
+
+        def stamped(info: tarfile.TarInfo) -> tarfile.TarInfo:
+            info.mtime = mtime
+            return info
+
+        for name in names:
+            tar.add(write_harbor_task(task_for(name, "record-1", port), root / str(port)), name, filter=stamped)
+        for path, text in files.items():
+            info = tarfile.TarInfo(path)
+            info.size = len(text)
+            tar.addfile(info, io.BytesIO(text.encode()))
+    return base64.b64encode(buffer.getvalue()).decode()

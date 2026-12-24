@@ -8,9 +8,8 @@ from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.control.recipe.loading import load_recipe
 from reef.control.scenario.live_objects import LiveObjects
 from reef.deploy.execution import process_executor_config
-from reef.evaluation.harness import evaluation_selection
-from reef.evaluation.harness.runner import evaluation_executor_config
-from reef.execution.executor import WorkerSpec
+from reef.evaluation.harness.runner import evaluation_executor_config, evaluation_selection
+from reef.execution.executor.base import WorkerSpec
 from reef.execution.executor.config import executor_settings, select_executor
 from reef.execution.executor.requirements import ExecutionRequirements
 from reef.inference.http import InferenceProxyRuntime
@@ -105,7 +104,7 @@ class VisibleDeviceWorker:
 def test_mp_assigns_disjoint_gpu_masks_before_worker_construction(monkeypatch):
     import os
 
-    from reef.execution.executor import Executor
+    from reef.execution.executor.base import Executor
 
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "GPU-first,GPU-second")
     monkeypatch.setattr("reef.execution.executor.config.visible_cuda_devices", lambda: ("GPU-first", "GPU-second"))

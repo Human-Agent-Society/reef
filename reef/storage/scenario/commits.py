@@ -16,8 +16,8 @@ from dataclasses import dataclass, field
 from typing import Any, Literal, get_args
 
 from reef.core.artifact_selection import ArtifactSelection
-from reef.core.errors import ReefError
 from reef.core.snapshot import RootSource, SnapshotRef, decode_snapshot_ref, encode_snapshot_ref
+from reef.protocol.base import ReefError
 
 
 @dataclass(frozen=True)
@@ -143,7 +143,8 @@ class CommitRecord:
       snapshot's manifest. ``metrics`` is ``{"source": {"uri", "version"}}``,
       where the content was read from, and ``source.item`` names the
       artifact item of an import of one; it is no part of the artifact's
-      identity.
+      identity. ``metrics.parent_artifact_id`` names the artifact of the same
+      component that the content was edited from, in an import that has one.
     - ``"sync"``: ``snapshot`` is a snapshot that the sync published
       beside the chain from a person's merged tree. ``checkpoint`` is true.
       ``component`` and ``components`` are as for an ``"import"`` record.
@@ -282,7 +283,7 @@ class CommitRecord:
             source = None if self.metrics is None else self.metrics.get("source")
             if (
                 self.metrics is None
-                or set(self.metrics) != {"source"}
+                or set(self.metrics) not in ({"source"}, {"source", "parent_artifact_id"})
                 or not isinstance(source, Mapping)
                 or set(source) not in ({"uri", "version"}, {"uri", "version", "item"})
                 or not all(isinstance(value, str) for value in source.values())
@@ -290,8 +291,12 @@ class CommitRecord:
                 or source.get("item") == ""
             ):
                 raise CommitHistoryError(
-                    'an import commit\'s metrics are {"source": {"uri", "version"}}, with "item" for an artifact item'
+                    'an import commit\'s metrics are {"source": {"uri", "version"}}, with "item" for an artifact item, '
+                    'and "parent_artifact_id" for an edited artifact'
                 )
+            parent = self.metrics.get("parent_artifact_id")
+            if "parent_artifact_id" in self.metrics and (not isinstance(parent, str) or not parent):
+                raise CommitHistoryError("an import commit's parent_artifact_id is an artifact ID")
         if self.operation == "train_from" and self.components is not None:
             raise CommitHistoryError("a train_from commit publishes no snapshot and carries no components")
         if self.operation == "restore" and (
@@ -455,6 +460,8 @@ class CommitRecord:
             return NotImplemented
         return self.to_dict() == other.to_dict()
 
+    __hash__ = None  # type: ignore[assignment]
+
     def __repr__(self) -> str:
         return f"CommitRecord(scenario={self.scenario!r}, commit_number={self.commit_number}, snapshot={self.snapshot.revision!r})"
 
@@ -495,7 +502,6 @@ def active_snapshot(records: Sequence[CommitRecord], fallback: SnapshotRef) -> S
     return fallback if record is None else record.snapshot
 
 
-SCENARIO_METADATA_KEY = "scenario_commit_record"
 SCENARIO_METADATA_KIND = "reef-scenario/8"
 
 
@@ -666,7 +672,6 @@ def served_snapshot(value: Mapping[str, Any], *, checkpoint_head: SnapshotRef) -
 
 __all__ = [
     "RECORD_KIND",
-    "SCENARIO_METADATA_KEY",
     "SCENARIO_METADATA_KIND",
     "UNLOCATED_SNAPSHOT",
     "CommitHistoryError",
@@ -676,8 +681,11 @@ __all__ = [
     "RecordProgress",
     "active_record",
     "active_snapshot",
+    "encode_commit",
     "parse_record_progress",
     "parse_scenario_metadata",
+    "read_consumed_ids",
     "scenario_metadata_for",
     "served_snapshot",
+    "to_json_value",
 ]

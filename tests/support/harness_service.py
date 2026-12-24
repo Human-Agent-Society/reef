@@ -8,6 +8,7 @@ scenario.
 training component (``drive_job``); ``backend_step`` drives one step of a
 backend alone, through the phases the job runs. ``catalog`` is the
 scenario's catalog rows, without the commits that only follow a job.
+``train_request`` is the body of a ``/reef/train`` request.
 """
 
 from __future__ import annotations
@@ -21,36 +22,42 @@ from pathlib import Path
 from typing import Any
 from weakref import WeakKeyDictionary
 
+from tests.support.component_trainers import advance_job
+from tests.support.coordination import memory_coordination
 from tests.support.harness_jobs import head_of, objects_of
-from tests.support.samples import data_storage
 from tests.support.samples_service import make_samples
 
-from reef.artifact import Artifact, CachedRepositoryBackendFactory, InMemoryRepositoryBackend
+from reef.artifact.artifact import Artifact
+from reef.artifact.backend import ArtifactBackend
+from reef.artifact.memory import InMemoryRepositoryBackend
+from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
-from reef.control.recipe import Recipe
+from reef.control.recipe.base import Recipe
 from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.control.scenario.factory import RecipeLoader
 from reef.control.scenario.live_objects import LiveObjects
-from reef.control.scenario.scenario import SNAPSHOT_ROW_KEYS, Scenario
+from reef.control.scenario.scenario import Scenario
+from reef.control.scenario.scenario_artifacts import SNAPSHOT_ROW_KEYS
 from reef.control.trainers.trainer import Trainer
-from reef.core import AgentRecord, RequestType
-from reef.core.evaluation import CandidateEvaluationPlugin
+from reef.core.evaluation.selection import CandidateEvaluationPlugin
 from reef.core.snapshot import RootSource
-from reef.evaluation.harness import ComparePolicy
-from reef.inference.interfaces import InferenceHandler
-from reef.storage.sql.coordination.store import memory_coordination
+from reef.evaluation.harness.policy import ComparePolicy
+from reef.inference.contracts import InferenceHandler
+from reef.protocol.records import AgentRecord, RequestType
+from reef.protocol.training.job_data import JobData
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.component import ScenarioRoot
 from reef.train.harness_backend.backend import HarnessBackend
 from reef.train.harness_backend.component import HarnessTrainingComponent
 from reef.train.manager import TrainingManager
-from reef.train.types import JobData, TrainingCommit
+from reef.train.types.results import TrainingCommit
 
 #: The repository of each test directory, so that a dispatcher that a test opens again finds its snapshots, as a
 #: restarted service finds its artifact store.
-REPOSITORIES: dict[Path, CachedRepositoryBackendFactory] = {}
+REPOSITORIES: dict[Path, ArtifactBackend] = {}
 
 
-def harness_repository(tmp_path: Path) -> CachedRepositoryBackendFactory:
+def harness_repository(tmp_path: Path) -> ArtifactBackend:
     """The in-memory repository under ``tmp_path``, the same one at each call; a new scenario's root snapshot holds
     the recipe's seed tree."""
     if tmp_path not in REPOSITORIES:
@@ -93,6 +100,11 @@ def mode_mount(training_mode: str) -> dict[str, Any]:
     }
 
 
+def train_request(text: str, *, session: str = "3f1c2a9d0b7e", artifact_id: str = "rel-0") -> dict[str, str]:
+    """The body of a ``/reef/train`` request: the request ``text`` of ``session`` about the artifact ``artifact_id``."""
+    return {"text": text, "session": session, "artifact_id": artifact_id}
+
+
 def harness_dispatcher(
     tmp_path: Path,
     recipe: Recipe,
@@ -107,18 +119,17 @@ def harness_dispatcher(
     A test that prepares and commits each step itself sets ``hold_local_cycles``, so no local cycle commits the
     same step a second time. ``training_manager`` decides what the scenarios in ``auto`` mode train.
     """
-    storage = data_storage(tmp_path / "agent-record")
-    return Dispatcher(
+    storage = SQLiteScenarioStorage(tmp_path / "agent-record")
+    return assemble_dispatcher(
         harness_repository(tmp_path),
         live=replace(live, data_store=storage.data),
         local_artifact_dir=tmp_path / "staged",
         scenario_storage=storage,
-        record_storage=storage.inner,
         hold_local_cycles=hold_local_cycles,
         coordination=memory_coordination(),
         training_manager=training_manager,
         recipes=ModeRecipes(recipe),
-    )
+    ).start()
 
 
 def report_records(scenario: str, suffix: str, *, prompt: str = "q", score: float = 0.0) -> tuple[AgentRecord, ...]:
@@ -161,7 +172,7 @@ def drive_job(scenario: Scenario, *, seconds: float = 30.0) -> TrainingCommit:
         if result is None:
             time.sleep(0.02)
             continue
-        scenario.commit(result)
+        scenario.training_commits.commit(result)
         event = result.metrics["training_job"]["event"]
         if event == "checkpoint":
             step = result
@@ -183,7 +194,7 @@ def checkpoint_result(scenario: Scenario, *, seconds: float = 30.0) -> TrainingC
         submitted = scenario.next_commit()
     if submitted is None or submitted.metrics["training_job"]["event"] != "submitted":
         raise AssertionError(f"scenario {scenario.name!r} submitted no job")
-    scenario.commit(submitted)
+    scenario.training_commits.commit(submitted)
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
         result = scenario.next_commit()
@@ -208,13 +219,13 @@ def drive_trainer_job(trainer: Trainer, *, seconds: float = 30.0) -> TrainingCom
     step: TrainingCommit | None = None
     submitted = False
     while time.monotonic() < deadline:
-        result = trainer.advance_job()
+        result = advance_job(trainer.jobs)
         if result is None:
             if not submitted:
                 return None
             time.sleep(0.02)
             continue
-        trainer.settle_commit(trainer.prepare_commit(result))
+        trainer.jobs.settle_commit(trainer.jobs.prepare_commit(result))
         event = result.metrics["training_job"]["event"]
         if event == "submitted":
             submitted = True
@@ -247,7 +258,7 @@ def run_step(scenario: Scenario, suffix: str) -> TrainingCommit:
 def catalog(scenario: Scenario) -> list[dict[str, Any]]:
     """The catalog rows of ``scenario``, newest first, as ``GET /reef/harness/artifacts`` lists them."""
     rows = []
-    for row in scenario.harness_snapshot_rows():
+    for row in scenario.artifact_catalog.harness_snapshot_rows():
         rows.append({key: value for key, value in row.items() if key not in SNAPSHOT_ROW_KEYS})
     return rows
 

@@ -6,18 +6,13 @@ from dataclasses import replace
 import pytest
 from sqlalchemy.schema import DropTable
 
-from reef.control.operations.evaluation_results import evaluation_stop_reason
+from reef.control.evaluation_progress import evaluation_stop_reason
+from reef.core.artifact_selection import validate_component_name
 from reef.core.errors import ScenarioDeletedError
-from reef.core.evaluation import (
-    ArtifactEvaluationRequest,
-    ArtifactEvaluationSettings,
-    EvaluationCollection,
-    PolicyEvaluation,
-    PolicyHarness,
-    PolicyModel,
-    RolloutScore,
-    RolloutScores,
-)
+from reef.core.evaluation.collection import EvaluationCollection
+from reef.core.evaluation.policy import PolicyEvaluation, PolicyHarness, PolicyModel
+from reef.core.evaluation.requests import ArtifactEvaluationRequest, ArtifactEvaluationSettings
+from reef.protocol.evaluation.scores import RolloutScore, RolloutScores
 from reef.storage.scenario.evaluations import (
     EvaluationRecipeCall,
     EvaluationStart,
@@ -27,8 +22,6 @@ from reef.storage.scenario.evaluations import (
     StoredEvaluation,
 )
 from reef.storage.sql.scenario.evaluations import SQLEvaluationStore
-from reef.storage.sql.scenario.postgres import PostgresScenarioStorage
-from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 REQUEST = ArtifactEvaluationRequest("r1", "weights", harness={"name": "terminus-2"}, rollouts_per_task=2)
 RESULT = PolicyEvaluation(
@@ -36,25 +29,6 @@ RESULT = PolicyEvaluation(
     PolicyModel("qwen", "tinker://run/sampler"),
     RolloutScores((("add", (RolloutScore.scored(1.0), RolloutScore.failed())),)),
 )
-
-
-@pytest.fixture(params=["memory", "sqlite", "postgres"])
-def storage(request, tmp_path):
-    if request.param == "postgres":
-        url, schema = request.getfixturevalue("postgres_config")
-        opened = PostgresScenarioStorage(url, tmp_path, schema=schema)
-    else:
-        opened = SQLiteScenarioStorage(None if request.param == "memory" else tmp_path)
-    with closing(opened):
-        yield opened
-
-
-@pytest.fixture(params=["sqlite", "postgres"])
-def open_durable_storage(request, tmp_path):
-    if request.param == "postgres":
-        url, schema = request.getfixturevalue("postgres_config")
-        return lambda: PostgresScenarioStorage(url, tmp_path / "files", schema=schema)
-    return lambda: SQLiteScenarioStorage(tmp_path / "files")
 
 
 @pytest.mark.parametrize(("average", "mean"), [("task", 0.5), ("benchmark", 0.75)])
@@ -170,8 +144,32 @@ def test_the_evaluation_list_can_omit_digests_without_changing_the_stored_reques
             evaluations.progress,
             evaluations.recipe_calls,
             evaluations.stop_reasons,
+            evaluations.pending_activations_table,
+            evaluations.models,
         )
         assert legacy.newest_for_list(limit=1) == (created,)
+
+
+def test_an_evaluation_keeps_the_artifact_that_served_through_each_read_and_state(storage):
+    served = replace(REQUEST, artifact_id=None, component=None, model="base")
+    with closing(storage.open("math")) as session:
+        evaluations = session.evaluations
+        started = evaluations.create(
+            evaluation_id="e1", owner="service-a", request=served, created_at=10.0, served_artifact_id="weights-1"
+        )
+        # A provider's model, and an older Reef's evaluation, name none.
+        unnamed = evaluations.create(evaluation_id="e2", owner="service-a", request=served, created_at=11.0)
+        assert (started.model_artifact_id, unnamed.model_artifact_id) == ("weights-1", None)
+        finished = evaluations.finish("e1", result=RESULT, finished_at=12.0)
+        assert finished.model_artifact_id == "weights-1" and evaluations.read("e1") == finished
+        assert evaluations.reopen("e1").model_artifact_id == "weights-1"
+        for listed in (evaluations.newest_for_list(limit=2), evaluations.newest(limit=2)):
+            assert [stored.model_artifact_id for stored in listed] == [None, "weights-1"]
+        # The evaluated artifact is the model of its own evaluation.
+        own = evaluations.create(evaluation_id="e3", owner="service-a", request=REQUEST, created_at=13.0)
+        assert own.model_artifact_id == REQUEST.artifact_id
+        with pytest.raises(ValueError, match="only when it calls the served model"):
+            replace(own, served_artifact_id="weights-1")
 
 
 def test_an_evaluation_keeps_the_recipe_call_that_started_it_through_each_read_and_state(storage):
@@ -191,18 +189,22 @@ def test_an_evaluation_keeps_the_recipe_call_that_started_it_through_each_read_a
         assert [stored.recipe_call for stored in evaluations.read_for_list(["e1", "e2"])] == [call, None]
     with pytest.raises(ValueError, match="call_id is a non-empty string"):
         EvaluationRecipeCall("", "")
+    # A recipe chooses its call IDs: only the trainer says that a round made the call.
+    made = EvaluationRecipeCall.of_round("weights", "0" * 32, "src", "k")
+    assert made.from_round and not EvaluationRecipeCall("weights", made.call_id).from_round
+    assert EvaluationRecipeCall(made.trainer, made.call_id) == made
+    with pytest.raises(ValueError, match="plain directory name"):
+        validate_component_name(made.trainer)
 
 
-def test_a_request_and_settings_stored_before_the_sandbox_rename_still_read():
-    """Reef wrote ``environment`` before it named the field ``sandbox``; a stored value keeps reading."""
+def test_a_request_and_settings_read_the_sandbox_under_its_current_name_only():
+    """A scenario database step renamed the old key ``environment``; a value that still holds it is refused."""
     request = replace(REQUEST, sandbox="e2b")
     stored = {("environment" if key == "sandbox" else key): value for key, value in request.to_json().items()}
-    assert "sandbox" in request.to_json() and ArtifactEvaluationRequest.from_json(stored) == request
     with pytest.raises(ValueError, match="an artifact evaluation request is an object of"):
-        ArtifactEvaluationRequest.from_json({**request.to_json(), "environment": "e2b"})
-    settings = ArtifactEvaluationSettings.from_json({"harness": {"name": "terminus-2"}, "environment": "modal"})
-    assert settings.sandbox == "modal" and settings.to_json()["sandbox"] == "modal"
-    assert "environment" not in settings.to_json()
+        ArtifactEvaluationRequest.from_json(stored)
+    with pytest.raises(ValueError, match="take no \\['environment'\\]"):
+        ArtifactEvaluationSettings.from_json({"harness": {"name": "terminus-2"}, "environment": "modal"})
 
 
 def test_an_evaluation_start_fingerprint_must_be_a_string():
@@ -271,9 +273,14 @@ def test_the_store_gives_the_kept_progress_of_the_end_that_the_evaluation_has(st
         assert evaluations.keep_ended_progress("e1", 15.0, {"total": 2, "benchmarks": []})
         # An evaluation without rollouts has no progress, and the store keeps that too.
         assert evaluations.keep_ended_progress("e2", 16.0, None)
-        assert evaluations.ended_progress(["e1", "e2"]) == {"e1": {"total": 2, "benchmarks": []}, "e2": None}
+        assert not evaluations.keep_ended_progress("e2", 16.0, {"total": 3}, only_if_missing=True)
+        assert not evaluations.keep_ended_progress("e1", 15.0, None, only_if_missing=True)
+        assert evaluations.ended_progress(["e1", "e2"]) == {
+            "e1": (15.0, {"total": 2, "benchmarks": []}),
+            "e2": (16.0, None),
+        }
         assert evaluations.keep_ended_progress("e1", 15.0, {"total": 3})
-        assert evaluations.ended_progress(["e1"]) == {"e1": {"total": 3}}
+        assert evaluations.ended_progress(["e1"]) == {"e1": (15.0, {"total": 3})}
         # A new end has a new progress: the store does not give the progress of the earlier end.
         evaluations.reopen("e1")
         assert evaluations.ended_progress(["e1"]) == {}
@@ -359,19 +366,12 @@ def test_a_stop_reason_survives_a_restart_and_an_older_database_gets_its_table(o
         assert evaluations.read("new").stop_reason == "rollouts_lost"
 
 
-def test_evaluations_survive_a_restart(open_durable_storage):
-    with closing(open_durable_storage()) as storage, closing(storage.open("math")) as session:
-        session.evaluations.create(evaluation_id="e1", owner="service-a", request=REQUEST, created_at=10.0)
-        session.evaluations.finish("e1", result=RESULT, finished_at=12.0)
-    with closing(open_durable_storage()) as storage, closing(storage.open("math")) as session:
-        assert session.evaluations.read("e1").result == RESULT
-
-
 def test_upgrade_adds_digest_storage_and_archive_keeps_it_scoped(open_durable_storage):
     pinned = replace(REQUEST, task_names=("add",), task_digests=("1" * 64,))
     with closing(open_durable_storage()) as storage, closing(storage.open("math")) as session:
         evaluations = session.evaluations
-        old = evaluations.create(evaluation_id="old", owner="service-a", request=REQUEST, created_at=10.0)
+        evaluations.create(evaluation_id="old", owner="service-a", request=REQUEST, created_at=10.0)
+        old = evaluations.finish("old", result=RESULT, finished_at=12.0)
         with evaluations.database._transaction(write=True) as connection:
             connection.execute(DropTable(evaluations.digests))
     with closing(open_durable_storage()) as storage:
@@ -420,3 +420,21 @@ def test_a_request_configures_exactly_one_side_of_the_policy():
         if key not in ("max_concurrent_rollouts", "max_failed_fraction", "log_probs")
     }
     assert ArtifactEvaluationRequest.from_json(stored_earlier) == REQUEST
+
+
+def test_a_request_without_an_artifact_runs_a_harness_that_calls_no_model():
+    tasks = ArtifactEvaluationRequest(None, None, {"name": "nop"}, task_names=("add",), benchmark="practice")
+    assert ArtifactEvaluationRequest.from_json(tasks.to_json()) == tasks
+    assert "benchmark" not in REQUEST.to_json()
+    with pytest.raises(ValueError, match="not an artifact"):
+        tasks.evaluated_artifact()
+    for artifact, fields, message in (
+        ((None, None), {"harness": {"name": "terminus-2"}}, "calls no model"),
+        ((None, None), {"model": "served"}, "calls no model"),
+        ((None, "weights"), {"harness": {"name": "nop"}}, "artifact_id"),
+        (("r1", None), {"harness": {"name": "nop"}}, "component"),
+        ((None, None), {"harness": {"name": "nop"}, "log_probs": True}, "log_probs"),
+        ((None, None), {"harness": {"name": "nop"}, "benchmark": ""}, "benchmark"),
+    ):
+        with pytest.raises(ValueError, match=message):
+            ArtifactEvaluationRequest(*artifact, **fields)

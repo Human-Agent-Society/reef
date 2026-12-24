@@ -4,19 +4,30 @@ from __future__ import annotations
 
 import asyncio
 import time
-from contextlib import closing
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+import sqlalchemy
 from aiohttp import ClientSession
 from tests.support.queue_transport import headers, queue_server, remote
+from tests.support.serving import published_round, take_inference_owner
 
+from reef.control.workers.served_models import ControlInstance, ServedModelsPublisher
 from reef.core.artifact_selection import ArtifactSelection
-from reef.core.served_models import ScenarioModel, ServedArtifact
-from reef.data.serving_client import RemoteServedModels
-from reef.storage.coordination.served_models import WITHDRAWAL, ControlLeaseConflictError, ServePayload, ServeRequest
-from reef.storage.coordination.work_queue import NewWork, WorkLeaseLostError
-from reef.storage.sql.coordination.store import SQLControlLease, SQLServedModels
+from reef.core.evaluation.policy import PolicyModel
+from reef.core.serving import ServedArtifact
+from reef.core.work.evaluation import EvaluationRollout, candidate_work
+from reef.core.work.inference import WITHDRAWAL, ScenarioModel, ServePayload, ServeRequest
+from reef.core.work.queue import NewWork
+from reef.data.serving_client import RemoteServingRequests
+from reef.storage.coordination.served_models import ControlLeaseConflictError
+from reef.storage.coordination.store import Coordination
+from reef.storage.coordination.work_queue import WorkLeaseLostError
+from reef.storage.sql.coordination.control_lease import SQLControlLease
+from reef.storage.sql.coordination.served_models import SQLServedModels
 
 
 def selection(artifact: str, *, redeploy: int | None = None) -> ServePayload:
@@ -31,13 +42,13 @@ def test_remote_serving_publishes_recovers_withdraws_and_completes_cleanup(tmp_p
             lease = SQLControlLease(queue.database)
             holder = lease.acquire("control-1")
             assert holder is not None
-            local = SQLServedModels(queue.database, lease)
+            local = SQLServedModels(queue, lease)
             with (
                 closing(remote(server, "control")) as control_queue,
                 closing(remote(server, "inference")) as inference_queue,
             ):
-                control = RemoteServedModels(local, control_queue)
-                inference = RemoteServedModels(local, inference_queue)
+                control = RemoteServingRequests(control_queue)
+                inference = RemoteServingRequests(inference_queue)
                 assert await asyncio.to_thread(control.current_request, "demo") is None
                 selected = await asyncio.to_thread(
                     control.request, "demo", selection("a1"), control_lease_number=holder.number
@@ -46,12 +57,9 @@ def test_remote_serving_publishes_recovers_withdraws_and_completes_cleanup(tmp_p
                     control.request, "demo", selection("a1"), control_lease_number=holder.number
                 )
                 assert unchanged.id == selected.id
-                await asyncio.to_thread(
-                    inference_queue.request, "inference-owner", "inference", "inference-owner", "inference-owner", {}
-                )
-                owner = await asyncio.to_thread(inference_queue.take, "inference-owner", "worker", {"inference-owner"})
+                owner = await asyncio.to_thread(take_inference_owner, inference_queue, "worker")
                 item = await asyncio.to_thread(inference_queue.take, "serving", "worker", {"serve"})
-                assert owner is not None and item is not None
+                assert item is not None
                 route = ServedArtifact("a1", "http://engine:8000", "demo-a1")
                 finished = await asyncio.to_thread(
                     inference.complete_request,
@@ -106,7 +114,7 @@ def test_serving_idempotency_and_stale_owner_do_not_republish(tmp_path: Path) ->
             lease = SQLControlLease(queue.database)
             holder = lease.acquire("control-1")
             assert holder is not None
-            local = SQLServedModels(queue.database, lease)
+            local = SQLServedModels(queue, lease)
             path = server.make_url("/internal/v1/serving/request")
             body = {
                 "scenario": "demo",
@@ -147,13 +155,10 @@ def test_serving_idempotency_and_stale_owner_do_not_republish(tmp_path: Path) ->
             assert denied.status == 403
             assert len(queue.items("serving")) == 1
             with closing(remote(server, "inference")) as inference_queue:
-                inference = RemoteServedModels(local, inference_queue)
-                await asyncio.to_thread(
-                    inference_queue.request, "inference-owner", "inference", "inference-owner", "inference-owner", {}
-                )
-                owner = await asyncio.to_thread(inference_queue.take, "inference-owner", "worker", {"inference-owner"})
+                inference = RemoteServingRequests(inference_queue)
+                owner = await asyncio.to_thread(take_inference_owner, inference_queue, "worker")
                 item = await asyncio.to_thread(inference_queue.take, "serving", "worker", {"serve"})
-                assert owner is not None and item is not None
+                assert item is not None
                 queue.give_back("inference-owner", owner.id, "worker", claim=owner)
                 replacement = queue.take("inference-owner", "replacement", {"inference-owner"})
                 assert replacement is not None
@@ -179,20 +184,17 @@ def test_superseded_serving_claim_finishes_without_publishing(tmp_path: Path) ->
             lease = SQLControlLease(queue.database)
             holder = lease.acquire("control-1")
             assert holder is not None
-            local = SQLServedModels(queue.database, lease)
+            local = SQLServedModels(queue, lease)
             with (
                 closing(remote(server, "control")) as control_queue,
                 closing(remote(server, "inference")) as inference_queue,
             ):
-                control = RemoteServedModels(local, control_queue)
-                inference = RemoteServedModels(local, inference_queue)
+                control = RemoteServingRequests(control_queue)
+                inference = RemoteServingRequests(inference_queue)
                 await asyncio.to_thread(control.request, "demo", selection("a1"), control_lease_number=holder.number)
-                await asyncio.to_thread(
-                    inference_queue.request, "inference-owner", "inference", "inference-owner", "inference-owner", {}
-                )
-                owner = await asyncio.to_thread(inference_queue.take, "inference-owner", "worker", {"inference-owner"})
+                owner = await asyncio.to_thread(take_inference_owner, inference_queue, "worker")
                 item = await asyncio.to_thread(inference_queue.take, "serving", "worker", {"serve"})
-                assert owner is not None and item is not None
+                assert item is not None
                 newer = await asyncio.to_thread(
                     control.request, "demo", selection("a2"), control_lease_number=holder.number
                 )
@@ -220,7 +222,7 @@ def test_failed_withdrawal_rolls_back_routes_work_and_receipt(tmp_path: Path, mo
             lease = SQLControlLease(queue.database)
             holder = lease.acquire("control-1")
             assert holder is not None
-            local = SQLServedModels(queue.database, lease)
+            local = SQLServedModels(queue, lease)
             route = ServedArtifact("a1", "http://engine:8000", "demo")
             local.write(ScenarioModel("demo", "active"), route, control_lease_number=holder.number)
             original = SQLServedModels.write_serving_config
@@ -286,5 +288,118 @@ def test_candidate_completion_uses_canonical_result_without_a_message_wrapper(tm
                 assert response["serving_request_id"] == item.id
                 assert response["status"] == "finished"
                 assert response["result"] == {"served": None}
+
+    asyncio.run(run())
+
+
+def test_control_owns_the_dedicated_start_across_the_queue_transport(tmp_path: Path) -> None:
+    async def run():
+        async with queue_server(tmp_path / "coordination") as (server, queue):
+            rollout = EvaluationRollout(
+                "demo",
+                "evaluation",
+                "model",
+                "weights",
+                0,
+                "add",
+                0,
+                PolicyModel("model"),
+                {"name": "terminus-2"},
+                "docker",
+                {"weights": "model"},
+                serving_config={"dedicated_evaluation": True},
+            )
+            work = candidate_work(rollout)
+            with closing(remote(server, "control")) as control, closing(remote(server, "evaluation")) as worker:
+                accepted = await asyncio.to_thread(control.append, work)
+                assert accepted.payload == work.payload
+                [pending] = await asyncio.to_thread(worker.read_items, work.queue, [work.id], payload=False)
+                assert not pending.payload and pending.state == "queued"
+                async with ClientSession() as client:
+                    route = server.make_url("/internal/v1/serving/requests")
+                    for role, request in [("evaluation", work), ("control", candidate_work(rollout, 1))]:
+                        response = await client.post(
+                            route,
+                            headers=headers(role, "wrong-owner"),
+                            json={
+                                "scenario": "demo",
+                                "operation": "candidate",
+                                "serving_request_id": request.id,
+                                "ordering_key": request.serial_key,
+                                **request.payload,
+                            },
+                        )
+                        assert response.status == 403, await response.text()
+                    denied = await client.post(
+                        server.make_url(f"/internal/v1/serving/requests/{work.id}/cancel"),
+                        headers=headers("evaluation", "wrong-cancel"),
+                        json={**worker.producer_body(accepted), "reason": "cancel"},
+                    )
+                    assert denied.status == 403
+                cancelled = await asyncio.to_thread(control.cancel, work.queue, work.id, "cancel")
+                assert cancelled.cancelled
+                resumed = await asyncio.to_thread(control.retry, work.queue, work.id)
+                assert resumed.state == "queued"
+                assert len(queue.items(work.queue)) == 1
+
+    asyncio.run(run())
+
+
+def test_steady_state_publisher_round_writes_no_work_request_receipts(tmp_path: Path) -> None:
+    class IdleInstance(ControlInstance):
+        def control_lease_lost(self) -> None:
+            return
+
+    scenario = SimpleNamespace(
+        name="demo",
+        runtime=SimpleNamespace(serves_requests=True),
+        serves=True,
+        artifact_status=lambda: {"weights": {"active": "a1", "training_start": None}},
+        serving_artifact_id=lambda: "a1",
+        artifact_selection=lambda: ArtifactSelection({"weights": "a1"}),
+        artifact_catalog=SimpleNamespace(served_beside=dict),
+        served_serving_config=dict,
+        named_model=None,
+    )
+
+    class SingleScenarioRegistry:
+        def loaded_scenarios(self) -> tuple[SimpleNamespace, ...]:
+            return (scenario,)
+
+        def get_optional(self, name: str) -> SimpleNamespace | None:
+            return scenario if name == "demo" else None
+
+        @contextmanager
+        def lock_for(self, name: str, *, blocking: bool = True) -> Iterator[bool]:
+            # The publisher takes the scenario's registry lock before its own; one scenario, one thread here.
+            yield True
+
+    async def run() -> None:
+        async with queue_server(tmp_path / "coordination") as (server, queue):
+            lease = SQLControlLease(queue.database)
+            local = SQLServedModels(queue, lease)
+            with closing(remote(server, "control")) as control_queue:
+                control = RemoteServingRequests(control_queue)
+                store = Coordination(queue.database, control_queue, local, lease, serving_requests=control)
+                publisher = ServedModelsPublisher(
+                    SingleScenarioRegistry(),
+                    store,
+                    IdleInstance(),
+                    instance_id="control-1",
+                    stop_delay_seconds=60,
+                )
+                await asyncio.to_thread(publisher.acquire)
+                assert await asyncio.to_thread(published_round, publisher)
+                with queue.database.read() as connection:
+                    initial_receipts = connection.execute(
+                        sqlalchemy.select(sqlalchemy.func.count()).select_from(queue.database.tables.work_request)
+                    ).scalar_one()
+                assert initial_receipts == 1
+                assert await asyncio.to_thread(published_round, publisher)
+                with queue.database.read() as connection:
+                    after_receipts = connection.execute(
+                        sqlalchemy.select(sqlalchemy.func.count()).select_from(queue.database.tables.work_request)
+                    ).scalar_one()
+                assert after_receipts == 1
 
     asyncio.run(run())

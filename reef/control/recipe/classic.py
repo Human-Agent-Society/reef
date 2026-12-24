@@ -19,59 +19,62 @@ from typing import Any
 
 from reef.control.recipe.activation import ScenarioActivation
 from reef.control.recipe.base import Recipe
-from reef.control.recipe.interface import (
-    ArtifactEvaluated,
-    ArtifactMade,
-    CallFinished,
+from reef.control.recipe.interface.algorithm import (
     ControlQueries,
+    RecipeAlgorithm,
+    RecipeFacts,
+    RecipeProgress,
+    SampleSummary,
+)
+from reef.control.recipe.interface.decisions import (
     GenerateTasks,
-    JobEnded,
-    JobPlan,
-    JobPlanEntry,
-    JobSlotFree,
     LogMetrics,
     MakeNamedSample,
     MakeSamples,
     MarkStale,
-    RecipeAlgorithm,
     RecipeDecision,
-    RecipeEvent,
-    RecipeFacts,
-    RecipeProgress,
-    RecordArrived,
-    RecordsConsumed,
     RequestSamples,
-    SamplePatch,
-    SampleServiceStarted,
     SampleSet,
-    SamplesMade,
-    SampleSummary,
     SaveTaskResults,
-    ServedChanged,
     SkipRecords,
     StartJob,
     StorePublishedTasks,
-    TimePassed,
-    TrainingModeChanged,
-    TrainingRequested,
     WithdrawSamples,
     WriteTaskDocuments,
 )
+from reef.control.recipe.interface.events import (
+    ArtifactEvaluated,
+    ArtifactMade,
+    CallFinished,
+    JobEnded,
+    JobSlotFree,
+    RecipeEvent,
+    RecordArrived,
+    RecordsConsumed,
+    SampleServiceStarted,
+    SamplesMade,
+    ServedChanged,
+    TimePassed,
+    TrainingModeChanged,
+    TrainingRequested,
+)
+from reef.control.recipe.interface.plan import JobPlan, JobPlanEntry, SamplePatch
 from reef.control.recipe.stages import NamedStage, PipelineSettings
 from reef.core.activation import ActivationRule
-from reef.core.job_data import SAMPLE_KINDS, JobData, Sample, TaskSample, TrajectorySample, WrittenSamples
-from reef.core.plugins import PluginConfigError
+from reef.core.plugins import PluginConfigError, class_reference
 from reef.core.training_request import TrainingRequest
-from reef.core.values import JsonValue
 from reef.execution.jobs import Failed
-from reef.samples import Samples
-from reef.samples.base import LaterSampleRequests, SampleResult, SetResult
+from reef.protocol.base import JsonValue
+from reef.protocol.samples import SAMPLE_KINDS, Sample, SampleResult, TaskSample, TrajectorySample
+from reef.protocol.training.job_data import JobData
+from reef.samples.base import LaterSampleRequests, Samples, SetResult
 from reef.samples.context import PipelineContext
 from reef.samples.generated_tasks.generation import job_to_json, outcome_from_json
 from reef.samples.generated_tasks.samples import GeneratedTaskSamples, GeneratedTaskStage
 from reef.samples.service.making import set_to_make
 from reef.samples.staleness import ServedArtifacts, lags_behind
-from reef.train.jobs import Jobs
+from reef.storage.data.job_data import StoredJobData, WrittenSamples
+from reef.train.jobs.base import Jobs
 
 logger = logging.getLogger(__name__)
 
@@ -96,9 +99,10 @@ class ClassicRecipe(RecipeAlgorithm):
 
     Values: ``samples`` and ``jobs`` are the recipe's stage classes, built for ``context``, and ``rule`` its
     activation rule, or None for a recipe that control asks about no artifact. ``max_artifact_lag`` is how many
-    artifacts a sample may lag behind the served one, or None to judge no sample stale (``PipelineSettings``). The
-    recipe holds the samples class's stage and the served artifacts that it last read; both are rebuilt from the
-    events that control gives again after a restart.
+    artifacts a sample may lag behind the served one, or None to judge no sample stale (``PipelineSettings``).
+    ``facts`` are the facts of the jobs class and the samples class. The recipe holds the samples class's stage and
+    the served artifacts that it last read; both are rebuilt from the events that control gives again after a
+    restart.
 
     Operations (``handle``):
 
@@ -141,6 +145,22 @@ class ClassicRecipe(RecipeAlgorithm):
         self.jobs = jobs
         self.rule = rule
         self.context = context
+        self.facts = RecipeFacts(
+            training_modes=frozenset(jobs.supported_training_modes),
+            request_types=frozenset(jobs.required_request_types),
+            accepts_trajectories=jobs.accepts_trajectories,
+            accepts_imported_tasks=jobs.accepts_imported_tasks,
+            reads_requests=jobs.reads_requests,
+            buffer_size=jobs.buffer_size,
+            job_samples=jobs.job_samples,
+            max_job_samples=jobs.max_job_samples,
+            builds_job_data_in_batches=jobs.builds_job_data_in_batches,
+            model_call_concurrency=samples.model_call_concurrency,
+            samples_class=class_reference(type(samples)),
+            generation=samples.generation_settings() if isinstance(samples, GeneratedTaskSamples) else None,
+            jobs_class=class_reference(type(jobs)),
+            task_jobs_only=jobs.task_jobs_only,
+        )
         self.stage = samples.make_stage(context)
         self.served = ServedArtifacts()
         #: The records that the stage ended and the recipe skipped (``SkipRecords``), until a commit consumes them.
@@ -170,28 +190,6 @@ class ClassicRecipe(RecipeAlgorithm):
         )
         lag = None if jobs.task_jobs_only else stages.max_artifact_lag
         return cls(samples, jobs, context, rule, max_artifact_lag=lag)
-
-    def describe(self) -> RecipeFacts:
-        """The facts of the jobs class and the samples class."""
-        jobs = self.jobs
-        return RecipeFacts(
-            training_modes=frozenset(jobs.supported_training_modes),
-            request_types=frozenset(jobs.required_request_types),
-            accepts_trajectories=jobs.accepts_trajectories,
-            accepts_imported_tasks=jobs.accepts_imported_tasks,
-            reads_requests=jobs.reads_requests,
-            buffer_size=jobs.buffer_size,
-            job_samples=jobs.job_samples,
-            max_job_samples=jobs.max_job_samples,
-            builds_job_data_in_batches=jobs.builds_job_data_in_batches,
-            model_call_concurrency=self.samples.model_call_concurrency,
-            samples_class=f"{type(self.samples).__module__}:{type(self.samples).__qualname__}",
-            generation=(
-                self.samples.generation_settings() if isinstance(self.samples, GeneratedTaskSamples) else None
-            ),
-            jobs_class=f"{type(jobs).__module__}:{type(jobs).__qualname__}",
-            task_jobs_only=jobs.task_jobs_only,
-        )
 
     def handle(self, event: RecipeEvent, control: ControlQueries) -> tuple[RecipeDecision, ...]:
         if isinstance(event, (ArtifactMade, ArtifactEvaluated)):
@@ -233,6 +231,11 @@ class ClassicRecipe(RecipeAlgorithm):
             if consumed:
                 self.stage.release_records(frozenset(consumed))
                 self.skipped -= consumed
+        job_decisions: list[RecipeDecision] = []
+        if isinstance(event, TrainingRequested):
+            job_decisions.append(self.request_job(event.request, control))
+        elif isinstance(event, JobSlotFree):
+            job_decisions.extend(self.automatic_job(event, control))
         decisions.extend(self.made_samples())
         sent = self.stage.requests.take_sent()
         if sent:
@@ -252,10 +255,7 @@ class ClassicRecipe(RecipeAlgorithm):
             if published:
                 decisions.append(StorePublishedTasks(published))
             decisions.extend(GenerateTasks(job.receipt, job_to_json(job)) for job in self.stage.take_generation_jobs())
-        if isinstance(event, TrainingRequested):
-            decisions.append(self.request_job(event.request, control))
-        elif isinstance(event, JobSlotFree):
-            decisions.extend(self.automatic_job(event, control))
+        decisions.extend(job_decisions)
         decisions.extend(LogMetrics(namespace, values) for namespace, values in self.jobs.take_metrics())
         return tuple(decisions)
 
@@ -396,7 +396,7 @@ class ClassicRecipe(RecipeAlgorithm):
             left_out.extend(batch_job.plan.left_out)
         kinds = {entry.kind for entry in entries}
         written = WrittenSamples(None, 0) if not plan_entries else WrittenSamples(kinds.pop(), len(plan_entries))
-        data = JobData(data_id, (), request=request, written_samples=written)
+        data = StoredJobData(data_id, (), request=request, written_samples=written)
         plan = JobPlan(tuple(plan_entries), tuple(left_out))
         return StartJob(plan, self.job_parameters(data, control), request.id)
 

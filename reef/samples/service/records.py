@@ -7,8 +7,8 @@ from collections.abc import Sequence
 from itertools import batched
 from urllib.parse import quote
 
-from reef.core.records_types import AgentRecord
 from reef.core.trajectory.index import RecordLink
+from reef.protocol.records import AgentRecord
 from reef.samples.context import RecordReader
 from reef.storage.scenario.data_service import DataServiceCredentials, read_json
 from reef.storage.scenario.record_items import used_records_named

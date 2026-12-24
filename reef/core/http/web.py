@@ -3,12 +3,19 @@ size, authenticates the same way, translates errors the same way, and answers ``
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 
 from aiohttp import web
+from aiohttp.typedefs import Handler
 
-from reef.core.http.auth import create_authentication_middleware
-from reef.core.http.errors import translate_errors
+from reef.core.http.auth import (
+    REGISTERED_ROUTES,
+    RequestAuthorizer,
+    add_signed_download,
+    create_authentication_middleware,
+)
+from reef.core.http.errors import log_refusal, translate_errors
+from reef.core.http.public import ROUTES
 
 #: The largest request body a service reads. aiohttp's default is 1 MiB, and a coding agent's first call carries
 #: its whole context: Claude Code with a dozen MCP servers and a few hundred skills sends several MiB, which the
@@ -16,22 +23,56 @@ from reef.core.http.errors import translate_errors
 MAX_REQUEST_BYTES = 64 * 1024 * 1024
 
 
+def add_public_route(
+    app: web.Application, operation: str, handler: Handler, *, head: bool = True
+) -> web.AbstractRoute:
+    """Bind one declared operation and return its route. A GET also answers HEAD unless the service disables it. A
+    route that a download signature opens (``signed_download`` in its credentials) is added as a signed download
+    (``add_signed_download``), which also answers HEAD unless ``head`` is False."""
+    public_route = ROUTES[operation]
+    if "signed_download" in public_route.credentials:
+        registered = add_signed_download(app, public_route.path, handler, head=head)
+    elif public_route.method == "GET" and head:
+        registered = app.router.add_get(public_route.path, handler)
+    else:
+        registered = app.router.add_route(public_route.method, public_route.path, handler)
+    if registered.resource is not None:
+        methods = app.setdefault(REGISTERED_ROUTES, {}).setdefault(registered.resource, {})
+        methods[public_route.method] = public_route
+        if public_route.method == "GET" and head:
+            methods["HEAD"] = public_route
+    return registered
+
+
 def service_application(
-    tokens: str | Iterable[str] | None, *, evaluation_tokens: str | Iterable[str] | None = None
+    tokens: str | Iterable[str] | None = None,
+    *,
+    evaluation_tokens: str | Iterable[str] | None = None,
+    health_check: Callable[[], dict[str, object]] | None = None,
+    authorizer: RequestAuthorizer | None = None,
 ) -> web.Application:
-    """An app behind the service ``tokens`` (and ``evaluation_tokens`` on the evaluation routes) that reads bodies of
-    up to ``MAX_REQUEST_BYTES``, translates Reef's errors to HTTP statuses, and answers ``/healthz``, which needs no
-    token."""
+    """An app behind ``authorizer``, or behind the service ``tokens`` (and ``evaluation_tokens`` on the evaluation
+    routes) when ``authorizer`` is None. It reads bodies of up to ``MAX_REQUEST_BYTES``, translates Reef's errors to
+    HTTP statuses, logs the request ID of each refusal, and answers ``/healthz``, which needs no credential. When
+    ``health_check`` returns ``{"ok": False, ...}``, ``/healthz`` answers HTTP 503."""
     app = web.Application(
-        middlewares=[create_authentication_middleware(tokens, evaluation_tokens=evaluation_tokens), translate_errors],
+        middlewares=[
+            create_authentication_middleware(tokens, evaluation_tokens=evaluation_tokens, authorizer=authorizer),
+            translate_errors,
+        ],
         client_max_size=MAX_REQUEST_BYTES,
     )
+    app.on_response_prepare.append(log_refusal)
 
     async def health(request: web.Request) -> web.Response:
-        return web.json_response({"ok": True})
+        if health_check is None:
+            return web.json_response({"ok": True})
+        body = health_check()
+        status = 200 if body.get("ok", True) else 503
+        return web.json_response(body, status=status)
 
-    app.router.add_get("/healthz", health)
+    add_public_route(app, "service.get_health", health)
     return app
 
 
-__all__ = ["MAX_REQUEST_BYTES", "service_application"]
+__all__ = ["MAX_REQUEST_BYTES", "add_public_route", "service_application"]

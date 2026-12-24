@@ -19,7 +19,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 
-from reef.core.tasks import HarborTask
+from reef.core.tasks.harbor import HarborTask
 from reef.samples.generated_tasks.generator import FailedTask, RolledOutTask, check_rewards
 from reef.storage.data.tasks import TaskStore, TaskStoreReads
 

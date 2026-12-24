@@ -2,7 +2,7 @@
 
 Selected with ``execution.rollout: tests.support.stub_engine:StubEngineExecutor`` under
 ``inference.backend: sglang``. The inference component then runs its real receiver and Reef's
-``SGLangInferenceService``, ``SGLangControl`` and ``SGLangInferenceBackend``. Only the serving executor differs,
+``SGLangInferenceService``, ``EngineControl`` and ``EngineInferenceBackend``. Only the serving executor differs,
 so no native engine starts. The stand-in checks the size of the deployment's reservation, loads Reef's adapter
 files, and answers ``POST /generate`` with the identity of the weights that the request selects. A test can thus
 check which weights a served model name reaches.

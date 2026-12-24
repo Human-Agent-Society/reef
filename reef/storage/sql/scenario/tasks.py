@@ -17,7 +17,7 @@ from sqlalchemy import BigInteger, Boolean, Column, ForeignKey, MetaData, String
 from sqlalchemy.engine import Connection, RowMapping
 from sqlalchemy.sql.elements import ColumnElement
 
-from reef.core.job_data import TaskFiles
+from reef.protocol.samples import TaskFiles
 from reef.storage.data.tasks import (
     SPLIT_NAMES,
     GenerationState,
@@ -29,6 +29,7 @@ from reef.storage.data.tasks import (
     TaskStorage,
     TaskStore,
     TaskStoreError,
+    check_task_store_name,
 )
 from reef.storage.sql.scenario.database import SQLScenarioDatabase
 
@@ -112,6 +113,7 @@ class SQLTaskStorage(TaskStorage):
         self.scenario = scenario
 
     def open(self, name: str) -> SQLTaskStore:
+        check_task_store_name(name)
         return SQLTaskStore(self, name)
 
 
@@ -236,11 +238,30 @@ class SQLTaskStore(TaskStore):
 
     def generations(self) -> tuple[GenerationState, ...]:
         generations = self.tables.generations
+        candidates = self.tables.candidates
         with self.database._transaction(write=False) as connection:
-            numbers = connection.execute(
-                select(generations.c.generation).where(self.matching(generations)).order_by(generations.c.generation)
-            ).scalars()
-            return tuple(self.require_generation(connection, number) for number in numbers.all())
+            gen_rows = (
+                connection.execute(
+                    select(generations).where(self.matching(generations)).order_by(generations.c.generation)
+                )
+                .mappings()
+                .all()
+            )
+            if not gen_rows:
+                return ()
+            candidate_rows = (
+                connection.execute(
+                    select(candidates)
+                    .where(self.matching(candidates))
+                    .order_by(candidates.c.generation, candidates.c.candidate_index)
+                )
+                .mappings()
+                .all()
+            )
+        by_generation: dict[int, list[RowMapping]] = {}
+        for row in candidate_rows:
+            by_generation.setdefault(int(row["generation"]), []).append(row)
+        return tuple(generation_state(row, by_generation.get(int(row["generation"]), ())) for row in gen_rows)
 
     def tasks(self, *, split: SplitName | None = None) -> tuple[StoredTask, ...]:
         with self.database._transaction(write=False) as connection:

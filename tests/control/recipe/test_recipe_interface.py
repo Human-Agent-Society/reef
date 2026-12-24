@@ -10,18 +10,11 @@ import pytest
 from tests.support.trajectories import recorded_trajectory
 
 from reef.control.recipe.activation import ScenarioActivation
-from reef.control.recipe.interface import (
+from reef.control.recipe.interface.algorithm import RecipeFacts, RecipeProgress, SampleSummary
+from reef.control.recipe.interface.decisions import (
     Activate,
-    ArtifactEvaluated,
-    ArtifactMade,
-    CallFinished,
     CallModel,
-    CommandGiven,
     GenerateTasks,
-    JobEnded,
-    JobPlan,
-    JobPlanEntry,
-    JobSlotFree,
     KeepInactive,
     LogMetrics,
     MakeNamedSample,
@@ -29,42 +22,49 @@ from reef.control.recipe.interface import (
     MarkStale,
     ProcessTrajectories,
     PutState,
-    RecipeFacts,
-    RecipeProgress,
-    RecordArrived,
-    RecordsConsumed,
     RequestSamples,
     RequestTraining,
-    SamplePatch,
-    SampleServiceStarted,
     SampleSet,
-    SamplesMade,
-    SampleSummary,
     SaveTaskResults,
-    ServedChanged,
     SkipRecords,
     StartEvaluation,
     StartJob,
     StorePublishedTasks,
-    TimePassed,
-    TrainingModeChanged,
-    TrainingRequested,
     WithdrawSamples,
     WriteTaskDocuments,
     decision_from_json,
+)
+from reef.control.recipe.interface.events import (
+    ArtifactEvaluated,
+    ArtifactMade,
+    CallFinished,
+    CommandGiven,
+    JobEnded,
+    JobSlotFree,
+    RecordArrived,
+    RecordsConsumed,
+    SampleServiceStarted,
+    SamplesMade,
+    ServedChanged,
+    TimePassed,
+    TrainingModeChanged,
+    TrainingRequested,
     event_from_json,
 )
+from reef.control.recipe.interface.plan import JobPlan, JobPlanEntry, SamplePatch
+from reef.control.recipe.rounds.training import round_request_id
 from reef.core.activation import MadeArtifact
-from reef.core.evaluation import PolicyEvaluation, PolicyHarness, PolicyModel, RolloutScore, RolloutScores
-from reef.core.job_data import JobOutcome
-from reef.core.records_types import AgentRecord, RequestType
+from reef.core.evaluation.policy import PolicyEvaluation, PolicyHarness, PolicyModel
 from reef.core.training_request import TrainingRequest
 from reef.core.trajectory.index import RecordLink
+from reef.core.work.samples import MadeSet, SetToMake
 from reef.evaluation.activation import AlwaysActivate, EvaluatedActivation, NeverActivate
+from reef.protocol.evaluation.scores import RolloutScore, RolloutScores
+from reef.protocol.records import AgentRecord, RequestType
+from reef.protocol.training.job_data import JobOutcome
 from reef.samples.generated_tasks.results import TaskRolloutResult
-from reef.samples.generated_tasks.samples import GenerationSettings
+from reef.samples.generated_tasks.settings import GenerationSettings
 from reef.samples.generated_tasks.training import TaskToStore
-from reef.samples.service.making import MadeSet, SetToMake
 from reef.samples.staleness import ServedArtifacts
 from reef.storage.data.tasks import StoredTask
 
@@ -106,6 +106,9 @@ EVENTS = [
     ArtifactMade("artifact-2", MadeArtifact("harness", frozenset({"skill"}))),
     ArtifactEvaluated("artifact-2", EVALUATION),
     ArtifactEvaluated("artifact-3", EVALUATION, 0.5),
+    ArtifactMade("artifact-4", MadeArtifact("weights"), "request-1"),
+    ArtifactEvaluated("artifact-4", EVALUATION, 0.5, "request-1"),
+    ArtifactEvaluated("artifact-5", EVALUATION, 0.5, source_uri="s3://bucket/tree"),
     TrainingRequested(TrainingRequest("make it shorter", "session-1", "artifact-1", id="request-1")),
     RecordsConsumed(("report-3", "call-4")),
     JobSlotFree("scenario:data:3", 8),
@@ -237,9 +240,9 @@ FACTS = RecipeFacts(
     max_job_samples=None,
     builds_job_data_in_batches=False,
     model_call_concurrency=0,
-    samples_class="reef.samples:Samples",
+    samples_class="reef.plugins.samples:Samples",
     generation=None,
-    jobs_class="reef.train.jobs:NoJobData",
+    jobs_class="reef.plugins.samples:NoJobData",
     task_jobs_only=False,
 )
 
@@ -330,6 +333,12 @@ def test_the_scenario_activation_answers_each_artifact_event_as_its_rule_decides
     event = ArtifactEvaluated("a1", EVALUATION, 0.7)
     assert ScenarioActivation(EvaluatedActivation(0.6, 0.5)).handle(event) == Activate("a1")
     assert ScenarioActivation(EvaluatedActivation(0.6, 0.75)).handle(event) == KeepInactive("a1")
+    # The rule has no say in what a recipe round trained; it decides on the artifact of any other request.
+    for request_id, decision in ((round_request_id("0" * 32, "job"), KeepInactive), ("request-1", Activate)):
+        assert ScenarioActivation(AlwaysActivate()).handle(replace(made, request_id=request_id)) == decision(
+            "s:commit:3"
+        )
+        assert evaluated.handle(replace(event, request_id=request_id)) == decision("a1")
     with pytest.raises(ValueError, match="mean_score is a finite number or None"):
         ArtifactEvaluated("a1", EVALUATION, float("nan"))
 

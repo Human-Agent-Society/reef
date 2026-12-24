@@ -10,33 +10,142 @@ inspected instead of replayed.
 
 from __future__ import annotations
 
-import asyncio
+import atexit
 import dataclasses
 import hashlib
+import http.client
+import io
 import json
 import math
 import os
-import tempfile
+import socket
+import threading
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-
-from aiohttp import (
-    ClientError,
-    ClientHandlerType,
-    ClientRequest,
-    ClientResponse,
-    ClientSession,
-    ClientTimeout,
-    DummyCookieJar,
-)
+from typing import Any
 
 from reef.core.errors import InternalError
-from reef.storage.durable_files import fsync_dir, write_json
+from reef.storage.durable_files import write_json, write_text
 
 #: At most this many bytes of one management reply are read and decoded; any remainder is not read.
 MANAGEMENT_REPLY_LIMIT_BYTES = 16 * 1024 * 1024
+#: Maximum idle keep-alive connections cached per loopback management port.
+MAX_IDLE_MANAGEMENT_CONNECTIONS = 4
+
+
+class DeadlineRawIO(io.RawIOBase):
+    """Socket reader that bounds every read to one monotonic wall-clock deadline.
+
+    Values: ``owner`` is the ``DeadlineSocket`` whose socket it reads, until its deadline, a ``time.monotonic``
+    timestamp in seconds.
+    Purpose: ``DeadlineSocket.makefile`` wraps the socket in this reader so ``http.client`` enforces one deadline
+    across status line, headers, and body reads without creating an asyncio event loop. Its ``close`` releases
+    the owner's socket, as the reader of ``socket.makefile`` does.
+    """
+
+    def __init__(self, owner: DeadlineSocket) -> None:
+        self.owner = owner
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer: Any) -> int:
+        remaining = self.owner.deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("router management deadline passed")
+        self.owner.sock.settimeout(remaining)
+        return self.owner.sock.recv_into(buffer)
+
+    def close(self) -> None:
+        if not self.closed:
+            super().close()
+            self.owner.release_reader()
+
+
+class DeadlineSocket:
+    """Thin socket wrapper returning deadline-bounded readers for ``http.client``.
+
+    Values: ``sock`` is the underlying connected TCP socket and ``deadline`` is a ``time.monotonic`` timestamp.
+    ``readers`` counts the open readers of ``makefile``, and ``closing`` is true once ``close`` was called. As with
+    ``socket.makefile``, the socket closes when both hold: ``http.client`` closes a connection whose reply ends it
+    after the headers, and its reader still reads the body.
+    Purpose: ``DeadlineHTTPConnection`` stores it as ``self.sock`` so ``http.client.HTTPResponse`` reads through
+    ``DeadlineRawIO``.
+    """
+
+    def __init__(self, sock: socket.socket, deadline: float) -> None:
+        self.sock = sock
+        self.deadline = deadline
+        self.readers = 0
+        self.closing = False
+
+    def makefile(self, mode: str = "rb", buffering: int = -1) -> io.BufferedReader:
+        self.readers += 1
+        return io.BufferedReader(DeadlineRawIO(self))
+
+    def release_reader(self) -> None:
+        self.readers -= 1
+        if self.closing and self.readers == 0:
+            self.sock.close()
+
+    def sendall(self, data: bytes) -> None:
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("router management deadline passed")
+        self.sock.settimeout(remaining)
+        self.sock.sendall(data)
+
+    def settimeout(self, value: float | None) -> None:
+        self.sock.settimeout(value)
+
+    def close(self) -> None:
+        self.closing = True
+        if self.readers == 0:
+            self.sock.close()
+
+
+class DeadlineHTTPConnection(http.client.HTTPConnection):
+    """HTTP/1.1 connection enforcing a single monotonic ``deadline`` across connect, send, and receive.
+
+    Values: ``host`` is ``127.0.0.1``, ``port`` is the router management port, and ``deadline`` is the
+    ``time.monotonic`` end timestamp of the current exchange.
+    Purpose: ``RouterManagementClient`` reuses pooled instances for safe reads and opens fresh instances for ``PUT``.
+    """
+
+    def __init__(self, port: int, deadline: float) -> None:
+        super().__init__("127.0.0.1", port, timeout=max(deadline - time.monotonic(), 0.001))
+        self.deadline = deadline
+
+    def set_deadline(self, deadline: float) -> None:
+        self.deadline = deadline
+        self.timeout = max(deadline - time.monotonic(), 0.001)
+        if self.sock is not None and isinstance(self.sock, DeadlineSocket):
+            self.sock.deadline = deadline
+
+    def connect(self) -> None:
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("router management deadline passed")
+        raw = socket.create_connection((self.host, self.port), timeout=remaining)
+        self.sock = DeadlineSocket(raw, self.deadline)
+
+
+MANAGEMENT_POOL_LOCK = threading.Lock()
+MANAGEMENT_CONNECTIONS: dict[int, list[DeadlineHTTPConnection]] = {}
+
+
+def close_management_connections() -> None:
+    """Close all idle pooled management connections at process exit."""
+    with MANAGEMENT_POOL_LOCK:
+        for bucket in MANAGEMENT_CONNECTIONS.values():
+            for connection in bucket:
+                connection.close()
+        MANAGEMENT_CONNECTIONS.clear()
+
+
+atexit.register(close_management_connections)
 
 
 class RouterPolicyError(InternalError):
@@ -76,18 +185,6 @@ class RouterRuntime:
             return value if isinstance(value, str) and value else None
 
         return cls(reported("activation_status"), reported("generated_runtime_hash"), reported("active_runtime_hash"))
-
-
-async def refuse_replay(request: ClientRequest, handler: ClientHandlerType) -> ClientResponse:
-    """aiohttp client middleware: turn a transport failure into ``RouterPolicyError`` before aiohttp retries.
-
-    aiohttp sends some requests again after a lost connection, a PUT included. A PUT that reached the router
-    may have been applied, so it must be inspected, never sent twice.
-    """
-    try:
-        return await handler(request)
-    except ClientError as exc:
-        raise RouterPolicyError(f"router management {request.method} failed") from exc
 
 
 @dataclass
@@ -149,9 +246,8 @@ class RouterManagementClient:
             headers["If-Match"] = if_match
         data = None if body is None else json.dumps(body).encode()
         try:
-            # A fresh event loop per exchange: the controller is synchronous, and nothing outlives the call.
-            status, raw, etag = asyncio.run(self.exchange(method, path, data, headers, end))
-        except (ClientError, TimeoutError) as exc:
+            status, raw, etag = self.exchange(method, path, data, headers, end)
+        except (http.client.HTTPException, OSError, TimeoutError) as exc:
             # A mutation may have been applied even though its reply was lost.
             raise RouterPolicyError(f"router management {method} failed") from exc
         try:
@@ -162,37 +258,76 @@ class RouterManagementClient:
             raise RouterPolicyError(f"router management {method} replied after its deadline")
         return status, decoded if isinstance(decoded, dict) else {}, etag
 
-    async def exchange(
+    def take_connection(self, end: float, *, allow_reuse: bool) -> tuple[DeadlineHTTPConnection, bool]:
+        if allow_reuse:
+            with MANAGEMENT_POOL_LOCK:
+                bucket = MANAGEMENT_CONNECTIONS.get(self.port)
+                if bucket:
+                    connection = bucket.pop()
+                    connection.set_deadline(end)
+                    return connection, True
+        return DeadlineHTTPConnection(self.port, end), False
+
+    def return_connection(self, connection: DeadlineHTTPConnection) -> None:
+        with MANAGEMENT_POOL_LOCK:
+            bucket = MANAGEMENT_CONNECTIONS.setdefault(self.port, [])
+            if len(bucket) < MAX_IDLE_MANAGEMENT_CONNECTIONS:
+                bucket.append(connection)
+                return
+        connection.close()
+
+    def exchange(
         self, method: str, path: str, data: bytes | None, headers: dict[str, str], end: float
     ) -> tuple[int, bytes, str]:
-        """One request and at most ``MANAGEMENT_REPLY_LIMIT_BYTES`` of its reply, ending at ``end``.
+        """One synchronous HTTP exchange reading at most ``MANAGEMENT_REPLY_LIMIT_BYTES``, ending at ``end``.
 
-        ``end`` is a ``time.monotonic`` value. No request is sent once it has passed.
+        ``PUT`` requests always open a fresh connection and never retry, because a lost reply does not prove the
+        mutation was not applied. Reads and plans may retry once on a fresh connection when a pooled idle
+        connection closed before any reply arrived.
         """
-        async with ClientSession(
-            middlewares=(refuse_replay,), cookie_jar=DummyCookieJar(), trust_env=False, auto_decompress=False
-        ) as session:
+        allow_reuse = method != "PUT"
+        for attempt in range(2):
             # Measured just before the request, so time spent encoding it is not given back.
-            remaining_seconds = end - time.monotonic()
-            if remaining_seconds <= 0:
+            if end - time.monotonic() <= 0:
                 raise RouterPolicyError(f"router management {method} was not sent: its deadline has passed")
-            # aiohttp rounds a timeout of five seconds or more up to a whole second unless ``ceil_threshold`` is
-            # infinite.
-            timeout = ClientTimeout(total=remaining_seconds, ceil_threshold=math.inf)
-            async with session.request(
-                method,
-                f"http://127.0.0.1:{self.port}{path}",
-                data=data,
-                headers=headers,
-                allow_redirects=False,
-                timeout=timeout,
-            ) as response:
+            connection, reused = self.take_connection(end, allow_reuse=allow_reuse and attempt == 0)
+            reusable = False
+            response: http.client.HTTPResponse | None = None
+            try:
+                connection.request(method, path, body=data, headers=headers)
+                response = connection.getresponse()
                 raw = bytearray()
-                while len(raw) < MANAGEMENT_REPLY_LIMIT_BYTES and (
-                    chunk := await response.content.read(MANAGEMENT_REPLY_LIMIT_BYTES - len(raw))
-                ):
+                while len(raw) < MANAGEMENT_REPLY_LIMIT_BYTES:
+                    chunk = response.read(MANAGEMENT_REPLY_LIMIT_BYTES - len(raw))
+                    if not chunk:
+                        # ``read`` gives b"" at an early end of a Content-Length body too: that reply is lost.
+                        if response.length:
+                            raise http.client.IncompleteRead(bytes(raw), response.length)
+                        break
                     raw += chunk
-                return response.status, bytes(raw), response.headers.get("ETag", "")
+                etag = response.getheader("ETag") or ""
+                status = response.status
+                reusable = allow_reuse and not response.will_close and response.isclosed()
+                if len(raw) >= MANAGEMENT_REPLY_LIMIT_BYTES:
+                    reusable = False
+                return status, bytes(raw), etag
+            except http.client.RemoteDisconnected:
+                connection.close()
+                if reused and attempt == 0:
+                    continue
+                raise
+            except BaseException:
+                connection.close()
+                raise
+            finally:
+                if reusable:
+                    self.return_connection(connection)
+                else:
+                    # The response's reader holds the socket open until it closes too.
+                    if response is not None:
+                        response.close()
+                    connection.close()
+        raise RouterPolicyError(f"router management {method} failed")
 
     def config_etag(self, *, deadline: float | None = None) -> str:
         status, _, etag = self.call("GET", "/api/v1/config", deadline=deadline)
@@ -228,23 +363,6 @@ class RouterManagementClient:
 def document_etag(data: bytes) -> str:
     """The router's ETag for a configuration document: the quoted hex SHA-256 of its bytes."""
     return '"' + hashlib.sha256(data).hexdigest() + '"'
-
-
-def write_private_atomically(path: Path, text: str) -> None:
-    """Replace ``path`` with owner-only ``text``; the file and its directory entry are synced first."""
-    directory = path.parent
-    descriptor, temporary = tempfile.mkstemp(prefix=".policy-", dir=directory)
-    try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-            os.fchmod(stream.fileno(), 0o600)
-            stream.write(text)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, path)
-    except BaseException:
-        Path(temporary).unlink(missing_ok=True)
-        raise
-    fsync_dir(directory)
 
 
 @dataclass(frozen=True)
@@ -367,19 +485,38 @@ class PolicyStateStore:
 
     def __init__(self, path: Path) -> None:
         self.path = path
+        self.cache_lock = threading.Lock()
+        self.cached_stamp: tuple[int, int, int] | None = None
+        self.cached_state: PolicyState | None = None
 
     def load(self) -> PolicyState:
-        if not self.path.exists():
+        try:
+            info = os.stat(self.path)
+        except FileNotFoundError:
+            with self.cache_lock:
+                self.cached_stamp = None
+                self.cached_state = None
             return PolicyState()
-        return PolicyState.from_json(json.loads(self.path.read_text(encoding="utf-8")))
+        stamp = (info.st_mtime_ns, info.st_size, info.st_ino)
+        with self.cache_lock:
+            if self.cached_stamp == stamp and self.cached_state is not None:
+                return self.cached_state
+        state = PolicyState.from_json(json.loads(self.path.read_text(encoding="utf-8")))
+        with self.cache_lock:
+            self.cached_stamp = stamp
+            self.cached_state = state
+        return state
 
     def write(self, state: PolicyState) -> None:
         write_json(self.path, state.to_json())
+        with self.cache_lock:
+            self.cached_stamp = None
+            self.cached_state = None
 
     def keep_source(self, manifest: Path, snapshot_version: str) -> Path:
         """Copy a committed Reef manifest where restarts can find it after its generation is gone."""
         directory = self.path.parent / "committed"
         directory.mkdir(mode=0o700, exist_ok=True)
         path = directory / (snapshot_version.removeprefix("sha256:") + ".yaml")
-        write_private_atomically(path, manifest.read_text(encoding="utf-8"))
+        write_text(path, manifest.read_text(encoding="utf-8"), mode=0o600)
         return path

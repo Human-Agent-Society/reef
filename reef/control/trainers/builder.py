@@ -19,12 +19,14 @@ from reef.control.trainers.job_loop import JobLoop
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.recipe_calls import RecipeCalls
 from reef.control.trainers.trainer import ComponentTrainer, Trainer
+from reef.control.trainers.training_slot import TrainingSlot
 from reef.core.components import RECORDS_COMPONENT
-from reef.core.job_data import SampleKind
-from reef.core.reports import Report
-from reef.observability import ExperimentLogger
+from reef.observability.base import ExperimentLogger
+from reef.protocol.reports import Report
+from reef.protocol.samples import SampleKind
 from reef.samples.generated_tasks.training import TASK_STORE_NAME
-from reef.samples.service import QueuedGenerations, QueuedSampleSets
+from reef.samples.service.generating import QueuedGenerations
+from reef.samples.service.making import QueuedSampleSets
 from reef.samples.service.records import ServiceRecordReader
 from reef.storage.coordination.work_queue import WorkQueue
 from reef.storage.data.store import DataStore
@@ -32,8 +34,8 @@ from reef.storage.data.tasks import ComponentTaskReads, ComponentTaskStorage, Ta
 from reef.storage.scenario.data_service import DataServiceReads
 from reef.storage.scenario.records import RecordStore
 from reef.storage.scenario.samples import SampleListing, SampleStore, TrainerSamples
-from reef.train.backend import CommittedArtifacts, ComponentArtifacts
 from reef.train.component import ScenarioRoot, TrainingComponent, component_root
+from reef.train.harness_backend.job_values import CommittedArtifacts, ComponentArtifacts
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -108,12 +110,14 @@ def build_trainer(
     root: ScenarioRoot | None = None,
     model: str | None = None,
     admitted_report_type: type[Report] | None = None,
+    training_slot: TrainingSlot | None = None,
 ) -> Trainer:
     """Build the trainer of ``spec`` for the scenario ``scenario``.
 
     With ``spec.job_component``, the trainer submits jobs through a ``JobLoop`` on it, whose scenario component is
     the component of ``artifacts``, and a trainer with no ``algorithm_state`` starts from ``root``. Without it, the
-    trainer only reads records. Each job carries ``model``, the model that the scenario names, or None. ``admitted_report_type`` is the
+    trainer only reads records. Each job carries ``model``, the model that the scenario names, or None, and each
+    submission binds ``training_slot``, the process's training, to the scenario when it is given. ``admitted_report_type`` is the
     contract that the scenario's ingress admits, when several trainers share it (``Trainer.build``). ``records``, ``task_storage``, ``task_reads`` and ``samples`` belong to the
     scenario's storage session (``Trainer.build``).
 
@@ -129,11 +133,18 @@ def build_trainer(
             scenario_component=None if artifacts is None else artifacts.component,
             scenario_model=model,
             data_store=spec.data_store,
+            training_slot=training_slot,
         )
     return Trainer.build(
         scenario,
         records,
-        pipeline_factory=partial(TrainingPipeline.of, spec.stages, host=spec.recipe_host, data_service=data_service),
+        pipeline_factory=partial(
+            TrainingPipeline.of,
+            spec.stages,
+            host=spec.recipe_host,
+            data_service=data_service,
+            recipe_calls=spec.recipe_calls,
+        ),
         job_loop=job_loop,
         root=root,
         job_parameters=spec.job_parameters,
@@ -180,6 +191,7 @@ def build_trainers(
     samples: SampleStore | None = None,
     root: ScenarioRoot | None = None,
     model: str | None = None,
+    training_slot: TrainingSlot | None = None,
 ) -> tuple[ComponentTrainer, ...]:
     """Build every trainer of the scenario ``scenario`` with ``build_trainer``, each bound to the component that
     it evolves.
@@ -201,7 +213,8 @@ def build_trainers(
     None), ``sample_listing`` lists its samples for the stages (``samples`` when None), ``data_service`` is where the
     stages read records again (``ServiceRecordReader``; the trainer's stores when None), and ``samples`` is the samples that it trains on. ``artifacts`` reads the
     scenario's committed snapshots, and ``root`` is its root snapshot, where a new trainer starts. ``model`` is the
-    model that the scenario names, or None; each trainer's jobs carry it (``TrainingJob.model``). The scenario runs
+    model that the scenario names, or None; each trainer's jobs carry it (``TrainingJob.model``). Each submission binds
+    ``training_slot`` to the scenario when it is given (``JobLoop``). The scenario runs
     the trainers as separate workers that take turns, one step at a time.
 
     Raise ``ValueError`` when one ``TrainerSpec`` is given for a scenario that serves several components.
@@ -226,6 +239,7 @@ def build_trainers(
                 samples=None if samples is None else samples.for_trainer(component),
                 root=None if root is None else component_root(root, component),
                 model=model,
+                training_slot=training_slot,
                 # Ingress admits what any component accepts; each trainer then releases the reports shaped for
                 # another.
                 admitted_report_type=specs.report_type,
@@ -252,6 +266,7 @@ def build_trainers(
             else component_root(root, component)
         ),
         model=model,
+        training_slot=training_slot,
     )
     send_samples(specs, trainer, scenario, component, "")
     return (ComponentTrainer(component, trainer),)
@@ -259,8 +274,7 @@ def build_trainers(
 
 def send_samples(spec: TrainerSpec, trainer: Trainer, scenario: str, component: str, trainer_key: str) -> None:
     """Have the stage of ``trainer``, the trainer ``trainer_key`` of ``component`` in ``scenario``, send its work to
-    the samples service through ``spec.sample_queue``. Without a queue, the stage does all of it itself. The pipeline
-    also gets ``spec.recipe_calls``, where it keeps the calls that control makes for the recipe.
+    the samples service through ``spec.sample_queue``. Without a queue, the stage does all of it itself.
 
     - Its record sets (``TrainingPipeline.use_sample_queue``): the recipe asks for their samples, and the pipeline
       queues them (``QueuedSampleSets``). In a process that runs the samples service, only when its class calls a
@@ -269,12 +283,10 @@ def send_samples(spec: TrainerSpec, trainer: Trainer, scenario: str, component: 
       always: the recipe asks for them, and the pipeline queues them, so the stage owns no thread and no queue.
     """
     pipeline = trainer.pipeline
-    if spec.recipe_calls is not None:
-        pipeline.use_recipe_calls(spec.recipe_calls)
     queue = spec.sample_queue
     if queue is None:
         return
-    samples_config = spec.stages.with_max_artifact_lag(spec.stages.max_artifact_lag).samples.config
+    samples_config = spec.stages.samples.config
     if not spec.samples_in_process or pipeline.facts.model_call_concurrency > 0:
         pipeline.use_sample_queue(
             QueuedSampleSets(

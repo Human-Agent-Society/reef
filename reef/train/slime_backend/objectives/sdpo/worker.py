@@ -5,7 +5,7 @@ when it starts. Before a worker trains the samples of a job, which is one comple
 ``sdpo_actor_pre_train`` once, with those samples. It then calls ``sdpo_loss`` for each micro-batch, with the
 logits of the training forward pass.
 
-A sample holds two token sequences. Control gives their requests (``reef.train.jobs.grid``), and the training
+A sample holds two token sequences. Control gives their requests (``recipes/sdpo``), and the training
 service renders them:
 
 - the student's sequence: the question, then the student's reply;
@@ -31,7 +31,7 @@ from typing import Any
 
 import torch
 
-from reef.train.slime_backend.objectives.distill import DistillAlgorithmSettings, settings_from_args
+from reef.train.slime_backend.objectives.distill.algorithm import DistillAlgorithmSettings, settings_from_args
 from reef.train.slime_backend.objectives.distill.objective import (
     batch_sample_weights,
     distill_actor_pre_train,
@@ -40,7 +40,7 @@ from reef.train.slime_backend.objectives.distill.objective import (
     loss_metrics,
     student_response_rows,
     sum_of_weighted_sample_means,
-    top_k_divergences,
+    top_k_divergences_with_stats,
     truncated_importance_weights,
 )
 from reef.train.slime_backend.objectives.distill.teacher import compute_teacher_rows, process_teacher_weights
@@ -118,7 +118,7 @@ def sdpo_loss(
     #    is its probabilities at the K ids, plus one bucket that holds the probability of all other ids. The
     #    ``divergence`` setting names the divergence: ``jsd``, SDPO's default, is the generalized Jensen-Shannon
     #    divergence, in which ``jsd_beta`` is the teacher's weight in the mixture.
-    divergences = top_k_divergences(settings, batch, student_rows)
+    divergences, sampled_log_probs, _ = top_k_divergences_with_stats(settings, batch, student_rows)
 
     # 3. The first ``skip_response_tokens`` tokens of each reply are left out of the loss. SDPO trains every
     #    token by default.
@@ -127,7 +127,7 @@ def sdpo_loss(
     )
 
     # 4. The weight of each sample, from its row: 1 when its teacher read a demonstration or feedback, else 0
-    #    (``reef.train.jobs.grid``). A sample of weight 0 adds nothing to the loss, and still counts in the batch size
+    #    (``recipes/sdpo``). A sample of weight 0 adds nothing to the loss, and still counts in the batch size
     #    that Slime divides by.
     sample_weights = batch_sample_weights(batch)
 
@@ -143,6 +143,7 @@ def sdpo_loss(
         sum_of_sample_mean,
         cap=settings.importance_sampling_cap,
         level=settings.importance_sampling_level,
+        student_log_probs=sampled_log_probs,
     )
 
     # 6. The loss: for each sample, its weight times the mean over its tokens of the importance weight times

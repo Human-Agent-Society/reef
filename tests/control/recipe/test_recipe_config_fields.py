@@ -17,21 +17,19 @@ from tests.support.staged_recipe import StagedRecipe
 from tests.support.threshold_pipeline import ThresholdJobData, ThresholdSamples
 from tests.support.trainers import recipe_trainer
 
-from reef.config.layout import translate_override_key
 from reef.config.training import training_recipe_config
-from reef.control.recipe import RecipeConfigError, config_field
 from reef.control.recipe.base import WeightTrainingRecipe
 from reef.control.recipe.config import stage_config_in_pipeline
-from reef.control.recipe.config_fields import resolve_config_field_values
+from reef.control.recipe.config_fields import config_field, resolve_config_field_values
+from reef.control.recipe.errors import RecipeConfigError
 from reef.control.recipe.loading import load_recipe
 from reef.control.recipe.stages import PipelineSettings, PipelineSpec, pipeline_section
-from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core.config import config_arguments
 from reef.core.plugins import PluginConfigError
 from reef.evaluation.activation import AlwaysActivate
-from reef.samples import NoSamples
+from reef.samples.base import NoSamples
 from reef.samples.context import PipelineContext
-from reef.train.jobs import NoJobData
+from reef.train.jobs.base import NoJobData
 from reef.train.jobs.traces import TraceJobData, TraceJobDataSettings
 from reef.train.slime_backend.objectives.tttd.algorithm import TttdAlgorithm
 from reef.train.tinker_backend.objectives.tttd import TttdTinkerAlgorithm
@@ -106,8 +104,6 @@ def test_float_config_field_parses_negative_infinity_from_yaml_and_env() -> None
     # environment fallback arrives as the string "-inf" — both must reach the
     # recipe as float("-inf") rather than needing a sentinel.
     yaml_value = yaml.safe_load("temperature: -.inf")
-    assert yaml_value == {"temperature": float("-inf")}
-
     assert resolve_config_field_values(ConfiguredRecipe, yaml_value, {})["temperature"] == float("-inf")
     environ = {"REEF_CONFIGURED_TEMPERATURE": "-inf"}
     assert resolve_config_field_values(ConfiguredRecipe, {}, environ)["temperature"] == float("-inf")
@@ -145,13 +141,13 @@ def test_service_config_rejects_settings_no_config_field_consumes() -> None:
         training_recipe_config(ConfiguredRecipe, {"group_size": 2, "batch_size": 1}, model_path="/models/demo")
 
     message = str(excinfo.value)
-    assert "ConfiguredRecipe does not consume reef.group_size" in message
+    assert "ConfiguredRecipe does not consume recipe.config.group-size" in message
     # The error lists what the recipe does consume.
     for known in (
-        "reef.batch_size",
-        "reef.temperature",
-        "reef.strict",
-        "reef.label",
+        "recipe.config.batch-size",
+        "recipe.config.temperature",
+        "recipe.config.strict",
+        "recipe.config.label",
     ):
         assert known in message
 
@@ -177,8 +173,8 @@ def test_data_section_rejects_keys_no_config_field_consumes() -> None:
 @pytest.mark.parametrize(
     ("settings", "match"),
     [
-        ({"batch_size": "eight"}, r"reef\.batch_size must be a valid int"),
-        ({"batch_size": 2.5}, r"reef\.batch_size must be a valid int"),
+        ({"batch_size": "eight"}, r"reef\.batch-size must be a valid int"),
+        ({"batch_size": 2.5}, r"reef\.batch-size must be a valid int"),
         ({"temperature": "warm"}, r"reef\.temperature must be a valid float"),
         ({"strict": "maybe"}, r"reef\.strict must be a valid bool"),
         ({"label": 3}, r"reef\.label must be a string"),
@@ -205,18 +201,6 @@ def test_the_recipe_config_refuses_max_staleness() -> None:
 
 
 @pytest.mark.unit
-def test_a_stage_setting_in_the_recipe_config_is_refused_with_its_pipeline_key() -> None:
-    from reef.samples.context import PipelineContext
-
-    with pytest.raises(RecipeConfigError, match="does not consume"):
-        load_recipe(WeightTrainingRecipe, {"data": {"batch_size": 4}}, {})
-    # The stage's own range check fails when the pipeline builds.
-    recipe = load_recipe(WeightTrainingRecipe, {"pipeline": {"jobs": {"config": {"buffer_size": -1}}}}, {})
-    with pytest.raises(PluginConfigError, match="buffer_size must be None or a positive int"):
-        TrainingPipeline.of(recipe.stages(), PipelineContext("math"))
-
-
-@pytest.mark.unit
 def test_config_field_annotations_outside_the_supported_scalars_fail_at_declaration() -> None:
     @dataclass(frozen=True)
     class BadRecipe(WeightTrainingRecipe):
@@ -235,14 +219,15 @@ def test_default_build_uses_declared_stages_and_their_pipeline_config() -> None:
     recipe = StagedRecipe(pipeline_stages=stages)
     trainer = recipe_trainer(recipe, live_objects(), "scenario", memory_records("scenario"), root=STUB_ROOT)
 
-    assert isinstance(trainer.pipeline.samples, ThresholdSamples)
-    assert isinstance(trainer.pipeline.jobs, ThresholdJobData)
+    classic = trainer.pipeline.classic_recipe
+    assert isinstance(classic.samples, ThresholdSamples)
+    assert isinstance(classic.jobs, ThresholdJobData)
     assert trainer.job_loop is not None
     # With no activation section, every artifact that training makes serves.
     assert isinstance(recipe.activation_rule(), AlwaysActivate)
     assert trainer.pipeline.context.job_parameters["trajectory"]["objective"] == "sft"
     # The job size and the buffer size come from the stage config.
-    assert (trainer.job_samples, trainer.pipeline.buffer_size) == (2, 8)
+    assert (trainer.job_samples, trainer.pipeline.facts.buffer_size) == (2, 8)
 
 
 @pytest.mark.unit
@@ -256,8 +241,6 @@ def test_the_pipeline_section_names_its_stages_samples_and_jobs_and_refuses_thei
         pipeline_section({"record2sample": {}, "sample2job": {}})
     resolved = stage_config_in_pipeline({"recipe": {"jobs": {"job-samples": 4}}, "pipeline": {"samples": {}}})
     assert resolved["pipeline"] == {"samples": {}, "jobs": {"config": {"job-samples": 4}}}
-    assert translate_override_key("pipeline.sample2job.config.job_samples") == "pipeline.sample2job.config.job_samples"
-    assert translate_override_key("pipeline.samples.config.window") == "pipeline.samples.config.window"
 
 
 @pytest.mark.unit
@@ -336,7 +319,7 @@ def test_a_recipe_without_algorithm_options_keeps_its_job_parameters_and_job_ids
     from tests.support.runtime_stubs import StubTrainingComponent
 
     from reef.control.trainers.job_loop import JobLoop, JobLoopState
-    from reef.core.job_data import JobData
+    from reef.protocol.training.job_data import JobData
 
     recipe = load_recipe(SftRecipe, {"data": {}}, {})
     assert recipe.algorithm_options == {}

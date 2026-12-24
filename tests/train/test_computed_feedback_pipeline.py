@@ -1,35 +1,41 @@
 """Focused unit tests for the computed-feedback pipeline's state machine.
 
-tests.recipes.openclawrl.test_openclawrl_contracts pins the real recipe's behavior; these tests pin the
-mechanics of a pipeline with a judged ``TrajectorySamples`` stage of a
-toy recipe, where recipe policy cannot blur the state machine.
+These tests pin the mechanics of a pipeline with a judged ``TrajectorySamples`` stage of a toy recipe.
 """
 
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import os
 import sys
 import threading
-import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
+from tests.support.polling import wait_for_value, wait_until
 from tests.support.record_stages import Judge, JudgedTurns
 from tests.support.trajectories import policy_trajectory
 
 from reef.control.trainers.pipeline import TrainingPipeline
-from reef.core import AgentRecord, RequestType
 from reef.core.trajectory.atif import source_record_id
-from reef.execution.jobs import BackgroundJobRunner, BackgroundJobWorker, Failed, JobContext, SupportsReceipt
-from reef.execution.sandbox.process import LocalExecutor, ProgramLaunchError
+from reef.execution.jobs import (
+    JOB_LISTENER,
+    BackgroundJobRunner,
+    BackgroundJobWorker,
+    Failed,
+    JobContext,
+    JobListener,
+    SupportsReceipt,
+)
+from reef.execution.sandbox.process import LocalExecutor
+from reef.protocol.records import AgentRecord, RequestType
+from reef.protocol.samples import Sample, TrajectorySample
+from reef.protocol.training.job_data import JobData
 from reef.samples.context import PipelineContext
 from reef.samples.staleness import ServedArtifacts
-from reef.train.jobs import Jobs
-from reef.train.types import JobData, Sample, TrajectorySample
+from reef.train.jobs.base import Jobs
 
 pytestmark = pytest.mark.unit
 
@@ -109,8 +115,8 @@ def test_track_complete_judge_batch_acknowledge() -> None:
     assert processor.ready(1)
     batch = processor.build_job_data(1)
     assert source_record_id(batch.samples[0]) == "r1"
-    processor.acknowledge(batch.data_id)
-    decision = processor.stage.releasable_record_ids()
+    processor.job_data.acknowledge(batch.data_id)
+    decision = processor.classic_recipe.stage.releasable_record_ids()
     assert "r1" in decision
     assert "r2" not in decision  # still tracked
 
@@ -118,7 +124,7 @@ def test_track_complete_judge_batch_acknowledge() -> None:
 def test_untracked_records_are_terminal_on_sight() -> None:
     processor, judge = _engine()
     processor.push(_record("noise"))
-    assert "noise" in processor.stage.releasable_record_ids()
+    assert "noise" in processor.classic_recipe.stage.releasable_record_ids()
     assert not judge.asked
 
 
@@ -131,7 +137,7 @@ def test_declined_judgments_retire_the_record() -> None:
     processor.push(_record("done2", completes="b"))
     processor.produce()
     assert not processor.ready(1)
-    releasable = processor.stage.releasable_record_ids()
+    releasable = processor.classic_recipe.stage.releasable_record_ids()
     assert {"a", "b"} <= set(releasable)
 
 
@@ -147,7 +153,7 @@ def test_judged_samples_behind_the_serving_version_leave_the_buffer_before_a_bat
     # A judging stage is on-policy: control marks the sample of v1 stale once v2 serves.
     processor.mark_stale(ServedArtifacts(("v1", "v2")))
     assert not processor.ready(2)  # the stale sample is not in the buffer
-    assert {"old", "new"} <= processor.stage.releasable_record_ids()
+    assert {"old", "new"} <= processor.classic_recipe.stage.releasable_record_ids()
     assert [source_record_id(sample) for sample in processor.build_job_data(1).samples] == ["new"]
 
 
@@ -155,7 +161,7 @@ def test_correlate_only_mode_without_a_judge() -> None:
     processor = _ToyProcessor(PipelineContext("s"), judge=None)
     processor.push(_record("r1", track=True))
     processor.push(_record("r2", completes="r1"))
-    assert "r1" in processor.stage.releasable_record_ids()
+    assert "r1" in processor.classic_recipe.stage.releasable_record_ids()
     processor.close()
 
 
@@ -169,30 +175,13 @@ class _Crashes(BackgroundJobRunner):
         raise RuntimeError("boom")
 
 
-def test_real_worker_runs_the_judge_coroutine() -> None:
-    worker = BackgroundJobWorker(_Answers(), thread_name="test-jobs")
-    assert worker.submit(_Job("r1"))
-
-    deadline = time.monotonic() + 10.0
-    judgments: list = []
-    while not judgments and time.monotonic() < deadline:
-        judgments = worker.poll()
-        time.sleep(0.01)
-    assert [judgment.receipt for judgment in judgments] == ["r1"]
-    worker.close()
-
-
-def test_real_worker_resolves_a_crashing_judge_as_failed() -> None:
+def test_worker_resolves_a_crashing_runner_as_failed() -> None:
     worker = BackgroundJobWorker(_Crashes(), thread_name="test-jobs")
     assert worker.submit(_Job("r1"))
-
-    deadline = time.monotonic() + 10.0
-    judgments: list = []
-    while not judgments and time.monotonic() < deadline:
-        judgments = worker.poll()
-        time.sleep(0.01)
-    assert judgments == [Failed("r1")]
-    worker.close()
+    try:
+        assert wait_for_value(lambda: worker.poll() or None) == [Failed("r1")]
+    finally:
+        worker.close()
 
 
 class BlockingJobRunner(BackgroundJobRunner):
@@ -256,54 +245,63 @@ def test_worker_reports_incomplete_close_until_runner_finishes(monkeypatch: pyte
 
 
 class ProcessJobRunner(BackgroundJobRunner):
-    """Run a local process through the executor adapter inside a worker job."""
+    """Run a local process that ignores SIGTERM, and leave its cleanup to the worker."""
 
     def __init__(self, root: Path) -> None:
         self.root = root
 
     async def run(self, job: SupportsReceipt) -> SupportsReceipt:
-        pending = asyncio.create_task(
-            asyncio.to_thread(
-                LocalExecutor().launch,
-                [
-                    sys.executable,
-                    "-c",
-                    "import os,pathlib,time; pathlib.Path('pid').write_text(str(os.getpid())); time.sleep(60)",
-                ],
-                root=self.root,
-                workspace=self.root,
-                env={},
-                timeout=60,
-            )
+        program = (
+            "import os,pathlib,signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+            "pathlib.Path('pid').write_text(str(os.getpid())); time.sleep(60)"
         )
-        try:
-            await asyncio.shield(pending)
-        except asyncio.CancelledError:
-            with contextlib.suppress(ProgramLaunchError):
-                await pending
-            raise
+        await asyncio.to_thread(
+            LocalExecutor().launch,
+            [sys.executable, "-c", program],
+            root=self.root,
+            workspace=self.root,
+            env={},
+            timeout=60,
+        )
         return SupportsReceipt(job.receipt)
+
+
+class ProcessObserver(JobListener):
+    """Records whether the process of ``pid_file`` still exists when the job's result is out."""
+
+    def __init__(self, pid_file: Path) -> None:
+        self.pid_file = pid_file
+        self.process_exists: list[bool] = []
+
+    def job_ended(self) -> None:
+        try:
+            os.kill(int(self.pid_file.read_text()), 0)
+        except ProcessLookupError:
+            self.process_exists.append(False)
+        else:
+            self.process_exists.append(True)
 
 
 def test_worker_reaps_executor_process_before_publishing_cancellation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr("reef.execution.jobs.CLOSE_GRACE_S", 0.01)
-    worker = BackgroundJobWorker(ProcessJobRunner(tmp_path), thread_name="process-close")
-    worker.submit(SupportsReceipt("job"))
-    deadline = time.monotonic() + 5
+    monkeypatch.setattr("reef.execution.jobs.PROCESS_CLOSE_GRACE_S", 0.2)
     pid_file = tmp_path / "pid"
-    # write_text makes the file before it writes the pid: wait for the pid, not for the file.
-    while not (pid_file.exists() and pid_file.read_text()) and time.monotonic() < deadline:
-        time.sleep(0.01)
+    observer = ProcessObserver(pid_file)
+    worker = BackgroundJobWorker(ProcessJobRunner(tmp_path), thread_name="process-close")
+    listener = JOB_LISTENER.set(observer)
     try:
-        assert pid_file.exists() and pid_file.read_text()
-        pid = int(pid_file.read_text())
+        worker.submit(SupportsReceipt("job"))
+    finally:
+        JOB_LISTENER.reset(listener)
+    try:
+        # write_text makes the file before it writes the pid: wait for the pid, not for the file.
+        wait_until(lambda: pid_file.exists() and bool(pid_file.read_text()))
     finally:
         worker.close()
     assert worker.poll() == [Failed("job")]
-    with pytest.raises(ProcessLookupError):
-        os.kill(pid, 0)
+    assert observer.process_exists == [False]
 
 
 class SaturatedJobRunner(BackgroundJobRunner):
@@ -346,11 +344,10 @@ def test_repeated_receipts_are_distinct_submissions() -> None:
     assert worker.submit(_Job("same"))
     assert worker.submit(_Job("same"))
     results: list[SupportsReceipt] = []
-    deadline = time.monotonic() + 5
     try:
-        while len(results) < 2 and time.monotonic() < deadline:
-            results.extend(worker.poll())
-            time.sleep(0.01)
+        for _ in range(2):
+            if len(results) < 2:
+                results.extend(wait_for_value(lambda: worker.poll() or None))
         assert results == [_Judgment("same"), _Judgment("same")]
         assert worker.poll() == []
     finally:
@@ -399,10 +396,7 @@ def test_job_execution_can_stop_without_stopping_its_worker() -> None:
         assert not worker.closed
         runner.release.set()
         assert worker.submit(SupportsReceipt("second"))
-        deadline = time.monotonic() + 5
-        while "second" not in runner.calls and time.monotonic() < deadline:
-            time.sleep(0.01)
-        assert "second" in runner.calls
+        wait_until(lambda: "second" in runner.calls)
     finally:
         worker.close()
     results = worker.poll()

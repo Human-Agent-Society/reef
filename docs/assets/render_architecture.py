@@ -49,24 +49,24 @@ FONTS = [
 SANS = "'DM Sans', ui-sans-serif, system-ui, sans-serif"
 MONO_FAMILY = "'DM Mono', ui-monospace, monospace"
 
-# The two rows of the diagram: what serves a request, and what learns from it. The learning row is the four
-# parts of a recipe (docs/developer-guide/write-a-recipe.rst). Each box is a title and two lines of description.
+# The two rows of the diagram: what serves a request, and what learns from it. The learning row is one round of a
+# recipe directory (docs/user-guide/recipes/recipe-directory.rst). Each box is a title and two lines of description.
 SERVING = [
     ("Your agent", "the served harness:", "prompts, skills and tools"),
     ("Inference", "serves the active version,", "records each call"),
     ("Model", "SGLang, vLLM or a provider", "OpenAI, Anthropic compatible"),
 ]
 LEARNING = [
-    ("Report", "a run's score or feedback,", "checked by its type"),
-    ("Samples", "reports and calls into", "samples, then a job"),
-    ("Algorithm", "trains the job: new", "weights or a new harness"),
-    ("Evaluation", "accepts the candidate,", "or the current one serves"),
+    ("Records", "the calls and the reports", "of the scenario"),
+    ("Script", "src picks runs for a job,", "or edits the harness"),
+    ("Algorithm", "a built-in, such as sft:", "trains new weights"),
+    ("Tests", "pick the candidate that", "serves, or none"),
 ]
 # The four steps of the loop, as the README's loop diagram names them.
 STEPS = [
     ("Inference", "each call served and recorded"),
-    ("Sample", "reports and calls into samples"),
-    ("Train", "a job of samples, a candidate"),
+    ("Sample", "the script picks the runs"),
+    ("Train", "a job makes a candidate"),
     ("Evaluate", "a new version, if it passes"),
 ]
 # Which step lights each box up.
@@ -74,10 +74,10 @@ PHASE_OF = {
     "Your agent": 1,
     "Inference": 1,
     "Model": 1,
-    "Report": 2,
-    "Samples": 2,
+    "Records": 2,
+    "Script": 2,
     "Algorithm": 3,
-    "Evaluation": 4,
+    "Tests": 4,
 }
 
 # Type scale.
@@ -196,9 +196,9 @@ def render(theme: str, fonts) -> str:
             f'<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" '
             f'width="{W}" height="{H}" viewBox="0 0 {W} {H}" role="img" '
             f'aria-label="Reef architecture: your agent calls the model through Reef inference, which records each '
-            f"call, and reports each run. The recipe's four parts learn from them: the report type checks a "
-            f"report, the samples class makes samples and a job, the algorithm trains the job, and the evaluation "
-            f'accepts the candidate, which then serves the next call.">'
+            f"call, and reports each run. A recipe learns from these records in rounds: its script picks runs and "
+            f"starts a job, or edits the harness, a built-in algorithm trains the job, and its tests pick the "
+            f'candidate that serves the next call, or none.">'
         ),
         styles(p, fonts),
     ]
@@ -223,11 +223,11 @@ def render(theme: str, fonts) -> str:
         o.append(label(cx, Y1 + BH + 24, ("reply · receipt", "reply")[k], p["muted"]))
 
     # learning row; the hand-off labels sit below the row
-    # Right of the two arrows that come down into the report box.
-    o.append(cap(300, Y2 - 18, "learning: the four parts of a recipe", p["faint"]))
+    # Right of the two arrows that come down into the records box.
+    o.append(cap(300, Y2 - 18, "learning: one round of a recipe", p["faint"]))
     for (x, w), (name, line1, line2) in zip(ROW2, LEARNING, strict=True):
         o.append(box(p, x, Y2, w, name, line1, line2))
-    labels = ["reports", "a job", "a candidate"]
+    labels = ["records", "a job", "a candidate"]
     for k in range(3):
         gx0, gx1 = ROW2[k][0] + ROW2[k][1], ROW2[k + 1][0]
         y = Y2 + 46
@@ -239,7 +239,7 @@ def render(theme: str, fonts) -> str:
     lx, lw = ROW2[3]
     o.append(label(lx + lw / 2, Y2 + BH + 24, "a new version", p["muted"]))
 
-    # agent -> report, inference -> report (the records of the calls), and evaluation -> inference
+    # agent -> records (its reports), inference -> records (the calls), and tests -> inference
     sx, sw = ROW1[1]
     rx, rw = ROW2[0]
     down_x, up_x = sx + 60, sx + sw - 60

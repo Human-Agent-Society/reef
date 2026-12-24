@@ -9,7 +9,8 @@ from pathlib import Path
 import pytest
 from tests.support.recipe_sources import tar_gz
 
-from reef.control.recipe.host import HostedSampleWorkers, InProcessHost, RecipeFailedError, SubprocessHost, recipe_host
+from reef.control.recipe.channel import RecipeFailedError
+from reef.control.recipe.host import HostedSampleWorkers, InProcessHost, SubprocessHost, recipe_host
 from reef.control.recipe.sources import (
     MAX_SOURCE_BYTES,
     DirectorySources,
@@ -21,15 +22,16 @@ from reef.control.recipe.sources import (
 from reef.control.recipe.stages import NamedStage, PipelineSettings, PipelineSpec, staleness_rule
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core.plugins import PluginConfigError
+from reef.core.work.samples import SampleWork, SetToMake
 from reef.samples.context import PipelineContext
-from reef.samples.service.making import SampleMaker, SampleWork, SetToMake, StoredSampleSources
+from reef.samples.service.making import SampleMaker, StoredSampleSources
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 #: The package of the tests' source. The test process never imports it.
 PACKAGE = "uploaded_recipe_source_pkg"
 STAGES = '''
-from reef.samples import ReportSamples
-from reef.train.jobs import NoJobData
+from reef.samples.reports import ReportSamples
+from reef.train.jobs.base import NoJobData
 
 
 class UploadedSamples(ReportSamples):
@@ -158,12 +160,32 @@ def test_control_runs_no_recipe_of_a_source_in_its_own_process() -> None:
 
 
 @pytest.mark.unit
+def test_a_recipe_process_resolves_a_stored_stage_alongside_uploaded_jobs(sources: DirectorySources) -> None:
+    stages = PipelineSettings.from_setting(
+        {
+            "source": {"sha256": DIGEST},
+            "samples": {"module": "reef.samples:NoSamples"},
+            "jobs": {"module": f"{PACKAGE}.stages:UploadedTaskJobs"},
+        },
+        spec=PipelineSpec(),
+        environ={},
+    )
+    channel = SubprocessHost(sources=sources).start(stages, PipelineContext("s"))
+    try:
+        assert channel.facts.samples_class == "reef.samples.base:NoSamples"
+        assert channel.facts.task_jobs_only
+    finally:
+        channel.close()
+    assert PACKAGE not in sys.modules
+
+
+@pytest.mark.unit
 def test_a_recipe_process_imports_the_classes_of_its_source_and_reports_their_facts(
     sources: DirectorySources,
 ) -> None:
     channel = SubprocessHost(sources=sources).start(source_stages(), PipelineContext("s"))
     try:
-        facts = channel.describe()
+        facts = channel.facts
     finally:
         channel.close()
 
@@ -224,3 +246,15 @@ def test_the_subprocess_host_names_its_store_of_sources(tmp_path: Path) -> None:
     assert host.sources.directory == tmp_path
     with pytest.raises(PluginConfigError):
         recipe_host({"module": "subprocess", "config": {"sources": {"module": "directory", "config": {}}}})
+
+
+@pytest.mark.unit
+def test_the_recipe_host_runs_the_recipes_of_the_deployment_s_store(tmp_path: Path, sources: DirectorySources) -> None:
+    own = {"module": "directory", "config": {"path": str(tmp_path / "own")}}
+    for config in ({}, {"sources": own}):
+        # Control puts each upload in the deployment's store, so this one also holds when the host names another.
+        host = recipe_host({"module": "subprocess", "config": config}, sources)
+        assert isinstance(host, SubprocessHost) and host.source(DIGEST) == sources.get(DIGEST)
+    with pytest.raises(PluginConfigError, match=r"set reef\.recipe-sources"):
+        recipe_host("subprocess").source(DIGEST)
+    assert isinstance(recipe_host(None, sources), InProcessHost)

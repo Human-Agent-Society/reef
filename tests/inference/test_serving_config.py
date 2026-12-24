@@ -7,20 +7,23 @@ from collections.abc import Mapping
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
+from tests.support.coordination import memory_coordination
+from tests.support.fixed_recipe import FixedRecipe
+from tests.support.inference_app import build_inference_app
 from tests.support.policy_recipe import TestPolicyRecipe
 from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent, live_objects
 
-from reef.artifact import InMemoryRepositoryBackend
 from reef.artifact.artifact import Artifact
+from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.api.app import create_app
+from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
-from reef.control.scenario.factory import FixedRecipe
 from reef.control.workers.serving import ServingWorker
-from reef.core.values import JsonValue
-from reef.inference.api.service import build_inference_app
-from reef.inference.interfaces import FixedEngineClients, InferenceArtifact, InferenceHandler
-from reef.storage.coordination.served_models import SERVE_KIND_CONTRACT, ServeArtifactRequest
-from reef.storage.sql.coordination.store import memory_coordination
+from reef.core.work.inference import SERVE_KIND_CONTRACT, ServeArtifactRequest
+from reef.inference.contracts import InferenceHandler
+from reef.inference.engine_contracts import FixedEngineClients
+from reef.inference.types import InferenceArtifact
+from reef.protocol.base import JsonValue
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 CHAT = {"model": "reef", "messages": [{"role": "user", "content": "hello"}]}
@@ -78,7 +81,7 @@ def serving(tmp_path):
     storage = SQLiteScenarioStorage(tmp_path / "records")
 
     def control(coordination=coordination, storage=storage) -> Dispatcher:
-        return Dispatcher(
+        return assemble_dispatcher(
             backends,
             live=live,
             scenario_storage=storage,
@@ -86,14 +89,50 @@ def serving(tmp_path):
             components=frozenset({"control"}),
             local_artifact_dir=tmp_path / "control",
             recipes=FixedRecipe(recipe),
-        )
+        ).start()
 
     worker = ServingWorker(
         live, backends, coordination, worker_id="inference", local_artifact_dir=tmp_path / "inference"
     )
-    inference = build_inference_app(coordination.served_models, storage, FixedEngineClients(handler), tokens=None)
+    inference = build_inference_app(coordination, storage, FixedEngineClients(handler), tokens=None)
     # Each test stops the worker before it closes control, which closes the coordination store.
     return control, worker, runtime, handler, inference
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("change", ["settings", "delete", "refused"])
+def test_serving_artifacts_follow_control_without_a_new_commit(tmp_path, change):
+    backends = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
+
+    def service(role: str, runtime: StubInferenceRuntime) -> Dispatcher:
+        return assemble_dispatcher(
+            backends,
+            live=live_objects(StubTrainingComponent(tmp_path / role / "checkpoints"), runtime),
+            scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
+            coordination=memory_coordination(),
+            components=frozenset({role}),
+            local_artifact_dir=tmp_path / role,
+            recipes=FixedRecipe(TestPolicyRecipe()),
+        )
+
+    control = service("control", ScalingRuntime())
+    reader = service("data", StubInferenceRuntime() if change == "refused" else ScalingRuntime())
+    try:
+        assert reader.artifacts.serving_artifacts("missing") is None
+        control.lifecycle.create_scenario("math")
+        if change == "refused":
+            control.settings.set_serving_config("math", {"weights": {"temperature": 0.3}})
+        before = reader.artifacts.serving_artifacts("math")
+        assert before is not None and before[1] == {}
+        if change == "settings":
+            control.settings.set_serving_config("math", {"weights": {"temperature": 0.3}})
+            assert reader.artifacts.serving_artifacts("math") == (before[0], {"temperature": 0.3})
+        elif change == "delete":
+            control.lifecycle.delete_scenario("math")
+            assert reader.artifacts.serving_artifacts("math") is None
+    finally:
+        reader.close()
+        control.close()
 
 
 @pytest.mark.unit
@@ -145,35 +184,32 @@ def test_a_changed_serving_config_reaches_the_engine_and_each_request_without_an
     # A restart, which keeps only the scenario files, serves with the stored config again.
     restarted = control_of(memory_coordination(), SQLiteScenarioStorage(tmp_path / "records"))
     try:
-        restarted.scenario_settings("math")
-        payload = restarted.coordination.served_models.current_request("math").payload
+        restarted.settings.scenario_settings("math")
+        payload = restarted.coordination.serving_requests.current_request("math").payload
         assert payload["serving_config"] == {"min_replicas": 1}
     finally:
         restarted.close()
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize(
-    "update",
-    [
-        {"weights": {"gpu": "B200"}},
-        {"weights": {"min_replicas": -1}},
-        {"harness": {"temperature": 0.3}},
-        {"weights": "fast"},
-    ],
-)
-def test_a_refused_serving_config_answers_400_and_stores_nothing(serving, update):
+def test_a_refused_serving_config_answers_400_and_stores_nothing(serving):
     control_of, worker = serving[0], serving[1]
     control = control_of()
 
     async def run() -> None:
         async with TestClient(TestServer(create_app(control))) as client:
             assert (await client.post("/reef/scenarios", json={"name": "math"})).status == 201
-            response = await client.post("/reef/scenarios/math/update", json={"serving_config": update})
-            assert response.status == 400, await response.text()
-            settings = await (await client.get("/reef/scenarios/math/settings")).json()
-            assert settings["serving_config"] == {}
-            assert settings["effective_serving_config"] == {"weights": {"min_replicas": 0, "temperature": 1.0}}
+            for update in (
+                {"weights": {"gpu": "B200"}},
+                {"weights": {"min_replicas": -1}},
+                {"harness": {"temperature": 0.3}},
+                {"weights": "fast"},
+            ):
+                response = await client.post("/reef/scenarios/math/update", json={"serving_config": update})
+                assert response.status == 400, (update, await response.text())
+                settings = await (await client.get("/reef/scenarios/math/settings")).json()
+                assert settings["serving_config"] == {}, update
+                assert settings["effective_serving_config"] == {"weights": {"min_replicas": 0, "temperature": 1.0}}
 
     try:
         asyncio.run(run())
@@ -189,12 +225,12 @@ def test_another_service_reads_the_stored_serving_config_that_control_changed(se
     # The data service reads settings with its own dispatcher, which loaded the scenario before the change.
     data = control_of(memory_coordination(), SQLiteScenarioStorage(tmp_path / "records"))
     try:
-        control.create_scenario("math")
-        assert data.scenario_settings("math")["effective_serving_config"] == {
+        control.lifecycle.create_scenario("math")
+        assert data.settings.scenario_settings("math")["effective_serving_config"] == {
             "weights": {"min_replicas": 0, "temperature": 1.0}
         }
-        control.set_serving_config("math", {"weights": {"min_replicas": 2}})
-        settings = data.scenario_settings("math")
+        control.settings.set_serving_config("math", {"weights": {"min_replicas": 2}})
+        settings = data.settings.scenario_settings("math")
         assert settings["serving_config"] == {"weights": {"min_replicas": 2}}
         assert settings["effective_serving_config"] == {"weights": {"min_replicas": 2, "temperature": 1.0}}
     finally:
@@ -219,10 +255,10 @@ def test_an_evaluation_serves_an_artifact_with_the_config_of_the_newest_request_
     monkeypatch.setattr(runtime, "serve_artifact", serve_artifact)
     control = control_of()
     try:
-        control.create_scenario("math")
-        control.set_serving_config("math", {"weights": {"min_replicas": 2}})
+        control.lifecycle.create_scenario("math")
+        control.settings.set_serving_config("math", {"weights": {"min_replicas": 2}})
         routes = control.coordination.served_models
-        request = SERVE_KIND_CONTRACT.payload_of(routes.current_request("math")).request
+        request = SERVE_KIND_CONTRACT.payload_of(control.coordination.serving_requests.current_request("math")).request
         # No request has published routes, so the published config is still empty.
         assert routes.read_serving_config("math") == {}
         worker.serve_artifact("math", ServeArtifactRequest(request.selection, "weights"), runtime)

@@ -1,16 +1,17 @@
 """A queue contract builds and reads the items of each kind with the kind's message types."""
 
 import re
-
 from dataclasses import dataclass
 from typing import Self
 
 import pytest
 
-from reef.core.messages import EmptyMessage, Message, MessageError, read_text
-from reef.core.values import JsonValue
-from reef.storage.coordination.contracts import QueueContract, WorkKind
-from reef.storage.coordination.work_queue import WorkItem
+from reef.core.messages import EmptyMessage, Message, read_text
+from reef.core.work import catalog
+from reef.core.work import samples as sample_queues
+from reef.core.work.queue import QueueContract, WorkItem, WorkKind
+from reef.protocol import samples
+from reef.protocol.base import JsonValue, MessageError
 
 
 @dataclass(frozen=True)
@@ -33,6 +34,24 @@ QUEUE = QueueContract("jobs", "Training jobs.", ("control",), ("training",), (JO
 
 def stored(kind: str, payload: dict, result: dict | None = None) -> WorkItem:
     return WorkItem("jobs", "j1", "s", kind, payload, state="queued" if result is None else "finished", result=result)
+
+
+@pytest.mark.unit
+def test_protocol_reads_results_and_progress_from_a_stored_item() -> None:
+    kind = WorkKind("job", "Run a job.", Job, Job, Job)
+    item = WorkItem(
+        "jobs",
+        "j1",
+        "s",
+        "job",
+        {"backend": "start"},
+        state="finished",
+        ended_at=1.0,
+        result={"backend": "end"},
+        progress=({"backend": "first"}, {"backend": "second"}),
+    )
+    assert kind.progress_of(item) == (Job("first"), Job("second"))
+    assert kind.result_of(item) == Job("end")
 
 
 @pytest.mark.unit
@@ -61,3 +80,52 @@ def test_a_contract_refuses_a_wrong_kind_a_wrong_payload_type_and_a_malformed_pa
         JOB.payload_of(stored("job:slime", {}))
     with pytest.raises(MessageError, match=re.escape("is not a 'job:{component}' item")):
         JOB.payload_of(stored("check:slime", {"backend": "slime"}))
+
+
+@pytest.mark.unit
+def test_sample_work_and_job_data_share_the_protocol() -> None:
+    stored = {
+        "sets": [
+            {
+                "set_id": "s",
+                "status": "ready",
+                "samples": [
+                    {
+                        "kind": "task",
+                        "task_path": "tasks/a",
+                        "source_agent_record_ids": ["s"],
+                        "metadata": {},
+                        "files": None,
+                    }
+                ],
+            }
+        ]
+    }
+    made = sample_queues.MadeSamples.from_json(stored)
+    assert isinstance(made.sets[0].samples[0], samples.TaskSample)
+    assert made.to_json() == stored
+
+
+@pytest.mark.unit
+def test_sample_messages_refuse_invalid_direct_construction() -> None:
+    with pytest.raises(MessageError, match="attempt"):
+        sample_queues.SelectionProgress(0, 2, 1, 3.0)
+    with pytest.raises(MessageError, match="generation"):
+        sample_queues.GeneratedTasks(-1, True, "")
+    with pytest.raises(MessageError, match="record IDs"):
+        sample_queues.SetToMake("s", "trajectory", ("", "s"))
+
+
+@pytest.mark.unit
+def test_the_catalog_refuses_duplicate_queues_and_ambiguous_kinds() -> None:
+    with pytest.raises(ValueError, match="duplicate queue"):
+        catalog.queue_index((QUEUE, QUEUE))
+    for name in ("job:slime", "job:remote:{backend}", "job:{backend}"):
+        overlap = WorkKind(name, "Another job.", Job, EmptyMessage, EmptyMessage)
+        with pytest.raises(ValueError, match="overlapping kinds"):
+            QueueContract("jobs", "Jobs.", ("control",), ("training",), (overlap, JOB))
+    # A family requires a nonempty suffix. The literal prefix remains distinct.
+    literal = WorkKind("job:", "One job.", Job, EmptyMessage, EmptyMessage)
+    both = QueueContract("jobs", "Jobs.", ("control",), ("training",), (JOB, literal))
+    assert both.work_kind("job:") is literal
+    assert both.work_kind("job:x") is JOB

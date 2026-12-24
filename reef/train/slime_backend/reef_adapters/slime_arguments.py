@@ -6,7 +6,7 @@ import argparse
 from collections.abc import Sequence
 
 from reef.train.slime_backend.objectives.loss_families import resolve_args_loss_family
-from reef.train.slime_backend.objectives.score_centering import ScoreCenteringSettings, configure_score_centering
+from reef.train.slime_backend.objectives.score_centering import ScoreCentering, configure_score_centering
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 from reef.train.slime_backend.reef_adapters.megatron.lora import validate_megatron_lora_args
 
@@ -76,7 +76,7 @@ def add_reef_slime_arguments(parser: argparse.ArgumentParser) -> argparse.Argume
         default=False,
         help="Enable a critic when the selected Slime advantage estimator does not imply one.",
     )
-    defaults = ScoreCenteringSettings()
+    defaults = ScoreCentering()
     parser.add_argument(
         "--score-centering",
         action=argparse.BooleanOptionalAction,

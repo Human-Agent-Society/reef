@@ -9,14 +9,17 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Self
 
+from tests.support.sample_entries import request_entries
 from tests.support.samples import open_sample_store
 from tests.support.task_service_stubs import StandInGenerator, task_for
 
-from reef.artifact import SnapshotRef
-from reef.control.trainers.pipeline import PipelineStores, TrainingPipeline
-from reef.core.job_data import JobOutcome
-from reef.core.tasks import HarborTask
+from reef.control.trainers.pipeline import TrainingPipeline
+from reef.control.trainers.pipeline_job_data import PipelineStores
+from reef.core.snapshot import SnapshotRef
+from reef.core.tasks.harbor import HarborTask
 from reef.execution.jobs import Failed
+from reef.protocol.samples.generator import TaskGenerationRequest
+from reef.protocol.training.job_data import JobOutcome
 from reef.samples.context import PipelineContext
 from reef.samples.generated_tasks.generation import (
     DeliveryJob,
@@ -32,13 +35,13 @@ from reef.samples.generated_tasks.generator import (
     TaskGenerator,
     TaskValidationResult,
 )
-from reef.samples.generated_tasks.samples import GeneratedTaskSamples, GeneratedTaskSettings
-from reef.samples.generator.inputs import TaskGenerationRequest
+from reef.samples.generated_tasks.samples import GeneratedTaskSamples, GeneratedTaskStage
+from reef.samples.generated_tasks.settings import GeneratedTaskSettings
 from reef.storage.data.tasks import GenerationState, SplitName, StoredTask, TaskReads, TaskStoreError, TaskStoreReads
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.samples import SampleStore
 from reef.storage.scenario.store import ScenarioStore
-from reef.train.jobs import JobsSettings
+from reef.train.jobs.base import JobsSettings
 from reef.train.jobs.generated_tasks import GeneratedTaskJobData
 
 DESCRIPTION = "shell tasks with hidden state under /var and /etc"
@@ -197,7 +200,7 @@ class CommittingPipeline(TrainingPipeline):
         super().advance()
 
     def acknowledge(self, data_id: str) -> frozenset[str]:
-        consumed = super().acknowledge(data_id)
+        consumed = self.job_data.acknowledge(data_id)
         commit_number = len(self.session.history()) + 1
         commit = CommitRecord(
             scenario="tasks",
@@ -274,19 +277,26 @@ def rounds(
     return built, service
 
 
+def task_stage(pipeline: TrainingPipeline) -> GeneratedTaskStage:
+    """The generated-task stage that the local recipe built for this test."""
+    stage = pipeline.classic_recipe.stage
+    assert isinstance(stage, GeneratedTaskStage)
+    return stage
+
+
 def handed_out_names(p: TrainingPipeline) -> list[str]:
     """The names of the tasks that the next job's data takes: in ``manual``, the oldest training request's."""
-    if p.training_mode == "auto":
-        entries = p.auto_entries()
+    if p.context.training_mode == "auto":
+        entries = p.sample_reads.auto_entries()
     else:
-        request = next(iter(p.training_requests.values()), None)
-        entries = () if request is None else p.request_entries(request)
+        request = p.sample_reads.next_request()
+        entries = () if request is None else request_entries(p.sample_reads, request)
     return [sample.metadata["task"]["name"] for _, sample in entries]
 
 
 def job_size(p: TrainingPipeline) -> int:
     """The tasks that one task job takes: the ``job_samples`` of the pipeline's ``GeneratedTaskJobData``."""
-    size = p.jobs.job_samples
+    size = p.facts.job_samples
     assert size is not None
     return size
 
@@ -302,7 +312,7 @@ def submit_job(p: TrainingPipeline) -> list[str]:
     submission's commit counts the tasks trained."""
     data = p.build_job_data(job_size(p))
     # A stage that builds job data in batches writes the rows and keeps none, so read back what the job trains.
-    samples = data.samples if p.pending_directory is None else p.pending_directory.read().samples
+    samples = data.samples if p.job_data.pending.directory is None else p.job_data.pending.directory.read().samples
     p.acknowledge(data.data_id)
     return [item.metadata["task"]["name"] for item in samples]
 

@@ -107,7 +107,7 @@ STATUS_LABELS = {
     "skipped": "No changes",
     "failed": "Failed",
     "creation": "Starting point",
-    "import": "Imported by a person",
+    "import": "Imported",
     "sync": "Synced by a person",
     "recovery": "Recovered at boot",
 }

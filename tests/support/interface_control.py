@@ -5,26 +5,22 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from reef.control.recipe.interface import (
+from reef.control.recipe.interface.algorithm import ControlQueries, RecipeAlgorithm, SampleSummary
+from reef.control.recipe.interface.decisions import (
     Activate,
-    ControlQueries,
-    JobSlotFree,
     KeepInactive,
     MakeNamedSample,
     MakeSamples,
     MarkStale,
     PutState,
-    RecipeAlgorithm,
-    RecipeEvent,
-    RecordArrived,
-    SampleSummary,
     SkipRecords,
     StartJob,
 )
-from reef.core.job_data import JobData, Sample, TrajectorySample
-from reef.core.records_types import AgentRecord
-from reef.core.values import JsonValue
-from reef.samples.staleness import ServedArtifacts
+from reef.control.recipe.interface.events import JobSlotFree, RecipeEvent, RecordArrived
+from reef.protocol.base import JsonValue
+from reef.protocol.records import AgentRecord
+from reef.protocol.samples import Sample, TrajectorySample
+from reef.protocol.training.job_data import JobData
 
 
 @dataclass
@@ -52,7 +48,6 @@ class MemoryControl(ControlQueries):
     jobs: list[tuple[JobData, dict]] = field(default_factory=list)
     activations: dict[str, bool] = field(default_factory=dict)
     states: dict[str, JsonValue] = field(default_factory=dict)
-    served_artifacts: ServedArtifacts = field(default_factory=ServedArtifacts)
     data_number: int = 0
 
     def give(self, event: RecipeEvent) -> None:
@@ -130,9 +125,6 @@ class MemoryControl(ControlQueries):
 
     def running_job_ids(self) -> tuple[str, ...]:
         return ()
-
-    def served(self) -> ServedArtifacts:
-        return self.served_artifacts
 
     def state(self, key: str) -> JsonValue:
         return self.states.get(key)

@@ -2,7 +2,7 @@
 
 import pytest
 
-from reef.control.trainers.trainer import CommittedJob, committed_jobs
+from reef.control.trainers.trainer_types import CommittedJob, committed_jobs
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.snapshot import SnapshotRef
 from reef.storage.scenario.commits import CommitRecord

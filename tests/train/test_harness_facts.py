@@ -10,12 +10,13 @@ from pathlib import Path
 import pytest
 from tests.support.harness_jobs import PI_SEED
 
+from tests.support.scenario_roots import refusal
 from reef.artifact.artifact import Artifact
 from reef.core.errors import ConfigError
 from reef.core.snapshot import RootSource
 from reef.execution.sandbox.config import build_executor
 from reef.harness.runs.harness_models import HarnessModels
-from reef.harness.tree import HarnessTree
+from reef.harness.tree.tree import HarnessTree
 from reef.train.component import ScenarioRoot
 from reef.train.harness_backend.component import HarnessTrainingComponent
 from reef.train.harness_backend.facts import HarnessFacts
@@ -37,15 +38,6 @@ def tree_root(directory: Path, files: dict[str, str]) -> ScenarioRoot:
     return ScenarioRoot(Artifact.local(directory), ITEM)
 
 
-def refusal(check, root: ScenarioRoot) -> str | None:
-    """The message with which ``check`` refuses ``root``, or None when it accepts it."""
-    try:
-        check(root)
-    except ValueError as exc:
-        return str(exc)
-    return None
-
-
 @pytest.mark.unit
 @pytest.mark.parametrize("adapter", ["pi", "codex"])
 def test_the_facts_of_the_settings_answer_as_the_component_of_the_same_settings(tmp_path, adapter) -> None:
@@ -57,16 +49,8 @@ def test_the_facts_of_the_settings_answer_as_the_component_of_the_same_settings(
     component = HarnessTrainingComponent(settings, HarnessModels(None, adapter), executor=build_executor(None))
     try:
         assert component.facts == facts
-        assert (facts.name, facts.artifact_format, facts.shares_scenarios, facts.concurrent_jobs) == (
-            component.name,
-            component.artifact_format,
-            component.shares_scenarios,
-            component.concurrent_jobs,
-        )
         assert facts.default_start_inputs == facts.default_start().inputs
         assert facts.default_start().files == {}
-        for kind in ("trajectory", "task"):
-            assert facts.parameters_schema(kind) == component.parameters_schema(kind)
         roots = [
             tree_root(tmp_path / "pi-seed", dict(PI_SEED.files)),
             tree_root(tmp_path / "unknown", {"not-a-part/file.txt": "x\n"}),

@@ -15,9 +15,10 @@ from dataclasses import dataclass
 from threading import RLock
 from typing import Any, Literal
 
-from reef.core.errors import ReefError
 from reef.core.weight_layout import WeightFiles
-from reef.inference.interfaces import AdapterEngine, InferenceOwnerLostError
+from reef.inference.engine_contracts import AdapterEngine
+from reef.inference.types import InferenceOwnerLostError
+from reef.protocol.base import ReefError
 
 logger = logging.getLogger(__name__)
 

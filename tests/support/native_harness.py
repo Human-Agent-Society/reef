@@ -13,7 +13,7 @@ from tests.support.harness_render import native_json
 
 from reef.execution.sandbox.bwrap import BwrapExecutor
 from reef.execution.sandbox.process import SandboxUnavailableError
-from reef.harness.runners.native import ToolRunner
+from reef.harness.runners.native.loader import ToolRunner
 
 
 class ConstantToolRun(ToolRunner):

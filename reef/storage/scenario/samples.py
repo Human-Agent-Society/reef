@@ -2,7 +2,7 @@
 
 Every training sample is an item of the deployment's data store: an uploaded trajectory, an imported Harbor task,
 or a trajectory or task that a trainer's stage made. A scenario trains on the items of its owner that it uses (their
-``scenarios`` metadata), in the order that the uses began (``DataStore.scenario_items``). An item that a stage of the
+``scenarios`` metadata), in the order that the uses began (``ItemUses.page``). An item that a stage of the
 scenario made names that stage's trainer in its ``origin``. Every other item is an upload or an imported task, which
 every trainer of the scenario reads.
 
@@ -25,17 +25,11 @@ from itertools import batched
 from pathlib import Path
 from typing import Any, cast
 
-from reef.core.job_data import SAMPLE_KINDS, Sample, SampleKind, TaskSample, TrajectorySample
-from reef.storage.data.store import (
-    MAX_QUERY_LIMIT,
-    DataStore,
-    ItemConflictError,
-    ItemUse,
-    MemoryDataStore,
-    NewItem,
-    StoredItem,
-)
-from reef.storage.data.tasks import LocalTaskFileStore, SplitName, TaskFileStore
+from reef.core.work.data import MAX_QUERY_LIMIT
+from reef.protocol.samples import SAMPLE_KINDS, Sample, SampleKind, TaskSample, TrajectorySample
+from reef.storage.data.items import ItemConflictError, ItemUse, NewItem, StoredItem
+from reef.storage.data.store import DataStore
+from reef.storage.data.tasks import SplitName
 
 #: Marks the ID of a consumed sample in a commit, so that it cannot be a record ID.
 CONSUMED_SAMPLE_PREFIX = "sample:"
@@ -64,19 +58,16 @@ def record_samples_set(data: DataStore, owner: str, scenario: str) -> str:
     from its records: the stored set with the source key ``record_samples_key(scenario)``, which the call makes
     when the owner has none.
 
-    A new set gets a UUID as its name, and ``source`` in its attributes: ``{kind: "record_samples", scenario}``. A
-    scenario whose trajectories are in the set that the key names, from before RFC #2047, keeps that set: the stored
-    set then gets the key as its name too, and no item moves.
+    A new set gets a UUID as its name, and ``source`` in its attributes: ``{kind: "record_samples", scenario}``. The
+    set of a scenario from before RFC #2047 has the key as its name; the data store's upgrade gave it the key
+    (``CurrentNames``).
     """
     key = record_samples_key(scenario)
-    found = data.stored_sets(owner, "trajectory_set", source_key=key)
+    found = data.stored_sets.read(owner, "trajectory_set", source_key=key)
     if found:
         return found[0].name
-    earlier = data.query(owner, kind="trajectory", trajectory_set=key, limit=1, content=False)
     attributes = {"source": {"kind": "record_samples", "scenario": scenario}}
-    return data.create_set(
-        owner, "trajectory_set", name=key if earlier else None, source_key=key, attributes=attributes
-    )[0].name
+    return data.stored_sets.create(owner, "trajectory_set", source_key=key, attributes=attributes)[0].name
 
 
 def stage_item_id(scenario: str, name: str) -> str:
@@ -89,7 +80,7 @@ def stage_item_id(scenario: str, name: str) -> str:
 class StoredSample:
     """One item that a scenario uses, as its trainers read it, with the train counts of each trainer.
 
-    Values: ``sequence`` is the positive sequence of the scenario's use of the item (``DataStore.scenario_items``),
+    Values: ``sequence`` is the positive sequence of the scenario's use of the item (``ItemUses.page``),
     or the item's sequence when ``SampleStore.read`` read it. ``sample_id`` is the item's ID. ``split`` is the
     split of that use: ``train``, or ``eval`` for an imported task that an evaluation runs. ``held_set`` is the
     name of the held set that gives the use (RFC #1420), a benchmark for a task or a trajectory set for a
@@ -217,6 +208,10 @@ class TrainingState(ABC):
     def consumed_record_ids(self, trainer: str) -> frozenset[str]:
         """The records that the stages of ``trainer`` consumed."""
 
+    def consumed_record_ids_after(self, trainer: str, *, after_sequence: int = 0) -> tuple[frozenset[str], int]:
+        """Return ``(record_ids, next_sequence)`` for records consumed by ``trainer`` after ``after_sequence``."""
+        return self.consumed_record_ids(trainer), after_sequence
+
     @abstractmethod
     def consume_records(self, trainer: str, record_ids: Sequence[str]) -> None:
         """Mark ``record_ids`` consumed by the stages of ``trainer``; a consumed ID stays consumed."""
@@ -228,6 +223,8 @@ class MemoryTrainingState(TrainingState):
 
     def __init__(self) -> None:
         self.consumed: dict[str, set[str]] = {}
+        self._sequence = 0
+        self._log: dict[str, list[tuple[int, str]]] = {}
 
     def train_counts(self, sample_ids: Sequence[str]) -> dict[str, dict[str, int]]:
         return {}
@@ -235,8 +232,23 @@ class MemoryTrainingState(TrainingState):
     def consumed_record_ids(self, trainer: str) -> frozenset[str]:
         return frozenset(self.consumed.get(trainer, ()))
 
+    def consumed_record_ids_after(self, trainer: str, *, after_sequence: int = 0) -> tuple[frozenset[str], int]:
+        if after_sequence <= 0:
+            entries = self._log.get(trainer, ())
+            latest = entries[-1][0] if entries else 0
+            return self.consumed_record_ids(trainer), latest
+        entries = self._log.get(trainer, ())
+        latest = max(after_sequence, entries[-1][0]) if entries else after_sequence
+        return frozenset(record_id for sequence, record_id in entries if sequence > after_sequence), latest
+
     def consume_records(self, trainer: str, record_ids: Sequence[str]) -> None:
-        self.consumed.setdefault(trainer, set()).update(record_ids)
+        seen = self.consumed.setdefault(trainer, set())
+        log = self._log.setdefault(trainer, [])
+        for record_id in dict.fromkeys(record_ids):
+            if record_id not in seen:
+                seen.add(record_id)
+                self._sequence += 1
+                log.append((self._sequence, record_id))
 
 
 @dataclass(frozen=True)
@@ -272,7 +284,7 @@ class SampleStore(SampleListing):
         tasks. A page is empty only after the last such sample."""
         # The store filters by kind: a scenario can use many record items before its first sample.
         kinds = SAMPLE_KINDS if kind is None else (kind,)
-        while uses := self.data.scenario_items(
+        while uses := self.data.uses.page(
             self.owner, self.scenario, kinds=kinds, after=after_sequence, limit=min(limit, MAX_QUERY_LIMIT)
         ):
             found = tuple(
@@ -289,7 +301,7 @@ class SampleStore(SampleListing):
         """The samples whose use sequence is above ``after_sequence``, in use order, at most ``limit``, without their
         content: a scenario can hold more trajectories than a listing can read in time. Only ``kind``'s if given."""
         kinds = SAMPLE_KINDS if kind is None else (kind,)
-        uses = self.data.scenario_items(
+        uses = self.data.uses.page(
             self.owner, self.scenario, kinds=kinds, after=after_sequence, limit=limit, content=False
         )
         counts = self.state.train_counts([use.item.item_id for use in uses])
@@ -323,7 +335,7 @@ class SampleStore(SampleListing):
         hold the trainer's lock for minutes."""
         uses: list[ItemUse] = []
         for batch in batched(dict.fromkeys(sample_ids), MAX_QUERY_LIMIT):
-            splits = self.data.item_splits(self.owner, self.scenario, batch)
+            splits = self.data.uses.splits(self.owner, self.scenario, batch)
             for item in self.data.read_many(self.owner, list(splits)):
                 split = "train" if "train" in splits[item.item_id] else "eval"
                 uses.append(ItemUse(item.sequence, item, split))
@@ -336,7 +348,7 @@ class SampleStore(SampleListing):
         Unlike ``read``, it gives no task directory. A task file store can wait before it gives a directory
         (``TaskFileStore.path``), so a caller that holds a lock reads the item here and the directory after the lock.
         """
-        splits = self.data.item_splits(self.owner, self.scenario, (task_name,))
+        splits = self.data.uses.splits(self.owner, self.scenario, (task_name,))
         items = self.data.read_many(self.owner, list(splits), content=False)
         return next((item for item in items if item.kind == "task"), None)
 
@@ -346,7 +358,7 @@ class SampleStore(SampleListing):
         request of tens of thousands of trajectories costs a query for each batch and holds no sample."""
         uses: list[ItemUse] = []
         for batch in batched(dict.fromkeys(sample_ids), MAX_QUERY_LIMIT):
-            splits = self.data.item_splits(self.owner, self.scenario, batch)
+            splits = self.data.uses.splits(self.owner, self.scenario, batch)
             uses.extend(
                 ItemUse(item.sequence, item, "train" if "train" in splits[item.item_id] else "eval")
                 for item in self.data.read_many(self.owner, list(splits), content=False)
@@ -370,7 +382,7 @@ class SampleStore(SampleListing):
         """
         identities: list[tuple[int, str]] = []
         for batch in batched(dict.fromkeys(sample_ids), MAX_QUERY_LIMIT):
-            splits = self.data.item_splits(self.owner, self.scenario, batch)
+            splits = self.data.uses.splits(self.owner, self.scenario, batch)
             for item in self.data.read_many(self.owner, list(splits), content=False):
                 split = "train" if "train" in splits[item.item_id] else "eval"
                 metadata = json.dumps(item.metadata, sort_keys=True, separators=(",", ":"), default=str)
@@ -437,12 +449,10 @@ class SampleStore(SampleListing):
         return tuple(found)
 
 
-def memory_samples(scenario: str, task_files: TaskFileStore | None = None) -> SampleStore:
-    """The sample store of ``scenario`` in process memory, for a trainer without a scenario session: a new data store
-    whose owner is the scenario, and a training state in memory. The store keeps its task files in ``task_files``;
-    ``None`` gives a temporary directory. A trainer that trains passes the task file store of its job loop's data
-    store, so that the store that writes a job's data holds the files of the job's tasks."""
-    store = MemoryDataStore(LocalTaskFileStore() if task_files is None else task_files)
+def memory_samples(scenario: str, store: DataStore) -> SampleStore:
+    """The sample store of ``scenario`` for a trainer without a scenario session: the samples go to ``store``, a data
+    store of this process (``reef.control.trainers.memory_store.memory_data_store``), with the scenario as their
+    owner, and the training state stays in memory."""
     return SampleStore(store, scenario, scenario, MemoryTrainingState())
 
 
@@ -466,6 +476,20 @@ class TrainerSamples:
     ) -> tuple[StoredSample, ...]:
         """The samples that the trainer reads: its own, and the uploads and imported tasks (``SampleStore.page``)."""
         return self.store.page(after_sequence=after_sequence, limit=limit, kind=kind, trainer=self.trainer)
+
+    def listing(
+        self, *, after_sequence: int = 0, limit: int = 256, kind: SampleKind | None = None
+    ) -> tuple[ListedSample, ...]:
+        """The listings of the samples that the trainer reads, without content: its own, and the uploads and imported
+        tasks (``SampleStore.listing``)."""
+        while listed := self.store.listing(
+            after_sequence=after_sequence, limit=min(limit, MAX_QUERY_LIMIT), kind=kind
+        ):
+            found = tuple(entry for entry in listed if entry.component in (None, self.trainer))
+            if found:
+                return found
+            after_sequence = listed[-1].sequence
+        return ()
 
     def read(self, sample_ids: Sequence[str]) -> tuple[StoredSample, ...]:
         return self.store.read(sample_ids)
@@ -602,6 +626,16 @@ class TrainerSamples:
             if not record_id.startswith(ENDED_RECORD_PREFIX)
         )
 
+    def consumed_record_ids_after(self, *, after_sequence: int = 0) -> tuple[frozenset[str], int]:
+        """Return ``(record_ids, next_sequence)`` for records consumed by ``trainer`` after ``after_sequence``."""
+        record_ids, next_sequence = self.store.state.consumed_record_ids_after(
+            self.trainer, after_sequence=after_sequence
+        )
+        return (
+            frozenset(record_id for record_id in record_ids if not record_id.startswith(ENDED_RECORD_PREFIX)),
+            next_sequence,
+        )
+
     def end_records(self, record_ids: Iterable[str]) -> None:
         """Store that the stages of ``trainer`` ended ``record_ids``, for its next commit to name.
 
@@ -649,11 +683,9 @@ class TrainerSamples:
 __all__ = [
     "CONSUMED_SAMPLE_PREFIX",
     "JUDGED_KEY_PREFIX",
-    "SAMPLE_KINDS",
     "STALE_KEY",
     "ListedSample",
     "MemoryTrainingState",
-    "SampleKind",
     "SampleListing",
     "SampleStore",
     "StoredSample",

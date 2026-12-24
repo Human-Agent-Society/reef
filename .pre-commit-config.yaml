@@ -17,7 +17,6 @@ exclude: |
       tttd/examples/tttd/harbor/circle_packing_[^/]+/environment/score\.py
       |tttd/examples/tttd/results/.*/best_solution\.py
       |tttd/examples/guidance_ttt/solutions/(lasso_qwen3_8b|trimul_qwen3_14b)\.py$
-      |meta_harness/results/reef_harness\.py$
     )
     |tests/harness/data/harness_goldens/
   )
@@ -33,6 +32,16 @@ repos:
       - id: python-statement-policy
         name: Ban assert and del in Reef source
         entry: python .github/scripts/check_python_statements.py
+        language: system
+        pass_filenames: false
+      - id: python-antipattern-policy
+        name: Check Reef source for unsafe extractall and blocking async time.sleep
+        entry: python .github/scripts/check_antipatterns.py
+        language: system
+        pass_filenames: false
+      - id: unused-code-policy
+        name: Refuse Reef code that only tests use
+        entry: python .github/scripts/check_unused_code.py
         language: system
         pass_filenames: false
       - id: readme-i18n
@@ -58,7 +67,7 @@ repos:
       - id: requirements-txt-fixer
 
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.14.7
+    rev: v0.17.8
     hooks:
       - id: ruff-check
         args: [ --fix ]

@@ -15,22 +15,14 @@ import pytest
 from aiohttp import ClientSession
 from tests.support.queue_transport import headers, queue_server
 
-from reef.core.values import JsonValue
-from reef.data.contracts import QUEUES
-from reef.data.resources import RESOURCES
-from reef.data.wire import (
-    claim_for,
-    log_line,
-    parse_log_line,
-    parse_time,
-    task_incarnation,
-    task_response,
-    verify_claim,
-    verify_log_claim,
-    work_item,
-)
-from reef.storage.coordination.work_queue import WorkItem, WorkLeaseLostError, WorkLogLine
-from reef.storage.data.queue import DataExportRequest, DataImportRequest
+from reef.core.http.data import log_line, parse_log_line, parse_time, task_incarnation, task_response, work_item
+from reef.core.http.resources import RESOURCES
+from reef.core.work.catalog import QUEUES
+from reef.core.work.data import DataExportRequest, DataImportRequest, ExportSet
+from reef.core.work.queue import WorkItem, WorkLogLine
+from reef.data.wire import claim_for, verify_claim, verify_log_claim
+from reef.protocol.base import JsonValue
+from reef.storage.coordination.work_queue import WorkLeaseLostError
 
 MESSAGES: list[dict[str, JsonValue]] = [
     {
@@ -184,10 +176,31 @@ MESSAGES: list[dict[str, JsonValue]] = [
             "example", "s3://reef-example/export.tar.gz", scenario="filtered-scenario"
         ).to_json(),
     },
+    {
+        "kind": "data_export",
+        "payload": DataExportRequest(
+            "example", "s3://reef-example/export.tar.gz", set=ExportSet("benchmark", "bench-a")
+        ).to_json(),
+    },
     {"kind": "data_sync", "payload": {"owner": "example"}},
     {
         "kind": "harness_sync",
         "payload": {"files": {"rules.md": "Use concise answers."}, "base_artifact_id": "artifact-h1"},
+    },
+    {
+        "kind": "recipe_round",
+        "payload": {
+            "run_id": "a" * 32,
+            "round": 0,
+            "attempt": 1,
+            "source": "b" * 64,
+            "config": {"lr": 1e-5},
+            "start_artifact": "M0",
+            "serving_artifact": "M0",
+            "history": [],
+            "carry": None,
+            "expires_at": 2_000_000_000,
+        },
     },
     {"kind": "scenario_delete", "payload": {}},
     {"kind": "serve", "payload": {}},
@@ -243,7 +256,7 @@ def test_registered_messages_cross_the_http_boundary(tmp_path: Path, message: di
                 ),
             )
             if kind == "serve":
-                # Route publication remains a domain transaction. Generic submission must not bypass it;
+                # Route publication needs domain checks. Generic submission must not bypass them;
                 # the Data API can still read and deliver existing domain-created requests.
                 assert response.status == 403, await response.text()
                 assert queue.read(contract.name, item_id) is None
@@ -417,3 +430,53 @@ def test_log_logger_names_must_be_strings(logger: object) -> None:
         parse_log_line({**log_line(line), "logger": logger})
     with pytest.raises(ValueError, match="log logger must be a string"):
         log_line(replace(line, logger=logger))
+
+
+def test_data_routes_and_legacy_resources_share_one_definition() -> None:
+    from reef.core.http.resources import DATA_ROUTES
+    from reef.core.http.resources import RESOURCES as HTTP_RESOURCES
+    from reef.core.http.resources import check_resources
+    from reef.core.http.routes import Route, check_routes
+
+    assert RESOURCES is HTTP_RESOURCES
+    assert (
+        Route("GET", "/internal/v1/evaluations/{evaluation_id}/results"),
+        "evaluations",
+        "read-results",
+    ) in DATA_ROUTES
+    with pytest.raises(ValueError, match="duplicate route"):
+        check_routes([Route("GET", "/jobs/{job_id}"), Route("GET", "/jobs/{id}")])
+    with pytest.raises(ValueError, match="operation family"):
+        check_resources({**HTTP_RESOURCES, "jobs": replace(HTTP_RESOURCES["jobs"], prefix="other:")})
+    with pytest.raises(ValueError, match="wrong operations"):
+        check_resources({**HTTP_RESOURCES, "evaluations": replace(HTTP_RESOURCES["evaluations"], operations={})})
+
+
+def test_data_client_paths_match_every_server_action() -> None:
+    from reef.core.http import data
+    from reef.core.http.resources import DATA_ROUTES, ROOT, data_path
+
+    for endpoint, name, action in DATA_ROUTES:
+        if "{" in endpoint.path:
+            identifier = endpoint.path.split("{")[1].split("}")[0]
+            assert ROOT + data_path(name, action, "a%2Fb") == endpoint.path.format(**{identifier: "a%2Fb"})
+            with pytest.raises(ValueError, match="escaped identifier"):
+                data_path(name, action, "a/b")
+        else:
+            assert ROOT + data_path(name, action) == endpoint.path
+    assert data.response_schemas()["Claim"]["required"] == ["incarnation", "attempt", "worker_id", "token"]
+
+
+def test_data_access_requires_public_command_admission_and_separates_sample_consumers() -> None:
+    from reef.core.http.resources import data_access
+    from reef.core.work.samples import MAKE_SAMPLES_KIND, RECORD_SELECTION_KIND
+
+    assert not data_access("control", "jobs", "unknown", {})
+    assert not data_access("training", "records", "list", {})
+    assert data_access("control", "records", "list", {})
+    for role, allowed, refused in (
+        ("control", RECORD_SELECTION_KIND, MAKE_SAMPLES_KIND),
+        ("samples", MAKE_SAMPLES_KIND, RECORD_SELECTION_KIND),
+    ):
+        assert data_access(role, "samples", "claims", {"operations": [allowed]})
+        assert not data_access(role, "samples", "claims", {"operations": [allowed, refused]})

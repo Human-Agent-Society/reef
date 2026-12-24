@@ -5,21 +5,24 @@ from pathlib import Path
 
 import pytest
 from tests.support.component_trainers import _records
+from tests.support.coordination import memory_coordination
+from tests.support.fixed_recipe import FixedRecipe
 from tests.support.policy_recipe import TestPolicyRecipe
 from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent, live_objects
 from tests.support.samples_service import make_samples
 from tests.support.stored_checkpoints import store_checkpoints
 
-from reef.artifact import Artifact, InMemoryRepositoryBackend
-from reef.control.scenario.factory import FixedRecipe, ScenarioFactory
-from reef.core.served_models import ScenarioModel, ServedArtifact
+from reef.artifact.artifact import Artifact
+from reef.artifact.memory import InMemoryRepositoryBackend
+from reef.control.scenario.factory import ScenarioFactory
+from reef.control.training_requests import TrainingRequestQueue
+from reef.core.serving import ServedArtifact
 from reef.core.snapshot import RootSource
 from reef.core.training_request import TrainingRequest
-from reef.observability import NullExperimentTracker
-from reef.storage.sql.coordination.store import memory_coordination
+from reef.core.work.inference import ScenarioModel
+from reef.observability.base import NullExperimentTracker
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.component import ScenarioRoot
-from reef.train.training_requests import TrainingRequestQueue
 
 
 @pytest.fixture
@@ -52,9 +55,11 @@ def test_load_training_activation_and_recovery_do_not_load_an_engine(deferred_fa
         store_checkpoints(
             component,
             "math",
-            ScenarioRoot(Artifact(scenario.current_snapshot(), scenario.repository), RootSource("default")),
+            ScenarioRoot(
+                Artifact(scenario.repository.require_current_artifact(), scenario.repository), RootSource("default")
+            ),
         )
-        root = scenario.current_snapshot()
+        root = scenario.repository.require_current_artifact()
         assert runtime.activated == []
         for record in _records(1, scenario.serving_artifact_id(), "math"):
             scenario.records.append(record)
@@ -68,14 +73,14 @@ def test_load_training_activation_and_recovery_do_not_load_an_engine(deferred_fa
             )
             result = scenario.next_commit()
             assert result is not None
-            scenario.commit(result)
-        assert scenario.current_snapshot() != root
-        scenario.activate(scenario.repository.resolve(root).artifact_id)
-        assert scenario.current_snapshot() == root
+            scenario.training_commits.commit(result)
+        assert scenario.repository.require_current_artifact() != root
+        scenario.artifact_changes.activate(scenario.repository.materialize(root).artifact_id)
+        assert scenario.repository.require_current_artifact() == root
         assert runtime.activated == []
 
     with closing(factory.load_or_create("math")) as recovered:
-        assert recovered.current_snapshot() == root
+        assert recovered.repository.require_current_artifact() == root
         assert runtime.activated == []
 
 
@@ -112,9 +117,9 @@ def test_training_waits_for_the_selected_artifact_then_excludes_old_samples(defe
         make_samples(scenario)
         result = scenario.next_commit()
         assert result is not None
-        scenario.commit(result)
+        scenario.training_commits.commit(result)
         (job,) = scenario.training_component.submitted
-        assert [sample.source_agent_record_ids for sample in job.read_data().samples] == [("math-i2", "math-r2")]
+        assert [sample.source_agent_record_ids for sample in job.data.read().samples] == [("math-i2", "math-r2")]
 
 
 def test_a_request_trains_while_the_selected_artifact_does_not_serve(deferred_factory) -> None:
@@ -133,7 +138,7 @@ def test_a_request_trains_while_the_selected_artifact_does_not_serve(deferred_fa
 
         result = scenario.next_commit()
         assert result is not None
-        scenario.commit(result)
+        scenario.training_commits.commit(result)
         (job,) = scenario.training_component.submitted
         assert job.request_id == "t1"
         assert runtime.activated == []

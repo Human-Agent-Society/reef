@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import tempfile
 import threading
@@ -44,30 +45,31 @@ from reef.execution.sandbox.environment import download_directory
 from reef.execution.sandbox.process import ProcessOutcome, ProgramExecutor, ProgramLaunchError, ProgramTimeoutError
 from reef.harness.adapters import get_adapter
 from reef.harness.adapters.descriptor import AdapterDescriptor
-from reef.harness.adapters.parts import TreeLayout
+from reef.harness.adapters.parts import TreeLayout, template_pattern
 from reef.harness.gateway import AgentTool
 from reef.harness.runs.model_binding import ModelBinding
 from reef.harness.runs.run import headless_argv, launch_agent, read_session
 from reef.harness.runs.trajectory import final_assistant_text
-from reef.harness.tree import HarnessTree, TreePatch, render_tree
-from reef.train.harness_backend import AgentExecution, Services, Workspace
+from reef.harness.tree.render import render_tree
+from reef.harness.tree.tree import HarnessTree, TreePatch
 from reef.train.harness_backend.agent.run import agent_env
+from reef.train.harness_backend.contract import AgentExecution, Services
 from reef.train.harness_backend.methods.reefine.agent_gateway import ReefineGateway
-from reef.train.harness_backend.methods.reefine.answer import (
+from reef.train.harness_backend.methods.reefine.answer import Answer, review_answer
+from reef.train.harness_backend.methods.reefine.answer_formatting import (
     EXTENSION_ADAPTER,
     PI_EXTENSION_API,
-    Answer,
     client_text,
     failures_section,
     kept_design,
     request_parts,
-    review_answer,
     screened_requires,
     undeclared_env,
 )
-from reef.train.harness_backend.methods.reefine.multimodal import MultimodalProvider
 from reef.train.harness_backend.methods.reefine.prompts import prompt
 from reef.train.harness_backend.methods.reefine.trial import trial_script
+from reef.train.harness_backend.multimodal import MultimodalProvider
+from reef.train.harness_backend.workspace import Workspace
 
 AGENT_RULES = Path(__file__).with_name("agent_rules.md")
 AGENT_TOOLS = Path(__file__).with_name("agent_tools.ts")
@@ -101,8 +103,8 @@ class ReefineAgent:
     the agent and its trials run under, pi's binary there, and the time limit
     of the whole agent run. ``trial_timeout_s`` > 0 bounds each trial.
     ``provider`` is the deployment's multimodal gateway, ``None`` for none.
-    Purpose: ``ReefineMethod`` makes one for a request job, from the agent that the job's services hold
-    (``Services.agent``) and its own config, and runs the agent with it.
+    Purpose: ``ReefineMethod`` makes one for a request job, from the agent and the gateway that the job's services
+    hold (``Services.agent``, ``Services.multimodal``) and its own config, and runs the agent with it.
     """
 
     execution: AgentExecution
@@ -235,6 +237,47 @@ def agent_requires(path: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any
     return screened_requires(items)
 
 
+def layout_directory_matchers(layout: TreeLayout) -> tuple[tuple[re.Pattern[str], ...], ...]:
+    """Per-segment regex tuples for parent directories that can hold a path of ``layout``."""
+    matchers: list[tuple[re.Pattern[str], ...]] = []
+    for part in layout.parts.values():
+        segments = part.path.split("/")[:-1]
+        if segments:
+            matchers.append(tuple(template_pattern(segment) for segment in segments))
+    return tuple(matchers)
+
+
+def directory_can_hold_part(relative_parts: tuple[str, ...], matchers: Sequence[tuple[re.Pattern[str], ...]]) -> bool:
+    """Whether a directory at ``relative_parts`` can contain any path matched by ``matchers``."""
+    depth = len(relative_parts)
+    for pattern_parts in matchers:
+        if len(pattern_parts) >= depth and all(
+            pattern.fullmatch(segment) for pattern, segment in zip(pattern_parts, relative_parts, strict=False)
+        ):
+            return True
+    return False
+
+
+def first_entry_in_directory(directory: Path) -> Path | None:
+    """Return one file or symlink inside ``directory``, or ``None`` if its subtree has only empty directories."""
+    pending: list[Path] = [directory]
+    while pending:
+        current = pending.pop()
+        subdirectories: list[Path] = []
+        try:
+            with os.scandir(current) as entries:
+                ordered = sorted(entries, key=lambda entry: entry.name)
+        except OSError:
+            continue
+        for entry in ordered:
+            entry_path = Path(entry.path)
+            if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                return entry_path
+            subdirectories.append(entry_path)
+        pending.extend(reversed(subdirectories))
+    return None
+
+
 def unread_lines(left_out: Mapping[str, str], paths: Iterable[str], layout: TreeLayout) -> list[str]:
     """One line for each path of ``left_out`` with its reason, in order. A path inside a directory that holds none
     of ``paths`` that ``layout`` takes is named by the outermost such directory instead, once for the directory."""
@@ -329,13 +372,28 @@ class AgentRun:
         """
         parts = request_parts(self.descriptor.name)
         layout = self.descriptor.layout
+        directory_matchers = layout_directory_matchers(layout)
         root = self.workspace.harness
         found: dict[str, Path] = {}
         for directory, subdirectories, names in os.walk(root):
             base = Path(directory)
-            # A link to a directory is one path of the tree: os.walk lists it with the directories, never enters it.
-            for name in (*names, *(entry for entry in subdirectories if (base / entry).is_symlink())):
-                found[(base / name).relative_to(root).as_posix()] = base / name
+            parent_parts = () if base == root else base.relative_to(root).parts
+            for name in names:
+                entry_path = base / name
+                found[entry_path.relative_to(root).as_posix()] = entry_path
+            descend: list[str] = []
+            for entry in subdirectories:
+                child = base / entry
+                # A link to a directory is one path of the tree: os.walk lists it with the directories, never enters it.
+                if child.is_symlink():
+                    found[child.relative_to(root).as_posix()] = child
+                elif directory_can_hold_part((*parent_parts, entry), directory_matchers):
+                    descend.append(entry)
+                else:
+                    representative = first_entry_in_directory(child)
+                    if representative is not None:
+                        found[representative.relative_to(root).as_posix()] = representative
+            subdirectories[:] = descend
         kept: dict[str, str | None] = {}
         left_out: dict[str, str] = {}
         for relative in sorted(found.keys() | self.head.files.keys()):
@@ -403,14 +461,19 @@ class AgentRun:
                 "trial", f"not run, validation refused the tree: {validation.message()}", failed=True
             )
             return self.record_check("trial", {"ran": False, "refusal": validation.message(), "unread": unread})
-        timeout = min(self.agent.trial_timeout_s, self.remaining_seconds() - self.finish_seconds)
+        with self.workspace_lock:
+            timeout = min(self.agent.trial_timeout_s, self.remaining_seconds() - self.finish_seconds)
+            if timeout > 0:
+                self.trials += 1
+                trial_number = self.trials
+            else:
+                trial_number = 0
         if timeout <= 0:
             return self.record_check(
                 "trial", {"ran": False, "refusal": "finish the current candidate; trial budget exhausted"}
             )
-        self.trials += 1
         self.services.calls.note(
-            "trial", f"trial {self.trials} running the changed harness: {task or 'scripted session'}"
+            "trial", f"trial {trial_number} running the changed harness: {task or 'scripted session'}"
         )
         binding = ModelBinding(base_url=self.gateway.base_url, model=self.served.model, api=self.served.api)
         files = rendered_files(candidate, binding, self.descriptor)
@@ -448,7 +511,7 @@ class AgentRun:
                 result = {"ran": True, "mode": "scripted", **report, "exit_code": outcome.exit_code}
                 self.services.calls.note(
                     "trial",
-                    f"trial {self.trials}: scripted assertions {'passed' if report['passed'] else 'failed'}",
+                    f"trial {trial_number}: scripted assertions {'passed' if report['passed'] else 'failed'}",
                     failed=not report["passed"],
                 )
                 return self.record_check(
@@ -456,7 +519,7 @@ class AgentRun:
                 )
         except ProgramTimeoutError:
             limit = f"the trial ran past its {timeout:g} s limit"
-            self.services.calls.note("trial", f"trial {self.trials}: {limit}", failed=True)
+            self.services.calls.note("trial", f"trial {trial_number}: {limit}", failed=True)
             return self.record_check(
                 "trial",
                 {
@@ -467,14 +530,14 @@ class AgentRun:
                 },
             )
         except ProgramLaunchError as error:
-            self.services.calls.note("trial", f"trial {self.trials} could not start: {error}", failed=True)
+            self.services.calls.note("trial", f"trial {trial_number} could not start: {error}", failed=True)
             return self.record_check("trial", {"ran": False, "candidate": checksum, "error": str(error)})
         finally:
             shutil.rmtree(root, ignore_errors=True)
         final = final_assistant_text(trajectory) or ""
         made = self.gateway.provider_calls_since(before)
         refused = [call for call in made if int(call.get("status") or 0) >= 400]
-        summary = f"trial {self.trials} exited {outcome.exit_code} in {time.monotonic() - started:.0f} s"
+        summary = f"trial {trial_number} exited {outcome.exit_code} in {time.monotonic() - started:.0f} s"
         if made:
             summary += f", {len(made)} multimodal call{'s' if len(made) != 1 else ''}"
             summary += f" ({len(refused)} refused)" if refused else " (all answered)"
@@ -684,8 +747,7 @@ def keep_session(sessions: Path, target: Path) -> None:
     if not logs:
         return
     with open(target, "x", encoding="utf-8") as kept:
-        for log in logs:
-            kept.write(log.read_text(encoding="utf-8", errors="replace"))
+        kept.writelines(log.read_text(encoding="utf-8", errors="replace") for log in logs)
 
 
 def keep_left_tree(workspace: Workspace, candidate: HarnessTree) -> None:

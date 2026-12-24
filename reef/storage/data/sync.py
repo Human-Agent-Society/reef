@@ -11,8 +11,9 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 
-from reef.storage.coordination.work_queue import WorkItem, WorkQueue
-from reef.storage.data.queue import DATA_SYNC_KIND, DATA_SYNC_QUEUE, DataSyncRequest
+from reef.core.work.data import DATA_SYNC_KIND, DATA_SYNC_QUEUE, DataSyncRequest
+from reef.core.work.queue import WorkItem
+from reef.storage.coordination.work_queue import WorkQueue
 
 
 class ScenarioUses(ABC):
@@ -20,9 +21,10 @@ class ScenarioUses(ABC):
 
     ``scenario_owner(scenario)`` is the owner of ``scenario`` in the data store, or None when the scenario does not
     exist. ``check_use(scenario, trajectories, train_tasks)`` raises ``ValueError`` unless ``scenario`` can train
-    on new trajectories when ``trajectories``, and on train tasks when ``train_tasks``.
+    on new trajectories when ``trajectories``, and on train tasks when ``train_tasks``. A scenario that mounts no recipe
+    takes any train task.
 
-    Purpose: the dispatcher implements it; the data writes (``reef.control.operations.data``) call it before they store.
+    Purpose: DispatcherSettings implements it; the data writes (``reef.control.operations.data``) call it before they store.
     """
 
     @abstractmethod

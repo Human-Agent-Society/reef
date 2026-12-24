@@ -35,9 +35,9 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Self
 
-from reef.core.evaluation import RolloutScore
 from reef.evaluation.harness.scoring import FailureObservation, ScoredRun
-from reef.harness.tree import HarnessTree
+from reef.harness.tree.tree import HarnessTree
+from reef.protocol.evaluation.scores import RolloutScore
 
 CANDIDATES_FILE = "candidates.jsonl"
 RUNS_FILE = "runs.jsonl"
@@ -308,10 +308,6 @@ class History:
         if checksum not in self.candidates or not directory.is_dir():
             raise KeyError(f"the history holds no tree {checksum}")
         return HarnessTree.read(directory)
-
-    def runs_of(self, checksum: str) -> tuple[RunRecord, ...]:
-        """The runs of one tree, in the order they ran."""
-        return tuple(record for record in self.runs if record.tree == checksum)
 
     def scores(self, checksum: str, tasks: Sequence[str], *, repeats: int = 1) -> tuple[float | None, ...]:
         """The score values of one tree on ``tasks``, task by task and repeat by repeat, as a method reads them.

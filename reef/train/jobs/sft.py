@@ -7,7 +7,7 @@ imported train tasks.
 
 from __future__ import annotations
 
-from reef.train.jobs import DistillJobData
+from reef.train.jobs.distill import DistillJobData
 
 
 class SFTJobData(DistillJobData):

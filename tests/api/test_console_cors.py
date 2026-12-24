@@ -5,13 +5,13 @@ import asyncio
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
+from tests.support.coordination import memory_coordination
 
 from reef.config.parsing import service_config_from_mapping
-from reef.control.dispatcher import build_default_dispatcher
+from reef.control.assembly import assemble_dispatcher
 from reef.core.http.auth import create_authentication_middleware
 from reef.core.http.cors import configure_browser_access
 from reef.deploy.server import startup as assembly
-from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 ORIGIN = "https://api.reefinfra.ai"
@@ -80,11 +80,37 @@ def test_untrusted_origins_cannot_execute_even_simple_requests():
                 )
                 assert response.status == 403
                 assert "Access-Control-Allow-Origin" not in response.headers
+                body = await response.json()
+                assert body["error"]["code"] == "forbidden" and body["request_id"] == response.headers["X-Request-ID"]
             assert calls == []
             # Existing SDKs have no Origin and retain their prior behavior.
             response = await client.post("/reef/train", headers={"Authorization": "Bearer local-secret"})
             assert response.status == 200
             assert "Access-Control-Allow-Origin" not in response.headers
+
+    asyncio.run(run())
+
+
+def test_untrusted_origin_on_a_model_route_answers_plain_text_403():
+    from reef.core.http.errors import MODEL_ROUTES
+
+    async def run():
+        app = web.Application(middlewares=[create_authentication_middleware("local-secret")])
+
+        async def model_call(request):
+            return web.json_response({"ok": True})
+
+        route = app.router.add_post("/v1/chat/completions", model_call)
+        app[MODEL_ROUTES] = {route}
+        configure_browser_access(app, (ORIGIN,))
+        async with TestClient(TestServer(app)) as client:
+            response = await client.post(
+                "/v1/chat/completions",
+                headers={"Origin": "https://evil.example", "Authorization": "Bearer local-secret"},
+            )
+            assert response.status == 403
+            assert response.content_type == "text/plain"
+            assert await response.text() == "console origin is not allowed"
 
     asyncio.run(run())
 
@@ -104,6 +130,28 @@ def test_preflight_rejects_unlisted_headers_and_methods():
                 )
                 assert response.status == 403
                 assert "Access-Control-Allow-Methods" not in response.headers
+                assert (await response.json())["error"]["code"] == "forbidden"
+            assert calls == []
+
+    asyncio.run(run())
+
+
+def test_preflight_allows_conditional_delete_with_if_match():
+    async def run():
+        client, calls = make_client()
+        async with client:
+            preflight = await client.options(
+                "/reef/namespaces/acme/data/sets/benchmark/daily",
+                headers={
+                    "Origin": ORIGIN,
+                    "Access-Control-Request-Method": "DELETE",
+                    "Access-Control-Request-Headers": "authorization, if-match",
+                },
+            )
+            assert preflight.status == 204
+            allowed = {name.strip().lower() for name in preflight.headers["Access-Control-Allow-Headers"].split(",")}
+            assert {"authorization", "if-match"} <= allowed
+            assert "DELETE" in preflight.headers["Access-Control-Allow-Methods"]
             assert calls == []
 
     asyncio.run(run())
@@ -116,8 +164,8 @@ def test_streaming_responses_and_errors_have_cors_headers():
             response = await client.get("/stream", headers={"Origin": ORIGIN, "Authorization": "Bearer local-secret"})
             assert response.status == 200
             assert response.headers["Access-Control-Allow-Origin"] == ORIGIN
-            assert "x-reef-artifact-id" in response.headers["Access-Control-Expose-Headers"]
-            assert "x-reef-artifact-id" in response.headers["Access-Control-Expose-Headers"]
+            exposed = response.headers["Access-Control-Expose-Headers"].lower().split(",")
+            assert {"etag", "x-reef-agent-record-id", "x-reef-artifact-id"} <= {name.strip() for name in exposed}
             assert "Origin" in response.headers.getall("Vary")
             assert await response.text() == "data: hello\n\n"
             response = await client.get("/missing", headers={"Origin": ORIGIN, "Authorization": "Bearer local-secret"})
@@ -166,9 +214,11 @@ def test_config_defaults_and_explicit_origins():
     ).console_origins == (ORIGIN, "http://localhost:3000")
 
 
-def test_serve_settings_enable_browser_access_on_real_scenario_routes(monkeypatch):
-    dispatcher = build_default_dispatcher(scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination())
-    dispatcher.get_or_create_scenario("existing-local")
+def test_serve_settings_enable_browser_access_on_real_scenario_routes(dispatcher_stack, monkeypatch):
+    dispatcher = dispatcher_stack.enter_context(
+        assemble_dispatcher(scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination()).start()
+    )
+    dispatcher.lifecycle.registry.get_or_create("existing-local")
     monkeypatch.setattr(assembly, "build_dispatcher", lambda *args, **kwargs: dispatcher)
     settings = service_config_from_mapping({"reef": {"tokens": ["local-secret"], "console_origins": [ORIGIN]}})
 

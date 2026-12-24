@@ -12,22 +12,21 @@ harness, or learn one skill from the job's traces.
    design with its How to use paragraph, and the review.
 
 The other services give the job its input and decide on its result. The samples service makes each trace from
-one report, control puts the request and the traces into the job, and the publication policy decides whether
-the tree is kept (the recipe names the classes).
+one reported run, control puts the request and the traces into the job, and the job's publication policy decides
+whether the tree is kept.
 """
 
 from __future__ import annotations
 
-import os
 from collections.abc import Mapping
 from typing import Any, Self
 
 from reef.core.plugins import PluginConfigError
 from reef.harness.adapters import get_adapter
-from reef.train.harness_backend import HarnessAlgorithm, HarnessJob
+from reef.train.harness_backend.contract import HarnessAlgorithm, HarnessJob
 from reef.train.harness_backend.methods.reefine.agent import ReefineAgent, answer_with_agent
-from reef.train.harness_backend.methods.reefine.answer import EXTENSION_ADAPTER, answer_request, learn_from_failures
-from reef.train.harness_backend.methods.reefine.multimodal import MultimodalSettings
+from reef.train.harness_backend.methods.reefine.answer import answer_request, learn_from_failures
+from reef.train.harness_backend.methods.reefine.answer_formatting import EXTENSION_ADAPTER
 
 #: How long one trial of the agent may take when the method's ``trial_timeout_s`` says nothing.
 DEFAULT_TRIAL_TIMEOUT_S = 300.0
@@ -36,38 +35,38 @@ DEFAULT_TRIAL_TIMEOUT_S = 300.0
 class ReefineMethod(HarnessAlgorithm):
     """Reefine's job: a request answered with a change, or one skill learned from the job's failing traces.
 
-    Values: ``trial_timeout_s`` > 0 bounds each trial of the coding agent.
-    ``multimodal`` is the gateway for images, embeddings, speech and
-    decisions that the agent's trials reach, ``None`` for none. Both come
-    from the method's config (``evolution.method.config``): ``trial_timeout_s``
-    and ``multimodal`` (``preset``, ``url``, ``api_key`` or ``api_key_env``).
+    Values: ``trial_timeout_s`` > 0 bounds each trial of the coding agent. It
+    is the one key of the method's config (``parameters.algorithm_options`` of a training request, or
+    ``evolution.method.config`` of a recipe file).
     The method runs the deployment's coding agent (``runs_agent``) on a
     request job on pi, and answers every request with the served model's
     text when the deployment configures no agent (``runs_without_agent``).
-    Purpose: a recipe names it as ``evolution.method: reefine``, as the
-    Reefine example's recipe does. The backend calls ``run`` once per job.
+    The agent's trials reach the deployment's multimodal gateway
+    (``Services.multimodal``).
+    Purpose: a training request names it as its objective, ``reefine``, as the
+    Reefine recipe's requests do. The backend calls ``run`` once per job.
     """
 
     runs_agent = True
     runs_without_agent = True
 
-    def __init__(
-        self, trial_timeout_s: float = DEFAULT_TRIAL_TIMEOUT_S, multimodal: MultimodalSettings | None = None
-    ) -> None:
+    def __init__(self, trial_timeout_s: float = DEFAULT_TRIAL_TIMEOUT_S) -> None:
         if isinstance(trial_timeout_s, bool) or not isinstance(trial_timeout_s, (int, float)) or trial_timeout_s <= 0:
             raise ValueError("trial_timeout_s must be a positive number")
         self.trial_timeout_s = float(trial_timeout_s)
-        self.multimodal = multimodal
 
     @classmethod
     def from_config(cls, config: Mapping[str, Any]) -> Self:
-        unknown = sorted(str(key) for key in config if key not in ("trial_timeout_s", "multimodal"))
+        if "multimodal" in config:
+            raise PluginConfigError(
+                "evolution.method.config.multimodal is a setting of the deployment, not of the recipe: remove it, and "
+                "set harness.multimodal in the deployment file"
+            )
+        unknown = sorted(str(key) for key in config if key != "trial_timeout_s")
         if unknown:
-            raise PluginConfigError(f"ReefineMethod takes trial_timeout_s and multimodal, got {', '.join(unknown)}")
+            raise PluginConfigError(f"ReefineMethod takes trial_timeout_s, got {', '.join(unknown)}")
         try:
-            # A key that the section names by variable (api_key_env) is read from the process environment.
-            multimodal = MultimodalSettings.from_config(config.get("multimodal"), os.environ)
-            return cls(config.get("trial_timeout_s", DEFAULT_TRIAL_TIMEOUT_S), multimodal)
+            return cls(config.get("trial_timeout_s", DEFAULT_TRIAL_TIMEOUT_S))
         except ValueError as exc:
             raise PluginConfigError(f"ReefineMethod: {exc}") from exc
 
@@ -100,10 +99,7 @@ class ReefineMethod(HarnessAlgorithm):
         if execution is not None and adapter == EXTENSION_ADAPTER:
             # On pi with the deployment's coding agent: a pi session edits the tree, checks it and tries it;
             # then one model call reviews the change against the request.
-            # The gateway's key is the configured one, else the served model's when that is the same gateway.
-            served = services.models.served
-            provider = None if self.multimodal is None else self.multimodal.provider(served.base_url, served.api_key)
-            agent = ReefineAgent(execution, self.trial_timeout_s, provider)
+            agent = ReefineAgent(execution, self.trial_timeout_s, services.multimodal)
             answer = answer_with_agent(workspace, services, head, request, agent)
         else:
             # Without an agent, and on every other adapter: the served model names the steps that need a tool,

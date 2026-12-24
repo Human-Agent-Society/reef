@@ -20,16 +20,32 @@ from reef.inference.engines.sglang.plugin import (
     install_runtime_load_id_updates,
 )
 from reef.inference.remote.runtime import serving_engine_config
-from reef.train.slime_backend.reef_adapters.worker_hooks import reef_rollout_env_vars
 
 
 def _load_sglang_engine_module(monkeypatch: pytest.MonkeyPatch):
     requests = types.ModuleType("requests")
     requests.get = lambda *_args, **_kwargs: None  # type: ignore[attr-defined]
     requests.post = lambda *_args, **_kwargs: None  # type: ignore[attr-defined]
+    requests.delete = lambda *_args, **_kwargs: None  # type: ignore[attr-defined]
+    requests.ConnectionError = type("ConnectionError", (Exception,), {})  # type: ignore[attr-defined]
     requests.exceptions = types.SimpleNamespace(  # type: ignore[attr-defined]
         HTTPError=type("HTTPError", (Exception,), {}),
     )
+
+    class Session:
+        def get(self, *args, **kwargs):
+            return requests.get(*args, **kwargs)  # type: ignore[attr-defined]
+
+        def post(self, *args, **kwargs):
+            return requests.post(*args, **kwargs)  # type: ignore[attr-defined]
+
+        def delete(self, *args, **kwargs):
+            return requests.delete(*args, **kwargs)  # type: ignore[attr-defined]
+
+        def close(self) -> None:
+            return None
+
+    requests.Session = Session  # type: ignore[attr-defined]
     urllib3 = types.ModuleType("urllib3")
     urllib3.__path__ = []  # type: ignore[attr-defined]
     urllib3_exceptions = types.ModuleType("urllib3.exceptions")
@@ -126,6 +142,7 @@ def test_get_runtime_load_id_uses_model_info(monkeypatch: pytest.MonkeyPatch) ->
 
     monkeypatch.setattr(module.requests, "get", get)
     engine = object.__new__(module.ReefSGLangEngine)
+    engine.http_session = module.requests.Session()
     engine.server_host = "127.0.0.1"
     engine.server_port = 30000
     engine.config = SGLangSettings("model", 1, 1, 1)
@@ -198,14 +215,6 @@ def test_disk_weight_update_does_not_implicitly_flush_kv_cache(monkeypatch: pyte
             {"model_path": "/weights/v2", "flush_cache": False, "weight_version": "engine:2"},
         )
     ]
-
-
-def test_inference_engine_does_not_inherit_or_patch_slime(monkeypatch):
-    from reef.inference.interfaces import InferenceEngine
-
-    module = _load_sglang_engine_module(monkeypatch)
-    assert module.ReefSGLangEngine.__bases__ == (InferenceEngine,)
-    assert not hasattr(module, "install_sglang_extensions")
 
 
 def test_reef_engine_carries_lora_server_args_across_ray_process(monkeypatch):
@@ -306,20 +315,6 @@ def test_adapter_prefix_check_exercises_actual_key_isolation(
         assert adapter_scoped_prefix_cache_supported() is (broken is None)
     finally:
         adapter_scoped_prefix_cache_supported.cache_clear()
-
-
-@pytest.mark.unit
-def test_sglang_plugin_environment_crosses_ray_actor_boundaries(monkeypatch: pytest.MonkeyPatch) -> None:
-    env = {
-        "SGLANG_PLUGINS": "telemetry,reef",
-        REEF_SGLANG_PLUGIN_ENV: "1",
-        "UNRELATED": "ignored",
-    }
-
-    assert reef_rollout_env_vars(env) == {
-        "SGLANG_PLUGINS": "telemetry,reef",
-        REEF_SGLANG_PLUGIN_ENV: "1",
-    }
 
 
 @pytest.mark.unit
@@ -454,6 +449,94 @@ def test_scheduler_refuses_stale_deltas_and_opens_a_session_for_each_weight_push
     ]
     assert updater._weight_update_in_progress is False
     assert current_args.weight_version == "engine:9"
+
+
+@pytest.mark.unit
+def test_paused_weight_update_reuses_one_session_across_all_buckets(monkeypatch: pytest.MonkeyPatch) -> None:
+    io_struct = types.ModuleType("sglang.srt.managers.io_struct")
+    runtime_context = types.ModuleType("sglang.srt.runtime_context")
+    components = types.ModuleType("sglang.srt.managers.scheduler_components")
+    weight_updater_mod = types.ModuleType("sglang.srt.managers.scheduler_components.weight_updater")
+    scheduler_mod = types.ModuleType("sglang.srt.managers.scheduler")
+    current_args = types.SimpleNamespace(weight_version="engine:1")
+    runtime_context.get_serving = lambda: current_args  # type: ignore[attr-defined]
+    io_struct.UpdateWeightFromDiskReqOutput = types.SimpleNamespace  # type: ignore[attr-defined]
+    io_struct.BeginWeightUpdateReqInput = lambda selector="all": types.SimpleNamespace(selector=selector)  # type: ignore[attr-defined]
+    io_struct.EndWeightUpdateReqInput = lambda: types.SimpleNamespace()  # type: ignore[attr-defined]
+
+    class Updater:
+        def __init__(self):
+            self.calls: list[str] = []
+            self._weight_update_in_progress = False
+
+        def begin_weight_update(self, recv_req):
+            assert not self._weight_update_in_progress
+            self._weight_update_in_progress = True
+            self.calls.append("begin")
+
+        def end_weight_update(self, recv_req):
+            assert self._weight_update_in_progress
+            self._weight_update_in_progress = False
+            self.calls.append("end")
+
+        def update_weights_from_disk(self, recv_req):
+            return types.SimpleNamespace(success=True, message="")
+
+        def update_weights_from_distributed(self, recv_req):
+            assert self._weight_update_in_progress
+            self.calls.append(f"dist:{recv_req.weight_version}")
+            return types.SimpleNamespace(success=True, message="")
+
+        def update_weights_from_tensor(self, recv_req):
+            assert self._weight_update_in_progress
+            self.calls.append(f"tensor:{recv_req.weight_version}")
+            return types.SimpleNamespace(success=True, message="")
+
+        def release_memory_occupation(self, recv_req):
+            self.calls.append("release")
+
+    class Scheduler:
+        def __init__(self):
+            self.weight_updater = Updater()
+
+        def pause_generation(self, recv_req):
+            self.weight_updater.calls.append("pause")
+
+        def continue_generation(self, recv_req):
+            self.weight_updater.calls.append("continue")
+
+        def is_fully_idle(self, for_health_check=False, ignore_waiting=False):
+            return True
+
+    weight_updater_mod.SchedulerWeightUpdaterManager = Updater  # type: ignore[attr-defined]
+    scheduler_mod.Scheduler = Scheduler  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "sglang.srt.runtime_context", runtime_context)
+    monkeypatch.setitem(sys.modules, "sglang.srt.managers.scheduler_components", components)
+    monkeypatch.setitem(sys.modules, "sglang.srt.managers.io_struct", io_struct)
+    monkeypatch.setitem(sys.modules, "sglang.srt.managers.scheduler_components.weight_updater", weight_updater_mod)
+    monkeypatch.setitem(sys.modules, "sglang.srt.managers.scheduler", scheduler_mod)
+
+    install_runtime_load_id_updates()
+    install_colocated_retract_offload()
+
+    scheduler = Scheduler()
+    scheduler.pause_generation(types.SimpleNamespace(mode="retract"))
+    for bucket in range(4):
+        scheduler.weight_updater.update_weights_from_distributed(
+            types.SimpleNamespace(weight_version=f"engine:{bucket}")
+        )
+    scheduler.continue_generation(types.SimpleNamespace())
+    assert scheduler.weight_updater.calls == [
+        "pause",
+        "begin",
+        "dist:engine:0",
+        "dist:engine:1",
+        "dist:engine:2",
+        "dist:engine:3",
+        "end",
+        "continue",
+    ]
+    assert scheduler.weight_updater._weight_update_in_progress is False
 
 
 @pytest.mark.unit

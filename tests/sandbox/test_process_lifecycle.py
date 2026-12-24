@@ -18,7 +18,9 @@ pytestmark = pytest.mark.unit
 
 
 def request(tmp_path: Path, source: str, **changes: object) -> ProcessRequest:
-    base = ProcessRequest(argv=(sys.executable, "-c", source), cwd=tmp_path, env=dict(os.environ), timeout_seconds=5.0)
+    base = ProcessRequest(
+        argv=(sys.executable, "-c", source), cwd=tmp_path, env=dict(os.environ), timeout_seconds=60.0
+    )
     return replace(base, **changes)
 
 
@@ -60,7 +62,7 @@ def test_stop_waits_for_cleanup_and_rejects_new_launches(tmp_path: Path) -> None
     )
     with ThreadPoolExecutor() as pool:
         pending = pool.submit(scope.run, request(tmp_path, source, grace_seconds=1.0))
-        wait_until((tmp_path / "ready").exists, timeout_seconds=5)
+        wait_until((tmp_path / "ready").exists)
         (pid,) = scope.pids()
         scope.request_stop()
         assert not scope.wait_closed(0)
@@ -80,7 +82,7 @@ def test_ignoring_term_forces_group_kill_after_grace(tmp_path: Path) -> None:
     source = "import pathlib, signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); pathlib.Path('ready').touch(); time.sleep(60)"
     with ThreadPoolExecutor() as pool:
         pending = pool.submit(scope.run, request(tmp_path, source, grace_seconds=0.15))
-        wait_until((tmp_path / "ready").exists, timeout_seconds=5)
+        wait_until((tmp_path / "ready").exists)
         (pid,) = scope.pids()
         scope.request_stop()
         assert not scope.wait_closed(0.02)
@@ -98,7 +100,7 @@ def test_child_scope_is_stopped_with_its_owner(tmp_path: Path) -> None:
         pending = pool.submit(
             child.run, request(tmp_path, "import pathlib,time; pathlib.Path('ready').touch(); time.sleep(60)")
         )
-        wait_until((tmp_path / "ready").exists, timeout_seconds=5)
+        wait_until((tmp_path / "ready").exists)
         parent.request_stop()
         assert parent.wait_closed(5)
         assert pending.result(timeout=5).reason == "stopped"

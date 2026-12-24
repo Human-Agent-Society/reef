@@ -2,28 +2,56 @@
 
 Service adapters and client code share these values. They parse mappings without
 importing an HTTP server framework. ``AgentRecord`` holds the resulting stored
-record in ``reef.core``.
+record in ``reef.protocol.records``.
 """
 
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
+from email.message import Message
 from typing import Any
 
-from reef.core.errors import ReefError
-from reef.core.records_types import SCENARIO_HEADER, RequestType, parse_references
+from reef.protocol import headers as protocol_headers
+from reef.protocol.base import ReefError
+from reef.protocol.records import RequestType, parse_references
 
-#: Harness-stamped side-channel context. The
-#: service carries each pair through to the INFERENCE record so a samples class
-#: can correlate on it, and reads no value itself. Header-free correlation stays the
-#: fallback; a tag is what a harness offers when its agent does not resend
-#: the transcript it is continuing.
-TAG_HEADER_PREFIX = "x-reef-tag-"
-#: The receipt of the earlier call of the same scenario that a model call follows (RFC #1964). The service keeps it in
-#: the record as ``metadata.parent``; the store links the call to that call when the content continues it.
-PARENT_HEADER = "x-reef-parent"
+# Backward-compatible re-exports of the wire header constants defined in reef.protocol.headers.
+ARTIFACT_HEADER = protocol_headers.ARTIFACT_HEADER
+ATTEMPT_HEADER = protocol_headers.ATTEMPT_HEADER
+BINDING_HEADER = protocol_headers.BINDING_HEADER
+CLIENT_RECORDS_CUT_HEADER = protocol_headers.CLIENT_RECORDS_CUT_HEADER
+PARENT_HEADER = protocol_headers.PARENT_HEADER
+RECORD_HEADER = protocol_headers.RECORD_HEADER
+ROLLOUT_HEADER = protocol_headers.ROLLOUT_HEADER
+SCENARIO_HEADER = protocol_headers.SCENARIO_HEADER
+SERVED_MODEL_HEADER = protocol_headers.SERVED_MODEL_HEADER
+SESSION_KEY_HEADER = protocol_headers.SESSION_KEY_HEADER
+TAG_HEADER_PREFIX = protocol_headers.TAG_HEADER_PREFIX
+
+CONTENT_LENGTH_DIGITS = re.compile(r"^[0-9]+$")
+
+
+def parse_content_length(headers: Mapping[str, str] | Message) -> int:
+    """Parse a non-negative integer ``Content-Length`` header value, or 0 when absent.
+
+    Refuses empty, negative, non-ASCII-digit, or repeated ``Content-Length`` headers with ``ValueError``.
+    """
+    if isinstance(headers, Message):
+        values = headers.get_all("Content-Length") or []
+    else:
+        values = [value for key, value in headers.items() if key.lower() == "content-length"]
+    if not values:
+        return 0
+    if len(values) != 1:
+        raise ValueError("multiple Content-Length headers are not allowed")
+    raw = values[0]
+    stripped = raw.strip(" \t")
+    if not CONTENT_LENGTH_DIGITS.fullmatch(stripped):
+        raise ValueError(f"invalid Content-Length: {raw!r}")
+    return int(stripped)
 
 
 class HeaderError(ReefError):
@@ -72,6 +100,12 @@ class ReportPayload:
     """A report carries feedback about an inference, of which a numeric score is one
     optional, common form.
 
+    Values: ``score`` is a finite number, or None for a report without one. ``feedback`` is a string, a JSON object,
+    or None. ``references`` holds the IDs of the records that the report is about, as ``parse_references`` reads
+    them. ``metadata`` is a JSON object, empty by default. ``from_dict`` makes a payload from the body of
+    ``POST /reef/report`` and checks these conditions; ``ignored_fields`` names the keys of the body that it does not
+    read. ``to_dict`` gives the stored form, without the empty fields.
+
     ``feedback`` is intentionally opaque to reef's core: it can be a plain string for
     simple text feedback, or a structured object (a rubric breakdown, judge output,
     multi-dimensional scores, or whatever a given recipe cares about) when a recipe
@@ -108,6 +142,11 @@ class ReportPayload:
             references=parse_references(payload),
             metadata=dict(metadata),
         )
+
+    @classmethod
+    def ignored_fields(cls, payload: Mapping[str, Any]) -> list[str]:
+        """The keys of ``payload`` that ``from_dict`` does not read, sorted. Reef does not store them."""
+        return sorted(payload.keys() - {known.name for known in fields(cls)})
 
     def to_dict(self) -> dict[str, Any]:
         result: dict[str, Any] = {}

@@ -10,49 +10,41 @@ from dataclasses import replace
 
 import pytest
 from tests.support.conversations import conversation
+from tests.support.coordination import memory_coordination
 from tests.support.interface_control import MemoryControl
+from tests.support.scored_runs import PassingRuns, ScoreReport
 
-from recipes.minimal.report import RunReport
-from recipes.minimal.samples import PassedRuns
-from reef.config.layout import class_reference
+from reef.control.recipe.channel import RecipeHostError
 from reef.control.recipe.classic import ClassicRecipe
-from reef.control.recipe.host import HostedSampleWorkers, RecipeHostError, SubprocessHost
-from reef.control.recipe.interface import (
-    MakeSamples,
-    RecordArrived,
-    RequestSamples,
-    SampleServiceStarted,
-    SamplesMade,
-    SkipRecords,
-    TimePassed,
-)
-from reef.core import AgentRecord, RequestType
-from reef.core.messages import MessageError
+from reef.control.recipe.host import HostedSampleWorkers, SubprocessHost
+from reef.control.recipe.interface.decisions import MakeSamples, RequestSamples, SkipRecords
+from reef.control.recipe.interface.events import RecordArrived, SampleServiceStarted, SamplesMade, TimePassed
+from reef.core.plugins import class_reference
+from reef.core.reports.teacher_context import TeacherContextReport
 from reef.core.trajectory.atif import make_trajectory
-from reef.samples import ReportSamples
-from reef.samples.base import ReadyUnit, Samples
-from reef.samples.service import (
+from reef.core.work.samples import (
     MAKE_SAMPLES_KIND,
     MAKE_SAMPLES_KIND_CONTRACT,
     RECORD_SELECTION_KIND,
     SAMPLES_QUEUE,
     MadeSamples,
     MadeSet,
-    QueuedSampleSets,
-    SampleMaker,
-    SamplesWorker,
     SampleWork,
     SetToMake,
-    StoredSampleSources,
     selection_triggers,
 )
-from reef.samples.service.making import set_to_make
-from reef.samples.service.worker import SampleProducers
+from reef.protocol.base import MessageError
+from reef.protocol.records import AgentRecord, RequestType
+from reef.samples.base import ReadyUnit, Samples
+from reef.samples.context import PipelineContext
+from reef.samples.distill import DemonstrationSamples
+from reef.samples.reports import ReportSamples
+from reef.samples.service.making import QueuedSampleSets, SampleMaker, StoredSampleSources, set_to_make
+from reef.samples.service.worker import SampleProducers, SamplesWorker
+from reef.samples.sft import SFTSamples
 from reef.samples.trajectories import TrajectorySamples, TrajectorySet
-from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
-from reef.train import PipelineContext
-from reef.train.jobs import NoJobData
+from reef.train.jobs.base import NoJobData
 
 
 def call(record_id: str) -> AgentRecord:
@@ -112,7 +104,7 @@ def storage():
     ("samples_class", "config", "report_type"),
     [
         (ReportSamples, {}, None),
-        (PassedRuns, {"min_score": 0.5}, class_reference(RunReport)),
+        (PassingRuns, {"min_score": 0.5}, class_reference(ScoreReport)),
         (TrajectorySamples, {}, None),
     ],
 )
@@ -123,7 +115,7 @@ def test_the_service_makes_the_samples_that_the_stage_made_from_the_record_ids(
     records = [call("i1"), report("r1", "i1", 0.9), call("i2"), report("r2", "i2", 0.7)]
     for record in records:
         session.records.append(record)
-    context = PipelineContext("math", report_type=RunReport if report_type else None)
+    context = PipelineContext("math", report_type=ScoreReport if report_type else None)
     units = stage_units(samples_class.from_config(config, context=context, environ={}), records)
     assert units, "the stage made sets ready"
     queue = memory_coordination().work_queue
@@ -146,8 +138,7 @@ def test_the_service_makes_the_samples_that_the_stage_made_from_the_record_ids(
 @pytest.mark.parametrize(
     ("samples_class", "config", "report_type"),
     [
-        (ReportSamples, {}, None),
-        (PassedRuns, {"min_score": 0.5}, class_reference(RunReport)),
+        (PassingRuns, {"min_score": 0.5}, class_reference(ScoreReport)),
         (TrajectorySamples, {}, None),
     ],
 )
@@ -158,7 +149,7 @@ def test_a_sample_worker_makes_the_samples_that_the_service_makes_in_its_own_pro
     records = [call("i1"), report("r1", "i1", 0.9), call("i2"), report("r2", "i2", 0.7), call("i3")]
     for record in records:
         session.records.append(record)
-    context = PipelineContext("math", report_type=RunReport if report_type else None)
+    context = PipelineContext("math", report_type=ScoreReport if report_type else None)
     units = stage_units(samples_class.from_config(config, context=context, environ={}), records[:4])
     work = work_of(units, samples_class, config, report_type)
     # A set whose record is gone is missing in both.
@@ -174,31 +165,13 @@ def test_a_sample_worker_makes_the_samples_that_the_service_makes_in_its_own_pro
 
 
 @pytest.mark.unit
-def test_the_service_with_sample_workers_never_imports_the_samples_class(storage):
+def test_a_sample_worker_that_died_fails_its_item_and_the_retry_starts_another(storage):
     scenario_storage, session = storage
     for record in (call("i1"), report("r1", "i1", 0.9)):
         session.records.append(record)
     module = "tests.support.worker_samples"
     work = SampleWork(
         "weights", "", f"{module}:WorkerOnlySamples", {}, None, (SetToMake("r1", "report", ("i1", "r1")),)
-    )
-    workers = HostedSampleWorkers(SubprocessHost())
-    try:
-        (made,) = SampleMaker(StoredSampleSources(scenario_storage), {}, workers).make("math", work).sets
-    finally:
-        workers.close()
-
-    assert made.status == "ready"
-    assert module not in sys.modules
-
-
-@pytest.mark.unit
-def test_a_sample_worker_that_died_fails_its_item_and_the_retry_starts_another(storage):
-    scenario_storage, session = storage
-    for record in (call("i1"), report("r1", "i1", 0.9)):
-        session.records.append(record)
-    work = SampleWork(
-        "weights", "", class_reference(ReportSamples), {}, None, (SetToMake("r1", "report", ("i1", "r1")),)
     )
     workers = HostedSampleWorkers(SubprocessHost())
     maker = SampleMaker(StoredSampleSources(scenario_storage), {}, workers)
@@ -218,6 +191,7 @@ def test_a_sample_worker_that_died_fails_its_item_and_the_retry_starts_another(s
         assert workers.idle == {} and not second.channel.alive()
     finally:
         workers.close()
+    assert module not in sys.modules, "only the sample workers import the samples class"
 
 
 @pytest.mark.unit
@@ -228,9 +202,9 @@ def test_a_set_that_the_class_skips_and_a_set_whose_record_is_gone_make_no_sampl
     work = SampleWork(
         "weights",
         "",
-        class_reference(PassedRuns),
+        class_reference(PassingRuns),
         {"min_score": 0.5},
-        class_reference(RunReport),
+        class_reference(ScoreReport),
         (SetToMake("r1", "report", ("i1", "r1")), SetToMake("r9", "report", ("i9", "r9"))),
     )
 
@@ -276,9 +250,9 @@ def test_sample_work_reads_back_what_it_wrote():
     work = SampleWork(
         "weights",
         "weights",
-        "recipes.minimal.samples:PassedRuns",
+        "tests.support.scored_runs:PassingRuns",
         {"min_score": 0.5},
-        "recipes.minimal.report:RunReport",
+        "tests.support.scored_runs:ScoreReport",
         (SetToMake("r1", "report", ("i1", "r1")), SetToMake("i2", "trajectory", ("i1b", "i2"), "i3")),
     )
     assert SampleWork.from_json(work.to_json()) == work
@@ -338,7 +312,7 @@ class QueuedRecipe:
 @pytest.mark.unit
 @pytest.mark.parametrize(
     ("samples_class", "config", "report_type"),
-    [(ReportSamples, {}, None), (PassedRuns, {"min_score": 0.5}, RunReport), (TrajectorySamples, {}, None)],
+    [(ReportSamples, {}, None), (PassingRuns, {"min_score": 0.5}, ScoreReport), (TrajectorySamples, {}, None)],
 )
 def test_a_stage_that_sends_its_sets_takes_in_the_samples_that_the_service_made(
     storage, samples_class, config, report_type
@@ -375,6 +349,45 @@ def test_a_stage_that_sends_its_sets_takes_in_the_samples_that_the_service_made(
 
     assert queued.made() == [(str(set_id), samples) for set_id, samples in expected]
     assert not queued.stage.background_jobs_running()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("samples_class", [DemonstrationSamples, SFTSamples])
+def test_a_report_that_cannot_train_leaves_the_other_sets_of_its_item(storage, samples_class, caplog):
+    scenario_storage, session = storage
+    records = []
+    for name, metadata in (("bad", {}), ("good1", {"teacher_context": "4"}), ("good2", {"teacher_context": "5"})):
+        scored = AgentRecord.create(
+            scenario="math",
+            request_type=RequestType.REPORT,
+            payload={"references": [f"i-{name}"], "metadata": metadata},
+            agent_record_id=f"r-{name}",
+            references=(f"i-{name}",),
+        )
+        records.extend((call(f"i-{name}"), scored))
+    for record in records:
+        session.records.append(record)
+    context = PipelineContext("math", report_type=TeacherContextReport)
+    queued = QueuedRecipe(
+        samples_class.from_config({}, context=context, environ={}), scenario_storage, {}, TeacherContextReport
+    )
+    for record in records:
+        queued.give(RecordArrived(record))
+    queued.sample_sets.flush()
+
+    assert queued.worker.run_once() is True
+
+    (item,) = queued.queue.items(SAMPLES_QUEUE, scenario="math", kind=MAKE_SAMPLES_KIND)
+    assert item.state != "failed"
+    made = MAKE_SAMPLES_KIND_CONTRACT.result_of(item)
+    assert [(made_set.set_id, made_set.status) for made_set in made.sets] == [
+        ("r-bad", "skipped"),
+        ("r-good1", "ready"),
+        ("r-good2", "ready"),
+    ]
+    assert "report r-bad does not train" in caplog.text and "no demonstration" in caplog.text
+    queued.take_in()
+    assert [set_id for set_id, _ in queued.made()] == ["r-good1", "r-good2"]
 
 
 @pytest.mark.unit

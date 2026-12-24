@@ -14,41 +14,19 @@ from collections.abc import Awaitable, Mapping
 from typing import Any, TypeVar
 
 from reef.control.dispatcher import Dispatcher
-from reef.control.scenario.factory import ModelStart
+from reef.control.scenario.registration import ModelStart
 from reef.core.errors import ScenarioNotFoundError
-from reef.core.http.wire import (
-    ReportPayload,
-    RequestHeaders,
-    parse_request_headers,
-    scenario_header,
-    with_request_tags,
-)
-from reef.core.records_types import AgentRecord, RequestType
-from reef.inference.api.routed_inference import (
-    InferenceRetryPolicy,
-    InferenceRetryTimeoutError,
-    RoutedInference,
-    RoutedRecords,
-    RoutedScenario,
-)
-from reef.inference.interfaces import ProviderConnections
+from reef.core.http.records import import_record, normalize_request_payload
+from reef.core.http.wire import RequestHeaders, parse_request_headers, scenario_header, with_request_tags
+from reef.inference.api.routed_inference import InferenceRetryPolicy, RoutedInference, RoutedRecords, RoutedScenario
+from reef.inference.connections import ProviderConnections
+from reef.protocol.records import AgentRecord, RequestType
+from reef.routing.adapter import RoutingAdapter
 from reef.routing.lifecycle import PendingWrites
-from reef.routing.manifest import RoutingAdapter
 from reef.routing.selection import TargetSelector
 
 logger = logging.getLogger(__name__)
 WriteResult = TypeVar("WriteResult")
-
-
-def normalize_request_payload(
-    request_type: RequestType,
-    payload: Mapping[str, Any],
-) -> tuple[Mapping[str, Any], tuple[str, ...]]:
-    """Normalize a typed Reef payload; a native provider body passes through."""
-    if request_type is not RequestType.REPORT:
-        return dict(payload), ()
-    report = ReportPayload.from_dict(payload)
-    return report.to_dict(), report.references
 
 
 class DispatcherRecords(RoutedRecords):
@@ -58,14 +36,19 @@ class DispatcherRecords(RoutedRecords):
     def __init__(self, dispatcher: Dispatcher) -> None:
         self.dispatcher = dispatcher
 
-    def open_scenario(self, name: str, model: str) -> RoutedScenario:
-        scenario = self.dispatcher.get_or_create_scenario(name, ModelStart(model))
+    def open_scenario(self, name: str, model: str, *, create: bool) -> RoutedScenario:
+        scenario = self.dispatcher.lifecycle.registry.get_or_create(
+            name, ModelStart(model), allow_implicit_creation=None if create else False
+        )
         if scenario is None:
             raise ScenarioNotFoundError(f"unknown scenario {name!r}")
         return RoutedScenario(scenario.operations, scenario.served_serving_config())
 
+    def has_scenario(self, name: str) -> bool:
+        return self.dispatcher.lifecycle.registry.directory.has(name)
+
     def accept_record(self, item: AgentRecord) -> AgentRecord:
-        return self.dispatcher.accept_record(item)
+        return self.dispatcher.records.accept_record(item)
 
 
 class RequestHandling:
@@ -110,8 +93,8 @@ class RequestHandling:
     def accept_request(
         self, headers: Mapping[str, str], payload: Mapping[str, Any], *, request_id: str | None = None
     ) -> tuple[str, str]:
-        """Queue a training request (``Dispatcher.accept_request``); return its scenario and ID."""
-        item = self._dispatcher.accept_request(scenario_header(headers), payload, request_id=request_id)
+        """Queue a training request (``DispatcherRecords.accept_request``); return its scenario and ID."""
+        item = self._dispatcher.records.accept_request(scenario_header(headers), payload, request_id=request_id)
         return item.scenario, item.id
 
     def accept(
@@ -121,11 +104,14 @@ class RequestHandling:
         *,
         request_type: RequestType,
         agent_record_id: str | None = None,
+        create: bool = True,
     ) -> AgentRecord:
+        """Store a request that is no model call. A missing scenario is created only when ``create`` is true
+        (``DispatcherRecords.accept_record``)."""
         if request_type is RequestType.INFERENCE:
             raise ValueError("inference requests must use infer()")
         parsed = parse_request_headers(headers, request_type)
-        return self._accept(parsed, payload, agent_record_id=agent_record_id)
+        return self._accept(parsed, payload, agent_record_id=agent_record_id, create=create)
 
     def import_record(self, headers: Mapping[str, str], body: Mapping[str, object]) -> AgentRecord:
         """Persist an existing inference or report through ordinary admission.
@@ -133,7 +119,7 @@ class RequestHandling:
         A stable client ID makes uploads retryable. The scenario comes from
         the headers, and importing never invokes an inference handler.
         """
-        return self._dispatcher.accept_record(self.prepare_import_record(headers, body))
+        return self._dispatcher.records.accept_record(import_record(headers, body))
 
     def import_records(self, headers: Mapping[str, str], body: Mapping[str, object]) -> tuple[AgentRecord, ...]:
         """Import a bounded, atomic batch using the existing record contract."""
@@ -144,31 +130,8 @@ class RequestHandling:
         for record in records:
             if not isinstance(record, Mapping):
                 raise ValueError("each record must be an object")
-            items.append(self.prepare_import_record(headers, record))
-        return self._dispatcher.accept_records(items)
-
-    def prepare_import_record(self, headers: Mapping[str, str], body: Mapping[str, object]) -> AgentRecord:
-        if body.keys() - {"agent_record_id", "request_type", "payload"}:
-            raise ValueError("record fields must be agent_record_id, request_type and payload")
-        record_id = body.get("agent_record_id")
-        if not isinstance(record_id, str) or not record_id.strip():
-            raise ValueError("agent_record_id must be a non-empty string")
-        request_type = body.get("request_type")
-        if not isinstance(request_type, str) or request_type not in ("inference", "report"):
-            raise ValueError("import request_type must be 'inference' or 'report'")
-        payload = body.get("payload")
-        if not isinstance(payload, Mapping):
-            raise ValueError("record payload must be an object")
-        parsed = parse_request_headers(headers, RequestType(request_type))
-        normalized, references = normalize_request_payload(parsed.request_type, payload)
-        return AgentRecord.create(
-            scenario=parsed.scenario,
-            request_type=parsed.request_type,
-            payload=with_request_tags(normalized, parsed),
-            agent_record_id=record_id,
-            references=references,
-            artifact_id=normalized.get("artifact_id"),
-        )
+            items.append(import_record(headers, record))
+        return self._dispatcher.records.accept_records(items)
 
     def _accept(
         self,
@@ -176,6 +139,7 @@ class RequestHandling:
         payload: Mapping[str, Any],
         *,
         agent_record_id: str | None = None,
+        create: bool = True,
     ) -> AgentRecord:
         normalized_payload, references = normalize_request_payload(parsed.request_type, payload)
         normalized_payload = with_request_tags(normalized_payload, parsed)
@@ -188,7 +152,9 @@ class RequestHandling:
             artifact_id=normalized_payload.get("artifact_id"),
         )
         try:
-            return self._dispatcher.accept_record(item)
+            if parsed.request_type is RequestType.REPORT:
+                self._dispatcher.records.check_report(item, payload)
+            return self._dispatcher.records.accept_record(item, create=create)
         except Exception as exc:
             logger.warning(
                 "dispatcher rejected %s record for scenario %r (record %s): %s: %s",
@@ -201,9 +167,4 @@ class RequestHandling:
             raise
 
 
-__all__ = [
-    "InferenceRetryPolicy",
-    "InferenceRetryTimeoutError",
-    "RequestHandling",
-    "normalize_request_payload",
-]
+__all__ = ["RequestHandling"]

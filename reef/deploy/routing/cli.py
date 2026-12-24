@@ -13,8 +13,9 @@ from reef.config.loading import load_config
 from reef.config.parsing import service_config_from_mapping
 from reef.core.errors import DeployConfigError
 from reef.deploy.orchestrator import resolve_deployment_config
-from reef.routing.managed.containers import ContainerCommandError, DockerComposeRuntime
+from reef.routing.managed.containers import ContainerCommandError
 from reef.routing.managed.deployment_controller import RoutingDeploymentController
+from reef.routing.managed.docker_compose import DockerComposeRuntime
 from reef.routing.managed.registry import DeploymentRegistry, RoutingOwnershipError
 from reef.routing.managed.renderer import render_external
 
@@ -49,7 +50,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             resolved, _ = resolve_deployment_config(load_config(path, interpolate_env=False), None, path)
             settings = service_config_from_mapping(resolved)
             if settings.routing_manifest is None:
-                raise ValueError("render needs reef.routing_manifest")
+                raise ValueError("render needs reef.routing-manifest")
             snapshot = render_external(Path(settings.routing_manifest), Path(args.output), settings.routing_deployment)
             print(json.dumps({"output": args.output, "snapshot_version": snapshot.version}))
             return

@@ -148,7 +148,7 @@ def package_owner(module: str, owners: set[str]) -> str:
     return max(matches, key=len) if matches else "__init__"
 
 
-def dependency_cycles(root: Path) -> list[str]:
+def dependency_cycles(root: Path, imports: dict[Path, list[str]]) -> list[str]:
     """Report cycles between logical owners, retaining every cross-owner import and its source."""
     source = root / "reef"
     owners = {
@@ -159,18 +159,17 @@ def dependency_cycles(root: Path) -> list[str]:
     owners.update(name for name in SUBPACKAGE_LAYERS if (source / name.replace(".", "/")).is_dir())
     graph: dict[str, set[str]] = {}
     sources: dict[tuple[str, str], list[str]] = {}
-    for path in sorted(source.rglob("*.py")):
-        module = ".".join(path.relative_to(root).with_suffix("").parts)
+    for relative, targets in imports.items():
+        module = ".".join(relative.with_suffix("").parts)
         owner = package_owner(module, owners)
         graph.setdefault(owner, set())
-        package = ".".join(path.parent.relative_to(root).parts)
-        for target in imported_modules(ast.parse(path.read_text(encoding="utf-8")), package):
+        for target in targets:
             if target != "reef" and not target.startswith("reef."):
                 continue
             dependency = package_owner(target, owners)
             if dependency != owner:
                 graph[owner].add(dependency)
-                sources.setdefault((owner, dependency), []).append(f"{path.relative_to(root)} -> {target}")
+                sources.setdefault((owner, dependency), []).append(f"{relative} -> {target}")
     try:
         tuple(TopologicalSorter({owner: sorted(dependencies) for owner, dependencies in graph.items()}).static_order())
     except CycleError as error:
@@ -212,19 +211,19 @@ def check(root: Path) -> list[str]:
         (name, LAYERS.index(layer)) for name, layer in SUBPACKAGE_LAYERS.items() if name.split(".")[0] in layer_of
     )
     owners = set(layer_of)
+    imports: dict[Path, list[str]] = {}
     for path in sorted(source.rglob("*.py")):
         relative = path.relative_to(root)
         tree = ast.parse(path.read_text(encoding="utf-8"))
         if path.name == "__init__.py" and not ast.get_docstring(tree):
             errors.append(f"{relative} has no docstring: give the package's responsibility and contract")
-        owner = package_owner(".".join(path.relative_to(root).with_suffix("").parts), owners)
-        if owner not in layer_of:
-            continue
-        for target in imported_modules(tree, ".".join(path.parent.relative_to(root).parts)):
+        imports[relative] = imported_modules(tree, ".".join(relative.parent.parts))
+        owner = package_owner(".".join(relative.with_suffix("").parts), owners)
+        for target in imports[relative]:
             if target.split(".")[0] in ("recipes", "tutorials"):
                 errors.append(f"{relative} imports {target}: reef never imports a method or an example")
                 continue
-            if target != "reef" and not target.startswith("reef."):
+            if owner not in layer_of or (target != "reef" and not target.startswith("reef.")):
                 continue
             imported = package_owner(target, owners)
             if imported == "__init__":
@@ -234,7 +233,7 @@ def check(root: Path) -> list[str]:
                     f"{relative} imports {target}: {owner} ({LAYERS[layer_of[owner]]}) imports from "
                     f"{imported} ({LAYERS[layer_of[imported]]}), a higher layer"
                 )
-    errors.extend(dependency_cycles(root))
+    errors.extend(dependency_cycles(root, imports))
     for theme, diagram in DIAGRAMS.items():
         path = root / diagram
         if not path.exists() or path.read_text(encoding="utf-8") != render(structure, theme):

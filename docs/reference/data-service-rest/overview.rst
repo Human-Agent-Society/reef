@@ -1,16 +1,22 @@
 Data Service REST APIs
 ======================
 
-In a split deployment, Control can submit training jobs, evaluation rollouts
-and sample generation requests to Data. Each service has its own REST
-contract on the same Data server. Workers call Data to collect and report
-work. Control can also append and read records synchronously.
+This API is internal. The services of one split Reef deployment use it to
+exchange work, so that they need no direct access to the work queues in SQL.
+Read this page if you operate such a deployment or change its services.
+Applications and agents use the public `HTTP API <../http-api.rst>`__ instead.
 
-The following paths are relative to ``/internal/v1``. Each link opens the
-OpenAPI file for that resource. Keep `common definitions <runtime/common.yaml>`__
-and the `message schemas <messages.schema.json>`__ alongside the files when
-resolving references. The `training walkthrough <runtime-training.rst>`__
-shows complete requests and responses from a running server.
+Control submits training jobs, evaluation rollouts and sample generation
+requests to Data. Workers call Data to collect and report work. Control can
+also append and read records synchronously. The API is optional: by default,
+each service uses the shared SQL store directly.
+
+Each resource has its own REST contract on the same Data server. The following
+paths are relative to ``/internal/v1``. Each link opens the OpenAPI file for
+that resource. Keep `common definitions <runtime/common.yaml>`__ and the
+`message schemas <messages.schema.json>`__ alongside the files when resolving
+references. The `training walkthrough <runtime-training.rst>`__ shows complete
+requests and responses from a server.
 
 .. list-table::
    :header-rows: 1
@@ -41,10 +47,13 @@ shows complete requests and responses from a running server.
      - Control selects a model through ``/serving/request``. Inference publishes routes with an ownership claim.
    * - `Transfers <runtime/data-transfers.yaml>`__ and `syncs <runtime/data-syncs.yaml>`__
      - ``/data/transfers`` and ``/data/syncs``
-     - Imports and exports belong to a data owner. An export's optional scenario filter can differ from the owner.
+     - Import, export or copy data. Imports and exports belong to a data owner. An export's optional scenario filter can differ from the owner.
    * - `Harness imports <runtime/harness-imports.yaml>`__ and `scenario deletions <runtime/scenario-deletions.yaml>`__
      - ``/harness/imports`` and ``/scenarios/deletions``
      - Look up a harness import or a scenario cleanup by ID.
+   * - `Recipe rounds <runtime/recipe-rounds.yaml>`__
+     - ``/recipes/rounds``
+     - Control queues each attempt of each round of a recipe run; Evaluation claims it and runs it as a Harbor trial.
 
 Where the code lives
 --------------------
@@ -52,12 +61,12 @@ Where the code lives
 * `Data app <../../../reef/data/app.py>`__ builds the Data Service.
   `Public routes <../../../reef/control/api/routes/data.py>`__ expose owner data.
   `Internal routes <../../../reef/data/routes.py>`__ register the methods for
-  each `collection <../../../reef/data/resources.py>`__.
+  each `collection <../../../reef/core/http/resources.py>`__.
 * `Submissions and results <../../../reef/data/tasks.py>`__,
   `worker operations <../../../reef/data/assignments.py>`__,
   `serving <../../../reef/data/serving.py>`__ and
   `records <../../../reef/data/records.py>`__ validate business requests.
-  `Resource responses <../../../reef/data/wire.py>`__ define the shared fields.
+  `Resource responses <../../../reef/core/http/data.py>`__ define the shared fields.
 * `Service selection <../../../reef/deploy/server/services.py>`__ maps ``--service data``
   to the Data Service. `Server startup <../../../reef/deploy/server/startup.py>`__ opens storage
   and configures each process's clients.
@@ -154,6 +163,24 @@ How work completes
    Data logs its sequence, omits that resource from the response and returns
    ``has_more: true``. Continue until ``has_more`` is false, even on an empty page.
 
+Message fields
+--------------
+
+A submission holds the fields of one work message beside its resource fields,
+such as ``job_id`` and ``ordering_key``. The `service reference <../services.rst>`__
+describes the fields of each payload, result and progress entry. The
+`message schemas <messages.schema.json>`__ give the same fields as JSON Schema.
+
+Data accepts only the form that Reef itself writes:
+
+* Send each required field, with ``null`` when it is nullable and has no value.
+  Only a training job can omit its nullable fields.
+* Omit an optional field that has no value, unless its schema allows ``null``.
+* Do not send unknown fields.
+
+Another form returns HTTP 422. This also applies to a ``result``. The result of
+a ``generate_tasks`` item must name the generation of its payload.
+
 Records
 -------
 
@@ -181,9 +208,9 @@ the write for seven days. Reuse the key and body after a lost reply.
 Changing the body under that key returns HTTP 409. Reads and empty polls
 reserve no keys. Records use the separate identity rules above.
 
-The SQL upgrade adds ``work_item.submission_mode``, ``work_item.cancelled``, ``work_request`` and
-``work_signing_key`` even when HTTP is disabled. Existing work is treated as
-appended, so a later coalescing request can create a separate queued item.
+The SQL upgrade adds ``work_item.submission_mode``, ``work_item.cancelled``,
+``work_item.queue_sequence``, ``work_request`` and ``work_signing_key`` even when
+HTTP is disabled. Existing work is treated as appended, so a later coalescing request can create a separate queued item.
 Earlier failures retain their prior classification because their cause cannot be inferred from error text.
 Protect the store and its backups because they contain private inputs and
 the signing key. Drain workers before changing transport across a deployment.
@@ -195,6 +222,5 @@ artifacts, scenario state and internal record consumption and change tracking.
 The SQL scheduler remains in place. No Temporal installation is required.
 
 `RFC #2123 <https://github.com/Human-Agent-Society/reef/issues/2123>`__ tracks
-the design review. The `original proposal <proposal.rst>`__ covers a wider
-storage boundary and an earlier generic task format. Use the contracts
-linked above when calling the running server.
+a wider design, with shared metadata behind the same API. The server does not
+implement that design.

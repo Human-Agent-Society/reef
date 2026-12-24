@@ -4,8 +4,8 @@
   backends and submits and polls the jobs of weight trainers, and closes
   replaced instances. ``training_manager`` runs the training manager.
 - ``samples`` runs the record selections of the scenarios of this process.
-- ``store_changes`` watches the shared store for what other processes add, and ``data_sync`` syncs a
-  loaded scenario with the items of its owner.
+- ``store_changes`` schedules artifact copies and sample selection and wakes local trainers on store changes.
+- ``data_sync`` syncs a loaded scenario with the items of its owner.
 - ``served_models`` queues artifact startup and renews its lease in control. ``serving`` loads the selected artifacts in
   the inference service and publishes their routes.
 - ``scenario_deletes`` holds the cleanup of deleted scenarios, and

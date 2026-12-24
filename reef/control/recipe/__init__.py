@@ -27,23 +27,25 @@ weights or the harness*. This package holds everything a method binds to:
 - ``activation`` — ``ScenarioActivation``: the activation of a scenario's recipe, which answers ``ArtifactMade``
   and ``ArtifactEvaluated`` with ``Activate`` or ``KeepInactive``. The committer and the evaluation results act on
   its answer.
-- ``context`` — ``RunContext`` gives one invocation its inputs, steps and calls to other recipes.
-- ``program`` — deterministic replay and ``Sequence``, a recipe with a fixed list of calls.
-- ``runs`` — ``StepRunner`` runs all recipes on one trainer. It checks permissions and stores run history.
-  ``triggers`` chooses when a runtime starts a configured recipe. ``procedure`` keeps existing imports working.
-- ``training`` — a weight recipe trains one job with its configured objective and parameters.
-- ``research`` — ``AutoResearcher`` compares candidates from one start on the same evaluation tasks.
-- ``rounds`` — ``Rounds`` improves an artifact in rounds of rollouts, processing, training and scoring.
-- ``directed`` — ``Directed`` waits for an agent or a person to choose each step within configured limits.
 - ``host`` — a recipe in its own process: the frames between control and the recipe, the recipe's server,
   control's ``RecipeChannel`` and the ``SubprocessHost`` that starts one.
 - ``interface`` — the decision interface of RFC #1861: the events that control gives a recipe, the decisions
   that a recipe gives control, and the job plan. A recipe that implements ``RecipeAlgorithm`` acts only through it.
 
-The package also gives the base class of each class that a weight recipe names, so that one import holds the whole
-contract: ``Report`` (``report``), ``ReportSamples`` (``samples``), ``Jobs`` (``jobs``), ``WeightAlgorithm`` or
-``HarnessAlgorithm`` (``algorithm``) and ``Evaluation`` (``evaluation``), with the ``VersionScores`` that an
-evaluation reads.
+A recipe directory (RFC #2370) is the other kind of recipe: a scenario runs it in rounds, and control imports nothing
+from it.
+
+- ``sources`` keeps the uploaded recipe directories by digest, and ``directory`` reads and checks the manifest of one
+  when a run starts.
+- ``rounds/`` holds the rounds of the recipe runs. ``rounds.models`` and ``rounds.store`` keep each scenario's recipe
+  runs, their rounds, the state of their scripts, the fingerprint of each training request that a run filed, the
+  summary of each decided round and the files that the last one carried. ``rounds.access`` checks in that store that
+  the round of a round token is open, for control's round routes and for the inference service. ``rounds.training``
+  reads where the training request of a round's ``train`` action stands, and the metrics of its ended job.
+  ``rounds.loop`` holds ``RoundLoop``, control's loop that opens each round, queues its trial (``recipe_rounds``),
+  decides it, tries a failed round again, and opens the next round when its condition holds or ends a finished run.
+  ``rounds.worker`` holds ``RoundTrialWorker``, the evaluation service's worker that runs each round as a Harbor
+  trial.
 
 The activation rule is part of this contract, not a separate subsystem:
 every ``Recipe`` carries ``activation``, built from the top-level
@@ -52,7 +54,7 @@ events (``activation``), whether an artifact serves. The contract lives in
 ``reef.core.activation``; the built-in rules live in ``reef.evaluation``.
 
 A recipe file can make a method of the classes that Reef ships, with no class of its own: it mounts
-``reef.control.recipe:WeightTrainingRecipe`` and names the report type, the samples class of ``reef.samples``, the
+``reef.plugins.samples:WeightTrainingRecipe`` and names the report type, the samples class of ``reef.samples``, the
 jobs class of ``reef.train.jobs`` and the job parameters, such as the ``objective``. Other learning methods live
 outside the core package. The repository's sibling
 ``recipes`` tree contains cookbook implementations, but Reef neither imports
@@ -72,41 +74,3 @@ one it trains (``Recipe.trained_component``). Scenario coordination
 consumes recipes. Recipes depend on ``train``, ``harness``, ``artifact`` and
 ``storage`` for the types of their values; none imports this package.
 """
-
-from reef.control.recipe.base import Recipe, WeightTrainingRecipe
-from reef.control.recipe.composite import CompositeRecipe
-from reef.control.recipe.config import load_recipe_config
-from reef.control.recipe.config_fields import config_field
-from reef.control.recipe.context import Checkpoint, RunContext
-from reef.control.recipe.errors import RecipeConfigError
-from reef.control.recipe.loading import build_recipe, load_recipe
-from reef.control.recipe.registry import recipe_class_for
-from reef.core.activation import ActivationRule
-from reef.core.evaluation import Evaluation, VersionScores
-from reef.core.reports import Report
-from reef.samples import ReportSamples
-from reef.train.harness_backend.contract import HarnessAlgorithm
-from reef.train.jobs import Jobs
-from reef.train.objectives import WeightAlgorithm
-
-__all__ = [
-    "ActivationRule",
-    "Checkpoint",
-    "CompositeRecipe",
-    "Evaluation",
-    "HarnessAlgorithm",
-    "Jobs",
-    "Recipe",
-    "RecipeConfigError",
-    "Report",
-    "ReportSamples",
-    "RunContext",
-    "VersionScores",
-    "WeightAlgorithm",
-    "WeightTrainingRecipe",
-    "build_recipe",
-    "config_field",
-    "load_recipe",
-    "load_recipe_config",
-    "recipe_class_for",
-]

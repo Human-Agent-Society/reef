@@ -13,7 +13,7 @@ import math
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 
-from reef.core.values import JsonValue, require_text
+from reef.protocol.base import JsonValue, require_text
 
 
 def require_json(value: object, name: str) -> JsonValue:

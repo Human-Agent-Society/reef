@@ -1,86 +1,126 @@
-"""Every recipe of the repository is in the standard form: its class names the four classes of a recipe.
+"""Every recipe of the repository is in the standard form: a recipe directory, and no recipe class.
 
-The page "Write a recipe" (``docs/developer-guide/write-a-recipe.rst``) gives the form. A recipe that goes back to an
-overridden hook, a table of references or a file named after an internal concept fails here.
+The page "Write a recipe" (``docs/developer-guide/write-a-recipe.rst``) gives the form. A recipe that goes back to a
+recipe class or a file named after an internal concept fails here.
 """
 
 from __future__ import annotations
 
-import importlib
+import ast
+import json
 from pathlib import Path
 
 import pytest
+from tests.support.cookbook import cookbook_files
 
-from reef.control.recipe.base import Recipe, WeightTrainingRecipe
-from reef.control.recipe.harness import HarnessEvolutionRecipe
-from reef.core.evaluation import Evaluation
-from reef.train.jobs import DistillJobData
-from reef.train.jobs.traces import TraceJobData
+from reef.core.recipe_rounds.manifest import read_recipe_manifest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-#: A cookbook recipe keeps its class in ``recipe.py``.
-RECIPE_MODULES = sorted(
-    ".".join(path.relative_to(REPO_ROOT).with_suffix("").parts) for path in (REPO_ROOT / "recipes").rglob("recipe.py")
+COOKBOOK = cookbook_files(REPO_ROOT)
+#: The recipe directories, and the config files of their examples (``reef recipe run --config @config.json``).
+RECIPE_DIRECTORIES = [path.parent for path in COOKBOOK if path.match("recipe/recipe.yml")]
+RUN_CONFIGS = [
+    (directory, path)
+    for directory in RECIPE_DIRECTORIES
+    for path in COOKBOOK
+    if path.is_relative_to(directory.parent / "examples") and path.match("config*.json")
+]
+#: The config keys that hold the address, the key or the API of a model. ``inference.models`` of the deployment file
+#: holds them for every recipe.
+MODEL_ADDRESS_KEYS = {"model_url", "model_api", "model_api_key_env", "models", "served_api"}
+
+
+def recipe_classes(source: str) -> list[str]:
+    """The classes of the module ``source`` that derive from a class whose name ends with ``Recipe``: directly, by
+    another name that an import or an assignment gives it, or through another class of the module."""
+    tree = ast.parse(source)
+    #: What each name of the module stands for: the class that it was imported or assigned from.
+    names: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            names.update({alias.asname: alias.name for alias in node.names if alias.asname})
+        elif isinstance(node, ast.Assign) and isinstance(node.value, (ast.Name, ast.Attribute)):
+            names.update({name.id: ast.unparse(node.value) for name in node.targets if isinstance(name, ast.Name)})
+    classes = {node.name: node.bases for node in ast.walk(tree) if isinstance(node, ast.ClassDef)}
+
+    def is_recipe(name: str, seen: frozenset[str] = frozenset()) -> bool:
+        if name in seen:
+            return False
+        if name.endswith("Recipe"):
+            return True
+        seen |= {name}
+        if name in classes:
+            return any(is_recipe(base_name(base), seen) for base in classes[name])
+        return name in names and is_recipe(names[name], seen)
+
+    return [name for name, bases in classes.items() if any(is_recipe(base_name(base)) for base in bases)]
+
+
+def base_name(base: ast.expr) -> str:
+    """The name of the class ``base``, without the type arguments of a generic one."""
+    return ast.unparse(base.value if isinstance(base, ast.Subscript) else base)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("source", "classes"),
+    [
+        ("class A(HarnessEvolutionRecipe): pass", ["A"]),
+        ("class A(host.Recipe): pass", ["A"]),
+        ("class A(Recipe[int]): pass", ["A"]),
+        ("from reef.plugins.recipe_host import HarnessEvolutionRecipe as Base\nclass A(Base): pass", ["A"]),
+        ("import reef.plugins.recipe_host as host\nBase = host.Recipe\nclass A(Base): pass", ["A"]),
+        ("from host import Recipe as Base\nclass A(Base): pass\nclass B(A): pass", ["A", "B"]),
+        ("from host import RecipeError as Base\nclass A(Base): pass\nclass B: pass", []),
+    ],
 )
-#: The hooks that the declarations replace: no recipe overrides one.
-REPLACED_HOOKS = ("report_type", "pipeline_spec", "default_parameters")
-
-
-def recipe_classes() -> list[type[Recipe]]:
-    """The recipe classes that the recipe modules of the repository define, in the order of the modules."""
-    found: list[type[Recipe]] = []
-    for name in RECIPE_MODULES:
-        module = importlib.import_module(name)
-        found.extend(
-            value
-            for value in vars(module).values()
-            if isinstance(value, type) and issubclass(value, Recipe) and value.__module__ == name
-        )
-    return found
-
-
-RECIPES = recipe_classes()
-
-
-def reference(recipe: type[Recipe]) -> str:
-    return f"{recipe.__module__}:{recipe.__qualname__}"
+def test_the_check_finds_a_recipe_class_by_any_name(source: str, classes: list[str]) -> None:
+    assert recipe_classes(source) == classes
 
 
 @pytest.mark.unit
-def test_the_repository_has_the_recipes_that_the_test_checks() -> None:
-    names = {recipe.__name__ for recipe in RECIPES}
-    assert {"MinimalRecipe", "TTTDRecipe", "ReefineRecipe"} <= names
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("recipe", RECIPES, ids=reference)
-def test_a_recipe_class_names_one_class_for_each_service(recipe: type[Recipe]) -> None:
-    declared = vars(recipe)
-    services = ["report", "samples", "algorithm", "evaluation"]
-    if not issubclass(recipe, (HarnessEvolutionRecipe, WeightTrainingRecipe)):
-        pytest.fail(f"{reference(recipe)} is neither a weight recipe nor a harness recipe")
-    missing = [name for name in services if name not in declared]
-    assert (
-        not missing
-    ), f"{reference(recipe)} does not name {', '.join(missing)}: write each attribute with its comment"
-    overridden = {name for name in REPLACED_HOOKS if name in declared}
-    assert not overridden, f"{reference(recipe)} overrides {', '.join(sorted(overridden))}: name the classes instead"
-    # The data of a job belongs to the samples and has a default: a recipe names a jobs class only when it is
-    # another class than the default of its base class.
-    default_jobs = TraceJobData if issubclass(recipe, HarnessEvolutionRecipe) else DistillJobData
-    assert declared.get("jobs") is not default_jobs, f"{reference(recipe)} names the default jobs class: remove it"
-    # One base class for the evaluation of every recipe, weights or harness.
-    assert issubclass(recipe.evaluation, Evaluation)
+def test_the_cookbook_has_no_recipe_class() -> None:
+    classes = [
+        f"{path.relative_to(REPO_ROOT)}: {name}"
+        for path in COOKBOOK
+        if path.suffix == ".py"
+        for name in recipe_classes(path.read_text(encoding="utf-8"))
+    ]
+    assert not classes, f"write a recipe directory in place of a recipe class: {classes}"
 
 
 @pytest.mark.unit
 def test_a_recipe_package_has_no_file_of_the_older_layout() -> None:
-    older = sorted(
+    older = [
         str(path.relative_to(REPO_ROOT))
-        for name in ("stages.py", "method.py")
-        for path in (REPO_ROOT / "recipes").rglob(name)
-    )
-    older += sorted(str(path.relative_to(REPO_ROOT)) for path in (REPO_ROOT / "recipes").rglob("slime/objective.py"))
+        for path in COOKBOOK
+        if path.name in ("stages.py", "method.py") or path.match("slime/objective.py")
+    ]
     assert (
         not older
     ), f"name each file by the service that runs it (samples.py, jobs.py, algorithm.py, worker.py): {older}"
+
+
+@pytest.mark.unit
+def test_an_example_config_sets_only_keys_that_its_recipe_declares() -> None:
+    assert RUN_CONFIGS
+    for directory, path in RUN_CONFIGS:
+        # Reef refuses a run with another key.
+        unknown = set(json.loads(path.read_text())) - set(read_recipe_manifest(directory).config)
+        assert not unknown, f"{path.relative_to(REPO_ROOT)}: {sorted(unknown)}"
+
+
+@pytest.mark.unit
+def test_a_recipe_names_each_model_that_it_calls() -> None:
+    callers = 0
+    for directory in RECIPE_DIRECTORIES:
+        manifest = read_recipe_manifest(directory)
+        config = manifest.config
+        names = [key for key in config if key in ("model", "judge_model", "extract_model")]
+        if names:
+            callers += 1
+            assert "model_timeout_s" in config, directory
+            assert not MODEL_ADDRESS_KEYS & set(config) and not manifest.src.secrets, directory
+            for key in names:
+                assert config[key] in ("active", ""), f"{directory}: active is the model that the scenario serves"
+    assert callers == 5

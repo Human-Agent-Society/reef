@@ -18,8 +18,9 @@ from reef.config.loading import load_config
 from reef.config.parsing import normalize_service_config, service_config_from_mapping
 from reef.config.training import training_deployment_for
 from reef.deploy.orchestrator import resolve_deployment_config
-from reef.deploy.scenario_cli import RECIPE_FILE_SECTIONS, recipe_object
-from reef.deploy.server.startup import DeploymentRecipes, connect_weight_objects
+from reef.deploy.scenario_cli import recipe_object
+from reef.deploy.server.startup_recipes import DeploymentRecipes, connect_weight_objects
+from reef.storage.scenario.store import RECIPE_FILE_SECTIONS
 from reef.testing import OfflinePipeline
 from reef.train.component import training_backend_facts
 
@@ -29,13 +30,19 @@ def example_paths():
     return {
         # Guidance's launcher supplies these paths before resolving its deployment.
         "GUIDANCE_MODEL_PATH": os.environ.get("GUIDANCE_MODEL_PATH") or "/tmp/reef-test-model",
+        "REEF_INFERENCE_HOST": os.environ.get("REEF_INFERENCE_HOST") or "127.0.0.1",
         "GUIDANCE_STATE_DIR": os.environ.get("GUIDANCE_STATE_DIR") or "/tmp/reef-test-guidance",
+        # The OpenClaw-RL launcher's state root and host address.
+        "OPENCLAWRL_RUN_DIR": os.environ.get("OPENCLAWRL_RUN_DIR") or "/tmp/reef-openclawrl",
+        "OPENCLAWRL_HOST_IP": os.environ.get("OPENCLAWRL_HOST_IP") or "127.0.0.1",
         # The paths that the AutoEnvScaling Slime example reads from the shell.
         "REEF_AUTOENVSCALING_MODEL_PATH": os.environ.get("REEF_AUTOENVSCALING_MODEL_PATH") or "/tmp/reef-model",
         "REEF_AUTOENVSCALING_STATE_DIR": os.environ.get("REEF_AUTOENVSCALING_STATE_DIR") or "/tmp/reef-aes",
         "REEF_AUTOENVSCALING_SEEDS_PATH": os.environ.get("REEF_AUTOENVSCALING_SEEDS_PATH") or "/tmp/reef-seeds",
         # The paths that the continual-environments Slime example reads from the shell.
         "REEF_CONTINUAL_ENVS_MODEL_PATH": os.environ.get("REEF_CONTINUAL_ENVS_MODEL_PATH") or "/tmp/reef-model",
+        # The address at which the rounds' containers of the SAO IMO-AnswerBench example reach Reef.
+        "SAO_RECIPE_API_URL": os.environ.get("SAO_RECIPE_API_URL") or "http://172.17.0.1:8900",
         "REEF_CONTINUAL_ENVS_STATE_DIR": os.environ.get("REEF_CONTINUAL_ENVS_STATE_DIR") or "/tmp/reef-ce",
     }
 
@@ -121,7 +128,7 @@ def deployment_layout(config):
 def load_harness_deployment(path):
     """The resolved config of the harness example deployment file at ``path``, with the recipe sections of its
     recipe file (``recipe_file_of``) at the top level, as ``recipe_config_from_file_layout`` reads them."""
-    from reef.control.recipe.config import recipe_config_from_file_layout
+    from tests.support.recipe_files import recipe_config_from_file_layout
 
     return {**load_deployment(path), **recipe_config_from_file_layout(load_config(recipe_file_of(path)))}
 

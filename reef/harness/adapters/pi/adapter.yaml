@@ -17,6 +17,8 @@ install:
   package: "@earendil-works/pi-coding-agent"
   version: "0.84.2"
   binary_path: "node_modules/.bin/pi"
+  # The task extension loads this SDK from the agent bundle, even in an offline container.
+  packages: ["@modelcontextprotocol/sdk@1.32.3"]
 renderer: reef.harness.adapters.pi.render:PiAdapterRenderer
 # What Reef may evolve: each kind of file, at its path in the package. A config/<target>.json of
 # the tree merges into that config file (config, below).
@@ -99,6 +101,12 @@ run:
       PI_SKIP_VERSION_CHECK: "1"
     # Where the skills of a Harbor task go (environment.skills_dir): the agent's own skills directory.
     skills: pi-agent/skills
+    mcp:
+      target: mcp
+      key: mcpServers
+      stdio: {type: stdio, command: "{command}", args: "{args}"}
+      sse: {type: sse, url: "{url}"}
+      streamable-http: {type: http, url: "{url}"}
   # How a person's machine runs pi on a snapshot: the person's own ~/.pi/agent stays. pi install
   # adds the package to it, and pi loads the package in place in every session; on a name both
   # define, the snapshot's wins. pi reads models.json only from its own directory, so an extension
@@ -154,3 +162,9 @@ config:
       - key: providers.reef
         match: Each(Key(IsIn(["api", "apiKey", "baseUrl", "models"])))
         reason: Reef's model binding chooses the provider, the endpoint, the credential and the model
+  mcp:
+    path: "pi-agent/mcp.json"
+    checks:
+      - key: "."
+        match: Eq({})
+        reason: Reef writes the MCP servers of a task

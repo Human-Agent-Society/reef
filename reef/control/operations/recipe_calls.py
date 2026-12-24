@@ -5,7 +5,7 @@ its own thread, and gives the recipe the end of each one:
 
 - ``StartEvaluation``: it starts the evaluation (``ArtifactEvaluations.start``) and gives its end when the
   evaluation ends, whichever way it ends.
-- ``RequestTraining``: it files the training request (``Dispatcher.accept_request``) and gives the answer at once.
+- ``RequestTraining``: it files the training request (``DispatcherRecords.accept_request``) and gives the answer at once.
 - ``ProcessTrajectories``: it starts a run of the deployment's ``TrajectoryProcessor`` and gives the run's end when
   it ends. A Reef service uses Reef's own processor (``reef.control.operations.scored_rollouts``), and a deployment
   can give the runner another one (``RecipeCallRunner.use_processor``).
@@ -20,43 +20,24 @@ from __future__ import annotations
 import logging
 import queue
 import threading
-from abc import ABC, abstractmethod
-from collections.abc import Mapping
+import time
 
 from reef.control.dispatcher import Dispatcher
-from reef.control.operations.artifact_evaluations import ArtifactEvaluations
-from reef.control.recipe.interface import CallFinished, RequestTraining, StartEvaluation
+from reef.control.evaluations.artifact_evaluations import ArtifactEvaluations
+from reef.control.operations.trajectory_processor import TrajectoryProcessor
+from reef.control.recipe.interface.decisions import RequestTraining, StartEvaluation
+from reef.control.recipe.interface.events import CallFinished
 from reef.control.trainers.recipe_calls import RecipeCall, RecipeCalls
-from reef.core.errors import ReefError, ScenarioNotFoundError
-from reef.core.values import JsonValue
+from reef.control.training_requests import ScenarioTrainingRequests
+from reef.core.errors import ScenarioNotFoundError
+from reef.core.work.training_requests import request_of
+from reef.protocol.base import ReefError
 from reef.storage.scenario.evaluations import EvaluationRecipeCall
-from reef.train.training_requests import ScenarioTrainingRequests, request_of
 
 logger = logging.getLogger(__name__)
 
 #: How long the runner waits for a call before it reads the open evaluations and processor runs again.
 POLL_SECONDS = 5.0
-
-
-class TrajectoryProcessor(ABC):
-    """Turns trajectories of a scenario's owner into a trajectory set, one run for each request of a recipe.
-
-    A run is named by the scenario, its owner and ``run_id``, a non-empty ID that control makes from the recipe's
-    call. ``request`` and the result are JSON objects that the processor defines: Reef reads neither.
-
-    Purpose: a deployment implements it and gives it to ``RecipeCallRunner`` (``use_processor``), which calls it for
-    each ``ProcessTrajectories`` of a recipe, from one thread.
-    """
-
-    @abstractmethod
-    def start(self, scenario: str, owner: str, run_id: str, request: Mapping[str, JsonValue]) -> None:
-        """Start the run ``run_id`` of ``request``, or do nothing when the processor holds a run ``run_id`` of the
-        scenario. Raise ``ValueError`` for a request that the processor refuses."""
-
-    @abstractmethod
-    def end(self, scenario: str, owner: str, run_id: str) -> Mapping[str, JsonValue] | None:
-        """The result of the run ``run_id`` when it finished, or None while it runs. Raise ``ReefError`` with the
-        reason for a run that failed, and for a run that the processor does not hold."""
 
 
 class RecipeCallRunner:
@@ -126,31 +107,52 @@ class RecipeCallRunner:
         processor refuses, and the answer of a training request that control queued. Keep an evaluation and a
         processor run open until it ends."""
         decision = call.decision
+        expired = decision.deadline is not None and time.time() >= decision.deadline
         try:
             if isinstance(decision, StartEvaluation):
                 stored = self.evaluations.start(
                     call.scenario,
                     {**decision.request, "start_id": call.key},
                     recipe_call=EvaluationRecipeCall(call.trainer, decision.call_id),
+                    existing_only=decision.cancel or expired,
                 )
+                if decision.cancel or expired:
+                    self.evaluations.cancel(call.scenario, stored.evaluation_id)
                 self.open_evaluations[(call.scenario, stored.evaluation_id)] = call
             elif isinstance(decision, RequestTraining):
                 # A restart can replay a request that an earlier version filed under the scenario-local ID.
-                previous = ScenarioTrainingRequests(self.dispatcher.queue, call.scenario).get(call.local_key)
+                previous = ScenarioTrainingRequests(self.dispatcher.coordination.work_queue, call.scenario).get(
+                    call.local_key
+                )
                 request_id = call.key if previous is None else previous.id
-                item = self.dispatcher.accept_request(call.scenario, decision.request, request_id=request_id)
+                if expired:
+                    self.dispatcher.records.cancel_request(call.scenario, request_id)
+                    return
+                if decision.cancel_request_id is not None:
+                    if decision.cancel_request_id != request_id:
+                        raise ValueError("the request does not belong to this recipe call")
+                    if self.dispatcher.records.cancel_request(call.scenario, request_id) is None:
+                        raise ValueError("no training request matches this recipe call")
+                    # Only the terminal commit can say whether cancellation won the race.
+                    return
+                item = self.dispatcher.records.accept_request(call.scenario, decision.request, request_id=request_id)
                 result = {"request_id": item.id, "samples": len(request_of(item).samples)}
                 self.calls.deliver(call, CallFinished(decision.call_id, result=result))
             else:
-                owner = self.dispatcher.scenario_owner(call.scenario)
+                owner = self.dispatcher.settings.scenario_owner(call.scenario)
                 if owner is None:
                     raise ScenarioNotFoundError(f"unknown scenario {call.scenario!r}")
                 if self.processor is None:
                     raise ValueError("this deployment has no trajectory processor")
+                if expired:
+                    self.processor.cancel(call.scenario, owner, call.key)
+                    return
                 self.processor.start(call.scenario, owner, call.key, decision.request)
                 self.open_runs[(call.scenario, call.key)] = (call, owner)
         except (ReefError, ValueError, NotImplementedError) as exc:
-            self.calls.deliver(call, CallFinished(decision.call_id, error=str(exc) or type(exc).__name__))
+            failure = str(exc) or type(exc).__name__
+            cancel_id = decision.cancel_request_id if isinstance(decision, RequestTraining) else None
+            self.calls.deliver(call, CallFinished(decision.call_id, error=failure, request_id=cancel_id))
 
     def end_evaluations(self) -> None:
         """Give back the end of each open evaluation that ended: the result of one that finished, and the error of
@@ -158,7 +160,7 @@ class RecipeCallRunner:
         for (scenario, evaluation_id), call in list(self.open_evaluations.items()):
             call_id = call.decision.call_id
             try:
-                with self.dispatcher.locked_scenario(scenario) as current:
+                with self.dispatcher.lifecycle.access.locked(scenario) as current:
                     stored = current.store.evaluations.read(evaluation_id)
             except ScenarioNotFoundError:
                 stored = None
@@ -174,7 +176,11 @@ class RecipeCallRunner:
                     },
                 )
             elif stored.error is not None:
-                finished = CallFinished(call_id, error=stored.error)
+                finished = CallFinished(
+                    call_id,
+                    error=stored.error,
+                    cancelled_id=evaluation_id if stored.stop_reason == "cancelled" else None,
+                )
             else:
                 continue
             self.calls.deliver(call, finished)
@@ -198,4 +204,4 @@ class RecipeCallRunner:
             self.open_runs.pop((scenario, run_id))
 
 
-__all__ = ["RecipeCallRunner", "TrajectoryProcessor"]
+__all__ = ["RecipeCallRunner"]

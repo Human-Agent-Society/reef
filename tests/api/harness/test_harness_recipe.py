@@ -9,12 +9,16 @@ import dataclasses
 import hashlib
 import json
 import re
+import tarfile
 from contextlib import closing
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
+from tests.support.coordination import memory_coordination
+from tests.support.fixed_recipe import FixedRecipe
 from tests.support.harness_jobs import (
     COMPONENT,
     MODEL,
@@ -53,65 +57,65 @@ from tests.support.harness_service import (
     seed_root,
 )
 from tests.support.records import memory_records
-from tests.support.samples import data_storage, sample_store
+from tests.support.samples import sample_store
 from tests.support.strategies import resolve_task_scorer
+from tests.support.task_split import write_split_manifest
 from tests.support.trainers import recipe_trainer
 from tests.support.trajectories import recorded_trajectory
 
-from reef.artifact import Artifact
+from reef.artifact.artifact import Artifact
+from reef.artifact.backend import ArtifactBackend
 from reef.control.api.app import create_app
+from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
-from reef.control.recipe import RecipeConfigError
+from reef.control.recipe.errors import RecipeConfigError
 from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.control.recipe.loading import load_recipe
 from reef.control.recipe.registry import recipe_class_for
-from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects, ServedEndpoint, harness_models, harness_served_model
-from reef.control.trainers.pipeline import PipelineStores, TrainingPipeline
+from reef.control.trainers.pipeline import TrainingPipeline
+from reef.control.trainers.pipeline_job_data import PipelineStores
 from reef.control.trainers.trainer import Trainer
 from reef.core.activation import MadeArtifact
 from reef.core.errors import ConfigError
-from reef.core.evaluation import Evaluation, RolloutScore, VersionScores
+from reef.core.evaluation.policy import RolloutRequest
 from reef.core.plugins import PluginConfigError, PluginReference
 from reef.core.prompts import untrusted_text
-from reef.core.reports import ScoredRolloutReport
-from reef.core.tasks import HarborTask, TaskSplit, write_harbor_task, write_split_manifest
+from reef.core.reports.scored_rollout import ScoredRolloutReport
+from reef.core.tasks.harbor import HarborTask, write_harbor_task
+from reef.core.tasks.split import TaskSplit
 from reef.evaluation.activation import AlwaysActivate, NeverActivate
-from reef.evaluation.harness import (
-    ComparePolicy,
-    EvaluationSettings,
-    FloorPolicy,
-    HarnessCandidateEvaluator,
-    NoEvaluationPolicy,
-    TaskEvaluationWorker,
-    evaluation_selection,
-    verifier_reward,
-)
-from reef.evaluation.harness.runner import run_task
+from reef.evaluation.harness.evaluator import HarnessCandidateEvaluator
+from reef.evaluation.harness.policy import ComparePolicy, FloorPolicy, NoEvaluationPolicy
+from reef.evaluation.harness.runner import BatchRuns, TaskEvaluationWorker, evaluation_selection
+from reef.evaluation.harness.scoring import ScoredRun, verifier_reward
+from reef.evaluation.harness.settings import EvaluationSettings
 from reef.execution.executor.config import ExecutorSettings
 from reef.execution.sandbox.bwrap import BwrapExecutor
 from reef.execution.sandbox.process import LocalExecutor
 from reef.harness.adapters import get_adapter
 from reef.harness.runs.harness_models import HarnessModels
 from reef.harness.runs.model_binding import ModelBinding, ModelBindingError, ModelBindings
-from reef.harness.runs.run import TaskResult
-from reef.harness.tree import HarnessTree, TreePatch
+from reef.harness.runs.run import TaskResult, TrajectoryKeepError, run_task
+from reef.harness.tree.tree import HarnessTree, TreePatch
+from reef.inference.contracts import InferenceRuntime
 from reef.inference.http import InferenceProxyRuntime, resolve_proxy_runtime
-from reef.inference.interfaces import InferenceRuntime
+from reef.protocol.evaluation.scores import RolloutScore
+from reef.protocol.evaluation.selection import Evaluation, VersionScores
+from reef.protocol.training.job_data import JobData
 from reef.samples.context import PipelineContext
 from reef.samples.reports import ReportSamples
-from reef.storage.data.store import NewItem
+from reef.storage.data.items import NewItem
 from reef.storage.scenario.samples import StoredSample
-from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
-from reef.train.backend import ComponentArtifacts
 from reef.train.harness_backend.backend import HarnessBackend
 from reef.train.harness_backend.component import HarnessTrainingComponent
 from reef.train.harness_backend.facts import HarnessFacts
+from reef.train.harness_backend.job_values import ComponentArtifacts
 from reef.train.harness_backend.settings import EvolutionSettings, HarnessDeploymentSettings, HarnessJobSettings
 from reef.train.harness_backend.state import HarnessState
 from reef.train.jobs.traces import TraceJobData, TrainTaskJobData
-from reef.train.types import JobData, TrainingCommit
+from reef.train.types.results import TrainingCommit
 
 MARKER = TreePatch(changed_rules("marker rules\n"))
 #: The models a scorer receives in a run worker's tests: the deployment's served model alone.
@@ -246,7 +250,7 @@ INVALID_SETTINGS = {
     # The jobs class's job_samples sets the size of a step; the evolution section has no batch_size.
     "batch-size": ({"batch_size": 2}, "evolution: unknown config fields: batch_size"),
     "run-budget": ({"max_runs_per_step": -1}, r"evolution\.max_runs_per_step must be at least 0"),
-    "state-dir": ({"state_dir": " "}, r"harness\.state_dir must be a non-empty path"),
+    "state-dir": ({"state_dir": " "}, r"harness\.state-dir must be a non-empty path"),
     # The activation section decides whether a kept tree serves; these evolution settings are gone.
     "served-model": ({"models": {"served": {"url": "http://x", "model": "m"}}}, "may not name a model 'served'"),
     "policy": ({"evaluation": {"policy": "best"}}, r"evaluation\.policy must be one of compare, floor, none"),
@@ -255,7 +259,7 @@ INVALID_SETTINGS = {
     "floor-score": ({"evaluation": {"floor_score": 0}}, r"evaluation\.floor_score must be positive"),
     "repeats": ({"evaluation": {"repeats": 0}}, r"evaluation\.repeats must be at least 1"),
     "timeout": ({"evaluation": {"task_timeout_s": 0}}, r"evaluation\.task_timeout_s must be positive"),
-    "residue-type": ({"evaluation": {"forbid_residue": "maybe"}}, r"evaluation\.forbid_residue must be a valid bool"),
+    "residue-type": ({"evaluation": {"forbid_residue": "maybe"}}, r"evaluation\.forbid-residue must be a valid bool"),
     "collector-alone": (
         {"evaluation": {"collector": f"{SUPPORT}:NoCollection"}},
         r"collector applies only with evaluation\.collect_failures",
@@ -613,7 +617,7 @@ def test_each_step_evaluates_on_the_eval_split_of_the_imported_tasks_as_the_step
     configured, _ = from_config(evolution_config(binary=str(make_pi_binary(tmp_path)), state_dir=str(tmp_path / "c")))
     assert "evaluation_split" not in configured.stages().jobs.config
     root = tmp_path / "tasks"
-    with closing(data_storage()) as storage, closing(storage.open("s")) as session:
+    with closing(SQLiteScenarioStorage()) as storage, closing(storage.open("s")) as session:
         samples = sample_store(storage, "s", session)
 
         def import_task(name: str, split: str) -> StoredSample:
@@ -695,18 +699,18 @@ def test_recipe_builds_the_stages_its_pipeline_section_names(tmp_path: Path) -> 
             runtime=proxy,
         )
     )
-    stages = (records.pipeline.samples, records.pipeline.jobs)
+    stages = (records.pipeline.classic_recipe.samples, records.pipeline.classic_recipe.jobs)
     assert [type(stage).__name__ for stage in stages] == ["InferenceSamples", "TraceJobData"]
     # The stage config sets job_samples and the buffer.
-    assert (records.job_samples, records.pipeline.buffer_size) == (2, 6)
+    assert (records.job_samples, records.pipeline.facts.buffer_size) == (2, 6)
 
     reported = trainer_of(*from_config(settings(), runtime=proxy))
-    stages = (reported.pipeline.samples, reported.pipeline.jobs)
+    stages = (reported.pipeline.classic_recipe.samples, reported.pipeline.classic_recipe.jobs)
     assert [type(stage).__name__ for stage in stages] == ["ReportSamples", "TraceJobData"]
     # A job takes one sample by default, and the default buffer holds the data of one job.
-    assert (reported.job_samples, reported.pipeline.buffer_size) == (1, 1)
+    assert (reported.job_samples, reported.pipeline.facts.buffer_size) == (1, 1)
     sized = trainer_of(*from_config(settings(pipeline={"jobs": {"config": {"job_samples": 3}}}), runtime=proxy))
-    assert (sized.job_samples, sized.pipeline.buffer_size) == (3, 3)
+    assert (sized.job_samples, sized.pipeline.facts.buffer_size) == (3, 3)
 
     with pytest.raises(RecipeConfigError, match="does not consume"):
         from_config(settings({"batch_size": 2}))
@@ -858,9 +862,7 @@ def test_the_served_binding_targets_the_scenario_evaluation_route() -> None:
     assert served.served("org/project").base_url == "http://127.0.0.1:8900/reef/scenarios/org%2Fproject/evaluation"
     assert served.served().base_url == "http://upstream.test"
     # The harness service reads the same model for the layer that a client installs.
-    with_models = dataclasses.replace(
-        live, harness_facts=HarnessFacts(get_adapter("pi")), harness_models=models_of(live)
-    )
+    with_models = dataclasses.replace(live, harness=HarnessFacts(get_adapter("pi")), harness_models=models_of(live))
     assert harness_served_model(with_models, "agent", "harness") == models_of(live).served("agent")
     # A component of a composite names itself, so its candidate's calls leave its own served hooks out.
     component = models_of(
@@ -986,7 +988,8 @@ def test_failed_runs_are_counted_never_scored(tmp_path: Path) -> None:
     recipe, live = harness_recipe(
         tmp_path, lambda workspace, services: MARKER, binary=str(tmp_path / "no-such-binary")
     )
-    result = step(backend_of(recipe, live))
+    with closing(backend_of(recipe, live)) as backend:
+        result = step(backend)
     assert result.metrics["run_failures"] == 2  # both sides, one task
     assert result.metrics["selected"] is False  # both failed: a tie
     json.loads(json.dumps(result.metrics, allow_nan=False))
@@ -998,16 +1001,95 @@ def test_a_scorer_that_fails_or_returns_no_number_aborts_the_step_and_the_next_o
 
     patches = iter((MARKER,))
     backend, _ = harness_backend(tmp_path, lambda workspace, services: next(patches, None), score=broken)
-    with pytest.raises(RuntimeError, match="run scorer bug"):
-        step(backend)
-    assert step(backend).metrics["skipped"] == UNCHANGED
+    with closing(backend):
+        with pytest.raises(RuntimeError, match="run scorer bug"):
+            step(backend)
+        assert step(backend).metrics["skipped"] == UNCHANGED
 
     (tmp_path / "nan").mkdir()
     backend, _ = harness_backend(
         tmp_path / "nan", lambda workspace, services: MARKER, score=lambda task, result: float("nan")
     )
-    with pytest.raises(ValueError, match="run scorer returned a non-finite score"):
+    with closing(backend), pytest.raises(ValueError, match="run scorer returned a non-finite score"):
         step(backend)
+
+
+def test_a_wave_keeps_its_finished_runs_when_another_run_raises(tmp_path: Path) -> None:
+    """A run that finished joins the history also when another run of its wave raised, so a later call does not
+    run it again."""
+
+    def score(task, result):
+        if task == "bad":
+            raise RuntimeError("run scorer bug")
+        return 1.0
+
+    backend, _ = harness_backend(tmp_path, lambda workspace, services: MARKER, score=score)
+    try:
+        backend.history.add_candidate(PI_SEED, step=1, origin="seed")
+        for _ in range(2):
+            with pytest.raises(RuntimeError, match="run scorer bug"):
+                backend.evaluator.runs(PI_SEED, ["good", "bad"], repeats=1, step=1)
+            assert [record.task for record in backend.history.runs] == ["good"]
+        assert backend.evaluator.runs_to_run(PI_SEED, ["good", "bad"], repeats=1) == 1
+    finally:
+        backend.close()
+
+
+class StubBatchPool:
+    """A worker pool that returns one fixed batch; it records nothing and runs nothing."""
+
+    def __init__(self, batch: BatchRuns) -> None:
+        self.batch = batch
+        self.closed = False
+
+    def run_batch(self, runs, models) -> BatchRuns:
+        return self.batch
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def record_archive(text: str) -> bytes:
+    buffer = BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
+        data = text.encode()
+        info = tarfile.TarInfo("record.txt")
+        info.size = len(data)
+        archive.addfile(info, BytesIO(data))
+    return buffer.getvalue()
+
+
+def test_a_record_that_does_not_extract_keeps_the_other_runs_of_its_batch(tmp_path: Path) -> None:
+    """One run whose record archive does not extract does not finish; the other runs of its batch still do."""
+    backend, _ = harness_backend(tmp_path, lambda workspace, services: MARKER)
+    try:
+        evaluator = backend.evaluator
+        harness = evaluator.policy_harness(PI_SEED)
+        good_dir, bad_dir = tmp_path / "good-record", tmp_path / "bad-record"
+        requests = [
+            RolloutRequest(harness, evaluator.policy_model, "good", good_dir),
+            RolloutRequest(harness, evaluator.policy_model, "bad", bad_dir),
+        ]
+        good = ScoredRun(RolloutScore(1.0), None, record_archive=record_archive("kept"))
+        broken = ScoredRun(RolloutScore(1.0), None, record_archive=b"not an archive")
+        evaluator.worker_pool = StubBatchPool(BatchRuns(2, {0: good, 1: broken}, None))  # type: ignore[assignment]
+        batch = evaluator.run_batch(requests)
+        assert sorted(batch.finished) == [0]
+        assert isinstance(batch.error, TrajectoryKeepError)
+        assert (good_dir / "record.txt").read_text() == "kept"
+        # The run error of a batch stays its error; the extraction failure is a note on it.
+        run_error = RuntimeError("run scorer bug")
+        evaluator.worker_pool = StubBatchPool(BatchRuns(2, {0: broken}, run_error))  # type: ignore[assignment]
+        batch = evaluator.run_batch(
+            [
+                RolloutRequest(harness, evaluator.policy_model, "bad", tmp_path / "bad-record-again"),
+                RolloutRequest(harness, evaluator.policy_model, "bad", tmp_path / "raised-record"),
+            ]
+        )
+        assert batch.finished == {} and batch.error is run_error
+        assert any("also failed to extract" in note for note in run_error.__notes__)
+    finally:
+        backend.close()
 
 
 def task_order_score(task, result):
@@ -1016,23 +1098,25 @@ def task_order_score(task, result):
     return float(task == "task two")
 
 
-def test_evaluation_workers_run_both_sides_in_one_wave(tmp_path: Path) -> None:
-    """With more than one worker, evaluation runs of the candidate and the current tree run at once and
-    still report in task order."""
+def test_two_evaluation_workers_are_processes_that_run_both_sides_at_once(tmp_path: Path, caplog) -> None:
+    """With more than one worker, a run of the candidate and a run of the current tree run at once, and the scores
+    still come in task order. One worker runs in this process."""
     barrier = tmp_path / "barrier"
     barrier.mkdir()
     binary = tmp_path / "fake-pi-barrier"
+    # Each run names its side and waits until the other side runs too.
     binary.write_text(
-        "#!/usr/bin/env python3\nimport os,time\nfrom pathlib import Path\n"
-        f"barrier=Path({str(barrier)!r})\n"
-        "(barrier / str(os.getpid())).touch()\n"
-        "deadline=time.monotonic()+10\n"
-        "while len(list(barrier.iterdir())) < 4:\n"
-        "    if time.monotonic() > deadline: raise RuntimeError('workers did not overlap')\n"
-        "    time.sleep(0.01)\n"
-        "session=Path(os.environ['PI_CODING_AGENT_SESSION_DIR'])\n"
-        "session.mkdir(parents=True,exist_ok=True)\n"
-        "(session/'session.jsonl').write_text('{\"type\":\"agent_end\"}\\n')\n"
+        PI_FAKE.replace(
+            "session_dir.mkdir(parents=True, exist_ok=True)",
+            "session_dir.mkdir(parents=True, exist_ok=True)\n"
+            "import time\n"
+            f"barrier = Path({str(barrier)!r})\n"
+            "(barrier / ('candidate' if 'marker' in (package / 'rules.md').read_text() else 'current')).touch()\n"
+            "deadline = time.monotonic() + 30\n"
+            "while len(list(barrier.iterdir())) < 2:\n"
+            "    if time.monotonic() > deadline: raise RuntimeError('the two sides did not overlap')\n"
+            "    time.sleep(0.01)\n",
+        )
     )
     binary.chmod(0o755)
     recipe, live = harness_recipe(
@@ -1042,30 +1126,19 @@ def test_evaluation_workers_run_both_sides_in_one_wave(tmp_path: Path) -> None:
         score=task_order_score,
         tasks=("task one", "task two"),
     )
-    backend = backend_of(*rebuilt_recipe(recipe, live, worker_executor=ExecutorSettings(workers=4)))
+    with closing(backend_of(*rebuilt_recipe(recipe, live, worker_executor=ExecutorSettings(workers=1)))) as single:
+        assert single.evaluator.worker_pool.selection.settings.backend == "uni"
+    backend = backend_of(*rebuilt_recipe(recipe, live, worker_executor=ExecutorSettings(workers=2)))
     prepared = backend.prepare_job(JobData("demo:1"), HarnessState().to_json(), 0, head=head_of(backend))
     try:
-        evaluation = backend.evaluate(prepared.candidate)
-        assert len(list(barrier.iterdir())) == 4
+        assert backend.evaluator.worker_pool.requirements.gpus_per_worker == 0
+        with caplog.at_level("INFO"):
+            evaluation = backend.evaluate(prepared.candidate)
+        assert "executor=mp" in caplog.text
         assert flat(evaluation.metrics["candidate_scores"]) == [0.0, 1.0]
         assert flat(evaluation.metrics["current_scores"]) == [0.0, 1.0]
     finally:
         backend.close()
-
-
-@pytest.mark.parametrize("workers, expected", [(1, "uni"), (2, "mp")])
-def test_real_runs_run_on_the_selected_worker_backend(tmp_path, workers, expected, caplog):
-    recipe, live = harness_recipe(tmp_path, lambda workspace, services: MARKER, tasks=("task one", "task two"))
-    backend = backend_of(*rebuilt_recipe(recipe, live, worker_executor=ExecutorSettings(workers=workers)))
-    assert backend.evaluator.worker_pool.selection.settings.backend == expected
-    assert backend.evaluator.worker_pool.requirements.gpus_per_worker == 0
-    prepared = backend.prepare_job(JobData("demo:1"), HarnessState().to_json(), 0, head=head_of(backend))
-    with caplog.at_level("INFO"):
-        result = backend.evaluate(prepared.candidate)
-    assert flat(result.metrics["candidate_scores"]) == [1.0, 1.0]
-    assert flat(result.metrics["current_scores"]) == [0.0, 0.0]
-    assert f"executor={expected}" in caplog.text
-    backend.close()
 
 
 def run_worker_for(adapter: str, scorer) -> TaskEvaluationWorker:
@@ -1156,10 +1229,11 @@ def test_a_task_trial_that_never_ran_ranks_as_a_run_that_could_not_run() -> None
     # The trial never ran: the environment, not the tree, failed it.
     assert scored.score.is_failed and scored.failure is not None
     assert scored.failure.stage == "trial" and scored.failure.cause == "docker build failed"
-    # A verifier that ran and wrote nothing is the agent's loss: it scores through the scorer.
+    # A verifier that ran and wrote nothing gave no score: a 0 would judge the tree for the verifier's fault.
     wrote_nothing = TaskResult(exit_code=1, stdout="", stderr="", trajectory=(row(""),), residue=())
     scored = worker.score_result(wrote_nothing, "task one", MODELS)
-    assert scored.score == RolloutScore.scored(0.0) and scored.failure is not None and scored.failure.stage == "exit"
+    assert scored.score.is_failed and scored.failure is not None
+    assert scored.failure.stage == "verifier" and scored.failure.cause == "the verifier for 'task one' wrote no reward"
 
 
 def test_a_task_run_with_atif_steps_scores_by_its_verifier() -> None:
@@ -1240,7 +1314,7 @@ def test_a_restart_without_a_durable_log_keeps_a_held_tree_inactive(tmp_path: Pa
     factory = harness_repository(tmp_path)
 
     def open_dispatcher() -> Dispatcher:
-        return Dispatcher(
+        return assemble_dispatcher(
             factory,
             live=live,
             local_artifact_dir=tmp_path / "staged",
@@ -1248,25 +1322,25 @@ def test_a_restart_without_a_durable_log_keeps_a_held_tree_inactive(tmp_path: Pa
             hold_local_cycles=True,
             coordination=memory_coordination(),
             recipes=FixedRecipe(built),
-        )
+        ).start()
 
     dispatcher = open_dispatcher()
     try:
-        scenario = dispatcher.get_or_create_scenario("review")
+        scenario = dispatcher.lifecycle.registry.get_or_create("review")
         assert scenario is not None
-        served = scenario.current_snapshot()
+        served = scenario.repository.require_current_artifact()
         run_step(scenario, "1")
         tip = scenario.repository.require_checkpoint_artifact()
-        assert tip != served and scenario.current_snapshot() == served
+        assert tip != served and scenario.repository.require_current_artifact() == served
     finally:
         dispatcher.close()
 
     reopened = open_dispatcher()
     try:
-        recovered = reopened.get_or_create_scenario("review")
+        recovered = reopened.lifecycle.registry.get_or_create("review")
         assert recovered is not None
         assert recovered.repository.require_checkpoint_artifact() == tip
-        assert recovered.current_snapshot() == served
+        assert recovered.repository.require_current_artifact() == served
     finally:
         reopened.close()
 
@@ -1283,21 +1357,23 @@ def test_never_activation_keeps_the_kept_tree_inactive_until_activated(tmp_path:
         hold_local_cycles=True,
     )
     try:
-        scenario = dispatcher.get_or_create_scenario("review")
+        scenario = dispatcher.lifecycle.registry.get_or_create("review")
         assert scenario is not None
-        head_before = scenario.current_snapshot()
+        head_before = scenario.repository.require_current_artifact()
         result = run_step(scenario, "1")
         assert result.changed_kinds == {"rules"}
         record = last_made(scenario)
         assert record.operation == "training" and record.activated is False and record.checkpoint is True
-        assert scenario.current_snapshot() == head_before
-        row = scenario.artifacts()[0]
-        assert row["artifact_id"] == scenario.repository.resolve(record.snapshot).artifact_id
+        assert scenario.repository.require_current_artifact() == head_before
+        row = scenario.artifact_catalog.artifacts()[0]
+        assert row["artifact_id"] == scenario.repository.materialize(record.snapshot).artifact_id
         assert row["active"] is False
         components = scenario.components
         held_files = components.read_files(scenario.resolve_artifact(row["artifact_id"])[1])
         assert any("marker" in text for text in held_files.values())
-        served_files = components.read_files(scenario.repository.resolve(scenario.current_snapshot()))
+        served_files = components.read_files(
+            scenario.repository.materialize(scenario.repository.require_current_artifact())
+        )
         assert not any("marker" in text for text in served_files.values())
 
         async def activate() -> None:
@@ -1323,12 +1399,14 @@ def test_never_activation_keeps_the_kept_tree_inactive_until_activated(tmp_path:
                 await client.close()
 
         asyncio.run(activate())
-        assert scenario.current_snapshot() == record.snapshot
-        served_files = components.read_files(scenario.repository.resolve(scenario.current_snapshot()))
+        assert scenario.repository.require_current_artifact() == record.snapshot
+        served_files = components.read_files(
+            scenario.repository.materialize(scenario.repository.require_current_artifact())
+        )
         assert any("marker" in text for text in served_files.values())
         last = scenario.store.history()[-1]
         assert last.operation == "activate" and last.snapshot == record.snapshot
-        assert scenario.artifacts()[0]["active"] is True
+        assert scenario.artifact_catalog.artifacts()[0]["active"] is True
     finally:
         dispatcher.close()
 
@@ -1336,56 +1414,30 @@ def test_never_activation_keeps_the_kept_tree_inactive_until_activated(tmp_path:
 def test_a_harness_trainer_evolves_the_tree_it_was_told_to_train_from(tmp_path: Path) -> None:
     """``train-from`` sets the tree the next step evolves; what serves stays, and a restart keeps the start."""
 
-    def markers(task: str, result: TaskResult) -> float:
-        return float(result.trajectory[-1]["rules"].count("marker"))
-
-    def recipe(*labels: str) -> tuple[HarnessEvolutionRecipe, LiveObjects]:
-        """Each step appends one marker line, named by the next label, to the rules of the tree it evolves."""
-        remaining = iter(labels)
-
-        def method(workspace, services):
-            label = next(remaining, None)
-            if label is None:
-                return None
-            return TreePatch(changed_rules(workspace.tree().files["rules.md"] + f"marker {label}\n"))
-
-        return harness_recipe(tmp_path, method, score=markers)
-
-    def open_dispatcher(built: HarnessEvolutionRecipe, live: LiveObjects) -> Dispatcher:
-        return Dispatcher(
-            factory,
-            live=live,
-            local_artifact_dir=tmp_path / "staged",
-            scenario_storage=SQLiteScenarioStorage(tmp_path / "agent-record"),
-            hold_local_cycles=True,
-            coordination=memory_coordination(),
-            recipes=FixedRecipe(built),
-        )
-
     def rules_of(scenario, artifact_id: str) -> str:
         """Every file text of ``artifact_id``, joined: the rules render into one of them."""
         files = scenario.components.read_files(scenario.resolve_artifact(artifact_id)[1])
         return "".join(files.values())
 
-    first_recipe = recipe("r1", "r2")
+    first_recipe = marker_recipe(tmp_path, "r1", "r2")
     # One repository across the restart, as a durable backend keeps it.
     factory = harness_repository(tmp_path)
-    dispatcher = open_dispatcher(*first_recipe)
+    dispatcher = restartable_dispatcher(tmp_path, factory, *first_recipe)
     try:
-        scenario = dispatcher.get_or_create_scenario("start")
+        scenario = dispatcher.lifecycle.registry.get_or_create("start")
         assert scenario is not None
         for suffix in ("1", "2"):
             result = run_step(scenario, suffix)
             assert result.artifact is not None
-        second, first = scenario.artifacts()[:2]
+        second, first = scenario.artifact_catalog.artifacts()[:2]
         assert second["active"] and "marker r2" in rules_of(scenario, second["artifact_id"])
 
-        started = dispatcher.train_from("start", first["artifact_id"])
+        started = dispatcher.artifacts.train_from("start", first["artifact_id"])
         assert (started.artifact_id, started.component) == (first["artifact_id"], first["component"])
         # What serves stays the second snapshot.
         assert scenario.artifact_status()[COMPONENT]["active"] == second["artifact_id"]
         record = scenario.store.history()[-1]
-        assert (record.operation, scenario.repository.resolve(record.snapshot).artifact_id) == (
+        assert (record.operation, scenario.repository.materialize(record.snapshot).artifact_id) == (
             "train_from",
             first["artifact_id"],
         )
@@ -1393,9 +1445,9 @@ def test_a_harness_trainer_evolves_the_tree_it_was_told_to_train_from(tmp_path: 
         dispatcher.close()
 
     # A restart before the trainer's next commit takes the start again from the train_from record.
-    restarted = open_dispatcher(*recipe("r3"))
+    restarted = restartable_dispatcher(tmp_path, factory, *marker_recipe(tmp_path, "r3"))
     try:
-        scenario = restarted.get_or_create_scenario("start")
+        scenario = restarted.lifecycle.registry.get_or_create("start")
         assert scenario is not None
         assert scenario.artifact_status()[COMPONENT]["active"] == second["artifact_id"]
         # The next step evolves the first snapshot's tree: r3 joins r1, and r2 is not there. It publishes on the
@@ -1407,7 +1459,7 @@ def test_a_harness_trainer_evolves_the_tree_it_was_told_to_train_from(tmp_path: 
             newest.made_artifact
             and newest.snapshot.parent_revision == scenario.resolve_artifact(second["artifact_id"])[1].ref.revision
         )
-        evolved = rules_of(scenario, scenario.repository.resolve(newest.snapshot).artifact_id)
+        evolved = rules_of(scenario, scenario.repository.materialize(newest.snapshot).artifact_id)
         assert "marker r1" in evolved and "marker r3" in evolved and "marker r2" not in evolved
     finally:
         restarted.close()
@@ -1417,45 +1469,19 @@ def test_a_sync_serves_at_once_and_is_the_training_start_after_a_restart(tmp_pat
     """A sync commits a person's tree as a snapshot that serves at once and that the next step evolves; a restart
     reads both from the sync record."""
 
-    def markers(task: str, result: TaskResult) -> float:
-        return float(result.trajectory[-1]["rules"].count("marker"))
-
-    def recipe(*labels: str) -> tuple[HarnessEvolutionRecipe, LiveObjects]:
-        """Each step appends one marker line, named by the next label, to the rules of the tree it evolves."""
-        remaining = iter(labels)
-
-        def method(workspace, services):
-            label = next(remaining, None)
-            if label is None:
-                return None
-            return TreePatch(changed_rules(workspace.tree().files["rules.md"] + f"marker {label}\n"))
-
-        return harness_recipe(tmp_path, method, score=markers)
-
-    def open_dispatcher(built: HarnessEvolutionRecipe, live: LiveObjects) -> Dispatcher:
-        return Dispatcher(
-            factory,
-            live=live,
-            local_artifact_dir=tmp_path / "staged",
-            scenario_storage=SQLiteScenarioStorage(tmp_path / "agent-record"),
-            hold_local_cycles=True,
-            coordination=memory_coordination(),
-            recipes=FixedRecipe(built),
-        )
-
-    first_recipe = recipe("r1")
+    first_recipe = marker_recipe(tmp_path, "r1")
     # One repository across the restart, as a durable backend keeps it.
     factory = harness_repository(tmp_path)
-    dispatcher = open_dispatcher(*first_recipe)
+    dispatcher = restartable_dispatcher(tmp_path, factory, *first_recipe)
     try:
-        scenario = dispatcher.get_or_create_scenario("sync")
+        scenario = dispatcher.lifecycle.registry.get_or_create("sync")
         assert scenario is not None
         assert run_step(scenario, "1").artifact is not None
         trained = last_made(scenario).snapshot.revision
         # The person's tree: the seed's rules with a line of their own, without the trained marker.
         person = tmp_path / "person"
         PI_SEED.apply(TreePatch(changed_rules("Answer briefly.\nmarker person\n"))).write(person)
-        synced = dispatcher.sync_artifact(
+        synced = dispatcher.artifacts.sync_artifact(
             "sync",
             Artifact.local(person),
             component=COMPONENT,
@@ -1463,7 +1489,11 @@ def test_a_sync_serves_at_once_and_is_the_training_start_after_a_restart(tmp_pat
             metrics={"sync": {"files": 2}},
         )
         record = scenario.store.history()[-1]
-        assert (record.operation, record.snapshot, record.component) == ("sync", scenario.current_snapshot(), None)
+        assert (record.operation, record.snapshot, record.component) == (
+            "sync",
+            scenario.repository.require_current_artifact(),
+            None,
+        )
         assert record.checkpoint and record.activates and record.metrics["sync"] == {"files": 2}
         assert scenario.artifact_selection().components[COMPONENT] == synced.artifact_id
         assert scenario.artifact_status()[COMPONENT] == {
@@ -1473,9 +1503,9 @@ def test_a_sync_serves_at_once_and_is_the_training_start_after_a_restart(tmp_pat
     finally:
         dispatcher.close()
 
-    restarted = open_dispatcher(*recipe("r2"))
+    restarted = restartable_dispatcher(tmp_path, factory, *marker_recipe(tmp_path, "r2"))
     try:
-        scenario = restarted.get_or_create_scenario("sync")
+        scenario = restarted.lifecycle.registry.get_or_create("sync")
         assert scenario is not None
         assert scenario.artifact_selection().components[COMPONENT] == synced.artifact_id
         assert scenario.artifact_status()[COMPONENT]["training_start"] == synced.artifact_id
@@ -1486,7 +1516,7 @@ def test_a_sync_serves_at_once_and_is_the_training_start_after_a_restart(tmp_pat
         newest = last_made(scenario)
         assert newest.made_artifact and newest.snapshot.parent_revision == trained
         files = scenario.components.read_files(
-            scenario.snapshot_queries.artifact_for_version(newest.snapshot.revision)
+            scenario.repository.materialize(scenario.snapshot_queries.find_snapshot(newest.snapshot.revision)[0])
         )
         evolved = "".join(files.values())
         assert "marker person" in evolved and "marker r2" in evolved and "marker r1" not in evolved
@@ -1513,7 +1543,7 @@ def test_a_publish_keeps_the_source_tree_and_the_jobs_tree_is_the_next_start(tmp
         tmp_path, *harness_recipe(tmp_path, lambda workspace, services: MARKER), hold_local_cycles=True
     )
     try:
-        scenario = dispatcher.get_or_create_scenario("render-cleanup")
+        scenario = dispatcher.lifecycle.registry.get_or_create("render-cleanup")
         assert scenario is not None
         report_once(scenario, "1")
         result = drive_job(scenario)
@@ -1523,10 +1553,43 @@ def test_a_publish_keeps_the_source_tree_and_the_jobs_tree_is_the_next_start(tmp
         # The job's kept tree outlives the commit: the next job starts from it.
         source = Path(scenario.trainer.state["start"])
         assert source.is_dir() and (source / "rules.md").read_text() == "marker rules\n"
-        committed = scenario.repository.resolve(scenario.current_snapshot())
+        committed = scenario.repository.materialize(scenario.repository.require_current_artifact())
         assert (committed.local_path / "rules.md").read_text() == "marker rules\n"
     finally:
         dispatcher.close()
+
+
+def marker_count(task: str, result: TaskResult) -> float:
+    """The score of a run: the number of marker lines in the rules it ran with."""
+    return float(result.trajectory[-1]["rules"].count("marker"))
+
+
+def marker_recipe(tmp_path: Path, *labels: str) -> tuple[HarnessEvolutionRecipe, LiveObjects]:
+    """Each step appends one marker line, named by the next label, to the rules of the tree it evolves."""
+    remaining = iter(labels)
+
+    def method(workspace, services):
+        label = next(remaining, None)
+        if label is None:
+            return None
+        return TreePatch(changed_rules(workspace.tree().files["rules.md"] + f"marker {label}\n"))
+
+    return harness_recipe(tmp_path, method, score=marker_count)
+
+
+def restartable_dispatcher(
+    tmp_path: Path, repository: ArtifactBackend, built: HarnessEvolutionRecipe, live: LiveObjects
+) -> Dispatcher:
+    """A dispatcher over ``built`` whose repository and commit history outlive it, so a second one restarts it."""
+    return assemble_dispatcher(
+        repository,
+        live=live,
+        local_artifact_dir=tmp_path / "staged",
+        scenario_storage=SQLiteScenarioStorage(tmp_path / "agent-record"),
+        hold_local_cycles=True,
+        coordination=memory_coordination(),
+        recipes=FixedRecipe(built),
+    ).start()
 
 
 def last_made(scenario):
@@ -1551,7 +1614,7 @@ def test_a_keyed_candidate_leaves_no_key_material_in_the_commit_history(tmp_path
     def dispatcher() -> Dispatcher:
         # Each process makes its own harness component, as each service process builds its recipe.
         recipe, rebuilt_live = rebuilt_recipe(built, live)
-        return Dispatcher(
+        return assemble_dispatcher(
             repository,
             live=rebuilt_live,
             local_artifact_dir=tmp_path / "staged",
@@ -1559,11 +1622,11 @@ def test_a_keyed_candidate_leaves_no_key_material_in_the_commit_history(tmp_path
             hold_local_cycles=True,
             coordination=memory_coordination(),
             recipes=FixedRecipe(recipe),
-        )
+        ).start()
 
     first = dispatcher()
     try:
-        scenario = first.get_or_create_scenario("leak-476")
+        scenario = first.lifecycle.registry.get_or_create("leak-476")
         assert scenario is not None
         result = run_step(scenario, "1")
         assert "inline credential" in result.metrics["skipped"] and result.artifact is None
@@ -1576,7 +1639,7 @@ def test_a_keyed_candidate_leaves_no_key_material_in_the_commit_history(tmp_path
 
     restarted = dispatcher()
     try:
-        recovered = restarted.get_or_create_scenario("leak-476")
+        recovered = restarted.lifecycle.registry.get_or_create("leak-476")
         # The step's job committed its submission and its end.
         assert recovered is not None and recovered.commit_number == 2
         assert run_step(recovered, "2").metrics["skipped"] == UNCHANGED

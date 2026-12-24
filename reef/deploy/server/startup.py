@@ -1,9 +1,10 @@
-"""Assemble the Reef server's app from settings: dispatcher, registry, app.
+"""Assemble the Reef server's app from settings: the stores, the dispatcher, the app.
 
 This is the service's composition logic — a :class:`ServiceSettings` in, a
 running aiohttp application out. It knows nothing about the deployment config
 format; ``reef.deploy`` translates YAML into these settings and
-orchestrates processes around the result.
+orchestrates processes around the result. ``reef.deploy.server.startup_recipes`` builds the recipes and the live
+objects. ``build_dispatcher`` lists the order in which a process builds its parts.
 """
 
 from __future__ import annotations
@@ -14,409 +15,80 @@ import os
 import signal
 from collections.abc import AsyncIterator, Mapping
 from contextlib import suppress
-from dataclasses import asdict, dataclass, replace
+from dataclasses import replace
 from pathlib import Path
-from typing import Any
 
 from aiohttp import web
 
-from reef.artifact.repository import ConfigurableRepositoryBackendFactory, RepositoryBackendContext
+from reef.artifact.backend import ArtifactBackend, RepositoryBackendContext
 from reef.artifact.sources import ArtifactSources
-from reef.config.parsing import mounted_recipe_settings
-from reef.config.settings import RecipeSettings, ServiceSettings
-from reef.config.training import training_deployment_for, training_recipe_config
-from reef.control.api.app import create_app
+from reef.config.settings import ServiceSettings, setting_name
+from reef.control.api.app import assemble_evaluations, create_app
+from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
-from reef.control.operations.artifact_evaluations import ArtifactEvaluations, NewArtifacts
+from reef.control.evaluations.automatic import NewArtifacts
 from reef.control.operations.artifact_imports import ArtifactImports
 from reef.control.operations.data_transfer import ArchiveWriters
-from reef.control.operations.evaluation_reads import EvaluationReads
 from reef.control.operations.harness_imports import HarnessSyncWorker
 from reef.control.operations.recipe_calls import RecipeCallRunner
 from reef.control.operations.scored_rollouts import ScoredRolloutProcessor
-from reef.control.recipe import Recipe, WeightTrainingRecipe
-from reef.control.recipe.base import ALGORITHM_SECTION
-from reef.control.recipe.config_fields import resolve_config_field_values
-from reef.control.recipe.host import recipe_host
-from reef.control.recipe.loading import build_recipe, load_recipe, weight_training_selection
-from reef.control.recipe.registry import recipe_class_for
+from reef.control.recipe.host import ProcessHost, RecipeHost, recipe_host
+from reef.control.recipe.rounds.worker import RoundTrialWorker
+from reef.control.recipe.sources import RecipeSources, recipe_sources
 from reef.control.scenario.admission import ScenarioAdmission, ScenarioLimits
-from reef.control.scenario.factory import RecipeLoader
-from reef.control.scenario.live_objects import (
-    LiveObjects,
-    ServedEndpoint,
-    close_runtimes,
-    harness_adapter,
-    harness_models,
-)
+from reef.control.scenario.live_objects import LiveObjects, ServedEndpoint, close_runtimes, harness_adapter
 from reef.control.trainers.recipe_calls import RecipeCalls
-from reef.control.workers.served_models import wait_for_control_lease
-from reef.core.errors import ConfigError
-from reef.core.http.auth import evaluation_token_for
+from reef.core.http.auth import RequestAuthorizer, evaluation_token_for
 from reef.data.client import RemoteWorkQueue
 from reef.data.record_client import RemoteRecords
 from reef.data.transport import configure_queue_transport
-from reef.data.worker import DataWorker, data_jobs
-from reef.deploy.server.serving import serving_runtime_config
+from reef.data.worker import ArtifactCopy, DataExport, DataImport, DataJob, DataWorker
+from reef.deploy.server.startup_recipes import (
+    DeploymentRecipes,
+    composes_components,
+    deployment_objects,
+    harness_components,
+)
 from reef.evaluation.service.endpoints import LocalCandidateEndpoints
 from reef.evaluation.service.task_templates import DockerfileTemplateBuilder, TaskTemplateBuilder
+from reef.evaluation.service.template_worker import TaskTemplateWorker
 from reef.evaluation.service.trials import TrialObserver
-from reef.evaluation.service.worker import EvaluationRolloutWorker, TaskTemplateWorker
-from reef.execution.executor.config import ExecutorSettings, role_executor_settings
+from reef.evaluation.service.worker import EvaluationRolloutWorker
 from reef.execution.workers import SERVICE_NAMES, ServiceSet
 from reef.inference.api.routed_inference import InferenceRetryPolicy
-from reef.inference.http import InferenceProxyRuntime, resolve_proxy_runtime
-from reef.inference.interfaces import InferenceHandler, InferenceRuntime
-from reef.inference.registry import RuntimeRegistry
-from reef.observability import build_experiment_tracker, build_record_observer
+from reef.inference.contracts import InferenceHandler
+from reef.inference.named_models import NamedModels
+from reef.observability.factory import build_experiment_tracker, build_record_observer
+from reef.routing.adapter import RoutingAdapter
 from reef.routing.lifecycle import LifecycleSettings
-from reef.routing.manifest import RoutingAdapter
 from reef.routing.preview import PreviewSettings
 from reef.storage.coordination.store import Coordination, instance_id
-from reef.storage.data.segments import LocalSegmentStore, SegmentStore
+from reef.storage.data.local_tasks import LocalTaskFileStore
+from reef.storage.data.segments import LocalDirectoryStore, LocalSegmentStore, SegmentStore
 from reef.storage.data.store import DataStore
-from reef.storage.data.tasks import LocalTaskFileStore, TaskFileStore
+from reef.storage.data.tasks import TaskFileStore
 from reef.storage.scenario.data_service import DataServiceCredentials, DataServiceReads, StaticDataServiceCredentials
-from reef.storage.scenario.observer import ObservedScenarioStorage
+from reef.storage.scenario.observer import CommitObserver, close_observers
 from reef.storage.scenario.records import RecordRetention
 from reef.storage.scenario.store import ScenarioStorage
-from reef.storage.scenario.task_import import DataScenarioStorage, TaskImport
+from reef.storage.scenario.task_import import TaskImport
 from reef.storage.sql.coordination.store import open_coordination
 from reef.storage.sql.data.store import PostgresDataStore, SQLiteDataStore
 from reef.storage.sql.scenario.postgres import PostgresScenarioStorage
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
-from reef.train.component import build_training_component, training_backend_facts
-from reef.train.harness_backend.component import HarnessTrainingComponent
-from reef.train.harness_backend.facts import HARNESS_COMPONENT, HarnessFacts
-from reef.train.harness_backend.settings import HarnessDeploymentSettings
 from reef.train.manager import TrainingManager
 
-
-def _training_recipe_type(name: str) -> type[WeightTrainingRecipe] | None:
-    """The explicit class for ``name`` when it is a weight-training recipe."""
-    recipe_type = recipe_class_for(name)
-    if recipe_type is not None and issubclass(recipe_type, WeightTrainingRecipe):
-        return recipe_type
-    return None
-
-
 #: The factory that ``storage.artifact_backend: git_lfs`` selects, over ``storage.artifact_repository``.
-GIT_LFS_ARTIFACT_BACKEND = "reef.artifact.git_lfs:GitLFSRepositoryBackendFactory"
+GIT_LFS_ARTIFACT_BACKEND = "reef.artifact.git_lfs:GitLFSArtifactBackend"
 #: The template items that one evaluation process builds at a time (``TaskTemplateWorker``).
 TEMPLATE_BUILD_SLOTS = 16
 
 
-def _require_non_empty(value: str | None, setting: str) -> str:
+def require_non_empty(value: str | None, setting: str) -> str:
+    """``value`` without surrounding white space; raise ``ValueError`` naming ``setting`` when nothing is left."""
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"{setting} is required")
     return value.strip()
-
-
-def connect_weight_objects(
-    settings: ServiceSettings,
-    *,
-    model_path: str,
-    runs_training: bool,
-) -> LiveObjects:
-    """The runtime and the training objects of a weight-training deployment in one process.
-
-    The result holds the facts of the selected training backend, which come from the component config alone
-    (``training_backend_facts``), and the serving runtime, which comes from the deployment's ``inference``
-    settings and the facts' ``artifact_format`` (``reef.deploy.server.serving``). With ``runs_training``, the
-    process is a training service, and the result also holds the training component. No other process builds it:
-    control reads the facts and asks the training service through the jobs queue (``reef.train.service.worker``).
-    """
-    backend = training_deployment_for(settings.training_backend)
-    config = backend.component_config(asdict(settings))
-    facts = training_backend_facts(config, model_path=model_path)
-    component = build_training_component(config, model_path=model_path) if runs_training else None
-    try:
-        runtime = RuntimeRegistry().build(
-            serving_runtime_config(settings, backend, facts.artifact_format), model_path=model_path
-        )
-    except BaseException:
-        if component is not None:
-            component.close()
-        raise
-    return LiveObjects(runtime=runtime, training_component=component, training_facts=facts)
-
-
-def _upstream_runtime(settings: ServiceSettings) -> InferenceRuntime | None:
-    """The proxy runtime ``reef.upstream_url`` names, or None to leave recipes
-    to their own resolution (a recipe-config ``runtime`` section, else the
-    ``REEF_UPSTREAM_URL`` environment)."""
-    if not settings.upstream_url:
-        return None
-    return InferenceProxyRuntime(
-        base_url=settings.upstream_url,
-        api_key=settings.upstream_api_key or None,
-        api=settings.upstream_api,
-        inference_timeout_s=settings.inference_timeout_s,
-    )
-
-
-def weight_recipe_config(
-    recipe_type: type[WeightTrainingRecipe], recipe: RecipeSettings, settings: ServiceSettings, env: Mapping[str, str]
-) -> tuple[dict[str, Any], dict[str, Any]]:
-    """The config of a weight-training recipe of the settings ``recipe`` in the deployment of ``settings``, and its
-    fields' values resolved against ``env``.
-
-    The config holds the recipe's own settings (``recipe.config``), the deployment's model path, the recipe's
-    ``activation`` and ``pipeline`` sections, and the options of the recipe's algorithm (``recipe.algorithm``) as its
-    ``algorithm`` section. ``load_recipe(recipe_type, config, env, field_values=values)`` builds
-    the recipe from the result, as each service does. A deployment that names no model gives none.
-    ``RecipeConfigError``: a setting is not a field of the recipe.
-    """
-    recipe_config = training_recipe_config(recipe_type, recipe.recipe_config, model_path=settings.model_path or None)
-    if recipe.activation_settings is not None:
-        recipe_config["activation"] = dict(recipe.activation_settings)
-    if recipe.pipeline_settings is not None:
-        recipe_config["pipeline"] = dict(recipe.pipeline_settings)
-    if recipe.report_setting is not None:
-        recipe_config["report"] = recipe.report_setting
-    if recipe.algorithm_options:
-        recipe_config[ALGORITHM_SECTION] = dict(recipe.algorithm_options)
-    return recipe_config, resolve_config_field_values(recipe_type, recipe_config.get("data", {}), env)
-
-
-#: The keys a recipe that trains weights through a component reads at the top of its config.
-COMPOSED_RECIPE_KEYS = frozenset({"components", "model", "data", "execution", "executors", "harness"})
-
-
-def composed_recipe_config(
-    recipe_type: type[Recipe],
-    config: dict[str, Any],
-    weight_type: type[WeightTrainingRecipe],
-    recipe: RecipeSettings,
-    settings: ServiceSettings,
-) -> dict[str, Any]:
-    """The config of ``recipe_type``, a composite that trains weights through one of its components of class
-    ``weight_type``: ``config`` with the deployment's model path, when it names one, as every component's model, and the recipe's
-    ``pipeline`` section and algorithm options (``recipe.algorithm``) in that component's config. Raise
-    ``ValueError`` for a key that the composite does not read."""
-    unknown = sorted(
-        key for key in config if key not in COMPOSED_RECIPE_KEYS and key not in recipe_type.config_sections
-    )
-    if unknown:
-        raise ValueError(
-            f"reef.{unknown[0]} is not a setting of {recipe_type.__name__}; a component's settings go under "
-            "components.<name>.config"
-        )
-    if settings.model_path:
-        config = {**config, "model": {**dict(config.get("model", {})), "path": settings.model_path}}
-    weight_sections: dict[str, Any] = {}
-    if recipe.pipeline_settings is not None:
-        if "recipes" in recipe.pipeline_settings:
-            raise ValueError("set recipes on the trainer that runs them in components.<name>.config.recipes")
-        weight_sections["pipeline"] = dict(recipe.pipeline_settings)
-    if recipe.algorithm_options:
-        weight_sections[ALGORITHM_SECTION] = dict(recipe.algorithm_options)
-    if weight_sections:
-        # The component that trains weights keeps these sections under its own config.
-        components = dict(config["components"])
-        for name, section in components.items():
-            if recipe_class_for(section["implementation"]) is weight_type:
-                components[name] = {**section, "config": {**section.get("config", {}), **weight_sections}}
-        config = {**config, "components": components}
-    if recipe.activation_settings is not None:
-        # The composite activates the artifacts of all its components with one rule.
-        config = {**config, "activation": dict(recipe.activation_settings)}
-    if recipe.report_setting is not None:
-        # The composite refuses it: each component sets its own report type.
-        config = {**config, "report": recipe.report_setting}
-    return config
-
-
-def recipe_of(recipe: RecipeSettings, settings: ServiceSettings, env: Mapping[str, str]) -> Recipe:
-    """The recipe that ``recipe`` describes (``mounted_recipe_settings``), with the settings of the deployment,
-    ``settings``, such as its model path. It builds no live object.
-
-    A weight recipe loads with its fields from the flat config (``weight_recipe_config``); a composite that trains
-    weights through a component with the deployment's model (``composed_recipe_config``); any other class, and
-    ``recipe``, the record-only recipe, with its sections (``with_recipe_sections``). Raise ``ValueError`` for a
-    recipe that does not load.
-    """
-    weight_type = _training_recipe_type(recipe.recipe)
-    if weight_type is not None:
-        config, values = weight_recipe_config(weight_type, recipe, settings, env)
-        return load_recipe(weight_type, config, env, field_values=values)
-    config = dotted_recipe_config(recipe, settings)
-    recipe_type = recipe_class_for(recipe.recipe)
-    if recipe_type is None:
-        raise ValueError(f"recipe.implementation {recipe.recipe!r} is recipe or a package.module:ClassName")
-    if config.get("runtime"):
-        raise ValueError("a recipe has no runtime: the deployment's inference.runtime selects it")
-    weight_training = weight_training_selection(recipe_type, config)
-    if weight_training is not None:
-        return build_recipe(
-            recipe.recipe,
-            env,
-            config=composed_recipe_config(recipe_type, config, weight_training[0], recipe, settings),
-        )
-    return build_recipe(recipe.recipe, env, config=with_recipe_sections(config, recipe))
-
-
-def deployment_objects(settings: ServiceSettings, env: Mapping[str, str], *, runs_training: bool) -> LiveObjects:
-    """The runtime and the training objects of the deployment of ``settings``, which its sections alone decide.
-
-    A deployment with ``training.backend`` trains weights: the result holds the facts of that backend, the serving
-    runtime of the ``inference`` section, and, with ``runs_training``, the training component
-    (``connect_weight_objects``). Any other deployment holds the runtime of ``inference.runtime``, else the proxy
-    to ``inference.upstream-url``, else the proxy that ``REEF_UPSTREAM_URL`` names in ``env``, else none. The
-    harness objects come after (``harness_components``).
-    """
-    if settings.training_backend is not None:
-        return connect_weight_objects(
-            settings,
-            # A deployment that names no model trains and serves each scenario's own (RFC #1972).
-            model_path=settings.model_path or "",
-            runs_training=runs_training,
-        )
-    runtime = (
-        RuntimeRegistry().build(settings.inference_runtime, model_path=settings.model_path or "", environ=env)
-        if settings.inference_runtime
-        else _upstream_runtime(settings)
-    )
-    return LiveObjects(runtime=resolve_proxy_runtime(env, runtime))
-
-
-def deployment_harness(settings: ServiceSettings) -> HarnessDeploymentSettings | None:
-    """The deployment's ``harness`` section, parsed, with its ``sandbox.harness-runs`` and ``sandbox.harness-agent``;
-    ``None`` for a deployment without one, which evolves no harness. Raise ``ConfigError`` for a section that
-    ``HarnessDeploymentSettings`` refuses."""
-    if settings.harness_settings is None:
-        return None
-    try:
-        section = HarnessDeploymentSettings.from_config(settings.harness_settings or {}, setting="harness")
-    except ValueError as exc:
-        raise ConfigError(str(exc)) from exc
-    return replace(section, run_sandbox=settings.harness_run_sandbox, agent_sandbox=settings.harness_agent_sandbox)
-
-
-def deployment_adapter(settings: ServiceSettings) -> str | None:
-    """The adapter of the deployment's harness (``deployment_harness``), or ``None`` for a deployment that evolves
-    no harness: what a process that builds no harness objects knows of the harness, such as the inference
-    service."""
-    harness = deployment_harness(settings)
-    return None if harness is None else harness.adapter
-
-
-def with_harness_components(
-    live: LiveObjects,
-    harness: HarnessDeploymentSettings | None,
-    environ: Mapping[str, str],
-    *,
-    runs_training: bool,
-    worker_executor: ExecutorSettings | None = None,
-    model_name: str | None = None,
-) -> LiveObjects:
-    """``live`` with the harness objects of the deployment whose ``harness`` section is ``harness``.
-
-    For a deployment with a ``harness`` section, the result holds the ``HarnessFacts`` of the section and the
-    models of the harness runs (``reef.control.scenario.live_objects.harness_models``): the runtime of ``live``,
-    named the served model ``model_name`` when the runtime names none, and the section's named models. With
-    ``runs_training``, the process is a training service, and the result also holds a new
-    ``HarnessTrainingComponent`` built from the section and those models
-    (``HarnessTrainingComponent.from_settings``), whose run workers ``worker_executor`` places; ``environ`` holds
-    the variables that its sandbox and its agent's isolation read. No other process builds the component. For
-    ``harness`` None, the result is ``live``. The served endpoint must be in ``live`` before the call, because the
-    models read it once. A deployment that also trains weights names the harness component in the evaluation calls.
-
-    Raise ``ConfigError`` for a ``harness`` section that names no usable executor, agent or model. The training
-    service builds the job objects of each job's harness settings when the job runs
-    (``HarnessTrainingComponent.job_objects``).
-    """
-    if harness is None:
-        return live
-    # A deployment that also trains weights keeps each component in its own directory: the evaluation calls name
-    # the harness component, so that the snapshot's hooks for it stay out.
-    component = None if live.training_facts is None else HARNESS_COMPONENT
-    models = harness_models(harness, live, environ, model_name=model_name, component=component)
-    built = (
-        HarnessTrainingComponent.from_settings(harness, models, environ=environ, worker_executor=worker_executor)
-        if runs_training
-        else None
-    )
-    return replace(
-        live, harness_component=built, harness_facts=HarnessFacts.from_settings(harness), harness_models=models
-    )
-
-
-def harness_components(
-    live: LiveObjects, settings: ServiceSettings, environ: Mapping[str, str], *, runs_training: bool
-) -> LiveObjects:
-    """``live`` with the harness objects of the deployment of ``settings`` (``with_harness_components``): its ``harness`` section (``deployment_harness``), the run workers that
-    ``execution.evolution`` places, and the served model's name ``reef.model_path``."""
-    return with_harness_components(
-        live,
-        deployment_harness(settings),
-        environ,
-        runs_training=runs_training,
-        worker_executor=role_executor_settings(settings.execution_config, "evolution"),
-        model_name=settings.model_path or None,
-    )
-
-
-def composes_components(settings: ServiceSettings) -> bool:
-    """Whether the deployment of ``settings`` declares several components: it trains weights
-    (``training.backend``) and evolves a harness (a ``harness`` section). Its harness runs then call this Reef,
-    so that they sample the snapshot that the scenario serves."""
-    return settings.training_backend is not None and settings.harness_settings is not None
-
-
-def dotted_recipe_config(recipe: RecipeSettings, settings: ServiceSettings) -> dict[str, Any]:
-    """The flat config of the recipe class that ``recipe.recipe`` names by its ``package.module:ClassName``, when
-    the class trains no weights itself: the recipe's own config (``RecipeSettings.recipe_config``), and the
-    ``execution``, ``executors`` and ``harness`` sections of the deployment of ``settings``, whose adapter a harness
-    recipe reads (``HarnessEvolutionRecipe.adapter``)."""
-    config = {**dict(recipe.recipe_config), **dict(settings.execution_config)}
-    if settings.harness_settings is not None:
-        config["harness"] = dict(settings.harness_settings)
-    return config
-
-
-def with_recipe_sections(config: Mapping[str, Any], recipe: RecipeSettings) -> dict[str, Any]:
-    """``config`` with the ``pipeline``, ``activation`` and ``report`` sections that ``recipe`` sets."""
-    sections = dict(config)
-    if recipe.pipeline_settings is not None:
-        sections["pipeline"] = dict(recipe.pipeline_settings)
-    if recipe.activation_settings is not None:
-        sections["activation"] = dict(recipe.activation_settings)
-    if recipe.report_setting is not None:
-        sections["report"] = recipe.report_setting
-    return sections
-
-
-@dataclass(frozen=True)
-class DeploymentRecipes(RecipeLoader):
-    """Loads the recipe that a scenario mounts (``ScenarioSettings.recipe``) with the settings of the deployment.
-
-    Values: ``settings`` are the deployment's settings. ``environ`` is a copied environment without queue client
-    or server credentials; recipe config fields and stages read only that copy. Purpose: ``build_dispatcher``
-    gives one to the dispatcher, whose scenario factory loads each mounted recipe with it.
-    """
-
-    settings: ServiceSettings
-    environ: Mapping[str, str]
-
-    def __post_init__(self) -> None:
-        object.__setattr__(
-            self,
-            "environ",
-            {
-                name: value
-                for name, value in self.environ.items()
-                if name not in {"REEF_QUEUE_TOKEN", "REEF_QUEUE_TOKENS"}
-            },
-        )
-
-    def load(self, recipe: Mapping[str, Any]) -> Recipe:
-        """The recipe of ``recipe``, read with the deployment's other settings (``mounted_recipe_settings``,
-        ``recipe_of``). Raise ``ValueError`` for a recipe that does not load."""
-        return recipe_of(mounted_recipe_settings(recipe), self.settings, self.environ)
-
-    def stage_environ(self) -> Mapping[str, str]:
-        return self.environ
 
 
 def default_served_url(host: str, port: int) -> str:
@@ -443,7 +115,7 @@ def build_segment_store(settings: ServiceSettings) -> SegmentStore | None:
         return None
     if settings.segment_backend == "local":
         return LocalSegmentStore(directory)
-    reference = SegmentStore.reference(settings.segment_backend, setting="storage.segment_backend")
+    reference = SegmentStore.reference(settings.segment_backend, setting=setting_name("segment_backend"))
     return SegmentStore.referenced_class(reference).from_config(reference.config, directory=directory)
 
 
@@ -451,8 +123,9 @@ def build_data_store(settings: ServiceSettings, task_files: TaskFileStore) -> Da
     """The data store that ``storage.data_store`` names, sharing ``task_files`` without owning it, and owning the
     segment store of ``storage.segment_backend``.
 
-    Unset follows ``storage.record_backend``: ``postgres`` uses ``storage.record_database_url`` and the schema
-    ``reef_data``, and ``sqlite`` or a plugin record backend uses ``sqlite``, in ``<agent_record_dir>/data``.
+    Unset follows ``storage.record_backend``. ``postgres`` uses ``storage.data_database_url``, or
+    ``storage.record_database_url`` when that is unset, with ``storage.data_database_schema``. ``sqlite`` keeps the
+    items in ``<agent_record_dir>/data``.
     """
     directory = Path(settings.agent_record_dir)
     choice = settings.data_store
@@ -460,30 +133,27 @@ def build_data_store(settings: ServiceSettings, task_files: TaskFileStore) -> Da
         choice = "postgres" if settings.record_backend == "postgres" else "sqlite"
     segments = build_segment_store(settings)
     # Without a segment store, the job data directories stay in a directory that the services share.
-    job_directories = segments if segments is not None else LocalSegmentStore(directory / "job-directories")
+    job_directories = (
+        segments.directories
+        if segments is not None
+        else LocalDirectoryStore(directory / "job-directories" / "directories")
+    )
     ttl_seconds = settings.job_directory_ttl_s
     writers = settings.job_data_writers
     try:
         if choice == "postgres":
             return PostgresDataStore(
-                _require_non_empty(settings.record_database_url, "reef.record_database_url"),
+                require_non_empty(
+                    settings.data_database_url or settings.record_database_url, setting_name("data_database_url")
+                ),
                 task_files,
+                schema=settings.data_database_schema,
                 segments=segments,
                 job_directories=job_directories,
                 job_directory_ttl_seconds=ttl_seconds,
                 job_data_writers=writers,
             )
-        if choice == "sqlite":
-            return SQLiteDataStore(directory / "data", task_files, segments, job_directories, ttl_seconds, writers)
-        reference = DataStore.reference(choice, setting="storage.data_store")
-        return DataStore.referenced_class(reference).from_config(
-            reference.config,
-            directory=directory,
-            task_files=task_files,
-            segments=segments,
-            job_directory_ttl_seconds=ttl_seconds,
-            job_data_writers=writers,
-        )
+        return SQLiteDataStore(directory / "data", task_files, segments, job_directories, ttl_seconds, writers)
     except BaseException:
         # The data store owns the segment store after it exists. Until then, this code closes it.
         if segments is not None:
@@ -494,13 +164,8 @@ def build_data_store(settings: ServiceSettings, task_files: TaskFileStore) -> Da
 def open_service_coordination(settings: ServiceSettings) -> Coordination:
     """The deployment's coordination store: on ``storage.coordination_backend``, which defaults to the built-in
     record backend, with the record database and schema of ``settings``."""
-    backend = settings.coordination_backend
-    if backend is None:
-        if not isinstance(settings.record_backend, str) or settings.record_backend not in ("sqlite", "postgres"):
-            raise ValueError("a plugin storage.record_backend needs storage.coordination_backend")
-        backend = settings.record_backend
     return open_coordination(
-        backend,
+        settings.coordination_backend or settings.record_backend,
         agent_record_dir=settings.agent_record_dir,
         record_database_url=settings.record_database_url,
         record_database_schema=settings.record_database_schema,
@@ -513,7 +178,7 @@ def data_credentials(settings: ServiceSettings, environ: Mapping[str, str]) -> D
     the deployment's first service token (``StaticDataServiceCredentials``)."""
     if settings.data_credentials is None:
         return StaticDataServiceCredentials(settings.tokens[0] if settings.tokens else None)
-    reference = DataServiceCredentials.reference(settings.data_credentials, setting="data.credentials")
+    reference = DataServiceCredentials.reference(settings.data_credentials, setting=setting_name("data_credentials"))
     return DataServiceCredentials.referenced_class(reference).from_config(reference.config, environ=environ)
 
 
@@ -522,62 +187,121 @@ def build_task_files(settings: ServiceSettings) -> TaskFileStore:
     task_file_directory = Path(settings.task_file_dir)
     if settings.task_file_backend == "local":
         return LocalTaskFileStore(task_file_directory)
-    reference = TaskFileStore.reference(settings.task_file_backend, setting="storage.task_file_backend")
+    reference = TaskFileStore.reference(settings.task_file_backend, setting=setting_name("task_file_backend"))
     return TaskFileStore.referenced_class(reference).from_config(reference.config, directory=task_file_directory)
 
 
-def open_scenario_storage(settings: ServiceSettings) -> tuple[ScenarioStorage, DataStore]:
+def open_scenario_storage(
+    settings: ServiceSettings,
+    observers: tuple[CommitObserver, ...] = (),
+    task_import: TaskImport | None = None,
+) -> tuple[ScenarioStorage, DataStore]:
     """The deployment's scenario storage (``storage.record_backend``), which owns the task file store, and the data
-    store (``build_data_store``), which keeps the scenarios' records. The caller closes the data store before the
-    storage, because the data store shares the task file store."""
+    store (``build_data_store``), which keeps the scenarios' records. The storage gives ``observers`` its commits and
+    its first-time record inserts, and closes them with itself; it prepares each scenario that control loads with
+    ``task_import``. When the storage cannot open, this function closes ``observers``. The caller closes the data
+    store before the storage, because the data store shares the task file store."""
     record_directory = Path(settings.agent_record_dir)
-    task_files = build_task_files(settings)
+    task_files: TaskFileStore | None = None
     data: DataStore | None = None
     try:
+        task_files = build_task_files(settings)
         data = build_data_store(settings, task_files)
         if settings.record_backend == "postgres":
             storage: ScenarioStorage = PostgresScenarioStorage(
-                _require_non_empty(settings.record_database_url, "reef.record_database_url"),
+                require_non_empty(settings.record_database_url, setting_name("record_database_url")),
                 record_directory,
                 schema=settings.record_database_schema,
                 task_files=task_files,
                 data=data,
+                observers=observers,
+                task_import=task_import,
             )
-        elif settings.record_backend == "sqlite":
-            storage = SQLiteScenarioStorage(record_directory, task_files=task_files, data=data)
         else:
-            reference = ScenarioStorage.reference(settings.record_backend, setting="storage.record_backend")
-            storage_class = ScenarioStorage.referenced_class(reference)
-            storage = storage_class.from_config(
-                reference.config, directory=record_directory, task_files=task_files, data=data
+            storage = SQLiteScenarioStorage(
+                record_directory, task_files=task_files, data=data, observers=observers, task_import=task_import
             )
     except BaseException:
-        # The storage owns the task file store after it exists. Until then, this code closes it.
-        if data is not None:
-            data.close()
-        task_files.close()
+        # The storage owns the task file store and the observers after it exists. Until then, this code closes them.
+        try:
+            if data is not None:
+                data.close()
+            if task_files is not None:
+                task_files.close()
+        finally:
+            close_observers(observers)
         raise
     return storage, data
 
 
-def build_artifact_backend(settings: ServiceSettings) -> ConfigurableRepositoryBackendFactory:
+def build_artifact_backend(settings: ServiceSettings) -> ArtifactBackend:
     """Build the artifact backend that every service of the deployment uses."""
     artifact_backend = (
         {"module": GIT_LFS_ARTIFACT_BACKEND, "config": {"repository": settings.artifact_repository}}
         if settings.artifact_backend == "git_lfs"
         else settings.artifact_backend
     )
-    reference = ConfigurableRepositoryBackendFactory.reference(artifact_backend, setting="storage.artifact_backend")
-    factory_class = ConfigurableRepositoryBackendFactory.referenced_class(reference)
+    reference = ArtifactBackend.reference(artifact_backend, setting=setting_name("artifact_backend"))
+    factory_class = ArtifactBackend.referenced_class(reference)
     context = RepositoryBackendContext(
         work_dir=Path(settings.artifact_work_dir), cache_dir=Path(settings.artifact_cache_dir)
     )
     try:
         backend_factory = factory_class.from_config(reference.config, context=context)
     except Exception as error:
-        error.add_note(f"while building storage.artifact_backend {factory_class.__name__}")
+        error.add_note(f"while building {setting_name('artifact_backend')} {factory_class.__name__}")
         raise
     return backend_factory
+
+
+def with_service_connections(
+    live: LiveObjects,
+    settings: ServiceSettings,
+    env: Mapping[str, str],
+    *,
+    evaluation_token: str | None,
+    recipe_host: RecipeHost,
+    recipe_calls: RecipeCalls | None,
+    recipe_sources: RecipeSources | None,
+    runs_control: bool = True,
+) -> LiveObjects:
+    """``live`` with the connections of this process to other services, as ``build_dispatcher`` describes them.
+
+    The result holds the served endpoint of a deployment of several components (``composes_components``): this
+    service's ``served_url``, else ``default_served_url``, with ``evaluation_token``. It holds ``recipe_host``,
+    ``recipe_calls``, ``recipe_sources`` and the setting ``recipe_api_url``. When ``runs_control`` is true and
+    ``data.url`` is set, it holds the reads of the data service, with the tokens of ``data_credentials``. Raise what
+    ``data_credentials`` raises for a bad setting.
+    """
+    if composes_components(settings):
+        # A composite's evaluation calls come back to this Reef, so they sample the snapshot it serves.
+        served_url = settings.served_url or default_served_url(settings.host, settings.port)
+        live = replace(live, served_endpoint=ServedEndpoint(url=served_url, token=evaluation_token))
+    live = replace(
+        live,
+        recipe_host=recipe_host,
+        recipe_calls=recipe_calls,
+        recipe_sources=recipe_sources,
+        recipe_api_url=settings.recipe_api_url,
+    )
+    if runs_control and settings.data_url is not None:
+        # Recipe code reads the scenarios' stores through the data service, not in this process.
+        reads = DataServiceReads(
+            url=settings.data_url,
+            credentials=data_credentials(settings, env),
+            http_hosts=frozenset(settings.data_plain_http_hosts),
+        )
+        live = replace(live, data_service=reads)
+    return live
+
+
+def data_jobs(dispatcher: Dispatcher, sources: ArtifactSources, writers: ArchiveWriters) -> tuple[DataJob, ...]:
+    """Bind the deployment's store, scenario access and archive handlers before workers start."""
+    return (
+        ArtifactCopy(dispatcher.lifecycle.access, dispatcher.data, harness_adapter(dispatcher.live)),
+        DataImport(dispatcher.data, sources),
+        DataExport(dispatcher.data, writers),
+    )
 
 
 def build_dispatcher(
@@ -590,7 +314,7 @@ def build_dispatcher(
     recipe_calls: RecipeCalls | None = None,
     components: frozenset[str] = frozenset(SERVICE_NAMES),
 ) -> Dispatcher:
-    """Build the dispatcher of a service.
+    """Build the dispatcher of a service, and start it.
 
     ``new_artifacts`` observes the scenario storage's commits, so the service
     evaluates each new artifact with its scenario's settings. ``recipe_calls`` is where the trainers keep the
@@ -604,38 +328,55 @@ def build_dispatcher(
 
     ``components`` names the services that this process runs (``SERVICE_NAMES``); the default is all of them,
     the one-process layout.
+
+    The steps run in this order:
+
+    1. Open the coordination store, and build the deployment's runtime and training objects
+       (``deployment_objects``).
+    2. Add the connections to other services (``with_service_connections``) and the harness objects
+       (``harness_components``).
+    3. Open the scenario storage and the data store (``open_scenario_storage``), with the storage's observers and
+       the task import.
+    4. Build the artifact backend and the experiment tracker.
+    5. Build the ``Dispatcher``, unstarted. A control process waits here for the control lease, as a standby.
+    6. Add the server's own workers (``add_server_workers``), and start the dispatcher.
+
+    When a step fails, everything that the earlier steps opened is closed, and the error is raised.
     """
     env = os.environ if environ is None else environ
+    # Where each trainer's recipe runs (``reef.recipe-host``), and the uploaded recipe directories that a run names
+    # (``reef.recipe-sources``, else the host's sources). Both are resolved before anything opens, so a bad setting
+    # leaves nothing to close.
+    sources = recipe_sources(settings.recipe_sources, setting_name("recipe_sources"))
+    host = recipe_host(settings.recipe_host, sources)
+    if sources is None and isinstance(host, ProcessHost):
+        sources = host.sources
+    services = ServiceSet.of(components)
     coordination = open_service_coordination(settings)
     try:
         configure_queue_transport(coordination, env, components=components)
         # Only a process that runs the training service builds a training component.
-        runs_training = ServiceSet.of(components).runs_training
-        live = deployment_objects(settings, env, runs_training=runs_training)
+        live = deployment_objects(settings, env, runs_training=services.runs_training)
     except BaseException:
         coordination.close()
         raise
-    calls_service = composes_components(settings)
-    if calls_service:
-        # A composite's evaluation calls come back to this Reef, so they sample the snapshot it serves.
-        served_url = settings.served_url or default_served_url(settings.host, settings.port)
-        live = replace(live, served_endpoint=ServedEndpoint(url=served_url, token=evaluation_token))
-    # Where each trainer's recipe runs (``reef.recipe_host``).
-    live = replace(live, recipe_host=recipe_host(settings.recipe_host), recipe_calls=recipe_calls)
-    if settings.data_url is not None:
-        # Recipe code reads the scenarios' stores through the data service, not in this process.
-        live = replace(
-            live, data_service=DataServiceReads(url=settings.data_url, credentials=data_credentials(settings, env))
-        )
     experiment_tracker = None
     scenario_storage: ScenarioStorage | None = None
     data_store: DataStore | None = None
     dispatcher: Dispatcher | None = None
     try:
+        live = with_service_connections(
+            live,
+            settings,
+            env,
+            evaluation_token=evaluation_token,
+            recipe_host=host,
+            recipe_calls=recipe_calls,
+            recipe_sources=sources,
+            runs_control=services.runs_control,
+        )
         # The harness training component reads the served endpoint, so it is built after ``live`` has it.
-        live = harness_components(live, settings, env, runs_training=runs_training)
-        scenario_storage, data_store = open_scenario_storage(settings)
-        live = replace(live, data_store=data_store)
+        live = harness_components(live, settings, env, runs_training=services.runs_training)
         task_import = (
             TaskImport(Path(settings.task_import_manifest), Path(settings.task_import_tasks_root))
             if settings.task_import_manifest is not None and settings.task_import_tasks_root is not None
@@ -643,14 +384,9 @@ def build_dispatcher(
         )
         # Record tracing observes storage events; the storage closes the observer with itself.
         record_observer = build_record_observer(settings.tracing_config, environ=env)
-        if record_observer is not None:
-            scenario_storage = ObservedScenarioStorage(scenario_storage, record_observer)
-        if new_artifacts is not None:
-            scenario_storage = ObservedScenarioStorage(scenario_storage, new_artifacts)
-        # The inference path and the data service append and read records without opening a scenario.
-        record_storage = scenario_storage
-        # Each scenario's session reads its training samples from the data store.
-        scenario_storage = DataScenarioStorage(scenario_storage, data_store, task_import)
+        observers = tuple(observer for observer in (record_observer, new_artifacts) if observer is not None)
+        scenario_storage, data_store = open_scenario_storage(settings, observers, task_import)
+        live = replace(live, data_store=data_store)
         backend_factory = build_artifact_backend(settings)
         if not isinstance(settings.training_settings, Mapping):
             raise ValueError("training must be an object")
@@ -659,99 +395,44 @@ def build_dispatcher(
             model=settings.model_path,
             training_config=settings.training_settings,
         )
-        dispatcher = Dispatcher(
+        record_access = (
+            RemoteRecords(coordination.work_queue.http)
+            if services.runs_control and isinstance(coordination.work_queue, RemoteWorkQueue)
+            else None
+        )
+        scenario_admission = (
+            ScenarioLimits(max_loaded_scenarios=settings.max_loaded_scenarios, max_scenarios=settings.max_scenarios)
+            if settings.scenario_admission is None
+            else ScenarioAdmission.from_setting(
+                settings.scenario_admission, setting=setting_name("scenario_admission")
+            )
+        )
+        training_manager = (
+            None
+            if settings.training_manager is None
+            else TrainingManager.from_setting(settings.training_manager, setting=setting_name("training_manager"))
+        )
+        dispatcher = assemble_dispatcher(
             backend_factory,
             live=live,
             local_artifact_dir=Path(settings.artifact_cache_dir) / "staged",
             scenario_storage=scenario_storage,
-            record_storage=record_storage,
-            record_access=(
-                RemoteRecords(coordination.work_queue)
-                if ServiceSet.of(components).runs_control and isinstance(coordination.work_queue, RemoteWorkQueue)
-                else None
-            ),
+            record_access=record_access,
             allow_implicit_creation=settings.allow_implicit_scenario_creation,
             experiment_tracker=experiment_tracker,
-            hold_local_cycles=hold_local_cycles and calls_service,
+            hold_local_cycles=hold_local_cycles and composes_components(settings),
             scenario_idle_unload_seconds=settings.scenario_idle_unload_s,
-            scenario_admission=(
-                ScenarioLimits(
-                    max_loaded_scenarios=settings.max_loaded_scenarios, max_scenarios=settings.max_scenarios
-                )
-                if settings.scenario_admission is None
-                else ScenarioAdmission.from_setting(settings.scenario_admission, setting="reef.scenario_admission")
-            ),
+            scenario_admission=scenario_admission,
             coordination=coordination,
-            # A standby waits here, before it loads or serves anything, until the active instance stops.
-            control_lease=(
-                wait_for_control_lease(coordination.control_lease, instance_id("control"))
-                if ServiceSet.of(components).runs_control
-                else None
-            ),
+            wait_for_control=True,
             components=components,
             work_retention_seconds=settings.work_retention_s,
             training_max_jobs=settings.training_max_jobs,
-            training_manager=(
-                None
-                if settings.training_manager is None
-                else TrainingManager.from_setting(settings.training_manager, setting="training.manager")
-            ),
+            training_manager=training_manager,
             recipes=DeploymentRecipes(settings, env),
         )
-        if dispatcher.services.runs_evaluation:
-            # The worker serves each rollout's candidate itself, from the scenario's repository.
-            dispatcher.workers.add(
-                EvaluationRolloutWorker(
-                    dispatcher.queue,
-                    LocalCandidateEndpoints(dispatcher.candidates),
-                    worker_id=instance_id("evaluation"),
-                    trial_observer=(
-                        None
-                        if settings.evaluation_trial_observer is None
-                        else TrialObserver.from_setting(
-                            settings.evaluation_trial_observer, setting="evaluation.trial_observer"
-                        )
-                    ),
-                    agent_host=settings.evaluation_agent_host,
-                    slots=settings.evaluation_max_sandboxes,
-                    on_stop=settings.evaluation_on_stop,
-                    finish_timeout_s=settings.evaluation_finish_timeout_s,
-                )
-            )
-            # Template preparation has its own slots so waiting for a builder leaves rollout workers available.
-            dispatcher.workers.add(
-                TaskTemplateWorker(
-                    dispatcher.queue,
-                    LocalCandidateEndpoints(dispatcher.candidates),
-                    (
-                        DockerfileTemplateBuilder()
-                        if settings.evaluation_task_template_builder is None
-                        else TaskTemplateBuilder.from_setting(
-                            settings.evaluation_task_template_builder, setting="evaluation.task_template_builder"
-                        )
-                    ),
-                    worker_id=instance_id("evaluation-templates"),
-                    slots=TEMPLATE_BUILD_SLOTS,
-                )
-            )
-        if (
-            dispatcher.services.runs_control
-            and not dispatcher.services.runs_harness
-            and harness_adapter(live) is not None
-        ):
-            # The harness service runs in another process: it sends each import here to commit.
-            dispatcher.workers.add(
-                HarnessSyncWorker(dispatcher.queue, dispatcher, worker_id=instance_id("harness-sync"))
-            )
-        if dispatcher.services.runs_data and data_store is not None:
-            dispatcher.workers.add(
-                DataWorker(
-                    dispatcher.queue,
-                    data_jobs(dispatcher, ArtifactSources.from_setting(settings.artifact_sources), ArchiveWriters()),
-                    worker_id=instance_id("data"),
-                )
-            )
-        return dispatcher
+        add_server_workers(dispatcher, settings, live, env)
+        return dispatcher.start()
     except BaseException:
         if dispatcher is not None:
             # The dispatcher owns these resources now; its workers must stop before their stores close.
@@ -765,12 +446,100 @@ def build_dispatcher(
             if scenario_storage is not None:
                 with suppress(Exception):
                     scenario_storage.close()
-            close_runtimes(live.job_components(), live.runtime)
+            close_runtimes(live.job_components(), live.runtime_lifecycle)
             if experiment_tracker is not None:
                 with suppress(Exception):
                     experiment_tracker.close()
             coordination.close()
         raise
+
+
+def add_server_workers(
+    dispatcher: Dispatcher, settings: ServiceSettings, live: LiveObjects, environ: Mapping[str, str]
+) -> None:
+    """Add to ``dispatcher.workers`` the workers that the server builds itself, for the services that it runs.
+
+    ``live`` is the live objects that the dispatcher was built with, and ``environ`` the environment that it read: the
+    round worker reads the recipes' secrets from it. The workers are these:
+
+    - With ``evaluation``: an ``EvaluationRolloutWorker``, which serves each rollout's candidate itself from the
+      scenario's repository, a ``TaskTemplateWorker`` with ``TEMPLATE_BUILD_SLOTS`` slots of its own, and a
+      ``RoundTrialWorker``, which runs the rounds of the recipe runs with ``reef.recipe-harbor`` in the sandbox
+      provider of the task sandboxes.
+    - With ``control`` but not ``harness``, in a deployment that evolves a harness: a ``HarnessSyncWorker``, which
+      commits the imports that the harness service sends.
+    - With ``data`` and a data store: a ``DataWorker``.
+
+    Raise what ``from_setting`` raises for a bad ``evaluation.trial_observer`` or
+    ``evaluation.task_template_builder``.
+    """
+    if dispatcher.services.runs_evaluation:
+        dispatcher.workers.add(
+            EvaluationRolloutWorker(
+                dispatcher.coordination.work_queue,
+                LocalCandidateEndpoints(
+                    dispatcher.lifecycle.candidates, sources=ArtifactSources.from_setting(settings.artifact_sources)
+                ),
+                worker_id=instance_id("evaluation"),
+                trial_observer=(
+                    None
+                    if settings.evaluation_trial_observer is None
+                    else TrialObserver.from_setting(
+                        settings.evaluation_trial_observer, setting=setting_name("evaluation_trial_observer")
+                    )
+                ),
+                agent_host=settings.evaluation_agent_host,
+                slots=settings.evaluation_max_sandboxes,
+                on_stop=settings.evaluation_on_stop,
+                finish_timeout_s=settings.evaluation_finish_timeout_s,
+                work_directory=Path(settings.artifact_work_dir) / "evaluation-trials",
+            )
+        )
+        # Template preparation has its own slots so waiting for a builder leaves rollout workers available.
+        dispatcher.workers.add(
+            TaskTemplateWorker(
+                dispatcher.coordination.work_queue,
+                LocalCandidateEndpoints(dispatcher.lifecycle.candidates),
+                (
+                    DockerfileTemplateBuilder()
+                    if settings.evaluation_task_template_builder is None
+                    else TaskTemplateBuilder.from_setting(
+                        settings.evaluation_task_template_builder,
+                        setting=setting_name("evaluation_task_template_builder"),
+                    )
+                ),
+                worker_id=instance_id("evaluation-templates"),
+                slots=TEMPLATE_BUILD_SLOTS,
+            )
+        )
+        dispatcher.workers.add(
+            RoundTrialWorker(
+                dispatcher.coordination.work_queue,
+                sources=live.recipe_sources,
+                tokens=settings.tokens,
+                recipe_api_url=live.recipe_api_url,
+                served_url=settings.served_url,
+                serving=dispatcher.coordination.serving_requests,
+                harbor=settings.recipe_harbor,
+                environment=settings.task_sandbox_provider,
+                work_directory=Path(settings.artifact_work_dir) / "recipe-rounds",
+                worker_id=instance_id("recipe-rounds"),
+                environ=environ,
+            )
+        )
+    if dispatcher.services.runs_control and not dispatcher.services.runs_harness and harness_adapter(live) is not None:
+        # The harness service runs in another process: it sends each import here to commit.
+        dispatcher.workers.add(
+            HarnessSyncWorker(dispatcher.coordination.work_queue, dispatcher, worker_id=instance_id("harness-sync"))
+        )
+    if dispatcher.services.runs_data and dispatcher.data.store is not None:
+        dispatcher.workers.add(
+            DataWorker(
+                dispatcher.coordination.work_queue,
+                data_jobs(dispatcher, ArtifactSources.from_setting(settings.artifact_sources), ArchiveWriters()),
+                worker_id=instance_id("data"),
+            )
+        )
 
 
 def build_app(
@@ -780,6 +549,7 @@ def build_app(
     inference_handler: InferenceHandler | None = None,
     lifecycle: LifecycleSettings | None = None,
     components: frozenset[str] = frozenset(SERVICE_NAMES),
+    authorizer: RequestAuthorizer | None = None,
 ) -> web.Application:
     """Build the complete Reef server app from settings: dispatcher, retention, retries, tokens and cleanup.
 
@@ -788,7 +558,8 @@ def build_app(
     inference request; the caller owns it and releases it after the app stops.
     An embedding application adds its middleware and routes to the returned
     app before startup and reaches the dispatcher with ``get_dispatcher(app)``.
-    The service tokens protect the added routes too.
+    The service tokens protect the added routes too, unless ``authorizer``
+    replaces the default bearer-token authorizer.
 
     With ``reef.routing_manifest``, ``lifecycle`` is required: ``reef serve`` starts this service as the
     closed child of a managed routing deployment and hands it the router's selection credential.
@@ -803,12 +574,12 @@ def build_app(
     if settings.routing_manifest is not None:
         if lifecycle is None or not lifecycle.selection_token or not lifecycle.control_socket:
             raise ValueError(
-                "reef.routing_manifest runs only as a managed routing deployment started by reef serve, which "
+                f"{setting_name('routing_manifest')} runs only as a managed routing deployment started by reef serve, which "
                 "supplies the Semantic Router selection credential and control socket"
             )
         policy = settings.routing_deployment
         if settings.port == policy.sr_management_port:
-            raise ValueError("reef.port must differ from routing sr_management_port")
+            raise ValueError("reef.port must differ from reef.routing-deployment.sr-management-port")
         routing = RoutingAdapter.from_manifest(
             settings.routing_manifest,
             router_config_hash=lifecycle.router_config_hash or None,
@@ -819,12 +590,17 @@ def build_app(
             f"http://127.0.0.1:{policy.sr_management_port}",
             lifecycle.selection_token,
             policy.selection_timeout_seconds,
+            policy.preview_max_concurrency,
         )
         retry_policy = InferenceRetryPolicy(
             initial_s=settings.inference_retry_initial_s,
             max_s=settings.inference_retry_max_s,
             timeout_s=settings.inference_retry_timeout_s,
         )
+    named_models = None
+    if "inference" in components:
+        # The process that serves inference reads the keys, so a missing one stops it here and no other process.
+        named_models = NamedModels.from_config(settings.inference_models, os.environ if environ is None else environ)
     record_retention = RecordRetention(max_bytes=settings.agent_record_retention_max_bytes)
     # A composite's model calls come back to this service, which answers only once the app listens: its local
     # cycles wait for that, so a harness job started by the preload never fails its calls into a skip.
@@ -842,22 +618,20 @@ def build_app(
         recipe_calls=recipe_calls,
         components=components,
     )
-    evaluations = ArtifactEvaluations(
-        dispatcher,
-        task_sandbox_provider=settings.task_sandbox_provider,
-        new_artifacts=new_artifacts,
-        sources=ArtifactSources.from_setting(settings.artifact_sources),
-        requires_prepared_templates=settings.evaluation_require_prepared_templates,
-        pin_task_files=settings.evaluation_pin_task_files,
-    )
-    # Reef's own trajectory processor; a deployment can give the runner another one before the app starts.
-    recipe_call_runner = RecipeCallRunner(dispatcher, recipe_calls, evaluations)
-    recipe_call_runner.use_processor(
-        ScoredRolloutProcessor(dispatcher, EvaluationReads(dispatcher, evaluations.results))
-    )
-    # No tokens (e.g. REEF_TOKEN="" in the environment) means no auth,
-    # not auth with the empty string.
     try:
+        evaluations = assemble_evaluations(
+            dispatcher,
+            task_sandbox_provider=settings.task_sandbox_provider,
+            new_artifacts=new_artifacts,
+            sources=ArtifactSources.from_setting(settings.artifact_sources),
+            requires_prepared_templates=settings.evaluation_require_prepared_templates,
+            pin_task_files=settings.evaluation_pin_task_files,
+        )
+        # Reef's own trajectory processor; a deployment can give the runner another one before the app starts.
+        recipe_call_runner = RecipeCallRunner(dispatcher, recipe_calls, evaluations)
+        recipe_call_runner.use_processor(ScoredRolloutProcessor(dispatcher.data.store, evaluations.reads))
+        # No tokens (e.g. REEF_TOKEN="" in the environment) means no auth,
+        # not auth with the empty string.
         app = create_app(
             dispatcher,
             tokens=settings.tokens,
@@ -882,13 +656,15 @@ def build_app(
             upstream_api_key=settings.upstream_api_key,
             inference_timeout_s=settings.inference_timeout_s,
             inference_connection_limit=settings.inference_connection_limit,
+            named_models=named_models,
+            authorizer=authorizer,
         )
+        app.cleanup_ctx.append(EndOnLeaseLoss(dispatcher).run)
+        return app
     except BaseException:
         with suppress(Exception):
             dispatcher.close()
         raise
-    app.cleanup_ctx.append(EndOnLeaseLoss(dispatcher).run)
-    return app
 
 
 class EndOnLeaseLoss:
@@ -912,6 +688,6 @@ class EndOnLeaseLoss:
             await task
 
     async def watch(self) -> None:
-        while not self.dispatcher.lease_lost.is_set():
+        while not self.dispatcher.lifecycle.lease_lost.is_set():  # noqa: ASYNC110  # threading.Event across threads
             await asyncio.sleep(self.poll_seconds)
         signal.raise_signal(signal.SIGTERM)

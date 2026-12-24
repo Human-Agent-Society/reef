@@ -13,15 +13,17 @@ import pytest
 import yaml
 
 from reef.config.layout import component_config_arguments, normalize_component_config
-from reef.config.loading import DeployConfigError, interpolate_environment
+from reef.config.loading import interpolate_environment
 from reef.config.parsing import normalize_service_config, recipe_settings_from_mapping
-from reef.control.recipe import Recipe, RecipeConfigError, WeightTrainingRecipe, config_field
-from reef.control.recipe.config_fields import resolve_config_field_values
+from reef.control.recipe.base import Recipe, WeightTrainingRecipe
+from reef.control.recipe.config_fields import config_field, resolve_config_field_values
+from reef.control.recipe.errors import RecipeConfigError
 from reef.control.recipe.loading import load_recipe
 from reef.core.config import config_arguments, config_option, parse_config_values
-from reef.core.errors import RuntimeConfigError
+from reef.core.errors import DeployConfigError, RuntimeConfigError
 from reef.deploy import orchestrator
 from reef.deploy.cli import _apply_overrides, _parse_overrides, build_serve_parser
+from reef.deploy.stack import _Stack
 from reef.execution.executor.config import executor_settings
 from reef.inference.http import InferenceProxyRuntime
 from reef.inference.registry import RuntimeFactory, RuntimeRegistry
@@ -186,7 +188,7 @@ def test_runtime_definition_is_loaded_from_selected_dotted_factory(extension):
 
 
 def test_unknown_declared_recipe_and_runtime_fields_are_rejected(extension):
-    with pytest.raises(RecipeConfigError, match=r"reef\.typo"):
+    with pytest.raises(RecipeConfigError, match=r"recipe\.config\.typo"):
         resolve_deployment({"reef": {"recipe": "reef_config_extension:Training", "typo": 4}})
     with pytest.raises(RuntimeConfigError, match=r"unknown config fields.*typo"):
         RuntimeRegistry().build({"type": "reef_config_extension:Runtime", "typo": 1}, model_path="model")
@@ -241,7 +243,7 @@ def test_launch_rejects_invalid_extension_before_model_download(extension, tmp_p
         raise AssertionError("invalid configuration reached model download or startup")
 
     monkeypatch.setattr(orchestrator, "resolve_model_paths", forbidden)
-    monkeypatch.setattr(orchestrator._Stack, "start", forbidden)
+    monkeypatch.setattr(_Stack, "start", forbidden)
     with pytest.raises(DeployConfigError, match="count"):
         orchestrator._run_orchestrator(str(path), _parse_overrides(["--inference.runtime.count", "invalid"]))
 
@@ -271,14 +273,19 @@ def test_selected_runtime_help_works_without_optional_gpu_modules(tmp_path):
     result = subprocess.run([sys.executable, "-c", script, str(path)], cwd=tmp_path, capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
     assert "--inference.runtime.label" in result.stdout and "Lightweight label" in result.stdout
+    assert "--inference.upstream-url" in result.stdout and "--provider" in result.stdout
+    # Each scenario names its model, so no flag names the deployment's model.
+    assert "--inference.upstream-model" not in result.stdout and "--inference.model-path" not in result.stdout
+    assert "--no-reef.allow-implicit-scenario-creation" in result.stdout
 
 
 def test_a_training_recipe_resolves_its_fields_once_and_connects_nothing(extension, monkeypatch):
-    from reef.config.settings import RecipeSettings, ServiceSettings
-    from reef.deploy.server import startup as assembly
+    from reef.config.recipe_settings import RecipeSettings
+    from reef.config.settings import ServiceSettings
+    from reef.deploy.server import startup_recipes
 
     resolved = []
-    original = assembly.resolve_config_field_values
+    original = startup_recipes.resolve_config_field_values
 
     def resolve(*args, **kwargs):
         values = original(*args, **kwargs)
@@ -288,13 +295,13 @@ def test_a_training_recipe_resolves_its_fields_once_and_connects_nothing(extensi
     def connect(settings, *, model_path, runs_training):
         raise AssertionError("loading a recipe connects no training backend")
 
-    monkeypatch.setattr(assembly, "resolve_config_field_values", resolve)
-    monkeypatch.setattr(assembly, "connect_weight_objects", connect)
+    monkeypatch.setattr(startup_recipes, "resolve_config_field_values", resolve)
+    monkeypatch.setattr(startup_recipes, "connect_weight_objects", connect)
     settings = ServiceSettings(
         model_path="model", ray_address="local", training_backend_options={"global-batch-size": 1}
     )
     mounted = RecipeSettings(recipe="reef_config_extension:Training", recipe_config={"count": "2", "label": "run-a"})
-    recipe = assembly.recipe_of(mounted, settings, {})
+    recipe = startup_recipes.recipe_of(mounted, settings, {})
     assert recipe.count == 2 and recipe.label == "run-a"
     assert len(resolved) == 1
 
@@ -312,11 +319,11 @@ def test_a_training_recipe_resolves_its_fields_once_and_connects_nothing(extensi
 )
 def test_training_and_serving_runtimes_share_typed_fields_without_allocating_resources(runtime_type, required):
     from reef.core.config import ConfiguredFactory
-    from reef.inference.registry import runtime_factory_for
-    from reef.train.component import training_component_factory_for
+    from reef.inference.registry import RuntimeFactory
+    from reef.train.component import TrainingComponentFactory
 
     factory: ConfiguredFactory = (
-        training_component_factory_for(runtime_type) if ":" in runtime_type else runtime_factory_for(runtime_type)
+        TrainingComponentFactory.named(runtime_type) if ":" in runtime_type else RuntimeFactory.named(runtime_type)
     )
     parsed = factory.parse_config({"type": runtime_type, "inference_timeout_s": "5.5", **required}, {})
     assert parsed["inference_timeout_s"] == 5.5

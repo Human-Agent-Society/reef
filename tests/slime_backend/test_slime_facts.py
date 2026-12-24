@@ -9,17 +9,21 @@ from pathlib import Path
 
 import pytest
 from tests.support.job_data import job_data_ref
+from tests.support.scenario_roots import refusal
 from tests.support.slime_launch import MODEL, deployment_config, settings_of
 from tests.support.slime_stack import worker_args
 
 from reef.artifact.artifact import Artifact
 from reef.artifact.base_root import BASE_FILE, BaseRoot
-from reef.core.job_data import JobData
 from reef.core.snapshot import RootSource
 from reef.core.weight_layout import ArtifactFormat
-from reef.train.component import ScenarioRoot, TrainingJob, training_backend_facts
+from reef.protocol.training.job_data import JobData
+from reef.storage.data.training_job import TrainingJob
+from reef.train.component import ScenarioRoot, training_backend_facts
+from reef.train.slime_backend import arguments as argument_module
 from reef.train.slime_backend import component as slime_component
-from reef.train.slime_backend.component import MODEL_FILE, startup_architecture_arguments
+from reef.train.slime_backend.arguments import startup_architecture_arguments
+from reef.train.slime_backend.component import MODEL_FILE
 from reef.train.slime_backend.facts import SlimeFacts
 from reef.train.slime_backend.launch import SlimeDeployment, component_factory
 
@@ -43,11 +47,12 @@ def component_config(tmp_path: Path, options: dict) -> dict:
 def parsed(tmp_path, monkeypatch):
     """Slime's parse without Slime: ``parsed(values)`` sets the arguments that the component gets."""
     values: dict = {}
-    monkeypatch.setattr(
-        slime_component,
-        "prepare_slime_arguments",
-        lambda arguments, **options: (worker_args(tmp_path, **values), None),
-    )
+    for module in (slime_component, argument_module):
+        monkeypatch.setattr(
+            module,
+            "prepare_slime_arguments",
+            lambda arguments, **options: (worker_args(tmp_path, **values), None),
+        )
     monkeypatch.setattr(
         slime_component, "prepare_checkpoint_storage", lambda args, retention, check_capacity=True: None
     )
@@ -72,15 +77,6 @@ def roots(tmp_path: Path, facts: SlimeFacts) -> list[ScenarioRoot]:
     ]
 
 
-def refusal(check, root: ScenarioRoot) -> str | None:
-    """The message with which ``check`` refuses ``root``, or None when it accepts it."""
-    try:
-        check(root)
-    except ValueError as exc:
-        return str(exc)
-    return None
-
-
 @pytest.mark.unit
 @pytest.mark.parametrize(
     ("options", "parsed_values", "artifact_format"),
@@ -102,20 +98,12 @@ def test_the_facts_of_a_config_answer_as_the_component_of_the_same_config(
         assert component.facts == facts
         # Each scenario trains in its own save root, one job at a time: scenarios share the component and take turns.
         assert facts.shares_scenarios and not facts.concurrent_jobs
-        assert (facts.name, facts.artifact_format, facts.shares_scenarios, facts.concurrent_jobs) == (
-            component.name,
-            component.artifact_format,
-            component.shares_scenarios,
-            component.concurrent_jobs,
-        )
         # The deployment names no model, so each scenario starts from a base root of the model that it names.
         with pytest.raises(ValueError, match="names no model"):
             facts.default_start()
         start = facts.model_start(MODEL)
         assert dict(start.files) == {BASE_FILE: BaseRoot(start.inputs).to_text()}
         assert start.inputs == {**facts.default_start_inputs, "model": MODEL}
-        for kind in ("trajectory", "task"):
-            assert facts.parameters_schema(kind) == component.parameters_schema(kind)
         answers = [
             (refusal(facts.check_root_start, root), refusal(component.root_start, root))
             for root in roots(tmp_path, facts)

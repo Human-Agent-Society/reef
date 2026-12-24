@@ -6,13 +6,14 @@ from pathlib import Path
 import pytest
 from tests.support.trajectory_uploads import dispatcher_for
 
-from reef.control.operations.artifact_evaluations import ArtifactEvaluations
-from reef.control.operations.recipe_calls import RecipeCallRunner, TrajectoryProcessor
-from reef.control.recipe import Recipe
-from reef.control.recipe.interface import CallFinished, ProcessTrajectories
+from reef.control.api.app import assemble_evaluations
+from reef.control.operations.recipe_calls import RecipeCallRunner
+from reef.control.operations.trajectory_processor import TrajectoryProcessor
+from reef.control.recipe.base import Recipe
+from reef.control.recipe.interface.decisions import ProcessTrajectories
+from reef.control.recipe.interface.events import CallFinished
 from reef.control.trainers.recipe_calls import RecipeCall, RecipeCalls
-from reef.core.errors import ReefError
-from reef.core.values import JsonValue
+from reef.protocol.base import JsonValue, ReefError
 
 REQUEST = {"evaluation_id": "e1", "steps": [{"operator": "score"}]}
 
@@ -39,9 +40,9 @@ class MemoryProcessor(TrajectoryProcessor):
 @pytest.fixture
 def runner(tmp_path: Path):
     dispatcher = dispatcher_for(tmp_path, Recipe())
-    dispatcher.get_or_create_scenario("s")
+    dispatcher.lifecycle.registry.get_or_create("s")
     try:
-        yield RecipeCallRunner(dispatcher, RecipeCalls(), ArtifactEvaluations(dispatcher))
+        yield RecipeCallRunner(dispatcher, RecipeCalls(), assemble_evaluations(dispatcher))
     finally:
         dispatcher.close()
 

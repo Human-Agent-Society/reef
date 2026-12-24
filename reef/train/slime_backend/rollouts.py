@@ -25,24 +25,20 @@ import asyncio
 import contextlib
 import json
 import logging
-import math
 import os
-import random
 import threading
-from collections import Counter
-from collections.abc import Coroutine, Mapping, Sequence
+from collections.abc import Callable, Coroutine, Mapping
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, dataclass
+from dataclasses import asdict
 from pathlib import Path
-from typing import Any, Generic, TypeVar
+from typing import Any, TypeVar
 
 from harbor.environments.docker.docker import DockerEnvironment
 from litellm.litellm_core_utils import logging_worker
 from litellm.litellm_core_utils.logging_worker import LoggingWorker
 
-from reef.core.job_data import TrajectorySample
 from reef.execution.sandbox.task_environment import task_images_from_environ
-from reef.harness.harbor.rollouts import TaskLab, TaskRollout, TaskRolloutRunner
+from reef.harness.harbor.rollouts import CONTEXT_ENDED_TERMINUS, TaskLab, TaskRolloutRunner
 from reef.observability.wandb import release_console_writes
 from reef.storage.durable_files import read_json
 from reef.train import task_rollouts
@@ -54,19 +50,19 @@ from reef.train.slime_backend.objectives.native import (
     SLIME_SYNC_ROLLOUT_PATH,
 )
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
-from reef.train.task_rollouts import (
-    ROLLOUT_SCENARIO,
-    ChatEndpoint,
-    HarborSettings,
-    harbor_values,
-    rollout_assembly,
-    rollout_sample,
+from reef.train.slime_backend.rollout_state import (
+    TASK_ROLLOUTS_FILE,
+    SampleFields,
+    TaskJobSource,
+    TaskRolloutResult,
+    apply_fields,
+    assembled_fields,
+    removed_fields,
 )
+from reef.train.task_rollouts import ROLLOUT_SCENARIO, ChatEndpoint, rollout_assembly, rollout_sample
 
 logger = logging.getLogger(__name__)
 
-#: The result of each rollout of a task job, one JSON object per line, in the job's directory.
-TASK_ROLLOUTS_FILE = "task-rollouts.jsonl"
 #: How often a rollout that waits for a lock of another loop looks again.
 LOCK_POLL_SECONDS = 0.2
 #: How long the end of a rollout's own loop waits for the logging callbacks that the rollout's model calls queued.
@@ -79,12 +75,11 @@ GROUP_BASELINE_ESTIMATORS = ("grpo", "gspo", "cispo", "reinforce_plus_plus_basel
 #: when its context is full. A summary rewrites the history, so the calls after it do not assemble into one linear
 #: sample with the calls before it, and Harbor's summary of a model that it does not know may not shorten the history.
 TRAINING_AGENT: Mapping[str, object] = {
-    "import_path": "reef.harness.harbor.terminus:ContextEndedTerminus2",
+    "import_path": CONTEXT_ENDED_TERMINUS,
     "model_name": "openai/{model}",
     "kwargs": {"api_base": "{base_url}/v1", "enable_summarize": False, "llm_kwargs": {"api_key": "{api_key}"}},
 }
 
-Prompt = TypeVar("Prompt")
 ResultT = TypeVar("ResultT")
 
 
@@ -139,290 +134,6 @@ def check_task_job_options(args: SlimeArguments) -> None:
         )
 
 
-@dataclass(frozen=True)
-class TaskJobSource:
-    """The task job that the save root's ``DATASET_FILE`` records.
-
-    Values: ``job_id`` and ``token`` are non-empty strings, and each driver makes a new ``token``. ``tasks`` is a
-    non-empty tuple of ``(name, path)`` pairs in the job's order, with distinct names and absolute paths.
-    ``harbor`` is how to run the rollouts. ``job_directory`` is the job's absolute directory.
-    ``timeout_seconds`` is a positive bound on one model call. ``skip_rollouts`` is a non-negative int, the job's
-    Slime rollouts that trained before this driver. Purpose: the driver makes it; ``ReefDatasetSource`` and
-    ``task_session`` read it from the record in the rollout manager's process.
-    """
-
-    job_id: str
-    token: str
-    tasks: tuple[tuple[str, str], ...]
-    harbor: HarborSettings
-    job_directory: str
-    timeout_seconds: float
-    skip_rollouts: int
-
-    def __post_init__(self) -> None:
-        if not self.job_id or not self.token:
-            raise ValueError("TaskJobSource needs a job ID and a token")
-        names = [name for name, _ in self.tasks]
-        if not names or len(set(names)) != len(names):
-            raise ValueError("TaskJobSource.tasks needs at least one task, with distinct names")
-        if any(not Path(path).is_absolute() for _, path in self.tasks) or not Path(self.job_directory).is_absolute():
-            raise ValueError("TaskJobSource needs absolute task paths and an absolute job directory")
-        if not self.timeout_seconds > 0:
-            raise ValueError("TaskJobSource.timeout_seconds must be positive")
-        if self.skip_rollouts < 0:
-            raise ValueError("TaskJobSource.skip_rollouts must not be negative")
-
-    def to_record(self) -> dict[str, Any]:
-        """This value as the JSON object of ``DATASET_FILE``, which ``from_record`` reads back."""
-        return {**asdict(self), "tasks": [list(task) for task in self.tasks]}
-
-    @classmethod
-    def from_record(cls, record: Mapping[str, Any]) -> TaskJobSource:
-        return cls(
-            record["job_id"],
-            record["token"],
-            tuple((name, path) for name, path in record["tasks"]),
-            HarborSettings(**harbor_values(record["harbor"])),
-            record["job_directory"],
-            record["timeout_seconds"],
-            record["skip_rollouts"],
-        )
-
-
-class TaskPrompts(Generic[Prompt]):
-    """The prompts of one task job, with the part of the interface of Slime's ``Dataset`` that its data source reads.
-
-    Values: ``samples`` is a non-empty list of ``Prompt`` values, one per task, in the order of the current epoch.
-    ``shuffle(epoch)`` orders them as Slime's ``Dataset.shuffle`` does: a function of ``seed`` and ``epoch`` only, so
-    a resumed job sees the same order. Purpose: ``ReefDatasetSource`` makes it, and Slime's ``RolloutDataSource``
-    reads ``samples``, ``len`` and ``shuffle``.
-    """
-
-    def __init__(self, samples: Sequence[Prompt], seed: int) -> None:
-        if not samples:
-            raise ValueError("TaskPrompts needs at least one prompt")
-        self.origin_samples = list(samples)
-        self.samples = list(samples)
-        self.seed = seed
-        self.epoch_id = -1
-
-    def shuffle(self, epoch: int) -> None:
-        if epoch == self.epoch_id:
-            return
-        order = list(range(len(self.origin_samples)))
-        random.Random(self.seed + epoch).shuffle(order)
-        self.samples = [self.origin_samples[index] for index in order]
-        self.epoch_id = epoch
-
-    def __len__(self) -> int:
-        return len(self.samples)
-
-
-@dataclass(frozen=True)
-class SampleFields:
-    """What one rollout writes into Slime's ``Sample``.
-
-    Values: ``tokens`` is the prompt of the first model call and the ``response_length`` response tokens after it.
-    ``response_length`` is positive. ``loss_mask`` and ``rollout_log_probs`` have one entry per response token; a
-    mask of 1 marks a token that the model sampled, whose entry is its sampled log-prob, and a mask of 0 marks a
-    prompt token of a later call, whose entry is 0.0. ``status`` is the value of Slime's ``Sample.Status``:
-    ``completed``, ``truncated`` (the last call reached its token limit, or the chat refused the next prompt because
-    it fills the context) or ``aborted``. ``remove_sample`` holds if and only if the status is ``aborted``, and then
-    every mask entry is 0 and ``reward`` is 0.0. ``weight_versions`` holds the engines' weight version of each model
-    call that gave one. ``topk_token_ids`` and ``topk_log_probs`` are None, or both hold one row per response token of
-    Slime's score centering width. ``error`` says why a removed sample ran no training rollout, and is "" otherwise.
-    Purpose: ``HarborRolloutSession`` makes it, and ``apply_fields`` writes it.
-    """
-
-    tokens: tuple[int, ...]
-    response_length: int
-    loss_mask: tuple[int, ...]
-    rollout_log_probs: tuple[float, ...]
-    reward: float
-    status: str
-    remove_sample: bool
-    response: str = ""
-    weight_versions: tuple[str, ...] = ()
-    topk_token_ids: tuple[tuple[int, ...], ...] | None = None
-    topk_log_probs: tuple[tuple[float, ...], ...] | None = None
-    error: str = ""
-
-    def __post_init__(self) -> None:
-        count = self.response_length
-        if count < 1 or len(self.tokens) <= count:
-            raise ValueError("SampleFields needs a prompt and at least one response token")
-        if len(self.loss_mask) != count or len(self.rollout_log_probs) != count:
-            raise ValueError("SampleFields needs one mask entry and one log-prob per response token")
-        if self.status not in ("completed", "truncated", "aborted"):
-            raise ValueError(f"SampleFields.status {self.status!r} is not one of Slime's terminal statuses")
-        if self.remove_sample != (self.status == "aborted"):
-            raise ValueError("SampleFields removes a sample if and only if it is aborted")
-        if self.remove_sample and (any(self.loss_mask) or self.reward != 0.0):
-            raise ValueError("a removed sample has no trained token and reward 0")
-        heads = (self.topk_token_ids, self.topk_log_probs)
-        if (heads[0] is None) != (heads[1] is None) or any(row is not None and len(row) != count for row in heads):
-            raise ValueError("SampleFields needs both sampler heads, one row per response token, or neither")
-
-
-def dummy_head(top_k: int) -> tuple[tuple[int, ...], tuple[float, ...]]:
-    """The head of a masked token, as Slime's ``Sample.append_response_tokens`` makes it: distinct IDs, uniform mass."""
-    return tuple(range(top_k)), (-math.log(top_k),) * top_k
-
-
-def removed_fields(error: str, top_k: int) -> SampleFields:
-    """A sample that does not train, in the shape of Slime's ``examples/coding_agent_rl/generate.py``.
-
-    ``BatchBuilder.convert`` zeroes the loss mask of a removed sample and clamps its denominator to 1. Score centering
-    validates the heads of every sample, so a removed sample has the heads of a masked token.
-    """
-    heads = dummy_head(top_k) if top_k else None
-    return SampleFields(
-        tokens=(0, 0),
-        response_length=1,
-        loss_mask=(0,),
-        rollout_log_probs=(0.0,),
-        reward=0.0,
-        status="aborted",
-        remove_sample=True,
-        topk_token_ids=None if heads is None else (heads[0],),
-        topk_log_probs=None if heads is None else (heads[1],),
-        error=error,
-    )
-
-
-def assembled_fields(
-    rollout: TaskRollout, sample: TrajectorySample, top_k: int, *, context_refused: bool
-) -> SampleFields | None:
-    """The Slime fields of a rollout's assembled ``sample``, or None when it has no trained token or lacks a head.
-
-    The assembly already follows Slime's multi-turn shape: the prompt of the first call is the prompt, and each later
-    call's new prompt tokens are response tokens with mask 0 and log-prob 0.0. An unscored rollout produces no fields.
-    ``context_refused`` says that the chat refused the rollout's last call for a prompt that fills the context
-    (``TrialEngineChat.context_refused``); the sample is then ``truncated``.
-    """
-    training = sample.training
-    loss_mask = tuple(training["loss_mask"])
-    log_probs = tuple(training["rollout_log_probs"])
-    if rollout.reward is None or not any(loss_mask) or len(log_probs) != len(loss_mask):
-        return None
-    topk_ids: tuple[tuple[int, ...], ...] | None = None
-    topk_values: tuple[tuple[float, ...], ...] | None = None
-    if top_k:
-        ids, values = training.get("topk_indices", ()), training.get("topk_log_probs", ())
-        if len(ids) != len(loss_mask):
-            return None
-        filler_ids, filler_values = dummy_head(top_k)
-        topk_ids = tuple(tuple(row) if row else filler_ids for row in ids)
-        topk_values = tuple(tuple(row) if row else filler_values for row in values)
-    captures = [turn.response["training"] for turn in rollout.turns]
-    return SampleFields(
-        tokens=tuple(training["tokens"]),
-        response_length=len(loss_mask),
-        loss_mask=loss_mask,
-        rollout_log_probs=log_probs,
-        reward=rollout.reward,
-        status="truncated" if context_refused or captures[-1].get("finish_reason") == "length" else "completed",
-        remove_sample=False,
-        response=captures[-1]["response_message"]["content"],
-        weight_versions=tuple(capture["weight_version"] for capture in captures if "weight_version" in capture),
-        topk_token_ids=topk_ids,
-        topk_log_probs=topk_values,
-    )
-
-
-def apply_fields(sample: Any, fields: SampleFields) -> None:
-    """Write ``fields`` into Slime's ``Sample``.
-
-    A removed sample leaves its prompt group: Slime keys the group's mean and deviation by ``group_index``, so a
-    negative index of its own keeps its reward 0 out of the statistics of the rollouts that ran.
-    """
-    sample.tokens = list(fields.tokens)
-    sample.response = fields.response
-    sample.response_length = fields.response_length
-    sample.loss_mask = list(fields.loss_mask)
-    sample.rollout_log_probs = list(fields.rollout_log_probs)
-    sample.reward = fields.reward
-    sample.remove_sample = fields.remove_sample
-    sample.weight_versions = list(fields.weight_versions)
-    # The status is an enum member of Sample.Status, which this module does not import.
-    sample.status = type(sample.status)(fields.status)
-    if fields.topk_token_ids is not None and fields.topk_log_probs is not None:
-        sample.rollout_topk_token_ids = [list(row) for row in fields.topk_token_ids]
-        sample.rollout_topk_log_probs = [list(row) for row in fields.topk_log_probs]
-    if fields.remove_sample:
-        sample.group_index = -1 - sample.index
-        sample.metadata = {**sample.metadata, "abort_reason": fields.error}
-
-
-@dataclass(frozen=True)
-class TaskRolloutResult:
-    """What one rollout of a task job came to.
-
-    Values: ``token`` names the driver whose rollout it was, ``task`` the task's name, and ``group_index`` Slime's
-    prompt group. ``reward`` holds the verifier score, including zero. It is None when the trial could not run or
-    completed without a score. An unscored trial contributes no sample and no value to the reward mean.
-    ``assembled`` holds exactly when the rollout's sample trains, which requires a score.
-    ``error`` explains why the sample did not train and is empty for a sample that trains.
-    ``HarborRolloutSession`` appends the result to ``TASK_ROLLOUTS_FILE``. The driver reads it to check each
-    Slime rollout and report ``rollout_rewards``.
-    """
-
-    token: str
-    task: str
-    group_index: int
-    reward: float | None
-    assembled: bool
-    error: str
-
-    def __post_init__(self) -> None:
-        if self.assembled and (self.reward is None or self.error):
-            raise ValueError("a sample that trains has a reward and no error")
-        if not self.assembled and not self.error:
-            raise ValueError("a sample that does not train needs its error")
-
-
-def read_task_rollout_results(directory: Path) -> tuple[TaskRolloutResult, ...]:
-    """The results in the job directory's ``TASK_ROLLOUTS_FILE``, in the order the rollouts ended."""
-    path = directory / TASK_ROLLOUTS_FILE
-    if not path.exists():
-        return ()
-    return tuple(TaskRolloutResult(**json.loads(line)) for line in path.read_text(encoding="utf-8").splitlines())
-
-
-def check_rollout_can_train(results: Sequence[TaskRolloutResult], *, group_size: int) -> None:
-    """Raise ``RuntimeError`` unless a prompt group of one Slime rollout holds ``group_size`` samples that train.
-
-    Otherwise the workers would train zero loss and the job would save a checkpoint of nothing new.
-    """
-    counts = Counter(result.group_index for result in results if result.assembled)
-    if not counts or max(counts.values()) < group_size:
-        errors = [result.error for result in results if result.error]
-        first = errors[0] if errors else "no rollout ended"
-        raise RuntimeError(
-            f"{len(errors)} of {len(results)} task rollouts did not give a sample, so no prompt group has "
-            f"{group_size} samples to train; the first error: {first}"
-        )
-
-
-def task_job_metrics(task_names: Sequence[str], results: Sequence[TaskRolloutResult]) -> dict[str, Any]:
-    """The job's metrics: each task's rewards of the rollouts that ran, the samples that trained, and the others.
-    ``failed_rollouts`` counts the rollouts with no reward, and ``scored_share`` is the share of the rollouts that
-    have one, or None when no rollout ended."""
-    rewards: dict[str, list[float]] = {name: [] for name in task_names}
-    for result in results:
-        if result.reward is not None:
-            rewards[result.task].append(result.reward)
-    samples = sum(result.assembled for result in results)
-    failed = sum(result.reward is None for result in results)
-    return {
-        "rollout_rewards": rewards,
-        "rollout_samples": samples,
-        "removed_rollouts": len(results) - samples,
-        "failed_rollouts": failed,
-        "scored_share": (len(results) - failed) / len(results) if results else None,
-    }
-
-
 class LoopFreeLock:
     """A lock that a coroutine on any event loop can take: one holder at a time, across the session's threads.
 
@@ -434,7 +145,7 @@ class LoopFreeLock:
         self.lock = threading.Lock()
 
     async def __aenter__(self) -> None:
-        while not self.lock.acquire(blocking=False):
+        while not self.lock.acquire(blocking=False):  # noqa: ASYNC110  # threading.Lock across event loops
             await asyncio.sleep(LOCK_POLL_SECONDS)
 
     async def __aexit__(self, *_: object) -> None:
@@ -482,13 +193,17 @@ class ThreadLoggingWorker(LoggingWorker):
         self.workers: dict[int, LoggingWorker] = {}
         self.guard = threading.Lock()
 
-    def ensure_initialized_and_enqueue(self, async_coroutine: Coroutine[object, None, None]) -> None:
+    def ensure_initialized_and_enqueue(
+        self, async_coroutine: Coroutine[object, None, None], on_discard: Callable[[], None] | None = None
+    ) -> None:
+        """Queue ``async_coroutine`` on the worker of the calling thread. litellm passes ``on_discard`` with a success
+        callback that holds a sync callback back; the worker calls it when it drops the coroutine unrun."""
         thread = threading.get_ident()
         with self.guard:
             if thread not in self.workers:
                 self.workers[thread] = LoggingWorker()  # each LoggingWorker registers a flush at exit
             worker = self.workers[thread]
-        worker.ensure_initialized_and_enqueue(async_coroutine)
+        worker.ensure_initialized_and_enqueue(async_coroutine, on_discard)
 
     def thread_worker(self) -> LoggingWorker | None:
         """The ``LoggingWorker`` of the calling thread, or None when the thread queued no callback."""
@@ -775,16 +490,4 @@ async def generate_task_rollout(args: SlimeArguments, sample: Any, sampling_para
 generate_task_rollout.abort_mode = "request"  # type: ignore[attr-defined]
 
 
-__all__ = [
-    "GENERATE_FUNCTION_PATH",
-    "HarborRolloutSession",
-    "SampleFields",
-    "TaskJobSource",
-    "TaskPrompts",
-    "TaskRolloutResult",
-    "check_rollout_can_train",
-    "check_task_job_options",
-    "generate_task_rollout",
-    "read_task_rollout_results",
-    "task_job_metrics",
-]
+__all__ = ["GENERATE_FUNCTION_PATH", "HarborRolloutSession", "check_task_job_options", "generate_task_rollout"]

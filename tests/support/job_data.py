@@ -6,15 +6,16 @@ from collections.abc import Sequence
 from dataclasses import replace
 from threading import Event
 
-from reef.core.job_data import JobData, Sample, TaskFiles, TaskSample
+from reef.protocol.samples import Sample, TaskFiles, TaskSample
+from reef.protocol.training.job_data import JobData
 from reef.storage.data.job_data import JobDataRef, SampleBatches
-from reef.storage.data.store import MemoryDataStore
-from reef.storage.data.tasks import LocalTaskFileStore
+from reef.storage.data.local_tasks import LocalTaskFileStore
+from reef.storage.sql.data.store import SQLiteDataStore
 
 #: The partition of the task file store that keeps the tasks of a test's job data.
 PARTITION = "test-tasks"
 #: The stores of the references that this module gave: a store deletes its files when it is collected.
-STORES: list[MemoryDataStore] = []
+STORES: list[SQLiteDataStore] = []
 
 
 def job_data_ref(data: JobData) -> JobDataRef:
@@ -29,9 +30,9 @@ def job_data_ref(data: JobData) -> JobDataRef:
         )
         for sample in data.samples
     )
-    store = MemoryDataStore(task_files)
+    store = SQLiteDataStore(None, task_files)
     STORES.append(store)
-    return store.write_job_directory(replace(data, samples=samples))
+    return store.job_directories.write(replace(data, samples=samples))
 
 
 class FixedBatches(SampleBatches):

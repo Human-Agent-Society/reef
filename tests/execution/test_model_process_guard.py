@@ -5,6 +5,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -37,7 +38,13 @@ else:
     owner = subprocess.Popen([sys.executable, "-c", script, str(info)], env={**os.environ, DEPLOYMENT_ENV: token})
     unrelated = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True)
     try:
-        wait_until(info.exists, message=f"missing {info}")
+        # The worker starts a second interpreter for its guard before forking.
+        wait_until(
+            lambda: info.exists() or owner.poll() is not None,
+            timeout_seconds=30,
+            message="the worker and its process guard did not start",
+        )
+        assert info.exists(), f"the worker exited before starting its child (status {owner.returncode})"
         child = json.loads(info.read_text())["child"]
         if forced:
             os.kill(owner.pid, signal.SIGKILL)
@@ -129,3 +136,31 @@ def test_group_retirement_never_signals_reused_owner_pid(monkeypatch):
     monkeypatch.setattr(psutil, "Process", lambda pid: SimpleNamespace(create_time=lambda: 2))
     monkeypatch.setattr(process_guard.os, "killpg", lambda *args: pytest.fail("unrelated group signaled"))
     process_guard._retire_group(12345, 1)
+
+
+@pytest.mark.parametrize("stop", [None, signal.SIGTERM, signal.SIGINT], ids=["owner-eof", "SIGTERM", "SIGINT"])
+def test_a_stop_before_the_wait_wakes_the_waiter_which_restores_the_handlers(stop):
+    from reef.execution.executor.process_guard import _StopWaiter
+
+    previous = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGINT)}
+    read_fd, write_fd = os.pipe()
+    waiter = _StopWaiter(read_fd)
+    wakes: list[None] = []
+    waiting = threading.Thread(target=lambda: wakes.append(waiter.wait()), daemon=True)
+    try:
+        waiter.install()
+        if stop is None:
+            os.close(write_fd)
+        else:
+            # The owner still holds its pipe: only the signals can end the wait.
+            for _ in range(3):
+                os.kill(os.getpid(), stop)
+        waiting.start()
+        waiting.join(timeout=10)
+        # A wait that raises adds nothing.
+        assert not waiting.is_alive() and wakes == [None]
+    finally:
+        waiter.close()
+        if stop is not None:
+            os.close(write_fd)
+    assert {sig: signal.getsignal(sig) for sig in previous} == previous

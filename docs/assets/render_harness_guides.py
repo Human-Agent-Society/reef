@@ -5,25 +5,110 @@ Writes, each in a light and a dark file:
 
 - reef-overview-*.svg: Reef around the agent, its harness and its model,
   for the introduction;
-- harness-method-step-*.svg: one training job from the method's view. No
-  page shows it at present;
 - harness-adapter-modes-*.svg: the three ways one adapter.yaml runs an agent,
   for "Connect an agent".
 
-The boxes, colors and fonts are those of render_harness_architecture.py.
+The fonts are those of render_architecture.py.
 """
 
 from __future__ import annotations
 
 import argparse
 import base64
+from html import escape
 from itertools import pairwise
 from pathlib import Path
 
-from render_architecture import cap, font_files
-from render_harness_architecture import BODY, BOX_H, LABEL_SIZE, MONO, THEMES, card, pair, path, write, zone
+from render_architecture import arrow, cap, font_files, text
 
 ROOT = Path(__file__).resolve().parent
+
+THEMES = {
+    "light": {
+        "card": "#ffffff",
+        "ink": "#1c1917",
+        "muted": "#6b645d",
+        "line": "#57534e",
+        "machine": "#c2620a",
+        "reef": "#2f62c4",
+        "store": "#8a847d",
+        "tint": 0.06,
+        "band": 0.11,
+    },
+    "dark": {
+        "card": "#1c1a17",
+        "ink": "#f5f3f0",
+        "muted": "#aaa29a",
+        "line": "#c9c2ba",
+        "machine": "#f0a050",
+        "reef": "#86a8f0",
+        "store": "#9c958e",
+        "tint": 0.10,
+        "band": 0.16,
+    },
+}
+
+# The height of a box.
+BOX_H = 76
+TITLE, BODY, MONO = 18, 14, 13
+# A short label on an edge, in the text font.
+LABEL_SIZE = 13
+
+
+def write(x, y, s, size, fill, weight=500, anchor="start", mono=False):
+    return text(x, y, escape(s), size, 400 if mono else weight, fill, anchor, mono=mono)
+
+
+def zone(p, x0, y0, x1, y1, kind, opacity, dashed=False):
+    dash = ' stroke-dasharray="5 5"' if dashed else ""
+    return (
+        f'<rect x="{x0}" y="{y0}" width="{x1 - x0}" height="{y1 - y0}" rx="14" fill="{p[kind]}" '
+        f'fill-opacity="{opacity}" stroke="{p[kind]}" stroke-opacity="0.45" stroke-width="1"{dash}/>'
+    )
+
+
+def badge(p, x, y, number, kind):
+    """A step number in a filled circle centered at (x, y)."""
+    return f'<circle cx="{x}" cy="{y}" r="12" fill="{p[kind]}"/>' + write(
+        x, y + 5, str(number), 14, p["card"], 600, "middle"
+    )
+
+
+def card(p, x, y, w, kind, title, line, number=None, dashed=False):
+    """A box: an optional step number, a title, and one line."""
+    dash = ' stroke-dasharray="6 4"' if dashed else ""
+    out = [
+        (
+            f'<rect x="{x}" y="{y}" width="{w}" height="{BOX_H}" rx="9" fill="{p["card"]}" '
+            f'stroke="{p[kind]}" stroke-width="1.4"{dash}/>'
+        )
+    ]
+    title_x = x + 18
+    if number is not None:
+        out.append(badge(p, x + 29, y + 27, number, kind))
+        title_x = x + 50
+    out.append(write(title_x, y + 33, title, TITLE, p["ink"], 600))
+    if line.startswith("`"):
+        out.append(write(x + 18, y + 57, line[1:], MONO, p["ink"], mono=True))
+    else:
+        out.append(write(x + 18, y + 57, line, BODY, p["muted"]))
+    return "".join(out)
+
+
+def path(p, points, color=None, width=1.3):
+    """A line through `points`, with an arrowhead at the last point."""
+    color = color or p["line"]
+    (x0, y0), (x1, y1) = points[-2], points[-1]
+    direction = ("down" if y1 > y0 else "up") if x1 == x0 else ("right" if x1 > x0 else "left")
+    return (
+        f'<path d="M{" L".join(f"{x} {y}" for x, y in points)}" fill="none" stroke="{color}" '
+        f'stroke-width="{width}" stroke-linejoin="round" stroke-linecap="round"/>'
+    ) + arrow(x1, y1, direction, color)
+
+
+def pair(p, x, y0, y1):
+    """A request from y0 to y1 at x, and its answer back beside it."""
+    return path(p, [(x, y0), (x, y1)]) + path(p, [(x + 12, y1), (x + 12, y0)], p["muted"])
 
 
 def svg(p, fonts, width: int, height: int, label: str, title: str, subtitle: str, legend) -> list[str]:
@@ -34,8 +119,10 @@ def svg(p, fonts, width: int, height: int, label: str, title: str, subtitle: str
         for family, weight, data in fonts
     )
     out = [
-        f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}" '
-        f'role="img" aria-label="{label}">',
+        (
+            f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}" '
+            f'role="img" aria-label="{label}">'
+        ),
         f"<style>\n{faces}</style>",
         write(40, 44, title, 24, p["ink"], 600),
         write(40, 68, subtitle, 15, p["muted"]),
@@ -50,97 +137,6 @@ def svg(p, fonts, width: int, height: int, label: str, title: str, subtitle: str
         )
         legend_x -= 46
     return out
-
-
-# One training job, from the method's view: three columns over one band.
-STEP_W, STEP_H = 1240, 628
-STEP_X = (56, 452, 868)
-STEP_COL = 316
-STEP_ROWS = (132, 224, 316)
-BAND_TOP = 452
-
-
-def method_step(theme: str, fonts) -> str:
-    p = THEMES[theme]
-    o = svg(
-        p,
-        fonts,
-        STEP_W,
-        STEP_H,
-        "One training job from the method's view. Reef writes the workspace: a copy of the head in harness, "
-        "the job's material, and the method's state from the last job. Reef calls run(job) once; the "
-        "method reads the workspace, calls the services, and writes the candidate tree, its state and its output. "
-        "Reef then checks the candidate and asks the evaluation; an accepted candidate is a snapshot, which the activation "
-        "rule serves or holds for a person.",
-        "One training job, from the method's view",
-        "Reef calls run(job) once for each job, and then decides whether the tree that the method leaves is kept.",
-        [("you write", "machine"), ("Reef", "reef"), ("files", "store")],
-    )
-    left, middle, right = STEP_X
-    zone_bottom = STEP_ROWS[-1] + BOX_H + 20
-    o.append(zone(p, left - 16, 96, left + STEP_COL + 16, zone_bottom, "store", p["tint"]))
-    o.append(cap(left, 120, "the workspace Reef writes", p["store"]))
-    o.append(zone(p, middle - 16, 96, middle + STEP_COL + 16, zone_bottom, "machine", p["tint"]))
-    o.append(cap(middle, 120, "your method", p["machine"]))
-    o.append(zone(p, right - 16, 96, right + STEP_COL + 16, zone_bottom, "store", p["tint"]))
-    o.append(cap(right, 120, "what Reef reads back", p["store"]))
-
-    inputs = [
-        ("harness/", "a copy of the head tree"),
-        ("material/", "traces · tasks · host.json"),
-        ("state/", "your files from the last job"),
-    ]
-    outputs = [
-        ("harness/", "the tree you leave: the candidate"),
-        ("state/", "kept for the next job"),
-        ("output/", "summary.md · notes.json"),
-    ]
-    for row, (title, line) in zip(STEP_ROWS, inputs, strict=True):
-        o.append(card(p, left, row + 8, STEP_COL, "store", title, line))
-    for row, (title, line) in zip(STEP_ROWS, outputs, strict=True):
-        o.append(card(p, right, row + 8, STEP_COL, "store", title, line))
-    o.append(card(p, middle, STEP_ROWS[0] + 8, STEP_COL, "machine", "Algorithm", "`run(job)", number=1))
-    o.append(card(p, middle, STEP_ROWS[-1] + 8, STEP_COL, "reef", "Services", "`models · check · evaluate"))
-
-    # The workspace goes into the method; what the method writes comes back out.
-    middle_y = [row + 8 + BOX_H // 2 for row in STEP_ROWS]
-    bus_in, bus_out = left + STEP_COL + 40, right - 40
-    o.append(
-        f'<path d="M{left + STEP_COL} {middle_y[1]} L{bus_in} {middle_y[1]} M{left + STEP_COL} {middle_y[2]} '
-        f'L{bus_in} {middle_y[2]} L{bus_in} {middle_y[0]}" fill="none" stroke="{p["line"]}" stroke-width="1.3" '
-        f'stroke-linejoin="round" stroke-linecap="round"/>'
-    )
-    o.append(path(p, [(left + STEP_COL, middle_y[0]), (middle, middle_y[0])]))
-    o.append(write(left + STEP_COL + 14, middle_y[0] - 8, "reads", LABEL_SIZE, p["muted"]))
-    o.append(path(p, [(middle + STEP_COL, middle_y[0]), (right, middle_y[0])]))
-    o.append(write(middle + STEP_COL + 14, middle_y[0] - 8, "writes", LABEL_SIZE, p["muted"]))
-    o.extend(path(p, [(bus_out, middle_y[0]), (bus_out, y), (right, y)]) for y in middle_y[1:])
-    service_x = middle + 120
-    o.append(pair(p, service_x, STEP_ROWS[0] + 8 + BOX_H, STEP_ROWS[-1] + 8))
-    o.append(write(service_x + 26, STEP_ROWS[1] + 46, "job.services", MONO, p["muted"], mono=True))
-
-    # After run returns: the check, the evaluation and the activation rule, right to left.
-    o.append(zone(p, 40, BAND_TOP, STEP_W - 40, BAND_TOP + 140, "reef", p["band"]))
-    o.append(cap(56, BAND_TOP + 24, "after run returns, Reef runs", p["reef"]))
-    band_row = BAND_TOP + 44
-    o.append(card(p, right, band_row, STEP_COL, "reef", "Check", "`validate_tree", number=2))
-    o.append(card(p, middle, band_row, STEP_COL, "reef", "Evaluation", "`accepts(scores)", number=3))
-    o.append(card(p, left, band_row, STEP_COL, "reef", "Activation rule", "serve or hold", number=4))
-    o.append(path(p, [(right + STEP_COL // 2, zone_bottom), (right + STEP_COL // 2, band_row)]))
-    o.append(write(right + STEP_COL // 2 + 12, zone_bottom + 26, "the candidate", LABEL_SIZE, p["muted"]))
-    o.append(path(p, [(right, band_row + BOX_H // 2), (middle + STEP_COL, band_row + BOX_H // 2)]))
-    o.append(path(p, [(middle, band_row + BOX_H // 2), (left + STEP_COL, band_row + BOX_H // 2)]))
-    o.append(
-        write(
-            40,
-            STEP_H - 20,
-            "An unchanged tree, or one that fails the check, skips the job: no evaluation and no snapshot.",
-            BODY,
-            p["muted"],
-        )
-    )
-    o.append("</svg>")
-    return "\n".join(o)
 
 
 # One adapter.yaml, three ways the agent runs: three columns under the adapter.
@@ -314,7 +310,6 @@ def reef_overview(theme: str, fonts) -> str:
 
 FIGURES = {
     "reef-overview": reef_overview,
-    "harness-method-step": method_step,
     "harness-adapter-modes": adapter_modes,
 }
 

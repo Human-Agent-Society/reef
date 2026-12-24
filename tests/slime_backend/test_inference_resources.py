@@ -5,6 +5,8 @@ import types
 
 import pytest
 
+pytest.importorskip("ray", reason="requires the optional Ray runtime")
+
 from reef.execution.executor.placement import GpuBundles
 from reef.train.slime_backend import resources
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments

@@ -22,6 +22,8 @@ from pathlib import Path
 from typing import Any, Self
 
 import pytest
+from tests.support.component_trainers import advance_job
+from tests.support.coordination import memory_coordination
 from tests.support.record_stage import counting_jobs, inference, report
 from tests.support.record_stages import Judge, JudgedTurns
 from tests.support.records import memory_records
@@ -31,30 +33,25 @@ from tests.support.threshold_pipeline import ThresholdJobData, ThresholdSamples
 from tests.support.trainers import give_requests
 from tests.support.trajectories import policy_trajectory
 
-from recipes.beta.coral.recipe import CoralRecipe
-from recipes.tttd import TTTDGroupedRolloutReport
-from recipes.tttd.recipe import TTTDRecipe
 from reef.control.recipe.stages import PipelineSpec
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.trainer import Trainer
-from reef.core import AgentRecord, RequestType
+from reef.control.training_requests import ScenarioTrainingRequests
 from reef.core.plugins import NoSettings
-from reef.core.reports import GridRolloutReport, Report, TeacherContextReport
+from reef.core.reports.teacher_context import TeacherContextReport
 from reef.core.training_request import TrainingRequest
 from reef.execution.jobs import SupportsReceipt
-from reef.samples import GroupDecision, ReportContext, ReportGrouping, ReportSamples, Samples
-from reef.samples.assembly import SampleAssembly, SampleAssemblySettings
+from reef.protocol.records import AgentRecord, RequestType
+from reef.protocol.reports import Report
+from reef.protocol.samples import Sample, TaskSample, TrajectorySample
+from reef.samples.context import PipelineContext
 from reef.samples.distill import DistillSamples
-from reef.samples.grid import GridSamples
+from reef.samples.recorded import SampleAssembly, SampleAssemblySettings
+from reef.samples.reports import GroupDecision, ReportContext, ReportGrouping, ReportSamples
 from reef.samples.staleness import ServedArtifacts
 from reef.storage.scenario.record_items import ItemRecordStore
-from reef.storage.sql.coordination.store import memory_coordination
-from reef.train import PipelineContext
-from reef.train.jobs import DistillJobData, Jobs, JobsSettings
-from reef.train.jobs.grid import SiblingDemonstrationJobData
+from reef.train.jobs.distill import DistillJobData
 from reef.train.jobs.traces import TraceJobData
-from reef.train.training_requests import ScenarioTrainingRequests
-from reef.train.types import JobData, Sample, TaskSample, TrajectorySample
 
 GOLDENS_PATH = Path(__file__).parent / "data" / "record_stage_job_data_goldens.json"
 
@@ -104,11 +101,7 @@ def describe_item(item: Sample) -> dict[str, object]:
         "group": item.group_id,
         "reward": json_value(metadata.get("reward")),
         "training": described,
-        "recipe": {
-            name: json_value(metadata[name])
-            for name in ("tttd", "coral", "grid", "task", "teacher")
-            if name in metadata
-        },
+        "recipe": {name: json_value(metadata[name]) for name in ("task", "teacher") if name in metadata},
     }
 
 
@@ -132,6 +125,7 @@ class StreamRun:
     report_type: type[Report] | None = None
     training_mode: str = "auto"
     job_samples: int = 1
+    max_artifact_lag: int = 0
     served: ServedArtifacts = field(default_factory=ServedArtifacts)
     records: ItemRecordStore = field(default_factory=lambda: memory_records("s"))
     consumed: set[str] = field(default_factory=set)
@@ -145,7 +139,11 @@ class StreamRun:
             "s",
             self.records,
             pipeline_factory=partial(
-                TrainingPipeline.of, job_sized_stages(self.spec, self.pipeline, job_samples=self.job_samples)
+                TrainingPipeline.of,
+                replace(
+                    job_sized_stages(self.spec, self.pipeline, job_samples=self.job_samples),
+                    max_artifact_lag=self.max_artifact_lag,
+                ),
             ),
             job_loop=counting_jobs(),
             report_type=self.report_type,
@@ -157,7 +155,7 @@ class StreamRun:
         """Rebuild the trainer from durable state, in the order scenario recovery uses."""
         trainer.close()
         rebuilt = self.build()
-        rebuilt.restore_consumed_records(frozenset(self.consumed))
+        rebuilt.data.restore_consumed_records(frozenset(self.consumed))
         return rebuilt
 
     def drain(self, trainer: Trainer) -> None:
@@ -166,18 +164,18 @@ class StreamRun:
         while True:
             give_requests(self.training_requests, trainer)
             make_samples(trainer, self.served)
-            result = trainer.advance_job()
+            result = advance_job(trainer.jobs)
             if result is None:
                 return
             batch = trainer.pending_job_data
             # A stage that builds job data in batches writes the rows and keeps none, so read them back from the
             # directory: the goldens describe the rows that the job trains, however the pipeline built them.
-            directory = trainer.pending_job_directory
+            directory = None if batch is None else trainer.pipeline.job_data.reservation(batch.data_id).directory
             batch_samples = () if batch is None else batch.samples
             if batch is not None and directory is not None:
                 batch_samples = directory.read().samples
-            prepared = trainer.prepare_commit(result)
-            trainer.settle_commit(prepared)
+            prepared = trainer.jobs.prepare_commit(result)
+            trainer.jobs.settle_commit(prepared)
             self.consumed |= prepared.consumed_ids
             if batch is None:
                 # The end of the batch's job: it consumes no batch, so the goldens list only the submissions.
@@ -292,30 +290,12 @@ class OrderedMixSamples(AssembledSamples):
         return cls(context, AnyGroupReady())
 
 
-class SlotJobData(Jobs):
-    @classmethod
-    def from_config(
-        cls,
-        config: Mapping[str, Any],
-        *,
-        context: PipelineContext,
-        samples: Samples,
-        environ: Mapping[str, str],
-    ) -> Self:
-        settings = JobsSettings.parse(config, plugin_class=cls)
-        return cls(context, settings.buffer_size, settings.job_samples)
-
-    def make_job_data(self, samples: tuple[Sample, ...], data_id: str) -> JobData:
-        return JobData(data_id, samples)
-
-
 # Each recipe builds its two stages. These specs name the same stages, as the recipe would.
 
 THRESHOLD_STAGES = PipelineSpec(samples=ThresholdSamples, jobs=ThresholdJobData)
-SLOT_GROUP_STAGES = PipelineSpec(samples=SlotGroupSamples, jobs=SlotJobData)
-ORDERED_MIX_STAGES = PipelineSpec(samples=OrderedMixSamples, jobs=SlotJobData)
+SLOT_GROUP_STAGES = PipelineSpec(samples=SlotGroupSamples, jobs=ThresholdJobData)
+ORDERED_MIX_STAGES = PipelineSpec(samples=OrderedMixSamples, jobs=ThresholdJobData)
 DISTILL_STAGES = PipelineSpec(samples=DistillSamples, jobs=DistillJobData)
-GRID_STAGES = PipelineSpec(samples=GridSamples, jobs=SiblingDemonstrationJobData)
 #: The harness-evolution pipeline of reported traces.
 TRACE_STAGES = PipelineSpec(samples=ReportSamples, jobs=TraceJobData)
 
@@ -365,25 +345,8 @@ class ToySamples(JudgedTurns):
         )
 
 
-class ToyJobData(Jobs):
-    @classmethod
-    def from_config(
-        cls,
-        config: Mapping[str, Any],
-        *,
-        context: PipelineContext,
-        samples: Samples,
-        environ: Mapping[str, str],
-    ) -> Self:
-        settings = JobsSettings.parse(config, plugin_class=cls)
-        return cls(context, settings.buffer_size, settings.job_samples)
-
-    def make_job_data(self, samples: tuple[Sample, ...], data_id: str) -> JobData:
-        return JobData(data_id, samples)
-
-
 #: Trains the judged records of ``ToyJudging``.
-TOY_COMPUTED_STAGES = PipelineSpec(samples=ToySamples, jobs=ToyJobData)
+TOY_COMPUTED_STAGES = PipelineSpec(samples=ToySamples, jobs=ThresholdJobData)
 
 
 def turn(record_id: str, *, version: str, completes: str | None = None, track: bool = True) -> AgentRecord:
@@ -447,69 +410,6 @@ def ordered_steps() -> list[Step]:
     ]
 
 
-def tttd_inference(step: int, group: int, rollout: int, artifact_id: str) -> AgentRecord:
-    return replace(
-        inference(f"i-{step}-{group}-{rollout}"),
-        artifact_id=artifact_id,
-    )
-
-
-def tttd_report(step: int, group: int, rollout: int, score: float) -> AgentRecord:
-    return report(
-        f"r-{step}-{group}-{rollout}",
-        f"i-{step}-{group}-{rollout}",
-        score=score,
-        algorithm="ttt-discover",
-        comparison_set=f"tttd-step-{step}-group-{group}",
-        step=step,
-        group=group,
-        rollout=rollout,
-        groups_per_step=2,
-        rollouts_per_group=3,
-    )
-
-
-def tttd_steps() -> list[Step]:
-    steps: list[Step] = []
-    for step, mixed in ((0, True), (1, False)):
-        for group in range(2):
-            for rollout in range(3):
-                artifact_id = "v2" if mixed and (group, rollout) == (1, 1) else "v1"
-                steps += [
-                    tttd_inference(step, group, rollout, artifact_id),
-                    tttd_report(step, group, rollout, float(rollout)),
-                ]
-        if step == 1:
-            steps.insert(len(steps) - 2, RELOAD)
-    return steps
-
-
-def coral_report(record_id: str, reference: str, score: float, *, commit: str, parent: str | None) -> AgentRecord:
-    coral = {
-        "agent_id": "agent-1",
-        "commit_hash": commit,
-        "parent_hash": parent,
-        "status": "improved",
-        "run_id": "run-1",
-    }
-    return report(record_id, reference, score=score, coral=coral)
-
-
-def coral_steps() -> list[Step]:
-    return [
-        inference("i1", version="wv-1"),
-        coral_report("r1", "i1", 0.3, commit="c-a", parent="p0"),
-        inference("i1-retry", version="wv-1"),
-        coral_report("r1-retry", "i1-retry", 0.1, commit="c-a", parent="p0"),
-        inference("i2", version="wv-1"),
-        coral_report("r2", "i2", 0.9, commit="c-b", parent="p0"),
-        inference("i3", version="wv-1"),
-        coral_report("r3", "i3", 0.5, commit="c-c", parent=None),
-        inference("i4", version="wv-1"),
-        coral_report("r4", "i4", 0.6, commit="c-d", parent=None),
-    ]
-
-
 def distill_inference(record_id: str, question: str = "What is the boiling point of water?") -> AgentRecord:
     return AgentRecord.create(
         scenario="s",
@@ -543,49 +443,6 @@ def distill_steps() -> list[Step]:
         distill_report("r1", "i1", "Water boils at 100 degrees."),
         distill_inference("i2"),
         distill_report("r2", "i2", "Water boils at 100 degrees."),
-    ]
-
-
-def sdpo_records(step: int, rollout: int, *, score: float, question: str = "What is 2+2?") -> list[AgentRecord]:
-    name = f"s{step}r{rollout}"
-    record = AgentRecord.create(
-        scenario="s",
-        request_type=RequestType.INFERENCE,
-        agent_record_id=name,
-        payload={
-            "messages": [{"role": "user", "content": question}],
-            "tools": [{"type": "function", "function": {"name": "lookup"}}],
-            "tokens": [5, 6, 7, 1, 2, 3],
-            "loss_mask": [1, 1, 1],
-            "rollout_log_probs": [-0.1, -0.2, -0.3],
-            "response": {"choices": [{"message": {"role": "assistant", "content": f"Answer from {name}"}}]},
-        },
-        artifact_id="slime-v3",
-    )
-    body = GridRolloutReport(step=step, group=0, rollout=rollout, score=score, teacher_context="").to_dict(
-        references=(name,)
-    )
-    return [
-        record,
-        AgentRecord.create(
-            scenario="s",
-            request_type=RequestType.REPORT,
-            agent_record_id=f"report-{name}",
-            references=(name,),
-            payload=body,
-        ),
-    ]
-
-
-def sdpo_steps() -> list[Step]:
-    return [
-        *sdpo_records(0, 0, score=1.0),
-        *sdpo_records(0, 1, score=0.0),
-        # Siblings asked different questions: the step is discarded.
-        *sdpo_records(1, 0, score=1.0),
-        *sdpo_records(1, 1, score=0.0, question="What is 3+3?"),
-        *sdpo_records(2, 1, score=0.0),
-        *sdpo_records(2, 0, score=1.0),
     ]
 
 
@@ -623,14 +480,6 @@ def trace_steps(mode_requests: bool) -> list[Step]:
 
 def streams() -> dict[str, tuple[StreamRun, list[Step]]]:
     """Every stream, built fresh: a run keeps its own record store and commits."""
-    grid = {"groups_per_step": 2, "rollouts_per_group": 3}
-    sdpo = stage_configs(
-        samples={
-            "groups_per_step": 1,
-            "rollouts_per_group": 2,
-            "max_teacher_tokens": 18432,
-        },
-    )
     distill = stage_configs(samples={"max_teacher_tokens": 30})
     return {
         "ungrouped": (ungrouped_stream(), ungrouped_steps()),
@@ -643,19 +492,10 @@ def streams() -> dict[str, tuple[StreamRun, list[Step]]]:
             StreamRun(ORDERED_MIX_STAGES, job_samples=3),
             ordered_steps(),
         ),
-        "tttd": (
-            StreamRun(TTTDRecipe.pipeline_spec(), stage_configs(samples=grid), TTTDGroupedRolloutReport),
-            tttd_steps(),
-        ),
-        "coral": (
-            StreamRun(CoralRecipe.pipeline_spec(), stage_configs(samples={"group_size": 2})),
-            coral_steps(),
-        ),
         "distill_overflow": (StreamRun(DISTILL_STAGES, distill, TeacherContextReport), distill_steps()),
-        "sdpo": (StreamRun(GRID_STAGES, sdpo, GridRolloutReport), sdpo_steps()),
         "computed_exact_version": (StreamRun(TOY_COMPUTED_STAGES, job_samples=2), computed_steps()),
         "computed_window": (
-            StreamRun(TOY_COMPUTED_STAGES, stage_configs(samples={"max_artifact_lag": 1}), job_samples=2),
+            StreamRun(TOY_COMPUTED_STAGES, max_artifact_lag=1, job_samples=2),
             computed_steps(),
         ),
         "trace_manual_cap": (

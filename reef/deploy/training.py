@@ -5,10 +5,10 @@ from __future__ import annotations
 from dataclasses import asdict
 from typing import Any
 
-from reef.config.loading import DeployConfigError
 from reef.config.parsing import service_config_from_mapping
 from reef.config.settings import ServiceSettings
 from reef.config.training import training_deployment_for
+from reef.core.errors import DeployConfigError
 from reef.deploy.inference import local_inference_component, reef_server_process
 from reef.deploy.server.serving import ENGINES, NONE, prepare_engine_serving, serving_mode
 from reef.inference.remote.config import RemoteInferenceSettings
@@ -106,7 +106,12 @@ def assemble_training_processes(config: dict[str, Any]) -> None:
         raise DeployConfigError("training.ready-timeout and inference.timeout-s must be positive")
     if settings.train_timeout_s is not None and settings.train_timeout_s <= 0:
         raise DeployConfigError("training.timeout-s must be positive")
-    if settings.upstream_url or settings.upstream_api_key or settings.upstream_api != "openai":
+    if (
+        settings.upstream_url
+        or settings.upstream_api_key
+        or settings.upstream_api != "openai"
+        or settings.upstream_apis
+    ):
         raise DeployConfigError(
             "automatic weight training requires managed inference; remove upstream provider settings"
         )

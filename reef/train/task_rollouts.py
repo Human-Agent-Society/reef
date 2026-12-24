@@ -18,6 +18,7 @@ import logging
 import math
 import os
 import threading
+import time
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -27,13 +28,16 @@ from typing import Any
 
 from reef_client.sse import synthesize_sse_events
 
-from reef.core import AgentRecord, RequestType
-from reef.core.evaluation import LEGACY_SANDBOX_KEY, RolloutRequest, RolloutScores
-from reef.core.job_data import TaskSample, TrajectorySample
+from reef.core.evaluation.policy import RolloutRequest
+from reef.core.evaluation.requests import rename_legacy_sandbox_key
+from reef.core.http.wire import parse_content_length
 from reef.execution.sandbox.task_environment import task_images_from_environ
-from reef.harness.harbor.rollouts import TaskLab, TaskRollout, TaskRolloutRunner
-from reef.samples.assembly import SampleAssembly, SampleAssemblySettings
-from reef.samples.samples import recorded_training
+from reef.harness.harbor.rollouts import TaskLab, TaskRolloutRunner
+from reef.protocol.evaluation.scores import RolloutScores
+from reef.protocol.records import AgentRecord, RequestType
+from reef.protocol.samples import TaskSample, TrajectorySample
+from reef.protocol.samples.generator import TaskRollout
+from reef.samples.recorded import SampleAssembly, SampleAssemblySettings, recorded_training
 from reef.train.component import JobFailedWithMetricsError
 
 logger = logging.getLogger(__name__)
@@ -44,15 +48,6 @@ ROLLOUT_SCENARIO = "task-rollout"
 REALIGN_THRESHOLD = 32768
 #: The OpenAI chat route that an agent's model calls take; the rollout chats answer it.
 CHAT_COMPLETIONS_PATH = "/v1/chat/completions"
-
-
-def harbor_values(value: Mapping[str, Any]) -> dict[str, Any]:
-    """``value``, the Harbor settings of a job's parameters or of a stored record, with the old name ``environment``
-    (``LEGACY_SANDBOX_KEY``) of ``sandbox`` read as ``sandbox``: a job queued, or a record written, before the rename
-    still names it. A value that holds both keeps both, so ``HarborSettings`` refuses it."""
-    if LEGACY_SANDBOX_KEY in value and "sandbox" not in value:
-        return {("sandbox" if key == LEGACY_SANDBOX_KEY else key): item for key, item in value.items()}
-    return dict(value)
 
 
 @dataclass(frozen=True)
@@ -97,6 +92,14 @@ class HarborSettings:
             raise ValueError("verifier_timeout_reward must be a finite number or None")
 
 
+def remaining_step_seconds(deadline: float | None, *, now: float | None = None) -> float | None:
+    """Return remaining seconds until ``deadline`` (monotonic clock), clamped at 0.0, or None when unbounded."""
+    if deadline is None:
+        return None
+    current = time.monotonic() if now is None else now
+    return max(0.0, deadline - current)
+
+
 @dataclass(frozen=True)
 class RolloutTokens:
     """The response tokens of one task rollout that ran, and how many of them train.
@@ -136,12 +139,14 @@ class RolloutSettings(HarborSettings):
 
     Values: every value of ``HarborSettings`` with ``rollouts_per_task``, an int of at least 2, the group of one task.
     ``max_failed_fraction`` is the largest fraction of the job's rollouts that may fail, a number greater than 0 and
-    less than 1, or None for no limit.
+    less than 1, or None for no limit. ``step_deadline_seconds`` is a positive finite number, the seconds after which no
+    further batch of tasks starts (``run_task_batches``), or None for no limit.
     Purpose: Tinker makes it from its ``rollout`` job parameter; ``run_train_tasks`` runs it.
     """
 
     rollouts_per_task: int = field(kw_only=True)
     max_failed_fraction: float | None = field(default=None, kw_only=True)
+    step_deadline_seconds: float | None = field(default=None, kw_only=True)
 
     def __post_init__(self) -> None:
         count = self.rollouts_per_task
@@ -152,7 +157,35 @@ class RolloutSettings(HarborSettings):
             isinstance(fraction, bool) or not isinstance(fraction, (int, float)) or not 0 < fraction < 1
         ):
             raise ValueError(f"max_failed_fraction must be a number between 0 and 1, or None, got {fraction!r}")
+        deadline = self.step_deadline_seconds
+        if deadline is not None and (
+            isinstance(deadline, bool)
+            or not isinstance(deadline, (int, float))
+            or not math.isfinite(deadline)
+            or deadline <= 0
+        ):
+            raise ValueError("step_deadline_seconds must be a positive finite number or None")
         super().__post_init__()
+
+
+def task_rollout_settings[T: HarborSettings](parameters: Mapping[str, Any], name: str, settings_type: type[T]) -> T:
+    """The ``name`` parameter of a task job's ``parameters``, as ``settings_type``.
+
+    A job queued before the rename of ``environment`` to ``sandbox`` names the old key; it reads as ``sandbox``
+    (``rename_legacy_sandbox_key``). Raise ``ValueError`` when the parameter is missing or no object, names a key
+    that ``settings_type`` has no field for, leaves out a required field, or has an invalid value.
+    """
+    value = parameters.get(name)
+    if not isinstance(value, Mapping):
+        raise ValueError(f"a task job needs the {name} parameter as an object")
+    value = rename_legacy_sandbox_key(value)
+    unknown = set(value) - set(settings_type.__dataclass_fields__)
+    if unknown:
+        raise ValueError(f"the {name} parameter takes no {sorted(unknown)}")
+    try:
+        return settings_type(**value)
+    except TypeError as exc:
+        raise ValueError(f"the {name} parameter is incomplete: {exc}") from exc
 
 
 class TooManyRolloutsFailedError(JobFailedWithMetricsError):
@@ -285,7 +318,13 @@ class ChatEndpoint:
         class Handler(BaseHTTPRequestHandler):
             def do_POST(self) -> None:
                 try:
-                    payload = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+                    length = parse_content_length(self.headers)
+                except ValueError as exc:
+                    self.close_connection = True
+                    self.reply(400, {"error": {"message": str(exc)}})
+                    return
+                try:
+                    payload = json.loads((self.rfile.read(length) if length else b"") or b"{}")
                 except json.JSONDecodeError as exc:
                     self.reply(400, {"error": {"message": f"the request is not JSON: {exc}"}})
                     return
@@ -400,6 +439,83 @@ def rollout_assembly(settings: HarborSettings) -> SampleAssembly:
     )
 
 
+def run_task_batches(
+    runner: TaskRolloutRunner, tasks: Sequence[TaskSample], settings: RolloutSettings
+) -> tuple[list[TaskSample], list[TaskRollout]]:
+    """Run ``settings.rollouts_per_task`` rollouts of each task with ``runner``, in task order.
+
+    Without ``settings.step_deadline_seconds``, all rollouts run as one batch. With it, the tasks run in batches of
+    ``concurrency // rollouts_per_task`` tasks (at least one). When the deadline has passed after a batch, the rest of
+    the tasks do not run, and a warning names how many were skipped. Output: the tasks that ran, and their rollouts,
+    ``rollouts_per_task`` contiguous rollouts for each task in the same order. Failures of ``runner`` propagate.
+    """
+
+    def task_requests(batch: Sequence[TaskSample]) -> list[RolloutRequest]:
+        return [
+            RolloutRequest(runner.harness, runner.policy_model, str(task.task_path))
+            for task in batch
+            for _ in range(settings.rollouts_per_task)
+        ]
+
+    if settings.step_deadline_seconds is None:
+        return list(tasks), runner.run_rollouts(task_requests(tasks))
+    step_deadline = time.monotonic() + settings.step_deadline_seconds
+    group_batch = max(1, settings.concurrency // settings.rollouts_per_task)
+    executed_tasks: list[TaskSample] = []
+    completed: list[TaskRollout] = []
+    for start_index in range(0, len(tasks), group_batch):
+        remaining = remaining_step_seconds(step_deadline)
+        if executed_tasks and remaining is not None and remaining <= 0.0:
+            skipped = len(tasks) - start_index
+            logger.warning(
+                "Harbor step deadline (%.2fs) reached after %d/%d tasks; skipping %d remaining tasks",
+                settings.step_deadline_seconds,
+                len(executed_tasks),
+                len(tasks),
+                skipped,
+            )
+            break
+        batch_tasks = list(tasks[start_index : start_index + group_batch])
+        completed.extend(runner.run_rollouts(task_requests(batch_tasks)))
+        executed_tasks.extend(batch_tasks)
+    return executed_tasks, completed
+
+
+def task_group(
+    name: str,
+    rollouts: Sequence[TaskRollout],
+    assembly: SampleAssembly,
+    start: str,
+    max_tokens: int | None,
+) -> tuple[list[TrajectorySample], list[RolloutTokens], int]:
+    """The training group of the task ``name`` from its ``rollouts`` (as ``training_rollout`` reads them).
+
+    Each rollout that is not an infrastructure failure assembles into a sample (``rollout_sample``). A sample whose
+    targets, every token but the first, are more than ``max_tokens`` is left out before the group forms: Tinker
+    refuses a whole optimizer step for one such row. Output: the group's samples when at least two fit, else an empty
+    list, because a group of fewer than two samples has no relative reward; the ``RolloutTokens`` of each rollout that
+    ran, in order; and the count of samples left out. It raises nothing for a rollout that does not assemble.
+    """
+    rows: list[tuple[TaskRollout, TrajectorySample | None, bool]] = []
+    for rollout in rollouts:
+        if rollout.is_infrastructure_failure:
+            continue
+        sample = rollout_sample(rollout, name, assembly, start)
+        is_fitting = sample is not None and (max_tokens is None or len(sample.training["tokens"]) - 1 <= max_tokens)
+        rows.append((rollout, sample, is_fitting))
+    group = [sample for _, sample, is_fitting in rows if sample is not None and is_fitting]
+    left_out = sum(sample is not None and not is_fitting for _, sample, is_fitting in rows)
+    trains = len(group) >= 2
+    tokens: list[RolloutTokens] = []
+    for rollout, sample, is_fitting in rows:
+        sampled = sum(
+            len(recorded_training({"response": turn.response}).get("loss_mask", ())) for turn in rollout.turns
+        )
+        trained = sum(sample.training.get("loss_mask", [])) if sample is not None and is_fitting and trains else 0
+        tokens.append(RolloutTokens(name, sampled, trained, assembled=sample is not None))
+    return (group if trains else []), tokens, left_out
+
+
 def run_train_tasks(
     tasks: Sequence[TaskSample],
     settings: RolloutSettings,
@@ -442,49 +558,21 @@ def run_train_tasks(
             model_adapter=model_adapter,
             task_images=task_images,
         )
-        completed = runner.run_rollouts(
-            [
-                RolloutRequest(runner.harness, runner.policy_model, str(task.task_path))
-                for task in tasks
-                for _ in range(settings.rollouts_per_task)
-            ]
-        )
+        executed_tasks, completed = run_task_batches(runner, tasks, settings)
     rollouts = [training_rollout(rollout) for rollout in completed]
+    per_task = settings.rollouts_per_task
     samples: list[TrajectorySample] = []
     tokens: list[RolloutTokens] = []
     left_out = 0
-    for index, task in enumerate(tasks):
-        name = task_name(task)
-        ran = [
-            rollout
-            for rollout in rollouts[index * settings.rollouts_per_task : (index + 1) * settings.rollouts_per_task]
-            if not rollout.is_infrastructure_failure
-        ]
-        assembled = [(rollout, rollout_sample(rollout, name, assembly, start)) for rollout in ran]
-        # A sample whose targets are longer than max_tokens is left out before the group forms: Tinker refuses a whole
-        # optimizer step for one such row.
-        rows = [
-            (
-                rollout,
-                sample,
-                sample is not None and (max_tokens is None or len(sample.training["tokens"]) - 1 <= max_tokens),
-            )
-            for rollout, sample in assembled
-        ]
-        group = [sample for _, sample, is_fitting in rows if sample is not None and is_fitting]
-        left_out += sum(sample is not None and not is_fitting for _, sample, is_fitting in rows)
-        # A group of fewer than two samples has no relative reward, so it does not train.
-        trains = len(group) >= 2
-        if trains:
-            samples.extend(group)
-        for rollout, sample, is_fitting in rows:
-            sampled = sum(
-                len(recorded_training({"response": turn.response}).get("loss_mask", ())) for turn in rollout.turns
-            )
-            trained = sum(sample.training.get("loss_mask", [])) if sample is not None and is_fitting and trains else 0
-            tokens.append(RolloutTokens(name, sampled, trained, assembled=sample is not None))
+    for index, task in enumerate(executed_tasks):
+        group, group_tokens, group_left_out = task_group(
+            task_name(task), rollouts[index * per_task : (index + 1) * per_task], assembly, start, max_tokens
+        )
+        samples.extend(group)
+        tokens.extend(group_tokens)
+        left_out += group_left_out
     scores = RolloutScores.by_task(
-        [task_name(task) for task in tasks], [runner.rollout_score(rollout) for rollout in rollouts]
+        [task_name(task) for task in executed_tasks], [runner.rollout_score(rollout) for rollout in rollouts]
     )
     result = TaskJobRollouts(tuple(samples), scores, tuple(tokens), left_out)
     limit = settings.max_failed_fraction

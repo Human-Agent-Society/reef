@@ -3,7 +3,7 @@
 ``build_policy_rollout_data`` builds the rollout data of every family whose wire row is the default five columns
 (``SlimeAlgorithm.build_rollout_data``). The row and rollout-id checks live here, so that families with their own
 row build on the same wire contract. Structural row validity is the
-:func:`reef.train.types.policy_row_violation` predicate. Violations raise training data errors rather than changing
+:func:`reef.train.types.rows.policy_row_violation` predicate. Violations raise training data errors rather than changing
 report eligibility. This module imports no loss family, so ``reef.train.slime_backend.objectives.base`` imports it.
 """
 
@@ -13,7 +13,7 @@ from collections.abc import Mapping, Sequence
 from numbers import Integral, Real
 from typing import Any
 
-from reef.train.types import policy_row_violation
+from reef.train.types.rows import policy_row_violation
 
 
 def normalized_rollout_ids(payload: Mapping[str, Any], samples: Sequence) -> list[int]:
