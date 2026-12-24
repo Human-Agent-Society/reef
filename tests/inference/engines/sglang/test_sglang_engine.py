@@ -280,9 +280,9 @@ def hook_registry_module() -> types.ModuleType:
     return module
 
 
-@pytest.fixture
-def scheduler(monkeypatch: pytest.MonkeyPatch):
-    """An SGLang scheduler with its weight updater, after both parts of the plugin changed their classes.
+def sglang_classes(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+    """The modules of SGLang that Reef's plugin reads, with a scheduler class, a weight updater class and a hook
+    registry: ``Scheduler``, ``SchedulerWeightUpdaterManager`` and ``HookRegistry`` of the result.
 
     The two classes keep the rules that SGLang has: a distributed or tensor update needs an open session, and work
     on the GPU, a waiting request, or a queued grammar makes the scheduler busy.
@@ -385,11 +385,22 @@ def scheduler(monkeypatch: pytest.MonkeyPatch):
         module = types.ModuleType(f"sglang.srt.{name}")
         vars(module).update(attributes)
         monkeypatch.setitem(sys.modules, module.__name__, module)
+    return SimpleNamespace(
+        Scheduler=Scheduler,
+        SchedulerWeightUpdaterManager=SchedulerWeightUpdaterManager,
+        HookRegistry=hook_registry.HookRegistry,
+    )
+
+
+@pytest.fixture
+def scheduler(monkeypatch: pytest.MonkeyPatch):
+    """An SGLang scheduler with its weight updater, after both parts of the plugin changed their classes."""
+    sglang = sglang_classes(monkeypatch)
     install_runtime_load_id_updates()
     install_colocated_retract_offload()
     # SGLang's ``load_plugins`` applies the hooks after it ran the plugin.
-    hook_registry.HookRegistry.apply_hooks()
-    return Scheduler()
+    sglang.HookRegistry.apply_hooks()
+    return sglang.Scheduler()
 
 
 def pause(mode: str) -> SimpleNamespace:
@@ -463,6 +474,41 @@ def test_a_memory_release_closes_the_session_of_a_paused_weight_update_first(sch
         ("release", None),
         ("continue", None),
     ]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("owner", "missing", "install"),
+    [
+        ("SchedulerWeightUpdaterManager", "update_weights_from_tensor", install_runtime_load_id_updates),
+        ("Scheduler", "continue_generation", install_colocated_retract_offload),
+    ],
+)
+def test_an_sglang_without_a_hooked_method_gets_none_of_the_hooks_that_work_with_it(
+    monkeypatch: pytest.MonkeyPatch, owner: str, missing: str, install
+) -> None:
+    sglang = sglang_classes(monkeypatch)
+    hooked = vars(sglang)[owner]
+    delattr(hooked, missing)
+    before = dict(vars(hooked))
+    # SGLang logs the error of a plugin and starts.
+    with pytest.raises(AttributeError, match=missing):
+        install()
+    sglang.HookRegistry.apply_hooks()
+    assert dict(vars(hooked)) == before
+
+
+@pytest.mark.unit
+def test_an_sglang_without_a_memory_release_gets_the_hooks_of_the_weight_updates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sglang = sglang_classes(monkeypatch)
+    del sglang.SchedulerWeightUpdaterManager.release_memory_occupation
+    install_runtime_load_id_updates()
+    sglang.HookRegistry.apply_hooks()
+    updater = sglang.SchedulerWeightUpdaterManager()
+    assert updater.update_weights_from_tensor(update("engine:2")).success is True
+    assert updater.calls == [("begin", "all"), ("tensor", "engine:2"), ("end", None)]
 
 
 @pytest.mark.unit

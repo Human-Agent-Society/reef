@@ -94,9 +94,11 @@ def install_runtime_load_id_updates() -> None:
     see :func:`_weight_update_session`.
 
     The hooks are ``AROUND`` hooks of SGLang's ``HookRegistry``: each gets the method that it replaces as its first
-    argument. ``load_plugins`` of SGLang applies them after it ran this plugin.
+    argument. ``load_plugins`` of SGLang applies them after it ran this plugin. An SGLang without one of the three
+    update methods gets none of the hooks: this function raises ``AttributeError``, which ``load_plugins`` logs.
     """
     from sglang.srt.managers.io_struct import UpdateWeightFromDiskReqOutput
+    from sglang.srt.managers.scheduler_components.weight_updater import SchedulerWeightUpdaterManager
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
     from sglang.srt.runtime_context import get_serving
 
@@ -137,11 +139,24 @@ def install_runtime_load_id_updates() -> None:
         _close_plugin_weight_update_session(self)
         return original(self, recv_req)
 
+    hooks = {
+        "update_weights_from_disk": update_weights_from_disk,
+        "update_weights_from_distributed": update_weights_in_a_session,
+        "update_weights_from_tensor": update_weights_in_a_session,
+    }
+    methods = dir(SchedulerWeightUpdaterManager)
+    # SGLang applies each hook alone, and its releases before required hooks only log one that it cannot apply.
+    # These hooks work together, so an SGLang without one of the methods gets none of them: this function raises,
+    # as the assignments did.
+    missing = sorted(hooks.keys() - set(methods))
+    if missing:
+        raise AttributeError(f"SchedulerWeightUpdaterManager of this SGLang has no {', '.join(missing)}")
+    # An SGLang without this method keeps no memory occupation to release.
+    if "release_memory_occupation" in methods:
+        hooks["release_memory_occupation"] = release_memory_occupation
     updater = "sglang.srt.managers.scheduler_components.weight_updater.SchedulerWeightUpdaterManager"
-    HookRegistry.register(f"{updater}.update_weights_from_disk", update_weights_from_disk, HookType.AROUND)
-    HookRegistry.register(f"{updater}.update_weights_from_distributed", update_weights_in_a_session, HookType.AROUND)
-    HookRegistry.register(f"{updater}.update_weights_from_tensor", update_weights_in_a_session, HookType.AROUND)
-    HookRegistry.register(f"{updater}.release_memory_occupation", release_memory_occupation, HookType.AROUND)
+    for name, hook in hooks.items():
+        HookRegistry.register(f"{updater}.{name}", hook, HookType.AROUND)
 
 
 def install_colocated_retract_offload() -> None:
@@ -164,6 +179,7 @@ def install_colocated_retract_offload() -> None:
 
     The hooks are ``AROUND`` hooks of SGLang's ``HookRegistry``, as in ``install_runtime_load_id_updates``.
     """
+    from sglang.srt.managers.scheduler import Scheduler
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
     def pause_generation_with_mode(original: Callable[..., object], self: Any, recv_req: Any):
@@ -200,10 +216,17 @@ def install_colocated_retract_offload() -> None:
         finally:
             self.grammar_manager.grammar_queue = grammar_queue
 
-    scheduler = "sglang.srt.managers.scheduler.Scheduler"
-    HookRegistry.register(f"{scheduler}.pause_generation", pause_generation_with_mode, HookType.AROUND)
-    HookRegistry.register(f"{scheduler}.continue_generation", continue_generation_with_mode, HookType.AROUND)
-    HookRegistry.register(f"{scheduler}.is_fully_idle", is_offload_idle_with_suspended_requests, HookType.AROUND)
+    hooks = {
+        "pause_generation": pause_generation_with_mode,
+        "continue_generation": continue_generation_with_mode,
+        "is_fully_idle": is_offload_idle_with_suspended_requests,
+    }
+    # All of them or none, as in ``install_runtime_load_id_updates``: a pause without its resume keeps the mode.
+    missing = sorted(hooks.keys() - set(dir(Scheduler)))
+    if missing:
+        raise AttributeError(f"Scheduler of this SGLang has no {', '.join(missing)}")
+    for name, hook in hooks.items():
+        HookRegistry.register(f"sglang.srt.managers.scheduler.Scheduler.{name}", hook, HookType.AROUND)
 
 
 def install_sglang_plugin() -> None:
