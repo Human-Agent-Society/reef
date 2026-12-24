@@ -115,8 +115,8 @@ one of two places:
 - ``review_kinds`` of the scenario's ``always`` activation rule, below.
 
 **A training request.** For an artifact of `POST /reef/train <../reference/http-api-training.rst#post-reef-train>`__,
-the activation rule of the scenario decides. Set it with ``POST .../update``. This rule keeps each new version inactive
-until you choose it:
+the activation rule of the scenario decides. Set it with ``POST .../update``, or with ``activation`` when you
+create the scenario. This rule keeps each new version inactive until you choose it:
 
 .. code:: bash
 
