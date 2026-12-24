@@ -732,7 +732,10 @@ class ServiceSettings:
     max_loaded_scenarios: int | None = config_option(
         None,
         public_path=("reef", "max_loaded_scenarios"),
-        help="Maximum loaded scenarios. At the limit, the idle scenario with the oldest use unloads. Default: no limit.",
+        help=(
+            "Maximum loaded scenarios. At the limit, the idle scenario with the oldest use unloads. Default: no "
+            "limit. With SQLite, each loaded scenario keeps about four files open."
+        ),
     )
     max_scenarios: int | None = config_option(
         None, public_path=("reef", "max_scenarios"), help="Maximum registered scenarios. Default: no limit."

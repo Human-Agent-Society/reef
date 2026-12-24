@@ -3,8 +3,11 @@ fail. ``test_classic_recipe.py`` runs the built-in recipes through the host."""
 
 from __future__ import annotations
 
+import fcntl
 import io
 import json
+import os
+import resource
 import socket
 import struct
 import subprocess
@@ -60,6 +63,24 @@ def test_a_frame_reads_back_and_a_broken_frame_is_refused() -> None:
     ):
         with pytest.raises(RecipeHostError, match=message):
             read_frame(io.BytesIO(data))
+
+
+def test_a_frame_wait_accepts_a_file_descriptor_above_1023() -> None:
+    limits = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if limits[1] != resource.RLIM_INFINITY and limits[1] < 4096:
+        pytest.skip(f"the hard limit of this process is {limits[1]} open files")
+    low_descriptor, writer_descriptor = os.pipe()
+    try:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (4096, limits[1]))
+        reader_descriptor = fcntl.fcntl(low_descriptor, fcntl.F_DUPFD_CLOEXEC, 1024)
+    finally:
+        os.close(low_descriptor)
+        resource.setrlimit(resource.RLIMIT_NOFILE, limits)
+    with open(reader_descriptor, "rb", buffering=0) as reader, open(writer_descriptor, "wb", buffering=0) as writer:
+        with pytest.raises(RecipeHostError, match="sent no frame"):
+            read_frame(reader, 0.01)
+        write_frame(writer, {"answer": 1})
+        assert read_frame(reader, 5) == {"answer": 1}
 
 
 class StoredRecords(RecordReader):

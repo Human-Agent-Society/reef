@@ -9,7 +9,7 @@ import base64
 import contextlib
 import io
 import json
-import select
+import selectors
 import socket
 import struct
 import subprocess
@@ -38,7 +38,7 @@ from reef.storage.data.tasks import TaskStoreError
 from reef.storage.scenario.data_service import DataServiceCredentials, DataServiceReads
 from reef.train.jobs.base import Jobs
 
-#: A stream of frames: a pipe, or a raw socket file whose waits ``select`` sees.
+#: A stream of frames: a pipe, or a raw socket file whose waits a selector sees.
 FrameStream = IO[bytes] | io.RawIOBase
 
 
@@ -73,9 +73,11 @@ def read_frame(stream: FrameStream, timeout_seconds: float | None = None) -> dic
     """The next frame of ``stream``. ``RecipeHostError`` when the stream ends, when no frame starts within
     ``timeout_seconds`` (None waits), or when the frame is not one JSON object."""
     if timeout_seconds is not None:
-        ready, _, _ = select.select([stream], [], [], timeout_seconds)
-        if not ready:
-            raise RecipeHostError(f"the recipe sent no frame in {timeout_seconds:g} s")
+        # Not select.select: it refuses a file descriptor above 1023, and control can have more files open.
+        with selectors.PollSelector() as selector:
+            selector.register(stream, selectors.EVENT_READ)
+            if not selector.select(timeout_seconds):
+                raise RecipeHostError(f"the recipe sent no frame in {timeout_seconds:g} s")
     (length,) = struct.unpack(">I", read_exactly(stream, 4))
     if length > MAX_FRAME_BYTES:
         raise RecipeHostError(f"a frame of {length} bytes is longer than {MAX_FRAME_BYTES}")
@@ -254,7 +256,7 @@ class SocketConnection(RecipeConnection):
 
     def __init__(self, connection: socket.socket) -> None:
         self.socket = connection
-        # Unbuffered: a frame wait (``select``) sees every byte that the recipe wrote.
+        # Unbuffered: a frame wait (``read_frame``) sees every byte that the recipe wrote.
         self.reader = connection.makefile("rb", buffering=0)
         self.writer = connection.makefile("wb", buffering=0)
         self.closed = False

@@ -56,7 +56,7 @@ The Reef server: its address, authentication and scenario limits.
        Unload a scenario that is idle for this many seconds. The next request loads it again. Default: never.
 
    ``reef.max-loaded-scenarios`` : integer : unset
-       Maximum loaded scenarios. At the limit, the idle scenario with the oldest use unloads. Default: no limit.
+       Maximum loaded scenarios. At the limit, the idle scenario with the oldest use unloads. Default: no limit. With SQLite, each loaded scenario keeps about four files open.
 
    ``reef.max-scenarios`` : integer : unset
        Maximum registered scenarios. Default: no limit.
