@@ -32,6 +32,7 @@ from reef.core.serving import ServedArtifact
 from reef.core.work.inference import ACTIVE, ScenarioModel
 from reef.inference.api.served_models import ServedModelsCache
 from reef.inference.api.service import InferenceReplica
+from reef.inference.api.startup_status import StartupStatus
 from reef.inference.api.streaming import frame_for_codex_from_payload, parse_sse_payload
 from reef.inference.contracts import InferenceHandler
 from reef.inference.engine_contracts import FixedEngineClients
@@ -264,12 +265,8 @@ async def relay(
     """Relay the stream of ``handler`` to a client that a test replaces through ``web.StreamResponse``."""
     coordination, storage = stores
     served = ServedArtifact("artifact-1", "http://engine.invalid", "test-model")
-    replica = InferenceReplica(
-        ServedModelsCache(coordination.served_models),
-        coordination.serving_requests,
-        storage,
-        FixedEngineClients(handler),
-    )
+    cache, engines = ServedModelsCache(coordination.served_models), FixedEngineClients(handler)
+    replica = InferenceReplica(cache, StartupStatus(cache, coordination.serving_requests, engines), storage, engines)
     request = make_mocked_request("POST", "/v1/responses", headers={"x-reef-scenario": "reef-codex"})
     await replica.relay_stream(
         request,

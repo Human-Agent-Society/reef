@@ -38,7 +38,7 @@ from reef.core.http.web import add_public_route, service_application
 from reef.inference.api.app import deployment_replica
 from reef.inference.api.routed_chat import serve_routed_chat
 from reef.inference.api.routed_inference import InferenceRetryPolicy
-from reef.inference.api.service import KnownScenarios
+from reef.inference.api.startup_status import KnownScenarios
 from reef.inference.contracts import InferenceHandler
 from reef.inference.named_models import NamedModels
 from reef.routing.adapter import RoutingAdapter
