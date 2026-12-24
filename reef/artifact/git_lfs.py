@@ -136,6 +136,8 @@ class GitLFSRepositoryBackend(RepositoryBackend):
 
     def resolve_snapshot(self, revision: str) -> SnapshotRef:
         selector = revision.removeprefix("git+lfs://")
+        if not selector or selector.startswith("-"):
+            raise ArtifactNotFoundError(f"snapshot does not exist: {revision}")
         resolved_snapshot = self._workspace.ls_remote(self._workspace.refs.snapshot(selector))
         if resolved_snapshot is None:
             try:
@@ -200,10 +202,10 @@ class GitLFSRepositoryBackend(RepositoryBackend):
         immutable binding ref of the ID unless it exists, and fetch an existing one to compare its content.
         ``uploads_lfs`` is as for ``GitWorkspace.push``. For a multi-component snapshot, look up existing refs
         in one ``ls-remote`` call and upload LFS objects at most once for the shared commit."""
-        ref = snapshot.ref
         ref_names = {artifact_id: self.artifact_ref_name(artifact_id) for artifact_id in artifact_components(snapshot)}
         if not ref_names:
             return
+        ref = SnapshotRef(self._workspace.resolve_commit(snapshot.ref.revision), snapshot.ref.parent_revision)
         if len(ref_names) > 1:
             existing_by_ref = self._workspace.ls_remote_many(tuple(ref_names.values()))
         else:
