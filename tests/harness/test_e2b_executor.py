@@ -636,3 +636,41 @@ def test_open_raises_timeout_when_window_expires_and_no_running_sandbox_exists(m
         E2BExecutor(api_key="test-key", template="custom").open()
     assert len(fake.create_calls) == 7 and len(fake.list_queries) == 1
     assert raised.value.__cause__ is timeouts[6]
+
+
+def test_open_recovers_running_sandbox_when_timeout_is_followed_by_server_error(monkeypatch, e2b_sdk):
+    e2b = e2b_sdk.module
+    sandbox = Mock()
+    server_error = e2b.SandboxException("internal server error", status_code=500)
+    fake = fake_sandbox_class(
+        [e2b.TimeoutException("timed out"), server_error],
+        sandbox=sandbox,
+        running=[SimpleNamespace(sandbox_id="sandbox-1")],
+    )
+    monkeypatch.setattr(e2b, "Sandbox", fake)
+    session = E2BExecutor(api_key="test-key", template="custom").open()
+    try:
+        assert session.sandbox is sandbox
+        assert e2b_sdk.clock.sleeps == [1.0]
+        assert len(fake.create_calls) == 2
+        key = fake.create_calls[0]["idempotency_key"]
+        assert fake.create_calls[1]["idempotency_key"] == key
+        assert fake.list_queries[0].metadata == {"reef_create_key": key}
+        assert fake.list_queries[0].state == [e2b.SandboxState.RUNNING]
+        assert fake.connect_calls[0][0] == "sandbox-1"
+    finally:
+        session.close()
+
+
+def test_open_raises_create_error_when_timeout_is_followed_by_server_error_and_no_sandbox_exists(monkeypatch, e2b_sdk):
+    e2b = e2b_sdk.module
+    server_error = e2b.SandboxException("internal server error", status_code=500)
+    fake = fake_sandbox_class([e2b.TimeoutException("timed out"), server_error])
+    monkeypatch.setattr(e2b, "Sandbox", fake)
+    with pytest.raises(ProgramLaunchError, match="internal server error") as raised:
+        E2BExecutor(api_key="test-key", template="custom").open()
+    assert isinstance(raised.value.__cause__, SandboxCreateError)
+    assert raised.value.__cause__.status == 500
+    assert raised.value.__cause__.__cause__ is server_error
+    assert e2b_sdk.clock.sleeps == [1.0]
+    assert len(fake.create_calls) == 2 and len(fake.list_queries) == 1

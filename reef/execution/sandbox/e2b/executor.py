@@ -85,15 +85,17 @@ def create_sandbox(create_arguments: Mapping[str, Any], request_timeout_s: float
     ``ConnectionError``, or ``httpx.TransportError``).
 
     After a timeout, connection drop, or HTTP 409 or 422, an earlier call may have created the sandbox. When the
-    window ends, or immediately on HTTP 422, Reef lists running sandboxes with :data:`CREATE_KEY_LABEL` equal to
-    ``idempotency_key`` and connects to the first one. This check runs even if a later retry returned HTTP 429 or 503.
+    window ends, Reef lists running sandboxes with :data:`CREATE_KEY_LABEL` equal to ``idempotency_key`` and connects
+    to the first one. It runs this check immediately on HTTP 422, or on another non-400 HTTP error after an uncertain
+    outcome. This check also runs when a later retry returns HTTP 429 or 503.
 
     Raises:
         SandboxCapacityError: The last error was a capacity refusal (HTTP 429 or 503) at the end of the window, and
             no running sandbox matched the key when recovery ran.
         SandboxRequestError: E2B answered that the request is bad (HTTP 400).
-        SandboxCreateError: The last error was HTTP 409 or 422 and no running sandbox matched the key, or E2B
-            answered another HTTP error status. ``status`` is that status.
+        SandboxCreateError: E2B answered a non-400 HTTP error status. For HTTP 409, HTTP 422, or another non-400
+            status after an uncertain outcome, this is raised only when recovery finds no running sandbox matching the
+            key. ``status`` is that status.
 
     If recovery finds no running sandbox after a timeout or connection drop, that last error is raised unchanged.
     Other SDK errors, such as authentication errors, are raised unchanged without retrying.
@@ -133,7 +135,12 @@ def create_sandbox(create_arguments: Mapping[str, Any], request_timeout_s: float
             if exc.status_code == 400:
                 raise SandboxRequestError(f"E2B refused the sandbox's request: {exc}") from exc
             if exc.status_code not in (409, 422):
-                raise SandboxCreateError(f"the E2B create call failed: {exc}", exc.status_code) from exc
+                create_error = SandboxCreateError(f"the E2B create call failed: {exc}", exc.status_code)
+                create_error.__cause__ = exc
+                if not uncertain_outcome:
+                    raise create_error from exc
+                last_refusal = create_error
+                break
             last_refusal = exc
             uncertain_outcome = True
             if exc.status_code == 422:
@@ -157,6 +164,8 @@ def create_sandbox(create_arguments: Mapping[str, Any], request_timeout_s: float
     )
     sandboxes = Sandbox.list(query=query, **api_options).next_items()
     if not sandboxes:
+        if isinstance(last_refusal, SandboxCreateError):
+            raise last_refusal
         if isinstance(last_refusal, SandboxException) and last_refusal.status_code in (409, 422):
             raise SandboxCreateError(
                 f"E2B gave no outcome of the create call, and has no running sandbox of the call: {last_refusal}",
