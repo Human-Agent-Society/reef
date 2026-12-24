@@ -34,7 +34,7 @@ from reef.inference.residency import (
     parse_adapter_name,
 )
 from reef.inference.serving import AdapterServingRuntime, FullWeightServingRuntime, OpenedEngines, ServingEngines
-from reef.inference.types import RuntimeContractError, full_weight_name
+from reef.inference.types import InferenceOwnerLostError, RuntimeContractError, full_weight_name
 from reef.protocol.base import ReefError
 
 
@@ -823,6 +823,23 @@ def test_a_group_that_did_not_stop_keeps_its_gpus_until_a_later_stop_succeeds(tm
     serving.activate_checkpoint(b, scenario="code")
     assert launcher.stopped == [full(1)] and serving.retiring == {}
     assert list(serving.groups) == [engine_group_name("full", 2, "org/coder")]
+
+
+def test_a_stop_that_finds_another_owner_raises_and_keeps_the_group(tmp_path, monkeypatch):
+    launcher = GroupLauncher(capacity=1)
+    serving = opened(EngineGroupsRuntime(launcher))
+    a, b, _ = checkpoints(tmp_path)
+    serving.set_scenario_model("code", "org/coder")
+    serving.stop_serving(group_route(full(1), "a", serving.activate_checkpoint(a, scenario="math")))
+
+    def superseded(name, group):
+        raise InferenceOwnerLostError("another owner took the engines")
+
+    monkeypatch.setattr(launcher, "stop_group", superseded)
+    # The serving worker must see the loss to stop serving, so no other error replaces it.
+    with pytest.raises(InferenceOwnerLostError):
+        serving.activate_checkpoint(b, scenario="code")
+    assert list(serving.retiring) == [full(1)] and serving.idle == {}
 
 
 def test_a_group_that_fails_its_release_or_its_next_load_stops(tmp_path, monkeypatch):

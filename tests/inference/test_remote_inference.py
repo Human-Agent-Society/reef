@@ -2211,6 +2211,45 @@ def test_prefix_sharing_keeps_the_cache_to_one_set_of_weights(component, server,
         runtime.shutdown()
 
 
+def test_a_group_whose_start_and_stop_fail_is_stopped_before_the_next_start(component, server, tmp_path, monkeypatch):
+    monkeypatch.setattr(FakeEngines, "recover", lambda engines: 0)
+    runtime = RuntimeRegistry().build(
+        serving_config(component[0], artifact_format=ArtifactFormat("full").to_dict()),
+        model_path="Qwen/Qwen3-8B",
+        environ=TOKENS,
+    )
+    runtime.set_owner_sequence(1)
+    runtime.open()
+    weights = tmp_path / "hf"
+    weights.mkdir()
+    (weights / "config.json").write_text("{}")
+    artifact = Artifact.local(weights)
+    call, open_group = RemoteControl.call, FullWeightServingRuntime.open
+
+    def failed_open(group):
+        open_group(group)
+        raise RuntimeError("the engines did not become ready")
+
+    def unanswered_stop(control, method, route, **values):
+        if (method, route) == service_module.remote.STOP:
+            raise OSError("the component does not answer")
+        return call(control, method, route, **values)
+
+    with monkeypatch.context() as failing:
+        failing.setattr(FullWeightServingRuntime, "open", failed_open)
+        failing.setattr(RemoteControl, "call", unanswered_stop)
+        with pytest.raises(RuntimeError, match="did not become ready"):
+            runtime.activate_checkpoint(artifact, scenario="math")
+        # The engines still hold the GPUs, so no other group starts on them.
+        with pytest.raises(ReefError, match="hold all run"):
+            runtime.activate_checkpoint(artifact, scenario="math")
+    assert server.control.groups[full(1)].backend is not None
+    runtime.activate_checkpoint(artifact, scenario="math")
+    assert server.control.groups[full(1)].backend is None
+    assert list(runtime.groups) == [full(3)]
+    runtime.shutdown()
+
+
 def test_a_runtime_whose_handler_fails_starts_no_engine(component, monkeypatch):
     url, events, _, _ = component
 

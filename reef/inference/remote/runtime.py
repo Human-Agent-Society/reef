@@ -11,6 +11,7 @@ that format; no training backend takes part.
 
 from __future__ import annotations
 
+import logging
 import threading
 from collections import OrderedDict
 from collections.abc import Mapping
@@ -42,7 +43,10 @@ from reef.inference.serving import (
     SavedWeightServingRuntime,
     ServingEngines,
 )
+from reef.inference.types import InferenceOwnerLostError
 from reef.protocol.base import ReefError
+
+logger = logging.getLogger(__name__)
 
 
 def serving_engine_config(
@@ -268,7 +272,9 @@ class RemoteEngineGroupLauncher(EngineGroupLauncher):
     ``inference_handler`` is the handler of the deployment's model at the first component's default group, which
     the launcher builds at construction, so a handler that refuses its configuration fails before any engine starts.
     ``placements`` maps the name of each group that this launcher started and did not stop to the index of its
-    component. ``owner_sequence`` is None before ``set_owner_sequence``, else the positive serving-owner sequence
+    component. ``unstarted`` maps the name of each group whose start and stop both failed to its runtime: its engines
+    may still hold their GPUs, so it keeps its placement, and the next start stops it first.
+    ``owner_sequence`` is None before ``set_owner_sequence``, else the positive serving-owner sequence
     that every control call carries. ``group_handlers`` maps a group's URL to the handler that ``handler_for`` built
     for it, least recently used first, and holds at most twice ``capacity`` URLs; ``group_handlers_lock`` guards it.
 
@@ -314,6 +320,7 @@ class RemoteEngineGroupLauncher(EngineGroupLauncher):
         self._inference_timeout_s = inference_timeout_s
         self.weights = weights
         self.placements: dict[str, int] = {}
+        self.unstarted: dict[str, SavedWeightServingRuntime] = {}
         self.owner_sequence: int | None = None
         self.group_handlers: OrderedDict[str, InferenceHandler] = OrderedDict()
         self.group_handlers_lock = threading.Lock()
@@ -396,8 +403,10 @@ class RemoteEngineGroupLauncher(EngineGroupLauncher):
                     with closing(self.control(engine_group_url(component.url, group["name"]))) as group_control:
                         group_control.call(*remote.STOP)
         self.placements.clear()
+        self.unstarted.clear()
 
     def start_group(self, name: str, model: str) -> SavedWeightServingRuntime:
+        self.stop_unstarted()
         held = [list(self.placements.values()).count(index) for index in range(len(self.remote.components))]
         free = [
             index
@@ -444,13 +453,24 @@ class RemoteEngineGroupLauncher(EngineGroupLauncher):
         try:
             group.open()
         except BaseException:
-            try:
-                self.stop_group(name, group)
-            finally:
-                # No caller knows this group, so nothing stops it again.
-                self.placements.pop(name, None)
+            # No caller knows this group, so the launcher stops it again when the stop fails (``stop_unstarted``).
+            self.unstarted[name] = group
+            self.stop_unstarted()
             raise
         return group
+
+    def stop_unstarted(self) -> None:
+        """Stop each group of ``unstarted``, and forget the ones that stopped; log the error of each other one. Raise
+        ``InferenceOwnerLostError`` when another owner took the engines."""
+        for name, group in tuple(self.unstarted.items()):
+            try:
+                self.stop_group(name, group)
+            except InferenceOwnerLostError:
+                raise
+            except Exception:
+                logger.exception("the engine group %s, whose start failed, did not stop", name)
+            else:
+                self.unstarted.pop(name)
 
     def stop_group(self, name: str, group: SavedWeightServingRuntime) -> None:
         try:

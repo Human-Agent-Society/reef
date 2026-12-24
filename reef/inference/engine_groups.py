@@ -31,7 +31,7 @@ from reef.core.evaluation.policy import ArtifactKind
 from reef.core.serving import ServedArtifact
 from reef.inference.contracts import InferenceHandler, InferenceRuntime
 from reef.inference.serving import AdapterServingRuntime, FullWeightServingRuntime, SavedWeightServingRuntime
-from reef.inference.types import converted_apis, full_weight_name
+from reef.inference.types import InferenceOwnerLostError, converted_apis, full_weight_name
 from reef.protocol.base import JsonValue, ReefError
 
 logger = logging.getLogger(__name__)
@@ -372,9 +372,13 @@ class EngineGroupsRuntime(LaunchedGroupsRuntime[FullWeightServingRuntime]):
 
     def retire(self, name: str, group: FullWeightServingRuntime) -> None:
         """Stop ``group``, which no collection holds. When the stop raises, log the error and keep the group in
-        ``retiring``, because its engines may still hold their GPUs; ``take_group`` stops it again."""
+        ``retiring``, because its engines may still hold their GPUs; ``take_group`` stops it again. An
+        ``InferenceOwnerLostError`` also reaches the caller, because this process must then serve no more."""
         try:
             self.launcher.stop_group(name, group)
+        except InferenceOwnerLostError:
+            self.retiring[name] = group
+            raise
         except Exception:
             logger.exception("the engine group %s did not stop; its GPUs stay reserved until a stop succeeds", name)
             self.retiring[name] = group
