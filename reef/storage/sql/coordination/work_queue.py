@@ -37,13 +37,22 @@ from reef.core.work.queue import (
     DEFERRED_ATTEMPTS,
     FINAL_STATES,
     HELD_STATES,
+    OPEN_STATES,
     RUN_SCOPE,
     NewWork,
     WorkItem,
     is_finite_time,
 )
 from reef.protocol.base import JsonValue, ReefError, canonical_json, require_text
-from reef.storage.coordination.work_queue import FairGroup, WorkConflictError, WorkLeaseLostError, WorkQueue, clock
+from reef.storage.coordination.work_queue import (
+    FairGroup,
+    WorkBacklog,
+    WorkConflictError,
+    WorkLeaseLostError,
+    WorkQueue,
+    check_kinds,
+    clock,
+)
 from reef.storage.sql.coordination.database import (
     WORK_SEQUENCE,
     CoordinationDatabase,
@@ -355,9 +364,9 @@ class SQLWorkQueue(SQLWorkQueueBase):
         return case((pos > 0, func.split_part(col, ":", 1)), else_=col)
 
     @cached_property
-    def takeable(self) -> tuple[ColumnElement[bool], ...]:
-        """The conditions of an item that a worker can take: queued in the queue ``look_queue``, of one of the kinds
-        ``look_kinds``, available at ``look_moment``, and with no earlier open item of its serial key."""
+    def ready(self) -> ColumnElement[bool]:
+        """Whether an item waits for no more than a worker: it is queued, available at ``look_moment``, and has no
+        earlier open item of its serial key."""
         item = self.table
         earlier = self.table.alias("earlier")
         blocked = exists(
@@ -370,12 +379,20 @@ class SQLWorkQueue(SQLWorkQueueBase):
                 literal_column("earlier.state IN ('queued', 'assigned', 'running')"),
             )
         )
-        return (
-            item.c.queue == bindparam("look_queue"),
+        return and_(
             item.c.state == "queued",
-            item.c.kind.in_(bindparam("look_kinds", expanding=True)),
             item.c.available_at <= bindparam("look_moment"),
             not_(and_(item.c.serial_key.is_not(None), blocked)),
+        )
+
+    @cached_property
+    def takeable(self) -> tuple[ColumnElement[bool], ...]:
+        """The conditions of an item that a worker can take: ``ready``, in the queue ``look_queue`` and of one of the
+        kinds ``look_kinds``."""
+        return (
+            self.table.c.queue == bindparam("look_queue"),
+            self.table.c.kind.in_(bindparam("look_kinds", expanding=True)),
+            self.ready,
         )
 
     @cached_property
@@ -401,6 +418,31 @@ class SQLWorkQueue(SQLWorkQueueBase):
         look = {"look_queue": queue, "look_kinds": list(kinds), "look_moment": clock(now)}
         with self.database.read() as connection:
             return connection.execute(any_takeable, look).first() is not None
+
+    @queue_operation
+    def backlog(self, queue: str, *, kinds: Sequence[str] | None = None, now: float | None = None) -> WorkBacklog:
+        check_kinds(kinds)
+        moment = clock(now)
+        item = self.table
+        # Equality on the queue and the open states: the index by queue and state skips the ended items.
+        conditions = [item.c.queue == queue, item.c.state.in_(sorted(OPEN_STATES))]
+        if kinds is not None:
+            conditions.append(item.c.kind.in_(list(kinds)))
+        look = select(item.c.state, item.c.available_at, self.ready.label("ready")).where(*conditions).subquery("look")
+        query = select(
+            func.count(),
+            func.count(case((look.c.ready, 1))),
+            func.count(case((look.c.state.in_(sorted(HELD_STATES)), 1))),
+            func.min(case((look.c.ready, look.c.available_at))),
+        )
+        with self.database.read() as connection:
+            open_count, ready, held, first_available = connection.execute(query, {"look_moment": moment}).one()
+        return WorkBacklog(
+            ready=ready,
+            waiting=open_count - ready - held,
+            held=held,
+            oldest_ready_age_seconds=None if first_available is None else moment - first_available,
+        )
 
     @queue_operation
     def take(

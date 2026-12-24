@@ -16,6 +16,7 @@ from pathlib import Path
 from statistics import fmean
 from typing import Any
 
+from reef.core.closing import CloseErrors
 from reef.core.training_jobs import SavedCheckpoint
 from reef.core.trajectory.rendering import ChatTemplate, TokenizerChatTemplate, needs_rendering, render_job_data
 from reef.execution.executor.base import resolve
@@ -261,30 +262,17 @@ class SlimeJobRunner(SlimeJobs):
         return self.template
 
     def close_resources(self) -> None:
-        errors = []
-        try:
-            self.algorithm.close()
-        except Exception as exc:
-            errors.append(exc)
+        errors = CloseErrors()
+        errors.attempt(self.algorithm.close)
         for group in (self.critic_group, self.group):
             if group is not None:
-                try:
-                    group.release()
-                except Exception as exc:
-                    errors.append(exc)
+                errors.attempt(group.release)
         # After the workers: the serving session releases whatever trainers are still attached to it.
         if self.rollout_group is not None:
-            try:
-                self.rollout_group.close()
-            except Exception as exc:
-                errors.append(exc)
+            errors.attempt(self.rollout_group.close)
         if self.resources is not None:
-            try:
-                self.resources.close()
-            except Exception as exc:
-                errors.append(exc)
-        if errors:
-            raise errors[0]
+            errors.attempt(self.resources.close)
+        errors.raise_first()
 
     # -- One job
 
