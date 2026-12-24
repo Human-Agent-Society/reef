@@ -47,7 +47,8 @@ from reef.protocol.samples import Sample, TaskSample, TrajectorySample
 from reef.samples.context import PipelineContext
 from reef.samples.distill import DistillSamples
 from reef.samples.recorded import SampleAssembly, SampleAssemblySettings
-from reef.samples.reports import GroupDecision, ReportContext, ReportGrouping, ReportSamples
+from reef.samples.report_context import ReportContext
+from reef.samples.reports import GroupDecision, ReportGrouping, ReportSamples
 from reef.samples.staleness import ServedArtifacts
 from reef.storage.scenario.record_items import ItemRecordStore
 from reef.train.jobs.distill import DistillJobData

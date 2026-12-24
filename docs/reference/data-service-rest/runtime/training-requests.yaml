@@ -392,6 +392,24 @@ paths:
         content:
           application/json:
             schema: {$ref: common.yaml#/components/schemas/CountsRequest}
+  /internal/v1/training/requests/backlog:
+    post:
+      operationId: runtimeTrainingRequestsBacklog
+      summary: Backlog
+      responses:
+        '200':
+          description: Successful operation.
+          content:
+            application/json:
+              schema: {$ref: common.yaml#/components/schemas/Backlog}
+        default: {$ref: common.yaml#/components/responses/Error}
+      parameters:
+      - {$ref: common.yaml#/components/parameters/IdempotencyKey}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: common.yaml#/components/schemas/BacklogRequest}
   /internal/v1/training/requests/prefix-state-counts:
     post:
       operationId: runtimeTrainingRequestsPrefixStateCounts

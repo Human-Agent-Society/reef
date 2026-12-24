@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from reef.core.http.generator import BINARY_FILE_KEY
+from reef.core.tasks.document import BINARY_FILE_KEY
 from reef.core.tasks.harbor import (
     TASK_CONFIG_VERSION,
     HarborTask,
@@ -554,9 +554,13 @@ def test_a_lone_surrogate_anywhere_is_refused_at_construction(overrides: dict[st
         {"Dockerfile": "FROM x\n", "A/b": "x", "a": "y"},
         {"Dockerfile": "FROM x\n", "a": "y", "A/b": "x"},
         {"Dockerfile": "FROM x\n", "caf\u00e9/b": "x", "cafe\u0301": "y"},
+        # Two directories.
+        {"Dockerfile": "FROM x\n", "A/x": "1", "a/y": "2"},
+        {"Dockerfile": "FROM x\n", "caf\u00e9/x": "1", "cafe\u0301/y": "2"},
+        {"Dockerfile": "FROM x\n", "lib/a/x": "1", "LIB/b/y": "2"},
     ],
 )
-def test_a_file_that_folds_onto_a_directory_is_refused(environment: dict[str, str]) -> None:
+def test_paths_that_fold_together_are_refused(environment: dict[str, str]) -> None:
     with pytest.raises(HarborTaskError, match="fold together"):
         task(environment=environment)
 
@@ -674,19 +678,6 @@ def test_every_key_harbor_reads_round_trips_and_harbor_loads_it(tmp_path: Path) 
     loaded = HarborTaskLoader(root).config
     assert loaded.source == "reef-tests" and loaded.verifier.environment_mode == "shared"
     assert loaded.solution.env == {"MODE": "oracle"} and loaded.artifacts == ["/workspace/answer.txt"]
-
-
-@pytest.mark.parametrize(
-    "environment",
-    [
-        {"Dockerfile": "FROM x\n", "A/x": "1", "a/y": "2"},
-        {"Dockerfile": "FROM x\n", "caf\u00e9/x": "1", "cafe\u0301/y": "2"},
-        {"Dockerfile": "FROM x\n", "lib/a/x": "1", "LIB/b/y": "2"},
-    ],
-)
-def test_directory_spellings_that_fold_together_are_refused(environment: dict[str, str]) -> None:
-    with pytest.raises(HarborTaskError, match="fold together"):
-        task(environment=environment)
 
 
 def test_a_volume_that_merges_names_is_reported_as_such(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

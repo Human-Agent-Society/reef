@@ -19,8 +19,8 @@ from reef.core.plugins import PluginSettings
 from reef.core.reports.teacher_context import TeacherContextReport
 from reef.core.trajectory.rendering import trained_turns
 from reef.protocol.samples import TrajectorySample
-from reef.samples.recorded import last_call_sample
-from reef.samples.reports import ReportContext, ReportSamples, SkippedReport
+from reef.samples.report_context import ReportContext
+from reef.samples.reports import ReportSamples, SkippedReport, last_call_sample
 
 #: ``demonstration`` trains the report's ``teacher_context``. ``response`` trains the recorded response.
 SFT_TARGETS = ("demonstration", "response")

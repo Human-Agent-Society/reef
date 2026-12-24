@@ -30,7 +30,7 @@ from pathlib import Path, PurePosixPath
 import tomli_w
 from harbor.models.task.task import Task as HarborTaskLoader
 
-from reef.core.http.generator import task_document
+from reef.core.tasks.document import task_document
 from reef.protocol.base import ReefError
 
 #: The ``version`` every task.toml under ``recipes/`` declares; Harbor reads it as ``schema_version``.

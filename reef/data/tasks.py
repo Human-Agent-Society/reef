@@ -340,6 +340,16 @@ def read_tasks(queue: SQLWorkQueue, name: str, action: str, body: dict[str, Json
     if action == "counts":
         check_fields(body, "scenario", "operation")
         return {"counts": dict(queue.counts(name, scenario=read_text(body, "scenario"), kind=kind))}
+    if action == "backlog":
+        check_fields(body, "operations")
+        kinds = [RESOURCES[name].kind(entry) for entry in read_texts(body, "operations")] if body else None
+        backlog = queue.backlog(name, kinds=kinds)
+        return {
+            "ready": backlog.ready,
+            "waiting": backlog.waiting,
+            "held": backlog.held,
+            "oldest_ready_age_seconds": backlog.oldest_ready_age_seconds,
+        }
     if action == "prefix-state-counts":
         check_fields(body, "scenario", "operation", "id_prefix", "marker")
         counts = queue.prefix_state_counts(

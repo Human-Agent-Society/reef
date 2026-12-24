@@ -381,22 +381,6 @@ def test_a_measurement_run_keeps_its_rollouts_out_of_the_training_data(reef: Sta
     assert ran.report_agent_record_ids == () and reef.reports == []
 
 
-def test_concurrent_rollouts_each_get_their_own_proxy_and_report(reef: StandInReef, tmp_path: Path) -> None:
-    paths = [written_task(tmp_path / "tasks", name) for name in ("t1", "t2", "t3")]
-    lab = StandInLab({"reward": 1.0})
-    running = runner(reef, tmp_path, lab, concurrency=3)
-    rollouts = running.run_rollouts(
-        [RolloutRequest(running.harness, running.policy_model, str(path)) for path in paths]
-    )
-    assert [rollout.name for rollout in rollouts] == ["t1", "t2", "t3"] and all(
-        rollout.report_agent_record_ids != () for rollout in rollouts
-    )
-    assert len({rollout.rollout_id for rollout in rollouts}) == 3 and len(reef.reports) == 3
-    ports = {call["agent"]["kwargs"]["api_base"] for call in lab.calls}
-    assert len(ports) == 3, "every rollout talks to its own proxy, so its receipts are its own"
-    assert sorted(receipt for rollout in rollouts for receipt in rollout.receipts) == [f"rec-{n}" for n in range(1, 7)]
-
-
 def test_rollouts_of_one_task_start_after_one_build_of_its_environment(reef: StandInReef, tmp_path: Path) -> None:
     paths = {name: written_task(tmp_path / "tasks", name) for name in ("t1", "t2", "t3")}
     lab = TemplateLab()
@@ -1084,6 +1068,10 @@ def test_concurrent_rollouts_share_one_capture_proxy_port_with_isolated_receipts
     api_bases = [call["agent"]["kwargs"]["api_base"] for call in lab.calls]
     assert len({urlparse(url).port for url in api_bases}) == 1
     assert len({urlparse(url).path for url in api_bases}) == 3
-    assert len({receipt for rollout in rollouts for receipt in rollout.receipts}) == 6
+    assert [rollout.name for rollout in rollouts] == ["t1", "t2", "t3"]
+    assert len({rollout.rollout_id for rollout in rollouts}) == 3 and len(reef.reports) == 3
+    assert all(rollout.report_agent_record_ids for rollout in rollouts)
+    # Each rollout has the receipts of its own calls, and no other rollout has them.
+    assert sorted(receipt for rollout in rollouts for receipt in rollout.receipts) == [f"rec-{n}" for n in range(1, 7)]
     assert running.shared_proxy is None
     assert threading.active_count() <= before_threads + 1

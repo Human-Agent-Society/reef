@@ -11,21 +11,7 @@ from functools import cached_property
 from typing import ClassVar, Literal
 
 import sqlalchemy
-from sqlalchemy import (
-    ColumnElement,
-    Select,
-    and_,
-    bindparam,
-    case,
-    exists,
-    func,
-    insert,
-    literal_column,
-    not_,
-    select,
-    union_all,
-    update,
-)
+from sqlalchemy import ColumnElement, Select, bindparam, case, func, insert, select, union_all, update
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.engine import Connection
 from sqlalchemy.exc import InterfaceError, OperationalError
@@ -60,6 +46,7 @@ from reef.storage.sql.coordination.database import (
     SequenceCounter,
     TransactionCoordinationDatabase,
 )
+from reef.storage.sql.coordination.schema import ready_item
 from reef.storage.sql.coordination.work_queue_logs import SQLWorkLogs
 from reef.storage.sql.coordination.work_queue_maintenance import SQLWorkMaintenance
 from reef.storage.sql.coordination.work_queue_rows import SQLWorkQueueBase, item_from_row, queue_operation
@@ -367,23 +354,7 @@ class SQLWorkQueue(SQLWorkQueueBase):
     def ready(self) -> ColumnElement[bool]:
         """Whether an item waits for no more than a worker: it is queued, available at ``look_moment``, and has no
         earlier open item of its serial key."""
-        item = self.table
-        earlier = self.table.alias("earlier")
-        blocked = exists(
-            select(earlier.c.item_id).where(
-                earlier.c.queue == item.c.queue,
-                earlier.c.serial_key == item.c.serial_key,
-                earlier.c.serial_key.is_not(None),
-                earlier.c.created_sequence < item.c.created_sequence,
-                # Literal predicate lets SQLite and PostgreSQL match the partial index at prepare time.
-                literal_column("earlier.state IN ('queued', 'assigned', 'running')"),
-            )
-        )
-        return and_(
-            item.c.state == "queued",
-            item.c.available_at <= bindparam("look_moment"),
-            not_(and_(item.c.serial_key.is_not(None), blocked)),
-        )
+        return ready_item(self.table, bindparam("look_moment"))
 
     @cached_property
     def takeable(self) -> tuple[ColumnElement[bool], ...]:
