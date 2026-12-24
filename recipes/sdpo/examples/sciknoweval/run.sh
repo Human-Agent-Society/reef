@@ -52,10 +52,16 @@ done
 
 # The rollout's scenario runs the SDPO recipe directory. A run of an earlier start of this script continues.
 reef_url="http://127.0.0.1:$REEF_PORT"
-if ! python -m reef recipe status "$REEF_SCENARIO" --url "$reef_url" 2>/dev/null | grep -q '"state": "running"'; then
+runs="$(python -m reef recipe status "$REEF_SCENARIO" --url "$reef_url" 2>/dev/null || true)"  # none on a first start
+if [[ "$runs" != *'"state": "running"'* ]]; then
   python -m reef recipe run "$REEF_SCENARIO" "$PWD/../../recipe" --model "$SDPO_MODEL_PATH" \
       --config "@$PWD/config.json" --url "$reef_url"
 fi
+
+# The token of the task container: it opens the calls, reports and reads of this scenario only. The harness keeps the
+# service token on this host. The stage runs for two days at most.
+REEF_CLIENT_TOKEN="$(python -m reef token create "$REEF_SCENARIO" --expires-in 7d)"
+export REEF_CLIENT_TOKEN
 
 # The rollout, in an ephemeral uv environment: reef-eval with Harbor, the
 # reef-client protocol, and this directory's harness package.

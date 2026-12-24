@@ -15,7 +15,7 @@ from reef.control.operations.recipe_rounds import check_recipe_run, start_recipe
 from reef.control.recipe.rounds.store import scenario_recipe_runs
 from reef.control.recipe.sources import MAX_SOURCE_BYTES, RecipeSourceError, RecipeSources, check_source_digest
 from reef.control.scenario.registration import ItemStart, ModelStart
-from reef.core.errors import ScenarioNotFoundError
+from reef.core.errors import MissingResourceError, RequestStatusError, ResourceConflictError, ScenarioNotFoundError
 from reef.core.http.auth import holds_service_token
 from reef.core.http.errors import error_response
 from reef.core.http.payload import read_object
@@ -154,8 +154,10 @@ def register_scenario_changes(
 
     def require_service_token(request: web.Request) -> None:
         if not holds_service_token(request):
-            raise web.HTTPForbidden(
-                text="only the service token sets recipe: a mounted recipe runs in the control process"
+            raise RequestStatusError(
+                "only the service token sets recipe: a mounted recipe runs in the control process",
+                code="forbidden",
+                status=403,
             )
 
     async def create_scenario(request: web.Request) -> web.Response:
@@ -163,7 +165,7 @@ def register_scenario_changes(
         try:
             name, owner, artifact_id, component, serves, model = creation_fields(payload)
         except ScenarioRequestError as exc:
-            raise web.HTTPBadRequest(text=str(exc)) from exc
+            raise ValueError(str(exc)) from exc
         dispatcher = request_handling.dispatcher
         if "recipe" in payload:
             require_service_token(request)
@@ -172,7 +174,7 @@ def register_scenario_changes(
         run_start = None
         if "recipe_run" in payload:
             if not holds_service_token(request):
-                raise web.HTTPForbidden(text="only the service token starts a recipe run")
+                raise RequestStatusError("only the service token starts a recipe run", code="forbidden", status=403)
             run_start = await asyncio.to_thread(check_recipe_run, dispatcher.live, name, payload["recipe_run"])
         target = None if component is None else component.strip()
         # An existing scenario keeps its root: creation is idempotent.
@@ -200,8 +202,8 @@ def register_scenario_changes(
                         if scenario.model is None
                         else f"serves the model {scenario.model!r}"
                     )
-                    raise web.HTTPConflict(
-                        text=f"scenario {name!r} {has}; a scenario's model is set when it is created: send no model, or "
+                    raise ResourceConflictError(
+                        f"scenario {name!r} {has}; a scenario's model is set when it is created: send no model, or "
                         "use another scenario"
                     )
                 if run_start is not None and not created:
@@ -308,29 +310,34 @@ def register_recipe_source_routes(app: web.Application, *, request_handling: Req
         try:
             check_source_digest(digest)
         except RecipeSourceError as exc:
-            raise web.HTTPBadRequest(text=str(exc)) from exc
+            raise ValueError(str(exc)) from exc
         sources = request_handling.dispatcher.live.recipe_sources
         if sources is None:
-            raise web.HTTPNotImplemented(text="this deployment keeps no recipe sources: set reef.recipe-sources")
+            raise NotImplementedError("this deployment keeps no recipe sources: set reef.recipe-sources")
         return digest, sources
 
     async def put_recipe_source(request: web.Request) -> web.Response:
         if not holds_service_token(request):
-            raise web.HTTPForbidden(text="only the service token puts a recipe source: it is code that a recipe runs")
+            raise RequestStatusError(
+                "only the service token puts a recipe source: it is code that a recipe runs",
+                code="forbidden",
+                status=403,
+            )
         digest, sources = kept_sources(request.match_info["sha256"])
         data = await request.clone(client_max_size=MAX_SOURCE_BYTES).read()
         try:
             await asyncio.to_thread(sources.put, digest, data)
         except RecipeSourceError as exc:
+            # Keep HTTP 422 until REQUEST_ERROR_STATUSES in reef/core/errors.py includes 422.
             raise web.HTTPUnprocessableEntity(text=str(exc)) from exc
         return web.json_response({"sha256": digest, "size": len(data)})
 
     async def read_recipe_source(request: web.Request) -> web.Response:
         if not holds_service_token(request):
-            raise web.HTTPForbidden(text="only the service token reads the recipe sources")
+            raise RequestStatusError("only the service token reads the recipe sources", code="forbidden", status=403)
         digest, sources = kept_sources(request.match_info["sha256"])
         if not await asyncio.to_thread(sources.contains, digest):
-            raise web.HTTPNotFound(text=f"no recipe source {digest}")
+            raise MissingResourceError(f"no recipe source {digest}")
         return web.json_response({"sha256": digest})
 
     add_public_route(app, "scenarios.put_recipe_source", put_recipe_source)
@@ -347,14 +354,14 @@ def register_training_cancels(app: web.Application, *, request_handling: Request
             raise ScenarioNotFoundError(f"unknown scenario {scenario!r}")
         job = await asyncio.to_thread(cancel_scenario_job, dispatcher.coordination.work_queue, scenario, job_id)
         if job is None:
-            raise web.HTTPNotFound(text=f"scenario {scenario!r} has no training job {job_id!r}")
+            raise MissingResourceError(f"scenario {scenario!r} has no training job {job_id!r}")
         return web.json_response({"scenario": scenario, "job": job})
 
     async def cancel_request(request: web.Request) -> web.Response:
         scenario, request_id = request.match_info["scenario"], request.match_info["request_id"]
         cancelled = await asyncio.to_thread(request_handling.dispatcher.records.cancel_request, scenario, request_id)
         if cancelled is None:
-            raise web.HTTPNotFound(text=f"scenario {scenario!r} has no training request {request_id!r}")
+            raise MissingResourceError(f"scenario {scenario!r} has no training request {request_id!r}")
         return web.json_response(cancelled.to_json(scenario, request_id))
 
     add_public_route(app, "scenarios.post_cancel_job", cancel_job)

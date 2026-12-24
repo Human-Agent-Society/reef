@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # The skill stream (Figure 3 of arXiv:2601.19897) through reef-eval: run.py
-# starts the Reef stack per stage and runs each stage as a Harbor task.
+# starts the Reef stack per stage, runs the SDFT recipe directory on the
+# stage's scenario, and runs each stage as a Harbor task.
 # Setup (once): see README. State goes to $RUN_DIR.
 #
 #   ./run.sh                     Tool Use, then Science Q&A

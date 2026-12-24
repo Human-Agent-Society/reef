@@ -3,8 +3,7 @@ whose evaluations run on a rollout worker, with a pi harness, a proposer whose r
 follow from the harness alone.
 
 The first test runs a search, in which no run fails, and compares every prompt, score and decision with
-``data/built_in_search.json``. That file holds the same search as Reef's built-in harness method ``meta_harness`` ran it,
-before Reef removed the method (its last version on ``main`` is that of commit 2ab93a632). The other tests cover a run
+``data/expected_search.json``. The other tests cover a run
 that fails, for which the recipe has a rule of its own, and what only a round has: an attempt that runs again, an
 evaluation that fails or goes away, a proposer that does not answer, and a tree that does not serve.
 """
@@ -71,11 +70,11 @@ from reef.harness.tree.tree import HarnessTree
 from reef.inference.http import InferenceProxyRuntime
 
 RECIPE = Path(__file__).resolve().parents[3] / "recipes" / "meta_harness" / "recipe"
-#: One search of the built-in method on ``test_the_rounds_run_the_search_of_the_built_in_method``'s replies, by mode. For
-#: each step: what the method noted of the reply, and whether the tree was selected; and the search state of the prompt,
+#: The search on ``test_the_rounds_run_the_expected_search``'s replies, by mode. For
+#: each step: what the search noted of the reply, and whether the tree was selected; and the search state of the prompt,
 #: without what a run left, the facts of the pi adapter, and the files of a tree, whose ID is their checksum. Also the
 #: digest of the text in front of each search state, and the checksum of the tree that served last.
-BUILT_IN_SEARCH = Path(__file__).with_name("data") / "built_in_search.json"
+EXPECTED_SEARCH = Path(__file__).with_name("data") / "expected_search.json"
 TOKEN = "service-token"
 PRIVATE_KEY = "-----BEGIN PRIVATE " + f"KEY-----\n{'b' * 64}\nbb==\n-----END PRIVATE KEY-----"
 TASKS = ("Sort the file.", "Count the lines.")
@@ -486,7 +485,7 @@ def search_state(prompt: str) -> dict[str, Any]:
 
 @pytest.mark.integration
 @pytest.mark.parametrize("mode", ["full_history", "incumbent_only"])
-def test_the_rounds_run_the_search_of_the_built_in_method(rounds, endpoint: Endpoint, mode) -> None:
+def test_the_rounds_run_the_expected_search(rounds, endpoint: Endpoint, mode) -> None:
     low, code = tree(1, **{"config/primary.json": "{}\n"}), tree(3, **EXTENSION)
     replies = [
         proposal_reply(SEED, tree(1), hypothesis="a step helps"),
@@ -505,7 +504,7 @@ def test_the_rounds_run_the_search_of_the_built_in_method(rounds, endpoint: Endp
         proposal_reply(tree(4), HarnessTree({})),
     ]
     settings = {"mode": mode, "components": ("rules", "skill", "extension"), "max_runs": 5, "max_files": 2}
-    expected = json.loads(BUILT_IN_SEARCH.read_text())[mode]
+    expected = json.loads(EXPECTED_SEARCH.read_text())[mode]
 
     run = rounds(
         **{**settings, "components": list(settings["components"])},
@@ -519,7 +518,7 @@ def test_the_rounds_run_the_search_of_the_built_in_method(rounds, endpoint: Endp
     states = endpoint.states()
     for state in states:
         assert {name: state.pop(name) for name in facts} == facts
-        # The built-in method showed the files that a run left.
+        # What the run left. The expected states do not hold it.
         assert all(shown.pop("record") for shown in state["runs"])
         for member in state["population"]:
             assert HarnessTree(member.pop("files")).checksum() == member["candidate_id"]
@@ -545,7 +544,7 @@ def test_the_rounds_run_the_search_of_the_built_in_method(rounds, endpoint: Endp
     assert all(str(key).startswith("Bearer reef-round.") for key in endpoint.keys)
 
 
-def test_the_prompts_are_those_of_the_built_in_method() -> None:
+def test_the_prompts_have_their_reviewed_text() -> None:
     digests = {
         "system_prompt.md": "85709e55523847d76fd27a3de861237846b9a2f438ab154c77d7bd217ff97003",
         "proposal_prompt.md": "6a5bbee36f6cebdb6169b870d95a895cabcff5de2668f66e5c0b0908be6c5a10",

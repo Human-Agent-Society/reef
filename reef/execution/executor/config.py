@@ -57,8 +57,8 @@ class ExecutorSettings:
     workers: int | None = config_option(
         None,
         help=(
-            "Number of workers, a positive integer; omitted uses the component requirement. Only "
-            "execution.evolution takes more than 1: training and rollout refuse it."
+            "Number of workers, a positive integer; omitted uses the component requirement. training and "
+            "rollout refuse more than 1."
         ),
     )
     resources: WorkerResources = field(default_factory=WorkerResources)

@@ -1,8 +1,9 @@
-"""The policies that a deployment gives control: admission of scenarios, processing of trajectories, and export
-archives.
+"""The policies that a deployment gives control: admission of scenarios, and export archives.
 
-Control asks the deployment's ``ScenarioAdmission`` before it creates or loads a scenario, gives a recipe's processing
-request to the ``TrajectoryProcessor``, and writes each export through an ``ArchiveWriter`` for the scheme of its URI.
+Control asks the deployment's ``ScenarioAdmission`` before it creates or loads a scenario, and writes each export
+through an ``ArchiveWriter`` for the scheme of its URI.
+
+``TrajectoryProcessor`` answers the processing request of a recipe class.
 
 The base classes of this kind: ``ScenarioAdmission``, ``TrajectoryProcessor``, ``ArchiveWriter``.
 """

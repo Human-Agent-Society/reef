@@ -2,28 +2,47 @@
 
 ## What belongs in `recipes/`
 
-`recipes/` holds recipes and their examples, and the Reef wheel ships none. A recipe has one of two forms:
+`recipes/` holds recipes and their examples, and the Reef wheel ships none. A recipe is a **recipe directory**:
+`recipe.yml`, `environment/Dockerfile`, the `src/` script of each round and optionally `tests/`. Reef runs it on a
+scenario in rounds. The recipe of `basic/` only reads: it
+trains nothing.
 
-- **A recipe directory** (RFC #2370): `recipe/` with `recipe.yml`, `environment/Dockerfile`, the `src/` script of
-  each round and optionally `tests/`. Reef runs it on a scenario in rounds. Every recipe except `beta/reefine/` has
-  one. Write a new recipe in this form.
-- **A recipe package**: the Python classes that a mounted recipe file names. `beta/reefine/` has only this form.
-  `beta/autoenvscaling/`, `beta/continual_envs/` and `beta/spade/` have both forms, until the classes move to recipe
-  directories.
-
-`basic/` is the one other directory: the record-only example, with no recipe.
-
-A training algorithm, such as a loss on Slime or Tinker or a harness evolution method, belongs to its backend.
-`reef/` must not import `recipes`.
+A training algorithm, such as a loss on Slime or Tinker, belongs to its backend. `reef/` must not import `recipes`.
 
 ## A new recipe
 
-Copy `recipes/minimal/`. A cookbook recipe keeps its recipe directory in `recipe/` (`recipe.yml`,
-`environment/`, `src/` and optional `tests/`), which `reef recipe run` uploads, and its `README.md` and `examples/`
-beside it, which Reef does not upload. [Write a recipe](../docs/developer-guide/write-a-recipe.rst)
-gives the parts of a recipe directory, how to test it, and how to run it. Its `recipe.yml` lists the built-in
-objectives that its rounds may train, such as `sft`, in `permissions.objectives`. The same page describes the recipe
-classes of the older form.
+Copy `recipes/minimal/`. Every recipe has the layout below, complete, however simple its method is: a `README.md`, the
+recipe directory in `recipe/`, and `examples/` with at least one deployment file. `reef recipe run` uploads `recipe/`
+alone:
+
+```text
+my_recipe/
+  recipe/                the recipe directory, and nothing else
+    recipe.yml           the manifest: the scripts, the config, and the actions and objectives that they may use
+    report.schema.json   optional: what Reef requires of a report; `report` of recipe.yml names it
+    environment/
+      Dockerfile         the image of each round: Python, reef-client and what the scripts import
+    src/
+      run.py             the script of each round
+    tests/               optional: decides which candidate serves
+      run.py
+  examples/              deployment files, configs of runs, and the code on the side of the agent: one directory for
+                         each example, or the files of the only example
+  README.md              what the recipe trains and how to run it
+```
+
+- Put nothing else beside these three. A script of a round imports only from `src/`, `reef_client` and the image, never
+  from `recipes` or `reef`. Code that no script or example uses does not belong here.
+- The README starts the directory that ships, with one `reef recipe run` command.
+- Each deployment file sets `reef.tokens`, `reef.recipe-sources` and `reef.recipe-api-url`.
+- `config` of `recipe.yml` declares each key that a script reads.
+- `permissions` lists the actions that the scripts may take, and the built-in objectives that they may train, such as
+  `sft`.
+- The tests of the recipe are in `tests/recipes/<name>/`.
+
+[Write a recipe](../docs/developer-guide/write-a-recipe.rst) explains how to write, test and run one, and how
+[a `tests/` script](../docs/developer-guide/write-a-recipe.rst#with-a-tests-script) decides which version serves.
+[The recipe format](../docs/user-guide/recipes/recipe-directory.rst) defines each file and key.
 
 ## A new training algorithm
 
@@ -34,23 +53,20 @@ Add the algorithm to its backend as a built-in, with its tests beside the backen
   `BUILTIN_LOSS_FAMILIES` of `loss_families.py` and `BUILTIN_ALGORITHMS` of `__init__.py` in
   `reef/train/slime_backend/objectives/`.
 - Tinker: a class in `reef/train/tinker_backend/objectives/`, registered in `BUILTIN_ALGORITHMS` there.
-- Harness: `reef/train/harness_backend/methods/<name>/`, registered in `BUILTIN_METHODS` of
-  `reef/train/harness_backend/methods/__init__.py`.
+
+A recipe that changes a harness needs no algorithm: its script makes the new harness, as `gepa/recipe/` does
+([A recipe that evolves a harness](../docs/developer-guide/write-a-recipe.rst#a-recipe-that-evolves-a-harness)).
 
 Name a built-in in `snake_case`, such as `slime_dataset` or `group_mean_baseline`. Then add `recipes/<name>/` with
-`README.md` and `examples/`. An example runs a recipe directory whose script trains the algorithm, as `sdpo/` does, or
-mounts a recipe file that names Reef's generic recipe and the algorithm:
-`reef.plugins.samples:WeightTrainingRecipe` with `recipe.config.job-parameters.objective`, or
-`reef.plugins.recipe_host:HarnessEvolutionRecipe` with `recipe.config.evolution.method`. A control class that
-the algorithm needs, such as a samples class, goes into core with a name that says what it does
-(`reef/samples/`, `reef/train/jobs/`, `reef/core/reports/`).
+a recipe directory whose script trains the algorithm, a `README.md` and `examples/`, as `sdpo/` has. The script
+chooses the runs of each job, and names the algorithm as the `objective` of `reef.train`.
 
 ## The README
 
 Give the `README.md` of every recipe and of every algorithm's examples these headings, in this order. Keep each
 section to a few lines, and link to the docs and docstrings instead of repeating them.
 [`minimal/README.md`](minimal/README.md) and [`sdft/README.md`](sdft/README.md) follow the template for a recipe,
-and [`sdpo/README.md`](sdpo/README.md) for an algorithm.
+and [`sdpo/README.md`](sdpo/README.md) for an algorithm with its recipe.
 
 ```markdown
 # <Recipe or algorithm name>
@@ -58,8 +74,7 @@ and [`sdpo/README.md`](sdpo/README.md) for an algorithm.
 (The name as the paper or method writes it, such as SAO or ReasoningBank; the docs site uses it as the page title.)
 
 Two or three plain sentences: what the recipe or algorithm trains on, what improves, and the paper or method it
-follows, with a link. For an algorithm, say that it is the backend's built-in `<name>` and that the directory holds
-its examples.
+follows, with a link. For an algorithm, say that each round trains the backend's built-in `<name>`.
 
 - **You will:** the outcome of the example, in one line.
 - **You need:** the backend (Slime, Tinker or a model endpoint), GPUs, accounts, keys and installs, as sub-items.
@@ -72,8 +87,7 @@ The commands that start the example, and what the reader sees when it works.
 
 ## What it trains
 
-The weights or the harness, the feedback that it reads, and the algorithm. A recipe names its built-in algorithm.
-An algorithm's README also names the generic recipe and the classes of its recipe files, if it has any.
+The weights or the harness, the report that it reads, what one round does, and the built-in algorithm that it trains.
 
 ## When to use it
 
@@ -84,17 +98,13 @@ better.
 
 The settings that a reader sets or changes, each with one line, in two lists:
 
-Recipe file (`recipe.yaml`): the keys that a scenario mounts, such as `model`, `recipe.samples`, `recipe.jobs`,
-`recipe.algorithm`, `recipe.config`, `pipeline` and `activation`. For a recipe directory, the keys of `config` in
-`recipe.yml`, which `--config` of `reef recipe run` changes, instead.
+Recipe config: the keys of `config` in `recipe.yml`, which `--config` of `reef recipe run` changes.
 
 Deployment file (`serve.yaml`): the keys that `reef serve` reads, such as `training.options`, `teacher`,
 `inference` and `harness`.
 
-Leave out a list that has no keys. Link each list to its owner page: the recipe file to
-docs/user-guide/recipes/recipe-file.rst#mount-a-recipe-on-a-scenario, the deployment file to
-docs/reference/configuration.rst. Link to the
-settings reference.
+Leave out a list that has no keys. Link the first list to the recipe's `recipe.yml`, and the second to
+docs/reference/configuration.rst. Link to the settings reference.
 
 ## Results
 
@@ -110,8 +120,8 @@ files in `reef/`, each with the service that runs it.
 
 Most examples are a self-contained Harbor task and a Reef harness that `run.sh`
 wires together through [reef-eval](https://github.com/Human-Agent-Society/reef-eval).
-Copy `recipes/basic/` as a starting point: it is the minimal valid structure. The examples of a recipe or an
-algorithm live under `recipes/<directory>/examples/<example>/`.
+Copy `recipes/basic/` as a starting point: it has the smallest recipe and the
+smallest example. The examples of a recipe or an algorithm live under `recipes/<directory>/examples/<example>/`.
 
 ## Directory layout
 
@@ -130,8 +140,7 @@ my_example/
     agent.py              HarborAgent(BaseAgent) — the agent logic
     report.py             optional: post a trainable verifier reward to Reef
   serve.yaml              the deployment file: Reef config (inference, training, HTTP settings)
-  config.json             the config of the recipe directory's run; or recipe.yaml, the recipe file that the
-                          scenario mounts (neither for a record-only example)
+  config.json             the config of the recipe's run (none for a record-only example)
   run.sh                  starts reef serve, starts the recipe on the scenario, then runs reef-eval with the harness
   pyproject.toml          makes harness/ importable by reef-eval
   README.md               what the example demonstrates and how to run it
@@ -190,14 +199,14 @@ logic: call the model through Reef's `/v1/chat/completions`, write the answer
 to the path the instruction names, and stash the inference receipt in
 `context.metadata` so the reporter can link the verifier reward back to it.
 
-The harness needs the Reef URL, the token and the scenario. `basic/harness/agent.py` writes them as constants
-that match its `run.sh`. A harness that runs in another environment, such as a `uv run` environment or a task
+The harness needs the Reef URL, the token and the scenario. `basic/examples/arithmetic/harness/agent.py` writes the URL
+and the scenario as constants that match its `run.sh`, which exports a random `REEF_TOKEN`. A harness that runs in another environment, such as a `uv run` environment or a task
 container, reads them from environment variables that `run.sh` sets, such as `REEF_SERVICE_URL`, `REEF_SCENARIO`
 and `REEF_TOKEN`.
 
 When the task verifier's reward is feedback consumed by the scenario's recipe,
 a background thread watches for Harbor's `result.json` and posts it to Reef via
-`harness.report.post_report`. See `basic/harness/agent.py` for the complete
+`harness.report.post_report`. See `basic/examples/arithmetic/harness/agent.py` for the complete
 pattern. Do not add that reporter when the harness already posts its training
 feedback and the final Harbor reward is evaluation-only; Harbor keeps that
 value in the trial result.
@@ -215,7 +224,7 @@ trial result, not in the training scenario's report contract.
 ## `serve.yaml`
 
 The deployment file: the Reef server config that `reef serve -c serve.yaml`
-reads. It holds no recipe; a scenario that mounts none only records. The
+reads. It holds no recipe. A scenario on which no recipe runs only records. The
 minimal record-only config (no training stack) is:
 
 ```yaml
@@ -233,26 +242,27 @@ storage:
   artifact-cache-dir: ${REEF_WORK}/artifact-cache
 ```
 
-The deployment file of a recipe directory also sets `reef.recipe-sources` and `reef.recipe-api-url`, as
+The deployment file of an example that runs a recipe also sets `reef.recipe-sources` and `reef.recipe-api-url`, as
 `minimal/examples/slime/serve.yaml` does.
 
 The deployment file names no model: each scenario names the model that it serves and trains. `reef recipe run` gives
-it with `--model`, and a recipe file under `model`. A script that creates a scenario sends that model too.
+it with `--model`. A script that creates a scenario sends that model too.
 
 Training examples set `training.backend`, and put native training flags in `training.options`, engine flags in
 `inference.options`, and inference GPU capacity/parallelism in `inference.num-gpus` and
 `inference.tensor-parallel-size`; Reef assembles their worker topology. Do not add `service` or `services` to Reef
 YAML. HTTP settings belong in `reef`.
 
-Deploy method-owned servers independently and pass their endpoints through recipe fields; Reef coordinates only native
-inference and training. See `recipes/openclawrl/examples/openclawrl/docker-compose.yaml` for starting external servers
+Deploy method-owned servers independently and pass their endpoints in the config of the recipe; Reef coordinates only
+native inference and training. See `recipes/openclawrl/examples/openclawrl/docker-compose.yaml` for starting external servers
 and GPU isolation. Docker Compose and third-party task files retain their own schemas.
 
 ## `config.json`
 
-The config of a recipe directory's run, for `reef recipe run --config @config.json`. It is a JSON object with the keys
+The config of the recipe's run, for `reef recipe run --config @config.json`. It is a JSON object with the keys
 of `config` in `recipe.yml` that the example changes, such as `job_samples` and `job_parameters`. Reef refuses a run
-with another key. No `${ENV_VAR}` reference expands in it. A variant pairs `serve-<name>.yaml` with
+with another key. No `${ENV_VAR}` reference expands in it: write the values that the deployment file sets, such as its
+global batch size, as literals. A variant pairs `serve-<name>.yaml` with
 `config-<name>.json`, such as TTT-Discover's `serve-tinker.yaml` and `config-tinker.json`.
 
 Declare each key that a script reads in `config` of `recipe.yml`, with an empty value when it has no default.
@@ -262,42 +272,21 @@ or a name of `inference.models` in the deployment file. A recipe has no key for 
 model: Reef holds them. The script sends each call with the round token. For `active`,
 it calls `reef.model_url + "/v1/chat/completions"`. For a name, it calls `$REEF_MODELS_URL/<name>/v1/chat/completions`.
 
-## `recipe.yaml`
-
-An example of a recipe file has `recipe.yaml` instead of `config.json`: the recipe file beside the deployment file.
-Name the files of an example by this rule:
-
-- The main pair is `serve.yaml` (the deployment file) and `recipe.yaml` (the
-  recipe file).
-- A variant pairs `serve-<name>.yaml` with `recipe-<name>.yaml`, such as SAO's
-  `serve-30b.yaml` and `recipe-30b.yaml`. A variant that mounts the same recipe
-  as the main pair has no recipe file of its own and uses `recipe.yaml`.
-
-The recipe file holds the `recipe` section and, optionally, `activation`, `pipeline` and `model` (the scenario's
-model), nothing else: `reef scenario mount` refuses any other section. The settings of
-the recipe's classes go in `recipe.samples`, `recipe.jobs` and `recipe.algorithm`; recipe fields and owned sections go
-under `recipe.config`.
-
-Only `${ENV_VAR}` references expand in a recipe file: write the values that the deployment file sets, such as its
-global batch size, as literals. `reef scenario mount
-<scenario> recipe.yaml` mounts it on a scenario of a running Reef.
-
 ## `run.sh`
 
 1. Set environment variables (port, token, scenario, work dir).
 2. Start `reef serve -c serve.yaml` in the background; wait for `/healthz`.
    `reef serve` finds the checkout that holds the `recipes/` package, above
    the YAML, and puts it on the import path of every process it starts.
-   Then start the recipe on the scenario that the harness uses. For a recipe directory:
+   Then start the recipe on the scenario that the harness uses:
    `reef recipe run <scenario> <directory> --model <model> --config @config.json`.
-   For a recipe file: `reef scenario mount <scenario> recipe.yaml`.
 3. Run the driver, `run.py`, which runs the Harbor task through reef-eval.
    reef-eval resolves the agent `harness:HarborAgent`. `basic/` installs
    `harness/` once with `pip install -e`; an example that runs the driver in a
    `uv run` environment adds `--with-editable "$PWD"` (installs `harness/`)
    and `--with reef-client`.
 
-See `basic/run.sh` for the minimal version (35 lines). `tttd/examples/tttd/run.sh`
+See `basic/examples/arithmetic/run.sh` for the minimal version. `tttd/examples/tttd/run.sh`
 adds model download and GPU stack startup.
 
 ## harbor/`task.toml`

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
@@ -243,9 +244,14 @@ class RoutingAdapter:
             if target.enabled:
                 endpoint = (target.url.rstrip("/"), self.api_keys.get(target.target_id))
                 probes.setdefault(endpoint, set()).add(target.provider_model)
-        async with ClientSession(timeout=ClientTimeout(total=self.readiness_timeout_s)) as session:
-            for (url, key), expected_models in probes.items():
-                headers = {"Authorization": f"Bearer {key}"} if key is not None else {}
+        semaphore = asyncio.Semaphore(8)
+
+        async def probe_endpoint(
+            session: ClientSession, endpoint: tuple[str, str | None], expected_models: set[str]
+        ) -> None:
+            url, key = endpoint
+            headers = {"Authorization": f"Bearer {key}"} if key is not None else {}
+            async with semaphore:
                 try:
                     async with session.get(f"{url}/v1/models", headers=headers) as response:
                         if response.status != 200:
@@ -259,20 +265,29 @@ class RoutingAdapter:
                     raise RoutingRequestError(
                         "routing readiness check failed", code="target_unavailable", status=503
                     ) from exc
-                model_entries = payload.get("data") if isinstance(payload, Mapping) else None
-                if not isinstance(model_entries, list):
-                    raise RoutingRequestError(
-                        "routing readiness response must contain a model list", code="target_unavailable", status=503
-                    )
-                actual_models = {
-                    item["id"]
-                    for item in model_entries
-                    if isinstance(item, Mapping) and isinstance(item.get("id"), str)
-                }
-                if not expected_models.issubset(actual_models):
-                    raise RoutingRequestError(
-                        "routing provider does not expose all configured models", code="target_unavailable", status=503
-                    )
+            model_entries = payload.get("data") if isinstance(payload, Mapping) else None
+            if not isinstance(model_entries, list):
+                raise RoutingRequestError(
+                    "routing readiness response must contain a model list", code="target_unavailable", status=503
+                )
+            actual_models = {
+                item["id"] for item in model_entries if isinstance(item, Mapping) and isinstance(item.get("id"), str)
+            }
+            if not expected_models.issubset(actual_models):
+                raise RoutingRequestError(
+                    "routing provider does not expose all configured models", code="target_unavailable", status=503
+                )
+
+        async with ClientSession(timeout=ClientTimeout(total=self.readiness_timeout_s)) as session:
+            try:
+                async with asyncio.TaskGroup() as group:
+                    for endpoint, expected_models in probes.items():
+                        group.create_task(probe_endpoint(session, endpoint, expected_models))
+            except ExceptionGroup as exc_group:
+                for sub_exc in exc_group.exceptions:
+                    if isinstance(sub_exc, RoutingRequestError):
+                        raise sub_exc from None
+                raise exc_group.exceptions[0] from None
 
     def check_request(self, headers: Iterable[tuple[str, str]], path: str) -> RoutingScenario:
         """The Scenario a routed request names, checked before its body is read.

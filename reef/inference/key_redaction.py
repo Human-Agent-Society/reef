@@ -109,7 +109,7 @@ class KeyRedaction:
         except (ValueError, RecursionError):
             value = {"error": {"message": LEFT_OUT}}
         else:
-            if sse_failure(frame) is None:
+            if sse_failure(frame, payload=value) is None:
                 return frame
         lines = frame.decode(errors="replace").splitlines()
         named = [line for line in lines if line.startswith("event:")]

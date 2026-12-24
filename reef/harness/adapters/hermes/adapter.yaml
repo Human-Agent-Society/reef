@@ -21,6 +21,8 @@ install:
   version: "0.21.0"
   repository: "https://github.com/NousResearch/hermes-agent"
   ref: "v2026.8.31"
+  # Without this extra, hermes ignores mcp_servers and reports no error.
+  extras: [mcp]
   binary_path: "venv/bin/hermes"
 renderer: reef.harness.adapters.hermes.render:HermesAdapterRenderer
 # What Reef may evolve: each kind of file, at the path where hermes reads it. A config/<target>.json

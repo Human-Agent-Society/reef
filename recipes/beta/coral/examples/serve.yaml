@@ -1,0 +1,69 @@
+# The CORAL recipe on four GPUs: Slime trains a LoRA on two GPUs, and two SGLang engines serve on the other two.
+# See recipes/beta/coral/README.md. Start it, then run the recipe directory on the scenario of the CORAL run:
+#   reef serve -c recipes/beta/coral/examples/serve.yaml
+#   reef recipe run coral-demo recipes/beta/coral/recipe --model Qwen/Qwen3-8B \
+#     --config @recipes/beta/coral/examples/config.json
+reef:
+  host: 127.0.0.1
+  port: 8900
+  tokens: ["${REEF_TOKEN:?}"]
+  # Reef keeps each uploaded recipe directory here (reef recipe run uploads it).
+  recipe-sources:
+    module: reef.plugins.recipe_host:DirectorySources
+    config:
+      path: ${REEF_CORAL_STATE_DIR:?}/recipe-sources
+  # Each round of the recipe runs in a Docker container on this host and reaches Reef here.
+  recipe-api-url: http://host.docker.internal:8900
+  run-dir: ${REEF_CORAL_STATE_DIR:?}/run
+  # The engines load the model before /healthz answers.
+  ready-timeout: 3600
+inference:
+  num-gpus: 2
+  tensor-parallel-size: 1
+  timeout-s: 7200
+  options:
+    router-port: 30000
+    context-length: 30000
+    mem-fraction-static: 0.5
+    tool-call-parser: qwen25
+  handler-config:
+    # CORAL's coding agents call tools.
+    tool_call_parser: qwen25
+training:
+  backend: slime
+  ready-timeout: 3600
+  timeout-s: 7200
+  config:
+    checkpoint_dir: ${REEF_CORAL_STATE_DIR:?}/checkpoints
+  options:
+    megatron-to-hf-mode: bridge
+    load: ${training.config.checkpoint_dir}/megatron
+    save: ${training.config.checkpoint_dir}/megatron
+    save-interval: 1
+    save-hf: ${training.config.checkpoint_dir}/hf/{rollout_id}
+    actor-num-nodes: 1
+    actor-num-gpus-per-node: 2
+    num-gpus-per-node: 4
+    tensor-model-parallel-size: 2
+    pipeline-model-parallel-size: 1
+    seq-length: 30000
+    use-dynamic-batch-size: true
+    max-tokens-per-gpu: 30000
+    log-probs-chunk-size: 1024
+    recompute-granularity: full
+    recompute-method: uniform
+    recompute-num-layers: 1
+    megatron-lora-rank: 32
+    megatron-lora-alpha: 32
+    megatron-lora-dropout: 0
+    megatron-lora-target-modules:
+      - linear_qkv
+      - linear_proj
+      - linear_fc1
+      - linear_fc2
+    # Reef reads the architecture of each scenario's model from its config: no architecture flag here.
+storage:
+  artifact-repository: ${REEF_CORAL_STATE_DIR:?}/artifacts.git
+  artifact-work-dir: ${REEF_CORAL_STATE_DIR:?}/artifact-work
+  artifact-cache-dir: ${REEF_CORAL_STATE_DIR:?}/artifact-cache
+  agent-record-dir: ${REEF_CORAL_STATE_DIR:?}/agent-record

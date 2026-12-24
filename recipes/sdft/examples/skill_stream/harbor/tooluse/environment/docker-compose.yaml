@@ -1,7 +1,8 @@
 # The judge, and the arm's Reef service on the host, reachable from both
 # containers as host.docker.internal on the port run.py published for the
-# arm. REEF_HOST_PORT, REEF_TOKEN and REEF_SCENARIO come from the environment
-# of the process running reef-eval (run.py sets them per arm and stage);
+# arm. REEF_HOST_PORT, REEF_CLIENT_TOKEN and REEF_SCENARIO come from the
+# environment of the process running reef-eval (run.py sets them per arm and
+# stage). The client token opens only the stage's scenario;
 # reef-eval refuses to start a trial while they are unset.
 services:
   main:
@@ -13,7 +14,7 @@ services:
     environment:
       JUDGE_URL: "http://judge:8082"
       REEF_SERVICE_URL: "http://host.docker.internal:${REEF_HOST_PORT}"
-      REEF_TOKEN: "${REEF_TOKEN}"
+      REEF_TOKEN: "${REEF_CLIENT_TOKEN}"
       REEF_SCENARIO: "${REEF_SCENARIO}"
   judge:
     build:
@@ -27,7 +28,7 @@ services:
       PORT: "8082"
       VERIFIER_PORT: "8083"
       REEF_SERVICE_URL: "http://host.docker.internal:${REEF_HOST_PORT}"
-      REEF_TOKEN: "${REEF_TOKEN}"
+      REEF_TOKEN: "${REEF_CLIENT_TOKEN}"
       REEF_SCENARIO: "${REEF_SCENARIO}"
     healthcheck:
       test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8082/health', timeout=2)"]

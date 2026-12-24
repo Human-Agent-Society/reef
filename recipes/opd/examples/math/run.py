@@ -156,16 +156,20 @@ class Campaign:
     def __init__(self, args: argparse.Namespace) -> None:
         self.args = args
         stack = yaml.safe_load(args.config.read_text())
-        batch_size = stack["training"]["config"]["global_batch_size"]
-        if args.steps and batch_size != args.prompts_per_step * args.samples_per_prompt:
-            raise ValueError("The driver's prompts times samples per step must equal the global batch size")
+        job_samples = json.loads(args.recipe_config.read_text())["job_samples"]
+        if args.steps and job_samples != args.prompts_per_step * args.samples_per_prompt:
+            raise ValueError(
+                "The driver's prompts times samples per step must equal job_samples of the recipe's config"
+            )
         if int(stack["inference"]["options"]["context-length"]) <= args.eval_tokens:
             raise ValueError("Inference context must fit evaluation tokens plus the prompt")
         self.client = ReefClient(args.url, token=os.environ.get("REEF_TOKEN"), timeout_s=args.timeout)
         self.output = args.output
         settings = {key: str(value) if isinstance(value, Path) else value for key, value in vars(args).items()}
         settings.pop("resume", None)
-        inputs = {name: file_digest(Path(settings[name])) for name in ("config", "train_data", "eval_data")}
+        inputs = {
+            name: file_digest(Path(settings[name])) for name in ("config", "recipe_config", "train_data", "eval_data")
+        }
         inputs["driver"] = file_digest(Path(__file__))
         if args.resume:
             previous = json.loads((self.output / "config.json").read_text())
@@ -527,7 +531,8 @@ class Campaign:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", type=Path, required=True)
+    parser.add_argument("--config", type=Path, required=True, help="The deployment file of Reef")
+    parser.add_argument("--recipe-config", type=Path, required=True, help="The config of the recipe's run")
     parser.add_argument("--url", default="http://127.0.0.1:28982")
     parser.add_argument("--scenario", default="opd-math")
     parser.add_argument("--model", default="Qwen3.5-9B")

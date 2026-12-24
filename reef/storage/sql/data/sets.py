@@ -367,29 +367,47 @@ class ItemSets(ScenarioHolds):
             holds = self.holds_of(connection, owner, {kind: names})
         return tuple(sorted({scenario for held in holds.values() for scenario, _ in held}))
 
-    def holds_of_set(self, owner: str, kind: str, name: str) -> tuple[ScenarioHold, ...]:
-        check_owner(owner)
-        check_held(kind, name)
+    def holds_of_set_in(
+        self,
+        connection: Connection,
+        owner: str,
+        kind: str,
+        name: str,
+        *,
+        collections: Mapping[str, TaskCollection] | None = None,
+    ) -> list[tuple[str, str, str | None]]:
+        """The direct and collection-derived holds of ``name`` of ``kind`` in the caller's transaction.
+
+        Returns ``(scenario, split, via)`` entries sorted by scenario, split, direct hold first, and ``via``.
+        When ``kind`` is ``benchmark``, pass ``collections`` if the caller already read the owner's collections."""
         holds = self.database.holds_table
         # Each read finds its rows through the index data_scenario_hold_by_set (owner, kind, name).
         direct = select(holds.c.scenario, holds.c.split).where(
             holds.c.owner == owner, holds.c.kind == kind, holds.c.name == name
         )
-        with self.database.transaction(read_only=True) as connection:
-            found: list[tuple[str, str, str | None]] = [
-                (row.scenario, row.split, None) for row in connection.execute(direct)
-            ]
-            if kind == "benchmark":
-                # A scenario that holds a collection holds each benchmark of the collection.
-                rows = connection.execute(
-                    select(holds.c.scenario, holds.c.name, holds.c.split).where(
-                        holds.c.owner == owner, holds.c.kind == "collection"
-                    )
-                ).all()
-                collections = self.collections_of(connection, owner) if rows else {}
+        found: list[tuple[str, str, str | None]] = [
+            (row.scenario, row.split, None) for row in connection.execute(direct)
+        ]
+        if kind == "benchmark":
+            # A scenario that holds a collection holds each benchmark of the collection.
+            rows = connection.execute(
+                select(holds.c.scenario, holds.c.name, holds.c.split).where(
+                    holds.c.owner == owner, holds.c.kind == "collection"
+                )
+            ).all()
+            if rows:
+                known = self.collections_of(connection, owner) if collections is None else collections
                 held = {row.name for row in rows}
-                giving = {collection for collection in held if name in collection_benchmarks(collections, collection)}
+                giving = {collection for collection in held if name in collection_benchmarks(known, collection)}
                 found.extend((row.scenario, row.split, row.name) for row in rows if row.name in giving)
+        found.sort(key=lambda hold: (hold[0], hold[1], hold[2] is not None, hold[2] or ""))
+        return found
+
+    def holds_of_set(self, owner: str, kind: str, name: str) -> tuple[ScenarioHold, ...]:
+        check_owner(owner)
+        check_held(kind, name)
+        with self.database.transaction(read_only=True) as connection:
+            found = self.holds_of_set_in(connection, owner, kind, name)
             if not found:
                 return ()
             if kind == "collection":
@@ -397,5 +415,4 @@ class ItemSets(ScenarioHolds):
                 count = self.collection_count(connection, owner, benchmarks)
             else:
                 count = self.set_count(connection, owner, kind, name)
-        found.sort(key=lambda hold: (hold[0], hold[1], hold[2] is not None, hold[2] or ""))
         return tuple(ScenarioHold(scenario, kind, name, split, count, via) for scenario, split, via in found)

@@ -70,12 +70,13 @@ run:
     skills: codex/skills
     # How the agent reads the MCP servers of a Harbor task (environment.mcp_servers): the config key, and the
     # entry of a server of each transport.
-    # Codex reads no SSE server.
+    # Codex reads no SSE server. A run approves every call of these servers: with approval_policy="never",
+    # Codex refuses each call that it would ask a person about.
     mcp:
       target: primary
       key: mcp_servers
-      stdio: {command: "{command}", args: "{args}"}
-      streamable-http: {url: "{url}"}
+      stdio: {command: "{command}", args: "{args}", default_tools_approval_mode: approve}
+      streamable-http: {url: "{url}", default_tools_approval_mode: approve}
   # How a person's machine runs Codex on a snapshot: the person's own ~/.codex stays. register
   # installs the plugin reef from the local marketplace reef at the install root, and again for
   # each snapshot, because Codex reads a copy in its plugin cache; the plugin then loads in every

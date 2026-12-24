@@ -1,50 +1,31 @@
 # SPADE
 
 SPADE is self play for task generation: one policy writes Harbor tasks as the Environment Designer and learns in them
-as the Reasoning Agent. The task generator follows [SPADE](https://arxiv.org/abs/2608.19197) (self play in adaptive
+as the Reasoning Agent. The recipe follows [SPADE](https://arxiv.org/abs/2608.19197) (self play in adaptive
 synthetic executable environments); the reference code is [spade-rl/spade](https://github.com/spade-rl/spade). SPADE
-is beta ([issue #422](https://github.com/Human-Agent-Society/reef/issues/422); the pieces are in
-[#482](https://github.com/Human-Agent-Society/reef/issues/482) and
-[#498](https://github.com/Human-Agent-Society/reef/issues/498)).
+is beta ([issue #422](https://github.com/Human-Agent-Society/reef/issues/422)).
 
 - **You will:** train `Qwen/Qwen3-8B` on Tinker on shell tasks that the model writes for itself, one generation after
   the other.
 - **You need:**
   - a Reef checkout with the Tinker extra: `uv pip install -e '.[tinker]'`;
   - a Tinker account with access to `Qwen/Qwen3-8B`, and its key in `TINKER_API_KEY`;
-  - Docker on the host of Reef and on the training host, and the `harbor` command line on the training host.
-
-**Use the recipe directory, `recipe/`**: it runs as it is, and its script decides every round. The older form, the recipe
-classes with a [recipe file](#run-the-older-recipe-file), needs a training algorithm of your own.
+  - Docker on the host of Reef, for the rounds, the checks and the training rollouts.
 
 ## Run the example
 
-The recipe directory runs on the example's Tinker deployment, with two more keys. Copy
-[`serve.yaml`](examples/tinker/serve.yaml) to `my-serve.yaml`, remove its `generator` section, and add these keys to its
-`reef` section:
-
-```yaml
-reef:
-  # Reef keeps each uploaded recipe directory here (reef recipe run uploads it).
-  recipe-sources:
-    module: reef.plugins.recipe_host:DirectorySources
-    config:
-      path: ${REEF_SPADE_STATE_DIR}/recipe-sources
-  # Each round runs in a Docker container on this host and reaches Reef here.
-  recipe-api-url: http://host.docker.internal:8900
-```
-
-Docker Desktop gives the host this name, and Docker on Linux does not. There, the two flags below replace `reef.host`
-and `reef.recipe-api-url` ([Run the example](../../minimal/README.md#run-the-example) of `minimal` explains them).
-Other machines may then reach Reef, so the first lines make a random token, in a file that only you can read. With
-Docker Desktop, leave out the flags. Start Reef:
+Start Reef with [`serve.yaml`](examples/tinker/serve.yaml). The two flags are for Linux, where the containers of the
+rounds need an address of Reef ([Run the example](../../minimal/README.md#run-the-example) of `minimal` explains them).
+With them, other machines may reach Reef, so the first lines make a random token, in a file that only you can read. With
+Docker Desktop, leave out the flags:
 
 ```bash
 touch ~/.reef-token && chmod 600 ~/.reef-token
 [ -s ~/.reef-token ] || openssl rand -hex 32 > ~/.reef-token
 export REEF_TOKEN=$(cat ~/.reef-token)
 export TINKER_API_KEY=tml-your-key REEF_SPADE_STATE_DIR="$PWD/work/spade"
-reef serve -c my-serve.yaml --reef.host 0.0.0.0 --reef.recipe-api-url http://172.17.0.1:8900
+reef serve -c recipes/beta/spade/examples/tinker/serve.yaml \
+  --reef.host 0.0.0.0 --reef.recipe-api-url http://172.17.0.1:8900
 ```
 
 When `/healthz` answers, start the recipe on a new scenario in a second terminal:
@@ -98,9 +79,9 @@ inference:
       timeout-s: 1800
 ```
 
-Set the key's variable in the environment of `reef serve`, and `"model": "strong"` in the config of the run. Reef adds the
-address and the key to each call. The rounds of every scenario of the deployment can call the model. Use an https URL
-when the model is outside your own network: with http, the key and the prompts travel as clear text.
+Set the key's variable in the environment of `reef serve`, and `"model": "strong"` in the config of the run. Reef adds
+the address and the key to each call. The rounds of every scenario of the deployment can call the model. Use an https
+URL when the model is outside your own network: with http, the key and the prompts travel as clear text.
 
 ### What the regret compares
 
@@ -115,72 +96,34 @@ The regret measures the hint only when both sides are alike. The agents can be t
 - A training agent with other settings, or one that is not `terminus-2`, has no equal here. The regret then measures the
   difference of the agents too.
 
-The versions of the model differ, as with the recipe classes. The rewards without the hint come from the version that
-the job trains from, and the plays with it run on the version that serves after the last job of the generation. So the
-regret also holds what the training changed. With several jobs in a generation, or a version that Reef did not put in
-service, the two can be further apart. `artifacts` of each proposal in the report names both versions: the training start
-of the job, and the version that the plays ran on. Null means that Reef does not name the version.
-
-### Run the older recipe file
-
-This form runs the tasks through Reef's generator process, which needs the `harbor` command line on its host. The tasks
-root must be under a path that Docker shares with the host (on macOS, under the home directory). The form needs a
-`TinkerAlgorithm` with its `prepare_job` in `recipe.config.job_parameters.objective`
-([Write an algorithm](../../../docs/developer-guide/write-an-algorithm.rst)). `recipe.yaml` names the placeholder
-`my_methods.tinker:MyAlgorithm`; replace it.
-
-```bash
-export TINKER_API_KEY=tml-your-key REEF_TOKEN=reef-local REEF_SPADE_STATE_DIR="$PWD/work/spade"
-reef serve -c recipes/beta/spade/examples/tinker/serve.yaml
-reef scenario mount spade recipes/beta/spade/examples/tinker/recipe.yaml
-```
-
-The mount creates the scenario with the recipe file `recipe.yaml`. Round 0 starts when the training
-pipeline first asks for job data.
-
-Each generation's report is the state document `report/<n>` of the scenario's task store `generated-tasks`. To read
-the report of generation 0:
-
-```bash
-sqlite3 "$REEF_SPADE_STATE_DIR/agent-record/$(printf spade | shasum -a 256 | cut -d' ' -f1).sqlite3" \
-  "select document from task_state_document where store_name = 'generated-tasks' and document_key = 'report/00000'"
-```
-
-To rebuild one task from selected records, call `SpadeTaskGenerator.generate` with a
-[`TaskGenerationRequest`](../../../reef/samples/generator/inputs.py) that holds the records and the local files the
-Designer may read, then `validate`.
+The versions of the model differ. The rewards without the hint come from the version that the job trains from, and the
+plays with it run on the version that serves after the last job of the generation. So the regret also holds what the
+training changed. With several jobs in a generation, or a version that Reef did not put in service, the two can be
+further apart. `artifacts` of each proposal in the report names both versions: the training start of the job, and the
+version that the plays ran on. Null means that Reef does not name the version.
 
 ## What it trains
 
-The recipe reads no report: the tasks and their rewards come from the rounds.
+The served model's weights, on tasks that the served model writes. Each job trains the built-in `group_mean_baseline`
+objective: the advantage of a rollout is its reward minus the mean reward of its task. The rewards come from the tasks'
+verifiers, and the recipe reads no report.
 
-The served model's weights, on tasks that the served model writes. The two forms train on the same rollouts: those of
-the training job, with the rewards of the task's verifier.
-
-With the recipe file, each round of the generated-task method is one SPADE generation:
-
-1. The Designer writes `count` tasks through the
-   [generator](../../../docs/reference/configuration.rst#the-generator-section), and Harbor's oracle and nop agents check
-   each one.
-2. Reef trains the policy on the rollouts of the train tasks, with their verifier rewards, and the algorithm
-   that the recipe file names (`recipe.config.job_parameters.objective`).
-3. The generator plays each task with its hint and reports each proposal's regret against the Designer's call. The
-   regret is the hint reward minus the plain reward (0 for a refused proposal).
-4. The next generation's prompt lists the tasks of the last generation by regret: the frontier, the mastered and the
-   out of reach.
-
-[`generator.py`](generator.py) and [`generation.py`](generation.py) give the details.
+Nothing trains on the Designer's calls. What the agent did on the tasks of one generation goes into the prompts of the
+next: which tasks were at the frontier, which it mastered and which were out of reach.
+[How a generation goes](#how-a-generation-goes) gives the steps.
 
 ## When to use it
 
 Self play on tasks that the policy writes for itself from a description, with no tasks of your own.
 
-To rebuild tasks from recorded coding sessions, use [AutoEnvScaling](../autoenvscaling/README.md). To build tasks from
-the failures of live traffic, use [continual environments](../continual_envs/README.md).
+To train on tasks that you have, such as TMax, and vary them, use [AutoEnvScaling](../autoenvscaling/README.md). To
+build tasks from the failures of live traffic, use [continual environments](../continual_envs/README.md).
 
 ## Configuration
 
-Recipe directory (`recipe/recipe.yml`, `config`; `--config` of `reef recipe run` merges into it):
+### Recipe config
+
+The keys of `config` in [`recipe.yml`](recipe/recipe.yml), into which `reef recipe run --config` merges:
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
@@ -206,48 +149,28 @@ Recipe directory (`recipe/recipe.yml`, `config`; `--config` of `reef recipe run`
 
 When a required key is empty, the run ends in its first round, and its `reason` names the key.
 
-The recipe file: see [generated tasks](../../../docs/user-guide/recipes/generated-tasks.rst) and the
-[settings reference](../../../docs/reference/configuration-settings.rst#recipe).
+### Deployment file
 
-Recipe file (`recipe.yaml`,
-[mounted on a scenario](../../../docs/user-guide/recipes/recipe-file.rst#mount-a-recipe-on-a-scenario)), the
-generator's keys in `recipe.samples.generator.config`:
-
-| Key | Type | Default | Meaning |
-|---|---|---|---|
-| `generator_url` | string | required | The generator of the deployment's `generator` section, `http://127.0.0.1:8910` at its default host and port |
-| `count` | integer | 8 | The Designer's proposals in each generation |
-| `skills` | list of strings | none | The skills that the proposals cycle through |
-| `difficulty` | string | `medium` | The difficulty that the Designer aims for: `easy`, `medium` or `hard` |
-| `turn_limit` | integer | 12 | The turn limit that the Designer writes for |
-| `grounding_path` | string | none | A text file added to the Designer's prompt |
-| `hint_plays` | integer | 2 | The rollouts of each task with its hint; 0 turns the hint arm off |
-| `designer_report` | boolean | `true` | Report each proposal's regret against the Designer's call |
-| `served_model` | string | the scenario's model | A model that Reef serves for the scenario, which the Designer and the hint plays ask for |
-
-The recipe file also sets:
-
-- the rounds: `rounds`, `jobs-per-round` and `description`;
-- the split: `eval-fraction` and `split-seed`. Keep both fixed for the life of a scenario;
-- the rollouts, in `recipe.config.job_parameters.rollout`.
-
-Deployment file (`serve.yaml`, [the deployment file](../../../docs/reference/configuration.rst)):
+The example is [`serve.yaml`](examples/tinker/serve.yaml). The keys that matter for this recipe:
 
 - `reef.recipe-sources` and `reef.recipe-api-url`: the two keys that run recipe directories.
-- `inference.models`: with the recipe directory, a Designer outside Reef.
-- `generator.designer-url` and `generator.designer-model`: with the recipe file, send the Designer to another model.
+- `inference.models`: a Designer outside Reef.
+- `sandbox.tasks.provider`: where the rounds, the checks and the plays with the hint run, `docker` by default.
+- `training.options`: Tinker's options, such as `batch-size`, the rollouts of one optimizer step.
+
+See [the deployment file](../../../docs/reference/configuration.rst) and the
+[settings reference](../../../docs/reference/configuration-settings.rst) for every key.
 
 ## Results
 
-No measured results. The tests check both forms against stand-ins, not learning.
+No measured results. The tests check the rounds against stand-ins, not learning.
 
 ## Limits
 
-- Nothing trains on the Designer's regret yet. The recipe directory keeps the scores in its reports. Reef makes no
+- Nothing trains on the Designer's regret yet. The recipe keeps the scores in its reports. Reef makes no
   record of the calls that a round makes to the served model, so no job can train on them.
 - The Designer makes one model call per task. It does not read files with tools or revise a task after a failed check.
-- The recipe directory writes tasks from a description only. When the recipe class rebuilds a task from records, the
-  oracle check does not show that the task is faithful to the original.
+- The recipe writes tasks from a description only, not from recorded sessions.
 
 ## Files
 
@@ -261,13 +184,9 @@ spade/
     src/experience.py    the regret, the bands and the experience section of the prompt
     src/model.py         the calls to the Designer
     src/prompts/         the task contract
-  __init__.py            exports SpadeTaskGenerator and the generation records
-  generator.py           SpadeTaskGenerator: the Designer's generations, the hint plays and the regret reports
-  generation.py          the experience section of the prompt, and the records of one generation
   examples/tinker/
-    serve.yaml           a Tinker deployment with the generator
-    recipe.yaml          the recipe file of generated tasks, which the scenario mounts
-    config.json          the config of the recipe directory with the same settings
+    serve.yaml           the deployment on Tinker
+    config.json          the config of the run
 ```
 
 The tests are in [`tests/recipes/spade/`](../../../tests/recipes/spade/).

@@ -26,9 +26,26 @@ def _load_sglang_engine_module(monkeypatch: pytest.MonkeyPatch):
     requests = types.ModuleType("requests")
     requests.get = lambda *_args, **_kwargs: None  # type: ignore[attr-defined]
     requests.post = lambda *_args, **_kwargs: None  # type: ignore[attr-defined]
+    requests.delete = lambda *_args, **_kwargs: None  # type: ignore[attr-defined]
+    requests.ConnectionError = type("ConnectionError", (Exception,), {})  # type: ignore[attr-defined]
     requests.exceptions = types.SimpleNamespace(  # type: ignore[attr-defined]
         HTTPError=type("HTTPError", (Exception,), {}),
     )
+
+    class Session:
+        def get(self, *args, **kwargs):
+            return requests.get(*args, **kwargs)  # type: ignore[attr-defined]
+
+        def post(self, *args, **kwargs):
+            return requests.post(*args, **kwargs)  # type: ignore[attr-defined]
+
+        def delete(self, *args, **kwargs):
+            return requests.delete(*args, **kwargs)  # type: ignore[attr-defined]
+
+        def close(self) -> None:
+            return None
+
+    requests.Session = Session  # type: ignore[attr-defined]
     urllib3 = types.ModuleType("urllib3")
     urllib3.__path__ = []  # type: ignore[attr-defined]
     urllib3_exceptions = types.ModuleType("urllib3.exceptions")
@@ -125,6 +142,7 @@ def test_get_runtime_load_id_uses_model_info(monkeypatch: pytest.MonkeyPatch) ->
 
     monkeypatch.setattr(module.requests, "get", get)
     engine = object.__new__(module.ReefSGLangEngine)
+    engine.http_session = module.requests.Session()
     engine.server_host = "127.0.0.1"
     engine.server_port = 30000
     engine.config = SGLangSettings("model", 1, 1, 1)

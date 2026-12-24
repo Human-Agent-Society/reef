@@ -44,6 +44,7 @@ import statistics
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from abc import ABC, abstractmethod
@@ -455,7 +456,7 @@ class WeekRecords:
 
 
 class TrainingStepCount(ABC):
-    """Where the pacer reads how many training steps the scenario has committed."""
+    """Where the pacer reads how many training steps the scenario has made whose versions served."""
 
     @abstractmethod
     def training_steps(self) -> int | None:
@@ -463,35 +464,48 @@ class TrainingStepCount(ABC):
 
 
 class ScenarioStatus(TrainingStepCount):
-    """The scenario's step on the Reef server status.
+    """The trained versions of the scenario that served, on the Reef server.
 
-    The run activates nothing and sets no training start, so each commit of the scenario is a training step.
+    Each job of the recipe is one training step and makes one version. The version serves once the recipe's next
+    round proposed it, so the count grows then and not when the job ends.
     """
 
     def __init__(self, service_url: str, scenario: str, token: str) -> None:
-        self.url = f"{service_url}/reef/status"
-        self.scenario = scenario
+        self.url = f"{service_url}/reef/scenarios/{urllib.parse.quote(scenario, safe='')}"
         self.token = token
 
+    def read(self, path: str) -> dict:
+        """The JSON answer of ``path`` of the scenario."""
+        request = urllib.request.Request(f"{self.url}/{path}", headers={"Authorization": f"Bearer {self.token}"})
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return json.loads(response.read())
+
+    def served_steps(self) -> int | None:
+        """The count, or ``None`` while the engines do not answer with the active version. The errors of ``urllib``
+        when the service does not answer."""
+        artifacts = self.read("artifacts")["artifacts"]
+        status = self.read("inference/status")
+        active = [row["artifact_id"] for row in artifacts if row["active"]]
+        if status["state"] != "ready" or status["artifact_id"] not in active:
+            return None
+        return sum(1 for row in artifacts if row["operation"] == "training" and row["activated"])
+
     def training_steps(self) -> int | None:
-        request = urllib.request.Request(self.url, headers={"Authorization": f"Bearer {self.token}"})
         try:
-            with urllib.request.urlopen(request, timeout=30) as response:
-                payload = json.loads(response.read())
+            return self.served_steps()
         except (urllib.error.URLError, TimeoutError, ValueError):
             return None
-        scenario = payload["scenarios"].get(self.scenario)
-        return 0 if scenario is None else int(scenario["commit_number"])
 
 
 class TrainingPacer:
     """Hold the game until the trainer has consumed the turns reported so far.
 
     The reported turns fill batches of ``batch_size``; each full batch must
-    have produced one training step. ``wait`` blocks until the scenario
-    has that many steps beyond the count at rollout start, or the timeout
-    passes, in which case the shortfall is forgiven so later weeks do not
-    wait for a batch the recipe declined.
+    have produced one training step, whose version serves. ``wait`` blocks
+    until the scenario has that many steps beyond the count at rollout start,
+    or the timeout passes, in which case the shortfall is forgiven so later
+    weeks do not wait for a batch the recipe declined or whose job failed.
+    The first ``wait`` also waits until the engines answer.
     """
 
     def __init__(self, batch_size: int, timeout_s: float, steps: TrainingStepCount, logger: logging.Logger) -> None:
@@ -510,17 +524,25 @@ class TrainingPacer:
         """Block until the trainer caught up; return the seconds spent waiting."""
         started = time.time()
         with self.lock:
-            if self.base is None:
-                self.base = self.steps.training_steps() or 0
+            while self.base is None:
+                self.base = self.steps.training_steps()
+                if self.base is None:
+                    if time.time() - started >= self.timeout_s:
+                        self.base = 0
+                    else:
+                        time.sleep(PACE_POLL_S)
             expected = self.expected_steps(posted_turns)
+            observed = 0
             while True:
-                observed = (self.steps.training_steps() or 0) - self.base
+                count = self.steps.training_steps()
+                if count is not None:
+                    observed = count - self.base
                 if observed >= expected:
                     break
                 if time.time() - started >= self.timeout_s:
                     self.forgiven += expected - observed
                     self.logger.warning(
-                        "week %d: trainer committed %d of %d expected steps after %.0fs; going on",
+                        "week %d: %d of %d expected training steps serve after %.0fs; going on",
                         week,
                         observed,
                         expected,

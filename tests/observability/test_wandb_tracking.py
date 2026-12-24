@@ -25,6 +25,8 @@ class _StubRun:
         self.summary: dict[str, object] = {}
         self.artifacts: list[object] = []
         self.finished = False
+        # The order of artifact logging and finishing, which a test of close reads.
+        self.calls: list[str] = []
         # An offline run has no page yet; an online run gives its page.
         self.url: str | None = None
 
@@ -37,9 +39,11 @@ class _StubRun:
         self.logged.append((dict(metrics), step))
 
     def log_artifact(self, artifact) -> None:
+        self.calls.append("log_artifact")
         self.artifacts.append(artifact)
 
     def finish(self) -> None:
+        self.calls.append("finish")
         self.finished = True
 
 
@@ -156,7 +160,9 @@ def test_upload_checkpoints_reads_the_committed_snapshot_from_the_artifact_store
     assert quiet.runs[0].artifacts == []
 
     client = _StubClient()
-    _tracker(client, upload_checkpoints=True).record(event)
+    tracker = _tracker(client, upload_checkpoints=True)
+    tracker.record(event)
+    tracker.close()
     (uploaded,) = client.runs[0].artifacts
     assert uploaded.name.startswith("reef-checkpoint-")
     assert uploaded.files == {"weights.txt": "w1"}
@@ -737,3 +743,59 @@ def test_a_namespace_write_that_waits_beside_a_train_from_never_reopens_the_fini
     first, second = client.runs
     assert first.finished and [row["operations/records/unread_count"] for row, _ in first.logged] == [1]
     assert not second.finished and second.logged == []
+
+
+@pytest.mark.unit
+def test_checkpoint_upload_runs_outside_run_lock_drains_on_close_and_prunes_locks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import gc
+    import threading
+
+    backend = InMemoryRepositoryBackend("math", directory=tmp_path / "store")
+    files = tmp_path / "checkpoint"
+    files.mkdir()
+    (files / "weights.txt").write_text("w1")
+    committed = backend.register(Artifact.local(files), metadata={})
+    artifact = Artifact(committed, backend)
+
+    entered = threading.Event()
+    release = threading.Event()
+    real_materialize = artifact.materialize
+
+    def blocked_materialize():
+        entered.set()
+        assert release.wait(timeout=5.0)
+        return real_materialize()
+
+    monkeypatch.setattr(artifact, "materialize", blocked_materialize)
+    client = _StubClient()
+    tracker = _tracker(client, upload_checkpoints=True)
+    event1 = dataclasses.replace(_event(commit_number=1), checkpoint=artifact)
+    event2 = dataclasses.replace(_event(commit_number=2), checkpoint=None)
+
+    tracker.record(event1)
+    assert entered.wait(timeout=5.0)
+    # Logging another step on the same run must not block while checkpoint materialization is paused.
+    tracker.record(event2)
+    assert len(client.runs[0].logged) == 2
+    assert client.runs[0].artifacts == []
+
+    closer = threading.Thread(target=tracker.close)
+    closer.start()
+    closer.join(timeout=0.1)
+    assert closer.is_alive()
+    assert not client.runs[0].finished
+    release.set()
+    closer.join(timeout=5.0)
+    assert not closer.is_alive()
+    assert client.runs[0].finished
+    assert len(client.runs[0].artifacts) == 1
+    # close drains the upload before it finishes the run, whenever the closer thread runs.
+    assert client.runs[0].calls == ["log_artifact", "finish"]
+
+    # Idle run and scenario locks are reclaimed once unreferenced.
+    lock_ref = tracker._run_lock("ephemeral-run")
+    del lock_ref
+    gc.collect()
+    assert "ephemeral-run" not in tracker._run_locks

@@ -69,51 +69,16 @@ const navigationSources: ReadonlyArray<{ title: string; files: ReadonlyArray<str
     ],
   },
   {
-    title: "Guides",
-    files: [
-      "user-guide/use-reef.rst",
-      "user-guide/connect-an-agent.rst",
-      "user-guide/evolve-your-model.rst",
-      "user-guide/evolve-your-harness.rst",
-    ],
-  },
-  {
-    title: "Python API",
-    files: [
-      "reference/recipe-script-api.rst",
-      "reference/python-protocols.rst",
-      "developer-guide/write-a-recipe.rst",
-      "developer-guide/write-an-algorithm.rst",
-      "user-guide/recipes/recipe-classes.rst",
-    ],
-  },
-  {
-    title: "Deployment",
-    files: [
-      "user-guide/production.rst",
-      "user-guide/operate.rst",
-      "concepts/state-model.rst",
-      "developer-guide/production-interfaces.rst",
-      "reference/cli.rst",
-      "reference/configuration.rst",
-      "reference/configuration-inference.rst",
-      "reference/configuration-training.rst",
-      "reference/configuration-harness.rst",
-      "reference/configuration-routing.rst",
-      "reference/configuration-observability.rst",
-      "reference/configuration-settings.rst",
-    ],
-  },
-  {
-    // Recipes: what a scenario mounts, the recipes, and the built-in algorithms that a recipe file names.
+    // Recipes: the definition of a recipe first, then how to write one, then the recipes and algorithms that exist.
     title: "Recipes",
     files: [
-      "user-guide/recipes.rst",
       "user-guide/recipes/recipe-directory.rst",
-      "user-guide/recipes/recipe-file.rst",
-      // Methods of Reef's own classes
-      "user-guide/recipes/sft.rst",
-      "user-guide/recipes/generated-tasks.rst",
+      "user-guide/recipes/recipe-manifest.rst",
+      "user-guide/recipes/recipe-scripts.rst",
+      "user-guide/recipes/recipe-data.rst",
+      "developer-guide/write-a-recipe.rst",
+      "reference/recipe-script-api.rst",
+      "user-guide/recipes.rst",
       // Recipes with control of their own
       "../recipes/tttd/README.md",
       "../recipes/openclawrl/README.md",
@@ -135,6 +100,39 @@ const navigationSources: ReadonlyArray<{ title: string; files: ReadonlyArray<str
       "../recipes/beta/autoenvscaling/README.md",
       "../recipes/beta/continual_envs/README.md",
       "../recipes/beta/spade/README.md",
+    ],
+  },
+  {
+    title: "Guides",
+    files: [
+      "user-guide/use-reef.rst",
+      "user-guide/connect-an-agent.rst",
+      "user-guide/evolve-your-model.rst",
+      "user-guide/evolve-your-harness.rst",
+    ],
+  },
+  {
+    title: "Python API",
+    files: [
+      "reference/python-protocols.rst",
+      "developer-guide/write-an-algorithm.rst",
+    ],
+  },
+  {
+    title: "Deployment",
+    files: [
+      "user-guide/production.rst",
+      "user-guide/operate.rst",
+      "concepts/state-model.rst",
+      "developer-guide/production-interfaces.rst",
+      "reference/cli.rst",
+      "reference/configuration.rst",
+      "reference/configuration-inference.rst",
+      "reference/configuration-training.rst",
+      "reference/configuration-harness.rst",
+      "reference/configuration-routing.rst",
+      "reference/configuration-observability.rst",
+      "reference/configuration-settings.rst",
     ],
   },
   {
@@ -638,17 +636,21 @@ const docDescriptions: Partial<Record<string, string>> = {
   "user-guide/use-reef":
     "One workload through the whole loop: call, report, train, serve.",
   "reference/python-protocols":
-    "Find the reef.protocol types for feedback, samples, jobs and evaluation.",
+    "The Python types that a training algorithm reads: a job and its samples.",
   "developer-guide/write-a-recipe":
     "Write a recipe directory that trains on passing runs, test it, and run it on a scenario.",
   "developer-guide/write-an-algorithm":
     "Use JobData to assign an advantage to each trajectory and test the loss without a GPU.",
-  "user-guide/recipes/recipe-classes":
-    "Look up the inputs and return values of each recipe method.",
   "reference/recipe-script-api":
     "Every method of reef_client.recipe: its parameters, its result, its errors and an example.",
   "user-guide/recipes/recipe-directory":
-    "The format of a recipe: its files, every key of recipe.yml, and what a script finds in its container.",
+    "A recipe is a directory: an image, a script and a set of permissions. What each file does and how a round runs.",
+  "user-guide/recipes/recipe-manifest":
+    "Every key of recipe.yml: scripts, resources, config, permissions and the schema of reports.",
+  "user-guide/recipes/recipe-scripts":
+    "The image, the src and tests scripts, and what a script finds in its container.",
+  "user-guide/recipes/recipe-data":
+    "Train on served calls, imported records, uploaded trajectories or tasks.",
   "user-guide/recipes":
     "Choose a recipe for your workload, feedback and compute budget.",
   "user-guide/evolve-your-harness":

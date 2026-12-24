@@ -28,6 +28,8 @@ from reef.artifact.artifact import (
     ArtifactSourceError,
     SnapshotNotRestorableError,
 )
+from reef.control.api.request_handling import RequestHandling
+from reef.control.api.routes.scenarios import register_recipe_source_routes
 from reef.control.data_access import DataStoreUnavailableError
 from reef.core.errors import (
     CommitPendingError,
@@ -56,7 +58,7 @@ from reef.evaluation.service.artifact_endpoint import refusal_limit
 from reef.inference.api.routed_inference import InferenceRetryTimeoutError
 from reef.protocol.base import ERROR_CODE_PATTERN, MessageError, ReefError
 from reef.storage.data.items import ItemConflictError, ItemNotFoundError
-from reef.storage.data.sets import SetNotFoundError
+from reef.storage.data.sets import SetInUseError, SetNotFoundError, SetRevisionConflictError
 from reef.storage.data.task_collections import CollectionNotFoundError
 from reef.storage.data.tasks import TaskConflictError, TaskFilesNotFoundError
 from reef.storage.scenario.evaluations import EvaluationStartConflictError, EvaluationStateConflictError
@@ -75,6 +77,8 @@ from reef.storage.scenario.records import RecordConflictError
         (ScenarioNotFoundError("no such scenario"), 404),
         (ItemNotFoundError("no such item"), 404),
         (SetNotFoundError("no such set"), 404),
+        (SetInUseError("set is in use"), 409),
+        (SetRevisionConflictError("stale revision"), 412),
         (CollectionNotFoundError("no such collection"), 404),
         (TaskFilesNotFoundError("no task files"), 404),
         (ItemConflictError("item id already used"), 409),
@@ -135,6 +139,8 @@ def error_body(answer: web.Response) -> dict:
         (ArtifactSourceError("source unreachable"), "artifact_source_unavailable", True),
         (CommitPendingError("a training result waits for its commit"), "commit_pending", True),
         (InferenceUnavailableError("no inference"), "inference_unavailable", False),
+        (SetInUseError("set is in use"), "set_in_use", False),
+        (SetRevisionConflictError("stale revision"), "precondition_failed", False),
         (RequestStatusError("slow down", code="busy", status=429), "busy", True),
         (RequestStatusError("refused", code="refused", status=400), "refused", False),
         (UpstreamStatusError("refused", status=400), "upstream_error", False),
@@ -551,3 +557,56 @@ def test_a_queue_route_refusal_is_the_json_error_body() -> None:
         "details": {},
     }
     assert error_body(problem(503, "unavailable", "queue storage is unavailable"))["error"]["retryable"] is True
+
+
+@pytest.mark.integration
+def test_control_route_domain_errors_return_json_envelopes(tmp_path) -> None:
+    """One control route per converted status returns the JSON error envelope with its code."""
+    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+
+    async def assert_envelope(response, status: int, code: str) -> None:
+        assert response.status == status
+        answer = web.Response(
+            status=response.status,
+            text=await response.text(),
+            content_type=response.content_type,
+            headers={name: response.headers[name] for name in ("X-Request-ID", "Cache-Control")},
+        )
+        error = error_body(answer)["error"]
+        assert (error["code"], error["retryable"]) == (code, False)
+
+    async def check(client: TestClient) -> None:
+        credential = {"Authorization": f"Bearer {TOKEN}"}
+        created = await client.post("/reef/scenarios", headers=credential, json={"name": "math"})
+        assert created.status == 201, await created.text()
+        await assert_envelope(
+            await client.post("/reef/scenarios/math/artifacts", headers=credential, json={"uri": "file:///x"}),
+            400,
+            "invalid_request",
+        )
+        await assert_envelope(
+            await client.get("/reef/scenarios/math/evaluations/missing", headers=credential),
+            404,
+            "not_found",
+        )
+        await assert_envelope(
+            await client.post("/reef/scenarios", headers=credential, json={"name": "math", "model": "provider/large"}),
+            409,
+            "conflict",
+        )
+        await assert_envelope(
+            await client.get(f"/reef/recipe-sources/{'a' * 64}", headers=credential),
+            501,
+            "not_implemented",
+        )
+        # Without auth middleware setting SERVICE_CREDENTIAL, holds_service_token returns False and raises 403.
+        no_service_app = web.Application(middlewares=[translate_errors])
+        register_recipe_source_routes(no_service_app, request_handling=RequestHandling(dispatcher))
+        async with TestClient(TestServer(no_service_app)) as no_service_client:
+            await assert_envelope(
+                await no_service_client.get(f"/reef/recipe-sources/{'a' * 64}"),
+                403,
+                "forbidden",
+            )
+
+    served(dispatcher, check)

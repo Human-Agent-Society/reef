@@ -1,54 +1,24 @@
 """The round script of the AutoEnvScaling recipe directory, run as Reef runs it: the checks of the seeds, the jobs that
-train them, and the seeds outside the band, as the recipe classes have them."""
+train them, and the seeds outside the band."""
 
 from __future__ import annotations
 
 import json
 import shutil
-import tempfile
 import time
 from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
 import pytest
-import yaml
-from tests.control.recipe.support import finished_job
-from tests.control.recipe.support import rounds as pipeline_of
-from tests.control.recipe.support import submit_job
 from tests.recipes.autoenvscaling.rounds import RECIPE, SEEDS, Rounds, ScoringLab
-from tests.recipes.autoenvscaling.support import parents, report, state
 from tests.support.script_stops import Stop
-from tests.support.task_service_stubs import DOCUMENT, StandInGenerator
+from tests.support.task_service_stubs import DOCUMENT
 
-from recipes.beta.autoenvscaling import (
-    AutoEnvScalingGenerator,
-    CandidateChecks,
-    ContaminationCheck,
-    DesignedTask,
-    SeedVariantDesigner,
-    SessionSource,
-)
-from recipes.beta.autoenvscaling.checks import PassRateBand
-from recipes.beta.autoenvscaling.generator import (
-    DEFAULT_AGENT_TIMEOUT_SECONDS,
-    DEFAULT_CALIBRATION_MARGIN,
-    DEFAULT_CALIBRATION_MAX_ROLLOUTS,
-    DEFAULT_CALIBRATION_MIN_STD,
-    DEFAULT_CALIBRATION_ROLLOUTS,
-    DEFAULT_MAX_CHECKS,
-    DEFAULT_MAX_MODEL_CALLS,
-    seed_tasks,
-)
 from recipes.beta.autoenvscaling.recipe.src import limits
 from reef.control.recipe.rounds.models import MAX_STATE_VALUE_BYTES
-from reef.core.recipe_rounds.manifest import read_recipe_manifest
-from reef.core.tasks.harbor import HarborTask, read_harbor_task, write_harbor_task
-from reef.protocol.samples.generator import OracleResult
-from reef.train.slime_backend.objectives import BUILTIN_ALGORITHMS as SLIME_ALGORITHMS
-from reef.train.tinker_backend.objectives import BUILTIN_ALGORITHMS as TINKER_ALGORITHMS
+from reef.core.tasks.harbor import HarborTask
 
-EXAMPLE = RECIPE.parent / "examples" / "tmax_seeds"
 #: Batches and jobs of two seeds.
 SMALL = {"count": 2, "job_tasks": 2, "min_job_tasks": 2}
 REFERENCE = (
@@ -108,49 +78,21 @@ def with_references(tmp_path: Path) -> Path:
     return recipe
 
 
-# --------------------------------------------------------------------------------------------------------- parity
-
-
-class NoVariants(SeedVariantDesigner):
-    """Fails when the generator asks for a task: the runs of these tests have seeds alone."""
-
-    def design(self, source: SessionSource, work_dir: Path, checks: CandidateChecks, *, tags, stop) -> DesignedTask:
-        raise AssertionError("a session was rebuilt")
-
-    def vary(
-        self, source: SessionSource, work_dir: Path, checks: CandidateChecks, *, tags, stop, variant
-    ) -> DesignedTask:
-        raise AssertionError("a parent was varied")
-
-    def vary_seed(self, work_dir: Path, checks: CandidateChecks, *, tags, stop, variant) -> DesignedTask:
-        raise AssertionError("a seed was varied")
-
-
-class SeedScores(StandInGenerator):
-    """The generator service of the recipe classes: its oracle and nop check gives the ``scores`` of a ``ScoringLab``,
-    as Harbor's check does. ``seeds`` maps the name of each checked task to its seed."""
-
-    def __init__(self, root: Path, scores: dict[tuple[str, str], float | None]) -> None:
-        super().__init__(root)
-        self.scores = scores
-        self.seeds: dict[str, str] = {}
-
-    async def check(self, task_path: Path) -> OracleResult:
-        task = read_harbor_task(task_path)
-        name = self.seeds[task.name] = str(task.metadata["seed_task"])
-        oracle = self.scores.get(("oracle", name), 0.0)
-        if oracle is None or oracle < 1:
-            return OracleResult(False, f"the reference solution scored {oracle}, not 1", oracle)
-        nop = self.scores.get(("nop", name), 0.0)
-        if nop is None or nop >= 1:
-            return OracleResult(False, f"doing nothing scored {nop}, not below 1", oracle, nop)
-        return OracleResult(True, "", oracle, nop)
+#: The jobs of the next test. Each seed that passed trains once in the order of the names, then those of the pool again.
+JOBS = [
+    ["a-plain", "b-solved"],
+    ["f-hard", "g-flat"],
+    ["h-easy", "i-odd"],
+    ["j-mid", "k-last"],
+    ["a-plain", "j-mid"],
+    ["k-last", "a-plain"],
+    ["j-mid", "k-last"],
+    ["a-plain", "j-mid"],
+]
 
 
 @pytest.mark.integration
-def test_the_seeds_that_pass_train_in_the_jobs_of_the_recipe_classes(
-    start: Callable[..., Rounds], tmp_path: Path
-) -> None:
+def test_the_seeds_that_pass_train_until_a_review_retires_them(start: Callable[..., Rounds], tmp_path: Path) -> None:
     # Upload order is not name order. "copy" repeats a reference task, and "solved" comes with a solution.
     names = [
         "b-solved",
@@ -198,40 +140,6 @@ def test_the_seeds_that_pass_train_in_the_jobs_of_the_recipe_classes(
     job_count, capacity, count = 8, 6, len(seeds)
     review = {"review_interval": 2, "review_window": 2, "review_min_reward_std": 0.1}
 
-    # The recipe classes: a generation of all seeds, its checks, and jobs of two tasks.
-    classes = tmp_path / "classes"
-    for item in seeds:
-        write_harbor_task(item, classes / "seeds")
-    service = SeedScores(classes / "tasks", scores)
-    generator = AutoEnvScalingGenerator(
-        scenario="autoenvscaling",
-        generator_client=service,
-        designer=NoVariants(),
-        sources=(),
-        state=state(classes),
-        temporary=tempfile.TemporaryDirectory(dir=tmp_path),
-        count=count,
-        band=PassRateBand(0.25, 0.75),
-        task_checks=(ContaminationCheck({"bench/log-totals": REFERENCE}, n=13, tasks_path="references"),),
-        is_adaptive=True,
-        seeds=seed_tasks(classes / "seeds"),
-    )
-    pool = {"pool_capacity": capacity, **review, "review_band_low": 0.25, "review_band_high": 0.75}
-    stages, _ = pipeline_of(
-        classes, generator, service, rounds=2, job_samples=2, buffer_size=2, jobs_per_round=0, **pool  # type: ignore[arg-type]
-    )
-    old_jobs: list[list[str]] = []
-    counts: dict[str, int] = {}
-    for number in range(job_count):
-        for _ in range(4):
-            stages.ready(2)
-        taken = submit_job(stages)
-        job = [service.seeds[name] for name in taken]
-        old_jobs.append(job)
-        found = of_job(job, counts)
-        stages.job_ended(finished_job(f"job-{number}", {name: found[service.seeds[name]] for name in taken}))
-    stages.ready(2)
-
     rounds = start(
         seeds,
         ScoringLab(scores),
@@ -242,41 +150,29 @@ def test_the_seeds_that_pass_train_in_the_jobs_of_the_recipe_classes(
         pool_capacity=capacity,
         **review,
     )
-    # The batch ends before the first job does, as the generation of the classes did.
+    # The batch ends before the first job does.
     drain(
         rounds,
         lambda: has_job(rounds) and rounds.progress()["cursor"][0] == "k-last" and not rounds.progress()["batch"],
     )
-    new_jobs: list[list[str]] = []
-    counts = {}
+    jobs: list[list[str]] = []
+    counts: dict[str, int] = {}
     for _ in range(job_count):
         rounds.settle()
         job = rounds.job() or []
         assert sorted(rounds.component.tasks[-1]) == sorted(job), rounds.progress()
-        new_jobs.append(job)
+        jobs.append(job)
         rounds.end_job(of_job(job, counts))
         rounds.step()
-    assert new_jobs == old_jobs
-    assert len({tuple(job) for job in new_jobs}) >= 3
+    assert jobs == JOBS
     assert rounds.progress()["pool"]["reviews"] == 4 and len(rounds.progress()["pool"]["tasks"]) < 8, "none retired"
 
-    # The seeds that did not pass, and the parents, with their pass rates, are the same.
-    old_parents = [
-        (parent["seed_task"], parent["direction"], parent["pass_rate"], parent["rollouts"])
-        for parent in parents(classes)
-    ]
-    new_parents = [
+    # The seeds outside the band in their first job are the parents, with their pass rates.
+    parents = [
         (parent["task"], parent["direction"], parent["pass_rate"], parent["rollouts"])
         for parent in rounds.progress()["parents"]
     ]
-    assert sorted(new_parents) == sorted(old_parents)
-    assert {name for name, *_ in new_parents} == {"f-hard", "h-easy"}
-    stages_of = {
-        proposal["seed_task"]: proposal["stage"]
-        for number in range(2)
-        for proposal in report(classes, number)["proposals"]
-    }
-    assert {name for name, stage in stages_of.items() if stage == "check"} == {"c-copy", "d-free", "e-broken"}
+    assert sorted(parents) == [("f-hard", "simpler", 0.125, 2), ("h-easy", "harder", 1.0, 2)]
     results = {"contaminated": 1, "refused": 2, "inside": 4, "below": 1, "above": 2, "no_reward": 1}
     assert rounds.progress()["results"] == results
     # A seed that the oracle does not solve needs no second sandbox.
@@ -615,53 +511,3 @@ def test_the_largest_state_of_a_config_is_within_the_bound_of_the_script(
     assert len(json.dumps(slot)) <= limits.VARIANT_BYTES
     bound = limits.most_state_bytes(active_tasks=len(names), count=100, rewards=14, variants=50)
     assert len(json.dumps(progress)) <= bound <= limits.STATE_BYTES < MAX_STATE_VALUE_BYTES
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("name", "recipe_file", "rollouts"),
-    [("config.json", "recipe.yaml", "harbor"), ("config-tinker.json", "recipe-tinker.yaml", "rollout")],
-)
-def test_the_configs_of_the_example_hold_what_its_recipe_files_set(name: str, recipe_file: str, rollouts: str) -> None:
-    config = json.loads((EXAMPLE / name).read_text())
-    file = yaml.safe_load((EXAMPLE / recipe_file).read_text())["recipe"]
-    samples, generator = file["samples"], file["samples"]["generator"]["config"]
-    manifest = read_recipe_manifest(RECIPE)
-    assert set(config) <= set(manifest.config)
-    used = {**manifest.config, **config}
-    parameters = dict(file["config"]["job_parameters"])
-    objective = parameters.pop("objective")
-    assert used["job_parameters"] == parameters and rollouts in parameters
-    if rollouts == "harbor":
-        assert used["objective"] == objective == "slime_dataset" and objective in SLIME_ALGORITHMS
-    else:
-        # The recipe file names AutoEnvScaling's own class, which is this built-in under another name.
-        assert used["objective"] == "group_mean_baseline" and used["objective"] in TINKER_ALGORITHMS
-        assert manifest.permissions.objectives == (used["objective"],)
-    for key in ("count", "band_low", "band_high", "claude_model", "designer_concurrency"):
-        assert used[key] == generator[key]
-    # Variants need two secrets, so a config leaves them off.
-    assert used["variant_share"] == 0 and used["jobs_per_batch"] == samples["jobs-per-round"]
-    # The calibration runs the agent of the job.
-    job_agent = (parameters.get("rollout") or parameters["harbor"])["agent"]["kwargs"]
-    assert used["calibration"] == generator["calibration"] == "refuse"
-    assert used["calibration_agent"] == {
-        "enable_thinking": job_agent["llm_kwargs"]["extra_body"]["chat_template_kwargs"]["enable_thinking"],
-        "max_reply_tokens": job_agent["llm_kwargs"]["max_tokens"],
-        "enable_summarize": job_agent["enable_summarize"],
-        "score_full_context": True,
-    }
-    defaults = {
-        "calibration_rollouts": DEFAULT_CALIBRATION_ROLLOUTS,
-        "calibration_max_rollouts": DEFAULT_CALIBRATION_MAX_ROLLOUTS,
-        "calibration_margin": DEFAULT_CALIBRATION_MARGIN,
-        "calibration_min_reward_std": DEFAULT_CALIBRATION_MIN_STD,
-    }
-    assert {key: used[key] for key in defaults} == defaults
-    assert used["max_checks"] == DEFAULT_MAX_CHECKS and used["max_turns"] == DEFAULT_MAX_MODEL_CALLS
-    assert used["agent_timeout_seconds"] == DEFAULT_AGENT_TIMEOUT_SECONDS
-    assert used["contamination"] == generator.get("contamination", "off")
-    assert used["job_tasks"] == file["jobs"]["buffer-size"]
-    assert used["min_job_tasks"] == file["jobs"].get("job-samples", 1)
-    assert used["refill_tasks"] == samples.get("refill-tasks", 1)
-    assert used["pool_capacity"] == samples.get("pool-capacity", 0)

@@ -68,6 +68,7 @@ ROUTES = MappingProxyType(
         "data.post_sets": PublicRoute("POST", DATA + "/sets/{kind}", access="manage"),
         "data.get_stored_set": PublicRoute("GET", DATA + "/sets/{kind}/{name:.+}", access="read"),
         "data.put_stored_set": PublicRoute("PUT", DATA + "/sets/{kind}/{name:.+}", access="manage"),
+        "data.delete_stored_set": PublicRoute("DELETE", DATA + "/sets/{kind}/{name:.+}", access="manage"),
         "data.get_archive": PublicRoute(
             "GET", DATA + "/{item_id:.+}/archive", access="read", credentials=DOWNLOAD_LINK
         ),
@@ -209,7 +210,9 @@ ROUTES = MappingProxyType(
         "scenarios.get_commit_list": PublicRoute(
             "GET", "/reef/scenarios/{scenario}/commits", access="read", credentials=CLIENT_ROUTE
         ),
-        "scenarios.get_operation_list": PublicRoute("GET", "/reef/scenarios/{scenario}/operations", access="read"),
+        "scenarios.get_operation_list": PublicRoute(
+            "GET", "/reef/scenarios/{scenario}/operations", access="read", credentials=CLIENT_ROUTE
+        ),
         "scenarios.get_record_detail": PublicRoute(
             "GET", "/reef/scenarios/{scenario}/records/{record_id}", access="read", credentials=CLIENT_ROUTE
         ),

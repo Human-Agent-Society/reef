@@ -2,8 +2,8 @@ HTTP API: evaluation
 ====================
 
 An evaluation runs Harbor tasks and scores the results. A **rollout** is one run of one task in a sandbox. What the
-scenario serves does not change while an evaluation runs. When it ends, the activation rule of the scenario can activate
-the evaluated artifact.
+scenario serves does not change while an evaluation runs. When it ends, the `activation rule
+<http-api-scenarios.rst#activation-rules>`__ of the scenario can activate the evaluated artifact.
 
 The headers, the form of an error and the common errors are in `HTTP API <http-api.rst>`__. Reads send ``Cache-Control:
 no-store``.
@@ -169,10 +169,8 @@ or ``nop``, it takes no ``log_probs`` either.
        Why it failed.
 
    ``recipe_call`` : object or null
-       ``{trainer, call_id}`` when a recipe started it; null for a client and for an automatic evaluation. ``trainer``
-       is the key of the trainer whose recipe asked for it (``StartEvaluation``), empty for the only trainer of a
-       scenario, and ``call_id`` the ID of that decision. For a script of a recipe round, ``trainer`` is
-       ``round/<component>``. A client cannot set it.
+       ``{trainer, call_id}`` when a script of a recipe round started it; null for a client and for an automatic
+       evaluation. ``trainer`` is ``round/<component>``, and ``call_id`` the ID of the call. A client cannot set it.
 
 **Errors:**
 
@@ -332,18 +330,23 @@ package, inside the ZIP:
 
 .. code:: json
 
-   {"deps": ["rg"]}
+   {"deps": ["rg", "python3"]}
 
 .. container:: config
 
    ``deps`` : list : required
-       Distinct names of supported commands. ``rg`` is the only one: ripgrep from ``@vscode/ripgrep`` 1.18.0, for Linux
-       x64 and arm64.
+       Distinct names of supported commands, for Linux x64 and arm64:
+
+       - ``rg``: ripgrep from ``@vscode/ripgrep`` 1.18.0.
+       - ``python3``: the standalone CPython 3.12 of ``python-build-standalone``. The agent gets it only when the image
+         has no ``python3`` of version 3.7 or later, so an image keeps its own Python and packages.
 
 - The file has at most 4 KiB and no other key.
 - The command is on the ``PATH`` of the agent. Services and verifiers keep their own ``PATH``.
-- The worker downloads the pinned build from ``registry.npmjs.org`` when its cache does not have it, checks the SHA-256,
-  and uploads the binary through Harbor. The sandbox needs no network access for this step.
+- The worker downloads the pinned build from ``registry.npmjs.org`` or ``github.com`` when its cache does not have it,
+  checks the SHA-256, and uploads it through Harbor. The sandbox needs no network access for this step.
+- A stdio MCP server of a task whose command is ``python3`` needs no entry here. When the image has no such Python, Reef
+  starts the server with the standalone one, which stays off the ``PATH`` of the agent.
 - An adapter can set ``deps: [rg]`` in ``adapter.yaml``. An artifact can add tools, but cannot remove those of the
   adapter. OpenCode includes ``rg`` by default.
 - For an artifact with tools of its own, ``policy_evaluation.harness.plugin`` includes ``reef-deps.json``. The adapter

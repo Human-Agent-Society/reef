@@ -2,9 +2,8 @@
 
 The regret of a task is the mean reward with its hint minus the mean reward without it. The prompt sorts the tasks by
 their reward without the hint into the frontier, the mastered and those out of reach, and the frontier by regret. So
-the next tasks land where the agent fails without a hint and passes with one. The texts, the bands and the orders are
-those of the recipe classes (``recipes/beta/spade/generation.py``), except for a task whose plays with the hint gave no
-reward: its line says so, and it comes after the tasks with a regret.
+the next tasks land where the agent fails without a hint and passes with one. A task whose plays with the hint gave no
+reward has a line that says so, and it comes after the tasks with a regret.
 
 A record is ``{"name", "skill", "without_hint", "with_hint", "instruction"}``, the start of its instruction.
 ``with_hint`` is None for a task without a reward with its hint.

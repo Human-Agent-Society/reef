@@ -24,6 +24,7 @@ from typing import override
 from unittest.mock import Mock
 
 import pytest
+from tests.support.polling import wait_until
 
 from reef.execution.sandbox import relay as relay_module
 from reef.execution.sandbox.e2b.executor import TRAFFIC_ACCESS_TOKEN_HEADER, E2BExecutor, E2BSession, template_alias
@@ -453,7 +454,8 @@ def test_a_lost_reply_acknowledgement_does_not_duplicate_stream_content(drop_at:
             else:
                 with pytest.raises(http.client.IncompleteRead):
                     response.read()
-        assert dropped == [drop_at]
+        # The client has the whole content before the relay answers the post that carried it.
+        wait_until(lambda: dropped == [drop_at])
 
 
 @pytest.mark.unit

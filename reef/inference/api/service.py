@@ -774,7 +774,7 @@ class InferenceReplica:
             )
             async with asyncio.timeout_at(deadline):
                 async for chunk in upstream.chunks:
-                    if record:
+                    if record and upstream.record_response is None:
                         body.extend(chunk)
                     if relay is None:
                         await response.write(chunk)
