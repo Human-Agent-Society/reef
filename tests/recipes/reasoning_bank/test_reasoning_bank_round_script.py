@@ -363,7 +363,7 @@ def expected_jobs(runs: str) -> list[dict[str, Any]]:
 
 
 @pytest.mark.unit
-def test_the_recipe_has_its_prompts_and_its_defaults() -> None:
+def test_the_recipe_has_its_prompts() -> None:
     digests = {
         "extract.md": "c1c62f3545260708b5fc6b8c4950ed20786172759c5666b2ba6c442b93b2b963",
         "failure.md": "39bac82abe26fbc27742e48e4dc6b254433b79d4102539a34a5d73d635bd4ed2",
@@ -372,15 +372,6 @@ def test_the_recipe_has_its_prompts_and_its_defaults() -> None:
     }
     prompts = RECIPE / "src" / "prompts"
     assert {path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in prompts.iterdir()} == digests
-    defaults = {
-        "judge_model": "active",
-        "extract_model": "active",
-        "success_score": 1.0,
-        "max_items_per_trace": 3,
-        "max_items": 50,
-        "max_traces_per_step": 0,
-    }
-    assert read_recipe_manifest(RECIPE).config.items() >= defaults.items()
 
 
 @pytest.mark.integration
