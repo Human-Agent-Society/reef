@@ -116,6 +116,7 @@ def test_a_training_artifact_names_its_training_starts(tmp_path) -> None:
             source=source(files),
             directory=store(tmp_path),
             item=ItemIdentity("qwen-base"),
+            item_owner="math",
         )
         value.artifacts.train_from("math", imported.artifact_id)
         train(value, 1)
@@ -351,6 +352,7 @@ def test_imports_of_one_item_at_the_same_time_make_one_artifact(tmp_path, monkey
                     source=source(files),
                     directory=store(tmp_path),
                     item=item,
+                    item_owner="math",
                 )
                 for _ in range(2)
             ]
@@ -389,7 +391,13 @@ def test_an_import_looks_up_its_item_under_the_scenarios_lock(tmp_path, monkeypa
     try:
         for _ in range(2):
             imported = value.artifacts.import_artifact(
-                "math", opened(files), None, source=source(files), directory=store(tmp_path), item=item
+                "math",
+                opened(files),
+                None,
+                source=source(files),
+                directory=store(tmp_path),
+                item=item,
+                item_owner="math",
             )
             assert imported.artifact_id == item.artifact_id
         assert was_locked == [True, True, True]
@@ -508,6 +516,7 @@ def test_an_import_of_an_item_stops_when_the_scenario_changes_its_owner_meanwhil
                 source=source(files),
                 directory=store(tmp_path),
                 item=ItemIdentity("item-1", "artifact:of-the-item"),
+                item_owner="math",
             )
             try:
                 assert held.started.acquire(timeout=30)
@@ -519,6 +528,39 @@ def test_an_import_of_an_item_stops_when_the_scenario_changes_its_owner_meanwhil
                 running.result(timeout=30)
         assert [row["operation"] for row in value.artifacts.list_artifacts("math")] == ["creation"]
         assert scenario.repository.backend.contents.by_name == {}
+    finally:
+        value.close()
+
+
+@pytest.mark.unit
+def test_an_import_of_an_item_that_was_read_before_an_owner_change_stores_nothing(tmp_path) -> None:
+    # The route reads the item of the owner "math" and opens its files before the import starts.
+    value, _, _ = dispatcher(tmp_path)
+    scenario = value.lifecycle.registry.get_or_create("math")
+    files = weights(tmp_path / "files")
+    value.settings.set_scenario_owner("math", "acme")
+    try:
+        with pytest.raises(ResourceConflictError, match="changed its owner"):
+            value.artifacts.import_artifact(
+                "math",
+                opened(files),
+                None,
+                source=source(files),
+                directory=store(tmp_path),
+                item=ItemIdentity("item-1", "artifact:of-the-item"),
+                item_owner="math",
+            )
+        assert [row["operation"] for row in value.artifacts.list_artifacts("math")] == ["creation"]
+        assert scenario.repository.backend.contents.by_name == {}
+        with pytest.raises(ValueError, match="names the owner of the item"):
+            value.artifacts.import_artifact(
+                "math",
+                opened(files),
+                None,
+                source=source(files),
+                directory=store(tmp_path),
+                item=ItemIdentity("item-1", "artifact:of-the-item"),
+            )
     finally:
         value.close()
 

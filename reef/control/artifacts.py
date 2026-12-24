@@ -96,6 +96,7 @@ class ArtifactOperations:
         source: Mapping[str, str],
         directory: Path,
         item: ItemIdentity | None = None,
+        item_owner: str | None = None,
     ) -> ComponentArtifact:
         """Publish ``files``, which an import's URI names, as a new artifact of ``component`` in ``scenario``, and
         return it. Nothing serves or trains it yet.
@@ -107,17 +108,19 @@ class ArtifactOperations:
 
         The artifact receives an independent ID, also when its bytes match an existing artifact, unless the files are
         those of the artifact item ``item`` with an artifact ID (RFC #1218). The artifact keeps that ID then, and when
-        ``component`` lists the ID already, this call returns the listed artifact and reads nothing. The item is one of
-        the scenario's owner, so ``publish_import`` refuses it when that owner changed meanwhile.
+        ``component`` lists the ID already, this call returns the listed artifact and reads nothing. ``item_owner`` is
+        the owner that the caller read the item from, given exactly with ``item``. ``publish_import`` refuses the item
+        when the scenario's owner is not ``item_owner`` at the commit.
 
         Raise ``ValueError`` for an unknown component, a component that takes no import, or files that the layout or
         the admission check refuses; ``ArtifactSourceError`` when the copy fails; and the errors of
         ``publish_import``. Nothing changes then.
         """
+        if (item is None) != (item_owner is None):
+            raise ValueError("an import of an item names the owner of the item, and only such an import does")
         with self.registry.lock_for(scenario):
             changes = self.registry.require(scenario).artifact_changes
             listed = changes.listed_import(component, item)
-            item_owner = None if item is None else self.registry.storage.read_settings(scenario).owner or scenario
         if listed is not None:
             self.work.request_artifact_copy(scenario, artifact_ids=(listed.artifact_id,))
             return listed
@@ -152,9 +155,9 @@ class ArtifactOperations:
         ``ScenarioNotFoundError`` and leaves no content. Raise ``CommitPendingError`` when a training result waits for
         its commit after the files are stored.
 
-        ``item_owner`` is the owner of the scenario when the files came from an item of that owner, else None. When
-        the scenario has another owner at the commit, raise ``ResourceConflictError`` and leave no content: the item
-        is not one of the new owner.
+        ``item_owner`` is the owner that the files came from, for files of an item, else None. When the scenario has
+        another owner at the commit, raise ``ResourceConflictError`` and leave no content: the item does not belong to
+        the scenario's owner.
         """
         with self.registry.lock_for(scenario):
             changes = self.registry.require(scenario).artifact_changes
