@@ -20,6 +20,7 @@ from reef.control.assembly import assemble_dispatcher
 from reef.control.scenario.scenario import Scenario
 from reef.core.errors import CommitPendingError
 from reef.core.training_jobs import SavedCheckpoint
+from reef.core.work.jobs import JobCheckPayload
 from reef.core.work.training import CHECKS_QUEUE
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.scenario.commit_history import CommitHistoryScenarioStore
@@ -132,7 +133,7 @@ def _wait_for_job_check(scenario: Scenario) -> None:
     assert job is not None
 
     def answered() -> bool:
-        item = component.queue.read(CHECKS_QUEUE, f"job:{job.job_id}")
+        item = component.queue.read(CHECKS_QUEUE, JobCheckPayload.of(job).item_id)
         return item is not None and item.final
 
     wait_until(answered, message="the training service did not check the job")
