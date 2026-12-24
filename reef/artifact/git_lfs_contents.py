@@ -183,9 +183,10 @@ class GitLFSContents(StoredContents):
         return path / CONTENT_DIRECTORY
 
     def discard(self, name: str) -> None:
-        """Delete the content's ref, and mark its cache entry discarded (``mark_discarded``). The discard removes
-        no file: the LFS objects that only this content held, and its cache entry, stay until control's sweep
-        removes them (``GitLFSArtifactBackend.reclaim_discarded``)."""
+        """Delete the content's ref, and the refs of the clone that keep its commit (``GitWorkspace.forget_commits``),
+        and mark its cache entry discarded (``mark_discarded``). The discard removes no file: the LFS objects that only
+        this content held, and its cache entry, stay until control's sweep removes them
+        (``GitLFSArtifactBackend.reclaim_discarded``). Git removes the other objects of the clone later."""
         ref_name = self.ref(name)
         commit = self.known_commits.pop(name, None) or self.workspace.ls_remote(ref_name).get(ref_name)
         while commit is not None:
@@ -193,6 +194,7 @@ class GitLFSContents(StoredContents):
             self.mark_discarded((commit,))
             try:
                 self.workspace.push(RefUpdate(ref_name, None, commit))
+                self.workspace.forget_commits((commit,))
                 return
             except ArtifactPublicationError:
                 # Another process can remove the ref or store other content meanwhile.

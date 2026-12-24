@@ -448,6 +448,18 @@ class GitWorkspace:
             if self.clone_identity is not None:
                 self.known_commits.update(commits)
 
+    def forget_commits(self, commits: Collection[str]) -> None:
+        """Delete the refs of the clone that keep ``commits`` (``CLONE_COMMIT_REFS``), and forget that the clone holds
+        them, so that Git can remove the objects that no other ref keeps. A later read fetches such a commit again."""
+        with self.memory_lock:
+            self.follow_clone()
+            self.known_commits.difference_update(commits)
+        listed = self.client.git("for-each-ref", "--format=%(objectname) %(refname)", CLONE_COMMIT_REFS)
+        refs = [line.split(" ", 1) for line in listed.splitlines()]
+        deletions = "".join(f"delete {name} {commit}\n" for commit, name in refs if commit in commits)
+        if deletions:
+            self.client.run(("git", "update-ref", "--stdin"), cwd=self.clone_dir, input_text=deletions)
+
     def fetch_commits(self, commits: Collection[str]) -> None:
         """Get the full commit IDs ``commits`` from the remote, in groups that fit on a command line. A commit that
         the clone is known to hold is not fetched. LFS files stay pointers."""

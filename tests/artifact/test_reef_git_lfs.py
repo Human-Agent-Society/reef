@@ -1161,6 +1161,31 @@ def files_of(directory: Path) -> dict[str, str]:
 
 
 @pytest.mark.integration
+def test_a_discard_deletes_the_refs_of_the_clone_that_keep_the_content(tmp_path: Path, fake_git_lfs: None) -> None:
+    def clone_commits(backend: GitLFSRepositoryBackend) -> list[str]:
+        clone = backend.contents.workspace.clone_dir
+        return run_git("for-each-ref", "--format=%(objectname)", "refs/reef-commits/", cwd=clone).split()
+
+    writer, reader = (
+        GitLFSRepositoryBackend(
+            "agent", tmp_path / "artifacts.git", work_dir=tmp_path / name / "work", cache_dir=tmp_path / name / "cache"
+        )
+        for name in ("writer", "reader")
+    )
+    files = root_tree(tmp_path / "files", {"AGENTS.md": "staged"}).local_path
+    assert files is not None
+    writer.contents.store("staged:1", files)
+    commit = writer.contents.commit("staged:1")
+    assert files_of(reader.contents.materialize("staged:1")) == {"AGENTS.md": "staged"}
+    assert commit in clone_commits(writer) and commit in clone_commits(reader)
+    writer.contents.discard("staged:1")
+    assert commit not in clone_commits(writer)
+    # The objects of the forgotten commit can be reused: a store of the same files and a read of them still work.
+    writer.contents.store("staged:2", files)
+    assert files_of(writer.contents.materialize("staged:2")) == {"AGENTS.md": "staged"}
+
+
+@pytest.mark.integration
 @pytest.mark.parametrize("kind", ["memory", "git"])
 def test_a_backend_publishes_a_snapshot_of_stored_content_and_bound_artifacts_by_name(
     kind: str, tmp_path: Path, fake_git_lfs: None
@@ -2174,7 +2199,8 @@ def test_a_publication_reads_all_refs_once_and_moves_them_in_one_push(
     commands.clear()
     control.commit_snapshot(staged, expected_parent=root)
     control.contents.discard("job:w")
-    assert [command[0] for command in commands.commands] == ["push", "push"]
+    # The discard also deletes the refs of the clone that keep the content's commit, with two local commands.
+    assert [command[0] for command in commands.commands] == ["push", "push", "for-each-ref", "update-ref"]
     # What the process published it does not read again, and another process reads two bindings at once.
     commands.clear()
     assert control.artifact_snapshot("w1") == control.artifact_snapshot("h1") == staged
