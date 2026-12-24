@@ -224,6 +224,10 @@ wheel ships exactly the files that git tracks under `reef/`. Documentation and r
 smoke workflows select their jobs from changed paths, including renamed files.
 No maintainer action is needed for this routine feedback.
 
+A push to `main` runs lint and the package check. It also runs the source and
+sandbox suites, unless a pull request run from a branch of this repository passed
+on exactly the same files during the last day. The summary of `select-tests` then links that run.
+
 Reef supports Python 3.12 only, so the routine run is the complete
 validation. Keep the required `lint`, `test (3.12)`, and `package (3.12)` checks
 in the `protect-main` ruleset. Skipped suites must not turn the test gates
