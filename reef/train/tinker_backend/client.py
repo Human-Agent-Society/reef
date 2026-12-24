@@ -195,6 +195,7 @@ def unload_model(sdk: Any, holder: Any, model_id: str, *, timeout_seconds: float
     longer than ``timeout_seconds``, is a warning and no error, so that it changes no job's result.
     """
     request = sdk.types.UnloadModelRequest(model_id=model_id)
+    expired = importlib.import_module("tinker.lib.retryable_exception").RetryableException
     try:
         post_request(
             sdk,
@@ -204,8 +205,9 @@ def unload_model(sdk: Any, holder: Any, model_id: str, *, timeout_seconds: float
             sdk.types.UnloadModelResponse,
             timeout_seconds=timeout_seconds,
         )
-    except (sdk.TinkerError, TimeoutError, ValueError) as exc:
-        # The SDK raises ``ValueError`` when the service refuses to give the result of a request.
+    except (sdk.TinkerError, TimeoutError, ValueError, expired) as exc:
+        # The SDK raises ``ValueError`` for each status of the request's result that it does not retry, and
+        # ``RetryableException`` for status 410, an expired result. So each status of the service is a warning here.
         logger.warning("could not unload full-parameter model %s: %s", model_id, exc)
 
 

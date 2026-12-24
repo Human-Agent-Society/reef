@@ -361,8 +361,12 @@ class SessionHolder:
         return 3
 
     def run_coroutine_threadsafe(self, coroutine) -> Future:
+        # As in the SDK, the future, not the call, gives the error of the coroutine.
         answered = Future()
-        answered.set_result(asyncio.run(coroutine))
+        try:
+            answered.set_result(asyncio.run(coroutine))
+        except Exception as exc:
+            answered.set_exception(exc)
         return answered
 
     async def execute_with_retries(self, call):
@@ -398,11 +402,19 @@ def test_the_pinned_sdk_accepts_the_full_parameter_client_that_reef_builds(monke
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize(
-    "unload_error", [None, TimeoutError(), ValueError("Error retrieving result: no such model with status 404")]
-)
+@pytest.mark.parametrize("unload_error", [None, "timeout", "fatal status", "expired result", "failed request"])
 def test_a_new_model_without_a_description_is_unloaded(monkeypatch, unload_error) -> None:
     tinker = pytest.importorskip("tinker")
+    # Each error that the pinned SDK gives for the result of a request.
+    unload_error = {
+        None: None,
+        "timeout": TimeoutError(),
+        "fatal status": ValueError("Error retrieving result: no such model with status 404"),
+        "expired result": tinker.lib.retryable_exception.RetryableException("Promise expired/broken"),
+        "failed request": tinker.RequestFailedError(
+            "no such model", request_id="r-1", category=tinker.types.RequestErrorCategory.User
+        ),
+    }[unload_error]
     sent = []
 
     def answer(sdk, holder, path, body, response_type, *, timeout_seconds=None):
