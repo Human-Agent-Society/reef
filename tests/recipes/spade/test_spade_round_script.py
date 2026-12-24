@@ -624,6 +624,8 @@ def test_a_task_whose_plays_with_the_hint_fail_is_not_measured(start: Callable[.
     assert [(entry["score"], entry["regret"]) for entry in report["proposals"]] == [(None, None)] * 2
     assert [entry["outcome"] for entry in report["proposals"]] == ["frontier"] * 2
     assert report["error"].startswith(f"the plays of {FIRST} with its hint gave no reward: ")
+    # The prompts of the next generation are made from this.
+    assert [(record["without_hint"], record["with_hint"]) for record in report["experience"]] == [(0.5, None)] * 2
 
 
 @pytest.mark.integration
