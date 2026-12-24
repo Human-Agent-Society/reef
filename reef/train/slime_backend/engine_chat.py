@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import math
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -16,6 +17,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from reef.core.errors import CONTEXT_LENGTH_EXCEEDED, CONTEXT_LENGTH_EXCEEDED_CODE
+from reef.core.prompt_encoding import PromptEncoder, prompt_encoder, shapes_only_text
 from reef.protocol.base import JsonValue
 from reef.train.task_rollouts import CHAT_COMPLETIONS_PATH, RolloutChat
 
@@ -92,8 +94,9 @@ class EngineChat(RolloutChat):
     ``training`` block holds the prompt and response token IDs, the response's loss mask and sampled log-probs,
     ``runtime_load_id``, the weights the engines hold for the job, the engines' ``weight_version`` when they give it,
     and with ``topk_logprobs`` the heads ``topk_indices`` and ``topk_log_probs``, one list of ``topk_logprobs`` per
-    response token. Another path gets 404, a request outside text system, user and assistant messages (or with ``n``
-    other than 1) 400, an engine error status its own status, and an unusable engine answer 502.
+    response token. The reply's text has no special tokens; the token IDs keep them. Another path gets 404, a request
+    outside text system, user and assistant messages (or with ``n`` other than 1) 400, an engine error status its own
+    status, and an unusable engine answer 502.
 
     ``template_kwargs`` supplies the job's renderer defaults. A request may override individual template keys.
     The request token limit remains bounded by the job and trial limits and by the rest of the context.
@@ -133,26 +136,44 @@ class EngineChat(RolloutChat):
         self.max_response_tokens = max_response_tokens
         self.max_context_tokens = max_context_tokens
         self.template_kwargs = dict(template_kwargs or {})
-        # The model's Hugging Face tokenizer, loaded at the first call.
+        # The model's Hugging Face tokenizer, loaded at the first call. It renders each prompt under ``render_lock``,
+        # because a fast tokenizer changes its state when it encodes.
         self.tokenizer: Any = None
+        # The encoder of the rendered prompts, with a tokenizer of its own; None before the first call, and for a
+        # tokenizer that needs the full encode (``prompt_encoder``).
+        self.prompt_encoder: PromptEncoder | None = None
+        self.render_lock = threading.Lock()
 
     def render(self, messages: list[dict[str, str]], template_kwargs: Mapping[str, Any]) -> list[int]:
-        """The prompt token IDs of ``messages``; a last assistant message is continued, not answered."""
-        if self.tokenizer is None:
-            from transformers import AutoTokenizer
+        """The prompt token IDs of ``messages``; a last assistant message is continued, not answered.
 
-            self.tokenizer = AutoTokenizer.from_pretrained(self.model_path)
+        An agent sends its whole conversation again in each call. With a prompt encoder, the call encodes only the
+        text that no earlier prompt held, and the IDs equal those of one encode of the full prompt
+        (``reef.core.prompt_encoding``). The rollouts of a job call this from several threads."""
         prefill = messages[-1]["role"] == "assistant"
-        return list(
-            self.tokenizer.apply_chat_template(
+        with self.render_lock:
+            if self.tokenizer is None:
+                from transformers import AutoTokenizer
+
+                tokenizer = AutoTokenizer.from_pretrained(self.model_path)
+                # A second load costs less than a copy. The encoder takes this tokenizer over.
+                self.prompt_encoder = prompt_encoder(AutoTokenizer.from_pretrained(self.model_path))
+                # Set last: a load that fails leaves both for the next call.
+                self.tokenizer = tokenizer
+            encoder = self.prompt_encoder
+            if encoder is not None and not shapes_only_text(self.tokenizer.apply_chat_template, template_kwargs):
+                encoder = None
+            rendered = self.tokenizer.apply_chat_template(
                 messages,
-                tokenize=True,
+                tokenize=encoder is None,
                 return_dict=False,
                 add_generation_prompt=not prefill,
                 continue_final_message=prefill,
                 **template_kwargs,
             )
-        )
+        if encoder is None:
+            return list(rendered)
+        return encoder.encode(rendered)
 
     def generate(self, body: Mapping[str, Any]) -> tuple[int, Any]:
         """POST ``body`` to the router's ``/generate``: the status and the decoded answer, or the error text."""
@@ -175,6 +196,9 @@ class EngineChat(RolloutChat):
             return 404, {"error": {"message": f"no route {path}"}}
         trial = dict(sampling_params or {})
         trial_limit = trial.pop("max_new_tokens", None)
+        # Slime asks for a text with special tokens. The agent sends the text back in its next request, where the chat
+        # template adds the end-of-turn token again. So the engines keep their default, a text without special tokens.
+        trial.pop("skip_special_tokens", None)
         try:
             messages, sampling, template_kwargs = chat_request(
                 payload, default_max_tokens=trial_limit if trial_limit is not None else DEFAULT_MAX_TOKENS

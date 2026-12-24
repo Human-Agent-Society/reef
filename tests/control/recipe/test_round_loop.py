@@ -4,25 +4,36 @@ trial, decides it from what the trial left, and tries a failed round again befor
 from __future__ import annotations
 
 import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path, PurePosixPath
 
 import pytest
+from sqlalchemy import event
 from tests.support.recipe_sources import tar_gz
 from tests.support.records import inference, report
 from tests.support.trajectory_uploads import dispatcher_for
 
 from reef.control.operations import recipe_actions
+from reef.control.recipe.rounds.access import RoundClosedError, require_open_round
 from reef.control.recipe.rounds.loop import MAX_ATTEMPTS, RoundActivation, RoundChoiceError, RoundLoop
-from reef.control.recipe.rounds.models import RoundResume
-from reef.control.recipe.rounds.store import scenario_recipe_rounds, scenario_recipe_runs
+from reef.control.recipe.rounds.models import RUNS_STORE_NAME, RoundRecord, RoundResume
+from reef.control.recipe.rounds.store import (
+    ScenarioRecipeRuns,
+    ScenarioRounds,
+    scenario_recipe_rounds,
+    scenario_recipe_runs,
+)
 from reef.control.recipe.rounds.worker import pack_carry, unpack_carry
 from reef.control.recipe.sources import DirectorySources, source_digest
+from reef.control.scenario.scenario import RunReports
 from reef.core.http.auth import RoundCredential
-from reef.core.recipe_rounds.round_values import RoundCheckResult
+from reef.core.recipe_rounds.round_values import RoundCheckResult, RoundSummary
 from reef.core.records_types import RecordLoss
 from reef.core.work.evaluation import RECIPE_ROUND_KIND_CONTRACT
 from reef.core.work.recipe_rounds import RECIPE_ROUND_KIND, RECIPE_ROUNDS_QUEUE, RoundTrialResult
 from reef.protocol.base import ReefError
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 SRC_ONLY = b"""\
 schema: reef.recipe/1
@@ -110,9 +121,12 @@ def test_a_round_with_tests_serves_their_choice_and_the_next_round_reads_its_sum
             dispatcher, RoundTrialResult(None, check, pack_carry({PurePosixPath("/work/notes"): notes}))
         )
         assert first.round == 0 and first.config == {"lr": 1e-5} and first.history == ()
+        assert not loop.woken.is_set()
         loop.step_scenario("s")
         assert activation.served == [("s", candidate, None)]
         assert rounds.current().stage == "decided"
+        # The loop's thread opens the next round now, not after its interval.
+        assert loop.woken.is_set()
 
         # The next round opens with the decided round's summary and its carried files.
         loop.step_scenario("s")
@@ -514,6 +528,65 @@ def test_a_start_stopped_between_its_writes_leaves_no_run_that_the_open_index_mi
         assert runs.running() is None
     finally:
         dispatcher.close()
+
+
+@pytest.mark.unit
+def test_each_read_of_the_rounds_and_runs_is_one_query_of_the_keys_that_it_needs(tmp_path: Path) -> None:
+    with closing(SQLiteScenarioStorage(tmp_path)) as storage, closing(storage.open("s")) as session:
+        runs = ScenarioRecipeRuns(session.tasks.open(RUNS_STORE_NAME), RunReports(), scenario="s")
+        ended = runs.start("source", "weights", {})
+        ended = runs.end(ended, "stopped", "done")
+        run = runs.start("source", "weights", {})
+        records = [RoundRecord(number, 1, "decided", None, None) for number in range(12)]
+        summaries = [RoundSummary(number, "kept") for number in range(12)]
+        for run_id in (ended.run_id, run.run_id):
+            rounds = ScenarioRounds(runs.store, run_id)
+            assert rounds.current() is None and rounds.newest(5) == () and rounds.summaries() == ()
+            for record, summary in zip(records, summaries, strict=True):
+                rounds.write(record)
+                rounds.write_summary(summary)
+                rounds.write_state("state", f"key-{record.round}", record.round)
+        queries: list[str] = []
+
+        def keep(_conn, _cursor, statement: str, _params, _context, _many) -> None:
+            if statement.startswith("SELECT"):
+                queries.append(statement)
+
+        event.listen(runs.store.database._engine, "before_cursor_execute", keep)
+        assert rounds.current() == records[-1]
+        assert rounds.newest(5) == tuple(records[-5:])
+        assert rounds.summaries() == tuple(summaries)
+        assert runs.runs() == sorted([ended, run], key=lambda item: item.run_id)
+        assert len(queries) == 4 and all("document_key >= ?" in query for query in queries)
+
+
+@pytest.mark.unit
+def test_many_threads_check_a_round_in_the_store_and_open_no_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with (
+        closing(SQLiteScenarioStorage(tmp_path)) as control,
+        closing(SQLiteScenarioStorage(tmp_path)) as storage,
+        closing(control.open("s")) as session,
+        ThreadPoolExecutor(16) as pool,
+    ):
+        store = session.tasks.open(RUNS_STORE_NAME)
+        run = ScenarioRecipeRuns(store, RunReports(), scenario="s").start("source", "weights", {})
+        rounds = ScenarioRounds(store, run.run_id)
+        record = rounds.open(0, 1, None, None)
+        credential = RoundCredential("s", run.run_id, 0, 1, "src", 4102444800)
+        monkeypatch.setattr(storage, "open", lambda scenario: pytest.fail("the check opened a session"))
+
+        def check(_index: int) -> bool:
+            try:
+                require_open_round(storage, credential)
+            except RoundClosedError:
+                return False
+            return True
+
+        assert all(pool.map(check, range(80)))
+        rounds.advance(record, "tests")
+        assert not any(pool.map(check, range(80))), "no check answers from an earlier read"
 
 
 @pytest.mark.integration

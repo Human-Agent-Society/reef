@@ -77,7 +77,7 @@ class Samples(ABC, Plugin):
 
         The default fits a backend that reads ATIF trajectories as they are. A class whose backend trains
         token-level data, and whose jobs class accepts uploaded trajectories, overrides it to render the
-        trajectory as its backend trains it, such as ``SFTSamples``. The pipeline calls it when it reads the upload,
+        trajectory as its backend trains it. The pipeline calls it when it reads the upload,
         and skips a trajectory that it refuses. It must be pure: the same trajectory gives the same sample. A
         trajectory that cannot become a sample raises ``ValueError`` with the reason.
         """

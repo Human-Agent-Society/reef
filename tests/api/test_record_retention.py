@@ -12,7 +12,7 @@ from tests.support.coordination import memory_coordination
 
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.config.parsing import service_config_from_mapping
-from reef.config.settings import ServiceSettings, recipe_owned_config
+from reef.config.settings import ServiceSettings
 from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.live_objects import LiveObjects
@@ -56,7 +56,6 @@ def test_service_config_defaults_to_twenty_gib_and_accepts_overrides():
     section = {"agent_record_retention_max_bytes": 1024}
     settings = service_config_from_mapping({"reef": section})
     assert settings.agent_record_retention_max_bytes == 1024
-    assert "agent_record_retention_max_bytes" not in recipe_owned_config(section)
     with pytest.raises(ValueError, match="retention-max-bytes"):
         service_config_from_mapping({"reef": {"agent_record_retention_max_bytes": 0}})
 

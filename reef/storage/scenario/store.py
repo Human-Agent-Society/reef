@@ -7,23 +7,23 @@ implementations may use a database transaction or a recoverable journal.
 
 from __future__ import annotations
 
-import json
 from abc import ABC, abstractmethod
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, field, replace
-from hashlib import sha256
-from typing import Any, Literal
+from typing import Literal
 
 from reef.core.serving_config import ServingConfig
 from reef.core.trainer_stores import TrainerStores
 from reef.core.work.data import check_owner
 from reef.protocol.base import ReefError
+from reef.protocol.records import AgentRecord
 from reef.storage.data.store import DataStore
-from reef.storage.data.tasks import TaskStorage
+from reef.storage.data.tasks import TaskReads, TaskStorage
 from reef.storage.scenario.commits import CommitRecord, CommitSnapshots
 from reef.storage.scenario.evaluations import EvaluationStore
 from reef.storage.scenario.observer import CommitObserver
-from reef.storage.scenario.records import RecordStore
+from reef.storage.scenario.records import AppendResult, RecordStore
 from reef.storage.scenario.samples import SampleStore, TrainingState
 
 
@@ -31,57 +31,21 @@ class ScenarioStoreConflictError(ReefError):
     """A commit's expected commit number or content conflicts with the stored history."""
 
 
-#: The sections that a recipe file places beside ``recipe``. A scenario mount stores them under their names.
-RECIPE_FILE_SECTIONS = ("pipeline", "activation")
-#: All keys in a mount except ``implementation`` and ``report`` hold an object.
-RECIPE_OBJECT_KEYS = ("config", "samples", "jobs", "algorithm", *RECIPE_FILE_SECTIONS)
-RECIPE_KEYS = ("implementation", "report", *RECIPE_OBJECT_KEYS)
+class StoredRecipeError(ReefError):
+    """Scenarios of the database store a recipe that an earlier Reef ran for them, and this Reef runs none.
 
-
-#: The recipe class that a mount of a removed built-in recipe names instead (``OLDER_BUILTIN_RECIPES``).
-WEIGHT_TRAINING_RECIPE = "reef.plugins.samples:WeightTrainingRecipe"
-
-
-@dataclass(frozen=True)
-class OlderBuiltinRecipe:
-    """The recipe-file values that a removed built-in recipe class gave a ``WeightTrainingRecipe``.
-
-    Values: ``report`` is the class reference of the report type, or None for none. ``samples`` and ``jobs`` are the
-    class references of the pipeline's stages. ``objective`` is the objective of each job, or None when the mount
-    names it. ``job_parameter_kinds`` is the kinds that get the job parameters, or None for every kind.
-
-    Purpose: ``reef.storage.sql.scenario.schema.RecipeReferences`` writes them into a stored mount that names
-    the class, and ``reef.control.recipe.registry.recipe_class_for`` names them in its error for the class.
+    ``names`` are the names of the scenarios, in order. No database of the deployment has changed, so the earlier Reef
+    still opens them.
     """
 
-    report: str | None
-    samples: str
-    jobs: str
-    objective: str | None = None
-    job_parameter_kinds: tuple[str, ...] | None = None
-
-
-#: The built-in recipe classes that Reef removed, by their class reference, with the values that each gave.
-OLDER_BUILTIN_RECIPES: Mapping[str, OlderBuiltinRecipe] = {
-    "reef.control.recipe.sft:SFTRecipe": OlderBuiltinRecipe(
-        report="reef.plugins.samples:TeacherContextReport",
-        samples="reef.samples.sft:SFTSamples",
-        jobs="reef.train.jobs.sft:SFTJobData",
-        objective="sft",
-        job_parameter_kinds=("trajectory",),
-    ),
-    "reef.control.recipe.dataset:DatasetRecipe": OlderBuiltinRecipe(
-        report=None,
-        samples="reef.plugins.samples:NoSamples",
-        jobs="reef.train.jobs.dataset:DatasetJobData",
-        objective="slime_dataset",
-    ),
-    "reef.control.recipe.generated_tasks:GeneratedTaskRecipe": OlderBuiltinRecipe(
-        report="reef.plugins.samples:ScoredRolloutReport",
-        samples="reef.plugins.samples:GeneratedTaskSamples",
-        jobs="reef.train.jobs.generated_tasks:GeneratedTaskJobData",
-    ),
-}
+    def __init__(self, names: Sequence[str]) -> None:
+        self.names = tuple(names)
+        super().__init__(
+            f"these scenarios store a recipe, which this Reef does not run: {', '.join(map(repr, self.names))}. "
+            "Their databases are unchanged. Start the earlier Reef, remove the recipe of each scenario "
+            '(POST /reef/scenarios/{scenario}/update with {"recipe": null}), and start this Reef again. '
+            "Then train with training requests, or with reef recipe run"
+        )
 
 
 @dataclass(frozen=True)
@@ -94,24 +58,16 @@ class ScenarioSettings:
     ``ArtifactEvaluationSettings`` as JSON that Reef evaluates each new
     artifact with (``None`` evaluates none). ``activation`` is the scenario's
     own activation rule as JSON: ``{"module": <built-in rule>, "config": {...}}``.
-    ``None`` follows the deployment's ``activation`` section. The scenario
-    registry checks the rule before it stores it. ``activation_from_recipe`` is true when ``activation`` is the
-    rule that the scenario kept from a recipe that it no longer mounts: a recipe that it mounts later applies its own
-    rule in its place. It is false for a rule that a client gave. ``owner`` is the data store
+    ``None`` activates every new artifact (``always``). The scenario
+    registry checks the rule before it stores it. ``owner`` is the data store
     owner whose items the scenario uses (RFC #1028), a name that passes
     ``check_owner``. It is ``None`` only for a scenario that the data sync has
     not opened yet; the first open sets it. ``serving_config`` is the serving fields that the scenario sets over
     the deployment's values (RFC #1097); the scenario registry checks it with the runtime before it stores it.
     ``serves`` is a boolean. When it is true, control asks inference to serve the scenario's active selection and
     the artifacts beside it. When it is false, the scenario serves nothing: control withdraws its routes, and no
-    artifact answers its inference requests. ``samples_config`` maps the name of a component of the scenario
-    to a JSON object. Each key of that object replaces the same key of the deployment's
-    ``recipe.samples`` for the trainer of that component. An empty mapping changes no trainer. ``recipe`` is the
-    recipe that the scenario mounts, as a JSON object with keys of ``RECIPE_KEYS``: ``implementation``, a non-empty
-    string, is required. ``report`` is a string. The other keys hold the objects of the ``recipe`` section and
-    the sections beside it (``RECIPE_FILE_SECTIONS``). ``None`` mounts no recipe: the scenario runs the deployment's
-    recipe. The scenario registry loads and checks the recipe before it stores it.
-    Construction checks these types, and keeps its own copies of ``samples_config`` and ``recipe``.
+    artifact answers its inference requests.
+    Construction checks these types.
 
     Purpose: the scenario registry and the dispatcher write the settings
     through ``ScenarioStorage.write_settings`` and read them back when a
@@ -120,13 +76,10 @@ class ScenarioSettings:
 
     artifact_evaluation: Mapping[str, object] | None = None
     activation: Mapping[str, object] | None = None
-    activation_from_recipe: bool = False
     owner: str | None = None
     owner_change_step: Literal["reload", "copy"] | None = None
     serving_config: ServingConfig = field(default_factory=ServingConfig)
     serves: bool = True
-    samples_config: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
-    recipe: Mapping[str, Any] | None = None
 
     def after_owner_step(self, expected: ScenarioSettings) -> ScenarioSettings | None:
         """Advance a pending step once, or return None if the stored owner or pending step differs."""
@@ -146,62 +99,12 @@ class ScenarioSettings:
             raise ValueError("scenario settings artifact_evaluation must be an object or null")
         if self.activation is not None and not isinstance(self.activation, Mapping):
             raise ValueError("scenario settings activation must be an object or null")
-        if not isinstance(self.activation_from_recipe, bool):
-            raise ValueError("scenario settings activation_from_recipe must be a boolean")
-        if self.activation_from_recipe and (self.activation is None or self.recipe is not None):
-            raise ValueError("scenario settings activation_from_recipe requires an activation and no recipe")
         if self.owner is not None:
             check_owner(self.owner)
         if not isinstance(self.serving_config, ServingConfig):
             raise ValueError("scenario settings serving_config must be a ServingConfig")
         if not isinstance(self.serves, bool):
             raise ValueError("scenario settings serves must be a boolean")
-        configs = self.samples_config
-        if not isinstance(configs, Mapping) or not all(
-            isinstance(component, str) and component and isinstance(config, Mapping)
-            for component, config in configs.items()
-        ):
-            raise ValueError("scenario settings samples_config maps component names to objects")
-        try:
-            copied = json.loads(json.dumps(configs, allow_nan=False))
-        except (TypeError, ValueError) as exc:
-            raise ValueError(f"scenario settings samples_config must encode as JSON: {exc}") from exc
-        object.__setattr__(self, "samples_config", copied)
-        if self.recipe is not None:
-            object.__setattr__(self, "recipe", checked_recipe(self.recipe))
-
-
-def recipe_sha256(recipe: Mapping[str, Any] | None) -> str | None:
-    """Identify the public mount before resolving defaults. No mount has no digest.
-
-    Use ASCII escapes and compact, sorted JSON. This preserves distinctions that mapping equality misses,
-    such as ``true`` and ``1``.
-    """
-    if recipe is None:
-        return None
-    return sha256(json.dumps(recipe, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-
-
-def checked_recipe(recipe: object) -> dict[str, Any]:
-    """A copy of ``recipe`` when it has the shape of ``ScenarioSettings.recipe``. Raise ``ValueError`` otherwise."""
-    if not isinstance(recipe, Mapping):
-        raise ValueError("scenario settings recipe must be an object or null")
-    unknown = sorted(set(recipe) - set(RECIPE_KEYS))
-    if unknown:
-        raise ValueError(f"scenario settings recipe takes the keys {', '.join(RECIPE_KEYS)}, not {unknown}")
-    implementation = recipe.get("implementation")
-    if not isinstance(implementation, str) or not implementation.strip():
-        raise ValueError("scenario settings recipe.implementation must be a non-empty string")
-    if "report" in recipe and not isinstance(recipe["report"], str):
-        raise ValueError("scenario settings recipe.report must be a string")
-    for key in RECIPE_OBJECT_KEYS:
-        if key in recipe and not isinstance(recipe[key], Mapping):
-            raise ValueError(f"scenario settings recipe.{key} must be an object")
-    try:
-        copied: dict[str, Any] = json.loads(json.dumps(dict(recipe), allow_nan=False))
-    except (TypeError, ValueError) as exc:
-        raise ValueError(f"scenario settings recipe must encode as JSON: {exc}") from exc
-    return copied
 
 
 class ScenarioStore(ABC):
@@ -302,7 +205,8 @@ class ScenarioStorage(ABC):
 
     Every piece of per-scenario state that Reef owns goes through this
     interface: records, commits, generated tasks, training state and evaluations through sessions, settings
-    through ``read_settings``, ``write_settings`` and ``advance_owner_change``. Archiving a scenario
+    through ``read_settings``, ``write_settings`` and ``advance_owner_change``. ``task_reads`` and ``append_record``
+    serve a caller that needs the task stores or the records alone, once. Archiving a scenario
     retires all of it. Reef keeps scenarios in SQLite or PostgreSQL (``storage.record_backend``).
     """
 
@@ -340,6 +244,20 @@ class ScenarioStorage(ABC):
         """Open an independently owned session for this scenario. Raise ``ScenarioDeletedError`` for a scenario
         that ``archive`` archived, so that no late writer makes a new store of a deleted scenario."""
 
+    @contextmanager
+    def task_reads(self, scenario: str) -> Iterator[TaskReads]:
+        """The reads of the task stores of ``scenario``, valid until the block ends. Each block reads the stored
+        state, and fails as ``open`` does. The default opens a session; a storage that reads the stores without one
+        overrides it."""
+        with closing(self.open(scenario)) as session:
+            yield session.tasks
+
+    def append_record(self, record: AgentRecord) -> AppendResult:
+        """Append ``record`` to the records of its scenario (``RecordStore.append_result``), and fail as ``open``
+        does. The default opens a session; a storage that appends without one overrides it."""
+        with closing(self.open(record.scenario)) as session:
+            return session.records.append_result(record)
+
     def prepare_scenario(self, scenario: str) -> None:
         """Prepare the data of ``scenario`` before control loads it, such as its owner and its imported tasks. A
         storage without a data store has nothing to prepare."""
@@ -372,6 +290,5 @@ __all__ = [
     "ScenarioStorage",
     "ScenarioStore",
     "ScenarioStoreConflictError",
-    "checked_recipe",
-    "recipe_sha256",
+    "StoredRecipeError",
 ]

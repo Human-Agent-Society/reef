@@ -185,8 +185,8 @@ def restore_items(data: DataAccess, owner: str, body: Mapping[str, Any]) -> dict
         raise ItemNotFoundError(f"{owner!r} has no deleted item {missing[0]!r}")
     uses: dict[str, list[Use]] = {}
     for item in found.values():
-        for scenario, split in item.scenarios.items():
-            uses.setdefault(scenario, []).append(new_use(item.kind, split))
+        for scenario in item.scenarios:
+            uses.setdefault(scenario, []).append(new_use(item.kind))
     check_uses(data, owner, uses)
     restored = store.deleted_items.restore(owner, item_ids)
     synced = sync_touched(data, owner, using_scenarios(store, owner, [item.metadata for item in restored]))

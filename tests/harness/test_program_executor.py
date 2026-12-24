@@ -8,6 +8,7 @@ import shutil
 import socket
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -17,7 +18,13 @@ import reef
 from reef.core.plugins import PluginConfigError
 from reef.execution.sandbox.bwrap import BwrapExecutor
 from reef.execution.sandbox.config import build_executor, host_sandbox
-from reef.execution.sandbox.process import LocalExecutor, SandboxLimits, SandboxUnavailableError
+from reef.execution.sandbox.process import (
+    LocalExecutor,
+    ProcessOutcome,
+    SandboxExecutor,
+    SandboxLimits,
+    SandboxUnavailableError,
+)
 from reef.execution.sandbox.seatbelt import SeatbeltExecutor
 from reef.protocol.base import ReefError
 
@@ -167,6 +174,80 @@ def test_sandbox_preflight_proves_the_host_can_nest_a_jail(monkeypatch) -> None:
     monkeypatch.setattr("reef.execution.sandbox.bwrap.subprocess.run", refuse)
     with pytest.raises(SandboxUnavailableError, match="cannot nest a bubblewrap jail on this host: boom"):
         BwrapExecutor().preflight()
+
+
+class Host:
+    """A host whose sandbox starts only while ``isolates``. ``outcome`` is what a program that runs in it leaves."""
+
+    def __init__(self, monkeypatch) -> None:
+        self.isolates = True
+        self.probes = 0
+        self.outcome = ProcessOutcome(0, "done", "")
+        monkeypatch.setattr("reef.execution.sandbox.process.PASSED_PROBES", set())
+        monkeypatch.setattr(shutil, "which", lambda name: f"/usr/bin/{name}")
+        # pasta refuses root, which the tests of a container can run as.
+        monkeypatch.setattr(os, "geteuid", lambda: 1000)
+        monkeypatch.setattr(subprocess, "run", self.probe)
+        monkeypatch.setattr("reef.execution.sandbox.process.run_process", self.run)
+
+    def probe(self, argv, **kwargs) -> subprocess.CompletedProcess:
+        self.probes += 1
+        return subprocess.CompletedProcess(argv, *((0, "", "") if self.isolates else (1, "", "no namespace")))
+
+    def run(self, argv, **kwargs) -> ProcessOutcome:
+        return self.outcome if self.isolates else ProcessOutcome(1, "", "no namespace")
+
+
+@pytest.mark.parametrize("sandbox", [BwrapExecutor, SeatbeltExecutor])
+def test_launches_with_the_same_settings_probe_the_host_once(
+    monkeypatch, tmp_path: Path, sandbox: type[SandboxExecutor]
+) -> None:
+    host = Host(monkeypatch)
+    launch = {"root": tmp_path, "workspace": tmp_path, "env": {}, "timeout": 10.0}
+    executor = sandbox()
+    # A caller copies the executor for each run, with the run's ports.
+    for port in (9000, 9001):
+        assert replace(executor, forward_ports=(port,)).launch(["true"], **launch) == host.outcome
+    assert host.probes == 1
+    # Startup and admission ask whether the host works now, and other settings are another question.
+    executor.preflight()
+    assert host.probes == 2
+    for settings in (
+        {"base_paths": (*executor.base_paths, str(tmp_path))},
+        {"egress_hosts": ("model:8000",)},
+        {"network": "isolated"},
+        {"limits": SandboxLimits(processes=64)},
+    ):
+        probes = host.probes
+        replace(executor, **settings).launch(["true"], **launch)
+        assert host.probes > probes, settings
+
+
+@pytest.mark.parametrize("sandbox", [BwrapExecutor, SeatbeltExecutor])
+def test_a_launch_fails_when_the_host_stops_isolating_after_a_probe_passed(
+    monkeypatch, tmp_path: Path, sandbox: type[SandboxExecutor]
+) -> None:
+    host = Host(monkeypatch)
+    launch = {"root": tmp_path, "workspace": tmp_path, "env": {}, "timeout": 10.0}
+    host.isolates = False
+    with pytest.raises(SandboxUnavailableError, match="no namespace"):
+        sandbox().launch(["true"], **launch)
+    # A failed probe is not remembered, and a passed one does not hide a sandbox that no longer starts.
+    host.isolates = True
+    sandbox().launch(["true"], **launch)
+    assert host.probes == 2
+    host.isolates = False
+    for _ in range(2):
+        with pytest.raises(SandboxUnavailableError, match="no namespace"):
+            sandbox().launch(["true"], **launch)
+    # The program's own failure is its outcome.
+    host.isolates = True
+    for host.outcome in (ProcessOutcome(2, "", "usage"), ProcessOutcome(1, "partial", "")):
+        assert sandbox().launch(["true"], **launch) == host.outcome
+    # A sandbox program that is gone fails the launch, although the probe passed with it.
+    monkeypatch.setattr(shutil, "which", lambda name: None)
+    with pytest.raises(SandboxUnavailableError, match="on PATH"):
+        sandbox().launch(["true"], **launch)
 
 
 def test_sandbox_argv_isolates_the_filesystem_env_and_network(monkeypatch, tmp_path: Path) -> None:

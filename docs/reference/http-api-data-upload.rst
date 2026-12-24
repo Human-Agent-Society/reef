@@ -8,6 +8,35 @@ or to a URI in the background. A create stores all its items or none. An identic
 response says whether every `sync <http-api-data-items.rst>`__ of the write ended within 30 seconds. The
 headers, the form of an error and the common errors are in `HTTP API <http-api.rst>`__.
 
+Expected set instances
+----------------------
+
+A set can be deleted and made again with the same name. Then a write that a client prepared for the first set can
+reach the second set. To prevent this, send the ``instance_id`` of each `stored set
+<http-api-data-items.rst#create-a-stored-set>`__ that you read with the write, as ``set_instances``:
+
+.. code:: json
+
+   {"benchmark": {"math-hard": "3f2a9c1b4d5e6f70"}}
+
+- A key is ``benchmark`` or ``trajectory_set``. Its value maps each set name to an ``instance_id``. Each has at least
+  one entry.
+- Each named set is in the ``benchmarks`` or ``trajectory_sets`` metadata of an item of the write. Records and
+  artifacts are in no set.
+- Reef stores the items only while each named set exists with its ``instance_id``. Otherwise an upload answers 412
+  ``precondition_failed`` with ``retryable`` false, and stores no item. Read the set again before you send another
+  write.
+- An import checks the sets in each of its transactions. A stale set fails the import: `Read an import`_ then gives
+  ``failed`` with ``SetRevisionConflictError`` in ``error``. The batches that the import stored before stay.
+- Without the key, Reef checks nothing. A ``null`` value is refused with 400.
+
+`Upload trajectories`_, `Upload tasks`_ and `Start an import`_ take ``set_instances``. A hold takes
+``set_instance_id`` (`Hold a benchmark <http-api-data-items.rst#hold-a-benchmark>`__). A server that checks them gives
+``instance_id`` in the JSON of a set. An older server answers 400 for either key in a JSON body, but it ignores the
+``set_instances`` query parameter of an upload and checks nothing. So during an upgrade, rely on the check of an upload
+only after every process that serves the data routes is upgraded: each data service replica, and each process that
+runs control and data together.
+
 Upload trajectories
 -------------------
 
@@ -44,6 +73,9 @@ Query parameter:
        The metadata of every item. Its ``kind`` is ``trajectory``. A scenario in ``scenarios`` must have this owner, and
        the deployment must train weights.
 
+   ``set_instances`` : JSON object : none
+       The `expected set instances`_ of the trajectory sets in ``metadata``.
+
 **Response:** 201:
 
 .. container:: config
@@ -62,9 +94,13 @@ Query parameter:
 .. container:: errors
 
    400
-       An invalid document (the error names the line), metadata or assignment, or an image that the deployment refuses.
+       An invalid document (the error names the line), metadata, ``set_instances`` or assignment, or an image that the
+       deployment refuses.
    409
        An ID exists with other content. Nothing is stored.
+   412
+       A set of ``set_instances`` is absent or has another ``instance_id`` (``precondition_failed``). No item is
+       stored.
    413
        A body over 10 MiB.
    415
@@ -116,6 +152,9 @@ each task at its top level. Reef checks each task with Harbor and copies it. The
    ``metadata`` : query, JSON object : {}
        The metadata of every task. Its ``kind`` is ``task``.
 
+   ``set_instances`` : query, JSON object : none
+       The `expected set instances`_ of the benchmarks in ``metadata``.
+
 The archive has these limits:
 
 .. list-table::
@@ -149,6 +188,9 @@ limits:
    ``metadata`` : object : {}
        The metadata of every task. Its ``kind`` is ``task``.
 
+   ``set_instances`` : object : none
+       The `expected set instances`_ of the benchmarks in ``metadata``.
+
 **Response:** 201:
 
 .. container:: config
@@ -173,6 +215,9 @@ limits:
        A referenced directory that is not in the partition of the owner.
    409
        A task exists with other files. Nothing is stored. Replace them with `Replace a task's files`_.
+   412
+       A benchmark of ``set_instances`` is absent or has another ``instance_id`` (``precondition_failed``). No item is
+       stored.
    413
        A body over its limit.
    415
@@ -390,6 +435,11 @@ Starts a background import of task or trajectory items from a URI. `Read an impo
    ``metadata`` : object : required
        The metadata of every item. Its ``kind`` is ``task`` or ``trajectory``.
 
+   ``set_instances`` : object : none
+       The `expected set instances`_ of the sets in ``metadata``. Each transaction of the import checks them. A set
+       that is absent or has another ``instance_id`` fails the import at once, with ``SetRevisionConflictError`` in
+       ``error``, and keeps the batches that it wrote before.
+
 **Response:** 202 with the status of the transfer:
 
 .. container:: config
@@ -420,7 +470,8 @@ Starts a background import of task or trajectory items from a URI. `Read an impo
 .. container:: errors
 
    400
-       A ``uri`` without ``://``, another key, or another ``kind``. Other problems fail the transfer later.
+       A ``uri`` without ``://``, another key, another ``kind``, or an invalid ``set_instances``, such as a set that
+       ``metadata`` does not name. Other problems fail the transfer later.
 
 **Example:**
 

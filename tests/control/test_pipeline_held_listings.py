@@ -144,7 +144,7 @@ class RecordingStore:
 
     def page(self, *, after_sequence: int = 0, limit: int = 256, kind: str | None = None) -> tuple[FakeStored, ...]:
         self.page_calls += 1
-        raise AssertionError("auto-mode read_store/has_unread_samples must not call page()")
+        raise AssertionError("auto-mode read_store must not call page()")
 
     def listing(
         self, *, after_sequence: int = 0, limit: int = 256, kind: str | None = None
@@ -188,7 +188,7 @@ def make_pipeline(
 
 
 @pytest.mark.unit
-def test_read_store_and_has_unread_samples_hold_listings_without_reading_content() -> None:
+def test_read_store_holds_listings_without_reading_content() -> None:
     listings = [
         ListedSample(1, "s1", "trajectory", "d1", "train", {}, "model", "g1", None, False),
         ListedSample(2, "t1", "task", "d2", "train", {}, None, None, None, False),
@@ -200,27 +200,15 @@ def test_read_store_and_has_unread_samples_hold_listings_without_reading_content
     store = RecordingStore(listings, contents)
     pipeline = make_pipeline(store, auto_ids=["s1"])
 
-    assert pipeline.sample_reads.has_unread_samples() is True
-    assert store.page_calls == 0
-    assert store.read_calls == []
-
     pipeline.sample_reads.read_store()
     assert store.page_calls == 0
     assert store.read_calls == []
     assert list(pipeline.untrained.held) == ["s1", "t1"]
     assert all(isinstance(value, ListedSample) for value in pipeline.untrained.held.values())
 
-    # status() and next_job_listing() use held metadata without reading content.
+    # status() uses held metadata without reading content.
     assert pipeline.status() == {"ready_samples": 1, "buffer_size": None}
-    assert pipeline.sample_reads.next_job_listing() == (
-        {"sample_id": "s1", "kind": "trajectory", "group": "g1", "component": "model", "train_count": 0},
-    )
     assert store.read_calls == []
-
-    # auto_entries reads content lazily only for the selected sample.
-    entries = pipeline.sample_reads.auto_entries()
-    assert [stored.sample_id for stored, _ in entries] == ["s1"]
-    assert store.read_calls == [["s1"]]
 
 
 @pytest.mark.unit

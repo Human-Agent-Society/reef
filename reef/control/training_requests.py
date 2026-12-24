@@ -18,11 +18,12 @@ control deletes after the work retention.
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 from dataclasses import dataclass
 
 from reef.core.training_request import TrainingRequest
 from reef.core.work.queue import WorkItem
+from reef.core.work.training import JOBS_QUEUE
 from reef.core.work.training_requests import (
     REQUEST_CANCELLED_ERROR,
     REQUEST_FAILURE_KEY,
@@ -35,6 +36,7 @@ from reef.core.work.training_requests import (
 )
 from reef.storage.coordination.work_queue import WorkConflictError, WorkQueue
 from reef.storage.scenario.records import RecordConflictError
+from reef.train.service.job_queue import unended_jobs
 
 logger = logging.getLogger(__name__)
 
@@ -115,6 +117,13 @@ class ScenarioTrainingRequests:
         if item is not None and not item.final and request_failure(item) is None:
             self.mark_failed(request_id, REQUEST_CANCELLED_ERROR)
         return item
+
+    def cancel_unrecorded_jobs(self, request_id: str, error: str, recorded: Collection[str]) -> None:
+        """Cancel each job of the request ``request_id`` that has not ended and whose ID is not in ``recorded``, the
+        running jobs that the scenario's trainers committed; the job fails with ``error``."""
+        for item, payload in unended_jobs(self.queue, self.scenario):
+            if payload.request is not None and payload.request.id == request_id and item.id not in recorded:
+                self.queue.cancel(JOBS_QUEUE, item.id, error)
 
     def failures(self) -> dict[str, str]:
         """What the failed step of each queued request said, by ID; a request whose step did not fail has none."""

@@ -7,7 +7,9 @@ import os
 import shlex
 import subprocess
 import sys
+import threading
 import types
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -57,8 +59,10 @@ class Process:
 class Filesystem:
     def __init__(self) -> None:
         self.files: dict[str, bytes] = {}
+        self.written: list[str] = []
 
     def write_bytes(self, data: bytes, path: str) -> None:
+        self.written.append(path)
         self.files[path] = bytes(data)
 
     def read_bytes(self, path: str) -> bytes:
@@ -200,16 +204,19 @@ def test_a_session_starts_a_tagged_sandbox_with_a_tunnel_for_each_forwarded_port
     assert isinstance(session, ModalSession)
     (options,) = created
     assert options["timeout"] == 600 + remote.SANDBOX_MARGIN_S
-    assert options["tags"] == {"reef": "sandbox", "reef_owner": "team"}
+    assert options["tags"] == {"reef": "sandbox", "reef_owner": "team", "reef_process": remote.PROCESS_ID}
     assert options["encrypted_ports"] == [TUNNEL_PORT_BASE, TUNNEL_PORT_BASE + 1]
     assert (
         options["image"].steps[0] == modal_sandbox.NODE_IMAGE and "npm install -g pi@1.0.0" in options["image"].steps
     )
     # Modal requires no header at a tunnel's address, so each relay request carries only the relay's secret.
-    assert started == [("https://tunnel-21080.modal.test", 8900, {}), ("https://tunnel-21081.modal.test", 8901, {})]
-    assert "/root/reef-relay.py" in sandbox.filesystem.files
+    assert sorted(started) == [
+        ("https://tunnel-21080.modal.test", 8900, {}),
+        ("https://tunnel-21081.modal.test", 8901, {}),
+    ]
+    assert sandbox.filesystem.written.count("/root/reef-relay.py") == 1
     relays = [args[-1] for args, _ in sandbox.commands if "reef-relay.py --port" in args[-1]]
-    assert len(relays) == 2 and "--tunnel-port 21081" in relays[1]
+    assert len(relays) == 2 and "--port 8901 --tunnel-port 21081" in max(relays)
     session.close()
     assert sandbox.terminated
     with pytest.raises(ProgramLaunchError, match="lives at most 86400 s"):
@@ -217,30 +224,49 @@ def test_a_session_starts_a_tagged_sandbox_with_a_tunnel_for_each_forwarded_port
 
 
 class TaggedSandbox(Sandbox):
-    def __init__(self, tags: dict[str, str]) -> None:
+    def __init__(self, owner: str, answering: threading.Barrier) -> None:
         super().__init__()
-        self.tags = tags
+        self.tags = {"reef": "sandbox", "reef_owner": owner}
+        self.answering = answering
 
     def get_tags(self) -> dict[str, str]:
+        self.answering.wait(timeout=10)
         return self.tags
 
 
 @pytest.mark.unit
 def test_a_restart_stops_only_the_sandboxes_its_deployment_left(monkeypatch) -> None:
-    mine, theirs = TaggedSandbox({"reef": "sandbox", "reef_owner": "team"}), TaggedSandbox(
-        {"reef": "sandbox", "reef_owner": "other"}
-    )
+    # Each call for a sandbox waits for the others: Reef sends them at the same time.
+    answering = threading.Barrier(4)
+    mine, more, theirs, live = (TaggedSandbox(owner, answering) for owner in ("team", "team", "other", "team"))
+    # A sandbox that this process started after a failed sweep is no leftover.
+    live.tags[remote.PROCESS_LABEL] = remote.PROCESS_ID
 
     def listing(*, app_id: str, tags: dict[str, str]) -> list[TaggedSandbox]:
         assert app_id == "ap-1"
         assert tags == {"reef": "sandbox", "reef_owner": "team"}
-        return [mine, theirs]
+        return [mine, more, theirs, live]
 
     fake_modal(monkeypatch, [])
     monkeypatch.setattr(sys.modules["modal"].Sandbox, "list", staticmethod(listing))
-    assert ModalExecutor(owner="team").reap() == 1
-    assert mine.terminated and not theirs.terminated
+    assert ModalExecutor(owner="team").reap() == 2
+    assert mine.terminated and more.terminated and not theirs.terminated and not live.terminated
     assert ModalExecutor().reap() == 0
+
+
+@pytest.mark.unit
+def test_a_listing_that_fails_later_still_stops_the_leftovers_it_gave(monkeypatch) -> None:
+    left = TaggedSandbox("team", threading.Barrier(1))
+
+    def listing(*, app_id: str, tags: dict[str, str]) -> Iterator[TaggedSandbox]:
+        yield left
+        raise OSError("the listing failed")
+
+    fake_modal(monkeypatch, [])
+    monkeypatch.setattr(sys.modules["modal"].Sandbox, "list", staticmethod(listing))
+    with pytest.raises(OSError, match="the listing failed"):
+        ModalExecutor(owner="team").reap()
+    assert left.terminated
 
 
 @pytest.mark.unit

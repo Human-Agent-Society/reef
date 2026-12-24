@@ -11,14 +11,12 @@ from reef.artifact.backend import RepositoryBackend
 from reef.artifact.components import ScenarioComponents
 from reef.artifact.composite import compose_snapshot
 from reef.artifact.sources import SourceFiles
-from reef.control.recipe.base import Recipe
 from reef.control.scenario.live_objects import LiveObjects, check_root_start, default_start
-from reef.control.trainers.training_slot import TrainingSlot
 from reef.core.components import COMPONENTS_METADATA_KEY, RECORDS_COMPONENT
 from reef.core.snapshot import SCENARIO_METADATA_KEY, ItemIdentity, RootSource
 from reef.protocol.base import ReefError
 from reef.storage.scenario.commits import scenario_metadata_for
-from reef.train.component import ScenarioRoot, TrainingComponent
+from reef.train.component import ScenarioRoot
 from reef.train.harness_backend.facts import HARNESS_COMPONENT
 
 
@@ -52,7 +50,7 @@ class ItemStart:
 
 @dataclass(frozen=True)
 class ModelStart:
-    """The model that a new scenario names: its root snapshot holds the recipe's default start of that model.
+    """The model that a new scenario names: its root snapshot holds the default start of that model.
 
     Values: ``model`` is a non-empty string without surrounding white space: a model that the deployment's runtime
     answers for, such as a provider's model name. The root's ``RootSource`` keeps it as the input ``MODEL_INPUT``
@@ -70,39 +68,31 @@ class ModelStart:
 
 def register_scenario(
     live: LiveObjects,
-    recipe: Recipe,
     requested: tuple[str, ...],
     local_artifact_dir: Path | None,
     scenario: str,
     backend: RepositoryBackend,
     components: ScenarioComponents,
     start: ItemStart | ModelStart | None,
-    *,
-    training_slot: TrainingSlot,
-    automatic_components: tuple[TrainingComponent, ...],
 ) -> None:
     """Write the root snapshot of the new scenario and register it with ``backend``.
 
-    The root holds the artifact item ``start`` in its component, or the recipe's default start
+    The root holds the artifact item ``start`` in its component, or the default start
     (``reef.control.scenario.live_objects.default_start``) when ``start`` is ``None``. A root of several components holds each other
     component's default start; a default start with files outside the component directories raises
     ``ReefError``. The registration metadata records the root's ``RootSource`` and, for several components, the
     manifest of the components that the root makes. An item that the component's layout or admission check
     refuses raises ``ValueError``, and so does an item root that the training component cannot
     start from (``reef.control.scenario.live_objects.check_root_start``), or the default root of a scenario that
-    trains its harness alone on training requests (``requested``, the ``request_components`` of the scenario) that
+    trains its harness alone on training requests (``requested``, the ``request_components`` of the deployment) that
     the harness backend cannot start from.
 
-    ``automatic_components`` are the training components that the scenario submits jobs to without a request
-    (``reef.control.scenario.factory.automatic_training_components``). A root that holds a training start binds
-    ``training_slot`` to the scenario for each of them, as its first load does, so of several creations at once one
-    gets the training. Raise ``ReefError`` when another scenario holds it. The binding stays when a later step
-    fails: the caller ends it (``TrainingSlot.unbind``). Nothing is registered after a refusal.
+    Nothing is registered after a refusal.
     """
     if local_artifact_dir is not None:
         local_artifact_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="reef-root-", dir=local_artifact_dir) as work:
-        root, source = root_snapshot(live, recipe, components, start, Path(work))
+        root, source = root_snapshot(live, components, start, Path(work))
         if isinstance(start, ItemStart):
             check_root_start(live, ScenarioRoot(root, source))
         elif start is None and requested == (HARNESS_COMPONENT,):
@@ -127,18 +117,15 @@ def register_scenario(
             }
         else:
             registration_metadata[COMPONENTS_METADATA_KEY] = root.metadata[COMPONENTS_METADATA_KEY]
-        if not source.empty_weights:
-            for component in automatic_components:
-                training_slot.bind(scenario, component, training_slot.life(scenario))
         backend.register(root, metadata=registration_metadata)
 
 
 def root_snapshot(
-    live: LiveObjects, recipe: Recipe, components: ScenarioComponents, start: ItemStart | ModelStart | None, work: Path
+    live: LiveObjects, components: ScenarioComponents, start: ItemStart | ModelStart | None, work: Path
 ) -> tuple[Artifact, RootSource]:
     """The unpublished root snapshot of the new scenario that ``components`` serves, under ``work``,
-    and its source. The components that no item starts hold the default start of the recipe that the scenario
-    runs (``scenario_recipe``), of the model of a ``ModelStart``.
+    and its source. The components that no item starts hold the default start, of the
+    model of a ``ModelStart``.
 
     Raise ``ValueError`` for an item that the component's layout or admission check refuses, and ``ReefError``
     for a default start of several components with files outside the component directories."""
@@ -155,10 +142,10 @@ def root_snapshot(
             return stored, source
         item = (component, stored)
         # The item fills one component; the default start fills the others.
-        default = default_start(recipe, live)
+        default = default_start(live)
     else:
         model = None if start is None else start.model
-        default = default_start(recipe, live, model)
+        default = default_start(live, model)
         source = RootSource("default", inputs=default.inputs)
     tree = work / "default"
     tree.mkdir()

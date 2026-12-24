@@ -177,16 +177,6 @@ class CommitPendingError(ResourceConflictError):
     retryable = True
 
 
-class TrainingJobRunningError(ResourceConflictError):
-    """A running training job forbids a change of its scenario: after it, nothing would finish the job.
-
-    Its code is ``training_job_running``. It is retryable: the same request passes once the job ended.
-    """
-
-    code = "training_job_running"
-    retryable = True
-
-
 class TrainingStartRefusedError(ReefError):
     """A trainer cannot start training from the artifact it was given; nothing changed. Its code is
     ``training_start_refused``."""
@@ -236,7 +226,8 @@ class UpstreamStatusError(ReefError):
     502, and ``retry_after_seconds`` and ``limit`` are None. The upstream processed that request, so a caller
     that sends a refused request again does not send this one again. The constructor raises ``ValueError`` for
     another combination. ``HttpInferenceHandler.post_json`` makes both kinds, ``TokenNativeChatHandler`` makes
-    the second kind for an answer without a usable sample, and the evaluation endpoint reads the flag.
+    the second kind for an answer without a usable sample, and the evaluation endpoint reads the flag. An
+    ``UpstreamCallPolicy`` makes the first kind for a call that it refuses in the upstream's place.
 
     ``code`` is the value of ``limit``, or ``upstream_error`` without a limit. ``retryable`` is True when ``limit`` is
     ``RATE``, or when there is no limit and the upstream answered 408, 429 or a 5xx; an unusable answer is not

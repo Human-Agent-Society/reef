@@ -49,6 +49,7 @@ from reef.harness.adapters import get_adapter
 from reef.protocol.evaluation.scores import RolloutScore
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.evaluations import StoredEvaluation
+from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
 from reef.train.harness_backend.facts import HarnessFacts
 
 
@@ -378,16 +379,12 @@ def test_a_scenario_activation_overrides_the_default_rule_and_applies_again_afte
             active = await created(client, tmp_path, "add")
             assert await settings_of(client) == {
                 "scenario": "s",
-                # A scenario that runs no recipe of its own trains on training requests alone.
-                "training_mode": "manual",
                 "artifact_evaluation": None,
                 "activation": None,
                 "effective_activation": {"module": "always", "config": {}},
                 "serving_config": {},
                 "effective_serving_config": {"weights": {}},
                 "served": {"weights": {active: 100}},
-                "samples_config": {},
-                "recipe": None,
                 "model": None,
                 "job_parameters": {"trajectory": {}, "task": {}},
             }
@@ -708,8 +705,16 @@ def test_a_dedicated_start_survives_control_restart_and_cannot_admit_after_cance
                 first = await taken(queue)
                 assert len(queue.items(EVALUATIONS_QUEUE, kind=EVALUATION_ROLLOUT_KIND)) == 1
                 # The endpoint is still needed even after its own queue retention window.
-                monkeypatch.setattr(work_retention, "time", SimpleNamespace(time=lambda: time.time() + 1000000))
-                dispatcher.lifecycle.sweeper.sweep()
+                with monkeypatch.context() as patched:
+                    patched.setattr(work_retention, "time", SimpleNamespace(time=lambda: time.time() + 1000000))
+                    # Only the sweep sees the later time: the serving worker would find its lease expired.
+                    sweeping = threading.get_ident()
+                    patched.setattr(
+                        queue.database,
+                        "current_time",
+                        lambda: time.time() + (1000000 if threading.get_ident() == sweeping else 0),
+                    )
+                    dispatcher.lifecycle.sweeper.sweep()
                 assert evaluations.reads.preparation(evaluation_id).state == "finished"
                 evaluations.cancel("s", evaluation_id)
                 evaluations.run_again("s", evaluation_id, "resume")
@@ -726,12 +731,16 @@ def test_a_dedicated_start_survives_control_restart_and_cannot_admit_after_cance
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize("queue_ahead_seconds", [-3600.0, 0.0, 3600.0])
 def test_dedicated_start_failure_ends_the_evaluation_without_failing_any_rollout(
-    dispatcher_stack, tmp_path, monkeypatch
+    dispatcher_stack, tmp_path, monkeypatch, queue_ahead_seconds
 ):
     runtime = ArtifactRuntime()
     monkeypatch.setattr(runtime, "serving_config", dict)
     runtime.serve_error = "server refused the weights"
+    # The queue's clock can differ from the clock of this process, which gives an evaluation its start and end. It is set
+    # before the workers start, so that no lease sees it change.
+    monkeypatch.setattr(SQLiteCoordinationDatabase, "current_time", lambda self: time.time() + queue_ahead_seconds)
     dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(runtime)))
 
     async def run():

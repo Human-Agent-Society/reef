@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import errno
 import json
 import threading
 import time
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock
@@ -22,24 +24,31 @@ from tests.support.rollout_worker import (
     ANSWER,
     PAYMENT,
     PAYMENT_ERROR,
+    PREPARATION_OPEN,
     RATE,
     WRAPPED_402,
     AnsweringEndpoints,
     CalledThenFailedLab,
     CalledThenVerifierSandboxErrorLab,
     CallingLab,
+    EnvironmentLab,
+    FakeSandboxService,
     HeldEndpoints,
     HeldTaskEndpoints,
     HoldCheckingLab,
     NoSandboxLab,
     OpenEndpoints,
     ReadingObserver,
+    RecordedPreparation,
+    RecordingPreparer,
     SandboxErrorLab,
+    SandboxLab,
     ServedWorker,
     ServingRefusedWorker,
     TimedOutThenScoredLab,
     ToolTaskEndpoints,
     UnreachableEndpoints,
+    add_rollout,
     candidate_artifacts,
     kept_codes,
     provider_rollouts,
@@ -71,10 +80,20 @@ from reef.evaluation.service.endpoints import LocalCandidateEndpoints
 from reef.evaluation.service.harnesses import TreeHarness, agent_harness, artifact_agent, harbor_agent, terminus_agent
 from reef.evaluation.service.rollout_results import failed_attempt
 from reef.evaluation.service.trials import EvaluationTrial
-from reef.evaluation.service.worker import EvaluationRolloutWorker
+from reef.evaluation.service.worker import EvaluationRolloutWorker, preparation_of
 from reef.execution.workers import ItemDeferredError, ItemFailedError
 from reef.harness.harbor.rollouts import DEFAULT_AGENT
 from reef.harness.harbor.terminus import ContextEndedTerminus2, Terminus2WithDeps
+from reef.plugins.evaluation import (
+    EvaluationRollout,
+    PolicyModel,
+    PreparedRollout,
+    ReefEvalLab,
+    RolloutPreparer,
+    RolloutRow,
+    TaskLab,
+    TrialObserver,
+)
 from reef.protocol.base import ReefError
 from reef.protocol.evaluation.scores import FAILED, RolloutScore
 from reef.storage.coordination.work_queue import WorkLeaseLostError
@@ -186,6 +205,368 @@ def test_the_trial_observer_reads_a_failed_trial_and_its_failure_changes_nothing
     assert exception == "SandboxError: the image did not build"
     failed = "the trial observer failed on rollout evaluation_rollout:e1:00002:00000"
     assert (failed in caplog.text) == failing
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("has_lab", [True, False])
+def test_a_deployment_prepares_the_harness_and_the_lab_of_an_attempt(tmp_path, has_lab):
+    trials: list[tuple[object, str, TaskLab]] = []
+
+    class VariantLab(TaskLab):
+        def __init__(self, inner: TaskLab, variant: str) -> None:
+            self.inner = inner
+            self.variant = variant
+
+        async def run(self, task_path, agent, *, key, tags, overrides) -> RolloutRow:
+            trials.append((agent["name"], self.variant, self.inner))
+            return RolloutRow(rewards={}, error="the variant ran")
+
+        async def build_environment(self, task_path, *, overrides) -> str:
+            return await self.inner.build_environment(task_path, overrides=overrides)
+
+    class VariantRollout(PreparedRollout):
+        def __init__(self, rollout: EvaluationRollout, variant: str) -> None:
+            super().__init__(rollout)
+            self.variant = variant
+
+        def wrap_lab(self, lab: TaskLab) -> TaskLab:
+            return VariantLab(lab, self.variant)
+
+    class VariantPreparer(RolloutPreparer):
+        @contextmanager
+        def prepare(self, rollout: EvaluationRollout, attempt: int) -> Iterator[PreparedRollout]:
+            yield VariantRollout(replace(rollout, agent={"name": "variant-agent"}), f"variant-{attempt}")
+
+    lab = NoSandboxLab(tmp_path / "trials") if has_lab else None
+    worker = ServedWorker(
+        memory_coordination().work_queue,
+        OpenEndpoints(tmp_path / "tasks"),
+        worker_id="w",
+        lab=lab,
+        rollout_preparer=VariantPreparer(),
+        work_directory=tmp_path / "work",
+    )
+    with pytest.raises(ReefError, match="the variant ran"):
+        worker.score(rollout(), threading.Event(), 2)
+    [(agent, variant, inner)] = trials
+    assert (agent, variant) == ("variant-agent", "variant-2")
+    if has_lab:
+        assert inner is lab
+    else:
+        # A worker without a lab of its own runs reef-eval's lab in the directory of the attempt.
+        assert isinstance(inner, ReefEvalLab) and inner.work_dir.parent.parent == tmp_path / "work"
+    with pytest.raises(TypeError, match="rollout is an EvaluationRollout"):
+        PreparedRollout(rollout().to_json())
+
+
+@pytest.mark.unit
+def test_the_preparation_is_open_from_before_the_task_hold_until_after_the_score(tmp_path):
+    prepared_agent = {"name": "prepared", "kwargs": {"api_base": "{base_url}/v1"}}
+    preparer = RecordingPreparer({"agent": prepared_agent})
+    events = preparer.events
+
+    class RecordedEndpoints(AnsweringEndpoints):
+        @contextmanager
+        def held_task_version(self, rollout: EvaluationRollout) -> Iterator[tuple[Path, str | None]]:
+            events.append(("hold", rollout.agent, PREPARATION_OPEN.get()))
+            yield self.task_version(rollout)
+            events.append("release")
+
+    class RecordedObserver(TrialObserver):
+        def observe(self, trial: EvaluationTrial) -> None:
+            events.append(("observe", trial.attempt, PREPARATION_OPEN.get()))
+
+    worker = ServedWorker(
+        memory_coordination().work_queue,
+        RecordedEndpoints(tmp_path / "tasks"),
+        worker_id="w",
+        lab=EnvironmentLab(),
+        trial_observer=RecordedObserver(),
+        rollout_preparer=preparer,
+    )
+    assert worker.score(rollout(), threading.Event(), 2).score.value == 1.0
+    assert events == [
+        ("open", rollout(), 2),
+        ("hold", prepared_agent, True),
+        ("trial", "prepared", True),
+        ("observe", 2, True),
+        "release",
+        "close",
+    ]
+    assert not PREPARATION_OPEN.get()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("ending", ["failed-trial", "no-capacity", "lost-lease"])
+def test_the_preparation_closes_once_when_its_trial_gives_no_score(tmp_path, monkeypatch, ending):
+    monkeypatch.setattr("reef.evaluation.service.worker.LEASE_CHECK_S", 0.01)
+    lease_lost = threading.Event()
+
+    class LeaseLosingLab(SandboxLab):
+        """Its trial loses the lease of the worker, and then runs until the worker cancels it."""
+
+        async def run(self, task_path, agent, *, key, tags, overrides) -> RolloutRow:
+            lease_lost.set()
+            return await super().run(task_path, agent, key=key, tags=tags, overrides=overrides)
+
+    trials = tmp_path / "trials"
+    lab, error = {
+        "failed-trial": (NoSandboxLab(trials), ReefError),
+        "no-capacity": (SandboxErrorLab(trials, "SandboxCapacityError", "full"), ItemDeferredError),
+        "lost-lease": (LeaseLosingLab(trials, FakeSandboxService(), threading.Event()), WorkLeaseLostError),
+    }[ending]
+    preparer = RecordingPreparer()
+    endpoints = OpenEndpoints(tmp_path / "tasks")
+    worker = ServedWorker(
+        memory_coordination().work_queue, endpoints, worker_id="w", lab=lab, rollout_preparer=preparer
+    )
+    with pytest.raises(error):
+        worker.score(rollout(), lease_lost, 1)
+    assert preparer.events == [("open", rollout(), 1), ("trial", "x", True), "close"]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("owner", "step"), [(OpenEndpoints, "held_task_version"), (RecordedPreparation, "wrap_lab")])
+def test_the_preparation_closes_once_when_a_step_before_the_trial_fails(tmp_path, monkeypatch, owner, step):
+    monkeypatch.setattr(owner, step, Mock(side_effect=OSError("the step failed")))
+    preparer = RecordingPreparer()
+    worker = ServedWorker(
+        memory_coordination().work_queue,
+        OpenEndpoints(tmp_path / "tasks"),
+        worker_id="w",
+        lab=NoSandboxLab(tmp_path / "trials"),
+        rollout_preparer=preparer,
+    )
+    with pytest.raises(OSError, match="the step failed"):
+        worker.score(rollout(), threading.Event(), 1)
+    assert preparer.events == [("open", rollout(), 1), "close"]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("raised", "state", "error", "given_back"),
+    [
+        (ItemFailedError("no such variant"), "failed", "no such variant", 0),
+        (ItemDeferredError("no free license"), "failed", CAPACITY_WAIT_ERROR, 1),
+        (ReefError("the registry timed out"), "queued", "ReefError: the registry timed out", 0),
+        (asyncio.CancelledError(), "queued", "ReefError: the rollout preparer was cancelled while it opened", 0),
+    ],
+    ids=["fails-for-good", "waits", "retries", "cancelled"],
+)
+def test_the_error_of_an_opening_preparation_decides_whether_its_rollout_fails_waits_or_retries(
+    tmp_path, raised, state, error, given_back
+):
+    class RefusingPreparer(RolloutPreparer):
+        def prepare(self, rollout: EvaluationRollout, attempt: int) -> AbstractContextManager[PreparedRollout]:
+            raise raised
+
+    queue = memory_coordination().work_queue
+    add_rollout(queue, rollout())
+    worker = ServingRefusedWorker(
+        queue, OpenEndpoints(tmp_path / "tasks"), worker_id="w", rollout_preparer=RefusingPreparer()
+    )
+    assert worker.run_once()
+    item = queue.read(EVALUATIONS_QUEUE, rollout().item_id())
+    assert (item.state, item.error, item.attempt_count) == (state, error, 1)
+    assert item.stopped_attempt_count == item.deferred_attempt_count == given_back
+    assert FAILURE_CAUSE_METADATA not in item.metadata
+
+
+@pytest.mark.unit
+def test_an_error_of_a_closing_preparation_replaces_a_wait_for_capacity(tmp_path):
+    queue = memory_coordination().work_queue
+    add_rollout(queue, rollout())
+    worker = ServedWorker(
+        queue,
+        OpenEndpoints(tmp_path / "tasks"),
+        worker_id="w",
+        lab=SandboxErrorLab(tmp_path / "trials", "SandboxCapacityError", "full"),
+        rollout_preparer=RecordingPreparer(close_error=RuntimeError("the cleanup failed")),
+    )
+    assert worker.run_once()
+    item = queue.read(EVALUATIONS_QUEUE, rollout().item_id())
+    # The rollout does not wait: it runs again, and the attempt counts.
+    assert (item.state, item.error) == ("queued", "RuntimeError: the cleanup failed")
+    assert (item.attempt_count, item.stopped_attempt_count, item.deferred_attempt_count) == (1, 0, 0)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"task_name": "other"},
+        {"repeat": 1},
+        {"model": PolicyModel("other", "a")},
+        {"sandbox": "e2b"},
+        {"owner": "other"},
+        {"task_digest": "a" * 64},
+    ],
+    ids=lambda changes: next(iter(changes)),
+)
+def test_a_preparer_that_changes_more_than_the_harness_fails_the_rollout_for_good(tmp_path, changes):
+    preparer = RecordingPreparer({"agent": {"name": "prepared"}, **changes})
+    worker = ServingRefusedWorker(
+        memory_coordination().work_queue,
+        OpenEndpoints(tmp_path / "tasks"),
+        worker_id="w",
+        lab=NoSandboxLab(tmp_path / "trials"),
+        rollout_preparer=preparer,
+    )
+    with pytest.raises(ItemFailedError) as caught:
+        worker.score(rollout(), threading.Event(), 1)
+    assert str(caught.value) == "the rollout preparer changed more than the harness of the rollout"
+    assert preparer.events == [("open", rollout(), 1), "close"]
+    assert list(tmp_path.iterdir()) == [], "the worker resolved the task or ran a trial"
+
+
+@pytest.mark.unit
+def test_a_preparer_that_changes_the_selection_in_place_fails_the_rollout_for_good(tmp_path):
+    class SelectionEditor(RolloutPreparer):
+        """A test preparer, with no state, for a rollout whose ``selection`` maps ``"weights"`` to a mapping with the
+        key ``"model"``. ``prepare`` sets that key to ``"other"`` in place, and gives the same rollout."""
+
+        @contextmanager
+        def prepare(self, rollout, attempt):
+            rollout.selection["weights"]["model"] = "other"
+            yield PreparedRollout(rollout)
+
+    worker = ServingRefusedWorker(
+        memory_coordination().work_queue,
+        OpenEndpoints(tmp_path / "tasks"),
+        worker_id="w",
+        lab=NoSandboxLab(tmp_path / "trials"),
+        rollout_preparer=SelectionEditor(),
+    )
+    with pytest.raises(ItemFailedError, match="changed more than the harness"):
+        worker.score(replace(rollout(), selection={"weights": {"model": "a"}}), threading.Event(), 1)
+
+
+@pytest.mark.unit
+def test_a_preparer_that_gives_1_for_a_true_serving_setting_fails_the_rollout_for_good(tmp_path):
+    queued = replace(rollout(), serving_config={"dedicated_evaluation": True})
+    preparer = RecordingPreparer({"serving_config": {"dedicated_evaluation": 1}})
+    worker = ServingRefusedWorker(
+        memory_coordination().work_queue,
+        OpenEndpoints(tmp_path / "tasks"),
+        worker_id="w",
+        lab=NoSandboxLab(tmp_path / "trials"),
+        rollout_preparer=preparer,
+    )
+    # Python's 1 == True, but only True selects the dedicated server.
+    with pytest.raises(ItemFailedError, match="changed more than the harness"):
+        worker.score(queued, threading.Event(), 1)
+
+
+@pytest.mark.unit
+def test_an_error_of_a_closing_preparation_replaces_a_score(tmp_path):
+    trials: list[tuple[int, str]] = []
+
+    class RecordedObserver(TrialObserver):
+        def observe(self, trial: EvaluationTrial) -> None:
+            trials.append((trial.attempt, trial.error))
+
+    prepared_agent = {"name": "prepared", "kwargs": {"api_base": "{base_url}/v1"}}
+    preparer = RecordingPreparer({"agent": prepared_agent}, close_error=RuntimeError("the cleanup failed"))
+    worker = ServedWorker(
+        memory_coordination().work_queue,
+        AnsweringEndpoints(tmp_path / "tasks"),
+        worker_id="w",
+        lab=EnvironmentLab(),
+        trial_observer=RecordedObserver(),
+        rollout_preparer=preparer,
+    )
+    with pytest.raises(RuntimeError, match="the cleanup failed"):
+        worker.score(rollout(), threading.Event(), 1)
+    # The trial ended without an error, and the block closed after it.
+    assert trials == [(1, "")] and preparer.events[-1] == "close"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("close_error", [ItemDeferredError("no license"), asyncio.CancelledError("no license")])
+def test_a_closing_preparation_that_asks_to_wait_fails_its_scored_attempt(tmp_path, close_error):
+    queue = memory_coordination().work_queue
+    add_rollout(queue, rollout())
+    prepared_agent = {"name": "prepared", "kwargs": {"api_base": "{base_url}/v1"}}
+    worker = ServedWorker(
+        queue,
+        AnsweringEndpoints(tmp_path / "tasks"),
+        worker_id="w",
+        lab=EnvironmentLab(),
+        rollout_preparer=RecordingPreparer({"agent": prepared_agent}, close_error=close_error),
+    )
+    assert worker.run_once()
+    item = queue.read(EVALUATIONS_QUEUE, rollout().item_id())
+    # A close never makes the attempt wait or stop the worker: the attempt counts, and the rollout runs again.
+    assert item.state == "queued" and item.error.endswith(
+        f"raised {type(close_error).__name__} while it closed: no license"
+    )
+    assert (item.attempt_count, item.deferred_attempt_count) == (1, 0)
+
+
+@pytest.mark.unit
+def test_a_cancellation_of_wrap_lab_fails_the_attempt(tmp_path):
+    class CancelledWrap(PreparedRollout):
+        def wrap_lab(self, lab: TaskLab) -> TaskLab:
+            raise asyncio.CancelledError
+
+    class CancellingPreparer(RolloutPreparer):
+        @contextmanager
+        def prepare(self, rollout: EvaluationRollout, attempt: int) -> Iterator[PreparedRollout]:
+            yield CancelledWrap(rollout)
+
+    queue = memory_coordination().work_queue
+    add_rollout(queue, rollout())
+    worker = ServedWorker(
+        queue,
+        AnsweringEndpoints(tmp_path / "tasks"),
+        worker_id="w",
+        lab=EnvironmentLab(),
+        rollout_preparer=CancellingPreparer(),
+    )
+    assert worker.run_once()
+    item = queue.read(EVALUATIONS_QUEUE, rollout().item_id())
+    assert (item.state, item.attempt_count) == ("queued", 1)
+    assert item.error == "ReefError: the rollout preparation was cancelled while it wrapped the lab"
+
+
+@pytest.mark.unit
+def test_a_failed_attempt_keeps_its_cause_when_its_preparation_fails_to_close(tmp_path):
+    preparer = RecordingPreparer(
+        {"agent": {"name": "prepared"}, "task_name": "other"}, close_error=RuntimeError("the cleanup failed")
+    )
+    worker = ServingRefusedWorker(
+        memory_coordination().work_queue,
+        OpenEndpoints(tmp_path / "tasks"),
+        worker_id="w",
+        lab=NoSandboxLab(tmp_path / "trials"),
+        rollout_preparer=preparer,
+    )
+    with pytest.raises(ItemFailedError, match="changed more than the harness"):
+        worker.score(rollout(), threading.Event(), 1)
+    assert preparer.events[-1] == "close"
+    # The failure keeps its own cause.
+    with pytest.raises(ItemFailedError, match="refused") as caught, preparation_of(preparer, rollout(), 1):
+        raise ItemFailedError("refused") from LookupError("HTTP 402")
+    assert isinstance(caught.value.__cause__, LookupError)
+
+
+@pytest.mark.unit
+def test_a_prepared_harness_keeps_the_calls_and_the_payload_on_the_queued_rollout(tmp_path):
+    preparer = RecordingPreparer({"agent": {"name": "prepared", "kwargs": {"api_base": "{base_url}/v1"}}})
+    with scripted_provider([ANSWER]) as (url, _):
+        queue, (value,), worker, artifacts = provider_rollouts(
+            tmp_path, url, CallingLab(2, reward=1.0), rollout_preparer=preparer
+        )
+        assert worker.run_once()
+    item = queue.read(EVALUATIONS_QUEUE, value.item_id())
+    assert (item.state, item.payload) == ("finished", value.to_json())
+    assert item.metadata[AGENT_CALLS_METADATA] == {"1": 2}
+    assert kept_codes(worker, artifacts) == [(200, None), (200, None)]
+    for index, kept in enumerate(artifacts.add_evaluation_call.call_args_list):
+        assert kept.args[:3] == ("s", "e1", "artifact-1")
+        summary = kept.args[3].summary
+        assert (summary.task_index, summary.repeat, summary.attempt, summary.index) == (2, 0, 1, index)
+    assert ("trial", "prepared", True) in preparer.events
 
 
 def test_each_trial_runs_in_a_directory_of_its_own_under_the_work_directory(tmp_path) -> None:
@@ -566,11 +947,19 @@ def test_cleanup_after_a_failed_candidate_read(tmp_path, monkeypatch, cancel_err
 
 
 @pytest.mark.unit
-def test_a_tree_rollout_whose_task_needs_what_the_agent_lacks_fails_for_good_before_serving(tmp_path):
+@pytest.mark.parametrize("prepared", [False, True], ids=["queued-tree", "prepared-tree"])
+def test_a_tree_rollout_whose_task_needs_what_the_agent_lacks_fails_for_good_before_serving(tmp_path, prepared):
     queue = SQLWorkQueue(SQLiteCoordinationDatabase(None), max_attempts={EVALUATIONS_QUEUE: 3})
-    value = replace(rollout(), agent=None, tree=TreeHarness("codex", "openai-responses", {}))
+    harness = {"agent": None, "tree": TreeHarness("codex", "openai-responses", {})}
+    # The check is on the harness that runs, so a preparer that gives the tree does not skip it.
+    value = rollout() if prepared else replace(rollout(), **harness)
     queue.append(NewWork(EVALUATIONS_QUEUE, value.item_id(), "s", EVALUATION_ROLLOUT_KIND, value.to_json()))
-    worker = ServingRefusedWorker(queue, ToolTaskEndpoints(tmp_path), worker_id="evaluation-1")
+    worker = ServingRefusedWorker(
+        queue,
+        ToolTaskEndpoints(tmp_path),
+        worker_id="evaluation-1",
+        rollout_preparer=RecordingPreparer(harness) if prepared else None,
+    )
 
     assert worker.run_once() is True
     failed = queue.read(EVALUATIONS_QUEUE, value.item_id())

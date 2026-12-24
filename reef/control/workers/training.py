@@ -3,13 +3,14 @@
 A cycle prepares the trainer's next commit outside the scenario's registry
 lock, because the preparation can take a while (a job's submission, or the
 read of a job's checkpoints). Then it commits under that lock. A
-worker whose trainer has a training job or a pipeline background job (such
-as a judge call) running looks again every ``POLL_SECONDS``, since a job's
-checkpoints and a judgment arrive without a new record.
+worker whose trainer has a training job running looks again
+every ``POLL_SECONDS``, since a job's checkpoints arrive without a wake.
 A cycle that fails waits before the next one, longer after each failure in a
 row (``failed_cycle_delay_seconds``); a cycle that ends without an error
 clears the wait. A reload after a failure starts a new worker, which keeps the
 wait, so a cycle that always fails does not run again at once.
+A submission that fails without a refusal of the job is repeated in this way, because the training backend may have
+accepted the job and only its answer is lost (``LocalTrainingWorkers.settle_submission_error``).
 The workers also close the instances that a reload replaced.
 """
 
@@ -23,10 +24,11 @@ from dataclasses import dataclass, field
 from threading import Event, Lock, Thread
 from typing import Any, Literal
 
-from reef.control.recipe.channel import RecipeHostError
 from reef.control.scenario.registry import InstanceState, ScenarioRegistry
 from reef.control.scenario.scenario import Scenario
+from reef.control.trainers.training_slot import TrainingBoundError
 from reef.control.training_errors import TrainingErrors, error_text, local_error_source
+from reef.core.errors import InternalError, MissingResourceError, TrainingStartRefusedError
 from reef.inference.types import RuntimeContractError
 
 logger = logging.getLogger(__name__)
@@ -37,6 +39,12 @@ POLL_SECONDS = 2.0
 FIRST_RETRY_SECONDS = 2.0
 #: The longest wait after failed cycles.
 MAX_RETRY_SECONDS = 60.0
+#: How long after its first failed submission a request is submitted again, before it fails.
+SUBMISSION_RETRY_SECONDS = 600.0
+#: The errors that say that the job of a request cannot train: the refusal of a training component
+#: (``TrainingComponent.submit``) or of a start, a start that does not exist, and a process that trains another
+#: scenario. After any other error, the training backend may have accepted the job.
+SUBMISSION_REFUSALS = (ValueError, MissingResourceError, TrainingStartRefusedError, TrainingBoundError)
 #: Maximum retries for checking whether an unloaded scenario with a pending job was deleted.
 DELETE_CANCEL_MAX_ATTEMPTS = 5
 
@@ -47,6 +55,11 @@ def failed_cycle_delay_seconds(failures: int) -> float:
     if failures < 1:
         raise ValueError(f"failures must be a positive int, got {failures!r}")
     return min(MAX_RETRY_SECONDS, FIRST_RETRY_SECONDS * 2 ** min(failures - 1, 16))
+
+
+class SubmissionRepeatedError(InternalError):
+    """The submission of a request's job failed without a refusal, so the request stays queued and the next cycle
+    submits it again. The message names the request and the cause."""
 
 
 @dataclass(frozen=True)
@@ -84,13 +97,9 @@ class LocalTrainingWorkers:
     closure therefore tries the cycle lock without waiting.
     """
 
-    def __init__(
-        self, registry: ScenarioRegistry, errors: TrainingErrors, *, held: bool, automatic_jobs: bool = True
-    ) -> None:
+    def __init__(self, registry: ScenarioRegistry, errors: TrainingErrors, *, held: bool) -> None:
         self.registry = registry
         self.errors = errors
-        #: Whether a trainer in ``auto`` mode starts jobs by Reef's own rule; false when a training manager decides.
-        self.automatic_jobs = automatic_jobs
         #: The coordination lock.
         self.lock = Lock()
         self.phase: Literal["held", "opening", "running", "stopping", "closed"] = "held" if held else "running"
@@ -102,6 +111,9 @@ class LocalTrainingWorkers:
         #: For each worker key whose cycles failed in a row: the count of failures, and the monotonic time before
         #: which its next cycle does not run. A cycle that ends without an error removes the key.
         self.failed_cycles: dict[tuple[str, str | None], tuple[int, float]] = {}
+        #: For each worker key: the last request whose submission failed without a refusal, and the monotonic time of
+        #: its first such failure since its last successful submission.
+        self.failed_submissions: dict[tuple[str, str | None], tuple[str, float]] = {}
         #: Jobs whose deletion check failed transiently after the instance left the table; kept across remove().
         self.pending_delete_cancels: dict[tuple[str, str | None, str], tuple[PendingDeleteCancel, int]] = {}
 
@@ -159,6 +171,8 @@ class LocalTrainingWorkers:
                 self.pending_wakes.discard(worker.ready)
             for key in [key for key in self.failed_cycles if key[0] == scenario]:
                 self.failed_cycles.pop(key)
+            for key in [key for key in self.failed_submissions if key[0] == scenario]:
+                self.failed_submissions.pop(key)
         for worker in workers:
             worker.ready.set()
 
@@ -171,16 +185,7 @@ class LocalTrainingWorkers:
     def wait(self, scenario: str, component: str | None, ready: Event) -> bool:
         current = self.registry.get_optional(scenario)
         trainer = None if current is None else current.trainer_for(component)
-        try:
-            polling = trainer is not None and trainer.needs_polling()
-        except RecipeHostError as exc:
-            logger.warning(
-                "local backend worker could not read polling state for scenario %r component %r: %s",
-                scenario,
-                component,
-                exc,
-            )
-            polling = True
+        polling = trainer is not None and trainer.needs_polling()
         timeout = POLL_SECONDS if polling else None
         retry = self.retry_wait_seconds(scenario, component)
         if retry > 0:
@@ -382,19 +387,22 @@ class LocalTrainingWorkers:
                 # Deleted while this worker waited for its turn.
                 return False
             if state is InstanceState.REPLACED:
-                # Reloaded while this worker waited: look again on the rebuilt instance, whose rows are unread.
+                # Reloaded while this worker waited: look again on the rebuilt instance.
                 return True
             try:
-                result = current.next_commit(component, automatic_jobs=self.automatic_jobs)
+                result = current.next_commit(component)
             except Exception as exc:
-                # A recipe process that failed is no result of the request: the reload starts the recipe again, and
-                # the request trains on the rebuilt instance.
-                if not isinstance(exc, RecipeHostError):
-                    self.fail_request(current, exc, component)
+                repeated = self.settle_submission_error(current, exc, component)
                 self.reload_after_local_failure(current)
+                if repeated is not None:
+                    raise repeated from exc
                 raise
             if result is None:
                 return False
+            if current.trainer_for(component).submitted_request_id is not None:
+                # The submission succeeded: a later failure of the request starts its time again.
+                with self.lock:
+                    self.failed_submissions.pop((scenario, component), None)
             pending_cancel: PendingDeleteCancel | None = None
             # Keep only the short commit and recovery window under the scenario
             # registry lock. Candidate generation above can take minutes and must
@@ -408,8 +416,8 @@ class LocalTrainingWorkers:
                     return False
                 if state is not InstanceState.CURRENT:
                     # A reload replaced the scenario, an unload detached it, or a delete removed it.
-                    # The result belongs to the old instance, so the step ends without a commit. A rebuilt
-                    # instance has not read these rows: look again on it.
+                    # The result belongs to the old instance, so the step ends without a commit. Look again on
+                    # a rebuilt instance.
                     if state is InstanceState.REMOVED and result.training_job_id is not None:
                         # Defer the deletion check outside the scenario lock; retain and retry on transient errors.
                         pending_cancel = PendingDeleteCancel(
@@ -435,6 +443,37 @@ class LocalTrainingWorkers:
                     self._queue_pending_delete_cancel(pending_cancel)
                 return False
         return True
+
+    def settle_submission_error(
+        self, current: Scenario, cause: Exception, component: str | None = None
+    ) -> SubmissionRepeatedError | None:
+        """Fail the reserved request of ``component`` or leave it queued, after its submission raised ``cause``.
+
+        A refusal (``SUBMISSION_REFUSALS``) fails the request. After any other error the request stays queued, and the
+        next cycle submits it again. A request names one job (``JobLoop.job_id``), so the trainer then records the job
+        that the training backend accepted before, if there is one. Return the error that says so, for the training
+        status, and None for any other result. The request fails when an error still occurs
+        ``SUBMISSION_RETRY_SECONDS`` after its first one in this process. Its jobs are cancelled before a commit
+        consumes the failed request (``Scenario.prepare_job``).
+        """
+        request_id = current.trainer_for(component).reserved_request_id
+        if request_id is None:
+            return None
+        if not isinstance(cause, SUBMISSION_REFUSALS):
+            now, key = time.monotonic(), (current.name, component)
+            with self.lock:
+                failed = self.failed_submissions.get(key)
+                if failed is None or failed[0] != request_id:
+                    failed = (request_id, now)
+                    self.failed_submissions[key] = failed
+            remaining = failed[1] + SUBMISSION_RETRY_SECONDS - now
+            if remaining > 0:
+                return SubmissionRepeatedError(
+                    f"training request {request_id!r} stays queued and is submitted again; it fails if an error still "
+                    f"occurs in {remaining:.0f} seconds: {error_text(cause)}"
+                )
+        self.fail_request(current, cause, component)
+        return None
 
     def fail_request(self, current: Scenario, cause: Exception, component: str | None = None) -> None:
         """A failed request step consumes the request with a skip row on the next step; wake for it."""

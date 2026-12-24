@@ -73,7 +73,8 @@ class HeldCycle:
     """Holds or fails the cycle in which a harness trainer submits a job that the training service accepted.
 
     ``attempts`` counts those cycles. With ``blocks``, a cycle sets ``submitting`` and waits for ``release``, under the
-    scenario's cycle lock. With ``fails``, it then raises ``RuntimeError("queue away")``.
+    scenario's cycle lock. With ``fails``, it then raises ``ValueError("queue away")``: a refusal of the job,
+    which fails its request at once.
     """
 
     def __init__(self) -> None:
@@ -89,7 +90,7 @@ class HeldCycle:
             self.submitting.set()
             assert self.release.wait(30)
         if self.fails:
-            raise RuntimeError("queue away")
+            raise ValueError("queue away")
 
 
 @pytest.fixture
@@ -425,11 +426,11 @@ def test_a_failing_local_cycle_shows_its_error_and_fails_its_request(
     scenario = loaded(dispatcher)
     request = queue_request(scenario, component=HARNESS)
     dispatcher.lifecycle.local_workers.start("agent", HARNESS)
-    assert became_true(lambda: dispatcher.training_status.build()["error"] == "agent: RuntimeError: queue away")
+    assert became_true(lambda: dispatcher.training_status.build()["error"] == "agent: ValueError: queue away")
     assert became_true(lambda: _scenario(dispatcher).commit_number == 1)
     [ended] = _scenario(dispatcher).store.history()
     assert (ended.component, ended.consumed_ids) == (HARNESS, {request})
-    assert (ended.metrics["skipped"], ended.metrics["error"]) == ("request failed", "RuntimeError: queue away")
+    assert (ended.metrics["skipped"], ended.metrics["error"]) == ("request failed", "ValueError: queue away")
     assert held_cycle.attempts == 1 and backends[HARNESS].prepared == 0
 
 
@@ -456,7 +457,7 @@ def test_a_sibling_waiting_at_the_cycle_lock_looks_again_after_a_reload_under_it
     def fail() -> None:
         try:
             dispatcher.lifecycle.local_workers.process_step("agent", HARNESS)
-        except RuntimeError as exc:
+        except ValueError as exc:
             failures.append(exc)
 
     failing = threading.Thread(target=fail)
@@ -549,7 +550,7 @@ def test_a_weights_job_commits_while_the_harness_cycle_fails(
     scenario = loaded(dispatcher)
     queue_request(scenario, component=HARNESS)
     file_request(dispatcher, "agent", component=WEIGHTS)
-    assert became_true(lambda: dispatcher.training_status.build()["error"] == "agent: RuntimeError: queue away")
+    assert became_true(lambda: dispatcher.training_status.build()["error"] == "agent: ValueError: queue away")
     training.finish(submitted_jobs(training, 1)[0])
     assert became_true(
         lambda: "finished" in [job_event(row) for row in _scenario(dispatcher).store.history()],
@@ -659,8 +660,8 @@ def test_an_empty_weights_start_keeps_the_harness_seed(
     harness = status[HARNESS]["active"]
     assert harness and status[HARNESS]["training_start"] == harness
     assert scenario.active_artifact_ids() == {HARNESS: harness}
-    assert scenario.trainer_for(HARNESS).has_training_start
-    assert not scenario.trainer_for(WEIGHTS).has_training_start
+    assert JobLoopState.from_dict(scenario.trainer_for(HARNESS).state).start is not None
+    assert JobLoopState.from_dict(scenario.trainer_for(WEIGHTS).state).start is None
 
     def activate(component: str) -> str:
         tree = tmp_path / component

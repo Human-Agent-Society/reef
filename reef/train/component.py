@@ -39,6 +39,7 @@ from reef.core.errors import InternalError, RuntimeConfigError
 from reef.core.snapshot import RootSource
 from reef.core.training_jobs import JobStatus, SavedCheckpoint
 from reef.core.weight_layout import ADAPTER_DIR, ArtifactFormat
+from reef.core.work.jobs import JobPayload
 from reef.protocol.base import JsonValue, ReefError
 from reef.protocol.samples import SampleKind
 from reef.protocol.training.modalities import TEXT_ONLY, check_modalities
@@ -236,11 +237,7 @@ class TrainingBackendFacts(ABC):
     Purpose: control builds no training component. The scenario factory writes the root snapshot of a new scenario
     from ``default_start`` and checks an item root with ``check_root_start`` (``reef.control.scenario.live_objects``).
     Control's view of the jobs queue (``reef.train.service.worker.JobQueueComponent``) answers a trainer from the facts
-    and asks the training service for the rest. The inference service reads ``artifact_format``. Control refuses a
-    recipe whose jobs name an algorithm by a name that is not in ``builtin_algorithms`` when it mounts the recipe
-    (``reef.control.scenario.live_objects.check_recipe_objects``); with None it checks no name at mount. Control
-    gives each job of a weight recipe the reference of the recipe's class of the ``algorithm_backend`` key as its
-    ``objective`` (``WeightTrainingRecipe.parameters_by_kind``), and refuses a recipe that has no such class. Control
+    and asks the training service for the rest. The inference service reads ``artifact_format``. Control
     makes local only the ``start_files`` of a start before it calls the two checks (``ScenarioRoot.files``,
     ``reef.train.service.worker.JobQueueComponent``), so a check of weights fetches no weight file.
     """
@@ -556,8 +553,19 @@ class TrainingComponent(ABC):
         start it cannot continue from, or parameters it does not accept), and
         ``RuntimeError`` after ``close``; nothing is recorded then. A component that asks another process to check
         the job raises ``JobCheckPendingError`` while the answer is not there; nothing is recorded then either, and
-        the trainer submits the same job again later.
+        the trainer submits the same job again later. The trainer also does so after any error but ``ValueError``,
+        since it cannot know whether the component recorded the job: it first asks ``accepted_job``.
         """
+
+    def accepted_job(self, job_id: str) -> JobPayload | None:
+        """The job that this component accepted under ``job_id``, in any state, or None when it accepted none.
+
+        The trainer calls it before ``submit`` and records an accepted job with the start that this value names, which
+        can differ from the start that the trainer has now. In a Reef service the trainer calls control's queue
+        (``JobQueueComponent``), which implements this. A component that the training service runs gets each job from
+        that queue and need not implement it: the default is None.
+        """
+        return None
 
     @abstractmethod
     def status(self, job_id: str) -> JobStatus:

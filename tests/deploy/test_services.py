@@ -42,7 +42,7 @@ from reef.control.dispatcher import Dispatcher
 from reef.control.operations.data_transfer import ArchiveWriters
 from reef.control.operations.scenario_files import artifact_directory
 from reef.control.recipe.errors import RecipeConfigError
-from reef.control.recipe.rounds.loop import RoundLoop
+from reef.control.recipe.rounds.loop import RoundActivation, RoundLoop
 from reef.control.recipe.rounds.worker import RoundTrialWorker
 from reef.control.scenario.live_objects import LiveObjects, close_runtimes, scenario_components
 from reef.control.trainers.job_loop import JobLoopState
@@ -50,7 +50,7 @@ from reef.control.training_requests import TrainingRequestQueue
 from reef.control.workers.data_sync import DataSyncWorker
 from reef.control.workers.scenario_deletes import DeletedScenarioFollower
 from reef.control.workers.served_models import ServedModelsPublisher
-from reef.control.workers.store_changes import StoreChanges, StoreChangesWatcher
+from reef.control.workers.store_changes import ROUNDS_PER_READ, StoreChanges, StoreChangesWatcher
 from reef.control.workers.work_retention import EndedWorkSweeper
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.serving import ServedArtifact
@@ -64,9 +64,10 @@ from reef.core.work.inference import (
     ServeRequest,
     ServeResult,
 )
-from reef.core.work.queue import NewWork
-from reef.core.work.samples import RECORD_SELECTION_KIND, SAMPLES_QUEUE
-from reef.core.work.training import JOBS_QUEUE
+from reef.core.work.queue import NewWork, WorkItem
+from reef.core.work.recipe_rounds import RECIPE_ROUND_KIND, RECIPE_ROUNDS_QUEUE, RoundTrialResult
+from reef.core.work.training import ANSWER_READ_KEY, ASKED_AT_KEY, CHECKS_QUEUE, JOBS_QUEUE
+from reef.core.work.training_requests import REQUEST_KIND_PREFIX, TRAINING_REQUESTS_QUEUE
 from reef.data.app import create_data_app
 from reef.data.worker import DataJob, DataWorker
 from reef.deploy.cli import build_serve_parser
@@ -79,7 +80,6 @@ from reef.evaluation.service.worker import EvaluationRolloutWorker
 from reef.execution.workers import SERVICE_NAMES, ServiceWorker, service_names
 from reef.inference.engine_groups import AdapterGroupsRuntime
 from reef.protocol.training.job_data import JobData
-from reef.samples.service.worker import SamplesWorker, request_selection
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.sql.coordination.store import Coordination, open_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
@@ -122,16 +122,13 @@ def worker_types(tmp_path: Path, components: frozenset[str]) -> set[type]:
 def test_a_process_runs_the_workers_of_its_own_services_only(tmp_path: Path) -> None:
     control = {ServedModelsPublisher, StoreChangesWatcher, EndedWorkSweeper, DataSyncWorker, RoundLoop}
     assert worker_types(tmp_path / "all", frozenset(SERVICE_NAMES)) == control | {
-        SamplesWorker,
         DataWorker,
         EvaluationRolloutWorker,
         TaskTemplateWorker,
         RoundTrialWorker,
     }
-    # Control runs the record selections; the samples service makes the samples of the sets that they form.
-    assert worker_types(tmp_path / "control", frozenset({"control"})) == control | {SamplesWorker}
+    assert worker_types(tmp_path / "control", frozenset({"control"})) == control
     # A process without control drops what it keeps of each deleted scenario.
-    assert worker_types(tmp_path / "samples", frozenset({"samples"})) == {SamplesWorker, DeletedScenarioFollower}
     assert worker_types(tmp_path / "data", frozenset({"data"})) == {DataWorker, DeletedScenarioFollower}
     assert worker_types(tmp_path / "evaluation", frozenset({"evaluation"})) == {
         EvaluationRolloutWorker,
@@ -487,46 +484,38 @@ def test_failed_assembly_stops_workers_before_closing_their_stores(
 class Changes(StoreChanges):
     """Record scenario names in notification order for one watcher.
 
-    Both lists start empty. ``records_added`` appends the loaded scenario's name to ``records``.
-    ``wake_training`` appends the name of each requested wake to ``woken``.
+    The list starts empty. ``wake_training`` appends the name of each requested wake to ``woken``.
     """
 
     def __init__(self) -> None:
-        self.records: list[str] = []
         self.woken: list[str] = []
 
     def retry_owner_copies(self) -> None:
         return
 
-    def records_added(self, current) -> None:
-        self.records.append(current.name)
-
     def wake_training(self, scenario: str) -> None:
         self.woken.append(scenario)
 
 
+class RefusedActivation(RoundActivation):
+    """The activation of a round loop that decides nothing: each call is an error of the test."""
+
+    def activate_round_artifact(
+        self, scenario: str, artifact_id: str, component: str | None, replaces: str | None
+    ) -> None:
+        raise AssertionError(f"no round of {scenario} was decided")
+
+
 @pytest.mark.unit
-@pytest.mark.parametrize("initial_sequence", [0, 3])
-def test_control_learns_of_records_samples_and_jobs_that_other_processes_add(initial_sequence) -> None:
-    sequence = {"math": initial_sequence}
-    scenario = SimpleNamespace(name="math", records=SimpleNamespace(last_sequence=lambda name: sequence[name]))
-    registry = SimpleNamespace(loaded_scenarios=lambda: (scenario,))
+def test_control_learns_of_requests_jobs_and_routes_that_other_processes_add() -> None:
+    registry = SimpleNamespace(loaded_scenarios=lambda: ())
     queue = memory_coordination().work_queue
     changes = Changes()
-    watcher = StoreChangesWatcher(registry, queue, changes)
+    round_loop = RoundLoop(registry, queue, None, RefusedActivation())
+    watcher = StoreChangesWatcher(registry, queue, changes, round_loop)
 
     watcher.run_round()
-    first_records = [] if initial_sequence == 0 else ["math"]
-    assert changes.records == first_records and changes.woken == []
-    sequence["math"] = 5
-    request_selection(queue, "math", "weights", trigger="records")
-    item = queue.take(SAMPLES_QUEUE, "samples-1", [RECORD_SELECTION_KIND])
-    queue.finish(SAMPLES_QUEUE, item.id, "samples-1", {"changed": True, "background": False})
-    watcher.run_round()
-    assert changes.records == [*first_records, "math"] and changes.woken == ["math"]
-    watcher.run_round()
-    assert changes.records == [*first_records, "math"] and changes.woken == ["math"]
-    changes.woken.clear()
+    assert changes.woken == []
     # A training request that another process queued wakes control once.
     TrainingRequestQueue(queue).of("math").file(TrainingRequest("train", "", "", id="one"))
     watcher.run_round()
@@ -547,6 +536,36 @@ def test_control_learns_of_records_samples_and_jobs_that_other_processes_add(ini
     assert changes.woken == ["math", "math"]
     changes.woken.clear()
 
+    # The answer of a job check wakes control until control read it. Control's own changes to the item do not.
+    queue.append(NewWork(CHECKS_QUEUE, "job:1", "math", "check:stub"))
+    queue.write_metadata(CHECKS_QUEUE, "job:1", ASKED_AT_KEY, 1.0)
+    watcher.run_round()
+    assert changes.woken == []
+    queue.take(CHECKS_QUEUE, "training-1", ["check:stub"])
+    queue.finish(CHECKS_QUEUE, "job:1", "training-1", {})
+    watcher.run_round()
+    assert changes.woken == ["math"]
+    queue.write_metadata(CHECKS_QUEUE, "job:1", ANSWER_READ_KEY, True)
+    queue.write_metadata(CHECKS_QUEUE, "job:1", ASKED_AT_KEY, 2.0)
+    watcher.run_round()
+    assert changes.woken == ["math"]
+    changes.woken.clear()
+
+    # A recipe round's trial that ran to its end wakes the round loop, not training. A failed one does not: the next
+    # attempt waits for the loop's interval.
+    for name, result in (
+        ("round-1", RoundTrialResult("the sandbox did not start")),
+        ("round-2", RoundTrialResult(None)),
+    ):
+        queue.append(NewWork(RECIPE_ROUNDS_QUEUE, name, "math", RECIPE_ROUND_KIND))
+        queue.take(RECIPE_ROUNDS_QUEUE, "evaluation-1", [RECIPE_ROUND_KIND])
+        watcher.run_round()
+        assert not round_loop.woken.is_set()
+        queue.finish(RECIPE_ROUNDS_QUEUE, name, "evaluation-1", result.to_json())
+        watcher.run_round()
+        assert round_loop.woken.is_set() is (result.error is None)
+    assert changes.woken == []
+
     # Only a serving request that published routes wakes training.
     payload = ServePayload(ServeRequest("a", ArtifactSelection({"weights": "a"}), (), {}, {}))
     for name, routes in (("superseded", {}), ("published", {"active": ServedArtifact("a", "http://engine", "m")})):
@@ -555,6 +574,76 @@ def test_control_learns_of_records_samples_and_jobs_that_other_processes_add(ini
         queue.finish(SERVING_QUEUE, serving.id, "inference", ServeResult(routes).to_json())
         watcher.run_round()
         assert changes.woken == (["math"] if routes else [])
+
+
+@pytest.mark.unit
+def test_the_watcher_reads_the_rounds_that_the_queue_holds_in_small_parts(monkeypatch) -> None:
+    # The item of a round holds its carried files, so one read of a long history would fill the memory of control.
+    registry = SimpleNamespace(loaded_scenarios=lambda: ())
+    queue = memory_coordination().work_queue
+    round_count = 2 * ROUNDS_PER_READ + 1
+    for number in range(round_count):
+        queue.append(NewWork(RECIPE_ROUNDS_QUEUE, f"round-{number}", "math", RECIPE_ROUND_KIND))
+        queue.take(RECIPE_ROUNDS_QUEUE, "evaluation-1", [RECIPE_ROUND_KIND])
+        queue.finish(RECIPE_ROUNDS_QUEUE, f"round-{number}", "evaluation-1", RoundTrialResult(None).to_json())
+    read_counts: list[int] = []
+    read_changes = queue.read_changes
+
+    def counted(name: str, after_sequence: int, **options: int):
+        items = read_changes(name, after_sequence, **options)
+        if name == RECIPE_ROUNDS_QUEUE:
+            read_counts.append(len(items))
+        return items
+
+    monkeypatch.setattr(queue, "read_changes", counted)
+    round_loop = RoundLoop(registry, queue, None, RefusedActivation())
+    watcher = StoreChangesWatcher(registry, queue, Changes(), round_loop)
+    # One round of the watcher reads one part, so a long history does not hold back the other queues or a stop.
+    for _ in range(3):
+        watcher.run_round()
+    assert round_loop.woken.is_set()
+    assert read_counts == [ROUNDS_PER_READ, ROUNDS_PER_READ, 1]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("failed_queue", [CHECKS_QUEUE, RECIPE_ROUNDS_QUEUE])
+def test_a_failed_read_of_checks_or_rounds_does_not_stop_the_wake_of_a_request_or_a_route(
+    monkeypatch: pytest.MonkeyPatch, failed_queue: str
+) -> None:
+    # An idle trainer waits for these wakes alone. The workers that wait for a job check or a round also poll.
+    registry = SimpleNamespace(loaded_scenarios=lambda: ())
+    queue = memory_coordination().work_queue
+    queue.append(NewWork(TRAINING_REQUESTS_QUEUE, "one", "math", REQUEST_KIND_PREFIX + "math"))
+    payload = ServePayload(ServeRequest("a", ArtifactSelection({"weights": "a"}), (), {}, {}))
+    queue.append(SERVE_KIND_CONTRACT.new_work(SERVING_QUEUE, "published", "code", SERVING_KIND, payload))
+    serving = queue.take(SERVING_QUEUE, "inference", [SERVING_KIND])
+    routes = {"active": ServedArtifact("a", "http://engine", "m")}
+    queue.finish(SERVING_QUEUE, serving.id, "inference", ServeResult(routes).to_json())
+    queue.append(NewWork(CHECKS_QUEUE, "job:1", "check", "check:stub"))
+    queue.take(CHECKS_QUEUE, "training-1", ["check:stub"])
+    queue.finish(CHECKS_QUEUE, "job:1", "training-1", {})
+    queue.append(NewWork(RECIPE_ROUNDS_QUEUE, "round-1", "round", RECIPE_ROUND_KIND))
+    queue.take(RECIPE_ROUNDS_QUEUE, "evaluation-1", [RECIPE_ROUND_KIND])
+    queue.finish(RECIPE_ROUNDS_QUEUE, "round-1", "evaluation-1", RoundTrialResult(None).to_json())
+    read_changes = queue.read_changes
+    store_fails = True
+
+    def failing(name: str, after_sequence: int, **options: int) -> tuple[WorkItem, ...]:
+        if store_fails and name == failed_queue:
+            raise OSError("the store did not answer")
+        return read_changes(name, after_sequence, **options)
+
+    monkeypatch.setattr(queue, "read_changes", failing)
+    changes = Changes()
+    round_loop = RoundLoop(registry, queue, None, RefusedActivation())
+    watcher = StoreChangesWatcher(registry, queue, changes, round_loop)
+    with pytest.raises(OSError):
+        watcher.run_round()
+    assert changes.woken[:2] == ["math", "code"] and not round_loop.woken.is_set()
+    # The next round after the store recovers reads what the failed read held back, once.
+    store_fails = False
+    watcher.run_round()
+    assert changes.woken == ["math", "code", "check"] and round_loop.woken.is_set()
 
 
 @pytest.mark.unit

@@ -3,13 +3,12 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Mapping
 from pathlib import Path
-from threading import Condition, Event
+from threading import Event
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from tests.support.coordination import memory_coordination
 from tests.support.polling import became_true, wait_for_value
-from tests.support.records import report, token_inference
 from tests.support.request_training import file_request, trained_sessions
 from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent, live_objects
 from tests.support.serving import wait_for_serving
@@ -21,14 +20,10 @@ from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
 from reef.control.operational_metrics import OperationalMetrics
 from reef.control.scenario.training_commits import TrainingCommits
-from reef.control.trainers.trainer_data import TrainerData
 from reef.core.training_jobs import SavedCheckpoint
-from reef.core.work.samples import ProducedSamples
 from reef.inference.contracts import InferenceHandler
 from reef.observability.base import ExperimentLogger, ExperimentTracker
 from reef.protocol.base import ReefError
-from reef.samples.service.worker import Selection
-from reef.samples.staleness import ServedArtifacts
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.service.job_queue import JobQueueComponent
@@ -202,58 +197,6 @@ def _hold_job_submission(monkeypatch: pytest.MonkeyPatch) -> tuple[Event, Event]
     return started, release
 
 
-class SamplesHold:
-    """A hold on control's samples step (``TrainerData.produce_samples``) that a test closes and opens.
-
-    Values: ``closed`` is whether a new step waits before it reads records; ``running`` is the number of steps that
-    passed the hold and run now. Each step passes the hold while it is open. ``close`` returns when no step runs,
-    so no step that passed the hold before ``close`` reads a record that the test stores after it. ``open`` lets
-    the waiting steps go on. A step that waits ``_ASYNC_WAIT_TIMEOUT_S`` raises ``TimeoutError``, and so does a
-    ``close`` whose running steps do not end within that time.
-
-    Purpose: a test that keeps records unread while a job trains installs it before it stores the records.
-    """
-
-    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        self.condition = Condition()
-        self.closed = False
-        self.running = 0
-        produce_samples = TrainerData.produce_samples
-        hold = self
-
-        def held_samples(
-            data: TrainerData,
-            selection: Selection | None = None,
-            served: ServedArtifacts | None = None,
-        ) -> ProducedSamples:
-            with hold.condition:
-                if not hold.condition.wait_for(lambda: not hold.closed, _ASYNC_WAIT_TIMEOUT_S):
-                    raise TimeoutError("test did not release the held samples worker")
-                hold.running += 1
-            try:
-                return produce_samples(data, selection, served)
-            finally:
-                with hold.condition:
-                    hold.running -= 1
-                    hold.condition.notify_all()
-
-        monkeypatch.setattr(TrainerData, "produce_samples", held_samples)
-
-    def close(self) -> None:
-        """Hold each new step, and return when no step runs; ``TimeoutError`` when a step still runs after
-        ``_ASYNC_WAIT_TIMEOUT_S``."""
-        with self.condition:
-            self.closed = True
-            if not self.condition.wait_for(lambda: self.running == 0, _ASYNC_WAIT_TIMEOUT_S):
-                raise TimeoutError("a samples step that began before the hold did not end")
-
-    def open(self) -> None:
-        """Let the held steps and each new step run."""
-        with self.condition:
-            self.closed = False
-            self.condition.notify_all()
-
-
 @pytest.mark.unit
 def test_request_returns_and_inference_resolves_while_training_job_is_blocked(start_dispatcher) -> None:
     component, dispatcher = start_dispatcher(block=True)
@@ -285,7 +228,7 @@ def _fail_commits(monkeypatch: pytest.MonkeyPatch, count: int | None = None) -> 
 
 
 @pytest.mark.unit
-def test_a_lost_submission_commit_resubmits_the_same_job(start_dispatcher, monkeypatch) -> None:
+def test_a_lost_submission_commit_records_the_job_that_the_queue_took(start_dispatcher, monkeypatch) -> None:
     component, dispatcher = start_dispatcher()
     submit = JobQueueComponent.submit
     submissions: list[str] = []
@@ -301,10 +244,11 @@ def test_a_lost_submission_commit_resubmits_the_same_job(start_dispatcher, monke
     file_request(dispatcher, "math", "t1")
     _wait_for_jobs(dispatcher, 1)
 
-    # The retry names the same job, so the component trains it once.
+    # The retry finds the job in the queue and records it, so the component trains it once.
     assert len(failures) == dispatcher.lifecycle.errors.failure_count("math") == 1
-    assert len(submissions) == 2 and submissions[0] == submissions[1]
-    assert len(component.calls) == 1
+    assert [job.job_id for job in component.calls] == submissions
+    history = dispatcher.lifecycle.registry.get_or_create("math").store.history()
+    assert {row.training_job_id for row in history} == set(submissions)
 
 
 @pytest.mark.unit
@@ -465,39 +409,25 @@ def test_experiment_provider_observes_the_generic_commit_boundary(start_dispatch
     assert tracker.loggers["math"].logged == [("processor", {"accepted": 1})]
 
 
-def test_periodic_metrics_report_backlog_during_training_without_status_reads(start_dispatcher, monkeypatch) -> None:
+def test_periodic_metrics_report_a_running_job_without_status_reads(start_dispatcher, monkeypatch) -> None:
     monkeypatch.setattr(OperationalMetrics, "interval_seconds", 0.01)
     tracker = OperationalExperimentTracker()
-    # The hold is in place before the dispatcher starts, so it sees each samples step.
-    samples_hold = SamplesHold(monkeypatch)
     _, dispatcher = start_dispatcher(experiment_tracker=tracker)
     # The trainer's cycle executes while it submits the first job: hold the submission.
     started, release = _hold_job_submission(monkeypatch)
     file_request(dispatcher, "math", "t1")
     assert started.wait(_ASYNC_WAIT_TIMEOUT_S)
-    # The samples worker must not read the two records that arrive now, so that they are the backlog. A step
-    # that began before the hold could read them: the hold waits for it to end before they are stored.
-    samples_hold.close()
-    dispatcher.records.accept_records((token_inference("i1"), report("r1", "i1")))
-    sample = wait_for_operational_sample(tracker, {"records/unread_count": 2, "training/execution/active": 1})
+    sample = wait_for_operational_sample(tracker, {"training/execution/active": 1})
     assert sample["training/execution/elapsed_seconds"] >= 0
-    assert sample["records/oldest_unread_age_seconds"] >= 0
     assert sample["training/reserved_job_data"] == 1
     # The pipeline status is exported too.
     assert "pipeline/ready_samples" in sample
     assert not tracker.events
-    samples_hold.open()
     release.set()
     _wait_for_jobs(dispatcher, 1)
 
-    def newest_sample() -> dict[str, float | int]:
-        return [metrics for namespace, metrics in tracker.loggers["math"].logged if namespace == "operations"][-1]
-
-    # The job can end before the samples worker reads the backlog, and a close stops that worker.
-    assert became_true(lambda: newest_sample().get("records/unread_count") == 0, timeout_seconds=_ASYNC_WAIT_TIMEOUT_S)
     dispatcher.close()
-    final = newest_sample()
-    assert final["records/unread_count"] == 0
+    final = [metrics for namespace, metrics in tracker.loggers["math"].logged if namespace == "operations"][-1]
     assert final["training/execution/active"] == 0
     assert final["training/failed_attempts_total"] == 0
     assert tracker.closed

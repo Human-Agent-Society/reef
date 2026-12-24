@@ -9,10 +9,10 @@ the scenario's store before a script's call to the served model or to a named mo
 from __future__ import annotations
 
 from reef.control.recipe.rounds.models import RUNS_STORE_NAME, RoundRecord
-from reef.control.recipe.rounds.store import ScenarioRounds, read_run
+from reef.control.recipe.rounds.store import read_newest_rounds, read_run
 from reef.core.errors import RequestStatusError
 from reef.core.http.auth import RoundCredential
-from reef.storage.data.tasks import TaskStore
+from reef.storage.data.tasks import TaskStoreReads
 from reef.storage.scenario.store import ScenarioStorage
 
 
@@ -23,19 +23,18 @@ class RoundClosedError(RequestStatusError):
         super().__init__(message, code="round_closed", status=403)
 
 
-def current_round(store: TaskStore, credential: RoundCredential) -> tuple[ScenarioRounds, RoundRecord]:
-    """The rounds of the credential's run and its current record, in ``store``, the scenario's store of recipe runs.
+def current_round(store: TaskStoreReads, credential: RoundCredential) -> RoundRecord:
+    """The current record of the credential's run in ``store``, the scenario's store of recipe runs.
 
     ``RoundClosedError`` when the run does not run, or its current record has another round or attempt than the
     credential. The caller checks the stage (``require_stage``)."""
     run = read_run(store, credential.run_id)
     if run is None or run.state != "running":
         raise RoundClosedError(f"recipe run {credential.run_id} does not run")
-    rounds = ScenarioRounds(store, credential.run_id)
-    record = rounds.current()
+    record = next(iter(read_newest_rounds(store, credential.run_id, 1)), None)
     if record is None or (record.round, record.attempt) != (credential.round, credential.attempt):
         raise RoundClosedError(f"round {credential.round}, attempt {credential.attempt} is not the current round")
-    return rounds, record
+    return record
 
 
 def require_stage(record: RoundRecord, credential: RoundCredential) -> None:
@@ -47,13 +46,11 @@ def require_stage(record: RoundRecord, credential: RoundCredential) -> None:
 def require_open_round(storage: ScenarioStorage, credential: RoundCredential) -> None:
     """Raise ``RoundClosedError`` unless the credential's round is open and runs the credential's script now.
 
-    It reads the scenario's store in ``storage`` and changes nothing, so it needs no lock and no loaded scenario. It
-    blocks on the store: call it off the event loop."""
-    session = storage.open(credential.scenario)
-    try:
-        _, record = current_round(session.tasks.open(RUNS_STORE_NAME), credential)
-    finally:
-        session.close()
+    It reads the scenario's store in ``storage`` and changes nothing, so it needs no lock and no loaded scenario. Each
+    call reads the store: with a kept answer, a script of a closed round could call a model. It blocks on the store:
+    call it off the event loop."""
+    with storage.task_reads(credential.scenario) as tasks:
+        record = current_round(tasks.open(RUNS_STORE_NAME), credential)
     require_stage(record, credential)
 
 

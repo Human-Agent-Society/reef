@@ -15,7 +15,6 @@ from sqlalchemy.engine import Connection
 
 from reef.core.evaluation.requests import LEGACY_SANDBOX_KEY
 from reef.protocol.base import JsonValue
-from reef.storage.scenario.store import OLDER_BUILTIN_RECIPES, WEIGHT_TRAINING_RECIPE
 from reef.storage.sql.schema_upgrades import SchemaStep
 
 #: The table that holds the version of a scenario database's tables.
@@ -26,11 +25,9 @@ SCENARIO_FIRST_VERSION = 23
 
 #: The name under which a Reef before RFC #1918 stored the ``samples_config`` setting.
 OLDER_SAMPLES_CONFIG_NAME = "record2sample_config"
-#: The module prefix of a recipe class reference before the recipe package moved into ``reef.control``, and after.
-OLDER_RECIPE_MODULE_PREFIX = "reef.recipe."
-RECIPE_MODULE_PREFIX = "reef.control.recipe."
-#: The option of a recipe's ``algorithm`` section that control reads itself; the others went to each job.
-MAX_ARTIFACT_LAG_OPTION = "max-artifact-lag"
+#: The name of the settings row in which an earlier Reef stored the recipe of a scenario. No scenario runs one any
+#: more, so a deployment with a registered scenario that has the row does not start (``StoredRecipeError``).
+RECIPE_SETTING = "recipe"
 
 
 def settings_table(connection: Connection, schema: str | None) -> Table:
@@ -71,86 +68,11 @@ class SamplesConfigName(SchemaStep):
 
 
 class RecipeReferences(SchemaStep):
-    """Version 24 to 25 of the scenario tables: each stored ``recipe`` mount that a Reef before the removal of the
-    built-in recipes wrote is rewritten, so that it loads with the same values.
-
-    - A string value, at any depth, that starts with ``reef.recipe.`` starts with ``reef.control.recipe.`` instead.
-    - A mount, or a component of a composite mount (``config.components.<name>``), whose ``implementation`` is a key
-      of ``OLDER_BUILTIN_RECIPES`` names ``WEIGHT_TRAINING_RECIPE`` instead, with the class's values. A component
-      holds its ``pipeline`` and ``algorithm`` sections in its ``config``. A value that the mount sets itself
-      stays: its ``report``, the ``module`` of a ``pipeline`` stage, the ``objective`` of its job parameters, and
-      its ``job_parameter_kinds``. The options of its ``algorithm`` section, except ``max-artifact-lag``, go to
-      ``job_parameters.algorithm_options``, where the class put them, when the job parameters name the class's
-      objective and do not hold that key.
-
-    The job parameters of each kind are those that the class gave, so each job keeps its ID. A mount without an
-    old name stays as it is."""
+    """Version 24 to 25 of the scenario tables: it changes nothing. The step rewrote stored recipes, and a
+    deployment refuses to start with one before the steps run (``RECIPE_SETTING``)."""
 
     def apply(self, connection: Connection, schema: str | None) -> None:
-        def moved(value: JsonValue) -> JsonValue:
-            if isinstance(value, str) and value.startswith(OLDER_RECIPE_MODULE_PREFIX):
-                return RECIPE_MODULE_PREFIX + value.removeprefix(OLDER_RECIPE_MODULE_PREFIX)
-            if isinstance(value, list):
-                return [moved(item) for item in value]
-            if isinstance(value, dict):
-                return {key: moved(item) for key, item in value.items()}
-            return value
-
-        def expanded(mount: dict[str, JsonValue], component: bool) -> dict[str, JsonValue]:
-            config = mount.get("config")
-            config = dict(config) if isinstance(config, dict) else {}
-            components = config.get("components")
-            if isinstance(components, dict):
-                config["components"] = {
-                    name: expanded(section, True) if isinstance(section, dict) else section
-                    for name, section in components.items()
-                }
-            builtin = OLDER_BUILTIN_RECIPES.get(str(mount.get("implementation")))
-            if builtin is None:
-                return {**mount, "config": config} if "config" in mount else mount
-            result: dict[str, JsonValue] = {**mount, "implementation": WEIGHT_TRAINING_RECIPE}
-            # A mount holds its pipeline and algorithm sections beside its config; a component holds them in its config.
-            sections = config if component else result
-            if builtin.report is not None and mount.get("report") is None:
-                result["report"] = builtin.report
-            pipeline = sections.get("pipeline")
-            pipeline = dict(pipeline) if isinstance(pipeline, dict) else {}
-            for stage, module in (("samples", builtin.samples), ("jobs", builtin.jobs)):
-                section = pipeline.get(stage)
-                pipeline[stage] = {"module": module, **section} if isinstance(section, dict) else {"module": module}
-            sections["pipeline"] = pipeline
-            parameters_key = "job-parameters" if "job-parameters" in config else "job_parameters"
-            parameters = config.get(parameters_key)
-            parameters = dict(parameters) if isinstance(parameters, dict) else {}
-            algorithm = sections.get("algorithm")
-            algorithm = dict(algorithm) if isinstance(algorithm, dict) else {}
-            options = {name: value for name, value in algorithm.items() if name != MAX_ARTIFACT_LAG_OPTION}
-            if builtin.objective is not None:
-                parameters.setdefault("objective", builtin.objective)
-                # The class gave its algorithm's options to the jobs that train its algorithm only.
-                if options and parameters["objective"] == builtin.objective:
-                    parameters.setdefault("algorithm_options", options)
-                    kept = {name: value for name, value in algorithm.items() if name == MAX_ARTIFACT_LAG_OPTION}
-                    if kept:
-                        sections["algorithm"] = kept
-                    else:
-                        sections.pop("algorithm")
-            if parameters:
-                config[parameters_key] = parameters
-            kinds_set = "job-parameter-kinds" in config or "job_parameter_kinds" in config
-            if builtin.job_parameter_kinds is not None and not kinds_set:
-                config["job_parameter_kinds"] = list(builtin.job_parameter_kinds)
-            result["config"] = config
-            return result
-
-        table = settings_table(connection, schema)
-        for row in connection.execute(select(table).where(table.c.name == "recipe")).mappings().all():
-            stored = json.loads(row["value_json"])
-            mount = moved(stored)
-            if isinstance(mount, dict):
-                mount = expanded(mount, False)
-            if mount != stored:
-                replace_setting(connection, table, dict(row), mount)
+        return
 
 
 class EvaluationSandbox(SchemaStep):
@@ -229,6 +151,7 @@ def create_added_indexes(connection: Connection, metadata: MetaData) -> None:
 
 
 __all__ = [
+    "RECIPE_SETTING",
     "SCENARIO_ADDED_INDEXES",
     "SCENARIO_FIRST_VERSION",
     "SCENARIO_SCHEMA_STEPS",

@@ -1,72 +1,25 @@
 """``reef serve`` — start managed inference, connect a provider, or run a configured stack.
 
 A configuration file and CLI-only input describe components, not processes.
-Reef assembles the processes it starts: the Reef server, which runs the services, the
-inference and training processes, and the generator of a ``generator`` section. A recipe
-reaches a server that Reef does not start through its endpoint. All processes share the
+Reef assembles the processes it starts: the Reef server, which runs the services, and the
+inference and training processes. All processes share the
 executor lifecycle, readiness and cleanup machinery. The Reef server's app is assembled in
 :mod:`reef.deploy.server.startup`.
 
 Module responsibilities (the configuration itself, its settings, loading and layout, lives in ``reef.config``):
     cli: CLI help, dotted override syntax and precedence.
     inference / training: Component-specific process and runtime assembly.
-    generator: The generator process a ``generator`` section adds before the Reef server.
     execution: Process checks and executor selection.
     diagnostics: Resolved settings and their sources for the startup log.
     process / guard: Worker process lifecycle and remote-owner cleanup.
     server: Builds the selected service or the combined application from resolved settings.
     orchestrator: Launch coordination and supervision. ``service_process`` is the Reef server's entrypoint.
-    scenario_cli / recipe_cli: ``reef scenario mount`` and ``reef recipe run|status|stop``, which act on a running
-        Reef over HTTP.
+    recipe_cli: ``reef recipe run|status|stop``, which act on a running Reef over HTTP.
     token_cli: ``reef token create``, which signs a client token locally and calls no Reef.
 
 Shared type conversion lives in ``reef.core.config``; native argument encoding
 lives in ``reef.execution.executor.arguments``. Import those owners directly.
+
+Importing this package loads no other module, so ``reef token create`` and ``reef recipe`` start without the
+service stack.
 """
-
-from collections.abc import Mapping
-
-from aiohttp import web
-
-from reef.config.settings import ServiceSettings
-from reef.core.http.auth import RequestAuthorizer
-from reef.execution.workers import ServiceSet
-from reef.inference.contracts import InferenceHandler
-from reef.routing.lifecycle import LifecycleSettings
-
-
-def build_app(
-    settings: ServiceSettings,
-    *,
-    service: str | None = None,
-    environ: Mapping[str, str] | None = None,
-    inference_handler: InferenceHandler | None = None,
-    lifecycle: LifecycleSettings | None = None,
-    components: frozenset[str] | None = None,
-    authorizer: RequestAuthorizer | None = None,
-) -> web.Application:
-    """Build the combined Reef app or the app for one named service.
-
-    Pass the same service name as in ``reef serve --service``. Only a combined app
-    accepts a component selection, a borrowed inference handler or managed routing.
-    ``authorizer`` replaces the default bearer-token authorizer when given.
-    Add routes and middleware before startup. The app closes the resources it
-    opens when its runner cleans up, including after a failed startup.
-    """
-    if service is not None:
-        if components is not None or inference_handler is not None or lifecycle is not None:
-            raise ValueError("components, inference_handler and lifecycle require the combined app")
-        from reef.deploy.server.services import build_service_app
-
-        return build_service_app(service, settings, environ=environ, authorizer=authorizer)
-
-    from reef.deploy.server.startup import build_app as build_combined_app
-
-    return build_combined_app(
-        settings,
-        environ=environ,
-        inference_handler=inference_handler,
-        lifecycle=lifecycle,
-        components=ServiceSet.every().names if components is None else components,
-        authorizer=authorizer,
-    )
