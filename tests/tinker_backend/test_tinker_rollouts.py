@@ -198,9 +198,10 @@ def test_a_streaming_agent_gets_a_stream_and_its_rollout_trains_the_same_tokens(
     )
 
     # The chat endpoint made the stream, and the rollout's proxy passed it on: the agent read a Chat Completions
-    # stream, which carries the private training capture too.
+    # stream, without the private training capture.
     content_type, stream = lab.streams[0]
     assert content_type == "text/event-stream" and '"content": "done"' in stream and stream.endswith("[DONE]\n\n")
+    assert "training" not in stream and "log_probs" not in stream
     training = rollouts.samples[0].training
     assert (training["tokens"], training["rollout_log_probs"]) == ([1, 2, 3, 7, 8], [-0.1, -0.2])
     assert training["artifact_id"] == "tinker://start"
