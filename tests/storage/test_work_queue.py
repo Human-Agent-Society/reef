@@ -4,6 +4,7 @@ import logging
 import math
 import threading
 import time
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, suppress
 from dataclasses import dataclass
@@ -2432,6 +2433,34 @@ def test_requeue_schedules_follow_the_identity_of_an_unhashable_maintenance() ->
     del first
     gc.collect()
     assert key not in REQUEUE_SCHEDULES
+
+
+@pytest.mark.unit
+def test_a_requeue_schedule_finalizer_runs_on_a_thread_that_holds_the_registry_lock() -> None:
+    from reef.execution.workers import (
+        REQUEUE_SCHEDULES,
+        REQUEUE_SCHEDULES_LOCK,
+        RequeueSchedule,
+        forget_requeue_schedule,
+    )
+
+    class Owner:
+        pass
+
+    owner = Owner()
+    schedule = RequeueSchedule()
+    REQUEUE_SCHEDULES[id(owner)] = (weakref.ref(owner), schedule)  # type: ignore[arg-type]
+
+    def collect_inside_the_lock() -> None:
+        # The garbage collector can run the finalizer at any allocation inside ``requeue_schedule_for``.
+        with REQUEUE_SCHEDULES_LOCK:
+            forget_requeue_schedule(id(owner), schedule)
+
+    thread = threading.Thread(target=collect_inside_the_lock, daemon=True)
+    thread.start()
+    thread.join(timeout=2.0)
+    assert not thread.is_alive()
+    assert id(owner) not in REQUEUE_SCHEDULES
 
 
 @pytest.mark.unit

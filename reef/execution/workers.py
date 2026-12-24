@@ -39,7 +39,8 @@ class RequeueSchedule:
         self.next_at = 0.0
 
 
-REQUEUE_SCHEDULES_LOCK = threading.Lock()
+#: Reentrant: the cyclic garbage collector can run ``forget_requeue_schedule`` on a thread that holds the lock.
+REQUEUE_SCHEDULES_LOCK = threading.RLock()
 #: ``id(maintenance)`` to a weak reference to that object and its schedule. The key is the identity, not the hash:
 #: a ``WorkMaintenance`` plugin can define ``__eq__`` without ``__hash__``, and two equal objects keep two schedules.
 REQUEUE_SCHEDULES: dict[int, tuple[weakref.ref[WorkMaintenance], RequeueSchedule]] = {}
