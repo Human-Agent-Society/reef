@@ -36,9 +36,11 @@ from reef.artifact.git_lfs import GitLFSArtifactBackend, GitLFSRepositoryBackend
 from reef.artifact.git_lfs_contents import token_config
 from reef.artifact.git_lfs_workspace import (
     HUB_REFS,
+    REEF_REFS,
     WORKSPACE_LOCKS,
     GitWorkspace,
     LocalLFSObjects,
+    RefLayout,
     encoded_scenario,
     local_directory,
     same_file,
@@ -101,6 +103,46 @@ def test_artifact_identity_survives_publication_and_a_fresh_git_cache(tmp_path: 
     assert recovered.resolve_artifact(identity).artifact_id == identity
     assert recovered.resolve_artifact(root.artifact_id).artifact_id == root.artifact_id
     assert recovered.materialize(recovered.resolve_snapshot(initial.revision)).artifact_id == root.artifact_id
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("refs", [REEF_REFS, HUB_REFS])
+def test_snapshot_reads_stay_within_the_registered_scenario(
+    tmp_path: Path, fake_git_lfs: None, refs: RefLayout
+) -> None:
+    remote, cache = tmp_path / "artifacts.git", tmp_path / "cache"
+
+    def backend(scenario: str) -> GitLFSRepositoryBackend:
+        return GitLFSRepositoryBackend(scenario, remote, work_dir=tmp_path / scenario, cache_dir=cache, refs=refs)
+
+    allowed, other = backend("allowed"), backend("other")
+    root = allowed.register(root_tree(tmp_path / "root"), metadata={})
+    other_root = other.register(root_tree(tmp_path / "other-root"), metadata={})
+    other_pending = other.publish(
+        root_tree(tmp_path / "other-pending", {"rules.md": "other"}), expected_parent=other_root, advance_head=False
+    )
+    pending = allowed.publish(
+        root_tree(tmp_path / "pending", {"rules.md": "allowed"}), expected_parent=root, advance_head=False
+    )
+    advanced = allowed.publish(root_tree(tmp_path / "advanced"), expected_parent=root)
+    assert allowed.current() == advanced
+    assert allowed.resolve_snapshot(root.revision) == root
+    assert allowed.resolve_snapshot(f"git+lfs://{pending.revision}") == pending
+    artifact = allowed.materialize(pending)
+    assert artifact.local_path is not None and (artifact.local_path / "rules.md").read_text() == "allowed"
+    assert (cache / other_pending.revision).is_dir()
+
+    for revision in (other_root.revision, other.ref_name, other_pending.revision):
+        with pytest.raises(ArtifactNotFoundError):
+            allowed.resolve_snapshot(revision)
+    with pytest.raises(ArtifactNotFoundError):
+        allowed.snapshot_metadata(other_pending)
+    with pytest.raises(ArtifactNotFoundError):
+        allowed.materialize(other_pending)
+    with pytest.raises(ArtifactNotFoundError):
+        allowed.materialize_component(other_pending, "harness")
+    with pytest.raises(ArtifactNotFoundError):
+        allowed.materialize_component_files(other_pending, None, ("rules.md",))
 
 
 def test_the_default_batch_lookup_leaves_out_an_id_without_a_binding(tmp_path: Path) -> None:
