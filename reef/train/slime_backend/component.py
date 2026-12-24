@@ -594,7 +594,7 @@ class SlimeTrainingComponent(SlimeJobs):
     def wait_for_driver(self, job: TrainingJob, directory: Path) -> TextIO | None:
         """Wait until no driver of an earlier component trains ``job``, and return the lock of its ``directory``.
 
-        Return None when the job was cancelled or the component closes before that.
+        A wait stops the idle driver. Return None when the job was cancelled or the component closes before that.
         """
         is_waiting = False
         while not self.stopping(directory):
@@ -604,6 +604,8 @@ class SlimeTrainingComponent(SlimeJobs):
             if not is_waiting:
                 logger.warning("job %s waits: the Slime driver of an earlier component still trains it", job.job_id)
                 is_waiting = True
+                # The other driver can need the GPUs that the idle driver holds.
+                self.stop_idle_driver()
             time.sleep(1)
         return None
 
