@@ -28,6 +28,7 @@ from reef.artifact.artifact import Artifact
 from reef.control.trainers.memory_store import memory_data_store
 from reef.control.trainers.training_slot import TrainingSlot
 from reef.core.training_jobs import JobStatus, SavedCheckpoint
+from reef.core.training_request import TrainingRequest
 from reef.core.values import deep_merge
 from reef.core.work.jobs import job_id_for, request_job_id
 from reef.protocol.training.job_data import JobData, JobOutcome
@@ -190,10 +191,13 @@ class JobCommit:
     """One commit that a job loop gives its trainer.
 
     Values: ``result`` is the ``TrainingCommit`` whose ``state`` is the next ``JobLoopState`` as a dict.
+    ``trains_whole_request`` is true for a submission that recorded a job with other rows than the data that the
+    trainer reserved: the job trains every sample that its request names, so the commit consumes all of them.
     Purpose: ``JobLoop.submit``, ``poll``, ``publish`` and ``end`` make it; the trainer commits ``result``.
     """
 
     result: TrainingCommit
+    trains_whole_request: bool = False
 
 
 class JobLoop:
@@ -340,6 +344,11 @@ class JobLoop:
         answer was lost, the loop submits nothing and records that job, in any state, with the start that it has. A job
         that continues a training start that changed since is cancelled, as ``started_from`` does for a recorded job.
 
+        The data of a request is built again for each submission, so the accepted job can have other rows, for example
+        after a sample left the scenario. When it has a row for each sample that the request names, the result says
+        so (``JobCommit.trains_whole_request``). Otherwise nothing tells which samples it trains, and the call raises
+        ``ValueError``.
+
         Raise ``ValueError`` when ``accepts_job`` is false, and when the component refuses the job. Raise
         ``ReefError`` when another scenario holds the process's training (``bind_training``): the job is not written
         or submitted. Raise ``JobCheckPendingError`` while the component waits for the check of the job: a later call
@@ -361,6 +370,7 @@ class JobLoop:
         rows_key = job_data_key(data) if directory is None else directory.key
         job_id = self.job_id(state, start, data, parameters, rows_key)
         accepted, cancelled = self.component.accepted_job(job_id), False
+        other_rows = accepted is not None and accepted.data["key"] != rows_key
         if accepted is None:
             waiting = self.waiting_job
             if directory is None and waiting is not None and waiting.data.key == rows_key:
@@ -384,6 +394,13 @@ class JobLoop:
                 model=self.scenario_model,
             )
             self.component.submit(self.waiting_job)
+        elif other_rows and not (
+            isinstance(request, TrainingRequest) and accepted.sample_count == request.trained_count
+        ):
+            raise ValueError(
+                f"job {job_id} was accepted before with other samples, and Reef does not know which samples of the "
+                "request it trains"
+            )
         elif accepted.start != start:
             start, cancelled = accepted.start, train_from is None
             if cancelled:
@@ -394,7 +411,8 @@ class JobLoop:
         submitted = replace(state, jobs=(*state.jobs, running))
         event: dict[str, Any] = {"job_id": job_id, "backend": backend, "event": "submitted"}
         return JobCommit(
-            TrainingCommit(state=submitted.to_dict(), metrics={"training_job": event}, training_job_id=job_id)
+            TrainingCommit(state=submitted.to_dict(), metrics={"training_job": event}, training_job_id=job_id),
+            trains_whole_request=other_rows,
         )
 
     def job_status(self, job_id: str) -> JobStatus:

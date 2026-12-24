@@ -7,6 +7,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import nullcontext
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -17,13 +18,16 @@ from tests.support.request_training import file_request, queue_request, trained_
 from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent
 from tests.support.serving import wait_for_serving
 
-from reef.artifact.artifact import ArtifactNotFoundError
+from reef.artifact.artifact import Artifact, ArtifactNotFoundError
 from reef.artifact.backend import ArtifactBackend
 from reef.artifact.components import ScenarioComponents
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.api.app import create_app
 from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
+from reef.control.recipe.classic import ClassicRecipe
+from reef.control.recipe.interface.algorithm import ControlQueries
+from reef.control.recipe.interface.decisions import RecipeDecision
 from reef.control.scenario.live_objects import DeploymentChecks, LiveObjects
 from reef.control.scenario.scenario import Scenario
 from reef.control.trainers.job_loop import JobLoopState, RunningJob
@@ -31,6 +35,7 @@ from reef.control.workers.training import SUBMISSION_RETRY_SECONDS, SubmissionRe
 from reef.control.workers.work_retention import EndedWorkSweeper
 from reef.core.errors import CommitPendingError, TrainingStartRefusedError
 from reef.core.training_jobs import JobStatus
+from reef.core.training_request import TrainingRequest
 from reef.core.work.queue import NewWork, WorkItem
 from reef.core.work.training import CHECKS_QUEUE, JOBS_QUEUE
 from reef.core.work.training_requests import TRAINING_REQUESTS_QUEUE
@@ -643,6 +648,92 @@ def test_a_job_whose_answer_was_lost_is_cancelled_when_the_start_changed(
     assert loop_state(scenario).start == new_start
     assert scenario.artifact_status()["weights"]["training_start"] == root
     assert len(queue.items(JOBS_QUEUE)) == len(training.submitted) == 2
+
+
+@pytest.mark.unit
+def test_a_job_whose_answer_was_lost_consumes_the_samples_that_it_trains(
+    tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A sample leaves the scenario before the submission is repeated, so the request's data has fewer rows. The job
+    that the queue took trains every named sample, and its commit consumes every one."""
+    training = StubTrainingComponent(tmp_path / "checkpoints")
+    dispatcher = deployment.open(training)
+    scenario = loaded(dispatcher)
+    request = queue_request(scenario, "t1", "t2")
+    lost = lose_submission_answers(dispatcher, monkeypatch)
+    with pytest.raises(RemoteQueueUnavailableError):
+        checked_commit(scenario)
+    samples = scenario.trainer.pipeline.store.store
+    samples.data.delete(samples.owner, "t2")
+    scenario = dispatcher.lifecycle.registry.reload("math")
+
+    submit_job(scenario)
+    submitted = scenario.store.history()[-1]
+    assert submitted.consumed_ids == {request, consumed_sample_id("t1"), consumed_sample_id("t2")}
+    assert submitted.training_job_id == lost[0]
+    [job] = submitted_jobs(training, 1)
+    assert trained_sessions(job) == ["t1", "t2"]
+
+
+@pytest.mark.unit
+def test_a_request_fails_when_the_samples_of_its_accepted_job_are_unknown(
+    tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The job that the queue took trains one of the two named samples, and the repeated submission plans both. Nothing
+    says which sample the job left out, so the job is cancelled and the request fails."""
+    training = StubTrainingComponent(tmp_path / "checkpoints")
+    dispatcher = deployment.open(training, components=WITHOUT_TRAINING)
+    scenario = loaded(dispatcher)
+    workers = dispatcher.lifecycle.local_workers
+    # The test runs each cycle itself; a wake starts no competing worker.
+    monkeypatch.setattr(workers, "start", lambda scenario, component=None: None)
+    dispatcher.open_local_cycles()
+    request = queue_request(scenario, "t1", "t2")
+    lost = lose_submission_answers(dispatcher, monkeypatch)
+    plan_request = ClassicRecipe.request_job
+
+    def plan_one(self: ClassicRecipe, asked: TrainingRequest, control: ControlQueries) -> RecipeDecision:
+        return plan_request(self, replace(asked, samples=("t1",), sources=()), control)
+
+    checks = deployment.check_worker(dispatcher, training)
+    checks.start()
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(ClassicRecipe, "request_job", plan_one)
+            wait_for_job_check(scenario)
+            with pytest.raises(SubmissionRepeatedError):
+                workers.process_step("math")
+    finally:
+        checks.stop()
+    with pytest.raises(ValueError, match="which samples of the request"):
+        workers.process_step("math")
+    assert workers.process_step("math") is True
+    [skipped] = dispatcher.lifecycle.registry.get_or_create("math").store.history()
+    assert skipped.consumed_ids == {request} and skipped.metrics["skipped"] == "request failed"
+    [job] = dispatcher.coordination.work_queue.items(JOBS_QUEUE)
+    assert (job.id, job.state) == (lost[0], "failed") and "which samples of the request" in job.error
+
+
+@pytest.mark.unit
+def test_a_request_whose_start_the_component_refuses_fails_at_once(
+    tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dispatcher = deployment.open(StubTrainingComponent(tmp_path / "checkpoints"))
+    scenario = loaded(dispatcher)
+    workers = dispatcher.lifecycle.local_workers
+    monkeypatch.setattr(workers, "start", lambda scenario, component=None: None)
+    dispatcher.open_local_cycles()
+    request = queue_request(scenario, "t1", train_from=root_artifact(scenario))
+
+    def refuse(artifact: Artifact) -> str:
+        raise ValueError("this artifact has no adapter")
+
+    monkeypatch.setattr(scenario.trainer.job_loop_required().component, "snapshot_start", refuse)
+    with pytest.raises(TrainingStartRefusedError):
+        workers.process_step("math")
+    assert workers.process_step("math") is True
+    [skipped] = dispatcher.lifecycle.registry.get_or_create("math").store.history()
+    assert skipped.consumed_ids == {request} and "this artifact has no adapter" in skipped.metrics["error"]
 
 
 @pytest.mark.unit

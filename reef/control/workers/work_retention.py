@@ -20,7 +20,8 @@ from reef.core.work.evaluation import (
 )
 from reef.core.work.inference import SERVING_QUEUE
 from reef.core.work.queue import FINAL_STATES
-from reef.core.work.training import JOBS_QUEUE
+from reef.core.work.training import JOB_KIND_CONTRACT, JOBS_QUEUE
+from reef.core.work.training_requests import TRAINING_REQUESTS_QUEUE
 from reef.execution.workers import IntervalWorker
 from reef.storage.coordination.work_queue import WorkQueue
 from reef.train.service.worker import discard_ended_content
@@ -43,6 +44,8 @@ class EndedWorkSweeper(IntervalWorker):
     of the training jobs among them (``reef.train.service.worker.discard_ended_content``), so the artifact store keeps
     no checkpoint that no commit took for longer than its job's item. A job item whose content could not be
     discarded stays for the next sweep, for at most one more retention time: then the sweep gives the content up.
+    An ended job stays with its content while its training request waits for a commit (``held_request_jobs``): the
+    trainer can still record it.
     The rollout and template items of an evaluation stay while the evaluation has not ended, and for
     ``retention_seconds`` after its end, as ``scenarios`` reads the evaluations; without ``scenarios``, they get no
     such hold. A settle of a running evaluation reads its items, so a deleted one would run again.
@@ -110,13 +113,15 @@ class EndedWorkSweeper(IntervalWorker):
                 logger.exception("could not clean up the deleted scenarios")
         try:
             ended_before = time.time() - self.retention_seconds
+            held = self.held_request_jobs(ended_before)
             kept = discard_ended_content(
                 self.queue,
                 self.backends,
                 ended_before=ended_before,
                 give_up_before=ended_before - self.retention_seconds,
+                held=held,
             )
-            keep = {JOBS_QUEUE: kept, **self.kept_evaluation_items(ended_before)}
+            keep = {JOBS_QUEUE: held.union(kept), **self.kept_evaluation_items(ended_before)}
             deleted = self.queue.maintenance.delete_final(finished_before=ended_before, keep=keep)
         except Exception:
             logger.exception("could not delete the ended work items")
@@ -126,6 +131,32 @@ class EndedWorkSweeper(IntervalWorker):
         except Exception:
             logger.exception("could not free the storage of discarded content")
         return deleted
+
+    def held_request_jobs(self, ended_before: float) -> frozenset[str]:
+        """The IDs of the jobs that ended before ``ended_before`` and whose training request no commit consumed yet.
+        A deleted scenario consumes no request, so its jobs are not held."""
+        pending: dict[str, set[str]] = defaultdict(set)
+        for request_item in self.queue.items(TRAINING_REQUESTS_QUEUE, payload=False):
+            if not request_item.final:
+                pending[request_item.scenario].add(request_item.id)
+        held: set[str] = set()
+        for scenario, request_ids in pending.items():
+            jobs = [
+                item
+                for item in self.queue.items(JOBS_QUEUE, scenario=scenario, states=FINAL_STATES)
+                if item.ended_at is not None and item.ended_at < ended_before
+            ]
+            if not jobs or (self.deletions is not None and self.deletions.registry.was_deleted(scenario)):
+                continue
+            for item in jobs:
+                try:
+                    request = JOB_KIND_CONTRACT.payload_of(item).request
+                except ValueError:
+                    # Another release wrote it: no trainer can record it.
+                    continue
+                if request is not None and request.id in request_ids:
+                    held.add(item.id)
+        return frozenset(held)
 
     def kept_evaluation_items(self, ended_before: float) -> dict[str, list[str]]:
         """The rollout, template and dedicated serving items that must stay, by queue: those of each evaluation that has an item that

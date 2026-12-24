@@ -152,6 +152,15 @@ continues the start before. ``error`` of `GET /reef/status <http-api-status.rst>
 again. The request fails when an error still occurs 10 minutes after the first one. A restart of control starts this
 time again.
 
+When a sample of the request changed or left the scenario since, Reef still uses the job that the training service
+accepted, and the samples that it trains are used. When Reef cannot tell which samples these are, it cancels the job and
+the request fails.
+
+One case can train a request twice: an upgrade or a rollback of control between a version with this rule and one without
+it, after the training service accepted the job and before control recorded it. The two versions give the job of a request
+different IDs. So the new control does not find the first job, and submits a second one. The first job stays in the queue
+and trains without a record. `List jobs`_ shows both.
+
 **When the training backend refuses the job.** The time of the refusal decides what fails:
 
 - Before the job is in the queue, the training service checks it, for example its parameters. A refusal fails the

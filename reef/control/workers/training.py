@@ -30,7 +30,7 @@ from reef.control.scenario.registry import InstanceState, ScenarioRegistry
 from reef.control.scenario.scenario import Scenario
 from reef.control.trainers.training_slot import TrainingBoundError
 from reef.control.training_errors import TrainingErrors, error_text, local_error_source
-from reef.core.errors import InternalError, MissingResourceError
+from reef.core.errors import InternalError, MissingResourceError, TrainingStartRefusedError
 from reef.inference.types import RuntimeContractError
 
 logger = logging.getLogger(__name__)
@@ -46,7 +46,7 @@ SUBMISSION_RETRY_SECONDS = 600.0
 #: The errors that say that the job of a request cannot train: the refusal of a training component
 #: (``TrainingComponent.submit``) or of a start, a start that does not exist, and a process that trains another
 #: scenario. After any other error, the training backend may have accepted the job.
-SUBMISSION_REFUSALS = (ValueError, MissingResourceError, TrainingBoundError)
+SUBMISSION_REFUSALS = (ValueError, MissingResourceError, TrainingStartRefusedError, TrainingBoundError)
 #: Maximum retries for checking whether an unloaded scenario with a pending job was deleted.
 DELETE_CANCEL_MAX_ATTEMPTS = 5
 
