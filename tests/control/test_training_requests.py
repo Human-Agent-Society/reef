@@ -13,7 +13,7 @@ from tests.support.samples import open_sample_store
 from tests.support.trainers import give_requests
 
 from reef.control.trainers.pipeline import TrainingPipeline
-from reef.control.training_requests import TrainingRequestQueue
+from reef.control.training_requests import ScenarioTrainingRequests, TrainingRequestQueue
 from reef.core.training_request import TrainingRequest
 from reef.core.work.queue import NewWork
 from reef.core.work.training_requests import (
@@ -204,3 +204,17 @@ def test_the_failure_of_a_request_is_its_metadata_and_a_cancel_keeps_the_first_f
     training_requests.file(request("two"))
     training_requests.cancel("two")
     assert training_requests.failures() == {"one": "RuntimeError: poison method", "two": REQUEST_CANCELLED_ERROR}
+
+
+def test_two_settles_of_one_request_leave_the_next_request_alone(monkeypatch) -> None:
+    queue = memory_coordination().work_queue
+    training_requests = TrainingRequestQueue(queue).of("s")
+    for name in ("one", "two"):
+        training_requests.file(request(name))
+    listed = training_requests.queued_items()
+    TrainingRequestQueue(queue).of("s").settle({"one"})
+    # The second settle read the queue before the first one finished the request.
+    monkeypatch.setattr(ScenarioTrainingRequests, "queued_items", lambda requests: listed)
+    training_requests.settle({"one"})
+    waiting = training_requests.get("two")
+    assert (waiting.state, waiting.attempt_count) == ("queued", 0)

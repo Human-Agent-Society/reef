@@ -125,36 +125,30 @@ class ScenarioTrainingRequests:
 
         The requests of one serial key (``request_work``) train in the order they came, so the consumed ones are its
         oldest queued: a queued request that is not consumed keeps the later ones of its serial key, and no other.
-        The take names only serial keys whose oldest request is consumed, so it assigns no request that still waits.
+        Each take names the request that it finishes, so it assigns no request that still waits.
         """
         consumed_ids = set(consumed)
-        waiting_keys: set[str] = set()
-        finishing: dict[str, list[str]] = {}
+        waiting_keys: set[str | None] = set()
         for item in self.queued_items():
-            serial_key = item.serial_key or self.scenario
             if item.id not in consumed_ids:
-                waiting_keys.add(serial_key)
-            elif serial_key not in waiting_keys:
-                finishing.setdefault(serial_key, []).append(item.id)
-        # A data service from before the filter takes no serial keys, so a scenario with one key does not send them.
-        several = len(waiting_keys | finishing.keys()) > 1
-        for serial_key, request_ids in finishing.items():
-            for request_id in request_ids:
-                taken = self.queue.take(
-                    TRAINING_REQUESTS_QUEUE,
-                    self.worker_id,
-                    (training_request_kind(self.scenario),),
-                    serial_keys=(serial_key,) if several else None,
-                )
-                if taken is None or taken.id != request_id:
-                    # Another control holds it; its lease returns it, and the next settle finishes it.
-                    logger.warning(
-                        "scenario %r: request %s is held elsewhere; it settles later", self.scenario, request_id
-                    )
-                    break
-                self.queue.finish(
-                    TRAINING_REQUESTS_QUEUE, taken.id, self.worker_id, RequestConsumed().to_json(), claim=taken
-                )
+                waiting_keys.add(item.serial_key)
+                continue
+            if item.serial_key in waiting_keys:
+                continue
+            taken = self.queue.take(
+                TRAINING_REQUESTS_QUEUE,
+                self.worker_id,
+                (training_request_kind(self.scenario),),
+                item_ids=(item.id,),
+            )
+            if taken is None:
+                # Another settle finished it or holds it; a lease that ends returns it, and the next settle finishes it.
+                logger.warning("scenario %r: request %s is held elsewhere; it settles later", self.scenario, item.id)
+                waiting_keys.add(item.serial_key)
+                continue
+            self.queue.finish(
+                TRAINING_REQUESTS_QUEUE, taken.id, self.worker_id, RequestConsumed().to_json(), claim=taken
+            )
 
 
 __all__ = ["ScenarioTrainingRequests", "TrainingRequestQueue"]

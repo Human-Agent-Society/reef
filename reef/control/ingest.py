@@ -94,7 +94,10 @@ def file_request(
             if not current.store.durable:
                 raise ValueError("isolated training requires a durable commit history")
         if queued is not None:
-            request = replay_selection(request, sets, request_of(queued))
+            unnamed = current.unnamed_request_component()
+            if unnamed is None and len(training) == 1:
+                (unnamed,) = training
+            request = replay_selection(request, sets, request_of(queued), unnamed)
         else:
             start = None if request.train_from is None else request_start(current, request.train_from)
             component = routed_component(current, request, None if start is None else str(start["component"]))
@@ -236,9 +239,12 @@ def validate_record(current: Scenario, item: AgentRecord, preceding: Mapping[str
 
 
 def replay_selection(
-    request: TrainingRequest, sets: tuple[TrainingSource, ...], saved: TrainingRequest
+    request: TrainingRequest, sets: tuple[TrainingSource, ...], saved: TrainingRequest, unnamed: str | None
 ) -> TrainingRequest:
-    """Compare selectors, never live membership. The queue compares the remaining request fields."""
+    """Compare selectors, never live membership. The queue compares the remaining request fields.
+
+    ``unnamed`` is the component that trains a queued request without a component, or None when several do. A retry
+    that names another component than the one that trains ``saved`` raises ``RecordConflictError``."""
     saved_sets = tuple(source for source, _ in saved.sources)
     # Equality of sources leaves ``repeat`` out, so compare it on its own.
     changed = sets != saved_sets or [source.repeat for source in sets] != [source.repeat for source in saved_sets]
@@ -250,13 +256,14 @@ def replay_selection(
     ):
         raise RecordConflictError(f"request {request.id!r} already has different content")
     # Control chose the component of a request that named none, and a request from before the field has none.
-    component = saved.component if None in (request.component, saved.component) else request.component
+    if request.component not in (None, saved.component or unnamed):
+        raise RecordConflictError(f"request {request.id!r} already trains another component")
     return replace(
         request,
         samples=saved.samples,
         sources=saved.sources,
         extra_positions=saved.extra_positions,
-        component=component,
+        component=saved.component,
     )
 
 

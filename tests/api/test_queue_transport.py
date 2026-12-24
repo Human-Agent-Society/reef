@@ -978,24 +978,24 @@ def test_claims_accept_and_validate_fair_group(tmp_path):
     asyncio.run(run())
 
 
-def test_a_claim_with_ordering_keys_takes_no_task_of_another_key(tmp_path):
+def test_a_claim_with_ids_takes_no_other_task(tmp_path):
     async def run():
         async with queue_server(tmp_path / "coordination") as (server, local), TestClient(server) as client:
             local.append(replace(job("first"), serial_key="s/weights"), now=0)
             local.append(replace(job("second"), serial_key="s/harness"), now=1)
 
-            async def claim(name, ordering_keys):
+            async def claim(name, job_ids):
                 return await client.post(
                     "/internal/v1/training/jobs/claim",
-                    json={"worker_id": "w1", "backends": ["tinker"], "ordering_keys": ordering_keys},
+                    json={"worker_id": "w1", "backends": ["tinker"], "job_ids": job_ids},
                     headers=headers("training", name),
                 )
 
-            assert (await claim("claim-bad", "s/harness")).status == 422
-            taken = await claim("claim-1", ["s/harness"])
+            assert (await claim("claim-bad", "second")).status == 422
+            taken = await claim("claim-1", ["second"])
             assert taken.status == 200, await taken.text()
             assert [each["job_id"] for each in (await taken.json())["assignments"]] == ["second"]
-            assert (await (await claim("claim-2", ["s/harness"])).json())["assignments"] == []
+            assert (await (await claim("claim-2", ["second"])).json())["assignments"] == []
             waiting = local.read("jobs", "first")
             assert (waiting.state, waiting.attempt_count) == ("queued", 0)
 

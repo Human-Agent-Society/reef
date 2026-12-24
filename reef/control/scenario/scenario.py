@@ -481,6 +481,16 @@ class Scenario:
             consumed |= component_trainer.trainer.consumed_among(ids)
         return len(set(ids) - consumed)
 
+    def unnamed_request_component(self) -> str | None:
+        """The component that trains a queued request without a component, in a scenario that trains several components
+        on requests alone: the owner of the unnamed stores (``TrainerStores.owner``). None in any other scenario, where
+        every trainer takes it."""
+        stores = self.commit_artifacts.stores
+        if stores is None or len(self.request_objectives) < 2:
+            return None
+        # With an unknown owner: an older Reef trained weights on requests alone.
+        return stores.owner or WEIGHTS_COMPONENT
+
     def refresh_requests(self) -> None:
         """Give each trainer its queued requests that none of the trainers consumed, and finish the items of those
         that one consumed (``ScenarioTrainingRequests.settle``). A trainer's commit, or its recovery, consumes a
@@ -503,11 +513,7 @@ class Scenario:
         self.training_requests.settle(consumed)
         pending = tuple(request for request in queued if request.id not in consumed)
         failures = self.training_requests.failures()
-        stores = self.commit_artifacts.stores
-        unnamed = None
-        if stores is not None and len(self.request_objectives) > 1:
-            # With an unknown owner: an older Reef trained weights on requests alone.
-            unnamed = stores.owner or WEIGHTS_COMPONENT
+        unnamed = self.unnamed_request_component()
         trained = [entry.component for entry in self.trainers if entry.trainer.trains]
         components = {request.id: request.component or unnamed for request in pending}
         for request_id, component in components.items():

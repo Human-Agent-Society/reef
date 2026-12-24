@@ -601,7 +601,7 @@ components:
           items: {$ref: common.yaml#/components/schemas/Identifier}
           minItems: 1
           uniqueItems: true
-        ordering_keys:
+        request_ids:
           type: array
           items: {$ref: common.yaml#/components/schemas/Identifier}
           uniqueItems: true
@@ -609,7 +609,7 @@ components:
       additionalProperties: false
       description: Only the consumer role can claim these operations. Omitted fixed-operation filters use permitted
         operations. A long poll holds no storage lock while waiting. lease_seconds, when supplied, must match server
-        policy. With ordering_keys, a claim takes only requests that have one of these ordering keys.
+        policy. With request_ids, a claim takes only these requests.
       examples:
       - worker_id: control-1
         scenarios: [demo]

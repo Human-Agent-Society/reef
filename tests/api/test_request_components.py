@@ -32,7 +32,7 @@ from reef.control.trainers.job_loop import JobLoopState
 from reef.control.trainers.trainer_types import committed_jobs
 from reef.core.training_jobs import SavedCheckpoint
 from reef.core.training_request import TrainingRequest
-from reef.core.work.training_requests import request_failure
+from reef.core.work.training_requests import request_failure, request_of
 from reef.harness.adapters import get_adapter
 from reef.harness.tree.tree import HarnessTree
 from reef.protocol.samples import TrajectorySample
@@ -466,8 +466,14 @@ def test_a_resend_is_the_same_request_whether_it_names_the_component_or_not(tmp_
         for fields in ({}, {"component": "weights"}, {}):
             await train(client, agent_record_id="one", **fields)
         await train(client, 409, agent_record_id="one", component="harness")
-        await settled(dispatcher, 1)
-        assert len(deployment.weights.jobs) == 1 and deployment.harness.jobs == []
+        # A request that an older Reef queued names no component, and its owner trains it.
+        requests = dispatcher.lifecycle.registry.get_or_create("s").training_requests
+        older = replace(request_of(requests.get("one")), id="older", component=None)
+        requests.file(older)
+        await train(client, agent_record_id="older", component="weights")
+        await train(client, 409, agent_record_id="older", component="harness")
+        await settled(dispatcher, 2)
+        assert len(deployment.weights.jobs) == 2 and deployment.harness.jobs == []
 
     deployment.run(check)
 
