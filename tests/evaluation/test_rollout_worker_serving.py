@@ -7,7 +7,8 @@ import math
 import re
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from typing import cast
@@ -30,6 +31,7 @@ from tests.support.rollout_worker import (
     ImageBuilder,
     NoSandboxLab,
     RecordingAgentLab,
+    RecordingPreparer,
     ServedWorker,
     ServingRefusedWorker,
     SlowCancelBuilder,
@@ -73,6 +75,7 @@ from reef.core.work.images import PreparedImage
 from reef.core.work.queue import NewWork
 from reef.evaluation.service.calls import PendingCalls, RolloutCalls
 from reef.evaluation.service.harnesses import TREE_AGENT_TIMEOUT_S, TreeHarness
+from reef.evaluation.service.rollout_preparer import PreparedRollout, RolloutPreparer
 from reef.evaluation.service.template_worker import TaskTemplateWorker
 from reef.evaluation.service.worker import (
     EvaluationRolloutWorker,
@@ -760,13 +763,44 @@ def test_a_requested_move_hands_the_attempt_back_unused_and_the_next_attempt_get
 
 
 @pytest.mark.unit
+def test_the_preparation_of_a_moved_attempt_closes_once_its_sandboxes_are_gone(
+    quick_handoffs: None, tmp_path: Path
+) -> None:
+    case = HandoffCase(tmp_path)
+    running_at_close: list[tuple[int, set[str]]] = []
+
+    class ClosingPreparer(RolloutPreparer):
+        @contextmanager
+        def prepare(self, rollout: EvaluationRollout, attempt: int) -> Iterator[PreparedRollout]:
+            try:
+                yield PreparedRollout(rollout)
+            finally:
+                running_at_close.append((attempt, set(case.service.sandboxes)))
+
+    def request_move() -> None:
+        case.wait_for_sandboxes(1)
+        case.service.moving.set()
+
+    worker = case.worker(rollout_preparer=ClosingPreparer())
+    threading.Thread(target=request_move, daemon=True).start()
+    assert worker.run_once()
+    assert running_at_close == [(1, set())] and case.item().stopped_attempt_count == 1
+    # The next attempt opens a preparation of its own. Its trial ends without a move, so its sandbox stays.
+    case.service.moving.clear()
+    case.finish.set()
+    assert worker.run_once()
+    assert running_at_close == [(1, set()), (2, {"sandbox-2"})]
+
+
+@pytest.mark.unit
 def test_the_next_owner_stops_the_recorded_sandboxes_before_it_runs_a_trial(
     quick_handoffs: None, tmp_path: Path
 ) -> None:
     case = HandoffCase(tmp_path)
     case.service.stop_answers = [False]
     # The workers share only the queue and the sandbox service, as two processes do.
-    first, second = case.worker("first"), case.worker("second")
+    preparer = RecordingPreparer()
+    first, second = case.worker("first"), case.worker("second", rollout_preparer=preparer)
 
     def stop_first_worker() -> None:
         case.wait_for_sandboxes(1)
@@ -789,6 +823,7 @@ def test_the_next_owner_stops_the_recorded_sandboxes_before_it_runs_a_trial(
     item = case.item()
     assert item.state == "queued" and item.metadata.get(SANDBOX_STOP_RECORD_METADATA) is None
     assert (item.metadata[SANDBOX_REQUEUE_COUNT_METADATA], case.lab.started, case.service.sandboxes) == (1, 1, set())
+    assert preparer.events == [], "an attempt that only stops sandboxes opens no preparation"
     case.finish.set()
     assert second.run_once()
     assert (case.lab.started, case.service.handoffs) == (2, [0, 1])

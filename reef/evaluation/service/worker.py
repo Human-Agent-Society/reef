@@ -23,6 +23,10 @@ of a rollout while it runs. After each attempt, it also keeps the model calls an
 wrote to ``/logs/verifier/judge/`` (``verifier_output``, RFC #1293), and gives the trial to the deployment's
 ``TrialObserver``, when it names one.
 
+A deployment that builds its own worker can give it a ``RolloutPreparer``
+(``reef.evaluation.service.rollout_preparer``). The worker opens a preparation around each attempt. The preparation
+gives the harness that the attempt runs, and wraps the lab of its trial.
+
 The messages of the queue are in ``reef.core.work.evaluation``, the harness of a rollout in
 ``reef.evaluation.service.harnesses``, the endpoints in ``reef.evaluation.service.endpoints``, and the kept calls in
 ``reef.evaluation.service.calls``.
@@ -72,6 +76,7 @@ from reef.core.work.queue import WorkItem
 from reef.evaluation.service.calls import PendingCalls, RolloutCalls
 from reef.evaluation.service.endpoints import CandidateEndpoint, CandidateEndpoints
 from reef.evaluation.service.harnesses import TreeHarness, release_pin, resolve_package
+from reef.evaluation.service.rollout_preparer import PreparedRollout, RolloutPreparer
 from reef.evaluation.service.rollout_results import RolloutRecords, trial_result
 from reef.evaluation.service.trials import EvaluationTrial, TrialObserver
 from reef.execution.sandbox.handoff import AttemptSandboxes, HandoffRecordError, SandboxHandoff
@@ -269,8 +274,9 @@ class EvaluationRolloutWorker(QueueWorker):
 
     Values: as ``QueueWorker``, on the rollouts of the evaluations queue, with one rollout in each slot;
     ``endpoints`` opens the candidate's model for each rollout; ``lab`` runs each Harbor trial, None for reef-eval's
-    lab; ``trial_observer`` reads each trial before its directory is removed, None for none; ``sandbox_handoff`` moves
-    the sandboxes of an attempt when their sandbox service asks for it, None for none; ``agent_host`` is the
+    lab; ``trial_observer`` reads each trial before its directory is removed, None for none; ``rollout_preparer``
+    prepares each attempt and wraps the lab of its trial, None for none; ``sandbox_handoff`` moves the sandboxes of an
+    attempt when their sandbox service asks for it, None for none; ``agent_host`` is the
     address at which a task's container reaches this host. ``work_directory`` is the directory under which each trial
     has its own directory while it runs, made when it is missing, or None for the system's temp directory. Harbor
     bind-mounts log directories of the trial into the task's container, so the Docker daemon must see
@@ -303,6 +309,7 @@ class EvaluationRolloutWorker(QueueWorker):
         worker_id: str,
         lab: TaskLab | None = None,
         trial_observer: TrialObserver | None = None,
+        rollout_preparer: RolloutPreparer | None = None,
         sandbox_handoff: SandboxHandoff | None = None,
         agent_host: str = DEFAULT_AGENT_HOST,
         poll_seconds: float = 0.5,
@@ -325,6 +332,7 @@ class EvaluationRolloutWorker(QueueWorker):
         self.endpoints = endpoints
         self.lab = lab
         self.records = RolloutRecords(queue, endpoints, trial_observer)
+        self.rollout_preparer = rollout_preparer
         self.sandbox_handoff = sandbox_handoff
         self.agent_host = agent_host
         self.on_stop = on_stop
@@ -523,6 +531,12 @@ class EvaluationRolloutWorker(QueueWorker):
         On e2b, the trial starts the prepared images of the finished template item (``prepared_task_images``). The
         endpoints hold the task directory from the start of the trial to the end of its verifier (``held_task_version``).
 
+        With ``rollout_preparer``, the attempt runs in the block of ``RolloutPreparer.prepare``. The block opens after
+        the check of the prepared templates and before the hold of the task directory, and closes last. Each later step
+        uses the harness of the ``PreparedRollout``, and the trial runs in the lab of ``PreparedRollout.wrap_lab``. The
+        rollout fails for good when the prepared one differs from it in a field other than ``agent`` and ``tree``: the
+        other fields identify the work item, the candidate and the task.
+
         A rollout without a model (``rollout.model`` is None) has no candidate: no serving starts, no endpoint opens, and
         its score needs no model call.
 
@@ -536,11 +550,17 @@ class EvaluationRolloutWorker(QueueWorker):
         (``RolloutCalls.service_failure``), the attempt fails with no score, and the rollout is retried as any other
         failed attempt."""
         template = self.prepared_template(rollout)
-        # The trial reads the task directory again when its verifier starts, so the directory stays until it ends.
-        with (
-            self.endpoints.held_task_version(rollout) as (task_directory, task_digest),
-            contextlib.ExitStack() as resources,
-        ):
+        with contextlib.ExitStack() as resources:
+            if self.rollout_preparer is None:
+                prepared = PreparedRollout(rollout)
+            else:
+                prepared = resources.enter_context(self.rollout_preparer.prepare(rollout, attempt))
+                no_harness = {"agent": None, "tree": None}
+                if {**prepared.rollout.to_json(), **no_harness} != {**rollout.to_json(), **no_harness}:
+                    raise ItemFailedError("the rollout preparer changed more than the harness of the rollout")
+            rollout = prepared.rollout
+            # The trial reads the task directory again when its verifier starts, so the directory stays until it ends.
+            task_directory, task_digest = resources.enter_context(self.endpoints.held_task_version(rollout))
             if rollout.task_digest is not None and task_digest != rollout.task_digest:
                 raise ItemFailedError("the task resolver returned different files from the pinned version")
             prepared_images = prepared_task_images(template, task_digest)
@@ -589,6 +609,7 @@ class EvaluationRolloutWorker(QueueWorker):
                 ) as endpoint,
             ):
                 runner = self.rollout_runner(effective, endpoint, Path(work), task_directory, prepared_images, calls)
+                runner.lab = prepared.wrap_lab(runner.lab)
                 if services is not None:
                     overlay_path = Path(work) / "services.yaml"
                     overlay_path.write_text(json.dumps(services), encoding="utf-8")

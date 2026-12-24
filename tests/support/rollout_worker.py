@@ -43,6 +43,7 @@ from reef.evaluation.service.endpoints import (
     LocalCandidateEndpoints,
 )
 from reef.evaluation.service.harnesses import TreeHarness
+from reef.evaluation.service.rollout_preparer import PreparedRollout, RolloutPreparer
 from reef.evaluation.service.task_templates import TaskTemplateBuilder
 from reef.evaluation.service.trials import EvaluationTrial, TrialObserver
 from reef.evaluation.service.worker import EvaluationRolloutWorker
@@ -169,6 +170,62 @@ class ReadingObserver(TrialObserver):
         self.trials.append((trial, (trial.directory / "exception.txt").read_text()))
         if self.failing:
             raise OSError("the log store is gone")
+
+
+#: Whether the block of a ``RecordingPreparer`` is open in this context.
+PREPARATION_OPEN: ContextVar[bool] = ContextVar("preparation_open", default=False)
+
+
+class RecordedLab(TaskLab):
+    """A lab that adds ``("trial", <the agent's name>, <PREPARATION_OPEN>)`` to ``events`` and runs the trial in
+    ``inner``."""
+
+    def __init__(self, inner: TaskLab, events: list[object]) -> None:
+        self.inner = inner
+        self.events = events
+
+    async def run(self, task_path, agent, *, key, tags, overrides) -> RolloutRow:
+        self.events.append(("trial", agent["name"], PREPARATION_OPEN.get()))
+        return await self.inner.run(task_path, agent, key=key, tags=tags, overrides=overrides)
+
+    async def build_environment(self, task_path, *, overrides) -> str:
+        return await self.inner.build_environment(task_path, overrides=overrides)
+
+
+class RecordedPreparation(PreparedRollout):
+    """The preparation that ``RecordingPreparer`` gives. It wraps the lab in a ``RecordedLab`` on ``events``."""
+
+    def __init__(self, rollout: EvaluationRollout, events: list[object]) -> None:
+        super().__init__(rollout)
+        self.events = events
+
+    def wrap_lab(self, lab: TaskLab) -> TaskLab:
+        return RecordedLab(lab, self.events)
+
+
+class RecordingPreparer(RolloutPreparer):
+    """A preparer that replaces the fields ``changes`` of each rollout and sets ``PREPARATION_OPEN`` in its block.
+
+    ``events`` lists what happened, in order: ``("open", <the queued rollout>, <the attempt>)``, the trial
+    (``RecordedLab``) and ``"close"``. ``close_error`` is raised as the block closes, when it is not None.
+    """
+
+    def __init__(self, changes: Mapping[str, object] | None = None, close_error: Exception | None = None) -> None:
+        self.changes = dict(changes or {})
+        self.close_error = close_error
+        self.events: list[object] = []
+
+    @contextmanager
+    def prepare(self, rollout: EvaluationRollout, attempt: int) -> Iterator[PreparedRollout]:
+        self.events.append(("open", rollout, attempt))
+        token = PREPARATION_OPEN.set(True)
+        try:
+            yield RecordedPreparation(replace(rollout, **self.changes), self.events)
+        finally:
+            PREPARATION_OPEN.reset(token)
+            self.events.append("close")
+            if self.close_error is not None:
+                raise self.close_error
 
 
 class HeldTaskEndpoints(OpenEndpoints):
@@ -517,11 +574,16 @@ class CallingLab(TaskLab):
 
 
 def provider_rollouts(
-    tmp_path: Path, provider_url: str, lab: TaskLab, repeats: int = 1
+    tmp_path: Path,
+    provider_url: str,
+    lab: TaskLab,
+    repeats: int = 1,
+    *,
+    rollout_preparer: RolloutPreparer | None = None,
 ) -> tuple[WorkQueue, list[EvaluationRollout], ServedWorker, Mock]:
     """``repeats`` queued rollouts of one task, in queue order, whose candidate the provider at ``provider_url``
     answers through one runtime; the worker that runs them in ``lab`` through the evaluation's own endpoints and
-    capture proxy; and the mock candidate store that keeps their calls."""
+    capture proxy, each prepared by ``rollout_preparer``; and the mock candidate store that keeps their calls."""
     task = tmp_path / "tasks" / "add"
     task.mkdir(parents=True)
     (task / "task.toml").write_text("")
@@ -536,7 +598,9 @@ def provider_rollouts(
     values = [replace(rollout(repeat), agent=agent) for repeat in range(repeats)]
     for value in values:
         queue.append(NewWork(EVALUATIONS_QUEUE, value.item_id(), "s", EVALUATION_ROLLOUT_KIND, value.to_json()))
-    return queue, values, ServedWorker(queue, LocalCandidateEndpoints(artifacts), worker_id="w", lab=lab), artifacts
+    endpoints = LocalCandidateEndpoints(artifacts)
+    worker = ServedWorker(queue, endpoints, worker_id="w", lab=lab, rollout_preparer=rollout_preparer)
+    return queue, values, worker, artifacts
 
 
 def kept_codes(worker: EvaluationRolloutWorker, artifacts: Mock) -> list[tuple[int, object]]:
@@ -1031,13 +1095,17 @@ class HandoffCase:
         self.lab = SandboxLab(root / "trials", self.service, self.finish)
         self.endpoints = OpenEndpoints(root / "tasks")
 
-    def worker(self, worker_id: str = "w", *, handoff: bool = True) -> ServedWorker:
-        """A worker of the rollout; with ``handoff``, it has a handoff of ``service`` of its own, as a process has."""
+    def worker(
+        self, worker_id: str = "w", *, handoff: bool = True, rollout_preparer: RolloutPreparer | None = None
+    ) -> ServedWorker:
+        """A worker of the rollout that prepares each attempt with ``rollout_preparer``; with ``handoff``, it has a
+        handoff of ``service`` of its own, as a process has."""
         return ServedWorker(
             self.queue,
             self.endpoints,
             worker_id=worker_id,
             lab=self.lab,
+            rollout_preparer=rollout_preparer,
             sandbox_handoff=FakeHandoff(self.service) if handoff else None,
         )
 

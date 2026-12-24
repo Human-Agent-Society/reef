@@ -8,7 +8,7 @@ docstring says what Reef calls and when. Code outside Reef imports from the modu
 - ``artifact_backend``: where the versions of a model or a harness are kept.
 - ``control_policies``: admission of scenarios, processing of trajectories, export archives.
 - ``data_store``: the items of a deployment, and the files and segments beside them.
-- ``evaluation``: task templates, the run of one rollout, and the read of each trial.
+- ``evaluation``: task templates, the preparation and the run of one rollout, and the read of each trial.
 - ``harness``: the adapter of an agent, the tree of a harness, and the run of one rollout.
 - ``inference_runtime``: what answers the model calls of a scenario.
 - ``recipe_host``: a recipe, and the process that holds it.

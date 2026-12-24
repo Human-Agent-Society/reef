@@ -33,6 +33,7 @@ from tests.support.rollout_worker import (
     OwnedEndpoints,
     OwnerBuilder,
     RecordedBuilder,
+    RecordingPreparer,
     ServedWorker,
     ServingRefusedWorker,
     TemplateBuilds,
@@ -773,9 +774,13 @@ def test_a_rollout_that_requires_prepared_templates_runs_no_trial_without_them(t
     queue.append(NewWork(EVALUATIONS_QUEUE, value.item_id(), "s", EVALUATION_ROLLOUT_KIND, value.to_json()))
     # No candidate is served and the lab runs no trial, which would write under ``trials``.
     lab = NoSandboxLab(tmp_path / "trials")
-    worker = ServingRefusedWorker(queue, UnreachableEndpoints(), worker_id="evaluation-1", lab=lab)
+    preparer = RecordingPreparer()
+    worker = ServingRefusedWorker(
+        queue, UnreachableEndpoints(), worker_id="evaluation-1", lab=lab, rollout_preparer=preparer
+    )
     assert worker.run_once() is True
     failed = queue.read(EVALUATIONS_QUEUE, value.item_id())
     assert (failed.state, failed.attempt_count) == ("failed", 1)
     assert failed.error == f"the templates of task 'add' were not prepared: {reason}"
     assert not (tmp_path / "trials").exists()
+    assert preparer.events == [], "an attempt that cannot run opens no preparation"
