@@ -107,6 +107,7 @@ def test_a_new_moved_or_removed_module_runs_the_contracts_only_for_what_it_adds(
         "ROOT = 'docs'\nTEXT = Path(ROOT).joinpath('assets', 'fonts', 'OFL-DM-Mono.txt').read_text()\n",
         "from pathlib import Path as P\nTEXT = P('.gitignore').read_text()\n",
         "from io import open as read_file\nDATA = read_file(b'README.md').read()\n",
+        "from pathlib import Path as P\nROOT = '.'\nTEXT = P(f'{ROOT}/README.md').read_text()\n",
         "PLUGIN = importlib.import_module(read.__name__)\n",
         "PLUGIN = __import__(read.__name__)\n",
     ],

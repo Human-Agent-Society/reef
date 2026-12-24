@@ -281,8 +281,8 @@ jobs:
           restore-keys: pytest-rewrites-${{ matrix.python-version }}-
       # The suites use complementary markers so new tests cannot be silently
       # dropped from CI. The source suite collects all of tests/. The sandbox
-      # suite collects only the files that write pytest.mark.sandbox, outside
-      # pytest's norecursedirs: it took a minute to collect every test for the
+      # suite collects only the test files that write pytest.mark.sandbox, as
+      # pytest would find them: it took a minute to collect every test for the
       # few that it runs. The source suite
       # fails when a test gets the marker in another way (tests/conftest.py).
       # Nothing is ignored today — what
@@ -303,7 +303,8 @@ jobs:
       - name: Run tests with coverage
         run: |
           if [ "$SUITE" = sandbox ]; then
-            # Pytest's norecursedirs do not apply to a file that the command names, so leave those directories out.
+            # Pytest applies norecursedirs and python_files only to the files that it finds, not to a file that the
+            # command names. So name only the test files that pytest would find.
             sandbox_files=$(python - <<'PY'
           import fnmatch
           import tomllib
@@ -311,9 +312,11 @@ jobs:
 
           options = tomllib.loads(Path("pyproject.toml").read_text())["tool"]["pytest"]["ini_options"]
           ignored = options["norecursedirs"]
+          test_files = options.get("python_files", ["test_*.py", "*_test.py"])
           for path in sorted(Path("tests").rglob("*.py")):
               in_ignored = any(fnmatch.fnmatchcase(part, name) for part in path.parent.parts for name in ignored)
-              if not in_ignored and "mark.sandbox" in path.read_text(encoding="utf-8"):
+              is_test = any(fnmatch.fnmatchcase(path.name, pattern) for pattern in test_files)
+              if is_test and not in_ignored and "mark.sandbox" in path.read_text(encoding="utf-8"):
                   print(path)
           PY
             )

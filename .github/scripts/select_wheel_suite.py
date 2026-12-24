@@ -156,7 +156,8 @@ def checkout_names(source: str, fragments: frozenset[str]) -> set[str]:
             text = node.value
         else:
             continue
-        name = text.removeprefix("./").rstrip("/")
+        # A part of a formatted path, such as ``f"{ROOT}/README.md"``, starts with its separator.
+        name = text.removeprefix("./").strip("/")
         if name in fragments:
             names.add(name)
     return names
