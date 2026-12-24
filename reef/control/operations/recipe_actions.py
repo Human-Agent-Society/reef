@@ -118,7 +118,8 @@ def train(dispatcher: Dispatcher, credential: RoundCredential, body: Mapping[str
     are those of a training request, which has no ``sets`` when its text alone gives the job its input (a harness
     method such as ``reefine``); ``parameters`` is a JSON object of job parameters, and ``objective`` goes in it as
     ``parameters.objective``, which must be one of the run's ``objectives`` when it is given. ``session`` and
-    ``artifact_id`` are empty: the request comes from no person's session. The text defaults to one of the run and
+    ``artifact_id`` are empty: the request comes from no person's session. The request's ``component`` is the target of
+    the run's recipe (``RecipeRun.target``), so the job trains it, whatever else the scenario trains. The text defaults to one of the run and
     the key, the same in every round, so a later round can repeat the call.
 
     The request's ID follows from the run and the key (``round_request_id``). The run keeps the fingerprint of the
@@ -169,7 +170,9 @@ def train(dispatcher: Dispatcher, credential: RoundCredential, body: Mapping[str
             # Filed before: the queue may have dropped the request since, and filing it again would queue it again.
             return {"request_id": request_id}
         try:
-            dispatcher.records.file_request(credential.scenario, request, request_id=request_id)
+            # The fingerprint leaves the component out: the run has one target.
+            targeted = {**request, "component": run.target}
+            dispatcher.records.file_request(credential.scenario, targeted, request_id=request_id)
         except RecordConflictError as exc:
             raise ActionConflictError(f"the run used the key {key!r} for another train request") from exc
         rounds.write_filed_request(key, fingerprint)

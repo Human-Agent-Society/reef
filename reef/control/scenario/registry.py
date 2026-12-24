@@ -33,7 +33,7 @@ from reef.core.activation import ActivationRule
 from reef.core.errors import ScenarioCapacityFullError, ScenarioNotFoundError
 from reef.core.plugins import PluginConfigError
 from reef.core.work.data import check_owner
-from reef.evaluation.activation import activation_setting, check_rule_can_activate, scenario_activation_reference
+from reef.evaluation.activation import check_rule_can_activate
 from reef.protocol.base import ReefError
 from reef.protocol.samples import SAMPLE_KINDS
 from reef.storage.scenario.store import ScenarioSettings, checked_recipe, recipe_sha256
@@ -647,19 +647,15 @@ class ScenarioRegistry:
             raise ValueError(f"scenario {scenario!r} has the owner {present!r}; it is set at creation")
 
     def activation_rule(self, scenario: str, settings: ScenarioSettings) -> ActivationRule:
-        """The rule that applies to ``scenario`` with ``settings``: its own rule, else the rule of the recipe that
-        it runs (``ScenarioFactory.scenario_recipe``, ``Recipe.activation_rule``)."""
-        recipe = self.factory.scenario_recipe(scenario, settings)
-        if settings.activation is None:
-            return recipe.activation_rule()
-        return recipe.activation_rule(scenario_activation_reference(settings.activation))
+        """The rule that applies to ``scenario`` with ``settings``: its own rule, else the rule of the recipe that it
+        mounts, else the default rule (``ScenarioFactory.activation_rule``)."""
+        return self.factory.activation_rule(self.factory.scenario_recipe(scenario, settings), settings)
 
     def effective_activation(self, scenario: str, settings: ScenarioSettings) -> Mapping[str, object]:
         """The JSON form of the rule that applies to ``scenario`` with ``settings``: its own ``activation``, else the
-        ``activation`` section of the recipe that it runs (``ScenarioFactory.scenario_recipe``)."""
-        if settings.activation is not None:
-            return settings.activation
-        return activation_setting(self.factory.scenario_recipe(scenario, settings).activation)
+        ``activation`` section of the recipe that it mounts, else the default (``ScenarioFactory.effective_activation``).
+        """
+        return self.factory.effective_activation(self.factory.scenario_recipe(scenario, settings), settings)
 
     def apply_stored_settings_in_place(self, instance: Scenario, settings: ScenarioSettings) -> None:
         """Apply already-read ``settings`` to ``instance`` without closing it on error."""

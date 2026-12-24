@@ -19,13 +19,14 @@ from pathlib import Path
 from reef.artifact.backend import DefaultStart
 from reef.artifact.base_root import MODEL_INPUT
 from reef.artifact.components import ComponentChecks, ComponentSpec, ScenarioComponents
-from reef.control.recipe.base import WEIGHTS_COMPONENT, Recipe, WeightTrainingRecipe
+from reef.control.recipe.base import Recipe, WeightTrainingRecipe
 from reef.control.recipe.composite import component_recipes
 from reef.control.recipe.errors import RecipeConfigError
 from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.control.recipe.host import InProcessHost, ProcessHost, RecipeHost
 from reef.control.recipe.sources import RecipeSources
 from reef.control.trainers.recipe_calls import RecipeCalls
+from reef.core.components import WEIGHTS_COMPONENT
 from reef.core.errors import ConfigError
 from reef.core.model_metadata import ModelMetadata
 from reef.core.snapshot import EMPTY_WEIGHTS

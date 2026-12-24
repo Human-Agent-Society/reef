@@ -1286,7 +1286,8 @@ Train
 
    **Served by:** `control <services.rst#control>`__
 
-Files a training request of the scenario and returns at once. The job runs while the round goes on. Only ``src`` trains.
+Files a training request of the scenario and returns at once. The job trains the component that the recipe's ``target``
+names, and runs while the round goes on. Only ``src`` trains.
 The action is ``train``. Python: `train <recipe-script-api.rst#train>`__.
 
 **Request:** JSON body:
@@ -1323,8 +1324,8 @@ The action is ``train``. Python: `train <recipe-script-api.rst#train>`__.
 .. container:: errors
 
    400
-       A request that ``POST /reef/train`` refuses, such as an empty set. Or two different objectives in ``objective``
-       and ``parameters.objective``.
+       A request that ``POST /reef/train`` refuses, such as an empty set, or a ``target`` that the scenario does not
+       train. Or two different objectives in ``objective`` and ``parameters.objective``.
    403
        ``round_forbidden``: an objective that ``permissions.objectives`` does not list.
    409

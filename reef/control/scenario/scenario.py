@@ -162,6 +162,12 @@ class Scenario:
         return self._binding.training_component
 
     @property
+    def request_objectives(self) -> Mapping[str, frozenset[str] | None]:
+        """The components that the scenario trains on training requests alone, each with the built-in objectives of
+        its backend (``ScenarioBinding.request_objectives``)."""
+        return self._binding.request_objectives
+
+    @property
     def runtime(self) -> InferenceRuntime | None:
         """The inference runtime that serves this scenario, if any."""
         return self._binding.runtime
@@ -324,13 +330,12 @@ class Scenario:
         control can run in another process. The caller runs one step of the trainer at a time.
         """
         component_trainer = self.commit_artifacts.component_trainer(component)
-        name = self.commit_artifacts.component_on_record(component_trainer.component)
         trainer = component_trainer.trainer
         records = self._store.history() if self._store.durable else ()
         read_commit_number = self.job_ends_read_commit_number.get(
             component_trainer.component, self.loaded_commit_number
         )
-        own = [record for record in records if self.commit_artifacts.own_record(record, name)]
+        own = self.commit_artifacts.own_records(records, component_trainer.component)
         new = [record for record in own if record.commit_number > read_commit_number]
         before_replay_samples = trainer.pipeline.stored_sample_count
         trainer.data.read_commits(new, committed_jobs(own))
@@ -474,9 +479,16 @@ class Scenario:
         return len(set(ids) - consumed)
 
     def refresh_requests(self) -> None:
-        """Give every trainer the queued requests that none of the trainers consumed, and finish the items of those
+        """Give each trainer its queued requests that none of the trainers consumed, and finish the items of those
         that one consumed (``ScenarioTrainingRequests.settle``). A trainer's commit, or its recovery, consumes a
-        request."""
+        request.
+
+        A request goes to the trainer of its component. One that names none goes to the unnamed trainer
+        (``ComponentTrainer.unnamed``), which took every request before the scenario had another trainer, or to every
+        trainer when none is unnamed. A request whose component no trainer trains any more, such as after the mount
+        of another recipe, fails, and a trainer that trains consumes it with a skip row: it does not hold the
+        requests behind it.
+        """
         if self.training_requests is None:
             return
         queued = self.training_requests.queued()
@@ -487,8 +499,21 @@ class Scenario:
         self.training_requests.settle(consumed)
         pending = tuple(request for request in queued if request.id not in consumed)
         failures = self.training_requests.failures()
+        unnamed = next((entry.component for entry in self.trainers if entry.unnamed), None)
+        trained = [entry.component for entry in self.trainers if entry.trainer.trains]
+        components = {request.id: request.component or unnamed for request in pending}
+        for request_id, component in components.items():
+            if component is None or component in trained or not trained:
+                continue
+            components[request_id] = trained[0]
+            if request_id not in failures:
+                failures[request_id] = f"the scenario does not train the component {component!r} any more"
+                self.training_requests.mark_failed(request_id, failures[request_id])
         for component_trainer in self.trainers:
-            component_trainer.trainer.queue_requests(pending, failures)
+            own = (None, component_trainer.component)
+            component_trainer.trainer.queue_requests(
+                [request for request in pending if components[request.id] in own], failures
+            )
 
     def served_component(self) -> str | None:
         """The loaded component, the pulled file component, or the sole component; None when several could serve."""

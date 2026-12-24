@@ -452,6 +452,7 @@ components:
         sources: {$ref: ../messages.schema.json#/$defs/TrainingRequest/properties/sources}
         extra_positions: {$ref: ../messages.schema.json#/$defs/TrainingRequest/properties/extra_positions}
         train_from: {$ref: ../messages.schema.json#/$defs/TrainingRequest/properties/train_from}
+        component: {$ref: ../messages.schema.json#/$defs/TrainingRequest/properties/component}
         isolated: {$ref: ../messages.schema.json#/$defs/TrainingRequest/properties/isolated}
         scenario: {$ref: common.yaml#/components/schemas/Identifier}
         request_id: {$ref: common.yaml#/components/schemas/Identifier}

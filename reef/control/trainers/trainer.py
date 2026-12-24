@@ -51,6 +51,9 @@ class ComponentTrainer:
     """One trainer and the snapshot component that it evolves.
 
     Values: ``component`` is a non-empty component name, and ``trainer`` is a ``Trainer``; the constructor checks both.
+    ``unnamed`` is whether the training commits of the trainer name no component, also beside another trainer: its
+    stores then have the key ``""``, which is the ``train_counts`` key of a commit without a component. A scenario of
+    one trainer names none in any case. At most one trainer of a scenario is unnamed.
 
     Purpose: ``reef.control.trainers.builder.build_trainers`` makes them, and the scenario's committer reads the
     trainer of each component.
@@ -58,6 +61,7 @@ class ComponentTrainer:
 
     component: str
     trainer: Trainer
+    unnamed: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.component, str) or not self.component:
@@ -95,6 +99,7 @@ class Trainer(TrainerJobsBase, TrainerDataHost):
         record_reader: RecordReader | None = None,
         samples: TrainerSamples | None = None,
         job_parameters: Mapping[SampleKind, Mapping[str, Any]] | None = None,
+        needs_root_start: bool = True,
     ) -> Trainer:
         """Build a trainer and its pipeline.
 
@@ -122,7 +127,7 @@ class Trainer(TrainerJobsBase, TrainerDataHost):
         starts its first job from ``root``, its scenario's root snapshot
         (``TrainingComponent.root_start``); ``root`` is then required, and a
         root that the component cannot start from raises
-        ``TrainingStartRefusedError``. A root with no weights waits for a training artifact.
+        ``TrainingStartRefusedError``, or gives the trainer no start without ``needs_root_start``. A root with no weights waits for a training artifact.
         """
         trains = job_loop is not None
         memory_store = None
@@ -171,7 +176,9 @@ class Trainer(TrainerJobsBase, TrainerDataHost):
                     records=records,
                     pipeline=pipeline,
                     job_loop=job_loop,
-                    state=cls.initial_state(scenario, job_loop, root, algorithm_state),
+                    state=cls.initial_state(
+                        scenario, job_loop, root, algorithm_state, needs_root_start=needs_root_start
+                    ),
                     record_links=stored_records,
                     memory_store=memory_store,
                 )
@@ -187,14 +194,20 @@ class Trainer(TrainerJobsBase, TrainerDataHost):
 
     @staticmethod
     def initial_state(
-        scenario: str, job_loop: JobLoop | None, root: ScenarioRoot | None, algorithm_state: Mapping[str, Any] | None
+        scenario: str,
+        job_loop: JobLoop | None,
+        root: ScenarioRoot | None,
+        algorithm_state: Mapping[str, Any] | None,
+        *,
+        needs_root_start: bool = True,
     ) -> dict[str, Any]:
         """The state that a new trainer object of ``scenario`` starts with.
 
         It is ``algorithm_state``, the trainer's committed state, when one is given. Else a trainer without a
         ``job_loop`` starts with no state, and a trainer that trains starts its first job from ``root``
         (``TrainingComponent.root_start``). Raise ``ValueError`` when such a trainer has no ``root``, and
-        ``TrainingStartRefusedError`` when its component cannot start from ``root``.
+        ``TrainingStartRefusedError`` when its component cannot start from ``root``. Without ``needs_root_start``, such
+        a trainer has no start: its jobs start from the artifacts that their requests name.
         """
         if algorithm_state is not None:
             return dict(algorithm_state)
@@ -207,6 +220,8 @@ class Trainer(TrainerJobsBase, TrainerDataHost):
         try:
             start = job_loop.component.root_start(root)
         except ValueError as exc:
+            if not needs_root_start:
+                return JobLoopState(None).to_dict()
             raise TrainingStartRefusedError(
                 f"scenario {scenario!r} cannot train from its root snapshot {root.artifact.ref.revision}: {exc}"
             ) from exc

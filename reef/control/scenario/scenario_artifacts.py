@@ -12,6 +12,7 @@ from reef.control.trainers.trainer_types import committed_jobs
 from reef.core.work.inference import ServedBesideArtifact
 from reef.storage.scenario.commits import CommitRecord, active_record
 from reef.storage.scenario.store import ScenarioStore
+from reef.train.harness_backend.facts import HARNESS_COMPONENT
 
 #: The keys of a ``ScenarioArtifactCatalog.harness_snapshot_rows`` row that hold private storage locators.
 SNAPSHOT_ROW_KEYS = frozenset({"snapshot", "artifact_snapshot", "parent_snapshot"})
@@ -183,6 +184,10 @@ class ScenarioArtifactCatalog:
                 if row["checkpoint"] and row["snapshot"].revision not in by_snapshot:
                     continue
                 if not row["checkpoint"] and row.get("component") not in (None, component):
+                    continue
+                named = self.components.single or row.get("component") is not None
+                if not named and isinstance(job, Mapping) and job.get("backend") != HARNESS_COMPONENT:
+                    # A commit of the unnamed trainer of several names no component: its job's backend tells it.
                     continue
                 artifact = artifact_of(row["snapshot"].revision)
                 if artifact is None:

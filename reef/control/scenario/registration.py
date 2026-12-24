@@ -71,7 +71,7 @@ class ModelStart:
 def register_scenario(
     live: LiveObjects,
     recipe: Recipe,
-    requested: str | None,
+    requested: tuple[str, ...],
     local_artifact_dir: Path | None,
     scenario: str,
     backend: RepositoryBackend,
@@ -90,7 +90,8 @@ def register_scenario(
     manifest of the components that the root makes. An item that the component's layout or admission check
     refuses raises ``ValueError``, and so does an item root that the training component cannot
     start from (``reef.control.scenario.live_objects.check_root_start``), or the default root of a scenario that
-    evolves its harness on training requests (``request_component``) that the harness backend cannot start from.
+    trains its harness alone on training requests (``requested``, the ``request_components`` of the scenario) that
+    the harness backend cannot start from.
 
     ``automatic_components`` are the training components that the scenario submits jobs to without a request
     (``reef.control.scenario.factory.automatic_training_components``). A root that holds a training start binds
@@ -104,7 +105,7 @@ def register_scenario(
         root, source = root_snapshot(live, recipe, components, start, Path(work))
         if isinstance(start, ItemStart):
             check_root_start(live, ScenarioRoot(root, source))
-        elif start is None and requested == HARNESS_COMPONENT:
+        elif start is None and requested == (HARNESS_COMPONENT,):
             # The scenario's harness trainer starts from the default root when it loads. The backend's default
             # is the empty tree, which an adapter whose tree needs files refuses: refuse the scenario now, not at
             # each later load.

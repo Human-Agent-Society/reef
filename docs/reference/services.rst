@@ -441,6 +441,8 @@ Train once on what the person asked for; the item ID is the request ID, and the 
        the distinct zero-based indices in ``samples`` of the members that train one time more than the integer part of their source's ``repeat``. Left out when empty.
    ``train_from`` : string
        the non-empty ID of the artifact that the request's job starts from. Left out when null; when it is missing, the job starts from the scenario's training start.
+   ``component`` : string
+       the scenario component that the request's job trains, a non-empty name such as ``weights`` or ``harness``. Left out when null: the scenario's one trainer takes the request.
    ``isolated`` : boolean
        true for a job that leaves the training start as it is. Requires ``train_from``. Its checkpoints never activate automatically. Left out when false, the default.
 

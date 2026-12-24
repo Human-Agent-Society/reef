@@ -11,6 +11,7 @@ from reef.artifact.artifact import Artifact, ArtifactNotFoundError, artifact_com
 from reef.artifact.backend import RepositoryBackend
 from reef.artifact.components import ScenarioComponents
 from reef.artifact.repository import Repository, selection_digest
+from reef.control.trainers.trainer_types import record_component, unnamed_component
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.components import SnapshotComponents
 from reef.core.snapshot import SELECTION_VIEW_PREFIX, SnapshotRef
@@ -169,13 +170,15 @@ class RecoveredTrainerState:
 
 
 def recovered_trainer_states(
-    store: ScenarioStore, records: Sequence[CommitRecord], trainers: tuple[str, ...]
+    store: ScenarioStore, records: Sequence[CommitRecord], trainers: Mapping[str, str], components: ScenarioComponents
 ) -> dict[str, RecoveredTrainerState]:
     """What each trainer of the scenario recovers from its own commits in ``records`` (``committed_records``), by
-    the component that the trainer binds (``trainers``: one name for each trainer).
+    the component that the trainer binds. ``trainers`` maps the component of each trainer to the key of its stores:
+    ``""`` for the trainer whose commits name no component (``ComponentTrainer.unnamed``), else the component.
 
-    The only trainer of a recipe that is no composite owns every training commit, whichever component it binds and
-    whether the commit names it or no component.
+    The only trainer of a scenario owns every training commit, whether the commit names it or no component. In a
+    scenario that serves several ``components``, a trainer continues the state of its own component's commits alone,
+    also after another recipe trained the scenario (``record_component``).
     Activations and new training starts carry no trainer state, so no
     trainer recovers from them. The records that a trainer's stored samples
     consumed (``TrainingState.consumed_record_ids``) count as consumed too, so a
@@ -185,20 +188,27 @@ def recovered_trainer_states(
     stored (audit-only retention is contract-legal), and pushing one again would
     train it twice. Consumption is permanent, so the union over the whole log
     is the exclusion set; with several trainers each keeps its own share, the rows
-    of its own commits.
+    of its own commits, and the unnamed one those of every commit without a component.
     """
-    consumed_by_component: dict[str | None, set[str]] = {}
-    for record in records:
-        consumed_by_component.setdefault(record.component, set()).update(record.consumed_ids)
+    unnamed = unnamed_component(records)
     alone = len(trainers) == 1
+    consumed_by_component: dict[str, set[str]] = {}
+    for record in records:
+        owners = {record_component(record, unnamed)}
+        if record.component is None:
+            owners |= {component for component, key in trainers.items() if not key}
+        for owner in owners:
+            consumed_by_component.setdefault(owner, set()).update(record.consumed_ids)
     states: dict[str, RecoveredTrainerState] = {}
-    for component in trainers:
+    for component, key in trainers.items():
+        every = alone and (components.single or component not in components.names)
         own = tuple(
-            record for record in records if record.operation == "training" and (alone or record.component == component)
+            record
+            for record in records
+            if record.operation == "training" and (every or record_component(record, unnamed) == component)
         )
         last = own[-1] if own else None
-        # The records that the trainer's stages consumed: its key is "" when it is alone.
-        stored = store.training_state.consumed_record_ids("" if alone else component)
+        stored = store.training_state.consumed_record_ids(key)
         committed = (
             frozenset().union(*consumed_by_component.values())
             if alone

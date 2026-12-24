@@ -72,6 +72,9 @@ class TrainerSpec:
     recipe_calls: RecipeCalls | None = None
     #: Where the trainer's recipe runs; None runs it in this process.
     recipe_host: RecipeHost | None = None
+    #: Whether the trainer must start from the scenario's root. When it is false and the job component refuses the
+    #: root, the trainer has no start: it trains the requests that name ``train_from``, until a person sets a start.
+    needs_root_start: bool = True
 
     def __post_init__(self) -> None:
         if self.training_mode not in ("auto", "manual"):
@@ -80,18 +83,24 @@ class TrainerSpec:
 
 @dataclass(frozen=True)
 class ComponentTrainerSpecs:
-    """The trainer specs of a composite recipe.
+    """The trainer specs of a scenario of several trainers.
 
     Values: ``specs`` holds the spec of each component's trainer under the component's name, in the order that the
     trainers are built. ``report_type`` is the report contract that the scenario's ingress checks, or None for any
-    report.
+    report. ``unnamed`` is a component of ``specs``, or None: the trainer of that component keeps the stores of a
+    scenario's only trainer, under the key ``""``, and its commits name no component (``ComponentTrainer.unnamed``).
 
-    Purpose: the scenario factory reads one from a composite recipe, and ``build_trainers`` builds one trainer
-    for each component.
+    Purpose: the scenario factory reads one from a composite recipe, or makes one for a scenario that trains several
+    components on training requests, and ``build_trainers`` builds one trainer for each component.
     """
 
     specs: Mapping[str, TrainerSpec]
     report_type: type[Report] | None = None
+    unnamed: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.unnamed is not None and self.unnamed not in self.specs:
+            raise ValueError("unnamed is one of the components of specs")
 
 
 def build_trainer(
@@ -151,6 +160,7 @@ def build_trainer(
         algorithm_state=algorithm_state,
         report_type=spec.report_type,
         admitted_report_type=admitted_report_type,
+        needs_root_start=spec.needs_root_start,
         experiment_logger=experiment_logger,
         training_mode=spec.training_mode,
         task_storage=task_storage,
@@ -196,11 +206,12 @@ def build_trainers(
     """Build every trainer of the scenario ``scenario`` with ``build_trainer``, each bound to the component that
     it evolves.
 
-    ``specs`` is the recipe's one spec, or the specs of a composite recipe:
+    ``specs`` is the scenario's one spec, or the specs of its several components:
 
     - ``ComponentTrainerSpecs`` give one trainer for each component, in the order of ``specs``. Each trainer gets its
       own view of the scenario's objects: the task stores under ``<component>/``, the committed artifacts and the
-      samples of the component, and the component's directory of ``root``. Each trainer releases the reports that
+      samples of the component, and the component's directory of ``root``. The ``unnamed`` one keeps the task stores
+      and the samples of a scenario's only trainer. Each trainer releases the reports that
       ``ComponentTrainerSpecs.report_type`` admits and its own contract refuses.
     - One ``TrainerSpec`` gives one trainer. It is bound to the scenario's only component, or to ``records`` when
       the scenario serves none, and it reads the samples as the trainer ``""``.
@@ -225,18 +236,22 @@ def build_trainers(
     if isinstance(specs, ComponentTrainerSpecs):
         trainers = []
         for component, spec in specs.specs.items():
+            unnamed = component == specs.unnamed
+            key = "" if unnamed else component
             trainer = build_trainer(
                 spec,
                 scenario,
                 records,
                 algorithm_state=algorithm_states.get(component),
                 experiment_logger=experiment_logger,
-                task_storage=None if task_storage is None else ComponentTaskStorage(task_storage, component),
-                task_reads=None if task_reads is None else ComponentTaskReads(task_reads, component),
+                task_storage=(
+                    task_storage if task_storage is None or unnamed else ComponentTaskStorage(task_storage, component)
+                ),
+                task_reads=task_reads if task_reads is None or unnamed else ComponentTaskReads(task_reads, component),
                 sample_listing=sample_listing,
                 data_service=data_service,
                 artifacts=None if artifacts is None else ComponentArtifacts(artifacts, component),
-                samples=None if samples is None else samples.for_trainer(component),
+                samples=None if samples is None else samples.for_trainer(key),
                 root=None if root is None else component_root(root, component),
                 model=model,
                 training_slot=training_slot,
@@ -244,8 +259,8 @@ def build_trainers(
                 # another.
                 admitted_report_type=specs.report_type,
             )
-            send_samples(spec, trainer, scenario, component, component)
-            trainers.append(ComponentTrainer(component, trainer))
+            send_samples(spec, trainer, scenario, component, key)
+            trainers.append(ComponentTrainer(component, trainer, unnamed=unnamed))
         return tuple(trainers)
     component = trainer_component(specs.component, components)
     trainer = build_trainer(

@@ -11,8 +11,8 @@ from __future__ import annotations
 from reef.artifact.artifact import Artifact, ArtifactNotFoundError
 from reef.artifact.components import ScenarioComponents, TextFileTree
 from reef.artifact.repository import Repository
+from reef.control.trainers.trainer_types import record_component, unnamed_component
 from reef.core.snapshot import SnapshotRef
-from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.store import ScenarioStore
 from reef.train.harness_backend.job_values import ArtifactTextFiles, CommittedArtifacts
 
@@ -40,8 +40,11 @@ class ScenarioArtifactFiles(CommittedArtifacts):
 
     def head(self, component: str) -> ArtifactTextFiles:
         history = self.store.history() if self.store.durable else ()
-        records = [record for record in history if moves_head(record, component)]
-        ref = records[-1].snapshot if records else self.repository.require_current_artifact()
+        starts = [record for record in history if record.sets_training_start]
+        if not self.components.single:
+            unnamed = unnamed_component(history)
+            starts = [record for record in starts if record_component(record, unnamed) == component]
+        ref = starts[-1].snapshot if starts else self.repository.require_current_artifact()
         return self.files(ref, component)
 
     def artifact(self, artifact_id: str, component: str) -> ArtifactTextFiles:
@@ -68,12 +71,4 @@ def component_files(components: ScenarioComponents, artifact: Artifact, componen
     return dict(TextFileTree().read_files(components.component_artifact(artifact, component)) or {})
 
 
-def moves_head(record: CommitRecord, component: str) -> bool:
-    """Whether ``record`` makes its snapshot ``component``'s head: a ``"train_from"`` or ``"sync"`` record for it, or
-    a training commit that made an artifact for it (``CommitRecord.sets_training_start``)."""
-    if record.component not in (None, component):
-        return False
-    return record.sets_training_start
-
-
-__all__ = ["ScenarioArtifactFiles", "component_files", "moves_head"]
+__all__ = ["ScenarioArtifactFiles", "component_files"]
