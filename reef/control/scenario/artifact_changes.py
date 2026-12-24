@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import logging
+import uuid
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from reef.artifact.artifact import Artifact, ArtifactConflictError, ArtifactNotFoundError
+from reef.artifact.artifact import Artifact, ArtifactConflictError, ArtifactError, ArtifactNotFoundError
 from reef.artifact.sources import SourceFiles
 from reef.control.scenario.commit_artifacts import CommitArtifacts, ComponentArtifact
 from reef.control.scenario.training_starts import training_start
@@ -241,85 +242,71 @@ class ArtifactChanges:
                 self.commits.advance_to(record)
             return selected
 
-    def import_artifact(
-        self,
-        files: SourceFiles,
-        component: str | None,
-        *,
-        source: Mapping[str, str],
-        directory: Path,
-        item: ItemIdentity | None = None,
-    ) -> ComponentArtifact:
-        """Publish ``files``, which an import's URI names, as a new artifact of ``component``; return it.
+    def read_import(
+        self, files: SourceFiles, component: str | None, *, directory: Path, item: ItemIdentity | None
+    ) -> ComponentArtifact | tuple[str, Artifact]:
+        """The first step of an import (``ArtifactOperations.import_artifact``), without a lock of the scenario.
 
-        ``component`` may be left out when the scenario has one component.
-        The component's layout (``ComponentSpec.layout``) checks ``files``
-        and stores them in the empty ``directory``, outside the locks, since
-        the check can ask a remote service (``ArtifactLayout.stored``). The
-        component's admission checks (``ScenarioComponents.validate``) run on
-        what this process stored there. The imported artifact receives an independent ID,
-        including when its bytes match an existing artifact, unless
-        the files are those of the artifact item ``item`` with an artifact ID (RFC #1218): the artifact
-        keeps that ID, and when ``component`` lists that ID already, this call
-        returns it and reads nothing. The snapshot binds the artifact as ``component`` and every other
-        component as the active selection binds it; its parent is the chain tip,
-        and it is published beside the chain. An ``"import"`` record lands at
-        the next commit number with ``source``, the ``{"uri", "version"}`` that the
-        files were read from (and the ``item`` of an artifact item's import), as its metrics. The active selection, the chain
-        tip, every training start and the activation rule are left alone.
-        Raise ``ValueError`` for an unknown component, a component that takes
-        no import, or files that the layout or the admission check refuses;
-        ``ArtifactSourceError`` when the copy fails; ``CommitPendingError`` while a
-        training result waits for its commit. Nothing changes then.
-        """
+        Return the component that ``files`` go to, and the unpublished artifact that its layout checked and stored in
+        the empty ``directory`` (``ArtifactLayout.stored``). When the component lists the artifact of ``item`` already,
+        return that artifact, and read no file. ``component`` None is the scenario's one component."""
         component, layout = self.artifacts.import_target(component)
         artifact_id = None if item is None else item.artifact_id
         if artifact_id is not None:
             with self.commits.publication_lock:
-                listed = self.commits.snapshot_queries.artifacts(
-                    self.commits.commit_number, self.artifacts.component_names()
-                )
-            if any((row["artifact_id"], row["component"]) == (artifact_id, component) for row in listed):
-                return ComponentArtifact(component, artifact_id)
-        imported = layout.stored(files, directory, artifact_id=artifact_id)
-        return self.publish_import(imported, component, source=source)
+                if self.lists(component, artifact_id):
+                    return ComponentArtifact(component, artifact_id)
+        return component, layout.stored(files, directory, artifact_id=artifact_id)
 
-    def publish_import(
-        self,
-        imported: Artifact,
-        component: str,
-        *,
-        source: Mapping[str, str],
-        parent_artifact_id: str | None = None,
-    ) -> ComponentArtifact:
-        """Publish ``imported``, an unpublished artifact that ``component``'s layout checked, beside the chain; return
-        it as ``component``'s artifact, with the ID that ``imported`` has.
+    def lists(self, component: str, artifact_id: str) -> bool:
+        """Whether ``component`` lists the artifact ``artifact_id``. The caller holds the publication lock."""
+        listed = self.commits.snapshot_queries.artifacts(self.commits.commit_number, self.artifacts.component_names())
+        return any((row["artifact_id"], row["component"]) == (artifact_id, component) for row in listed)
 
-        The snapshot, the ``"import"`` record and the errors are those of ``import_artifact``, which publishes with
-        this method. ``source`` says where the files come from, ``{"uri", "version"}``. ``parent_artifact_id`` is the
-        artifact of ``component`` that the files were edited from, or None for files from outside the scenario: the
-        record keeps it, and the artifact list names it as the artifact's parent. The caller checks that the scenario
-        lists the parent, and that it does not list the ID of ``imported``.
-        """
-        directory = imported.local_path
-        if directory is None:
+    def store_import(self, imported: Artifact, component: str) -> Artifact:
+        """The second step of an import, without a lock of the scenario: admit ``imported``, a local artifact that
+        ``component``'s layout checked (``ScenarioComponents.validate``), and store its files as content of the
+        artifact store. Return the artifact of that content (``Artifact.content``), which has the ID of ``imported``.
+
+        The content is for one ``commit_import``. The caller discards it afterwards (``discard_import``)."""
+        if imported.local_path is None:
             raise ReefError(f"scenario {self.commits.name!r}: an import needs its local files")
+        self.artifacts.binding.components.validate(imported.local_path, component)
+        name = f"staged:{imported.artifact_id}:{uuid.uuid4().hex}"
+        self.commits.repository.backend.contents.store(name, imported.local_path)
+        return Artifact(imported.ref, None, metadata=imported.storage_metadata, content=name)
+
+    def discard_import(self, stored: Artifact) -> None:
+        """Discard the content of ``store_import``; a snapshot made of it keeps its files. A failure is logged."""
+        try:
+            self.commits.repository.backend.contents.discard(str(stored.content))
+        except ArtifactError:
+            logger.warning("scenario %s: could not discard the stored content %s", self.commits.name, stored.content)
+
+    def commit_import(
+        self, stored: Artifact, component: str, *, source: Mapping[str, str], parent_artifact_id: str | None = None
+    ) -> ComponentArtifact:
+        """The last step of an import: publish ``stored``, the artifact that ``store_import`` returned, beside the
+        chain, and append the ``"import"`` record (``ArtifactOperations.publish_import``). The snapshot takes the
+        files by the name of the content, so none is read or sent while the locks are held.
+
+        When ``component`` lists the ID of ``stored`` already, as after another import of the same item meanwhile,
+        return that artifact and change nothing. Raise ``CommitPendingError`` while a training result waits for its
+        commit."""
         components = self.artifacts.binding.components
         with self.commits.lock, self.commits.publication_lock:
+            if self.lists(component, stored.artifact_id):
+                return ComponentArtifact(component, stored.artifact_id)
             self.artifacts.require_no_pending_commit("import an artifact")
-            next_commit_number = self.commits.commit_number + 1
-            components.validate(directory, component)
-            if components.single:
-                staged = self.commits.repository.stage(
-                    next_commit_number, imported, parent=self.commits.repository.require_checkpoint_artifact()
-                )
-                metadata = dict(staged.metadata)
-            else:
-                staged = self.artifacts.stage_combination(next_commit_number, component, imported)
-                metadata = {
-                    **dict(staged.metadata),
-                    COMPONENTS_METADATA_KEY: self.artifacts.snapshot_manifest(staged).to_dict(),
-                }
+            staged = self.artifacts.stage_stored_publication(
+                self.commits.commit_number + 1,
+                stored,
+                component,
+                self.commits.repository.require_checkpoint_artifact(),
+            )
+            metadata = dict(staged.metadata)
+            if not components.single:
+                metadata[COMPONENTS_METADATA_KEY] = self.artifacts.snapshot_manifest(staged).to_dict()
             # Published beside the chain: the chain tip, the backend head and the active selection stay.
             published_ref = self.commits.repository.publish(
                 staged,

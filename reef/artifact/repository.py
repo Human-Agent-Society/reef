@@ -60,6 +60,9 @@ class Repository(ArtifactRepository):
         self._start_artifact = start_artifact
         self._current_artifact = current_artifact
         self._checkpoint_artifact = checkpoint_artifact
+        #: The backend's head as this repository last read or moved it, or None when it must be read again: after a
+        #: failure, and after another process moved the head (``follow_commit``).
+        self.backend_head: SnapshotRef | None = None
         # Guards every mutation of the (current, checkpoint) head pair so the
         # two refs can only move as one atomic record. Reads stay
         # lock-free: a ref read is atomic under the GIL and readers must not
@@ -173,16 +176,20 @@ class Repository(ArtifactRepository):
                 self._current_artifact = snapshot
             if trained_artifact:
                 self._checkpoint_artifact = snapshot
+                self.backend_head = None
 
     def synchronize_checkpoint(self) -> None:
-        """Repair a stale backend head from the committed checkpoint, never vice versa."""
+        """Repair a stale backend head from the committed checkpoint, never vice versa. The head is read only when
+        ``backend_head`` is None."""
         checkpoint = self.require_checkpoint_artifact()
-        if self.backend.current() == checkpoint:
-            return
-        if checkpoint.parent_revision is None:
-            raise ArtifactConflictError("a committed checkpoint without a parent cannot repair a different head")
-        parent = self.backend.resolve_snapshot(checkpoint.parent_revision)
-        self.backend.commit_snapshot(checkpoint, expected_parent=parent)
+        # A failure below leaves the head unknown.
+        head, self.backend_head = self.backend_head or self.backend.current(), None
+        if head != checkpoint:
+            if checkpoint.parent_revision is None:
+                raise ArtifactConflictError("a committed checkpoint without a parent cannot repair a different head")
+            parent = self.backend.resolve_snapshot(checkpoint.parent_revision)
+            self.backend.commit_snapshot(checkpoint, expected_parent=parent)
+        self.backend_head = checkpoint
 
     def materialize(self, ref: SnapshotRef) -> Artifact:
         local = self._local_artifacts.get(ref.revision)
@@ -477,6 +484,8 @@ class Repository(ArtifactRepository):
         the chain that no head moves to.
         """
         stored = self.stored_trees.get(artifact.ref.revision)
+        # A failed publication leaves the head unknown.
+        head, self.backend_head = self.backend_head, None
         if stored is None:
             ref = self._backend.publish(
                 (
@@ -499,6 +508,7 @@ class Repository(ArtifactRepository):
                 expected_parent=expected_parent,
                 advance_head=advance_heads,
             )
+        self.backend_head = ref if advance_heads else head
         if advance_heads:
             with self._head_lock:
                 if activate:

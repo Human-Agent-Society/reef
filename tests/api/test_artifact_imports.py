@@ -3,19 +3,22 @@
 from __future__ import annotations
 
 import asyncio
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
-from tests.support.artifact_versions import ImportingComponent, dispatcher, train
+from tests.support.artifact_versions import ImportingComponent, dispatcher, inference, train
 from tests.support.coordination import memory_coordination
 from tests.support.hugging_face_hub import COMMIT, MemoryHub
 from tests.support.runtime_stubs import StubFacts, live_objects
 from tests.support.serving import wait_for_serving
 
-from reef.artifact.artifact import training_starts_of
+from reef.artifact.artifact import ArtifactPublicationError, ArtifactSourceError, training_starts_of
 from reef.artifact.base_root import BASE_FILE, BaseRoot, read_base_root
 from reef.artifact.files import directory_checksum
+from reef.artifact.memory import InMemoryContents
 from reef.artifact.sources import (
     REFERENCE_FILE,
     ArtifactSourceReader,
@@ -265,6 +268,152 @@ def test_a_refused_import_changes_nothing(tmp_path, monkeypatch) -> None:
             )
         assert len(scenario.store.history()) == steps
         assert value.artifacts.list_artifacts("math") == rows
+        # The refused import stored its files before it found the pending commit.
+        assert scenario.repository.backend.contents.by_name == {}
+    finally:
+        value.close()
+
+
+class HeldStore:
+    """Holds each store of content (``InMemoryContents.store``) after it copied the files, until ``release`` is set.
+
+    ``started`` is released once for each store that waits, and ``names`` lists the contents."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.started = threading.Semaphore(0)
+        self.release = threading.Event()
+        self.names: list[str] = []
+        store_files = InMemoryContents.store
+
+        def _store(contents: InMemoryContents, name: str, directory: Path) -> None:
+            store_files(contents, name, directory)
+            self.names.append(name)
+            self.started.release()
+            assert self.release.wait(30)
+
+        monkeypatch.setattr(InMemoryContents, "store", _store)
+
+
+@pytest.mark.unit
+def test_other_calls_of_the_scenario_do_not_wait_while_an_import_stores_its_files(tmp_path, monkeypatch) -> None:
+    value, _, _ = dispatcher(tmp_path)
+    scenario = value.lifecycle.registry.get_or_create("math")
+    files = weights(tmp_path / "files")
+    held = HeldStore(monkeypatch)
+    try:
+        with ThreadPoolExecutor(2) as pool:
+            running = pool.submit(
+                value.artifacts.import_artifact,
+                "math",
+                opened(files),
+                None,
+                source=source(files),
+                directory=store(tmp_path),
+            )
+            try:
+                assert held.started.acquire(timeout=30)
+                others = pool.submit(
+                    lambda: (
+                        value.records.accept_record(inference(1, scenario.serving_artifact_id())),
+                        scenario.artifact_status(),
+                        [row["operation"] for row in value.artifacts.list_artifacts("math")],
+                    )
+                )
+                assert others.result(timeout=10)[-1] == ["creation"]
+            finally:
+                held.release.set()
+            imported = running.result(timeout=30)
+        assert value.artifacts.list_artifacts("math")[0]["artifact_id"] == imported.artifact_id
+        # The snapshot keeps the files, and the content that the import stored is gone.
+        assert len(held.names) == 1 and scenario.repository.backend.contents.by_name == {}
+        assert directory_checksum(
+            scenario.resolve_artifact(imported.artifact_id)[1].materialize().local_path
+        ) == directory_checksum(files)
+    finally:
+        value.close()
+
+
+@pytest.mark.unit
+def test_imports_of_one_item_at_the_same_time_make_one_artifact(tmp_path, monkeypatch) -> None:
+    value, _, _ = dispatcher(tmp_path)
+    scenario = value.lifecycle.registry.get_or_create("math")
+    files = weights(tmp_path / "files")
+    item = ItemIdentity("item-1", "artifact:of-the-item")
+    held = HeldStore(monkeypatch)
+    try:
+        with ThreadPoolExecutor(2) as pool:
+            running = [
+                pool.submit(
+                    value.artifacts.import_artifact,
+                    "math",
+                    opened(files),
+                    None,
+                    source=source(files),
+                    directory=store(tmp_path),
+                    item=item,
+                )
+                for _ in range(2)
+            ]
+            try:
+                assert held.started.acquire(timeout=30) and held.started.acquire(timeout=30)
+            finally:
+                held.release.set()
+            assert {call.result(timeout=30).artifact_id for call in running} == {item.artifact_id}
+        assert [record.operation for record in scenario.store.history()].count("import") == 1
+        assert scenario.repository.backend.contents.by_name == {}
+    finally:
+        value.close()
+
+
+@pytest.mark.unit
+def test_an_import_whose_store_fails_raises_that_error_also_when_a_delete_cannot_be_checked(
+    tmp_path, monkeypatch
+) -> None:
+    value, _, _ = dispatcher(tmp_path)
+    value.lifecycle.registry.get_or_create("math")
+    files = weights(tmp_path / "files")
+
+    def _full(contents: InMemoryContents, name: str, directory: Path) -> None:
+        raise ArtifactPublicationError("the disk is full")
+
+    def _no_answer(scenario: str) -> bool:
+        raise ArtifactSourceError("the repository does not answer")
+
+    monkeypatch.setattr(InMemoryContents, "store", _full)
+    monkeypatch.setattr(value.lifecycle.registry.factory.backend_factory, "has_archived_registration", _no_answer)
+    try:
+        with pytest.raises(ArtifactPublicationError, match="the disk is full"):
+            value.artifacts.import_artifact(
+                "math", opened(files), None, source=source(files), directory=store(tmp_path)
+            )
+    finally:
+        value.close()
+
+
+@pytest.mark.unit
+def test_an_import_into_a_scenario_that_is_deleted_meanwhile_leaves_no_content(tmp_path, monkeypatch) -> None:
+    value, _, _ = dispatcher(tmp_path)
+    scenario = value.lifecycle.registry.get_or_create("math")
+    files = weights(tmp_path / "files")
+    held = HeldStore(monkeypatch)
+    try:
+        with ThreadPoolExecutor(1) as pool:
+            running = pool.submit(
+                value.artifacts.import_artifact,
+                "math",
+                opened(files),
+                None,
+                source=source(files),
+                directory=store(tmp_path),
+            )
+            try:
+                assert held.started.acquire(timeout=30)
+                value.lifecycle.delete_scenario("math")
+            finally:
+                held.release.set()
+            with pytest.raises(ScenarioNotFoundError):
+                running.result(timeout=30)
+        assert scenario.repository.backend.contents.by_name == {}
     finally:
         value.close()
 

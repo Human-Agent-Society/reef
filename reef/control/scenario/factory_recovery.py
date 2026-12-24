@@ -241,6 +241,7 @@ def recovered_repository(
     The backend's head is then moved to the chain tip (``Repository.synchronize_checkpoint``), which raises
     the artifact errors of that move.
     """
+    backend_head = checkpoint_head
     if store.durable:
         checkpoint_commit_number = 0 if checkpoint is None else checkpoint.commit_number
         checkpoints = [
@@ -257,6 +258,7 @@ def recovered_repository(
         checkpoint_artifact=checkpoint_head,
         local_dir=local_dir,
     )
+    repository.backend_head = backend_head
     active_selection = registration.get("active_selection")
     if active_selection is not None:
         repository.remember_selection(served_at_head, ArtifactSelection.from_dict(active_selection))

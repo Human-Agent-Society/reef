@@ -149,13 +149,13 @@ def imported_weights(dispatcher: Dispatcher, root: Path, text: str) -> str:
     staged.mkdir()
     (files / "config.json").write_text("{}")
     (files / "model.safetensors").write_text(text)
-    with dispatcher.lifecycle.access.locked("s") as current:
-        return current.artifact_changes.import_artifact(
-            DirectorySource(files, source_version="", link=False),
-            "weights",
-            source={"uri": files.as_uri(), "version": ""},
-            directory=staged,
-        ).artifact_id
+    return dispatcher.artifacts.import_artifact(
+        "s",
+        DirectorySource(files, source_version="", link=False),
+        "weights",
+        source={"uri": files.as_uri(), "version": ""},
+        directory=staged,
+    ).artifact_id
 
 
 class ModelCallingLab(TaskLab):

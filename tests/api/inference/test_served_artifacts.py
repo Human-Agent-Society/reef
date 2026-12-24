@@ -134,7 +134,8 @@ def test_a_harness_artifact_served_beside_the_active_one_answers_under_its_own_i
     try:
         scenario = create_harness_scenario(control, "math")
         active = scenario.serving_artifact_id()
-        beside = scenario.artifact_changes.import_artifact(
+        beside = control.artifacts.import_artifact(
+            "math",
             DirectorySource(tree, source_version="", link=False),
             COMPONENT,
             source={"uri": tree.as_uri(), "version": ""},

@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from reef.artifact.artifact import Artifact
+from reef.artifact.artifact import Artifact, ArtifactError
 from reef.artifact.sources import SourceFiles
 from reef.control.scenario.commit_artifacts import ComponentArtifact
 from reef.control.workers.store_changes import ScenarioWork
@@ -14,6 +15,8 @@ from reef.core.artifact_selection import ArtifactSelection
 from reef.core.errors import ScenarioDeletedError, ScenarioNotFoundError
 from reef.core.snapshot import ItemIdentity
 from reef.protocol.base import JsonValue
+
+logger = logging.getLogger(__name__)
 
 
 class ArtifactOperations:
@@ -94,16 +97,30 @@ class ArtifactOperations:
         directory: Path,
         item: ItemIdentity | None = None,
     ) -> ComponentArtifact:
-        """Publish ``files`` as an artifact of ``component`` in ``scenario``, stored in the empty ``directory``.
+        """Publish ``files``, which an import's URI names, as a new artifact of ``component`` in ``scenario``, and
+        return it. Nothing serves or trains it yet.
 
-        Nothing serves or trains it yet; see :meth:`ArtifactChanges.import_artifact`.
+        ``component`` may be left out when the scenario has one component. The component's layout
+        (``ComponentSpec.layout``) checks ``files`` and stores them in the empty ``directory``, while the scenario's
+        lock is free. ``publish_import`` then publishes them with ``source``, the ``{"uri", "version"}`` that they were
+        read from.
+
+        The artifact receives an independent ID, also when its bytes match an existing artifact, unless the files are
+        those of the artifact item ``item`` with an artifact ID (RFC #1218). The artifact keeps that ID then, and when
+        ``component`` lists the ID already, this call returns the listed artifact and reads nothing.
+
+        Raise ``ValueError`` for an unknown component, a component that takes no import, or files that the layout or
+        the admission check refuses; ``ArtifactSourceError`` when the copy fails; and the errors of
+        ``publish_import``. Nothing changes then.
         """
         with self.registry.lock_for(scenario):
-            imported = self.registry.require(scenario).artifact_changes.import_artifact(
-                files, component, source=source, directory=directory, item=item
-            )
-        self.work.request_artifact_copy(scenario, artifact_ids=(imported.artifact_id,))
-        return imported
+            changes = self.registry.require(scenario).artifact_changes
+        imported = changes.read_import(files, component, directory=directory, item=item)
+        if isinstance(imported, ComponentArtifact):
+            self.work.request_artifact_copy(scenario, artifact_ids=(imported.artifact_id,))
+            return imported
+        component, local = imported
+        return self.publish_import(scenario, local, component, source=source)
 
     def publish_import(
         self,
@@ -112,16 +129,61 @@ class ArtifactOperations:
         component: str,
         *,
         source: Mapping[str, str],
-        parent_artifact_id: str,
+        parent_artifact_id: str | None = None,
     ) -> ComponentArtifact:
-        """Publish ``imported``, files that were edited from ``component``'s artifact ``parent_artifact_id`` and that
-        the caller checked and wrote to a local directory; see :meth:`ArtifactChanges.publish_import`."""
+        """Publish ``imported``, an unpublished local artifact that ``component``'s layout or the caller checked, in
+        ``scenario``, and return it as ``component``'s artifact, with the ID that ``imported`` has.
+
+        ``parent_artifact_id`` is the artifact of ``component`` that the files were edited from, or None for files
+        from outside the scenario. The record keeps it, and the artifact list names it as the artifact's parent. The
+        caller checks that the scenario lists it.
+
+        The snapshot binds the artifact as ``component``, and every other component as the active selection binds it.
+        Its parent is the chain tip, and it is published beside the chain. An ``"import"`` record lands at the next
+        commit number with ``source``, ``{"uri", "version"}``, as its metrics. The active selection, the chain tip,
+        every training start and the activation rule are left alone.
+
+        The artifact store gets the files while the scenario's lock is free, so other calls of the scenario do not
+        wait for them. The lock is then held for the refs of the snapshot and the record. The scenario can be
+        reloaded meanwhile: its loaded instance then makes the commit. It can also be deleted: the call raises
+        ``ScenarioNotFoundError`` and leaves no content. Raise ``CommitPendingError`` when a training result waits for
+        its commit after the files are stored.
+        """
         with self.registry.lock_for(scenario):
-            published = self.registry.require(scenario).artifact_changes.publish_import(
-                imported, component, source=source, parent_artifact_id=parent_artifact_id
-            )
+            changes = self.registry.require(scenario).artifact_changes
+        try:
+            stored = changes.store_import(imported, component)
+            try:
+                with self.registry.lock_for(scenario):
+                    published = self.registry.require(scenario).artifact_changes.commit_import(
+                        stored, component, source=source, parent_artifact_id=parent_artifact_id
+                    )
+            finally:
+                changes.discard_import(stored)
+        except (ArtifactError, OSError, ScenarioNotFoundError, ScenarioDeletedError) as exc:
+            # A delete can remove the local state of the artifact store under the store, which then fails.
+            if self.discard_deleted_content(scenario):
+                raise ScenarioNotFoundError(f"scenario {scenario!r} was deleted during the import") from exc
+            raise
         self.work.request_artifact_copy(scenario, artifact_ids=(published.artifact_id,))
         return published
+
+    def discard_deleted_content(self, scenario: str) -> bool:
+        """Return whether ``scenario`` is known to be deleted, and discard every stored content of a deleted one. A
+        delete discards what it finds, so an import that stored files afterwards does it again. An error is logged,
+        because the caller has its own error to raise."""
+        is_deleted = False
+        try:
+            is_deleted = self.registry.was_deleted(scenario)
+            if is_deleted:
+                backends = self.registry.factory.backend_factory
+                try:
+                    backends.open_deleted(scenario).contents.discard_all()
+                finally:
+                    backends.forget_scenario(scenario)
+        except (ArtifactError, OSError):
+            logger.exception("scenario %r: could not clean up after an import that failed", scenario)
+        return is_deleted
 
     def sync_artifact(
         self,

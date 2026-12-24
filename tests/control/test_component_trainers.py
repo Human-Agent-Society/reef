@@ -1080,8 +1080,8 @@ def test_an_empty_weights_start_keeps_the_harness_seed(
         tree = tmp_path / component
         tree.mkdir()
         (tree / f"{component}.txt").write_text("edited")
-        selected = scenario.artifact_changes.publish_import(
-            Artifact.local(tree), component, source={"uri": tree.as_uri(), "version": ""}
+        selected = dispatcher.artifacts.publish_import(
+            scenario.name, Artifact.local(tree), component, source={"uri": tree.as_uri(), "version": ""}
         )
         scenario.artifact_changes.activate(selected.artifact_id, component)
         return selected.artifact_id

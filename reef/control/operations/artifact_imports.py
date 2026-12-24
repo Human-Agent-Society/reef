@@ -55,7 +55,7 @@ class ArtifactImports:
 
         Return ``{scenario, component, artifact_id}``. The import's ``source`` is ``{uri,
         version}``, and also ``item`` when the URI came from the artifact item ``item``, whose artifact ID and serving
-        profile the new artifact takes (``ArtifactChanges.import_artifact``). Before any file is
+        profile the new artifact takes (``ArtifactOperations.import_artifact``). Before any file is
         read, raise ``ScenarioNotFoundError`` for an unknown scenario and ``ValueError`` for a component that cannot
         take the import (``Dispatcher.import_target``). The layout check then runs on the source, before anything is
         copied; otherwise raise as ``ArtifactSources.open`` and ``Dispatcher.import_artifact`` do.
