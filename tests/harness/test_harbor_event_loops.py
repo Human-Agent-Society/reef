@@ -9,12 +9,14 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-import reef_eval
 from harbor.environments.docker.docker import DockerEnvironment
 from litellm.litellm_core_utils import logging_worker
 
 from reef.harness.harbor.event_loops import LoopFreeLocks, ThreadLoggingWorker, end_rollout_loop, use_rollout_loops
 from reef.harness.harbor.rollouts import ReefEvalLab, RolloutRow
+
+# The source suite installs no reef-eval; the installed-wheel suite has it.
+reef_eval = pytest.importorskip("reef_eval")
 
 
 @pytest.fixture(autouse=True)
