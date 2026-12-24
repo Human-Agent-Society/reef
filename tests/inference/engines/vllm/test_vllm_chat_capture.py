@@ -1201,7 +1201,8 @@ def test_vllm_inference_stream_runs_tokenizer_and_chat_call_off_event_loop(
 
 
 @pytest.mark.unit
-def test_a_live_stream_decodes_while_another_prompt_renders() -> None:
+def test_a_live_stream_decodes_while_another_prompt_renders(monkeypatch: pytest.MonkeyPatch) -> None:
+    transformers = pytest.importorskip("transformers")
     rendering = threading.Event()
     release = threading.Event()
 
@@ -1215,7 +1216,7 @@ def test_a_live_stream_decodes_while_another_prompt_renders() -> None:
             )
 
     async def run(base_url, received) -> None:
-        backend = VLLMInferenceHandler(base_url, model_path="model", tokenizer=SlowRenderTokenizer())
+        backend = VLLMInferenceHandler(base_url, model_path="model")
 
         async def open_stream(content):
             return await backend.inference_stream(
@@ -1238,6 +1239,9 @@ def test_a_live_stream_decodes_while_another_prompt_renders() -> None:
         assert streamed["choices"][0]["message"]["content"] == "<20><21>"
         assert await answer(await slow) is not None
 
+    monkeypatch.setattr(
+        transformers.AutoTokenizer, "from_pretrained", lambda path, trust_remote_code: SlowRenderTokenizer()
+    )
     asyncio.run(serve(generate_response(), run))
 
 

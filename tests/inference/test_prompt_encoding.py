@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import random
+import threading
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -275,10 +276,11 @@ def test_a_handler_renders_the_ids_of_the_tokenizer_s_own_template_call(tmp_path
                 )
                 assert handler._render_prompt(request) == expected, json.dumps(request)
     assert handler.prompt_encoder is not None
-    # A copy of a supplied tokenizer can lose state that changes the IDs, so that handler keeps the full encode.
+    # A supplied tokenizer keeps the full encode, and the handler never copies it: this one refuses a copy.
+    tokenizer.connection_lock = threading.Lock()
     supplied = SGLangInferenceHandler("http://unused", model_path="", tokenizer=tokenizer)
     assert supplied._render_prompt({"messages": messages}) == handler._render_prompt({"messages": messages})
-    assert supplied.prompt_encoder is None
+    assert supplied.prompt_encoder is None and supplied.require_decoding_tokenizer() is tokenizer
 
     class OtherEncode(transformers.PreTrainedTokenizerFast):
         def _encode_plus(self, *args, **kwargs):

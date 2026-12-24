@@ -15,7 +15,6 @@ native request and parses the native response into a
 from __future__ import annotations
 
 import asyncio
-import copy
 import json
 import logging
 import math
@@ -233,8 +232,10 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         self.tokenizer_lock = threading.Lock()
         # A second tokenizer with a lock of its own, so that a long prompt render does not stop the live streams.
         # Nothing changes its state after the load, so the prompt encoder shares its backend without a lock.
-        self.decoding_tokenizer: Any = None
-        self.decoding_lock = threading.Lock()
+        # A supplied tokenizer does both under one lock: not every tokenizer can be copied, and a copy can lose state
+        # that changes the IDs, such as how added tokens match.
+        self.decoding_tokenizer: Any = tokenizer
+        self.decoding_lock = threading.Lock() if tokenizer is None else self.tokenizer_lock
         self.prompt_encoder: PromptEncoder | None = None
         self._tool_call_parser = tool_call_parser.strip() if tool_call_parser else None
         # Sampling values applied when the client omits a parameter. Native
@@ -533,25 +534,22 @@ class TokenNativeChatHandler(HttpInferenceHandler):
     # -- Prompt rendering and tool parsing -------------------------------------
 
     def load_tokenizers(self) -> None:
-        """Make the two tokenizers and the prompt encoder at the first call."""
+        """Load the two tokenizers of the model and make the prompt encoder at the first call. A handler with a
+        supplied tokenizer loads nothing and has no prompt encoder."""
         if self.decoding_tokenizer is not None:
             return
         with self.tokenizer_lock:
             if self.decoding_tokenizer is not None:
                 return
-            if self._tokenizer is None:
-                if not self._model_path:
-                    raise ValueError("token-native chat needs a model_path or a tokenizer to render a request")
-                from transformers import AutoTokenizer
+            if not self._model_path:
+                raise ValueError("token-native chat needs a model_path or a tokenizer to render a request")
+            from transformers import AutoTokenizer
 
-                tokenizer = AutoTokenizer.from_pretrained(self._model_path, trust_remote_code=True)
-                # A second load costs less than a copy, and gives the state that the first load gave.
-                decoding_tokenizer = AutoTokenizer.from_pretrained(self._model_path, trust_remote_code=True)
-                self.prompt_encoder = prompt_encoder(decoding_tokenizer)
-                self._tokenizer = tokenizer
-            else:
-                # No prompt encoder: a copy can lose state that changes the IDs, such as how added tokens match.
-                decoding_tokenizer = copy.deepcopy(self._tokenizer)
+            tokenizer = AutoTokenizer.from_pretrained(self._model_path, trust_remote_code=True)
+            # A second load costs less than a copy, and gives the state that the first load gave.
+            decoding_tokenizer = AutoTokenizer.from_pretrained(self._model_path, trust_remote_code=True)
+            self.prompt_encoder = prompt_encoder(decoding_tokenizer)
+            self._tokenizer = tokenizer
             # Set last: the check without the lock reads it.
             self.decoding_tokenizer = decoding_tokenizer
 
