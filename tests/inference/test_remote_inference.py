@@ -1770,19 +1770,32 @@ def test_a_staged_load_whose_answer_is_lost_loads_again_into_replaced_engines(
     assert not default_group(server).pins.uncertain
 
 
-def test_a_repeated_load_retires_the_earlier_request_for_good(component, server, tmp_path):
+@pytest.mark.parametrize("repeated", [True, False])
+def test_a_repeated_or_a_newer_load_retires_the_earlier_request_for_good(component, server, tmp_path, repeated):
     services = component[3]
     _, backend = pinned_service(component, server)
     files = marker_files(tmp_path, "first")
-    # The component still receives the first request when control, which lost it, sends the same load again.
+    # The component still receives the first request when control, which lost it, sends the same load or the next one.
     lost = backend.stage_weight_files(files, runtime_load_id="base:1")
     wait_until(lambda: "base:1" in default_group(server).load_requests)
-    backend.load_weight_files(files, adapter_name=None, runtime_load_id="base:1")
+    if repeated:
+        backend.load_weight_files(files, adapter_name=None, runtime_load_id="base:1")
     backend.load_weight_files(marker_files(tmp_path, "second"), adapter_name=None, runtime_load_id="base:2")
-    with pytest.raises(RuntimeError, match="repeated request for the same load"):
+    with pytest.raises(RuntimeError, match="a repeated or a newer load replaced this request"):
         lost.load()
     assert services[0].engines.marker == "second" and backend.runtime_load_ids() == ["base:2"]
     assert not default_group(server).pins.uncertain and default_group(server).load_requests == {}
+
+
+def test_a_recovery_that_loads_the_served_weights_keeps_a_newer_staged_load(component, server, tmp_path):
+    _, backend = pinned_service(component, server)
+    served = marker_files(tmp_path, "served")
+    backend.load_weight_files(served, adapter_name=None, runtime_load_id="base:1")
+    staged = backend.stage_weight_files(marker_files(tmp_path, "newer"), runtime_load_id="base:2")
+    wait_until(lambda: "base:2" in default_group(server).load_requests)
+    backend.load_weight_files(served, adapter_name=None, runtime_load_id="base:1")
+    staged.load()
+    assert component[3][0].engines.marker == "newer" and backend.runtime_load_ids() == ["base:2"]
 
 
 @pytest.mark.parametrize(

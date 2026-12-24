@@ -253,7 +253,7 @@ class RemoteInferenceWeights:
         path: str | None,
         request_token: object,
     ) -> web.StreamResponse:
-        """Receive the weight files of one load request, and load them unless a repeated request retired it."""
+        """Receive the weight files of one load request, and load them unless a repeated or a newer load retired it."""
         # Only an uploaded directory is this component's own, to remove after the load.
         uploaded = path is None
         if path is not None:
@@ -343,8 +343,11 @@ class RemoteInferenceWeights:
             async with self.control.lock(request, group):
                 backend = group.running_backend()
                 pins = group.pins
-                if runtime_load_id is not None and group.load_requests.get(runtime_load_id) is not request_token:
-                    raise web.HTTPConflict(text="a repeated request for the same load replaced this one")
+                if runtime_load_id is not None:
+                    if group.load_requests.get(runtime_load_id) is not request_token:
+                        raise web.HTTPConflict(text="a repeated or a newer load replaced this request")
+                    if layout == "full":
+                        group.retire_older_loads(runtime_load_id)
                 if pins.enabled:
                     if pins.uncertain or pins.accepting or pins.active:
                         raise web.HTTPConflict(
