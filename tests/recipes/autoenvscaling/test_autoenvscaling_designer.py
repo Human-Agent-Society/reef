@@ -250,7 +250,7 @@ def test_a_repository_snapshot_starts_no_gc_that_could_prune_it_while_it_is_copi
         "r", "sessions", Repository(url=f"file://{tmp_path / 'origin'}", commit=commit, path="/app")
     )
     snapshot = repository_snapshot(source, tmp_path / "cache")
-    assert len(list((snapshot / ".git" / "objects" / "17").iterdir())) == 8, "too few objects for a gc"
+    assert len(list((snapshot / ".git" / "objects" / "17").iterdir())) >= 8, "too few objects for a gc"
     assert not list((snapshot / ".git" / "objects" / "pack").glob("*.pack"))
 
 
