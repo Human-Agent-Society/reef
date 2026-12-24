@@ -2151,3 +2151,20 @@ def test_queue_worker_exponential_retry_delay_and_requeue_at_back(open_coordinat
     assert worker.retry_delay(dataclasses.replace(after_first, attempt_count=1)) == 10.0
     assert worker.retry_delay(dataclasses.replace(after_first, attempt_count=2)) == 20.0
     assert worker.retry_delay(dataclasses.replace(after_first, attempt_count=3)) == 25.0
+
+
+@pytest.mark.unit
+def test_request_skips_write_transaction_when_matching_queued_item_covers_time(open_coordination, monkeypatch):
+    queue = open_coordination().queue
+    first = queue.request("data", "s", "record_copy", "record_copy:s", {}, available_at=10.0, now=0.0)
+
+    def forbid_write(*args, **kwargs):
+        raise AssertionError("request() must not enter database.write when a queued item already covers wanted")
+
+    monkeypatch.setattr(queue.database, "write", forbid_write)
+    reused = queue.request("data", "s", "record_copy", "record_copy:s", {}, available_at=12.0, now=1.0)
+    assert reused == first
+
+    monkeypatch.undo()
+    earlier = queue.request("data", "s", "record_copy", "record_copy:s", {}, available_at=5.0, now=2.0)
+    assert earlier.id == first.id and earlier.available_at == 5.0

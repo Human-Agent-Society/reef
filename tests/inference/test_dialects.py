@@ -680,3 +680,48 @@ def test_native_anthropic_handlers_strip_billing_header_and_keep_recorded_body(
             assert only_header_count == {"input_tokens": len(received_prompt_ids[-1])}
 
     asyncio.run(run())
+
+
+def test_chat_exchange_close_closes_its_http_client() -> None:
+    call = prepared(ChatBackend(), MESSAGES_PATH)
+    exchange = dialects.ChatExchange(call, artifact())  # type: ignore[arg-type]
+    settings = dialects.litellm_settings(BODIES[MESSAGES_PATH], exchange)
+    http_client = exchange.http_client
+    assert http_client is not None
+    assert settings["client"]._client is http_client
+    assert not http_client.is_closed
+    asyncio.run(exchange.close())
+    assert http_client.is_closed
+    assert exchange.http_client is None
+
+
+def test_chat_exchange_reads_an_error_object_after_a_second_space() -> None:
+    exchange = dialects.ChatExchange(prepared(ChatBackend(), MESSAGES_PATH), artifact())  # type: ignore[arg-type]
+
+    async def chunks():
+        yield b'data:  {"error":{"message":"boom"}}\n\n'
+        yield b"data: [DONE]\n\n"
+
+    async def run() -> None:
+        async for _ in exchange.frames(chunks()):
+            pass
+
+    with pytest.raises(UpstreamStatusError, match="stream error"):
+        asyncio.run(run())
+    assert isinstance(exchange.failure, UpstreamStatusError)
+
+
+@BOTH
+def test_a_buffered_converted_call_closes_its_http_client(path: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    exchanges: list[dialects.ChatExchange] = []
+    exchange_type = dialects.ChatExchange
+
+    def noted_exchange(*args: Any) -> dialects.ChatExchange:
+        exchange = exchange_type(*args)
+        exchanges.append(exchange)
+        return exchange
+
+    monkeypatch.setattr(dialects, "ChatExchange", noted_exchange)
+    send(ChatBackend(), path)
+    (exchange,) = exchanges
+    assert exchange.http_client is None

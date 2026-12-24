@@ -143,8 +143,8 @@ def test_streaming_responses_and_errors_have_cors_headers():
             response = await client.get("/stream", headers={"Origin": ORIGIN, "Authorization": "Bearer local-secret"})
             assert response.status == 200
             assert response.headers["Access-Control-Allow-Origin"] == ORIGIN
-            assert "x-reef-artifact-id" in response.headers["Access-Control-Expose-Headers"]
-            assert "x-reef-artifact-id" in response.headers["Access-Control-Expose-Headers"]
+            exposed = response.headers["Access-Control-Expose-Headers"].lower().split(",")
+            assert {"x-reef-agent-record-id", "x-reef-artifact-id"} <= {name.strip() for name in exposed}
             assert "Origin" in response.headers.getall("Vary")
             assert await response.text() == "data: hello\n\n"
             response = await client.get("/missing", headers={"Origin": ORIGIN, "Authorization": "Bearer local-secret"})

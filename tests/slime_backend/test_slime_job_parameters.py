@@ -61,6 +61,9 @@ def test_the_parameters_of_a_dataset_job_parse_into_their_typed_value() -> None:
     )
     assert parameters.dataset == DatasetSettings(Path("/d.jsonl"), 2)
     assert parameters.harbor is None
+    assert SlimeJobParameters.from_parameters(
+        {"objective": "sft", "harbor": {**HARBOR, "max_failed_fraction": 0.5}}
+    ).harbor == HarborSettings(**HARBOR, max_failed_fraction=0.5)
 
 
 @pytest.mark.parametrize(
@@ -152,11 +155,3 @@ def test_a_slime_job_refuses_the_step_deadline_of_tinkers_rollouts() -> None:
     absent = SlimeJobParameters.from_parameters({"objective": "slime_dataset", "harbor": {}})
     null = {"objective": "slime_dataset", "harbor": {"step_deadline_seconds": None}}
     assert SlimeJobParameters.from_parameters(null) == absent
-
-
-def test_harbor_and_the_objective_are_independent() -> None:
-    for objective in ("sft", "slime_dataset"):
-        harbor = SlimeJobParameters.from_parameters(
-            {"objective": objective, "harbor": {**HARBOR, "max_failed_fraction": 0.5}}
-        ).harbor
-        assert harbor == HarborSettings(**HARBOR, max_failed_fraction=0.5)

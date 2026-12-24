@@ -10,9 +10,6 @@ src:
   entry: src/run.py
   # A round starts no model call after its first hour, and one call takes at most 3000 seconds.
   timeout_sec: 7200
-  # The proposer is a model outside Reef: put its host here, such as api.example.com, and the name of its key in secrets.
-  egress: []
-  secrets: []
 config:
   # Required. The benchmark that every tree runs on, of at most 1000 tasks. The scenario must use it for training only:
   # the script reads its tasks and what the runs left, and Reef keeps held-out tasks from it.
@@ -32,14 +29,9 @@ config:
   run_chars: 4000
   # What you ask of the search, in your own words. The proposer reads it in each iteration.
   instruction: ""
-  # Required. The address of the proposer, without /v1. The model that the scenario serves never proposes its own harness.
-  model_url: ""
-  # Required. The name of the proposer.
+  # Required. The proposer: a name of inference.models in the deployment file. The model that the scenario serves, active,
+  # never proposes its own harness.
   model: ""
-  # The variable of the proposer's key (src.secrets).
-  model_api_key_env: ""
-  # The API of the proposer: openai (Chat Completions), responses or anthropic (Messages).
-  model_api: openai
   # The seconds that one proposal may take, at most 3000.
   model_timeout_s: 1800
 permissions:

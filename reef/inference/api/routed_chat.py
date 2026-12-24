@@ -13,11 +13,27 @@ from reef.core.http.wire import ARTIFACT_HEADER, RECORD_HEADER, ROLLOUT_HEADER
 from reef.inference.api.routed_inference import RoutedAttempt, RoutedInference
 from reef.inference.api.streaming import SSERelay, receipt_sse_events, stream_record
 from reef.inference.contracts import InferenceStream
+from reef.protocol.records import AgentRecord
 from reef.routing.adapter import RoutingAdapter
 from reef.routing.lifecycle_app import REQUEST_ACCEPTANCE
 from reef.routing.manifest import RoutingRequestError
 
 logger = logging.getLogger(__name__)
+
+
+def record_stream_and_persist(
+    routed: RoutedInference,
+    pending: RoutedAttempt,
+    upstream: InferenceStream,
+    raw_body: bytes,
+    *,
+    complete: bool,
+    error: str | None = None,
+    aggregated_text: str | None = None,
+    aborted: bool | None = None,
+) -> AgentRecord:
+    captured = stream_record(upstream, raw_body, complete=complete, error=error, aggregated_text=aggregated_text)
+    return routed.record_routed_stream(pending, captured, aborted=aborted)
 
 
 async def relay_routed_stream(
@@ -65,8 +81,19 @@ async def relay_routed_stream(
             error = relay.stream_error
         else:
             record_attempted = True
-            captured = stream_record(upstream, bytes(body), complete=True)
-            item = await routed.persist(asyncio.to_thread(routed.record_routed_stream, pending, captured))
+            raw_body = b"" if upstream.record_response is not None else bytes(body)
+            item = await routed.persist(
+                asyncio.to_thread(
+                    record_stream_and_persist,
+                    routed,
+                    pending,
+                    upstream,
+                    raw_body,
+                    complete=True,
+                    aggregated_text=relay.aggregated_text,
+                    aborted=relay.error == INFERENCE_ABORT_ERROR,
+                )
+            )
             for frame in receipt_sse_events(request.path, relay.chat_identity, relay.terminal, item.agent_record_id):
                 await response.write(frame)
     except ConnectionResetError as exc:
@@ -87,8 +114,20 @@ async def relay_routed_stream(
             await upstream.close()
         finally:
             if not record_attempted:
-                captured = stream_record(upstream, bytes(body), complete=False, error=error)
-                await routed.persist(asyncio.to_thread(routed.record_routed_stream, pending, captured))
+                raw_body = b"" if upstream.record_response is not None else bytes(body)
+                await routed.persist(
+                    asyncio.to_thread(
+                        record_stream_and_persist,
+                        routed,
+                        pending,
+                        upstream,
+                        raw_body,
+                        complete=False,
+                        error=error,
+                        aggregated_text=None,
+                        aborted=None,
+                    )
+                )
     return response
 
 

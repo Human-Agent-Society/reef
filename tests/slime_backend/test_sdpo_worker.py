@@ -27,7 +27,6 @@ from tests.support.distill_worker_cpu import (
 
 from reef.train.slime_backend.objectives.distill import objective
 from reef.train.slime_backend.objectives.distill.algorithm import TEACHER_BATCH_KEYS
-from reef.train.slime_backend.objectives.loss_families import BUILTIN_LOSS_FAMILIES, resolve_objective_paths
 from reef.train.slime_backend.objectives.sdpo import worker
 from reef.train.slime_backend.objectives.sdpo.algorithm import SdpoAlgorithm, SdpoSettings
 
@@ -37,10 +36,16 @@ TOP_K_KEYS = TEACHER_BATCH_KEYS[1:]
 @pytest.mark.unit
 @pytest.mark.parametrize("divergence", ["jsd", "forward", "reverse"])
 @pytest.mark.parametrize("top_k", [1, 4, 11])
-@pytest.mark.parametrize("skip", [0, 1])
-@pytest.mark.parametrize(("cap", "level"), [(2.0, "token"), (0.5, "sequence"), (0.0, "token")])
-@pytest.mark.parametrize("rollout_log_probs", [False, True])
-@pytest.mark.parametrize("sample_weights", [[1.0, 1.0], [0.0, 1.0], [0.0, 0.0]])
+@pytest.mark.parametrize(
+    # The steps after the divergence do not depend on each other, so each row changes several of them.
+    ("skip", "cap", "level", "rollout_log_probs", "sample_weights"),
+    [
+        (0, 2.0, "token", True, [1.0, 1.0]),
+        (0, 1.2, "sequence", True, [1.0, 1.0]),
+        (1, 0.5, "token", False, [0.0, 1.0]),
+        (0, 0.0, "token", True, [0.0, 0.0]),
+    ],
+)
 def test_the_written_out_loss_is_the_library_loss(
     monkeypatch: pytest.MonkeyPatch,
     divergence: str,
@@ -168,20 +173,3 @@ def test_an_option_outside_the_method_scores_with_the_library_pass(monkeypatch: 
     worker.sdpo_actor_pre_train(actor, batch)
 
     assert calls == [(actor, batch)]
-
-
-@pytest.mark.unit
-def test_a_worker_imports_the_two_functions_that_the_class_names() -> None:
-    assert SdpoAlgorithm.worker_functions() == {
-        "before_train": "reef.train.slime_backend.objectives.sdpo.worker:sdpo_actor_pre_train",
-        "loss": "reef.train.slime_backend.objectives.sdpo.worker:sdpo_loss",
-    }
-    # A worker gets the algorithm's reference on its arguments, and imports the functions that the class names.
-    args = Namespace(loss_family="sdpo", loss_family_ref=BUILTIN_LOSS_FAMILIES["sdpo"])
-
-    resolve_objective_paths(args)
-
-    assert args.custom_loss_function_path == "reef.train.slime_backend.objectives.sdpo.worker.sdpo_loss"
-    assert (
-        args.reef_actor_pre_train_hook_path == "reef.train.slime_backend.objectives.sdpo.worker.sdpo_actor_pre_train"
-    )

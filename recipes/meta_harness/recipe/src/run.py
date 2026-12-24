@@ -99,7 +99,7 @@ class Settings:
             raise SettingsError(f"rollouts_per_task must be at most {MAX_ROLLOUTS_PER_TASK}")
         if not 0 < model_seconds <= MAX_MODEL_SECONDS:
             raise SettingsError(f"model_timeout_s is above 0 and at most {MAX_MODEL_SECONDS:g}")
-        self.model = Model.of_config(config, model_seconds)
+        self.model = Model(reef.token, str(config.get("model") or ""), model_seconds)
 
     def parts(self, tree: ArtifactTree) -> list[str]:
         """The parts of the adapter's tree that a proposal may change."""

@@ -296,4 +296,5 @@ __all__ = [
     "translate_error",
     "translate_errors",
     "translate_http_error",
+    "translate_model_error",
 ]

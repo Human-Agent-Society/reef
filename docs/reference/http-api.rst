@@ -63,7 +63,9 @@ Four other credentials open fewer routes:
      - Each script of a recipe's round
      - The `round routes <http-api-recipe-runs.rst>`__ of its scenario, while its round runs the script. The token of
        ``src`` also opens the ``POST`` calls ``/reef/scenarios/{scenario}/evaluation/v1/*`` of its scenario
-       (`Call the served model <http-api-recipe-runs.rst#call-the-served-model>`__)
+       (`Call the served model <http-api-recipe-runs.rst#call-the-served-model>`__) and
+       ``/reef/scenarios/{scenario}/models/{model}/v1/*`` (`Call a named model
+       <http-api-inference.rst#call-a-named-model>`__)
    * - Page key
      - The ``key`` of a returned ``page_path``
      - The two `harness pages <http-api-harness.rst#get-reef-harness-artifacts-step-page>`__ of one scenario
@@ -260,6 +262,8 @@ rollouts.
      - Call a model with the scenario in the path
    * - `POST /reef/scenarios/{scenario}/evaluation/v1/{route} <http-api-inference.rst#post-reef-scenarios-scenario-evaluation-v1-route>`__
      - Make an evaluation call
+   * - `POST /reef/scenarios/{scenario}/models/{model}/v1/{route} <http-api-inference.rst#post-reef-scenarios-scenario-models-model-v1-route>`__
+     - Call a named model
    * - `POST /reef/scenarios/{scenario}/components/{component}/evaluation/v1/{route} <http-api-inference.rst#post-reef-scenarios-scenario-components-component-evaluation-v1-route>`__
      - Make a component's evaluation call
    * - `POST /reef/scenarios/{scenario}/artifacts/{artifact_id}/v1/{route} <http-api-inference.rst#post-reef-scenarios-scenario-artifacts-artifact-id-v1-route>`__

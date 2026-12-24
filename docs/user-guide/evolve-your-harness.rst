@@ -208,7 +208,8 @@ The feedback is the whole signal that the reflection gets. The default only rest
 When you can say why an answer is wrong, replace this file in a copy of the recipe directory. The function gets the
 files of the task, its solution too, and the rewards of the verifier.
 
-The model that the scenario serves reflects. To use a stronger one, set ``model_url`` in the config
+The model that the scenario serves reflects. To use a stronger one, set ``model`` in the config to a name of
+``inference.models`` in the deployment file
 (`GEPA's configuration <../../recipes/gepa/README.md>`__).
 
 The comparison on the minibatch

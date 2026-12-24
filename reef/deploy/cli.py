@@ -23,7 +23,7 @@ from reef.core.model_metadata import ModelMetadata
 from reef.deploy.generator import GeneratorSettings
 from reef.execution.executor.arguments import normalize_native_options
 from reef.execution.workers import SERVICE_NAMES
-from reef.harness.runs.model_binding import MODEL_KEYS
+from reef.inference.model_entry import MODEL_KEYS
 from reef.observability.tracing import TracingSettings
 from reef.observability.wandb import WandbSettings
 from reef.protocol.base import ReefError
@@ -121,6 +121,8 @@ DECLARED_KEYS: Mapping[tuple[str, ...], frozenset[str]] = {
     ("generator",): field_names(GeneratorSettings),
     ("observability", "wandb"): field_names(WandbSettings),
     ("observability", "tracing"): field_names(TracingSettings),
+    ("reef", "inference_models", "*"): MODEL_KEYS,
+    ("reef", "inference_models", "*", "metadata"): METADATA_KEYS,
     ("reef", "routing_deployment"): field_names(RoutingDeploymentSettings),
 }
 

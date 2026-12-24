@@ -11,7 +11,6 @@ import dataclasses
 import json
 import math
 import threading
-import time
 import urllib.error
 import urllib.request
 from collections.abc import Mapping
@@ -499,20 +498,29 @@ def test_a_job_without_an_agent_runs_terminus_2_that_ends_at_a_full_context_and_
 
 
 class BlockingLab(AgentLab):
-    """An agent that blocks its event loop while it runs, and records how many rollouts ran at once."""
+    """An agent that blocks its event loop until ``release``, and records how many rollouts ran at once."""
 
     def __init__(self) -> None:
         super().__init__()
         self.lock = threading.Lock()
+        self.two_running = threading.Event()
+        self.three_running = threading.Event()
+        self.release = threading.Event()
         self.running = 0
         self.most = 0
+        self.all_released = True
 
     async def run(self, task_path, agent, *, key, tags, overrides) -> RolloutRow:
         with self.lock:
             self.running += 1
             self.most = max(self.most, self.running)
-        time.sleep(0.1)
+            if self.running == 2:
+                self.two_running.set()
+            elif self.running == 3:
+                self.three_running.set()
+        released = self.release.wait(5)
         with self.lock:
+            self.all_released = self.all_released and released
             self.running -= 1
         return await super().run(task_path, agent, key=key, tags=tags, overrides=overrides)
 
@@ -524,22 +532,18 @@ def test_a_blocking_agent_leaves_slimes_loop_free_and_concurrency_bounds_the_rol
     session = sessions(source, lab)
     ((name, path),) = source.tasks
 
-    async def scenario() -> int:
-        beats = 0
+    async def scenario() -> None:
+        rollouts = [asyncio.create_task(session.run(name, Path(path), index)) for index in range(5)]
+        # The loop goes on while two agents block, and it alone releases them.
+        assert await asyncio.to_thread(lab.two_running.wait, 5)
+        # Without a bound, a third rollout starts while the first two block.
+        assert not await asyncio.to_thread(lab.three_running.wait, 0.2)
+        lab.release.set()
+        await asyncio.gather(*rollouts)
 
-        async def heartbeat() -> None:
-            nonlocal beats
-            while True:
-                beats += 1
-                await asyncio.sleep(0.01)
-
-        beating = asyncio.create_task(heartbeat())
-        await asyncio.gather(*(session.run(name, Path(path), index) for index in range(5)))
-        beating.cancel()
-        return beats
-
-    # Five rollouts of 0.1 s, two at a time, take at least 0.3 s: the loop beats throughout.
-    assert asyncio.run(scenario()) > 10
+    asyncio.run(scenario())
+    # A wait that ended by itself would hide a loop that the agents blocked.
+    assert lab.all_released
     assert lab.most == 2 and lab.runs == 5
 
 
@@ -570,7 +574,7 @@ def test_cancelling_a_rollout_cancels_its_own_loop_and_waits_for_its_cleanup(tmp
 
     async def scenario() -> None:
         running = asyncio.create_task(session.run(name, Path(path), 0))
-        await asyncio.to_thread(lab.started.wait, 5)
+        assert await asyncio.to_thread(lab.started.wait, 5)
         # Slime's abort cancels the task of a request-abortable generate function.
         running.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -1256,25 +1260,6 @@ def test_a_trial_keeps_the_stop_list_it_received() -> None:
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize(("agent_limit", "expected"), [(None, 2048), (512, 512), (4096, 2048)])
-def test_trial_token_budget_applies_to_calls_without_an_agent_limit(agent_limit, expected) -> None:
-    chat = Chat((200, GENERATED))
-    trial = TrialEngineChat(chat, {"max_new_tokens": 2048})
-    request = {"messages": CHAT["messages"]}
-    if agent_limit is not None:
-        request["max_tokens"] = agent_limit
-    assert trial.answer("/v1/chat/completions", request)[0] == 200
-    assert chat.bodies[0]["sampling_params"]["max_new_tokens"] == expected
-
-
-@pytest.mark.unit
-def test_slimes_response_limit_bounds_each_call() -> None:
-    chat = Chat((200, GENERATED), max_response_tokens=1)
-    assert chat.answer("/v1/chat/completions", CHAT)[0] == 200
-    assert chat.bodies[0]["sampling_params"]["max_new_tokens"] == 1
-
-
-@pytest.mark.unit
 @pytest.mark.parametrize(
     ("messages", "options", "prompt_length"),
     [
@@ -1325,21 +1310,28 @@ def test_the_rollout_context_is_the_smaller_of_the_job_and_engine_contexts_that_
 
 @pytest.mark.unit
 @pytest.mark.parametrize(
-    ("agent_limit", "job_limit", "trial_limit", "expected"),
+    ("agent_limit", "job_limit", "trial_limit", "context_limit", "expected"),
     [
         # The 3-token prompt leaves 6 tokens of the context of 9; the smallest limit applies.
-        (None, None, None, 6),
-        (3, None, None, 3),
-        (None, 2, None, 2),
-        (None, None, 4, 4),
-        (8, 7, 9, 6),
-        (5, 4, 3, 3),
+        (None, None, None, 9, 6),
+        (3, None, None, 9, 3),
+        (None, 2, None, 9, 2),
+        # The job cap bounds a call whose agent asks for more.
+        (2, 1, None, None, 1),
+        (None, None, 4, 9, 4),
+        (8, 7, 9, 9, 6),
+        (5, 4, 3, 9, 3),
+        # Without a context limit, a trial limit above the default of 1024 is the reply limit of a call
+        # without an agent limit.
+        (None, None, 2048, None, 2048),
+        (512, None, 2048, None, 512),
+        (4096, None, 2048, None, 2048),
     ],
 )
 def test_the_smallest_of_the_agent_job_trial_and_context_limits_bounds_the_reply(
-    agent_limit, job_limit, trial_limit, expected
+    agent_limit, job_limit, trial_limit, context_limit, expected
 ) -> None:
-    chat = Chat((200, GENERATED), max_response_tokens=job_limit, max_context_tokens=9)
+    chat = Chat((200, GENERATED), max_response_tokens=job_limit, max_context_tokens=context_limit)
     trial = TrialEngineChat(chat, {} if trial_limit is None else {"max_new_tokens": trial_limit})
     request = {"messages": CHAT["messages"], **({} if agent_limit is None else {"max_tokens": agent_limit})}
     assert trial.answer("/v1/chat/completions", request)[0] == 200

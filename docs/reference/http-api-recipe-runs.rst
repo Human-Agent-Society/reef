@@ -483,7 +483,29 @@ takes the URL with ``/v1``, and an Anthropic client takes it as it is:
 - The URL has the address of ``reef.recipe-api-url``. When the model routes have another address, set
   ``reef.served-url`` to one that the round's sandbox reaches.
 
-A model outside Reef needs its host in ``src.egress`` and its key in ``src.secrets`` of ``recipe.yml``.
+Call a model outside Reef
+~~~~~~~~~~~~~~~~~~~~~~~~~
+
+``src`` can also call each model that `inference.models <configuration-inference.rst#name-models-outside-reef>`__ of
+the deployment names, with the same key ``REEF_RECIPE_TOKEN``. ``REEF_MODELS_URL`` in its environment is the base URL
+of these calls, such as ``https://reef.example.com/reef/scenarios/demo/models``. It is set in every round, also when
+the scenario serves no model. Add the name of the model:
+
+.. code:: python
+
+   client = OpenAI(base_url=os.environ["REEF_MODELS_URL"] + "/judge/v1", api_key=os.environ["REEF_RECIPE_TOKEN"])
+   answer = client.chat.completions.create(model="judge", messages=[{"role": "user", "content": "Name one color."}])
+
+- Reef keeps the provider's key and adds it to the call. The recipe needs neither the key nor the provider's host.
+- The name in the URL selects the model. Reef replaces ``model`` of the body.
+- Chat Completions reaches every model, whatever its ``api`` is. It streams only from a model with ``api: openai``.
+- Reef makes no record of these calls.
+- The tests do not get the variable, and their token opens no model call (401).
+- An unknown name returns 404 with the names that the deployment has (`the route
+  <http-api-inference.rst#call-a-named-model>`__).
+
+A recipe can take the name from its config: ``active`` for the model that the scenario serves, and any other value for
+a name of ``inference.models``.
 
 Read the round
 --------------

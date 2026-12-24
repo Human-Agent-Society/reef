@@ -19,6 +19,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import yaml
 from aiohttp import ClientSession, web
 from harbor.models.agent.context import AgentContext
 from harbor.models.task.config import MCPServerConfig
@@ -46,6 +47,7 @@ from reef.harness.harbor.agent_bundle import AgentBundleError, agent_bundle, git
 from reef.harness.harbor.deps import DEP_DIR, DEP_PATH, dependency_binary, install_deps
 from reef.harness.harbor.node_runtime import (
     NODE_BUILDS,
+    NODE_VERSION,
     PLATFORM_COMMAND,
     NodeBuild,
     NodeRuntimeError,
@@ -784,6 +786,20 @@ def test_a_git_agent_bundle_is_cloned_installed_editable_and_rewritten_for_the_c
     with pytest.raises(AgentBundleError, match="installed no 'hermes' executable"):
         git_agent_bundle(repo, "v3", "hermes", "missing-bin", tmp_path / "cache")
     assert sorted(path.name for path in (tmp_path / "cache").iterdir()) == sorted([bundle.name, musl.name])
+
+
+@pytest.mark.parametrize("adapter", ["claude", "codex", "dsh", "opencode", "pi"])
+def test_the_smoke_test_of_an_npm_agent_installs_it_on_the_node_of_the_containers(adapter: str) -> None:
+    workflow = yaml.safe_load((Path(__file__).parents[2] / ".github" / "workflows" / "harness-smoke.yml").read_text())
+    steps = workflow["jobs"][f"real-{adapter}"]["steps"]
+
+    (node,) = [
+        step["with"]["node-version"] for step in steps if step.get("uses", "").startswith("actions/setup-node@")
+    ]
+    assert node == NODE_VERSION.removeprefix("v")
+    install = get_adapter(adapter).install
+    (command,) = [step["run"] for step in steps if f"{install.package}@{install.version}" in step.get("run", "")]
+    assert "npm install --engine-strict " in command
 
 
 def test_the_host_node_is_the_build_of_the_hosts_system_unpacked_once(
