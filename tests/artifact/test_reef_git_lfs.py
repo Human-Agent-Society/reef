@@ -2070,6 +2070,80 @@ def test_publish_returns_snapshot_when_dropping_clone_objects_fails(
     assert backend.current() == published
 
 
+@pytest.mark.integration
+def test_bind_artifact_ids_batches_ls_remote_and_uploads_lfs_once_and_stored_tree_reuses_fetch_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_SYSTEM", os.devnull)
+    remote = tmp_path / "artifacts.git"
+    backend = GitLFSRepositoryBackend.factory(remote, work_dir=tmp_path / "work", cache_dir=tmp_path / "cache")(
+        "agent"
+    )
+    weights = root_tree(tmp_path / "weights", {"model.safetensors": "weights-payload"})
+    harness = root_tree(tmp_path / "harness", {"prompt.txt": "hello"})
+    snapshot = compose_snapshot({"weights": weights, "harness": harness}, directory=tmp_path / "composed")
+    root = backend.register(snapshot, metadata=dict(snapshot.storage_metadata))
+
+    ls_remote_calls: list[str] = []
+    ls_remote_many_calls: list[tuple[str, ...]] = []
+    push_uploads: list[bool] = []
+    original_ls_remote = GitWorkspace.ls_remote
+    original_ls_remote_many = GitWorkspace.ls_remote_many
+    original_push = GitWorkspace.push
+
+    def tracked_ls_remote(self, ref_name: str):
+        ls_remote_calls.append(ref_name)
+        return original_ls_remote(self, ref_name)
+
+    def tracked_ls_remote_many(self, ref_names: Sequence[str]):
+        ls_remote_many_calls.append(tuple(ref_names))
+        return original_ls_remote_many(self, ref_names)
+
+    def tracked_push(self, *refs: str, expected=None, uploads_lfs: bool = True):
+        push_uploads.append(uploads_lfs)
+        return original_push(self, *refs, expected=expected, uploads_lfs=uploads_lfs)
+
+    monkeypatch.setattr(GitWorkspace, "ls_remote", tracked_ls_remote)
+    monkeypatch.setattr(GitWorkspace, "ls_remote_many", tracked_ls_remote_many)
+    monkeypatch.setattr(GitWorkspace, "push", tracked_push)
+
+    stored_root = backend.stored_snapshot(root.revision)
+    real_components = {name: {"artifact_id": f"{name}-new-1", "metadata": {}} for name in ("weights", "harness")}
+    stored = Artifact(stored_root.ref, None, metadata={"components": real_components})
+    backend.bind_artifact_ids(stored, uploads_lfs=True)
+    assert ls_remote_calls == []
+    assert len(ls_remote_many_calls) == 1
+    assert sorted(ls_remote_many_calls[0]) == sorted(
+        backend.artifact_ref_name(f"{name}-new-1") for name in ("weights", "harness")
+    )
+    assert push_uploads == [True, False]
+
+    # Bind the real IDs committed in root's manifest and verify stored_tree skips raw git fetch.
+    backend.bind_artifact_ids(stored_root, uploads_lfs=False)
+    real_id = next(iter(backend.stored_snapshot(root.revision).metadata["components"].values()))["artifact_id"]
+    git_calls: list[tuple[str, ...]] = []
+    original_git = GitClient.git
+
+    def tracked_git(self, *args: str):
+        git_calls.append(args)
+        return original_git(self, *args)
+
+    fetched_versions: list[str] = []
+    original_fetch_version = GitWorkspace.fetch_version
+
+    def tracked_fetch_version(self, version: str) -> str:
+        fetched_versions.append(version)
+        return original_fetch_version(self, version)
+
+    monkeypatch.setattr(GitClient, "git", tracked_git)
+    monkeypatch.setattr(GitWorkspace, "fetch_version", tracked_fetch_version)
+    tree, flat = backend.stored_tree(StoredFiles(artifact_id=real_id))
+    assert tree is not None and not flat
+    assert fetched_versions == [root.revision]
+    assert not any(call and call[0] == "fetch" for call in git_calls)
+
+
 def test_a_git_command_over_its_time_ends_with_the_processes_that_it_started(tmp_path: Path) -> None:
     client = GitClient(tmp_path)
     marker = tmp_path / "late"

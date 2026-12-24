@@ -362,3 +362,97 @@ def test_unload_returns_without_waiting_for_scenario_locks(tmp_path, held_lock) 
         assert loaded_names(dispatcher) == []
     finally:
         dispatcher.close()
+
+
+@pytest.mark.unit
+def test_registry_skips_list_registrations_when_admission_ignores_count(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dispatcher = make_dispatcher(tmp_path, admission=ScenarioLimits(max_scenarios=None))
+    try:
+        registry = dispatcher.lifecycle.registry
+        list_calls = 0
+        original_list = registry.factory.backend_factory.list_registrations
+
+        def counting_list():
+            nonlocal list_calls
+            list_calls += 1
+            return original_list()
+
+        monkeypatch.setattr(registry.factory.backend_factory, "list_registrations", counting_list)
+        registry.get_or_create("alpha")
+        assert list_calls == 0
+
+        # With max_scenarios configured, check_creation lists registrations and enforces the limit.
+        registry.admission = ScenarioLimits(max_scenarios=1)
+        with pytest.raises(ScenarioLimitReachedError):
+            registry.get_or_create("beta")
+        assert list_calls == 1
+
+        # Custom ScenarioAdmission keeps default needs_registered_count() -> True.
+        seen_counts: list[int] = []
+
+        class CountingAdmission(ScenarioAdmission):
+            def check_creation(self, scenario: str, *, registered_count: int) -> None:
+                seen_counts.append(registered_count)
+
+            def admit_load(self, scenario: str, *, loaded: tuple[LoadedScenario, ...]) -> LoadAdmission:
+                return LoadAdmission()
+
+        registry.admission = CountingAdmission()
+        registry.get_or_create("gamma")
+        assert seen_counts == [1]
+        assert list_calls == 2
+
+        # A ScenarioLimits subclass overriding check_creation inherits count listing unless it opts out.
+        subclass_counts: list[int] = []
+
+        class CustomLimits(ScenarioLimits):
+            def check_creation(self, scenario: str, *, registered_count: int) -> None:
+                subclass_counts.append(registered_count)
+
+        registry.admission = CustomLimits(max_scenarios=None)
+        registry.get_or_create("delta")
+        assert subclass_counts == [2]
+        assert list_calls == 3
+
+        class OptOutLimits(ScenarioLimits):
+            def needs_registered_count(self) -> bool:
+                return False
+
+            def check_creation(self, scenario: str, *, registered_count: int) -> None:
+                subclass_counts.append(registered_count)
+
+        registry.admission = OptOutLimits(max_scenarios=None)
+        registry.get_or_create("epsilon")
+        assert subclass_counts == [2, 0]
+        assert list_calls == 3
+    finally:
+        dispatcher.close()
+
+
+@pytest.mark.unit
+def test_get_or_create_existing_unloaded_scenario_skips_duplicate_has_registration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dispatcher = make_dispatcher(tmp_path)
+    try:
+        registry = dispatcher.lifecycle.registry
+        registry.get_or_create("math")
+        assert dispatcher.lifecycle.unload_if_idle("math") is True
+
+        has_calls = 0
+        original_has = registry.factory.backend_factory.has_registration
+
+        def counting_has(scenario: str, **kwargs):
+            nonlocal has_calls
+            has_calls += 1
+            return original_has(scenario, **kwargs)
+
+        monkeypatch.setattr(registry.factory.backend_factory, "has_registration", counting_has)
+        loaded = registry.get_or_create("math", allow_implicit_creation=False)
+        assert loaded is not None
+        # Only directory.has() checks registration; _resolve() skips the duplicate call.
+        assert has_calls == 1
+    finally:
+        dispatcher.close()
