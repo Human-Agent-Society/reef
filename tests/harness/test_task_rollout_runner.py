@@ -8,7 +8,7 @@ import json
 import urllib.error
 import urllib.request
 from collections.abc import Mapping
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 
 import pytest
@@ -1135,6 +1135,46 @@ def test_a_failed_batch_waits_until_its_other_rollouts_stopped_also_when_it_is_c
         work_dir = tmp_path / str(is_cancelled)
         work_dir.mkdir()
         assert asyncio.run(fail(is_cancelled, work_dir)) == 1
+
+
+class StoppingBuildLab(TemplateLab):
+    """A ``TemplateLab`` whose environment build runs until it is cancelled and then takes a moment to stop its
+    sandbox, and whose trials raise once that build runs. ``build_stopped`` tells whether that stop ended."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.build_started = asyncio.Event()
+        self.build_stopped = False
+
+    async def build_environment(self, task_path, *, overrides) -> str:
+        self.build_started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            await asyncio.sleep(0.05)
+            self.build_stopped = True
+        return ""
+
+    async def run(self, task_path, agent, *, key, tags, overrides) -> RolloutRow:
+        await self.build_started.wait()
+        raise RuntimeError("the lab is gone")
+
+
+def test_a_failed_batch_waits_until_its_environment_builds_stopped(reef, tmp_path) -> None:
+    lab = StoppingBuildLab()
+    run = runner(reef, tmp_path, lab, environment="e2b")
+    # Two rollouts of one task wait for one build of its environment; the rollout of the other task fails meanwhile.
+    built = batch_of(run, tmp_path, 2)
+    other = tmp_path / "other-task"
+    other.mkdir()
+    (other / "task.toml").write_text("")
+
+    async def batch() -> bool:
+        with pytest.raises(RuntimeError, match="the lab is gone"):
+            await run.run_rollouts_async([*built, replace(built[0], task=str(other))], asyncio.Semaphore(2))
+        return lab.build_stopped
+
+    assert asyncio.run(batch())
 
 
 def test_a_batch_whose_capture_proxy_does_not_start_builds_no_environment(reef, tmp_path, monkeypatch) -> None:

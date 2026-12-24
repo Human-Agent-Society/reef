@@ -180,16 +180,21 @@ class LoggingLab(TaskLab):
     """A lab whose trial makes one litellm call: litellm's success callback starts, and still runs when the trial ends.
 
     ``ended`` counts the callbacks that ran to their end. With ``error``, the trial raises it. With ``held``, the trial
-    sets that event and then runs until it is cancelled.
+    sets that event and then runs until it is cancelled. With ``installs`` false, the lab leaves litellm's logging worker
+    as it finds it, as a lab other than ``ReefEvalLab`` can.
     """
 
-    def __init__(self, error: Exception | None = None, held: threading.Event | None = None) -> None:
+    def __init__(
+        self, error: Exception | None = None, held: threading.Event | None = None, *, installs: bool = True
+    ) -> None:
         self.error = error
         self.held = held
+        self.installs = installs
         self.ended = 0
 
     async def run(self, task_path, agent, *, key, tags, overrides) -> RolloutRow:
-        use_rollout_loops()
+        if self.installs:
+            use_rollout_loops()
         started = asyncio.Event()
 
         async def success_callback() -> None:
@@ -228,10 +233,13 @@ def logging_runner(work_dir: Path, lab: LoggingLab) -> tuple[TaskRolloutRunner, 
     return runner, task
 
 
-def test_a_runner_lets_the_logging_callbacks_of_its_trials_end_before_its_loop_closes(tmp_path: Path) -> None:
+@pytest.mark.parametrize("installs", [True, False], ids=["lab-installs-the-worker", "lab-leaves-the-worker"])
+def test_a_runner_lets_the_logging_callbacks_of_its_trials_end_before_its_loop_closes(
+    tmp_path: Path, installs: bool
+) -> None:
     # ``asyncio.run`` cancels a callback that still runs, and litellm starts only an unstarted one again: a request to a
     # tracing service was cut off for good.
-    lab = LoggingLab()
+    lab = LoggingLab(installs=installs)
     runner, task = logging_runner(tmp_path, lab)
     assert runner.run(task).reward == 1.0
     assert lab.ended == 1
@@ -306,8 +314,11 @@ def logging_worker_of(root: Path, lab: LoggingLab, **settings: object) -> Served
     return ServedWorker(queue, OpenEndpoints(root), worker_id="w", lab=lab, poll_seconds=0.01, **settings)
 
 
-def test_an_evaluation_worker_lets_the_logging_callbacks_of_a_trial_end_before_its_loop_closes(tmp_path: Path) -> None:
-    lab = LoggingLab()
+@pytest.mark.parametrize("installs", [True, False], ids=["lab-installs-the-worker", "lab-leaves-the-worker"])
+def test_an_evaluation_worker_lets_the_logging_callbacks_of_a_trial_end_before_its_loop_closes(
+    tmp_path: Path, installs: bool
+) -> None:
+    lab = LoggingLab(installs=installs)
     worker = logging_worker_of(tmp_path, lab)
     assert worker.run_once()
     assert lab.ended == 1

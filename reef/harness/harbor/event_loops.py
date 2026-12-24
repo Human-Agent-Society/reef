@@ -3,8 +3,8 @@
 Reef runs each rollout with its own event loop, on a thread of an evaluation worker or a training job. Harbor and
 litellm keep one ``asyncio`` object for the whole process: Harbor a build lock for each image, litellm a queue of
 logging callbacks. Neither works for loops that run at the same time on several threads. ``use_rollout_loops`` replaces
-both with objects that every loop can use. ``ReefEvalLab`` calls it before each trial. Code that starts Harbor's trials
-without that lab, on several loops of one process, calls it first. Code that owns the loop of a trial awaits
+both with objects that every loop can use. ``ReefEvalLab``, ``TaskRolloutRunner``'s own loops and the evaluation
+worker call it before each trial. Other code that starts Harbor's trials on several loops of one process calls it first. Code that owns the loop of a trial awaits
 ``flush_logging_callbacks`` before the loop closes, or ends the loop with ``end_rollout_loop``.
 """
 

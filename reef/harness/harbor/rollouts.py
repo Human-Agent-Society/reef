@@ -163,13 +163,15 @@ async def stop_tasks(tasks: Sequence[asyncio.Future[Any]]) -> None:
 
 async def with_logging_flushed(work: Awaitable[ResultT]) -> ResultT:
     """Await ``work``, the trials of a loop, and then their logging callbacks, also when ``work`` raises
-    (``flush_logging_callbacks``). Return what ``work`` returned."""
+    (``flush_logging_callbacks``). Return what ``work`` returned. The loops are made ready first
+    (``use_rollout_loops``), so the wait also covers the callbacks of a lab that does not make them ready itself."""
+    # Imported here for the same reason as in ``ReefEvalLab.run``.
+    from reef.harness.harbor.event_loops import flush_logging_callbacks, use_rollout_loops
+
+    use_rollout_loops()
     try:
         return await work
     finally:
-        # Imported here for the same reason as in ``ReefEvalLab.run``, which has imported it by now.
-        from reef.harness.harbor.event_loops import flush_logging_callbacks
-
         await flush_logging_callbacks()
 
 

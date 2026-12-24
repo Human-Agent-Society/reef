@@ -633,10 +633,12 @@ class EvaluationRolloutWorker(QueueWorker):
         logging callbacks of its model calls end, also when the trial raises. A trial that the worker cancels gets no
         such wait, so its rollout goes back to the queue at once. The begin of a stop (``begin_stop``) and a lost lease
         end the wait, and the result stays: a stopping worker stores its results first, long before
-        ``finish_timeout_s`` ends."""
+        ``finish_timeout_s`` ends. The loops are made ready before the trial (``use_rollout_loops``), so the wait also
+        covers the callbacks of a lab that does not make them ready itself."""
         # litellm takes a second or more to import, so a worker imports it with its first trial.
         from reef.harness.harbor import event_loops
 
+        event_loops.use_rollout_loops()
         is_cancelled = False
         try:
             return await run_while_held(
