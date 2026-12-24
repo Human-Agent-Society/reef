@@ -1237,3 +1237,47 @@ def test_a_custom_authorizer_runs_behind_the_client_token_check() -> None:
             assert calls == []
 
     asyncio.run(run())
+
+
+def test_explicit_bearer_authorizer_admits_a_deployment_token_with_a_scoped_prefix() -> None:
+    """A configured deployment token that starts with a scoped-credential prefix is a service token, on the explicit
+    path as on the default one."""
+
+    prefixed = f"{ROUND_TOKEN_PREFIX}deployment"
+
+    async def inspect_caller(request: web.Request) -> web.Response:
+        caller = authorized_caller(request)
+        assert caller is not None
+        return web.json_response({"principal": caller.principal, "admin": caller.admin})
+
+    async def run() -> None:
+        for authorizer in (None, BearerTokenAuthorizer(prefixed)):
+            app = service_application(tokens=prefixed, authorizer=authorizer)
+            app.router.add_get("/protected", inspect_caller)
+            async with TestClient(TestServer(app)) as client:
+                ok = await client.get("/protected", headers={"Authorization": f"Bearer {prefixed}"})
+                assert ok.status == 200
+                assert await ok.json() == {"principal": "service", "admin": True}
+                forged = await client.get("/protected", headers={"Authorization": f"Bearer {prefixed}x"})
+                assert forged.status == 401
+
+    asyncio.run(run())
+
+
+def test_a_bearer_authorizer_without_tokens_admits_nothing_when_the_deployment_has_tokens() -> None:
+    """An injected ``BearerTokenAuthorizer()`` does not turn authentication off for a deployment with tokens."""
+
+    app = service_application(tokens="svc", authorizer=BearerTokenAuthorizer())
+
+    async def ok(request: web.Request) -> web.Response:
+        del request
+        return web.Response(text="ok")
+
+    app.router.add_get("/protected", ok)
+
+    async def run() -> None:
+        async with TestClient(TestServer(app)) as client:
+            assert (await client.get("/protected")).status == 401
+            assert (await client.get("/protected", headers={"Authorization": "Bearer other"})).status == 401
+
+    asyncio.run(run())

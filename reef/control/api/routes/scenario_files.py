@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 
 from aiohttp import web
 
@@ -23,7 +24,8 @@ def register_scenario_file_routes(app: web.Application, *, request_handling: Req
 
     async def files(request: web.Request) -> web.Response | web.FileResponse:
         """The artifact's file list, with the backend's URL of each file when it signs them; with ``path``, that file;
-        with ``signed=1``, a signed URL of either. ``expires_in`` sets the life of the URLs."""
+        with ``signed=1``, a signed URL of either. ``expires_in`` sets the life of the URLs, except that the backend's
+        URLs of a listing that a download signature opens end when the signature ends."""
         scenario, artifact_id = request.match_info["scenario"], request.match_info["artifact_id"]
         component = request.query.get("component") or None
         path = request.query.get("path", "")
@@ -31,13 +33,18 @@ def register_scenario_file_routes(app: web.Application, *, request_handling: Req
             url, expires_at = signed_download_url(request, download_seconds(request))
             return web.json_response({"url": url, "expires_at": expires_at})
         if not path:
+            if holds_download_signature(request) and not holds_service_token(request):
+                # The signature does not cover ``expires_in``: a backend URL lives no longer than the signed link.
+                url_seconds = max(1, int(request.query["expires"]) - int(time.time()))
+            else:
+                url_seconds = download_seconds(request)
             listing = await asyncio.to_thread(
                 artifact_files,
                 dispatcher,
                 scenario,
                 artifact_id,
                 component,
-                download_seconds(request),
+                url_seconds,
                 sign_urls=holds_service_token(request) or holds_download_signature(request),
             )
             return web.json_response(listing, headers={"Cache-Control": "no-store"})

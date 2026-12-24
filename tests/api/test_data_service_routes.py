@@ -490,8 +490,10 @@ def test_non_admin_custom_caller_gets_artifact_file_metadata_without_backend_url
             assert [(entry["path"], entry["bytes"], entry["url"]) for entry in signed_listing["files"]] == [
                 ("model.txt", 2, "https://store.example/model.txt")
             ]
-            # The signed URL omits expires_in, so the listing uses download_seconds' 3600s default.
-            assert before + 3600 <= signed_listing["files"][0]["url_expires_at"] <= int(time.time()) + 3600
+            # The backend URLs end when the signed link ends, also when the holder appends an unsigned expires_in.
+            assert before + 599 <= signed_listing["files"][0]["url_expires_at"] <= int(time.time()) + 600
+            stretched = await (await client.get(f"{signed_url}&expires_in=86400")).json()
+            assert stretched["files"][0]["url_expires_at"] <= int(time.time()) + 600
 
             for user in ("reader", "download"):
                 reader_response = await client.get(f"{files_route}?expires_in=600", headers={"x-user": user})

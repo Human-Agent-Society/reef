@@ -633,8 +633,9 @@ def scoped_credential_caller(
     configured evaluation tokens. Output: a non-admin ``Caller`` for a valid round token (setting
     ``ROUND_CREDENTIAL``), page key, download signature, evaluation token on a POST of an ``EVALUATION_ROUTES``
     path, or client token that opens the request (``client_token_caller``, setting ``CLIENT_CREDENTIAL``); else
-    None. When the presented header credential starts with ``ROUND_TOKEN_PREFIX`` and does not open the route with
-    ``accepted``, raises ``RequestStatusError`` with status 401 and code ``unauthenticated`` so a custom authorizer
+    None. A header credential whose digest is in ``accepted`` is a service token, never a scoped credential, whatever
+    its prefix. When another presented header credential starts with ``ROUND_TOKEN_PREFIX`` and does not open the
+    route with ``accepted``, raises ``RequestStatusError`` with status 401 and code ``unauthenticated`` so a custom authorizer
     can never bypass round token checks. When the presented header credential starts with ``CLIENT_TOKEN_PREFIX``,
     raises 401 when invalid or expired and 403 with code ``forbidden`` when ``client_refusal`` rejects the request,
     so a custom authorizer can never bypass or widen a client token either.
@@ -649,13 +650,18 @@ def scoped_credential_caller(
         and constant_time_match(token_digest(presented), evaluation_accepted)
     ):
         return Caller(principal="evaluation", admin=False)
-    if presented is not None and presented.startswith(ROUND_TOKEN_PREFIX):
-        if accepted and round_token_opens(request, presented, accepted):
+    if presented is not None and accepted and constant_time_match(token_digest(presented), accepted):
+        # A configured service token is no scoped credential, whatever its prefix: the authorizer judges it.
+        signed = None
+    else:
+        signed = presented
+    if signed is not None and signed.startswith(ROUND_TOKEN_PREFIX):
+        if accepted and round_token_opens(request, signed, accepted):
             round_cred = request[ROUND_CREDENTIAL]
             return Caller(principal=f"round:{round_cred.scenario}:{round_cred.run_id}", admin=False)
         raise RequestStatusError("invalid service token", code="unauthenticated", status=401)
-    if presented is not None and presented.startswith(CLIENT_TOKEN_PREFIX):
-        client_caller = client_token_caller(request, presented, accepted) if accepted else None
+    if signed is not None and signed.startswith(CLIENT_TOKEN_PREFIX):
+        client_caller = client_token_caller(request, signed, accepted) if accepted else None
         if client_caller is None:
             raise RequestStatusError("invalid service token", code="unauthenticated", status=401)
         return client_caller
@@ -707,7 +713,8 @@ class BearerTokenAuthorizer(RequestAuthorizer):
     Values: ``accepted`` is a tuple of SHA-256 digests of the accepted service tokens, in the order of the sorted
     tokens. ``evaluation_accepted`` is a tuple of SHA-256 digests of the accepted evaluation tokens. No plaintext
     token is stored. When ``accepted`` is empty, every request is authorized as
-    ``Caller(principal="service", admin=True)`` and ``evaluation_accepted`` has no effect.
+    ``Caller(principal="service", admin=True)`` and ``evaluation_accepted`` has no effect, except under
+    ``DEPLOYMENT_SCOPED_ROOT``: there the deployment has service tokens, and no raw bearer token opens a request.
 
     Never pass restricted end-user credentials to ``BearerTokenAuthorizer(tokens)``: its ``tokens`` are
     service-token signing roots. Authenticate user credentials in a custom ``RequestAuthorizer`` subclass instead.
@@ -740,10 +747,9 @@ class BearerTokenAuthorizer(RequestAuthorizer):
         ``RequestAuthorizer``; this authorizer checks each scoped credential directly against the request unless
         deployment service tokens are already the sole signing root (``DEPLOYMENT_SCOPED_ROOT``).
         """
-        if not self.accepted:
-            return Caller(principal="service", admin=True)
         if request.get(DEPLOYMENT_SCOPED_ROOT, False):
-            # Deployment tokens are the sole signing root; match only raw bearer tokens here.
+            # Deployment tokens are the sole signing root; match only raw bearer tokens here. The deployment has
+            # tokens, so an authorizer with none admits no request here instead of turning authentication off.
             credential = presented_credential(request)
             if credential is not None:
                 presented = token_digest(credential)
@@ -751,6 +757,8 @@ class BearerTokenAuthorizer(RequestAuthorizer):
                     request[TOKEN_DIGEST] = presented
                     return Caller(principal="service", admin=True)
             raise RequestStatusError("invalid service token", code="unauthenticated", status=401)
+        if not self.accepted:
+            return Caller(principal="service", admin=True)
         caller = request_authorized(request, self.accepted, self.evaluation_accepted)
         if caller is None:
             raise RequestStatusError("invalid service token", code="unauthenticated", status=401)
