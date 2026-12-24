@@ -22,6 +22,7 @@ from reef.core.serving import ServedArtifact
 from reef.core.work.inference import ACTIVE, ScenarioModel
 from reef.inference.api.served_models import ServedModelsCache
 from reef.inference.api.service import InferenceReplica
+from reef.inference.api.startup_status import StartupStatus
 from reef.inference.contracts import InferenceHandler
 from reef.inference.engine_contracts import FixedEngineClients
 from reef.inference.http import HttpInferenceHandler, UpstreamRequestHeaders
@@ -85,11 +86,12 @@ def replica_client(
         ServedArtifact("artifact-1", "http://engine.invalid", "engine-model"),
         control_lease_number=number,
     )
+    cache, engines = ServedModelsCache(coordination.served_models), FixedEngineClients(handler)
     replica = InferenceReplica(
-        ServedModelsCache(coordination.served_models),
-        coordination.serving_requests,
+        cache,
+        StartupStatus(cache, coordination.serving_requests, engines),
         SQLiteScenarioStorage(tmp_path / "records"),
-        FixedEngineClients(handler),
+        engines,
     )
 
     async def chat(request: web.Request) -> web.StreamResponse:
