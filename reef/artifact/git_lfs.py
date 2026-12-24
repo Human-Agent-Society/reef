@@ -8,6 +8,7 @@ import shutil
 import tempfile
 import time
 import uuid
+from collections import OrderedDict
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -40,8 +41,10 @@ from reef.artifact.git_lfs_contents import (
     token_config,
 )
 from reef.artifact.git_lfs_workspace import (
+    COMMIT_SHA,
     HUB_REFS,
     LFS_ATTRIBUTES,
+    MAX_MANIFEST_CACHE,
     REEF_REFS,
     REF_LAYOUTS,
     GitWorkspace,
@@ -103,6 +106,9 @@ class GitLFSRepositoryBackend(RepositoryBackend):
         encoded = self._workspace.encoded_scenario
         self.artifact_ref_prefix = f"{refs.fixed}artifacts/{encoded}/"
         self.ref_name = refs.scenario(encoded)
+        self.verified_clone: tuple[int, int, int] | None = None
+        self.scenario_root: str | None = None
+        self.verified_snapshots: OrderedDict[str, None] = OrderedDict()
         self.contents = GitLFSContents(self._workspace)
         with self._workspace.lock:
             self._workspace.open_repository()
@@ -136,15 +142,72 @@ class GitLFSRepositoryBackend(RepositoryBackend):
 
     def resolve_snapshot(self, revision: str) -> SnapshotRef:
         selector = revision.removeprefix("git+lfs://")
-        resolved_snapshot = self._workspace.ls_remote(self._workspace.refs.snapshot(selector))
-        if resolved_snapshot is None:
+        workspace = self._workspace
+        with workspace.lock:
             try:
-                resolved_snapshot = self._workspace.fetch_version(selector)
+                # A selector is a ref name or object ID, never a fetch option or refspec.
+                if selector.startswith(("-", "+")):
+                    raise ArtifactNotFoundError(f"snapshot does not exist: {revision}")
+                workspace.client.git("check-ref-format", "--allow-onelevel", selector)
+                release = workspace.ls_remote(workspace.refs.snapshot(selector))
+                fetched = workspace.fetch_version(release or selector)
+                commit = workspace.client.git("--no-replace-objects", "rev-parse", "--verify", f"{fetched}^{{commit}}")
             except ArtifactPublicationError as exc:
                 raise ArtifactNotFoundError(f"snapshot does not exist: {revision}") from exc
-        else:
-            resolved_snapshot = self._workspace.fetch_version(resolved_snapshot)
-        return self.local_snapshot(resolved_snapshot)
+            self.require_scenario_snapshot(commit)
+            return self.local_snapshot(commit)
+
+    def require_scenario_snapshot(self, commit: str) -> None:
+        """Authorize a commit before reading its manifest, checkout, or cached files."""
+        missing = f"snapshot does not exist in this scenario: {commit}"
+        if not COMMIT_SHA.fullmatch(commit):
+            raise ArtifactNotFoundError(missing)
+        workspace = self._workspace
+        with workspace.lock:
+            try:
+                info = workspace.clone_dir.stat()
+            except FileNotFoundError:
+                identity = None
+            else:
+                identity = (info.st_dev, info.st_ino, info.st_ctime_ns)
+            if identity != self.verified_clone:
+                self.verified_clone = identity
+                self.scenario_root = None
+                self.verified_snapshots.clear()
+            if commit in self.verified_snapshots:
+                self.verified_snapshots.move_to_end(commit)
+                return
+
+            roots = self.snapshot_roots(commit)
+            if self.scenario_root is None:
+                head = workspace.ls_remote_many((self.ref_name,)).get(self.ref_name)
+                if head is None:
+                    raise ArtifactNotFoundError(missing)
+                root = self.snapshot_roots(head)
+                if not COMMIT_SHA.fullmatch(root):
+                    raise ArtifactNotFoundError(missing)
+                # The root is fixed for the registration, even as the head advances.
+                self.scenario_root = root
+            # Pending and older snapshots share the root even when neither is an ancestor of the current head.
+            if roots != self.scenario_root:
+                raise ArtifactNotFoundError(missing)
+            self.verified_snapshots[commit] = None
+            if len(self.verified_snapshots) > MAX_MANIFEST_CACHE:
+                self.verified_snapshots.popitem(last=False)
+
+    def snapshot_roots(self, commit: str) -> str:
+        workspace = self._workspace
+        git = workspace.client.git
+        command = ("--no-replace-objects", "rev-list", "--max-parents=0", commit, "--")
+        try:
+            roots = git(*command)
+        except ArtifactPublicationError:
+            # The workspace may have been replaced since this process last fetched the commit.
+            workspace.fetch_version(commit)
+            roots = git(*command)
+        if git("rev-parse", "--is-shallow-repository") != "false":
+            raise ArtifactSourceError("cannot verify snapshot history in a shallow repository")
+        return roots
 
     def local_snapshot(self, commit: str) -> SnapshotRef:
         """Read the parent of a full commit ID already fetched into this workspace."""
@@ -332,6 +395,7 @@ class GitLFSRepositoryBackend(RepositoryBackend):
 
     def snapshot_metadata(self, ref: SnapshotRef) -> Mapping[str, object]:
         """The metadata in the snapshot's manifest, read from its commit without its LFS objects."""
+        self.require_scenario_snapshot(ref.revision)
         cached = self.cached_snapshot(ref.revision)
         if cached is not None:
             return cached.storage_metadata
@@ -339,6 +403,7 @@ class GitLFSRepositoryBackend(RepositoryBackend):
             return self.stored_snapshot(self._workspace.ensure_commit(ref.revision)).storage_metadata
 
     def materialize(self, ref: SnapshotRef) -> Artifact:
+        self.require_scenario_snapshot(ref.revision)
         destination = self._workspace.cache_dir / ref.revision
         self._workspace.cache_checkout(destination, ref.revision)
         return Artifact(ref, None, local_path=destination, metadata=materialized_metadata(destination))
@@ -347,6 +412,7 @@ class GitLFSRepositoryBackend(RepositoryBackend):
         """The component ``name`` of the snapshot ``ref`` from a sparse checkout of its directory: the LFS objects
         of the other components are not fetched. A snapshot that is local as a whole, or that holds one component,
         answers from its whole checkout."""
+        self.require_scenario_snapshot(ref.revision)
         snapshot = self.cached_snapshot(ref.revision)
         if snapshot is None:
             with self._workspace.lock:
@@ -374,6 +440,7 @@ class GitLFSRepositoryBackend(RepositoryBackend):
         ``materialize_component``. A snapshot that is local as a whole answers from its whole checkout."""
         if paths is None:
             return self.materialize(ref) if name is None else self.materialize_component(ref, name)
+        self.require_scenario_snapshot(ref.revision)
         snapshot = self.cached_snapshot(ref.revision)
         if snapshot is None:
             with self._workspace.lock:
