@@ -274,7 +274,8 @@ def check_expected_instances(
 ) -> dict[str, dict[str, str]]:
     """Return ``expected_instance_ids`` as a dict if it can be the expected instances of a write of items with
     ``metadata`` (RFC #2953): a value that ``check_set_instances`` takes, in which each set of each kind is a set of
-    at least one of the items (``held_sets``). Raise ``ValueError`` otherwise. Each item's metadata has a ``kind``."""
+    at least one of the items (``held_sets``). Raise ``ValueError`` otherwise. Each item's metadata has a ``kind``,
+    and its set keys pass ``check_set_names``."""
     checked = check_set_instances(expected_instance_ids)
     named = {(found[0], name) for value in metadata if (found := held_sets(value)) is not None for name in found[1]}
     for kind, names in sorted(checked.items()):

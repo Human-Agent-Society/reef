@@ -47,6 +47,12 @@ DATA_SYNC_KIND = "data_sync"
 
 #: The item kinds that an import creates.
 IMPORT_ITEM_KINDS = ("task", "trajectory")
+#: For each item kind of ``IMPORT_ITEM_KINDS``, the kind of its sets and the metadata key that lists the sets of an
+#: item: the benchmarks of a task and the trajectory sets of a trajectory (``reef.storage.data.sets.SET_KEYS``).
+IMPORT_SET_KEYS: Mapping[str, tuple[ExportSetKind, str]] = {
+    "task": ("benchmark", "benchmarks"),
+    "trajectory": ("trajectory_set", "trajectory_sets"),
+}
 #: The keys of an export request that can be missing or null.
 EXPORT_OPTIONAL_KEYS = ("ids", "kind", "scenario")
 
@@ -147,7 +153,8 @@ class DataImportRequest(Message):
       task directory becomes a task item) or ``"trajectory"`` (each line of a JSON Lines file becomes a trajectory
       item).
     - ``set_instances`` (object, optional): the instance ID that the client read for each of some stored sets of
-      the items, by set kind and set name (``check_set_instances``, RFC #2953). Each named set is in ``metadata``.
+      the items, by set kind and set name (``check_set_instances``, RFC #2953). Each named set is of the kind of
+      the sets of the items (``IMPORT_SET_KEYS``), and its name is in the list of sets of ``metadata``.
       Each transaction of the import stores its items only when each named set exists with this instance ID. The
       key is absent when the client sent none.
 
@@ -167,7 +174,15 @@ class DataImportRequest(Message):
         if not isinstance(self.metadata, Mapping) or self.metadata.get("kind") not in IMPORT_ITEM_KINDS:
             raise MessageError(IMPORT_KIND_ERROR)
         if self.set_instances is not None:
-            check_set_instances(self.set_instances)
+            set_kind, key = IMPORT_SET_KEYS[self.kind]
+            names = self.metadata.get(key)
+            for kind, expected in check_set_instances(self.set_instances).items():
+                for name in expected:
+                    if kind != set_kind or not isinstance(names, list) or name not in names:
+                        raise MessageError(
+                            f"set_instances names the {kind} {name!r}, which metadata.{key} does not list",
+                            key="set_instances",
+                        )
 
     @property
     def kind(self) -> str:
@@ -194,8 +209,8 @@ class DataImportRequest(Message):
 
         Raises:
             MessageError: ``body`` is not ``{uri, metadata, set_instances?}`` as the class docstring defines them.
-                The message names the first check that fails: the ``uri``, the keys, ``metadata.kind``, then
-                ``set_instances``.
+                The message names the first check that fails: the ``uri``, the keys, the form of ``set_instances``,
+                ``metadata.kind``, then the sets of ``set_instances`` in ``metadata``.
         """
         uri = transfer_uri(body)
         metadata = body.get("metadata")
@@ -564,6 +579,7 @@ __all__ = [
     "DATA_SYNC_QUEUE",
     "EXPORT_SET_KINDS",
     "IMPORT_ITEM_KINDS",
+    "IMPORT_SET_KEYS",
     "INSTANCE_ID_PATTERN",
     "ITEM_KINDS",
     "MAX_QUERY_LIMIT",

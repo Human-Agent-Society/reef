@@ -19,7 +19,7 @@ from reef.core.tasks.harbor import TASK_NAME_PATTERN
 from reef.core.work.data import check_owner
 from reef.storage.data.item_kinds import TaskFilesReference
 from reef.storage.data.items import NewItem
-from reef.storage.data.metadata import check_scenarios
+from reef.storage.data.metadata import check_scenarios, check_set_names
 from reef.storage.data.sets import check_expected_instances
 
 
@@ -165,9 +165,12 @@ def store_task_items(
     check_owner(owner)
     if not isinstance(metadata, Mapping) or metadata.get("kind", "task") != "task":
         raise ValueError("the metadata of task items is an object whose kind is task")
-    expected = (
-        None if set_instances is None else check_expected_instances(set_instances, [{**metadata, "kind": "task"}])
-    )
+    if set_instances is None:
+        expected = None
+    else:
+        # The sets of the metadata are checked before they are read; the store checks the rest of it.
+        check_set_names({**metadata, "kind": "task"})
+        expected = check_expected_instances(set_instances, [{**metadata, "kind": "task"}])
     scenarios = check_scenarios(metadata.get("scenarios", {}), "task")
     new_uses = {scenario: [new_use("task", split) for _ in tasks] for scenario, split in scenarios.items()}
     check_uses(data, owner, new_uses)

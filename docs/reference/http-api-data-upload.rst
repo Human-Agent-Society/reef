@@ -24,7 +24,7 @@ reach the second set. To prevent this, send the ``instance_id`` of each `stored 
 - Each named set is in the ``benchmarks`` or ``trajectory_sets`` metadata of an item of the write. Records and
   artifacts are in no set.
 - Reef stores the items only while each named set exists with its ``instance_id``. Otherwise the write answers 412
-  ``precondition_failed`` with ``retryable`` false, and stores nothing. Read the set again before you send another
+  ``precondition_failed`` with ``retryable`` false, and stores no item. Read the set again before you send another
   write.
 - Without ``set_instances``, Reef checks nothing.
 
@@ -94,7 +94,7 @@ Query parameter:
    409
        An ID exists with other content. Nothing is stored.
    412
-       A set of ``set_instances`` is absent or has another ``instance_id`` (``precondition_failed``). Nothing is
+       A set of ``set_instances`` is absent or has another ``instance_id`` (``precondition_failed``). No item is
        stored.
    413
        A body over 10 MiB.
@@ -211,7 +211,7 @@ limits:
    409
        A task exists with other files. Nothing is stored. Replace them with `Replace a task's files`_.
    412
-       A benchmark of ``set_instances`` is absent or has another ``instance_id`` (``precondition_failed``). Nothing is
+       A benchmark of ``set_instances`` is absent or has another ``instance_id`` (``precondition_failed``). No item is
        stored.
    413
        A body over its limit.

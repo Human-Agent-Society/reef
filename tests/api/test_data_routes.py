@@ -1232,12 +1232,13 @@ def test_an_item_write_and_a_hold_answer_412_for_a_set_instance_that_is_not_curr
         lite = (await (await client.post(f"{base}/sets/benchmark", headers=AUTH, json={"name": "lite"})).json())[
             "instance_id"
         ]
-        for instance_id, status in (("other", 412), (lite, 201)):
+        # A malformed list of benchmarks is refused as without set_instances.
+        for benchmarks, instance_id, status in ((None, lite, 400), (["lite"], "other", 412), (["lite"], lite, 201)):
             uploaded = await client.post(
                 f"{base}/tasks",
                 headers={**AUTH, "Content-Type": "application/gzip"},
                 params={
-                    "metadata": json.dumps({"kind": "task", "benchmarks": ["lite"]}),
+                    "metadata": json.dumps({"kind": "task", "benchmarks": benchmarks}),
                     "set_instances": json.dumps({"benchmark": {"lite": instance_id}}),
                 },
                 data=buffer.getvalue(),

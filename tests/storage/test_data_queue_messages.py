@@ -14,6 +14,7 @@ from reef.core.work.data import (
     DATA_SYNC_CONTRACT,
     DATA_SYNC_KIND,
     EXPORT_SET_KINDS,
+    IMPORT_SET_KEYS,
     ITEM_KINDS,
     MAX_QUERY_LIMIT,
     DataExportRequest,
@@ -25,6 +26,7 @@ from reef.core.work.data import (
 )
 from reef.core.work.queue import WorkItem
 from reef.protocol.base import MessageError
+from reef.storage.data.sets import HOLD_ITEM_KINDS, SET_KEYS
 
 URI = "s3://bucket/prefix"
 
@@ -46,7 +48,30 @@ IMPORT_BODIES: list[tuple[dict[str, Any], str | None]] = [
     ({"uri": URI, "metadata": ["task"]}, IMPORT_ERROR),
     ({"uri": URI, "metadata": {"kind": "record"}}, IMPORT_KIND_ERROR),
     ({"uri": URI, "metadata": {}}, IMPORT_KIND_ERROR),
-    ({"uri": URI, "metadata": {"kind": "task"}, "set_instances": {"benchmark": {"math": "a1_b-2"}}}, None),
+    (
+        {
+            "uri": URI,
+            "metadata": {"kind": "task", "benchmarks": ["math"]},
+            "set_instances": {"benchmark": {"math": "a1"}},
+        },
+        None,
+    ),
+    (
+        {"uri": URI, "metadata": {"kind": "task"}, "set_instances": {"benchmark": {"math": "a1"}}},
+        "set_instances names the benchmark 'math', which metadata.benchmarks does not list",
+    ),
+    (
+        {"uri": URI, "metadata": {"kind": "task", "benchmarks": None}, "set_instances": {"benchmark": {"math": "a1"}}},
+        "set_instances names the benchmark 'math', which metadata.benchmarks does not list",
+    ),
+    (
+        {
+            "uri": URI,
+            "metadata": {"kind": "trajectory", "trajectory_sets": ["math"]},
+            "set_instances": {"benchmark": {"math": "a1"}},
+        },
+        "set_instances names the benchmark 'math', which metadata.trajectory_sets does not list",
+    ),
     (
         {"uri": URI, "metadata": {"kind": "task"}, "set_instances": {}},
         "set_instances is an object that names at least one set kind",
@@ -127,6 +152,13 @@ def test_a_stored_transfer_payload_without_an_owner_or_with_another_key_is_refus
         DataExportRequest("acme", URI, scenario="math", null_keys=("scenario",))
     with pytest.raises(MessageError, match="null_keys are sorted keys"):
         DataExportRequest("acme", URI, null_keys=("owner",))
+
+
+@pytest.mark.unit
+def test_the_sets_of_an_import_are_the_sets_of_its_items() -> None:
+    assert {kind: IMPORT_SET_KEYS[item_kind] for kind, item_kind in HOLD_ITEM_KINDS.items()} == {
+        kind: (kind, key) for kind, key in SET_KEYS.items()
+    }
 
 
 @pytest.mark.unit

@@ -93,7 +93,7 @@ class DataStore(ABC):
       ``TaskFilesReference`` that the partition does not hold is a ``TaskFilesNotFoundError``.
       It returns the stored items in the order given, without their content; ``inserted`` marks those that this
       call stored. ``create(owner, items, expected_instance_ids=...)`` stores the items only while each named
-      stored set has the expected ``instance_id``; else it raises ``SetRevisionConflictError`` and stores nothing.
+      stored set has the expected ``instance_id``; else it raises ``SetRevisionConflictError`` and stores no item.
     * ``read(owner, item_id)`` returns the item, or None: the item of ``read_many`` with this one ID.
     * ``query(owner, item_filter, after, limit, content, before)`` returns the items of ``owner`` in ``item_filter``
       (``ItemFilter``) with ``sequence > after``, in sequence order, at most ``limit``. With ``before``, a positive
@@ -207,7 +207,7 @@ class DataStore(ABC):
         of the items, by set kind and set name (RFC #2953). ``check_expected_instances`` checks its form, and that
         each named set is a set of an item; else ``ValueError``. The store checks each named set in the transaction
         that writes the items, under the lock of the owner's holds: a set that is absent or has another
-        ``instance_id`` is a ``SetRevisionConflictError``, and nothing is stored. None checks nothing. Control
+        ``instance_id`` is a ``SetRevisionConflictError``, and no item is stored. None checks nothing. Control
         passes the keyword only when the caller sent a value, so a store whose ``create`` lacks it serves the other
         calls.
         """

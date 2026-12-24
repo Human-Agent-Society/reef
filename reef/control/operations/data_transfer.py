@@ -59,7 +59,6 @@ from reef.core.work.queue import WorkItem
 from reef.protocol.base import JsonValue
 from reef.storage.data.items import ItemNotFoundError, StoredItem
 from reef.storage.data.queries import ItemFilter
-from reef.storage.data.sets import check_expected_instances
 
 #: The files of trajectories that an import reads at the root of its URI: JSON Lines, and gzip JSON Lines.
 TRAJECTORY_FILE_SUFFIXES = (".jsonl", ".jsonl.gz")
@@ -71,19 +70,17 @@ MAX_IMPORT_BATCH_CHARACTERS = 32 * 1024 * 1024
 def start_transfer(data: DataAccess, owner: str, segment: str, body: Mapping[str, JsonValue]) -> dict[str, JsonValue]:
     """Check the request ``body`` of an import or an export of ``owner`` and queue it; return its status.
 
-    An import body is ``{uri, metadata, set_instances?}`` (``DataImportRequest``); each set of ``set_instances`` is
-    a set of ``metadata`` (``check_expected_instances``). An export body is ``{uri}`` with ``ids``, ``set``, or the
-    query fields ``kind`` and ``scenario`` (``DataExportRequest``). Raise ``ValueError`` for another owner name or
-    body.
+    An import body is ``{uri, metadata, set_instances?}`` (``DataImportRequest``); an export body is ``{uri}`` with
+    ``ids``, ``set``, or the query fields ``kind`` and ``scenario`` (``DataExportRequest``). Raise ``ValueError`` for
+    another owner name or body.
     """
     check_owner(owner)
     kind = TRANSFER_KINDS[segment]
     item_id = f"{kind}:{uuid.uuid4().hex}"
     if kind == DATA_IMPORT_KIND:
-        request = DataImportRequest.of_body(owner, body)
-        if request.set_instances is not None:
-            check_expected_instances(request.set_instances, [request.metadata])
-        work = DATA_IMPORT_KIND_CONTRACT.new_work(DATA_QUEUE, item_id, owner, kind, request)
+        work = DATA_IMPORT_KIND_CONTRACT.new_work(
+            DATA_QUEUE, item_id, owner, kind, DataImportRequest.of_body(owner, body)
+        )
     else:
         work = DATA_EXPORT_KIND_CONTRACT.new_work(
             DATA_QUEUE, item_id, owner, kind, DataExportRequest.of_body(owner, body)
