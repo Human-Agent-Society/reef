@@ -591,7 +591,8 @@ class Server(ServeState, ArtifactUpdateListener):
         """
         try:
             host, directory = self.build_host(tree)
-        except (RenderError, LoadError, GraphError) as exc:
+        except (RenderError, LoadError, GraphError, OSError) as exc:
+            # OSError: the rendered files could not be written, for example on a full disk.
             self._log.write("harness/mount-failed", {"artifact_id": artifact_id, "source": source, "error": str(exc)})
             return {"error": str(exc)}
         self.activate_host(
@@ -802,10 +803,15 @@ class Server(ServeState, ArtifactUpdateListener):
                     for capture in self._proxy.drain()
                     if capture.get("receipt") and "trial" not in capture["tags"]
                 ]
-        finally:
+        except BaseException:
             # Also after a refused turn: a mount that a preparation put back while this turn held the lock waits for
-            # this drain.
-            self._drain_if_idle()
+            # this drain. A failure of the drain is logged, so the turn's own error goes to the caller.
+            try:
+                self._drain_if_idle()
+            except Exception as exc:
+                self._log.write("harness/mount-failed", {"source": "release", "error": f"{type(exc).__name__}: {exc}"})
+            raise
+        self._drain_if_idle()
         return result
 
     def _begin_turn(self, conversation: _Conversation, prompt: str, workdir: Path, session: ServeSession) -> Run:

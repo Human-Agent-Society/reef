@@ -887,7 +887,9 @@ def test_out_of_order_release_is_discarded_and_stop_waits_for_prepare(tmp_path: 
         assert entered_stop.wait(timeout=5.0)
         stopper = threading.Thread(target=server.stop)
         stopper.start()
-        stopper.join(timeout=0.1)
+        # stop() shuts the socket server down first; after that, only the preparation wait keeps it from returning.
+        wait_until(lambda: server._socket_server is None)
+        stopper.join(timeout=0.5)
         assert stopper.is_alive()
         release_stop.set()
         thread_stop.join(timeout=5.0)
@@ -1024,6 +1026,27 @@ def test_a_mount_queued_during_a_refused_turn_lands(tmp_path: Path, reef: FakeRe
             server.turn("one", "abc123", dest)
         assert queued[0].wait(1.0) == {"mounted": True, "artifact_id": "r2", "error": None}
         assert server.artifact_id == "r2"
+
+        def failing_drain() -> None:
+            raise RuntimeError("drain failed")
+
+        # A failure of the drain after a refused turn leaves the refusal as the error of the turn.
+        server._drain_if_idle = failing_drain  # type: ignore[method-assign]
+        with pytest.raises(ServeError, match="predates this process"):
+            server.turn("two", "abc123", dest)
+
+
+def test_a_mount_that_cannot_write_its_files_fails_and_keeps_the_tree(tmp_path: Path, reef: FakeReef) -> None:
+    reef.publish("r1", {**RULES, **tool_files("shout")})
+    reef.publish("r2", {**RULES, **tool_files("shout")})
+    with running(pulled_tree(tmp_path, reef, "r1"), follow="pinned") as server:
+
+        def full_disk(tree: Any) -> Any:
+            raise OSError("No space left on device")
+
+        server.build_host = full_disk  # type: ignore[method-assign]
+        assert server.mount("r2") == {"mounted": False, "artifact_id": "r2", "error": "No space left on device"}
+        assert server.artifact_id == "r1"
 
 
 def test_stop_settles_queued_mount_and_rejects_post_stop_enqueue(tmp_path: Path, reef: FakeReef) -> None:
