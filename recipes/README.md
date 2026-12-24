@@ -138,14 +138,14 @@ algorithm: its script makes the new harness.
 ## Start from a small example
 
 - [`minimal/`](minimal/) is the smallest complete weight recipe. Copy it to write a recipe.
-- [`basic/`](basic/) is the smallest complete loop, with no recipe: one Harbor task (`harbor/`), a harness that
-  calls the model through Reef and reports the verifier's reward (`harness/`), `run.py` and `run.sh`. No recipe
-  runs on its scenario, so Reef records the traffic and trains nothing. It has two deployment files:
-  - `external-provider.yaml`: no GPU and no local model. Reef proxies to an HTTP provider.
-  - `local-sglang.yaml`: a local SGLang engine, and no training.
+- [`basic/`](basic/) is the simplest recipe, with the smallest example. The recipe reads the reports and trains nothing.
+  The example has one Harbor task (`harbor/`), a harness that calls the model through Reef and reports the verifier's
+  reward (`harness/`), `run.py` and `run.sh`. It has two deployment files:
+  - `serve.yaml`: no GPU and no local model. Reef proxies to an HTTP provider.
+  - `serve-sglang.yaml`: a local SGLang engine, and no training.
 
 Copy a deployment file and adapt it. A flag overrides one key of the file, for example
-`reef serve -c recipes/basic/external-provider.yaml --reef.port 9000`
+`reef serve -c recipes/basic/examples/arithmetic/serve.yaml --reef.port 9000`
 ([The deployment file](../docs/reference/configuration.rst)).
 
 [`tests/recipes/sao/test_sao_configs.py`](../tests/recipes/sao/test_sao_configs.py) resolves every deployment file of

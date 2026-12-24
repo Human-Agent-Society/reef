@@ -77,7 +77,9 @@ Reef refuses a key that this page does not list, and a file that the manifest na
    * - ``target``
      - String
      - ``weights``
-     - The component that the recipe trains: ``weights``, ``harness``, or another one of the deployment
+     - The component that the recipe trains: ``weights``, ``harness``, or another one of the deployment. ``none`` for a
+       recipe that only reads, such as `basic <../../../recipes/basic/README.md>`__: it runs on every deployment, and its
+       ``permissions`` name no action and no objective
    * - ``environment.cpus``, ``environment.memory_mb``, ``environment.storage_mb``
      - Numbers
      - The sandbox provider's

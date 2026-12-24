@@ -7,8 +7,7 @@ One rollout:
              receipt)
     verify — Harbor's isolated verifier scores the attempt
     learn  — the agent reports the verifier score against the receipt;
-             Reef records it (the scenario mounts no recipe, so nothing
-             trains)
+             Reef records it, and the recipe that run.sh starts reads it
 
 ``Lab.run`` is reef-eval's one primitive: task in, trusted scored row out.
 """
@@ -18,7 +17,7 @@ from pathlib import Path
 
 from reef_eval import Lab
 
-MODEL = "gpt-4o"  # the scenario's model: the provider's, or the model that local-sglang.yaml's engine starts with
+MODEL = "gpt-4o"  # the scenario's model: the provider's, or the model that serve-sglang.yaml's engine starts with
 
 HERE = Path(__file__).resolve().parent
 

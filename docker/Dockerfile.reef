@@ -17,7 +17,7 @@
 #   tests          pytest tests/api -q
 #
 # Build:   docker build -f docker/Dockerfile.reef -t reef .
-# Deploy:  reef serve -c recipes/basic/local-sglang.yaml
+# Deploy:  reef serve -c recipes/basic/examples/arithmetic/serve-sglang.yaml
 #          (sglang + reef; see docker/README.md for other demos)
 #
 # NOTE: Qwen3.5 hybrid (linear-attention) models produced garbage at tp>1 on
@@ -219,5 +219,5 @@ FROM reef-common AS reef
 
 CMD ["bash", "-c", "echo 'reef image. Commands:' && \
   echo '  sglang: python -m sglang.launch_server --model-path <MODEL> --tp 1 --port 30000' && \
-  echo '  reef:   reef serve -c recipes/basic/<stack>.yaml' && \
+  echo '  reef:   reef serve -c recipes/basic/examples/arithmetic/serve-sglang.yaml' && \
   echo 'or a method stack from recipes/<method>/examples/'"]

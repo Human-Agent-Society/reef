@@ -12,6 +12,7 @@ back to Reef (``harness.report``), closing the loop without a runner-side step.
 import asyncio
 import atexit
 import json
+import os
 import shlex
 import threading
 import time
@@ -24,9 +25,8 @@ from reef_client import ReefClient
 
 from .report import post_report
 
-#: The Reef ``run.sh`` starts from ``external-provider.yaml``.
+#: The Reef ``run.sh`` starts from ``serve.yaml``.
 SERVICE_URL = "http://127.0.0.1:8900"
-TOKEN = "reef-local"
 #: This workload's isolated lane.
 SCENARIO = "basic-arithmetic"
 #: Where the basic task's instruction says to put the answer
@@ -41,7 +41,7 @@ class HarborAgent(BaseAgent):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self._client = ReefClient(SERVICE_URL, token=TOKEN, timeout_s=300)
+        self._client = ReefClient(SERVICE_URL, token=os.environ["REEF_TOKEN"], timeout_s=300)
         # Harbor runs the verifier after run() returns, so the reward arrives
         # in the trial's result.json. Watch from construction: a run() that
         # fails before recording a receipt still gets its reward reported.

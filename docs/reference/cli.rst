@@ -147,13 +147,13 @@ files go to ``reef.run-dir`` (default ``.reef/run``).
 
    export REEF_TOKEN="$(openssl rand -hex 16)"
    export REEF_UPSTREAM_API_KEY=sk-...
-   reef serve -c recipes/basic/external-provider.yaml
+   reef serve -c recipes/basic/examples/arithmetic/serve.yaml
 
 Output (shortened):
 
 .. code:: text
 
-   [reef] config: /home/me/reef/recipes/basic/external-provider.yaml
+   [reef] config: /home/me/reef/recipes/basic/examples/arithmetic/serve.yaml
    [reef] resolved settings:
    [reef]   reef.host = 0.0.0.0  (file)
    [reef]   reef.port = 8900  (file)
@@ -252,7 +252,7 @@ The command does three steps:
    * - ``source``
      - The SHA-256 digest of the uploaded directory.
    * - ``target``
-     - What the recipe changes: ``weights`` or ``harness``.
+     - What the recipe changes: ``weights``, ``harness`` or ``none``.
    * - ``config``
      - The ``config`` of ``recipe.yml`` with the keys of ``--config``.
    * - ``state``

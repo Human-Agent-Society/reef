@@ -307,7 +307,7 @@ The task types:
 - **Offline tasks with a known answer**: independent tasks from a fixed set, each with a reference answer.
 - **Online learning from usage**: sessions with a user, where the interaction itself is the signal.
 
-[`recipes/basic/`](recipes/basic/) is the record-only starting stack, outside the catalog. Each results page gives
+[`recipes/basic/`](recipes/basic/) is the simplest recipe: it reads reports and trains nothing. Each results page gives
 its task, evaluation setup, measurements and limits.
 
 ## 📐 Architecture

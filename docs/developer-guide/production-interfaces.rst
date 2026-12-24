@@ -264,7 +264,7 @@ Reef answers 200 with ``{agent_record_id, scenario, request_type}``.
 
 **Setting.** The client sets its base URL to Reef's address, and its API key to a token of the deployment. The
 deployment file, ``serve.yaml``, sets the address and the tokens
-(`external-provider.yaml <../../recipes/basic/external-provider.yaml>`__):
+(`serve.yaml <../../recipes/basic/examples/arithmetic/serve.yaml>`__):
 
 .. code:: yaml
 
@@ -473,7 +473,7 @@ route, such as ``/v1/chat/completions``. ``payload`` is the request body, and th
      - The client gets that HTTP status
 
 **Setting.** The ``inference`` section of the deployment file, ``serve.yaml``, selects the runtime
-(`local-sglang.yaml <../../recipes/basic/local-sglang.yaml>`__):
+(`serve-sglang.yaml <../../recipes/basic/examples/arithmetic/serve-sglang.yaml>`__):
 
 .. code:: yaml
 

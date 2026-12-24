@@ -513,12 +513,12 @@ def test_cookbook_training_configs_are_discovered() -> None:
 def test_user_facing_example_deployments_are_discovered() -> None:
     paths = {_config_id(path) for path in EXAMPLE_DEPLOYMENTS}
     assert paths == {
-        "recipes/basic/external-provider.yaml",
+        "recipes/basic/examples/arithmetic/serve.yaml",
         "recipes/beta/autoenvscaling/examples/tmax_seeds/serve-tinker.yaml",
         "recipes/beta/autoenvscaling/examples/tmax_seeds/serve.yaml",
         "recipes/beta/continual_envs/examples/terminalworld/serve.yaml",
         "recipes/beta/spade/examples/tinker/serve.yaml",
-        "recipes/basic/local-sglang.yaml",
+        "recipes/basic/examples/arithmetic/serve-sglang.yaml",
         "recipes/minimal/examples/slime/serve.yaml",
         "recipes/minimal/examples/tinker/serve.yaml",
         "recipes/openclawrl/examples/openclawrl/serve.yaml",

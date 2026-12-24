@@ -6,7 +6,7 @@
 # ID (e.g. Qwen/Qwen2.5-7B-Instruct), which Reef downloads. The engine serves
 # one model: a scenario of another model fails to start.
 #
-# Start Reef with `reef serve -c recipes/basic/local-sglang.yaml`;
+# Start Reef with `reef serve -c recipes/basic/examples/arithmetic/serve-sglang.yaml`;
 # ${REEF_TOKEN} comes from the environment. Then create a scenario with its model:
 #   export REEF_TOKEN=$(openssl rand -hex 16)
 #   curl http://127.0.0.1:8900/reef/scenarios -H "Authorization: Bearer $REEF_TOKEN" \
@@ -16,6 +16,14 @@ reef:
   host: 0.0.0.0
   port: 8900
   tokens: ["${REEF_TOKEN}"]
+  # Reef keeps each uploaded recipe directory here (reef recipe run uploads it).
+  recipe-sources:
+    module: reef.plugins.recipe_host:DirectorySources
+    config:
+      path: .reef/recipe-sources
+  # Each round of the recipe runs in a Docker container on this host and reaches Reef here. On Linux without Docker
+  # Desktop: http://172.17.0.1:8900, the usual address of the host on Docker's bridge.
+  recipe-api-url: http://host.docker.internal:8900
 inference:
   backend: sglang
   tensor-parallel-size: 1
