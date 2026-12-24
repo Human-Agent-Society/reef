@@ -109,8 +109,9 @@ class ArtifactOperations:
         The artifact receives an independent ID, also when its bytes match an existing artifact, unless the files are
         those of the artifact item ``item`` with an artifact ID (RFC #1218). The artifact keeps that ID then, and when
         ``component`` lists the ID already, this call returns the listed artifact and reads nothing. ``item_owner`` is
-        the owner that the caller read the item from, given exactly with ``item``. ``publish_import`` refuses the item
-        when the scenario's owner is not ``item_owner`` at the commit.
+        the owner that the caller read the item from, given exactly with ``item``. When the scenario's owner is not
+        ``item_owner``, under the scenario's lock before a listed artifact is returned or at the commit
+        (``publish_import``), the call raises ``ResourceConflictError``.
 
         Raise ``ValueError`` for an unknown component, a component that takes no import, or files that the layout or
         the admission check refuses; ``ArtifactSourceError`` when the copy fails; and the errors of
@@ -121,6 +122,8 @@ class ArtifactOperations:
         with self.registry.lock_for(scenario):
             changes = self.registry.require(scenario).artifact_changes
             listed = changes.listed_import(component, item)
+            if listed is not None:
+                self.check_item_owner(scenario, item_owner)
         if listed is not None:
             self.work.request_artifact_copy(scenario, artifact_ids=(listed.artifact_id,))
             return listed
@@ -166,12 +169,7 @@ class ArtifactOperations:
             try:
                 with self.registry.lock_for(scenario):
                     current = self.registry.require(scenario)
-                    # An owner changes under this lock (``DispatcherSettings.set_scenario_owner``).
-                    owner = None if item_owner is None else self.registry.storage.read_settings(scenario).owner
-                    if item_owner is not None and (owner or scenario) != item_owner:
-                        raise ResourceConflictError(
-                            f"scenario {scenario!r} changed its owner from {item_owner!r} during the import"
-                        )
+                    self.check_item_owner(scenario, item_owner)
                     published = current.artifact_changes.commit_import(
                         stored, component, source=source, parent_artifact_id=parent_artifact_id
                     )
@@ -184,6 +182,18 @@ class ArtifactOperations:
             raise
         self.work.request_artifact_copy(scenario, artifact_ids=(published.artifact_id,))
         return published
+
+    def check_item_owner(self, scenario: str, item_owner: str | None) -> None:
+        """Raise ``ResourceConflictError`` when ``item_owner``, the owner that an import read its item from, is not
+        the owner of ``scenario``; None, for an import of no item, passes. The caller holds the scenario's lock, under
+        which an owner changes (``DispatcherSettings.set_scenario_owner``)."""
+        if item_owner is None:
+            return
+        owner = self.registry.storage.read_settings(scenario).owner or scenario
+        if owner != item_owner:
+            raise ResourceConflictError(
+                f"scenario {scenario!r} changed its owner from {item_owner!r} during the import"
+            )
 
     def discard_deleted_content(self, scenario: str) -> bool:
         """Return whether ``scenario`` is known to be deleted, and discard every stored content of a deleted one. A

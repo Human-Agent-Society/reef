@@ -431,7 +431,10 @@ def test_an_import_whose_store_fails_raises_that_error_also_when_a_delete_cannot
 
 
 @pytest.mark.unit
-def test_an_import_whose_store_fails_after_it_made_the_content_leaves_no_content(tmp_path, monkeypatch) -> None:
+@pytest.mark.parametrize("error", [ArtifactPublicationError, OSError])
+def test_an_import_whose_store_fails_after_it_made_the_content_leaves_no_content(
+    tmp_path, monkeypatch, error: type[Exception]
+) -> None:
     value, _, _ = dispatcher(tmp_path)
     scenario = value.lifecycle.registry.get_or_create("math")
     files = weights(tmp_path / "files")
@@ -439,11 +442,11 @@ def test_an_import_whose_store_fails_after_it_made_the_content_leaves_no_content
 
     def _answer_lost(contents: InMemoryContents, name: str, directory: Path) -> None:
         store_files(contents, name, directory)
-        raise ArtifactPublicationError("the answer of the push was lost")
+        raise error("the answer of the push was lost")
 
     monkeypatch.setattr(InMemoryContents, "store", _answer_lost)
     try:
-        with pytest.raises(ArtifactPublicationError, match="answer of the push was lost"):
+        with pytest.raises(error, match="answer of the push was lost"):
             value.artifacts.import_artifact(
                 "math", opened(files), None, source=source(files), directory=store(tmp_path)
             )
@@ -552,6 +555,18 @@ def test_an_import_of_an_item_that_was_read_before_an_owner_change_stores_nothin
             )
         assert [row["operation"] for row in value.artifacts.list_artifacts("math")] == ["creation"]
         assert scenario.repository.backend.contents.by_name == {}
+        # The component lists the ID of the item, so the import reads no file, and still stops.
+        listed = value.artifacts.list_artifacts("math")[0]["artifact_id"]
+        with pytest.raises(ResourceConflictError, match="changed its owner"):
+            value.artifacts.import_artifact(
+                "math",
+                opened(files),
+                None,
+                source=source(files),
+                directory=store(tmp_path),
+                item=ItemIdentity("item-1", listed),
+                item_owner="math",
+            )
         with pytest.raises(ValueError, match="names the owner of the item"):
             value.artifacts.import_artifact(
                 "math",

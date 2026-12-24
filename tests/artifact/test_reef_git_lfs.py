@@ -22,6 +22,7 @@ import pytest
 from tests.support.git_lfs import GitLFSServer
 from tests.support.polling import became_true
 
+from reef.artifact import git_lfs_workspace
 from reef.artifact.artifact import (
     Artifact,
     ArtifactConflictError,
@@ -2413,6 +2414,56 @@ def test_an_executable_lfs_file_stays_executable_on_every_host(tmp_path: Path, g
 
 
 @pytest.mark.integration
+def test_two_checkouts_that_link_one_lfs_object_at_the_same_time_keep_their_modes(
+    tmp_path: Path, git_lfs_server: GitLFSServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The server configures Git LFS; the repository is local.
+    backend = GitLFSRepositoryBackend(
+        "agent", tmp_path / "artifacts.git", work_dir=tmp_path / "work", cache_dir=tmp_path / "cache"
+    )
+    # "copy.bin" is an LFS object with the bytes of "tool.bin", and has no execute permission.
+    root = root_tree(tmp_path / "root", {"tool.bin": "#!/bin/sh\n", "copy.bin": "#!/bin/sh\n"})
+    assert root.local_path is not None
+    (root.local_path / "tool.bin").chmod(0o755)
+    commit = backend.register(root, metadata={}).revision
+    for directory in (root.local_path, tmp_path / "cache"):
+        shutil.rmtree(directory)
+    workspace = backend._workspace
+    [stored] = [path for path in workspace.lfs_objects.glob("??/??/*") if path.is_file()]
+    assert stored.stat().st_nlink == 1
+    executable_linking, plain_linking, plain_linked = Event(), Event(), Event()
+    link, object_path = os.link, git_lfs_workspace.lfs_object_path
+
+    def paused_object_path(objects: Path, object_id: str) -> Path:
+        if executable_linking.is_set():
+            plain_linking.set()
+        return object_path(objects, object_id)
+
+    def paused_link(source: Path, destination: Path) -> None:
+        # The executable's checkout waits after its mode change, until the other checkout started to link the object.
+        if not executable_linking.is_set():
+            executable_linking.set()
+            assert plain_linking.wait(30)
+            # Without a lock, the other checkout changes the mode and links now.
+            plain_linked.wait(0.5)
+            link(source, destination)
+            return
+        link(source, destination)
+        plain_linked.set()
+
+    monkeypatch.setattr(git_lfs_workspace, "lfs_object_path", paused_object_path)
+    monkeypatch.setattr(git_lfs_workspace.os, "link", paused_link)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        executable = pool.submit(workspace.check_out, tmp_path / "executable" / "tree", commit, ("tool.bin",))
+        assert executable_linking.wait(30)
+        plain = pool.submit(workspace.check_out, tmp_path / "plain" / "tree", commit, ("copy.bin",))
+        executable.result(timeout=30)
+        plain.result(timeout=30)
+    assert stat.S_IMODE((tmp_path / "executable" / "tree" / "tool.bin").stat().st_mode) == 0o555
+    assert stat.S_IMODE((tmp_path / "plain" / "tree" / "copy.bin").stat().st_mode) == 0o444
+
+
+@pytest.mark.integration
 def test_a_reader_with_a_full_disk_gets_an_artifact_error_and_no_part_of_the_snapshot(
     tmp_path: Path, git_lfs_server: GitLFSServer, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2424,12 +2475,17 @@ def test_a_reader_with_a_full_disk_gets_an_artifact_error_and_no_part_of_the_sna
     )
     snapshot = writer.register(root_tree(tmp_path / "root", {"model.bin": "weights"}), metadata={})
 
-    def _no_space(source: str, destination: str) -> None:
+    def _other_device(source: Path, destination: Path) -> None:
+        raise OSError(errno.EXDEV, "Invalid cross-device link")
+
+    def _no_space(source: Path, destination: Path) -> None:
         Path(destination).write_text("we")
         raise OSError(errno.ENOSPC, "No space left on device")
 
     with monkeypatch.context() as full:
-        full.setattr("reef.artifact.git_lfs_workspace.link_or_copy", _no_space)
+        # The object is on another file system, so the reader copies it.
+        full.setattr("reef.artifact.git_lfs_workspace.os.link", _other_device)
+        full.setattr("reef.artifact.git_lfs_workspace.shutil.copyfile", _no_space)
         with pytest.raises(ArtifactMaterializationError, match="No space left"):
             reader.materialize(snapshot)
     assert not any((tmp_path / "reader-cache").iterdir())

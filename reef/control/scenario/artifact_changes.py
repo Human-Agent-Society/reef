@@ -280,7 +280,7 @@ class ArtifactChanges:
         stored = Artifact(imported.ref, None, metadata=imported.storage_metadata, content=name)
         try:
             self.commits.repository.backend.contents.store(name, imported.local_path)
-        except ArtifactError:
+        except (ArtifactError, OSError):
             self.discard_import(stored)
             raise
         return stored

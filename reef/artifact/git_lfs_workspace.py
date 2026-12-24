@@ -22,7 +22,7 @@ import uuid
 from collections import OrderedDict, deque
 from collections.abc import Collection, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from threading import Lock, RLock
@@ -68,9 +68,13 @@ OBJECTS_LOCK_FILE = "reef-objects.lock"
 UNFINISHED_OBJECTS_DIRECTORY = ".tmp"
 #: The write log of a local repository: each write that makes a ref reference LFS objects adds one byte.
 OBJECTS_WRITES_FILE = "reef-objects.writes"
+#: The lock file of a local repository that its checkouts hold while they link LFS objects (``ObjectLinking``).
+LINKS_LOCK_FILE = "reef-links.lock"
 # Backend instances in one process can share a working directory.
 WORKSPACE_LOCKS: dict[Path, RLock] = {}
 FETCH_LOCKS: dict[Path, Lock] = {}
+#: The lock of each directory of LFS objects, which the checkouts of this process hold while they link its objects.
+LINK_LOCKS: dict[Path, Lock] = {}
 #: The LFS object IDs of the last ``KEPT_UPLOADS`` uploads to a remote repository from each work directory, oldest first.
 WORKSPACE_UPLOADS: dict[Path, deque[frozenset[str]]] = {}
 WORKSPACE_LOCKS_LOCK = Lock()
@@ -235,6 +239,38 @@ class LocalLFSObjects:
 
 
 @dataclass(frozen=True)
+class ObjectLinking:
+    """The lock that a checkout holds while it changes the mode of an LFS object and links it (``link_lfs_object``).
+
+    Values: ``thread_lock`` is the one lock of the directory of LFS objects in this process (``LINK_LOCKS``).
+    ``lock_file`` is the ``LINKS_LOCK_FILE`` of a local repository, or None for the objects of a clone, which only
+    the checkouts of this process link. ``held`` holds ``thread_lock`` and, when there is one, ``lock_file``
+    exclusive (``fcntl.flock``, which reaches the same processes as the lock of ``LocalLFSObjects``). A value can be
+    held again after it was released.
+    Purpose: ``GitWorkspace.check_out`` gives one to ``link_lfs_object``. All the links of an object have one mode,
+    so two checkouts that read the links and the mode of one object, and then change the mode or link it, at the
+    same time, could give each other's path the wrong mode.
+    """
+
+    thread_lock: Lock
+    lock_file: Path | None
+
+    @contextmanager
+    def held(self) -> Iterator[None]:
+        """Hold the lock until the block ends."""
+        with self.thread_lock:
+            if self.lock_file is None:
+                yield
+                return
+            # Reef imports on platforms without fcntl; a local repository needs it.
+            import fcntl
+
+            with open(self.lock_file, "a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                yield
+
+
+@dataclass(frozen=True)
 class RefLayout:
     """Where the backend keeps its refs in the repository (RFC #1002).
 
@@ -393,6 +429,11 @@ class GitWorkspace:
             self.fetch_lock = FETCH_LOCKS.setdefault(self.work_dir, Lock())
             #: Changed under ``lock``. One service can store a version after another one, so they share the deque.
             self.uploads = WORKSPACE_UPLOADS.setdefault(self.work_dir, deque(maxlen=KEPT_UPLOADS))
+            #: Held while a checkout changes the mode of an object of ``lfs_objects`` and links it.
+            self.linking = ObjectLinking(
+                LINK_LOCKS.setdefault(self.lfs_objects, Lock()),
+                None if self.local_repository is None else self.local_repository / LINKS_LOCK_FILE,
+            )
         self.lfs_clean_configured = False
         #: Whether the remote refused an atomic push, so ``push`` sends the updates one by one.
         self.refuses_atomic_push = False
@@ -883,7 +924,7 @@ class GitWorkspace:
         )
         files = [path for path in destination.rglob("*") if path.is_file() and not path.is_symlink()]
         pointers = [(path, *named) for path in files if (named := read_lfs_pointer(path)) is not None]
-        missing = [pointer for pointer in pointers if not link_lfs_object(self.lfs_objects, *pointer)]
+        missing = [pointer for pointer in pointers if not link_lfs_object(self.lfs_objects, *pointer, self.linking)]
         if not missing:
             return
         if self.local_repository is not None:
@@ -902,7 +943,8 @@ class GitWorkspace:
             only = ("--include", ",".join(f"{name}**" if name.endswith("/") else name for name in names))
         self.client.git("-c", f"lfs.storage={storage.resolve()}", "lfs", "fetch", *only, "origin", commit)
         for path, object_id, byte_count in missing:
-            if not link_lfs_object(storage / "objects", path, object_id, byte_count):
+            # Only this checkout links the objects of its own storage.
+            if not link_lfs_object(storage / "objects", path, object_id, byte_count, None):
                 raise ArtifactPublicationError(f"the repository has no LFS object {object_id} of {commit}")
 
     @contextmanager
@@ -957,26 +999,39 @@ def read_lfs_pointer(path: Path) -> tuple[str, int] | None:
     return None if pointer is None else (pointer[1].decode(), int(pointer[2]))
 
 
-def link_lfs_object(objects: Path, path: Path, object_id: str, byte_count: int) -> bool:
+def link_lfs_object(objects: Path, path: Path, object_id: str, byte_count: int, linking: ObjectLinking | None) -> bool:
     """Replace ``path`` by a read-only link to its LFS object in ``objects``, or by a copy across file systems; return
     whether ``objects`` holds the object with ``byte_count`` bytes. Another process can remove the object meanwhile.
 
     ``path`` keeps the execute permission that its commit gives it, so a publication of the checkout keeps the file
     modes of the commit. All the links of an object have one file mode. An object with no other link takes the mode
-    of ``path``. When the object has other links with the other mode, ``path`` becomes a read-only copy."""
+    of ``path``. When the object has other links with the other mode, ``path`` becomes a read-only copy. ``linking``
+    is held from the read of the links to the link, for objects that other checkouts link too; None for objects that
+    only this caller links. A copy of the bytes runs after the lock is released."""
     stored = lfs_object_path(objects, object_id)
     linked = path.with_name(f".{uuid.uuid4().hex}")
     try:
         mode = 0o555 if path.stat().st_mode & stat.S_IXUSR else 0o444
-        status = stored.stat()
-        if status.st_size != byte_count:
-            return False
-        if stat.S_IMODE(status.st_mode) != mode and status.st_nlink > 1:
+        with nullcontext() if linking is None else linking.held():
+            status = stored.stat()
+            if status.st_size != byte_count:
+                return False
+            if stat.S_IMODE(status.st_mode) != mode and status.st_nlink > 1:
+                copied = True
+            else:
+                stored.chmod(mode)
+                try:
+                    os.link(stored, linked)
+                except FileNotFoundError:
+                    return False
+                except OSError:
+                    # Another file system, or a file system without hard links.
+                    copied = True
+                else:
+                    copied = False
+        if copied:
             shutil.copyfile(stored, linked)
             linked.chmod(mode)
-        else:
-            stored.chmod(mode)
-            link_or_copy(str(stored), str(linked))
     except FileNotFoundError:
         return False
     linked.replace(path)
