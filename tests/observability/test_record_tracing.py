@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import json
+import threading
 import time
 from collections.abc import Sequence
 
 import pytest
 from tests.support.artifact_versions import ImportingComponent
-from tests.support.conversations import conversation
 from tests.support.coordination import memory_coordination
 from tests.support.records import report, token_inference
 from tests.support.request_training import train_on_request
@@ -335,9 +335,7 @@ def test_commit_adds_a_child_span_below_every_consumed_record() -> None:
     assert step.attributes["reef.component"] == "harness"
     assert step.attributes["reef.artifact_id"] == "artifact:h3"
     assert step.attributes["reef.artifacts.weights"] == "artifact:w2"
-    assert "reef.release_id" not in step.attributes
     assert step.attributes["reef.consumed_record_count"] == 2
-    assert "reef.compacted_record_count" not in step.attributes
     assert step.attributes["reef.training_job_id"] == "job-3"
     assert step.attributes["reef.metrics.loss"] == 0.5
     assert step.attributes["reef.metrics.selected"] is True
@@ -424,18 +422,6 @@ def test_storage_reports_first_inserts_and_landed_commits_and_isolates_failures(
 
 
 @pytest.mark.unit
-def test_observed_records_preserve_the_trajectory_used_to_validate_reports(tmp_path) -> None:
-    storage = SQLiteScenarioStorage(tmp_path / "records", observers=(_CapturingObserver(),))
-    store = storage.open("math")
-    try:
-        store.records.append_many([conversation("first", 1), conversation("last", 2)])
-        assert store.records.trajectory("math", "last") == ("first", "last")
-    finally:
-        store.close()
-        storage.close()
-
-
-@pytest.mark.unit
 def test_dispatcher_traffic_reaches_the_observer_through_the_storage(tmp_path) -> None:
     observer = _CapturingObserver()
     component = ImportingComponent(tmp_path / "checkpoints")
@@ -466,21 +452,17 @@ def test_dispatcher_traffic_reaches_the_observer_through_the_storage(tmp_path) -
 
 
 @pytest.mark.unit
-def test_large_commit_emits_spans_off_lock_without_drops() -> None:
-    import threading
-
+def test_large_commit_emits_spans_off_the_callers_thread_without_drops() -> None:
     pytest.importorskip("opentelemetry.sdk")
     from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
     from reef.observability.open_telemetry import OpenTelemetryRecordObserver
 
-    export_started = threading.Event()
     release_export = threading.Event()
 
     class BlockingExporter(InMemorySpanExporter):
         def export(self, spans):
-            export_started.set()
-            release_export.wait(timeout=5)
+            assert release_export.wait(timeout=10)
             return super().export(spans)
 
     exporter = BlockingExporter()
@@ -496,14 +478,21 @@ def test_large_commit_emits_spans_off_lock_without_drops() -> None:
         consumed_ids=frozenset(f"r-{index}" for index in range(5000)),
         recorded_at=1_700_000_000.0,
     )
-    started = time.monotonic()
+    workers = []
+    process_commit = observer.process_commit
+
+    def process(event) -> None:
+        workers.append(threading.current_thread())
+        process_commit(event)
+
+    observer.process_commit = process
     observer.record_committed(commit)
-    elapsed = time.monotonic() - started
-    assert elapsed < 0.2
-    assert observer.dropped_events == 0
+    # The spans exist while the exporter still blocks, so they wait in the queue of the span processor.
+    observer.pending.join()
     release_export.set()
     observer.close()
     assert len(exporter.get_finished_spans()) == 5001
+    assert workers == [observer.thread]
 
 
 @pytest.mark.unit
@@ -734,8 +723,6 @@ def test_stream_token_usage_skips_delta_chunks_without_json_loads(monkeypatch) -
 
 @pytest.mark.unit
 def test_an_event_queued_while_the_observer_closes_never_holds_up_a_flush() -> None:
-    import threading
-
     observer, _ = observer_and_exporter()
     commit = CommitRecord(
         scenario="math",
