@@ -298,6 +298,7 @@ def test_dispatcher_does_not_select_a_record_backend() -> None:
                 "reef.storage.coordination.served_models",
                 "reef.storage.scenario.store",
                 "reef.storage.data.tasks",
+                "reef.storage.coordination.work_leases",
                 "reef.storage.coordination.work_queue",
             )
         )

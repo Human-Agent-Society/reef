@@ -54,7 +54,7 @@ from reef.core.work.inference import (
     ScheduledStop,
 )
 from reef.core.work.queue import NewWork
-from reef.inference.api.service import RegisteredScenarios
+from reef.inference.api.startup_status import RegisteredScenarios
 from reef.inference.contracts import InferenceHandler
 from reef.inference.engine_clients import DeploymentEngineClients
 from reef.inference.engine_contracts import FixedEngineClients

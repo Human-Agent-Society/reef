@@ -23,7 +23,8 @@ from reef.core.plugins import PluginConfigError
 from reef.core.work.queue import RUN_SCOPE, WorkItem
 from reef.execution.work_logs import capture_log
 from reef.protocol.base import JsonValue
-from reef.storage.coordination.work_queue import FairGroup, LeasePool, WorkLeaseLostError, WorkMaintenance, WorkQueue
+from reef.storage.coordination.work_leases import LeasePool
+from reef.storage.coordination.work_queue import FairGroup, WorkLeaseLostError, WorkMaintenance, WorkQueue
 
 logger = logging.getLogger(__name__)
 

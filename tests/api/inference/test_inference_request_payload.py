@@ -28,6 +28,7 @@ from reef.core.work.inference import ACTIVE, SERVING_KIND, SERVING_QUEUE, Scenar
 from reef.inference.api.app import add_inference_routes
 from reef.inference.api.served_models import ServedModelsCache
 from reef.inference.api.service import InferenceReplica
+from reef.inference.api.startup_status import StartupStatus
 from reef.inference.contracts import InferenceHandler
 from reef.inference.engine_contracts import FixedEngineClients
 from reef.inference.types import InferenceArtifact, InferenceStream
@@ -87,12 +88,8 @@ def replica_client(tmp_path: Path, handler: InferenceHandler) -> tuple[TestClien
         ServedArtifact("artifact-1", "http://engine.invalid", "engine-model"),
         control_lease_number=number,
     )
-    replica = InferenceReplica(
-        ServedModelsCache(coordination.served_models),
-        coordination.serving_requests,
-        storage,
-        FixedEngineClients(handler),
-    )
+    cache, engines = ServedModelsCache(coordination.served_models), FixedEngineClients(handler)
+    replica = InferenceReplica(cache, StartupStatus(cache, coordination.serving_requests, engines), storage, engines)
     app = web.Application(middlewares=[translate_errors])
     add_inference_routes(app, replica)
     return TestClient(TestServer(app)), storage
@@ -257,9 +254,8 @@ def published_client(tmp_path: Path, handler: InferenceHandler) -> TestClient:
         stop_delay_seconds=0,
     )
     storage = SQLiteScenarioStorage(tmp_path / "records")
-    replica = InferenceReplica(
-        ServedModelsCache(table), coordination.serving_requests, storage, FixedEngineClients(handler)
-    )
+    cache, engines = ServedModelsCache(table), FixedEngineClients(handler)
+    replica = InferenceReplica(cache, StartupStatus(cache, coordination.serving_requests, engines), storage, engines)
     app = web.Application(middlewares=[translate_errors])
     add_inference_routes(app, replica)
     return TestClient(TestServer(app))

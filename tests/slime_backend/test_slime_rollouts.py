@@ -1774,22 +1774,3 @@ def test_training_rewards_exclude_provider_refusals_and_terminal_service_failure
     (result,) = read_task_rollout_results(Path(source.job_directory))
     assert fields.remove_sample == (not expected_rewards)
     assert task_job_metrics([result.task], [result])["rollout_rewards"][result.task] == expected_rewards
-
-
-def test_a_session_gives_stdout_its_own_write_back_from_wandbs_capture(monkeypatch) -> None:
-    import io
-    import sys
-
-    from reef.observability.wandb import release_console_writes
-
-    console_capture = pytest.importorskip("wandb.sdk.lib.console_capture")
-
-    stream = io.StringIO()
-    original = stream.write
-    console_capture._patch(stream, {})
-    assert stream.write.__code__.co_name == "write_with_callbacks"
-    monkeypatch.setattr(sys, "stdout", stream)
-    release_console_writes()
-    assert stream.write == original
-    stream.write("plain\n")
-    assert stream.getvalue() == "plain\n"

@@ -62,7 +62,7 @@ from reef.execution.workers import SERVICE_NAMES, ServiceSet, ServiceWorkers
 from reef.inference.api.app import add_inference_routes, deployment_replica
 from reef.inference.api.routed import ReplicaRecords, add_replica_routing
 from reef.inference.api.served_models import ServedModelsCache
-from reef.inference.api.service import KnownScenarios, RegisteredScenarios
+from reef.inference.api.startup_status import KnownScenarios, RegisteredScenarios
 from reef.inference.contracts import InferenceHandler
 from reef.inference.named_models import NamedModels
 from reef.observability.factory import build_record_observer
