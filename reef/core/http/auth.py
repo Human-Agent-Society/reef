@@ -556,7 +556,8 @@ def request_authorized(
 class BearerTokenAuthorizer(RequestAuthorizer):
     """Authorize requests against service tokens, evaluation tokens, round tokens, page keys, and signed downloads.
 
-    Values: ``accepted`` is a tuple of SHA-256 digests of the accepted service tokens. ``evaluation_accepted`` is a
+    Values: ``accepted`` is a tuple of SHA-256 digests of the accepted service tokens, in the order of the sorted
+    tokens. ``evaluation_accepted`` is a
     tuple of SHA-256 digests of the accepted evaluation tokens. No plaintext token is stored. When ``accepted`` is
     empty, every request is authorized as ``Caller(principal="service", admin=True)`` and ``evaluation_accepted`` has
     no effect.
@@ -573,7 +574,8 @@ class BearerTokenAuthorizer(RequestAuthorizer):
     ) -> None:
         # Compare digests in constant time so the response time leaks nothing
         # about how much of a token matched, and keep no plaintext tokens around.
-        self.accepted = tuple(token_digest(token) for token in normalize_tokens(tokens))
+        # Sorted by token, so the first digest is the one the middleware signs links with.
+        self.accepted = tuple(token_digest(token) for token in sorted(normalize_tokens(tokens)))
         self.evaluation_accepted = tuple(token_digest(token) for token in normalize_tokens(evaluation_tokens))
 
     async def authorize(self, request: web.Request, route: PublicRoute | None, target: RouteTarget) -> Caller:
@@ -609,8 +611,10 @@ def create_authentication_middleware(
     still verifies its own HMAC-signed scoped credentials (``reef-round.*``
     round tokens, evaluation tokens, page keys, and signed downloads) before
     delegating external caller requests to ``authorizer``. It signs page
-    links and download URLs with the first sorted service token for an admin
-    ``Caller`` of ``authorizer`` alone.
+    links and download URLs for an admin ``Caller`` of ``authorizer`` alone,
+    with the first sorted service token (of ``authorizer`` when it is a
+    subclass of ``BearerTokenAuthorizer``). For a non-admin ``Caller``, it
+    removes ``TOKEN_DIGEST``, so the caller signs nothing.
 
     The middleware judges a request in this order:
 
@@ -633,9 +637,10 @@ def create_authentication_middleware(
        ``route`` is looked up from ``REGISTERED_ROUTES`` by resource and HTTP
        method (None for custom routes), and ``target`` comes from
        ``route.target`` (``RouteTarget(None, None)`` when ``route`` is None).
-       For custom ``authorizer`` paths, when service ``tokens`` are configured
+       For custom ``authorizer`` paths, when a signing digest is configured
        and ``authorize`` returns an admin ``Caller``, the middleware records
-       ``SIGNING_DIGEST`` on the request. A raised ``RequestStatusError`` is
+       ``SIGNING_DIGEST`` on the request. For a non-admin ``Caller``, it
+       removes ``TOKEN_DIGEST``. A raised ``RequestStatusError`` is
        translated with ``translate_model_error`` on model routes and
        ``translate_error`` elsewhere.
     5. The returned ``Caller`` is stored under ``CALLER``, and ``caller.admin``
@@ -654,7 +659,6 @@ def create_authentication_middleware(
     eval_tokens = tuple(sorted(normalize_tokens(evaluation_tokens)))
     accepted = tuple(token_digest(token) for token in sorted_tokens)
     evaluation_accepted = tuple(token_digest(token) for token in eval_tokens)
-    signing_digest = accepted[0] if accepted else None
     auth_enabled = authorizer is not None or bool(accepted)
     if authorizer is None:
         active: RequestAuthorizer = BearerTokenAuthorizer(sorted_tokens, evaluation_tokens=eval_tokens)
@@ -671,6 +675,8 @@ def create_authentication_middleware(
     # BearerTokenAuthorizer verifies scoped credentials inside authorize(); custom authorizers and
     # subclasses run behind the middleware's scoped-credential check with aligned digests.
     check_scoped_in_middleware = type(active) is not BearerTokenAuthorizer
+    # Sign with a digest that the scoped check accepts, so each link that Reef signs also opens.
+    signing_digest = scoped_accepted[0] if scoped_accepted else None
 
     @web.middleware
     async def authenticate(request: web.Request, handler):
@@ -705,6 +711,9 @@ def create_authentication_middleware(
                     # authorizer: sign them for an admin caller alone, as only a service token could before.
                     if signing_digest is not None and caller.admin:
                         request[SIGNING_DIGEST] = signing_digest
+                    if not caller.admin:
+                        # A subclass can accept a service token through the base class and then reduce the caller.
+                        request.pop(TOKEN_DIGEST, None)
             else:
                 caller = await active.authorize(request, route, target)
         except RequestStatusError as exc:

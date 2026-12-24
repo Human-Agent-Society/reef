@@ -927,3 +927,65 @@ def test_a_non_admin_custom_caller_cannot_have_reef_sign_links() -> None:
             assert "signature=" in (await signed.json())["url"]
 
     asyncio.run(run())
+
+
+def test_a_bearer_authorizer_subclass_signs_links_that_it_opens() -> None:
+    """A subclass with its own tokens signs links with one of them, so the middleware opens the links with the
+    digests of the subclass."""
+
+    class DerivedBearer(BearerTokenAuthorizer):
+        async def authorize(self, request: web.Request, route: PublicRoute | None, target: RouteTarget) -> Caller:
+            if request.headers.get("x-user") == "root":
+                return Caller(principal="root", admin=True)
+            return await super().authorize(request, route, target)
+
+    app = service_application(tokens="app-token", authorizer=DerivedBearer("secret"))
+
+    async def page_handler(request: web.Request) -> web.Response:
+        caller = authorized_caller(request)
+        assert caller is not None
+        return web.json_response({"principal": caller.principal, "query": page_query(request, "mine")})
+
+    app.router.add_get("/reef/harness/requests/{record_id}/page", page_handler)
+
+    async def run() -> None:
+        async with TestClient(TestServer(app)) as client:
+            issued = await client.get("/reef/harness/requests/req1/page", headers={"x-user": "root"})
+            query = (await issued.json())["query"]
+            assert "key=" in query
+            opened = await client.get(f"/reef/harness/requests/req1/page?{query}")
+            assert opened.status == 200
+            assert (await opened.json())["principal"] == "page"
+
+    asyncio.run(run())
+
+
+def test_a_non_admin_caller_of_a_bearer_authorizer_subclass_signs_nothing() -> None:
+    """A subclass that accepts a service token through the base class and returns a non-admin caller gets no
+    page key and no signed download URL from that token."""
+
+    class ReducedBearer(BearerTokenAuthorizer):
+        async def authorize(self, request: web.Request, route: PublicRoute | None, target: RouteTarget) -> Caller:
+            caller = await super().authorize(request, route, target)
+            return Caller(principal=caller.principal, admin=False)
+
+    app = service_application(tokens="svc", authorizer=ReducedBearer("svc"))
+
+    async def download_handler(request: web.Request) -> web.Response:
+        if request.query.get("signed") == "1":
+            url, expires_at = signed_download_url(request, 60)
+            return web.json_response({"url": url, "expires_at": expires_at})
+        return web.json_response({"query": page_query(request, "mine")})
+
+    add_signed_download(app, "/reef/namespaces/{owner}/data/{item_id}/archive", download_handler)
+
+    async def run() -> None:
+        async with TestClient(TestServer(app)) as client:
+            path = "/reef/namespaces/team/data/item/archive"
+            headers = {"Authorization": "Bearer svc"}
+            page = await client.get(path, headers=headers)
+            assert await page.json() == {"query": "scenario=mine"}
+            refused = await client.get(f"{path}?signed=1", headers=headers)
+            assert refused.status == 403
+
+    asyncio.run(run())
