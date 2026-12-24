@@ -440,7 +440,7 @@ class EvaluationRolloutWorker(QueueWorker):
                 EVALUATIONS_QUEUE,
                 item.id,
                 self.worker_id,
-                available_at=time.time() + delay_seconds,
+                available_at=self.queue.current_time() + delay_seconds,
                 error=CAPACITY_WAIT_ERROR,
                 deferred=True,
                 claim=item,
