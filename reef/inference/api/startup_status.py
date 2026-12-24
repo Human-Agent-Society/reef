@@ -2,7 +2,7 @@
 
 ``GET /reef/scenarios/{s}/inference/status?model=active`` answers it: the current artifact's startup state, or
 ``not_serving`` for a scenario that serves nothing; 404 ``scenario_not_found`` for an unknown scenario. A model call
-without a route reads it to choose its answer (``InferenceReplica.resolve``).
+without a route reads it to choose its answer (``RowSelection.resolve``).
 """
 
 from __future__ import annotations
@@ -64,7 +64,7 @@ class StartupStatus:
     ``scenarios`` tells which scenarios exist (``KnownScenarios``); None means that the replica cannot tell, and then
     it reads every scenario as known.
 
-    Purpose: ``add_inference_routes`` routes status reads to ``read``, and ``InferenceReplica.resolve`` reads the
+    Purpose: ``add_inference_routes`` routes status reads to ``read``, and ``RowSelection.resolve`` reads the
     status of a model without a route.
     """
 

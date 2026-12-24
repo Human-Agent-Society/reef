@@ -20,6 +20,7 @@ from tests.support.coordination import memory_coordination
 from reef.core.http.auth import Caller, PublicRoute, RequestAuthorizer, RouteTarget, create_authentication_middleware
 from reef.core.serving import ServedArtifact
 from reef.core.work.inference import ACTIVE, ScenarioModel
+from reef.inference.api.row_selection import RowSelection
 from reef.inference.api.served_models import ServedModelsCache
 from reef.inference.api.service import InferenceReplica
 from reef.inference.api.startup_status import StartupStatus
@@ -87,12 +88,8 @@ def replica_client(
         control_lease_number=number,
     )
     cache, engines = ServedModelsCache(coordination.served_models), FixedEngineClients(handler)
-    replica = InferenceReplica(
-        cache,
-        StartupStatus(cache, coordination.serving_requests, engines),
-        SQLiteScenarioStorage(tmp_path / "records"),
-        engines,
-    )
+    rows = RowSelection(cache, StartupStatus(cache, coordination.serving_requests, engines))
+    replica = InferenceReplica(rows, SQLiteScenarioStorage(tmp_path / "records"), engines)
 
     async def chat(request: web.Request) -> web.StreamResponse:
         try:
