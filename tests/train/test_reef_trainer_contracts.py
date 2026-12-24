@@ -3,19 +3,23 @@ from __future__ import annotations
 import pytest
 from tests.support.component_trainers import advance_job
 from tests.support.records import memory_records, report, token_inference
+from tests.support.request_training import queue_trainer_request, request_body, request_trainer, trained_sessions
 from tests.support.runtime_stubs import STUB_ROOT, StubTrainingComponent
+from tests.support.samples import open_sample_store
 from tests.support.samples_service import make_samples
-from tests.support.threshold_pipeline import ThresholdJobData, threshold_pipeline
+from tests.support.threshold_pipeline import ThresholdJobData
 
 from reef.control.trainers.job_loop import JobLoop, JobLoopState
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.trainer import Trainer
 from reef.core.evaluation.selection import UpdateCandidate
 from reef.core.training_jobs import SavedCheckpoint
+from reef.core.training_request import TrainingRequest
 from reef.core.trajectory.index import RecordLink
 from reef.protocol.records import AgentRecord, RequestType
 from reef.samples.context import PipelineContext
 from reef.storage.data.training_job import TrainingJob
+from reef.storage.scenario.samples import consumed_sample_id
 from reef.train.component import TrainingComponent
 from reef.train.harness_backend.job_values import PreparedHarnessJob
 
@@ -28,25 +32,18 @@ class ExampleComponent(StubTrainingComponent):
 
 
 @pytest.fixture
-def report_trainer():
-    records = memory_records("math")
+def requested_trainer():
+    """A trainer whose queued request names one trajectory, and its component."""
+    session, samples = open_sample_store(None, "math")
     component = ExampleComponent(name="example")
-    trainer = Trainer.build(
-        "math",
-        records,
-        pipeline_factory=lambda context, stores: threshold_pipeline(context, stores=stores, job_samples=1),
-        job_loop=JobLoop(component, scenario="math"),
-        root=STUB_ROOT,
-    )
+    trainer = request_trainer("math", component, samples)
     try:
-        records.append(token_inference("inference"))
-        records.append(report("report", "inference"))
-        make_samples(trainer)
-        yield trainer, component, records
+        queue_trainer_request(trainer, "t1")
+        yield trainer, component
     finally:
         trainer.close()
         component.close()
-        records.close()
+        session.close()
 
 
 @pytest.mark.unit
@@ -122,18 +119,16 @@ def test_trainer_dispatches_only_required_data_types() -> None:
 
 
 @pytest.mark.unit
-def test_trainer_waits_for_commit_before_acknowledging_batch(report_trainer) -> None:
-    trainer, component, _ = report_trainer
+def test_trainer_waits_for_commit_before_acknowledging_batch(requested_trainer) -> None:
+    trainer, component = requested_trainer
     result = advance_job(trainer.jobs)
     assert result is not None
     assert result.metrics["training_job"]["event"] == "submitted"
     assert len(component.submitted) == 1
-    # The reserved batch's sample leaves the buffer, and the buffer takes one job's data.
-    assert trainer.pipeline_status() == {"ready_samples": 0, "buffer_size": 1, "job_samples": 1}
-    assert trainer.pending_job_data is not None and len(trainer.pending_job_data.samples) == 1
+    assert trainer.pending_job_data is not None and trained_sessions(component.submitted[0]) == ["t1"]
     assert not trainer.consumed_record_ids
     prepared = trainer.jobs.prepare_commit(result)
-    assert any(item.startswith("sample:") for item in prepared.consumed_ids)
+    assert prepared.consumed_ids == {"r1", consumed_sample_id("t1")}
     assert not trainer.consumed_record_ids
     trainer.jobs.settle_commit(prepared)
     assert trainer.job_running and trainer.algorithm_state_dict() == result.state
@@ -141,8 +136,8 @@ def test_trainer_waits_for_commit_before_acknowledging_batch(report_trainer) -> 
 
 
 @pytest.mark.unit
-def test_a_job_without_a_checkpoint_ends_without_an_artifact(report_trainer) -> None:
-    trainer, _, _ = report_trainer
+def test_a_job_without_a_checkpoint_ends_without_an_artifact(requested_trainer) -> None:
+    trainer, _ = requested_trainer
     submitted = advance_job(trainer.jobs)
     assert submitted is not None
     trainer.jobs.settle_commit(trainer.jobs.prepare_commit(submitted))
@@ -156,8 +151,8 @@ def test_a_job_without_a_checkpoint_ends_without_an_artifact(report_trainer) -> 
 
 
 @pytest.mark.unit
-def test_retry_before_settlement_reuses_the_prepared_result_without_resubmitting(report_trainer) -> None:
-    trainer, component, _ = report_trainer
+def test_retry_before_settlement_reuses_the_prepared_result_without_resubmitting(requested_trainer) -> None:
+    trainer, component = requested_trainer
     result = advance_job(trainer.jobs)
     assert result is not None
     prepared = trainer.jobs.prepare_commit(result, {"provider_request_id": "request-1"})
@@ -169,16 +164,15 @@ def test_retry_before_settlement_reuses_the_prepared_result_without_resubmitting
 
 
 @pytest.mark.unit
-def test_trainer_reads_only_new_records(report_trainer) -> None:
-    trainer, component, records = report_trainer
+def test_a_consumed_request_that_is_given_again_trains_nothing(requested_trainer) -> None:
+    trainer, component = requested_trainer
     first = advance_job(trainer.jobs)
     assert first is not None
     trainer.jobs.settle_commit(trainer.jobs.prepare_commit(first))
-    records.append(report("report", "inference"))
-    make_samples(trainer)
+    [job] = component.submitted
+    trainer.queue_requests([TrainingRequest.from_json(request_body("any"), request_id="r1")], {})
     ended = advance_job(trainer.jobs)
     assert ended is not None
     trainer.jobs.settle_commit(trainer.jobs.prepare_commit(ended))
     assert advance_job(trainer.jobs) is None
-    assert len(component.submitted) == 1
-    assert trainer._data_offset == 2
+    assert component.submitted == [job]

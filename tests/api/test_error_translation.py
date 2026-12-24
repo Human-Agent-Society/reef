@@ -23,7 +23,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 from tests.support.coordination import memory_coordination
 from tests.support.inference_app import build_inference_app
-from tests.support.trajectory_uploads import TOKEN, UploadRecipe, dispatcher_for, served
+from tests.support.trajectory_uploads import TOKEN, dispatcher_for, served, upload_live
 
 from reef.artifact.artifact import (
     ArtifactConflictError,
@@ -509,7 +509,7 @@ def test_every_error_of_a_control_or_data_route_is_the_json_error_body(tmp_path)
 
     The model routes are left out: they answer as a model provider does.
     """
-    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
     checked: list[str] = []
 
     async def check(client: TestClient) -> None:
@@ -568,7 +568,7 @@ def test_a_queue_route_refusal_is_the_json_error_body() -> None:
 @pytest.mark.integration
 def test_control_route_domain_errors_return_json_envelopes(tmp_path) -> None:
     """One control route per converted status returns the JSON error envelope with its code."""
-    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
 
     async def assert_envelope(response, status: int, code: str) -> None:
         assert response.status == status

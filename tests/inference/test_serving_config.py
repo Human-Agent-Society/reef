@@ -8,9 +8,7 @@ from collections.abc import Mapping
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from tests.support.coordination import memory_coordination
-from tests.support.fixed_recipe import FixedRecipe
 from tests.support.inference_app import build_inference_app
-from tests.support.policy_recipe import TestPolicyRecipe
 from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent, live_objects
 
 from reef.artifact.artifact import Artifact
@@ -74,7 +72,6 @@ class TemperatureHandler(InferenceHandler):
 def serving(tmp_path):
     runtime = ScalingRuntime()
     handler = TemperatureHandler()
-    recipe = TestPolicyRecipe()
     live = live_objects(StubTrainingComponent(tmp_path / "checkpoints"), runtime)
     backends = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
     coordination = memory_coordination()
@@ -88,7 +85,6 @@ def serving(tmp_path):
             coordination=coordination,
             components=frozenset({"control"}),
             local_artifact_dir=tmp_path / "control",
-            recipes=FixedRecipe(recipe),
         ).start()
 
     worker = ServingWorker(
@@ -112,7 +108,6 @@ def test_serving_artifacts_follow_control_without_a_new_commit(tmp_path, change)
             coordination=memory_coordination(),
             components=frozenset({role}),
             local_artifact_dir=tmp_path / role,
-            recipes=FixedRecipe(TestPolicyRecipe()),
         )
 
     control = service("control", ScalingRuntime())

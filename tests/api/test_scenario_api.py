@@ -14,7 +14,7 @@ from tests.support.policy_recipe import TestPolicyRecipe
 from tests.support.polling import became_true
 from tests.support.records import report, token_inference
 from tests.support.runtime_stubs import StubFacts, StubInferenceRuntime, StubTrainingComponent
-from tests.support.trajectory_uploads import UploadRecipe, atif, dispatcher_for, upload_trajectories
+from tests.support.trajectory_uploads import atif, dispatcher_for, upload_live, upload_trajectories
 
 from reef.artifact.artifact import ArtifactNotFoundError, ArtifactPublicationError
 from reef.artifact.backend import DefaultStart
@@ -81,7 +81,7 @@ def test_list_scenarios_shows_loaded_bindings(dispatcher_stack, tmp_path) -> Non
 
 @pytest.mark.unit
 def test_list_scenarios_includes_owner_and_filters_by_owner(dispatcher_stack, tmp_path) -> None:
-    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, Recipe()))
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path))
 
     async def run() -> None:
         async with TestClient(TestServer(create_app(dispatcher))) as client:
@@ -471,7 +471,6 @@ def test_a_deployment_that_trains_weights_starts_each_scenario_from_its_backends
         live=live,
         scenario_storage=SQLiteScenarioStorage(),
         coordination=memory_coordination(),
-        recipes=FixedRecipe(TestPolicyRecipe()),
     ).start()
     try:
         # The stub backend trains only its own model.
@@ -525,7 +524,7 @@ def test_a_fixed_runtime_accepts_its_explicit_model_without_providing_a_training
             return {}
 
     live = LiveObjects(runtime=StubInferenceRuntime(model_path="fixed"), training=NoDefault(StubTrainingComponent()))
-    recipe = TestPolicyRecipe()
+    recipe = Recipe()
     assert MODEL_INPUT not in default_start(recipe, live).inputs
     with pytest.raises(ReefError, match="only"):
         default_start(recipe, live, "another")
@@ -553,7 +552,6 @@ def test_a_deployment_that_trains_each_scenarios_model_starts_a_scenario_from_th
         live=live,
         scenario_storage=SQLiteScenarioStorage(),
         coordination=memory_coordination(),
-        recipes=FixedRecipe(TestPolicyRecipe()),
     ).start()
     try:
         if not runtime_serves_models:
@@ -721,7 +719,6 @@ def test_the_cleanup_ends_only_after_the_training_service_archived_and_a_failed_
     component = StubTrainingComponent()
     value = dispatcher_for(
         tmp_path,
-        TestPolicyRecipe(),
         live=LiveObjects(runtime=StubInferenceRuntime(), training=component.facts),
     )
     value.lifecycle.sweeper.deletions.answer_seconds = 0.2
@@ -769,7 +766,7 @@ def test_a_control_instance_without_the_lease_fails_the_withdraw_step(tmp_path, 
 
 def test_an_owner_that_a_new_scenario_cannot_have_creates_no_scenario(tmp_path) -> None:
     """The namespace of the default owner already holds a trajectory of the scenario, so no other owner fits it."""
-    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
 
     async def run() -> None:
         async with TestClient(TestServer(create_app(dispatcher))) as client:
@@ -792,7 +789,7 @@ def test_an_owner_that_a_new_scenario_cannot_have_creates_no_scenario(tmp_path) 
 
 def test_an_item_stored_after_the_request_began_still_holds_the_owner_of_a_new_scenario(tmp_path, monkeypatch) -> None:
     """The creation checks the owner itself, so an upload that ends just before it counts."""
-    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
     create = DispatcherLifecycle.create_scenario
 
     def upload_then_create(lifecycle, scenario, *args, **kwargs):
@@ -844,7 +841,7 @@ def test_a_creation_that_a_stop_interrupted_decides_nothing_of_the_next_one(tmp_
 
 
 def test_a_first_load_that_fails_keeps_the_scenario_and_the_repeated_request_loads_it(tmp_path, monkeypatch) -> None:
-    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
     request = {"name": "s", "owner": "acme", "serves": False}
 
     def fail(*args, **kwargs):

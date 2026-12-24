@@ -7,15 +7,10 @@ from pathlib import Path
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
-from tests.support.artifact_versions import ImportingComponent, dispatcher, finished_jobs, inference, report, train
-from tests.support.component_trainers import stop_workers
+from tests.support.artifact_versions import ImportingComponent, dispatcher, train
 from tests.support.coordination import memory_coordination
-from tests.support.fixed_recipe import FixedRecipe
 from tests.support.hugging_face_hub import COMMIT, MemoryHub
-from tests.support.policy_recipe import TestPolicyRecipe
-from tests.support.polling import became_true
 from tests.support.runtime_stubs import StubFacts, live_objects
-from tests.support.samples_service import make_samples, without_samples_worker
 from tests.support.serving import wait_for_serving
 
 from reef.artifact.artifact import training_starts_of
@@ -102,30 +97,6 @@ def test_empty_scenario_imports_before_serving_or_training(tmp_path, monkeypatch
         assert len(runtime.submitted) == 1
     finally:
         value.close()
-
-
-@pytest.mark.unit
-def test_selecting_the_first_start_wakes_automatic_training(tmp_path, monkeypatch) -> None:
-    monkeypatch.setattr(StubFacts, "trains_scenario_models", True)
-    monkeypatch.setattr(StubFacts, "default_start_inputs", property(lambda self: {}))
-    value, runtime, _ = dispatcher(tmp_path)
-    with without_samples_worker(value):
-        scenario, _ = value.lifecycle.create_scenario("math")
-        files = weights(tmp_path / "weights")
-        target = value.artifacts.import_artifact(
-            "math", opened(files), None, source=source(files), directory=store(tmp_path)
-        ).artifact_id
-        value.serving.set_served("math", {target: 100})
-        # No later serving notification can wake the trainer in place of train-from.
-        monkeypatch.setattr(value.artifacts.work, "wake_training", lambda name: None)
-        wait_for_serving(value, "math")
-        stop_workers(value, "math")
-        scenario.records.append(inference(1, target))
-        scenario.records.append(report(1))
-        make_samples(scenario)
-        assert not runtime.submitted
-        value.artifacts.train_from("math", target)
-        assert became_true(lambda: finished_jobs(value) == 1, timeout_seconds=5)
 
 
 @pytest.mark.unit
@@ -245,7 +216,6 @@ def test_an_import_publishes_beside_the_chain_and_changes_nothing_else(tmp_path)
         local_artifact_dir=tmp_path / "restarted-staged",
         scenario_storage=SQLiteScenarioStorage(tmp_path / "agent-record"),
         coordination=memory_coordination(),
-        recipes=FixedRecipe(TestPolicyRecipe()),
     ).start()
     try:
         scenario = restarted.lifecycle.registry.get_or_create("math")

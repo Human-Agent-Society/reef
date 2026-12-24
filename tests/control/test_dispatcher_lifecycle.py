@@ -7,9 +7,8 @@ from pathlib import Path
 from threading import Lock, Thread, current_thread, main_thread
 
 import pytest
-from tests.support.component_trainers import HARNESS, WEIGHTS, ComponentJobs, two_trainer_live, two_trainer_recipe
+from tests.support.component_trainers import HARNESS, WEIGHTS, ComponentJobs, two_trainer_live
 from tests.support.coordination import memory_coordination
-from tests.support.fixed_recipe import FixedRecipe
 
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control import dispatcher as dispatcher_module
@@ -45,10 +44,11 @@ def test_preloaded_training_waits_for_control_start(
         local_artifact_dir=tmp_path / "artifacts",
         scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
         coordination=memory_coordination(),
-        recipes=FixedRecipe(two_trainer_recipe()),
         hold_local_cycles=hold_local_cycles,
     ) as dispatcher:
+        # Each scenario has a trainer of its own.
         dispatcher.lifecycle.registry.get_or_create("math")
+        dispatcher.lifecycle.registry.get_or_create("code")
         assert not dispatcher.lifecycle.local_workers.workers
         dispatcher.open_local_cycles()
         assert not dispatcher.lifecycle.local_workers.cycles_run()
@@ -316,7 +316,6 @@ def test_scenario_serving_publishes_once_on_activate_and_set_served(
         local_artifact_dir=tmp_path / "artifacts",
         scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
         coordination=memory_coordination(),
-        recipes=FixedRecipe(two_trainer_recipe()),
     ) as dispatcher:
         dispatcher.start()
         current = dispatcher.lifecycle.registry.get_or_create("math")
