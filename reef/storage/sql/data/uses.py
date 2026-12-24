@@ -15,7 +15,7 @@ from reef.storage.data.items import ItemUse, StoredItem
 from reef.storage.data.metadata import record_link_scope
 from reef.storage.data.queries import check_page
 from reef.storage.data.sets import held_sets
-from reef.storage.sql.data.database import SQLDataDatabase
+from reef.storage.sql.data.database import SQLDataDatabase, stored_items
 from reef.storage.sql.data.sets import HOLDS_LOCK, ItemSets
 from reef.storage.sql.tables import batches
 
@@ -106,12 +106,12 @@ class SQLItemUses(ItemUses):
         )
         if excluding_origin is not None:
             statement = statement.where(~uses.c.item_id.startswith(f"{excluding_origin}/", autoescape=True))
-        with self.database.transaction(read_only=True, segment_access="read" if content else None) as connection:
-            found = connection.execute(statement).mappings().all()
-            stored = self.database.stored_items(connection, owner, found, content=content)
+        found, texts = self.database.read_rows(
+            owner, lambda connection: connection.execute(statement).mappings().all(), content=content
+        )
         return tuple(
             ItemUse(int(row["use_sequence"]), item, row["use_split"], row["use_held_set"] or None)
-            for row, item in zip(found, stored, strict=True)
+            for row, item in zip(found, stored_items(found, texts), strict=True)
         )
 
     def splits(self, owner: str, scenario: str, item_ids: Sequence[str]) -> dict[str, frozenset[str]]:

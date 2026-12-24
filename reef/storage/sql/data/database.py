@@ -8,10 +8,10 @@ import tempfile
 import time
 import uuid
 from abc import ABC, abstractmethod
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, NamedTuple
 
 from sqlalchemy import Table, Text, any_, bindparam, insert, select
 from sqlalchemy.dialects.postgresql import ARRAY
@@ -31,8 +31,42 @@ from reef.storage.data.segments import (
     segment_lines,
 )
 from reef.storage.data.tasks import TaskFileStore
-from reef.storage.sql.data.trajectory_nodes import TrajectoryNodes, row_line
+from reef.storage.sql.data.trajectory_nodes import NodeContent, TrajectoryNodes, row_line
 from reef.storage.sql.tables import ScopedTable, batches
+
+
+class ItemText(NamedTuple):
+    """The stored content of one item, before it is parsed.
+
+    Values: ``content_json`` is the JSON of the content, or None for an item without content, such as a task.
+    ``node`` is the content of the item's trajectory node when the item is a record with a message list, else None.
+
+    Purpose: ``SQLDataDatabase.read_rows`` reads it in a transaction. ``stored_items`` parses it after the
+    transaction, because the parse can take much longer than the read.
+    """
+
+    content_json: str | None
+    node: NodeContent | None
+
+
+def stored_items(rows: Sequence[RowMapping], texts: Mapping[int, ItemText] | None = None) -> tuple[StoredItem, ...]:
+    """The items of the ``data_item`` rows ``rows``, in order. With the ``texts`` of the rows
+    (``SQLDataDatabase.read_rows``), each has its content, with a record payload rendered from its trajectory node.
+    Without, each item's content is None."""
+    items: list[StoredItem] = []
+    for row in rows:
+        content = None
+        if texts is not None:
+            text = texts[int(row["sequence"])]
+            content = None if text.content_json is None else json.loads(text.content_json)
+            if content is not None and text.node is not None:
+                content["payload"] = provider_payload(text.node.atif_call())
+        items.append(
+            StoredItem(
+                row["sequence"], row["owner"], row["item_id"], json.loads(row["metadata_json"]), row["digest"], content
+            )
+        )
+    return tuple(items)
 
 
 class SQLDataDatabase(ABC):
@@ -95,14 +129,16 @@ class SQLDataDatabase(ABC):
         """One transaction: commit when the block ends, roll back when it raises.
 
         A ``read_only`` transaction reads one snapshot in all its statements, so a concurrent ``delete`` cannot
-        remove a row between two of them. A segment read protects its selected files through that snapshot.
-        Reclamation excludes those readers and rechecks the catalog before deleting a file."""
+        remove a row between two of them. A transaction with ``segment_access="read"`` reads segment files before it
+        ends, and no ``reclaim`` transaction runs beside it. SQLite does not promise that for a ``read_only`` one,
+        whose snapshot can then name a file that is gone (``read_rows``). Reclamation rechecks the catalog before it
+        deletes a file."""
 
     @abstractmethod
     def write_new_items(self, connection: Connection, values: Sequence[Mapping[str, Any]]) -> dict[str, int]:
-        """Insert the ``data_item`` rows ``values`` in order, each unless the owner has its ID already; return the
-        sequence of each row that it inserted, by item ID. The rows go to the database in statements of at most
-        ``IN_LIST_SIZE`` rows, so the number of rows has no limit of one statement's variables.
+        """Insert the ``data_item`` rows ``values``, at least one, in order, each unless the owner has its ID already;
+        return the sequence of each row that it inserted, by item ID. The rows go to the database in several
+        statements, so their number has no limit of one statement's variables.
 
         The insert never fails on the unique ``(owner, item_id)``: a row that another transaction inserts first wins,
         and the caller compares digests after the insert.
@@ -172,7 +208,7 @@ class SQLDataDatabase(ABC):
     ) -> dict[str, RowMapping]:
         """The rows of ``item_ids`` by item ID. With ``lock``, the transaction holds them until it ends, in item ID
         order, so that two transactions that lock the same rows do not deadlock. With ``content=False``, select only
-        the metadata columns used by ``stored_items(..., content=False)`` and existence checks.
+        the metadata columns used by ``stored_items`` without texts and existence checks.
 
         The IDs go to the database in lists of at most ``IN_LIST_SIZE``, so the number of IDs has no limit of one
         statement's variables. On a database with row locks, the IDs go as one array in one statement instead:
@@ -203,48 +239,47 @@ class SQLDataDatabase(ABC):
             found.update((row["item_id"], row) for row in connection.execute(statement).mappings())
         return found
 
-    def stored_items(
-        self, connection: Connection, owner: str, rows: Sequence[RowMapping], *, content: bool = True
-    ) -> tuple[StoredItem, ...]:
-        """The items of the ``data_item`` rows ``rows`` of ``owner``. With ``content``, each has its content: from
-        its segment line, or from the row, with a record payload rendered from its trajectory node. Without, each
-        item's content is None."""
+    def read_rows(
+        self, owner: str, select_rows: Callable[[Connection], Sequence[RowMapping]], *, content: bool
+    ) -> tuple[Sequence[RowMapping], dict[int, ItemText] | None]:
+        """The ``data_item`` rows of ``owner`` that ``select_rows`` gives, and with ``content`` their ``item_texts``,
+        all from one snapshot. The transaction has ended when it returns, so ``stored_items`` parses the texts
+        without a connection."""
         if not content:
-            return tuple(
-                StoredItem(
-                    row["sequence"], row["owner"], row["item_id"], json.loads(row["metadata_json"]), row["digest"]
-                )
-                for row in rows
-            )
-        contents = self.trajectory_nodes(owner).contents(
+            with self.transaction(read_only=True) as connection:
+                return select_rows(connection), None
+        try:
+            with self.transaction(read_only=True, segment_access="read") as connection:
+                rows = select_rows(connection)
+                return rows, self.item_texts(connection, owner, rows)
+        except SegmentNotFoundError:
+            # Another write moved the content of an item, and then a reclaim deleted the segment that the snapshot
+            # names. Read again while no reclaim can run; a segment that is still missing is lost.
+            with self.transaction(segment_access="read") as connection:
+                rows = select_rows(connection)
+                return rows, self.item_texts(connection, owner, rows)
+
+    def item_texts(self, connection: Connection, owner: str, rows: Sequence[RowMapping]) -> dict[int, ItemText]:
+        """The stored content of the items of the ``data_item`` rows ``rows`` of ``owner``, by sequence: from the
+        segment line of the item, or from its row, and from its trajectory node."""
+        nodes = self.trajectory_nodes(owner).contents(
             connection, (int(row["sequence"]) for row in rows if row["message_field"] is not None)
         )
         packed = {int(row["sequence"]): line for row in rows if (line := row_line(row)) is not None}
         partition = self.partition(owner)
         if packed and partition is None:
             raise ReefError("an item's content is in a segment, but the data store has no segment store")
-        texts = (
+        lines = (
             dict(zip(packed, partition.read_text(list(packed.values())), strict=True))
             if packed and partition is not None
             else {}
         )
-        items: list[StoredItem] = []
+        texts: dict[int, ItemText] = {}
         for row in rows:
-            text = texts.get(int(row["sequence"]), row["content_json"])
-            item_content = None if text is None else json.loads(text)
-            if item_content is not None and row["message_field"] is not None:
-                item_content["payload"] = provider_payload(contents[int(row["sequence"])].atif_call())
-            items.append(
-                StoredItem(
-                    row["sequence"],
-                    row["owner"],
-                    row["item_id"],
-                    json.loads(row["metadata_json"]),
-                    row["digest"],
-                    item_content,
-                )
-            )
-        return tuple(items)
+            sequence = int(row["sequence"])
+            node = None if row["message_field"] is None else nodes[sequence]
+            texts[sequence] = ItemText(lines.get(sequence, row["content_json"]), node)
+        return texts
 
     def metadata_of(self, connection: Connection, owner: str, sequences: Sequence[int]) -> dict[int, dict[str, Any]]:
         """The metadata of the items of ``owner`` with ``sequences``, by sequence."""

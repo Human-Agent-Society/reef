@@ -34,7 +34,8 @@ import shutil
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
-from threading import RLock
+from queue import LifoQueue
+from threading import Lock, RLock
 from typing import Any, Literal
 
 from sqlalchemy import URL, MetaData, Table, case, cast, create_engine, func, select
@@ -83,10 +84,19 @@ from reef.storage.sql.data.writes import ItemWrites
 from reef.storage.sql.pool_holders import PoolHolders
 from reef.storage.sql.schema_upgrades import upgrade_schema
 from reef.storage.sql.setup import configure_sqlite_wal, postgres_url, validate_postgres_schema
-from reef.storage.sql.tables import item_row_batches
 
 #: The seconds that one ``maintain`` gives ``CallTotals.fill_call_totals``; the next call goes on where it stopped.
 CALL_TOTAL_FILL_SECONDS = 240.0
+#: The most rows that one statement inserts into ``data_item``. A row can hold the whole content of an item, so this
+#: also bounds the bytes of the statement.
+ITEM_INSERT_ROWS = 45
+#: The most connections that the reads of one SQLite data store use at once. A further read waits for one of them.
+READ_CONNECTIONS = 4
+#: The size of a SQLite data store's WAL file at which the next write empties it first. SQLite empties it only when no
+#: read is running, so reads that always overlap would let it grow without limit.
+WAL_LIMIT_BYTES = 32 * 2**20
+#: The most milliseconds that emptying the WAL waits for the running reads. Writes wait with it.
+WAL_WAIT_MS = 1000
 
 
 class SQLDataStore(DataStore, SQLDataDatabase):
@@ -260,19 +270,19 @@ class SQLDataStore(DataStore, SQLDataDatabase):
         return self.item_reads.record_links(owner, item_ids)
 
     def write_new_items(self, connection: Connection, values: Sequence[Mapping[str, Any]]) -> dict[str, int]:
-        written: dict[str, int] = {}
         # SQLAlchemy has no ON CONFLICT construct for every dialect: each dialect's insert has its own.
         insert = sqlite_insert if self.sqlite else postgresql_insert
-        # One statement holds one variable for each column of each row, so the rows go in bounded lists.
-        for rows in item_row_batches(values):
-            statement = (
-                insert(self.items_table)
-                .values(rows)
-                .on_conflict_do_nothing(index_elements=["owner", "item_id"])
-                .returning(self.items_table.c.item_id, self.items_table.c.sequence)
-            )
-            written.update((item_id, int(sequence)) for item_id, sequence in connection.execute(statement))
-        return written
+        statement = (
+            insert(self.items_table)
+            .on_conflict_do_nothing(index_elements=["owner", "item_id"])
+            .returning(self.items_table.c.item_id, self.items_table.c.sequence)
+        )
+        # The rows are parameters, so the statement compiles once. SQLAlchemy puts them in input order into VALUES
+        # lists, whose order gives the sequences. A skipped row returns nothing, so the item ID names each result.
+        written = connection.execute(
+            statement, list(values), execution_options={"insertmanyvalues_page_size": ITEM_INSERT_ROWS}
+        )
+        return {item_id: int(sequence) for item_id, sequence in written}
 
     def is_inference(self) -> ColumnElement[bool]:
         return item_is_inference(self.items_table, sqlite=self.sqlite)
@@ -290,7 +300,16 @@ class SQLDataStore(DataStore, SQLDataDatabase):
 class SQLiteDataStore(SQLDataStore):
     """The data store in a SQLite file, ``<directory>/data-store.sqlite3``, or in memory without a directory.
 
-    It holds one connection for its lifetime and serializes its use with a lock, as the SQLite record store does.
+    ``connection`` runs the write transactions, one at a time under ``lock``; it is None once the store is closed. In
+    a file, each read-only transaction runs on another connection, so with WAL it neither waits for a write nor delays
+    one. ``read_connections`` holds ``READ_CONNECTIONS`` entries while no read runs, each an idle read connection, or
+    None for a connection that is not open yet. A read takes an entry and gives its connection back. It holds
+    ``read_turn`` while it waits for the entry, so a thread that reads without a pause cannot take each free entry
+    before the threads that wait. In memory, a second connection would open another database, so there the reads also
+    use ``connection`` under ``lock``.
+    ``wal_file`` is the absolute path of the WAL of the file, or None in memory. A write empties it first when it has
+    at least ``wal_limit_bytes`` bytes (``empty_large_wal``). A read that has its entry takes ``read_start`` before it
+    begins, so no read begins while a write holds it, and the write does not wait for a read that has no entry.
     """
 
     sqlite = True
@@ -309,6 +328,7 @@ class SQLiteDataStore(SQLDataStore):
         if directory is not None and segments is None and job_directories is None:
             job_directories = LocalDirectoryStore(directory / "job-directories" / "directories")
         super().__init__(tables, task_files, segments, job_directories, job_directory_ttl_seconds, job_data_writers)
+        self.wal_file = None if directory is None else directory.absolute() / "data-store.sqlite3-wal"
         if directory is None:
             database = ":memory:"
         else:
@@ -321,11 +341,14 @@ class SQLiteDataStore(SQLDataStore):
             hide_parameters=True,
         )
         self.lock = RLock()
-        self.connection: Connection | None = self.engine.connect()
-        if database != ":memory:":
-            # The services of one host open the same file at once; the first switches it to WAL.
-            configure_sqlite_wal(self.connection, database, timeout_seconds=30.0, retry_seconds=0.01)
-            self.connection.commit()
+        self.connection: Connection | None = self.open_connection()
+        # Last in, first out: reads that follow each other share one connection, and the others stay unopened.
+        self.read_connections: LifoQueue[Connection | None] = LifoQueue()
+        for _ in range(READ_CONNECTIONS):
+            self.read_connections.put(None)
+        self.read_turn = Lock()
+        self.read_start = Lock()
+        self.wal_limit_bytes = WAL_LIMIT_BYTES
         with self.connection.begin():
             # Serialize the table creation of concurrent openers.
             self.connection.exec_driver_sql("BEGIN IMMEDIATE")
@@ -338,19 +361,74 @@ class SQLiteDataStore(SQLDataStore):
     def transaction(
         self, *, read_only: bool = False, segment_access: Literal["read", "reclaim"] | None = None
     ) -> Iterator[Connection]:
-        # The lock and the write lock already run each transaction alone, so a read sees one state.
-        with self.lock:
-            if self.connection is None:
-                raise ReefError("the data store is closed")
-            with self.connection.begin():
-                # Another process can hold the file: take the write lock now, within the busy timeout, so a read
-                # never has to upgrade to a write, which SQLite refuses at once under contention. A read of segment
-                # files takes it too, so another store's reclaim cannot delete a file this snapshot still names.
-                begin = (
-                    "BEGIN" if read_only and (self.segments is None or segment_access is None) else "BEGIN IMMEDIATE"
+        if read_only and self.wal_file is not None:
+            with self.read_connection() as connection, connection.begin():
+                # The driver begins no transaction for a SELECT: without BEGIN, each read sees its own snapshot.
+                connection.exec_driver_sql("BEGIN")
+                yield connection
+        else:
+            with self.lock:
+                if self.connection is None:
+                    raise ReefError("the data store is closed")
+                if self.wal_file is not None:
+                    self.empty_large_wal(self.connection, self.wal_file)
+                with self.connection.begin():
+                    # Another process can hold the file: take the write lock now, within the busy timeout, so a read
+                    # never has to upgrade to a write, which SQLite refuses at once under contention.
+                    self.connection.exec_driver_sql("BEGIN" if read_only else "BEGIN IMMEDIATE")
+                    yield self.connection
+
+    def open_connection(self) -> Connection:
+        """A new connection to the database. The services of one host open the same file at once; the first switches
+        it to WAL."""
+        connection = self.engine.connect()
+        if self.wal_file is not None:
+            try:
+                configure_sqlite_wal(
+                    connection, str(self.engine.url.database), timeout_seconds=30.0, retry_seconds=0.01
                 )
-                self.connection.exec_driver_sql(begin)
-                yield self.connection
+                connection.commit()
+            except BaseException:
+                connection.close()
+                raise
+        return connection
+
+    @contextmanager
+    def read_connection(self) -> Iterator[Connection]:
+        """A read connection of the file for the block, which the block has alone. It waits while ``READ_CONNECTIONS``
+        reads run. Raise ``ReefError`` when the store is closed."""
+        with self.read_turn:
+            connection = self.read_connections.get()
+        try:
+            with self.read_start:
+                if self.connection is None:
+                    raise ReefError("the data store is closed")
+            if connection is None:
+                connection = self.open_connection()
+                connection.exec_driver_sql("PRAGMA query_only = ON")
+                connection.commit()
+            yield connection
+        finally:
+            self.read_connections.put(connection)
+
+    def empty_large_wal(self, connection: Connection, wal_file: Path) -> None:
+        """Move a WAL of at least ``wal_limit_bytes`` bytes into the database file and empty it. No read of this store
+        begins meanwhile, so it waits only for the reads that run. When a read outlasts ``WAL_WAIT_MS``, such as one
+        of another process, the WAL grows by ``WAL_LIMIT_BYTES`` more before the next attempt. The caller holds
+        ``lock``, with no transaction on ``connection``."""
+        size = wal_file.stat().st_size
+        if size < self.wal_limit_bytes:
+            return
+        with self.read_start:
+            busy_timeout_ms = connection.exec_driver_sql("PRAGMA busy_timeout").scalar_one()
+            connection.exec_driver_sql(f"PRAGMA busy_timeout = {WAL_WAIT_MS}")
+            try:
+                # The first column of the row is 1 when a read or another checkpoint blocked this one.
+                blocked = connection.exec_driver_sql("PRAGMA wal_checkpoint(TRUNCATE)").scalar_one()
+            finally:
+                connection.exec_driver_sql(f"PRAGMA busy_timeout = {busy_timeout_ms}")
+                connection.commit()
+        self.wal_limit_bytes = size + WAL_LIMIT_BYTES if blocked else WAL_LIMIT_BYTES
 
     def metadata_string(self, key: str) -> ColumnElement[str]:
         path = f"$.{key}"
@@ -360,8 +438,14 @@ class SQLiteDataStore(SQLDataStore):
     def close(self) -> None:
         with self.lock:
             if self.connection is not None:
-                self.connection.close()
-                self.connection = None
+                connection, self.connection = self.connection, None
+                # Take every entry, so that each running read ends first. Then give them back empty, so that a read
+                # that still waits for one finds the store closed.
+                for reader in [self.read_connections.get() for _ in range(READ_CONNECTIONS)]:
+                    if reader is not None:
+                        reader.close()
+                    self.read_connections.put(None)
+                connection.close()
                 self.engine.dispose()
                 if self.segments is not None:
                     self.segments.close()
