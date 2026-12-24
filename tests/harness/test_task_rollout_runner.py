@@ -1060,7 +1060,7 @@ def test_cached_task_identity_reuses_result_until_task_toml_changes(tmp_path: Pa
     assert calls == 5
 
     # A read that failed gives no digest. The next report reads again, although the directory stays as it is.
-    (task_dir / "instruction.md").write_text("another prompt\n", encoding="utf-8")
+    (task_dir / "instruction.md").write_text("a prompt of another length\n", encoding="utf-8")
     digest.clear()
     assert "digest" not in runner.cached_task_identity(task_dir)
     digest["digest"] = "d"
