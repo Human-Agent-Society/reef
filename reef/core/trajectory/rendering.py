@@ -271,7 +271,7 @@ class TeacherRequest:
     Values: ``messages`` is None, for a teacher that reads the student's own sequence, or a list of chat messages
     that a chat template takes; ``tools`` is None or a list of tools; ``max_prompt_tokens`` and ``max_tokens`` are
     non-negative ints, 0 for no limit. The constructor checks the types.
-    Purpose: a distillation stage writes it into a sample (``as_json``); the training component reads it
+    Purpose: a distillation recipe writes it into a sample (``as_json``); the training component reads it
     (``of_sample``) and renders the teacher sequence (``teacher_tokens``).
     """
 

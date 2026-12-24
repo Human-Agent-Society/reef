@@ -184,6 +184,7 @@ class TrainerJobs:
                 train_from=None if start is None or data.request is None else data.request.train_from,
                 train_from_artifact_id=train_from_artifact_id,
                 directory=held.directory,
+                data_error=held.data_error,
             )
             if committed.trains_whole_request:
                 with self.trainer._lock:

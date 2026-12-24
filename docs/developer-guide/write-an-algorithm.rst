@@ -228,7 +228,8 @@ The members of every algorithm
      - No
      - The rows that one optimizer step keeps together: ``"sample"``, the default, or ``"comparison_set"``.
 
-The members do not say how old the runs of a job may be: the recipe's script does. ``reef.train`` trains every
+The members do not say how old the runs of a job may be: the recipe's script does. Reef refuses a class that declares
+``max_artifact_lag``. ``reef.train`` trains every
 trajectory of its sets, whichever version made it. For a loss that needs data of the serving version, leave older runs
 out of ``register_set``, as the script of `TTT-Discover <../../recipes/tttd/recipe/src/run.py>`__ does with its config
 key ``max_artifact_lag``.

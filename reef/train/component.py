@@ -341,7 +341,7 @@ class TrainingBackendFacts(ABC):
         """The JSON Schema of the complete parameters of a job of ``kind`` samples, or None when the backend
         declares none.
 
-        A job's parameters are the recipe's parameters of that kind with the request's merged in. The scenario
+        A job's parameters are the backend's defaults of that kind with the request's merged in. The scenario
         contract serves the schema, so a client can validate parameters against it. ``TrainingComponent.check_job``
         still checks each job.
         """

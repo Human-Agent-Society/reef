@@ -52,7 +52,7 @@ def parse_client(value: object) -> ClientReport:
 
 
 def request_parameter(request: LearningRequest) -> dict[str, Any]:
-    """``request`` as the ``request`` job parameter of a stage that reads training requests: its ID and its fields
+    """``request`` as the ``request`` job parameter of a job that reads its request: its ID and its fields
     without the sample IDs, their source positions, and the component, which the job itself names."""
     left_out = ("samples", "sources", "extra_positions", "component")
     fields = {key: value for key, value in request.to_json().items() if key not in left_out}

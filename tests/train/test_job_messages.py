@@ -19,7 +19,6 @@ from reef.core.work.jobs import (
     JobRequestSummary,
     JobResult,
     StoredCheckpoint,
-    job_id_for,
 )
 from reef.core.work.queue import WorkItem
 from reef.core.work.training import (
@@ -190,11 +189,3 @@ def test_backend_selects_a_kind_independently_of_the_scenario_component(backend:
         queues.JOBS_CONTRACT.work_kind(check)
     with pytest.raises(ValueError):
         queues.CHECKS_CONTRACT.work_kind(kind)
-
-
-@pytest.mark.unit
-def test_job_retries_reuse_the_id_from_before_the_protocol_move() -> None:
-    identity = {"key": "dataset-1"}
-    expected = "cd1ae8b37a0186a29d6eef2c8bd5f471263249d10f2a56cd19f432a7601382e2"
-    assert jobs.job_id_for("steps", "steps:base", identity, {"n": 3, "lr": 1e-5}) == expected
-    assert job_id_for("steps", "steps:base", identity, {"lr": 1e-5, "n": 3}) == expected

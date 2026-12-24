@@ -10,9 +10,8 @@ from reef.core.training_request import TrainingRequest
 class TrainerRequests:
     """Keep queued requests in arrival order for one trainer.
 
-    ``queued`` maps each request ID to its request, oldest first. ``selected`` caches this trainer's
-    decision for a subset of those IDs. ``failures`` maps a subset of queued IDs to step errors.
-    A failed request can have a cached selection, but its failure takes precedence.
+    ``queued`` maps each request ID to its request, oldest first. ``failures`` maps a subset of queued IDs to step
+    errors.
     ``consumed`` holds IDs awaiting a durable commit and is disjoint from ``queued``.
     A consumed ID stays out of the queue until its commit is durable, even if a refresh still lists it.
     Purpose: ``RequestJobData`` owns one as ``requests``, and consumes a request when a commit takes its job data or
@@ -22,9 +21,6 @@ class TrainerRequests:
     def __init__(self) -> None:
         #: The queued requests that this trainer did not consume, by ID, oldest first.
         self.queued: dict[str, TrainingRequest] = {}
-        #: Whether this trainer takes each queued request, by ID. ``RequestJobData.next_request`` decides it once: it lists
-        #: every sample of the request, and the trainer asks on each poll.
-        self.selected: dict[str, bool] = {}
         #: What the failed step of each failed request said, by request ID.
         self.failures: dict[str, str] = {}
         #: The requests that job data of this process consumed and whose commit is not durable yet
@@ -34,12 +30,11 @@ class TrainerRequests:
     def refresh(self, requests: Iterable[TrainingRequest], failures: Mapping[str, str] | None = None) -> None:
         """Replace the queue from storage's requests, each ID once, oldest first.
 
-        Omit consumed IDs. Keep selections and failures only for remaining IDs, with supplied
-        failures taking precedence.
+        Omit consumed IDs. Keep failures only for remaining IDs; the supplied ones take
+        precedence.
         """
         queued = {request.id: request for request in requests if request.id not in self.consumed}
         self.queued = queued
-        self.selected = {key: value for key, value in self.selected.items() if key in queued}
         held = {**self.failures, **(failures or {})}
         self.failures = {key: value for key, value in held.items() if key in queued}
 
@@ -56,10 +51,9 @@ class TrainerRequests:
         """Suppress a discarded or acknowledged ID until release, even if it already left the queue.
 
         A refresh can omit a reserved request before the trainer acknowledges it. Remove any
-        remaining queue entry, selection and failure. Consuming the same ID again has no effect.
+        remaining queue entry and failure. Consuming the same ID again has no effect.
         """
         self.queued.pop(request_id, None)
-        self.selected.pop(request_id, None)
         self.failures.pop(request_id, None)
         self.consumed.add(request_id)
 

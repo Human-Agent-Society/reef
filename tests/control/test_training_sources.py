@@ -4,7 +4,7 @@ import pytest
 
 from reef.control.ingest import member_share, replay_selection, resolve_selection
 from reef.control.trainers.memory_store import memory_data_store
-from reef.control.trainers.request_job_data import RequestBatches
+from reef.control.trainers.request_job_data import RequestBatches, RequestDataError
 from reef.core.training_request import TrainingRequest, request_parameter
 from reef.protocol.base import MessageError
 from reef.protocol.samples import TrajectorySample
@@ -215,6 +215,13 @@ def test_a_group_that_a_trainer_of_an_older_reef_made_needs_one_repeat():
         RequestBatches.of(trainer_samples, listed, {"a": 2})
     batches = RequestBatches.of(trainer_samples, listed, {"a": 2, "b": 2})
     assert batches.read_repeats(0) == (2, 2)
+    # A trajectory with a group of its own trains in that one, whatever group the store holds for it.
+    samples.data.update("s", ["b"], {"group_id": "own"})
+    assert trainer_samples.training_groups(["a", "b", "gone"]) == {"a": "g", "b": "own"}
+    RequestBatches.of(trainer_samples, listed, {"a": 2})
+    samples.data.update("s", ["b"], {"group_id": "g"})
+    with pytest.raises(RequestDataError, match="need the same repeat"):
+        RequestBatches.of(trainer_samples, listed, {"a": 2})
     # The rows of the group train as one comparison set.
     assert [sample.group_id for sample in batches.read_batch(0)] == ["g", "g"]
 

@@ -11,8 +11,8 @@ harness, or learn one skill from the job's traces.
 3. Leave the changed tree in ``harness/`` and say what the job did in plain text: why nothing changed, the
    design with its How to use paragraph, and the review.
 
-The other services give the job its input and decide on its result. The samples service makes each trace from
-one reported run, control puts the request and the traces into the job, and the job's publication policy decides
+The other services give the job its input and decide on its result. Each trace is one trajectory of the request,
+control puts the request and the traces into the job, and the job's publication policy decides
 whether the tree is kept.
 """
 

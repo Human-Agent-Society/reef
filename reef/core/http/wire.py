@@ -165,8 +165,8 @@ def with_request_tags(payload: Mapping[str, Any], parsed: RequestHeaders) -> Map
     """Carry ``x-reef-tag-*`` and ``x-reef-parent`` through to the INFERENCE record's metadata, as ``tags`` and
     ``parent``.
 
-    Only inference: a tag is context about a served exchange, and the
-    stages that read one correlate on the inference side. This stores
+    Only inference: a tag is context about a served exchange, and its
+    readers correlate on the inference side. This stores
     every pair as sent; the service reads no value. The store reads ``parent`` when it links the call
     (``reef.core.trajectory.index.declared_parent``).
     """

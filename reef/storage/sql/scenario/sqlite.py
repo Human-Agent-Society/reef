@@ -1,6 +1,6 @@
 """SQLite scenario databases and scenario storage.
 
-Each scenario has one database file for its commits, settings, generated tasks, training state and evaluations. Its
+Each scenario has one database file for its commits, settings, task stores, training state and evaluations. Its
 records are record items in the storage's data store (RFC #1219).
 """
 
@@ -329,7 +329,7 @@ MAX_CACHED_SETTINGS_DATABASES = 64
 class SQLiteScenarioStorage(ItemScenarioStorage):
     """Open hashed SQLite database paths and manage their lifecycle.
 
-    Each scenario has one database file for its commits, settings, generated tasks, training state and evaluations.
+    Each scenario has one database file for its commits, settings, task stores, training state and evaluations.
     Its records are record items in ``data`` (``ItemRecordStore``). Without a directory, all state is in memory and
     lasts for the storage: every session of one scenario reads and writes the same memory database, as the services
     of one process share the store.

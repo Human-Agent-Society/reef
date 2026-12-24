@@ -118,7 +118,7 @@ def test_a_request_reads_its_samples_in_batches_and_a_poll_does_not_read_them_ag
     assert reads == pages, "the check reads the listing of the samples, one page at a time, without content"
     job_data.requests.refresh([request], None)
     assert job_data.waits() and job_data.waits()
-    assert reads == pages * 2, "the trainer decides once whether it takes a queued request"
+    assert reads == pages, "a poll reads no sample"
     assert held == [], "a check reads no sample content"
     # A sample that left the scenario does not stop the trainer from taking the request.
     gone = replace(training_request("gone", names[0]), id="with-gone")

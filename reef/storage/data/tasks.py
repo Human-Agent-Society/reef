@@ -1,12 +1,11 @@
 """Storage contracts and values for the published Harbor tasks of a scenario.
 
-A task store holds published tasks, each in the train or eval split. A
-samples class generates them. The stage saves each generation job in
-the store before any rollout. A generation holds its source record ids and the
+A task store holds published tasks, each in the train or eval split. Its
+writer saves each generation of tasks in the store before any rollout. A generation holds its source record ids and the
 directories of its candidate tasks. Each candidate then gets one outcome: the
-stage publishes it to a split, or rejects it with a reason.
+writer publishes it to a split, or rejects it with a reason.
 
-The stage chooses the split. The store keeps it and refuses writes that
+The writer chooses the split. The store keeps it and refuses writes that
 conflict with it.
 
 A task is a Harbor task directory. Its files can be text or binary, so they
@@ -24,12 +23,11 @@ the digest with :class:`TaskDirectoryDigest`, one file at a time, in the order o
 ``MAX_TASK_DIRECTORY_ENTRIES`` for the entries of one directory, and
 ``MAX_TASK_FILES`` for the files of one task.
 
-A store also keeps documents that the stage writing the store saves under
-keys of its own. The store keeps each
+A store also keeps documents that its writer saves under
+keys of its own, such as the state of a recipe run. The store keeps each
 document as text and does not read it. A document is written once. A state
 document is a second kind of document: its key can be written again and
-removed. The stage keeps there the state that changes in place, such as the
-state of its task generator.
+removed. The writer keeps there the state that changes in place.
 
 A task store belongs to a scenario session. Archiving the scenario retires its
 task stores and task files with its records and commits. Record retention
@@ -99,8 +97,8 @@ class TaskCandidate:
     published candidate has a ``split``. A rejected candidate has a non-empty
     ``error``, the reason. A pending candidate has neither.
 
-    Purpose: ``TaskStore`` makes it in ``GenerationState.candidates``. The
-    samples class reads the task directory (``TaskStore.path``) and the
+    Purpose: ``TaskStore`` makes it in ``GenerationState.candidates``. A
+    reader takes the task directory (``TaskStore.path``) and the
     outcome, to validate, publish or run the candidate, also after a restart.
     """
 
@@ -135,7 +133,7 @@ class TaskCandidate:
 class GenerationState:
     """The checkpoint of one generation job.
 
-    ``candidates`` is ``None`` until the stage saves them. An empty tuple
+    ``candidates`` is ``None`` until the writer saves them. An empty tuple
     means that the job produced no candidate.
     """
 
@@ -159,7 +157,7 @@ class GenerationState:
 
     @property
     def pending_indices(self) -> tuple[int, ...]:
-        """The indices of the candidates that have no outcome. The stage validates these, also after a restart."""
+        """The indices of the candidates that have no outcome. The writer validates these, also after a restart."""
         return tuple(index for index, candidate in enumerate(self.candidates or ()) if candidate.is_pending)
 
     def to_json(self) -> dict[str, Any]:
@@ -283,11 +281,10 @@ class TaskStore(TaskStoreReads):
     candidate order, each name once: the first candidate that published it.
     Candidates that publish one name have the same files and split.
 
-    Purpose: a samples class writes its generations and publishes their
-    candidates. Readers take the published tasks of a split (``tasks``) and their
-    directories (``path``). The stage that writes the store keeps its own
-    durable state about its tasks in ``D``. It keeps the state that changes in
-    place in ``S``, such as the state of its task generator. The store does
+    Purpose: the runs of a recipe keep their state in one (``reef.control.recipe.rounds.store``), and a scenario of an
+    older Reef has one with the tasks that it generated. Readers take the published tasks of a split (``tasks``) and their
+    directories (``path``). The writer keeps its own
+    durable state in ``D``, and the state that changes in place in ``S``. The store does
     not interpret a document of ``D`` or ``S``.
 
     The task files of the scenario are not part of the triple. They hold the
@@ -416,7 +413,7 @@ class TaskStorage(TaskReads):
     def open(self, name: str) -> TaskStore:
         """Open the task store ``name``. A store that holds nothing yet is empty.
 
-        Each samples class uses its own ``name``.
+        Each writer uses its own ``name``.
         """
 
 

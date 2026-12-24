@@ -59,8 +59,8 @@ class TrajectorySample:
         Among its fields: ``reward`` and ``feedback``, the supplied or computed training signal;
         ``source_agent_record_id``, the primary source record; ``records``, the summary of each captured call
         (``reef.core.trajectory.atif.call_summary``); ``teacher`` and ``teacher_candidates``, the teacher requests of a
-        distillation stage (``reef.core.trajectory.rendering``); ``max_tokens``, the longest sample, in tokens, that a
-        stage lets train; and ``training``.
+        distillation job (``reef.core.trajectory.rendering``); ``max_tokens``, the longest sample, in tokens, that a
+        recipe lets train; and ``training``.
         """
         extra = self.trajectory.get("extra") or {}
         if not isinstance(extra, Mapping):

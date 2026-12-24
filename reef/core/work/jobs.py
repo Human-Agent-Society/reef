@@ -15,7 +15,7 @@ import json
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Any, ClassVar, Generic, Self, TypeVar
+from typing import ClassVar, Generic, Self, TypeVar
 
 from reef.core.messages import (
     DeclarativeMessage,
@@ -34,21 +34,6 @@ from reef.core.training_request import SourceCounts, source_fields
 from reef.protocol.base import JsonValue, MessageError
 from reef.protocol.samples import SAMPLE_KINDS
 from reef.protocol.training import TrainingSource
-
-
-def job_id_for(backend: str, start: str, data_identity: object, parameters: Mapping[str, Any]) -> str:
-    """The ID of a job: a hash of its backend, start, data and parameters, so a retry gets the same ID.
-
-    ``data_identity`` is a JSON value that names the data, not the job data's
-    process-local number: a reload numbers the same rows again.
-    """
-    encoded = json.dumps(
-        {"backend": backend, "start": start, "data": data_identity, "parameters": dict(parameters)},
-        allow_nan=False,
-        separators=(",", ":"),
-        sort_keys=True,
-    ).encode()
-    return hashlib.sha256(encoded).hexdigest()
 
 
 def request_job_id(backend: str, scenario: str, component: str | None, request_id: str) -> str:

@@ -31,8 +31,8 @@ class TrainingJob(JobSource):
     to ``model`` and can continue state from ``previous_job_id``, the last job whose end the trainer committed,
     even if that job saved no checkpoint.
 
-    Reef makes the value and names the job: ``request_job_id`` for the job of a request, so a retry of the same
-    request has the same ID, and ``job_id_for`` for data without a request. A component reads it in ``submit``.
+    Reef makes the value and names the job: ``request_job_id``, so a retry of the same request has the same
+    ID. A component reads it in ``submit``.
     """
 
     job_id: str

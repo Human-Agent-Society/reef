@@ -8,15 +8,38 @@ from itertools import batched
 from typing import Any
 
 from reef.control.trainers.trainer_requests import TrainerRequests
+from reef.core.errors import InternalError, ReefError
 from reef.core.training_request import TrainingRequest, request_parameter
 from reef.protocol.samples import Sample, SampleKind, TrajectorySample
 from reef.protocol.training.job_data import JobData
+from reef.storage.data.item_kinds import task_partition
 from reef.storage.data.job_data import JobDataRef, SampleBatches, StoredJobData, WrittenSamples, job_task_files
 from reef.storage.data.job_directories import JobDirectories
+from reef.storage.data.tasks import TaskStoreError
 from reef.storage.scenario.samples import ListedSample, StoredSample, TrainerSamples, consumed_sample_id
 
 #: The most samples of a request that control reads and writes at once.
 REQUEST_BATCH_SAMPLES = 128
+#: The most sample IDs that a message names.
+NAMED_SAMPLES = 5
+
+
+class RequestDataError(ReefError, ValueError):
+    """The content of a training request gives no job data, and a later attempt gives none either.
+
+    The message says which data is wrong and what to do. The request fails with it. An error of a store or of the
+    network has another type: it keeps the request, and the next pass tries again. Its code is
+    ``request_data_unusable``.
+    """
+
+    code = "request_data_unusable"
+
+
+def named(sample_ids: Sequence[str]) -> str:
+    """``sample_ids`` for a message: the first ``NAMED_SAMPLES``, and the number of the others."""
+    first = ", ".join(repr(name) for name in sample_ids[:NAMED_SAMPLES])
+    others = len(sample_ids) - NAMED_SAMPLES
+    return first if others <= 0 else f"{first} and {others} more"
 
 
 @dataclass(frozen=True)
@@ -52,20 +75,19 @@ class RequestBatches(SampleBatches):
 
     @classmethod
     def of(cls, samples: TrainerSamples, listed: Sequence[ListedSample], repeats: Mapping[str, int]) -> RequestBatches:
-        """The batches of ``listed`` with ``repeats``. ``ValueError`` when the samples of one stored group have
-        different repeats: a later copy of the group would lack members."""
-        grouped = [entry.sample_id for entry in listed if repeats and entry.group is not None]
-        group_repeats: dict[str, int] = {}
-        for batch in batched(grouped, REQUEST_BATCH_SAMPLES):
-            for stored in samples.read(batch):
-                # A trajectory with a group of its own trains in that one.
-                if stored.group is None or (
-                    isinstance(stored.sample, TrajectorySample) and stored.sample.group_id is not None
-                ):
-                    continue
-                repeat = repeats.get(stored.sample_id, 1)
-                if group_repeats.setdefault(stored.group, repeat) != repeat:
-                    raise ValueError(f"the samples of comparison group {stored.group!r} need the same repeat")
+        """The batches of ``listed`` with ``repeats``. ``RequestDataError`` when the trajectories of one comparison
+        group have different repeats: a later copy of the group would lack members."""
+        repeated: dict[str, tuple[str, int]] = {}
+        trajectories = [entry.sample_id for entry in listed if repeats and entry.kind == "trajectory"]
+        for sample_id, group in samples.training_groups(trajectories).items():
+            repeat = repeats.get(sample_id, 1)
+            first_id, first_repeat = repeated.setdefault(group, (sample_id, repeat))
+            if first_repeat != repeat:
+                raise RequestDataError(
+                    f"the trajectories of one comparison group need the same repeat, but in the group {group!r} "
+                    f"{first_id!r} trains {first_repeat} times and {sample_id!r} {repeat} times; send a new request "
+                    "with one repeat for the sets that hold the group"
+                )
         sample_ids = [entry.sample_id for entry in listed]
         return cls(samples, tuple(batched(sample_ids, REQUEST_BATCH_SAMPLES)), repeats)
 
@@ -75,6 +97,10 @@ class RequestBatches(SampleBatches):
 
     def read_batch(self, index: int) -> tuple[Sample, ...]:
         stored = {sample.sample_id: sample for sample in self.samples.read(self.batches[index])}
+        gone = [sample_id for sample_id in self.batches[index] if sample_id not in stored]
+        if gone:
+            # The next pass lists the samples again.
+            raise InternalError(f"the samples {named(gone)} left the scenario while their job data was written")
         return tuple(self.trained_sample(stored[sample_id]) for sample_id in self.batches[index])
 
     @staticmethod
@@ -95,8 +121,9 @@ class JobReservation:
 
     Values: ``data`` is the data of a request. ``reserved_sample_ids`` holds distinct non-empty IDs of samples that
     the request names, in training order. ``parameters`` are the job's parameters. ``directory`` is the job data
-    directory of ``StoredJobData``, with the same ID, sample count and kind; any other data has none. A failed request
-    has no samples, no parameters and no directory.
+    directory of ``StoredJobData``, with the same ID, sample count and kind; any other data has none. ``data_error``
+    says why the request gives no job data (``RequestDataError``), or is None. A failed request, and one with a
+    ``data_error``, has no samples and no directory.
     Purpose: ``RequestJobData`` makes it, and ``TrainerJobs`` submits the job from it.
     """
 
@@ -104,6 +131,7 @@ class JobReservation:
     reserved_sample_ids: tuple[str, ...]
     parameters: Mapping[str, Any]
     directory: JobDataRef | None = None
+    data_error: str | None = None
 
     def __post_init__(self) -> None:
         ids = self.reserved_sample_ids
@@ -118,6 +146,8 @@ class JobReservation:
             raise ValueError("reserve each sample once, including every job row")
         if unique.difference(request.samples):
             raise ValueError("reserved samples must belong to the request")
+        if self.data_error is not None and (not self.data_error or ids or self.data.sample_count):
+            raise ValueError("a data error has a text, and its reservation holds no sample")
         if isinstance(self.data, StoredJobData):
             directory = self.directory
             if (
@@ -166,7 +196,8 @@ class RequestJobData:
 
     A job trains one request: the samples that it names and the scenario still uses, each once in the order of the
     store, or as often as the request asks. The trainer builds the data (``build``), and a commit consumes it
-    (``acknowledge``) or the trainer gives it back (``release``). The trainer's lock covers each call.
+    (``acknowledge``) or the trainer gives it back (``release``). A request that gives no job data fails, so it does not
+    hold the requests behind it (``RequestDataError``). The trainer's lock covers each call.
     Purpose: ``Trainer`` owns one as ``job_data``.
     """
 
@@ -188,28 +219,12 @@ class RequestJobData:
     # ------------------------------------------------------------ requests
 
     def next_request(self) -> TrainingRequest | None:
-        """The oldest queued request when this trainer runs it, else None.
-
-        The trainer runs a request with one or more samples that it trains (``count_samples``), and one without samples
-        when its jobs read the request (``RequestInputs.request_text``). A failed request
-        (``TrainerRequests.failure``) counts too: its commit consumes the request alone.
-        """
-        requests = self.requests
-        request = next(iter(requests.queued.values()), None)
-        if request is None or request.id in requests.failures:
-            return request
-        if not request.samples:
-            return request if self.inputs.request_text else None
-        if request.id not in requests.selected:
-            try:
-                requests.selected[request.id] = self.count_samples(request, all_stored=False) > 0
-            except ValueError:
-                # Another trainer's request.
-                requests.selected[request.id] = False
-        return request if requests.selected[request.id] else None
+        """The oldest queued request, or None. A trainer takes each request that the scenario gives it: ``build``
+        finds out whether it gives job data."""
+        return next(iter(self.requests.queued.values()), None)
 
     def waits(self) -> bool:
-        """Whether job data is reserved, or a request waits whose data ``build`` can write."""
+        """Whether job data is reserved, or a request waits."""
         return self.pending is not None or self.next_request() is not None
 
     def trains(self, listed: ListedSample) -> bool:
@@ -219,39 +234,54 @@ class RequestJobData:
             return listed.component == self.samples.trainer
         return listed.kind == "trajectory" or (listed.split == "train" and self.inputs.imported_tasks)
 
-    def count_samples(self, request: TrainingRequest, *, all_stored: bool) -> int:
-        """The number of the samples of ``request`` that the scenario uses. ``ValueError`` when this trainer cannot
-        train one of them, when they are of two kinds, and, with ``all_stored``, when the scenario does not use each.
+    def listed_samples(self, request: TrainingRequest, *, all_stored: bool) -> tuple[ListedSample, ...]:
+        """The samples of ``request`` that the scenario uses. ``RequestDataError`` when this trainer cannot train one
+        of them, when they are of two kinds, when the scenario uses none, and, with ``all_stored``, when it does not
+        use each. A request that names none needs a trainer whose jobs read the request.
 
         It reads the listing of the samples, not their content: a request can name tens of thousands of trajectories,
         whose content is gigabytes.
         """
+        if not request.samples:
+            if self.inputs.request_text:
+                return ()
+            raise RequestDataError("the request names no samples to train; name trajectory sets or benchmarks in sets")
         listed = self.samples.listed(request.samples)
-        unknown = sorted(set(request.samples) - {entry.sample_id for entry in listed})
+        used = {entry.sample_id for entry in listed}
+        unknown = sorted(set(request.samples) - used)
         if all_stored and unknown:
-            raise ValueError(f"the scenario holds no samples {unknown}")
+            raise RequestDataError(f"the scenario holds no samples {unknown}")
+        if not listed:
+            raise RequestDataError(
+                f"the scenario uses no sample of the request any more: {named(unknown)}; they were deleted, or left "
+                "the sets of the scenario. Add samples and send a new request"
+            )
         untrainable = sorted(entry.sample_id for entry in listed if not self.trains(entry))
         if untrainable:
-            raise ValueError(f"this trainer cannot train the samples {untrainable}")
+            raise RequestDataError(
+                f"this trainer cannot train the samples {untrainable}; an eval task, and a sample that another "
+                "component made, train in no job of it. Send a request without them"
+            )
         kinds: set[SampleKind] = {entry.kind for entry in listed}
         if len(kinds) > 1:
-            raise ValueError("a request names samples of one kind: trajectories or tasks")
-        return len(listed)
+            raise RequestDataError(
+                "a request names samples of one kind: trajectories or tasks. Send a request for each kind"
+            )
+        return listed
 
     def check_request(self, request: TrainingRequest) -> None:
-        """Raise ``ValueError`` unless this trainer can run ``request``: the scenario uses each sample that it names,
-        and this trainer trains them (``count_samples``). A request that names none needs a trainer whose jobs read
-        the request."""
-        if request.samples:
-            self.count_samples(request, all_stored=True)
-        elif not self.inputs.request_text:
-            raise ValueError("the request names no samples to train")
+        """Raise ``RequestDataError`` unless this trainer can run ``request``: the scenario uses each sample that it
+        names, and this trainer trains them (``listed_samples``)."""
+        self.listed_samples(request, all_stored=True)
 
     # ------------------------------------------------------------ job data
 
     def build(self) -> JobData | None:
         """The reserved data, or the data of the next request, which this call reserves (``pending``); None when no
-        request waits. The data of a failed request holds no sample. Raise as ``write_request`` does."""
+        request waits. The data of a failed request holds no sample, and neither does that of a request that gives no job
+        data: its reservation has the ``data_error``, with which the submission fails the request unless the training
+        component accepted its job before (``JobLoop.submit``). An error of a store propagates and reserves
+        nothing."""
         if self.pending is None:
             request = self.next_request()
             if request is None:
@@ -259,7 +289,14 @@ class RequestJobData:
             if self.requests.failure(request.id) is not None:
                 self.pending = JobReservation(JobData(self.data_id(request), (), request=request), (), {})
             else:
-                self.pending = self.write_request(request)
+                try:
+                    self.pending = self.write_request(request)
+                except RequestDataError as exc:
+                    data, parameters = (
+                        JobData(self.data_id(request), (), request=request),
+                        self.job_parameters(request),
+                    )
+                    self.pending = JobReservation(data, (), parameters, data_error=str(exc))
         return self.pending.data
 
     def data_id(self, request: TrainingRequest) -> str:
@@ -283,18 +320,32 @@ class RequestJobData:
         component releases its data, and the worker polls every two seconds: without the cache, each poll would read
         every named sample again.
 
-        The commit consumes every sample of the data. Raise ``ValueError`` as ``RequestBatches.of`` does.
+        The commit consumes every sample of the data. Raise ``RequestDataError`` when the content of the request gives
+        no data: as ``listed_samples`` and ``RequestBatches.of`` do, for a sample that the data store refuses to encode
+        (``ValueError``), and for a task whose files the task file store does not hold.
         """
         # The digest reads no content, so an unchanged request costs one query for each batch and no sample.
         identity = self.samples.identity_digest(request.samples)
         written = self.written
         if written is not None and written.reservation.request == request and written.identity == identity:
             return written.reservation
-        listed = self.samples.listed(request.samples)
+        listed = self.listed_samples(request, all_stored=False)
         batches = RequestBatches.of(self.samples, listed, request.repeated_samples)
         data_id = self.data_id(request)
-        directory = self.job_directories.write_batches(data_id, batches)
-        self.copy_task_files(directory)
+        try:
+            directory = self.job_directories.write_batches(data_id, batches)
+            self.copy_task_files(directory)
+        except TaskStoreError:
+            # The type does not say whether the store lost the files or does not answer now, so ask it.
+            missing = self.missing_task_files(listed)
+            if not missing:
+                raise
+            raise RequestDataError(
+                f"the task file store holds no files of the tasks {named(missing)}; upload these tasks again and send "
+                "a new request"
+            ) from None
+        except ValueError as exc:
+            raise RequestDataError(f"the samples of the request give no job data: {exc}") from exc
         data = StoredJobData(
             data_id, (), request=request, written_samples=WrittenSamples(directory.kind, directory.sample_count)
         )
@@ -302,6 +353,16 @@ class RequestJobData:
         reservation = JobReservation(data, sample_ids, self.job_parameters(request), directory)
         self.written = WrittenRequest(identity, reservation)
         return reservation
+
+    def missing_task_files(self, listed: Sequence[ListedSample]) -> list[str]:
+        """The tasks of ``listed`` whose files the task file store of the scenario's samples does not hold."""
+        data = self.samples.data
+        partition = task_partition(self.samples.store.owner)
+        return [
+            entry.sample_id
+            for entry in listed
+            if entry.kind == "task" and not data.task_files.contains(partition, entry.digest, entry.sample_id)
+        ]
 
     def copy_task_files(self, directory: JobDataRef) -> None:
         """Copy the task files that ``directory`` names to the store of the job data directories, when the scenario's
@@ -327,7 +388,8 @@ class RequestJobData:
         """Reserve every sample that the request of the reserved data names, so that ``acknowledge`` consumes them.
         Raise as ``reservation`` does."""
         held = self.reservation(data_id)
-        self.pending = replace(held, reserved_sample_ids=held.request.samples)
+        # The accepted job has its data, whatever the request gives now.
+        self.pending = replace(held, reserved_sample_ids=held.request.samples, data_error=None)
 
     def acknowledge(self, data_id: str) -> frozenset[str]:
         """End the reservation: a commit submits the job of its data. Return what the commit consumes,
@@ -361,4 +423,11 @@ class RequestJobData:
             self.written = None
 
 
-__all__ = ["REQUEST_BATCH_SAMPLES", "JobReservation", "RequestBatches", "RequestInputs", "RequestJobData"]
+__all__ = [
+    "REQUEST_BATCH_SAMPLES",
+    "JobReservation",
+    "RequestBatches",
+    "RequestDataError",
+    "RequestInputs",
+    "RequestJobData",
+]

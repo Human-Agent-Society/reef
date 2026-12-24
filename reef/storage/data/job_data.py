@@ -120,7 +120,7 @@ class WrittenSamples:
 
 @dataclass(frozen=True)
 class StoredJobData(JobData):
-    """Job data for a batch pipeline whose samples already live in a directory.
+    """Job data whose samples already live in a directory.
 
     The job still observes the original count and kind. Holding a second
     in-memory copy would defeat batching.

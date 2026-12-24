@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import hashlib
+import json
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from threading import Event
+from typing import Any
 
 from reef.protocol.samples import Sample, TaskFiles, TaskSample
 from reef.protocol.training.job_data import JobData
@@ -65,3 +68,9 @@ class FixedBatches(SampleBatches):
         self.read_order.append(index)
         self.read[index].set()
         return self.batches[index]
+
+
+def content_job_id(backend: str, start: str, data_identity: object, parameters: Mapping[str, Any]) -> str:
+    """An ID for a job without a request: equal content gives equal IDs."""
+    content = {"backend": backend, "start": start, "data": data_identity, "parameters": dict(parameters)}
+    return hashlib.sha256(json.dumps(content, sort_keys=True).encode()).hexdigest()

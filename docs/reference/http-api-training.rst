@@ -144,6 +144,17 @@ Each entry of ``requires`` has:
 **When a request fails.** A failed request does not run again. Its commit has ``skipped: "request failed"`` and
 ``error``, and the samples stay untrained. Reef cancels a job that the training service holds for it.
 
+**When the data changed before the job.** A request waits in the queue, and its samples can change meanwhile. A sample
+that was deleted or left the scenario is left out, and the job trains the others. The request fails with
+``RequestDataError`` in these cases, and ``error`` names the data and says what to do:
+
+- No sample is left.
+- A sample became an ``eval`` task.
+- The trajectories of one comparison group have different repeats.
+- The task file store holds no files of a task.
+
+The next request runs then. When the store does not answer, the request stays ``queued``, and Reef tries again.
+
 **When Reef cannot submit the job.** Control submits the job of a request to the training service. A lost connection
 does not fail the request. The request stays ``queued``, and Reef submits it again. When the training service accepted
 the job before the connection broke, Reef uses that job, also when the job ended since. So a request has at most one job

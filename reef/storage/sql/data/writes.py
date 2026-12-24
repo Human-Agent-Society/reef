@@ -146,8 +146,8 @@ class ItemWrites:
                 and isinstance(item.content, Mapping)
                 and item.item_id not in existing
             ]
-            # Less content waits in the rows for ``maintain``: a segment for each small write, such as one sample that
-            # a stage made, costs a reader one request for each item.
+            # Less content waits in the rows for ``maintain``: a segment for each small write, such as one
+            # trajectory, costs a reader one request for each item.
             if new and sum(len(text.encode("utf-8")) for _, text in new) >= CREATE_SEGMENT_BYTES:
                 lines = self.database.write_segment(partition, [text for _, text in new])
                 places = {item_id: line for (item_id, _), line in zip(new, lines, strict=True)}

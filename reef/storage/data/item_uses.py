@@ -33,24 +33,18 @@ class ItemUses(ABC):
         after: int = 0,
         limit: int = MAX_QUERY_LIMIT,
         content: bool = True,
-        excluding_origin: str | None = None,
     ) -> tuple[ItemUse, ...]:
         """The uses by ``scenario`` of the items of ``kinds`` of ``owner``, in the order of their sequences: the uses
         after ``after``, at most ``limit``.
 
         The store reads no item of another kind. Without ``content``, each item's ``content`` is None, and the store
-        does not read it. With ``excluding_origin``, the record items that this scenario made are left out. A trainer
-        reads its scenario's items with it.
+        does not read it.
         """
 
     @abstractmethod
     def splits(self, owner: str, scenario: str, item_ids: Sequence[str]) -> dict[str, frozenset[str]]:
         """Map each ID of ``item_ids`` that ``scenario`` uses to the set of the splits of its uses. An ID that the
         scenario does not use is not a key."""
-
-    @abstractmethod
-    def last_sequence(self, owner: str, scenario: str) -> int:
-        """The sequence of the newest use by ``scenario``, or 0 when it has none."""
 
     @abstractmethod
     def record_watermarks(self, owner: str) -> dict[str, int]:

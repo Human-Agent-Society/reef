@@ -54,6 +54,10 @@ class TextEpochsObjective(ExampleObjective):
     supports_multiple_epochs = "yes"  # type: ignore[assignment]
 
 
+class LaggedObjective(ExampleObjective):
+    max_artifact_lag = 2
+
+
 def plain_preparation(batch, state):
     return TrainingSignal("skip", state)
 
@@ -112,6 +116,7 @@ def test_a_class_reference_resolves_without_any_table():
         ("SlimeAlgorithm", "names an abstract class"),
         ("NamelessObjective", "non-empty name"),
         ("TextEpochsObjective", "supports_multiple_epochs as a bool"),
+        ("LaggedObjective", "declares max_artifact_lag"),
     ],
 )
 def test_a_reference_to_no_valid_objective_is_refused(reference, message):

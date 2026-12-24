@@ -33,7 +33,7 @@ from reef.inference.types import RuntimeContractError
 
 logger = logging.getLogger(__name__)
 
-#: How soon a worker whose trainer has a training job or a pipeline background job running looks again.
+#: How soon a worker whose trainer has a job that runs, or that waits for its check, looks again.
 POLL_SECONDS = 2.0
 #: How long a worker waits after the first failed cycle in a row; each further failure doubles the wait.
 FIRST_RETRY_SECONDS = 2.0

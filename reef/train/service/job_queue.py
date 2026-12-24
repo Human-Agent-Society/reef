@@ -187,11 +187,11 @@ def job_json(item: WorkItem) -> dict[str, JsonValue]:
       gives it, with its ``changed_parts``. A progress entry that another release of Reef wrote in another form
       is left out: such a job reads as failed (``JobQueueComponent.status``).
     - ``result``: ``{"state": "finished", "metrics": {...}}`` once the job finished, else None.
-    - ``parameters``: the job's parameters, a JSON object: the recipe's parameters for the kind of the job's
+    - ``parameters``: the job's parameters, a JSON object: the backend's defaults for the kind of the job's
       samples, with the request's parameters merged in. They hold the training ``method`` and the
-      ``scheduling`` when the recipe or the request gives them.
+      ``scheduling`` when one of the two gives them.
     - ``sources``: selected inputs and their counts at admission, when known. Sources may overlap.
-      Automatic jobs have no explicit selection.
+      A job without a selection has none.
     - ``sample_count``: the number of samples in the job's data, an integer from 0.
     - ``sample_kind``: ``"trajectory"`` or ``"task"``, the kind of the job's samples, which one job never mixes;
       None for data with no sample.

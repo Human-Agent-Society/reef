@@ -30,6 +30,7 @@ from reef.core.training_request import TrainingRequest
 from reef.protocol.base import ReefError
 from reef.protocol.training.job_data import JobData, JobOutcome
 from reef.storage.data.items import NewItem
+from reef.storage.data.job_data import job_data_key
 from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.sql.data.store import SQLiteDataStore
@@ -74,7 +75,9 @@ class FakeComponent(TrainingComponent):
 
 
 def batch(name: str = "b") -> JobData:
-    return JobData(name, (policy_trajectory(f"s-{name}", (1, 2, 3), (1, 1), (-0.1, -0.2), 1.0, artifact_id="v1"),))
+    """The data of the request ``name``."""
+    rows = (policy_trajectory(f"s-{name}", (1, 2, 3), (1, 1), (-0.1, -0.2), 1.0, artifact_id="v1"),)
+    return JobData(name, rows, request=TrainingRequest("fit", "", "", id=name))
 
 
 FINISHED = JobOutcome("j0", "fake", "finished")
@@ -130,43 +133,30 @@ def test_a_ready_batch_is_one_submitted_job_whose_commit_consumes_it(component):
     assert result.artifact is None and result.training_job_id == job.job_id
     assert result.metrics["training_job"] == {"job_id": job.job_id, "backend": "fake", "event": "submitted"}
     assert JobLoopState.from_dict(result.state).jobs == (RunningJob(job.job_id, "fake:base"),)
-    # The same rows are the same job, whatever the batch's number; another scenario's are another job.
-    assert (
-        loop.submit(
-            JobLoopState("fake:base"), JobData("renumbered", batch().samples), PARAMETERS
-        ).result.training_job_id
-        == job.job_id
-    )
+    # Another scenario's request is another job.
     other_scenario = loop_with(component, scenario="code").submit(JobLoopState("fake:base"), batch(), PARAMETERS)
     assert other_scenario.result.training_job_id != job.job_id
-    # The next job of the same trainer is another job, even with the same data from the same start.
-    later = loop.submit(JobLoopState("fake:base", finished_jobs=1, last_job=FINISHED), batch(), PARAMETERS)
-    assert later.result.training_job_id != job.job_id
+    with pytest.raises(ValueError, match="the data of a training request"):
+        loop.submit(JobLoopState("fake:base"), replace(batch(), request=None), PARAMETERS)
+    assert len(component.jobs) == 2
 
 
 @pytest.mark.unit
 def test_a_request_names_one_job_whatever_changes_between_two_submissions(component):
     loop = loop_with(component)
-    state = JobLoopState("fake:base")
-
-    def job_id(request_id: str, state: JobLoopState, name: str = "one", parameters=PARAMETERS) -> str:
-        request = TrainingRequest("prefer tests", "session-1", "artifact-1", id=request_id)
-        return loop.job_id(state, state.start, replace(batch(name), request=request), parameters)
-
-    first = job_id("r1", state)
-    assert first == job_id("r1", JobLoopState("fake:base", finished_jobs=1, last_job=FINISHED))
-    assert first == job_id("r1", JobLoopState("fake:other"), "two", {"learning_rate": 0.5})
-    assert first != job_id("r2", state)
+    submitted = loop.submit(JobLoopState("fake:base"), batch("r1"), PARAMETERS).result.training_job_id
+    later = JobLoopState("fake:other", finished_jobs=1, last_job=FINISHED)
+    changed = replace(batch("two"), request=batch("r1").request)
+    assert loop.submit(later, changed, {"learning_rate": 0.5}).result.training_job_id == submitted
+    assert loop.job_id(batch("r1").request) == submitted != loop.job_id(batch("r2").request)
     beside = JobLoop(component, scenario=loop.scenario, scenario_component="harness")
-    request = TrainingRequest("prefer tests", "session-1", "artifact-1", id="r1")
-    assert first != beside.job_id(state, "fake:base", replace(batch(), request=request), PARAMETERS)
+    assert beside.job_id(batch("r1").request) != submitted
 
 
 @pytest.mark.unit
-def test_naming_a_job_hashes_the_key_of_its_rows_and_holds_no_row(component):
+def test_the_key_of_job_data_holds_no_row():
     """A request can name tens of thousands of trajectories, whose content is gigabytes, and the control process
-    names the job. So the identity hashes the rows' key, and no string of the rows is ever built."""
-    loop = loop_with(component)
+    computes the key of the rows. So no string of all the rows is ever built."""
     rows = tuple(
         policy_trajectory(f"s-{index}", tuple(range(4000)), (1,) * 3999, (-0.1,) * 3999, 1.0, artifact_id="v1")
         for index in range(16)
@@ -176,7 +166,7 @@ def test_naming_a_job_hashes_the_key_of_its_rows_and_holds_no_row(component):
 
     tracemalloc.start()
     try:
-        loop.job_id(JobLoopState("fake:base"), "fake:base", data, PARAMETERS)
+        job_data_key(data)
         peak = tracemalloc.get_traced_memory()[1]
     finally:
         tracemalloc.stop()
@@ -184,12 +174,11 @@ def test_naming_a_job_hashes_the_key_of_its_rows_and_holds_no_row(component):
     # The peak is one row, as a str and as its UTF-8. A string of all the rows takes 16 rows or more. The limit is
     # between the two, because the trace also counts what other threads allocate.
     assert peak < 10 * row_bytes
-    # The key stands for the rows: equal rows keep one ID, and dropping one gives another.
-    one_id, same_id, other_id = (
-        loop.job_id(JobLoopState("fake:base"), "fake:base", named, PARAMETERS)
-        for named in (JobData("r1", rows[:2]), JobData("r2", rows[:2]), JobData("r1", rows[:1]))
+    # The key stands for the rows: equal rows keep one key, and dropping one gives another.
+    one, same, other = (
+        job_data_key(named) for named in (JobData("r1", rows[:2]), JobData("r2", rows[:2]), JobData("r1", rows[:1]))
     )
-    assert one_id == same_id != other_id
+    assert one == same != other
 
 
 @pytest.mark.unit
@@ -197,7 +186,7 @@ def test_every_job_names_its_scenario_component_and_the_job_that_the_trainer_com
     loop = JobLoop(component, scenario="math", scenario_component="weights")
     loop.submit(JobLoopState("fake:base"), batch(), PARAMETERS)
     ended = JobOutcome("job-0", "fake", "finished")
-    loop.submit(JobLoopState("fake:base", finished_jobs=1, last_job=ended), batch(), PARAMETERS)
+    loop.submit(JobLoopState("fake:base", finished_jobs=1, last_job=ended), batch("next"), PARAMETERS)
     assert [(job.component, job.previous_job_id) for job in component.jobs] == [
         ("weights", None),
         ("weights", "job-0"),

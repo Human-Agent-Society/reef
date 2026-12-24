@@ -103,7 +103,7 @@ class RecordRetention:
 
 
 class RecordStore(ABC):
-    """Persist records independently of the stages that read them.
+    """Persist records independently of their readers.
 
     Reads are scoped to the supplied scenario. Record ids are
     unique across the store: retries with identical content are idempotent,

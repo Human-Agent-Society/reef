@@ -130,21 +130,6 @@ class ListedSample:
         )
 
 
-class SampleListing(ABC):
-    """The listing of a scenario's stored samples, without their content.
-
-    Operations: ``listing`` returns the samples whose use sequence is above ``after_sequence``, in use order, at most
-    ``limit``, only ``kind``'s if given; it changes nothing. Purpose: ``SampleStore`` is one; code that only
-    lists a scenario's samples takes this type.
-    """
-
-    @abstractmethod
-    def listing(
-        self, *, after_sequence: int = 0, limit: int = 256, kind: SampleKind | None = None
-    ) -> tuple[ListedSample, ...]:
-        """The listing of the samples after ``after_sequence``, at most ``limit``, only ``kind``'s if given."""
-
-
 class TrainingState(ABC):
     """The training state of one scenario: what its trainers trained and consumed.
 
@@ -177,7 +162,7 @@ class MemoryTrainingState(TrainingState):
 
 
 @dataclass(frozen=True)
-class SampleStore(SampleListing):
+class SampleStore:
     """The sample store of one scenario: the data items that it trains on, read as samples, with its training state.
 
     Values: ``data`` is the deployment's data store, ``owner`` the scenario's owner there, ``scenario`` its name and
@@ -284,6 +269,27 @@ class SampleStore(SampleListing):
             listed.extend(self.listed_sample(use, counts.get(use.item.item_id, {})) for use in chunk)
         return tuple(listed)
 
+    def training_groups(self, sample_ids: Sequence[str]) -> dict[str, str]:
+        """The comparison group in which each trajectory of ``sample_ids`` trains, by its ID, in the order of the
+        items; a trajectory without a group has no entry. It is the ``group_id`` of the sample, else the ``group``
+        that the store holds for it (``StoredSample``). The call reads no content."""
+        items = [
+            item
+            for batch in batched(dict.fromkeys(sample_ids), MAX_QUERY_LIMIT)
+            for item in self.data.read_many(
+                self.owner, list(self.data.uses.splits(self.owner, self.scenario, batch)), content=False
+            )
+            if item.kind == "trajectory"
+        ]
+        groups: dict[str, str] = {}
+        for item in sorted(items, key=lambda item: item.sequence):
+            group = item.metadata.get("group_id")
+            if group is None and self.own_origin(item) is not None:
+                group = item.metadata.get("group")
+            if group is not None:
+                groups[item.item_id] = group
+        return groups
+
     def identity_digest(self, sample_ids: Sequence[str]) -> str:
         """A SHA-256 over the identity of each item of ``sample_ids`` that the scenario uses, in the order of
         ``read``: its ID, the digest of its content, the split of its use, and its metadata.
@@ -380,6 +386,9 @@ class TrainerSamples:
     def listed(self, sample_ids: Sequence[str]) -> tuple[ListedSample, ...]:
         return self.store.listed(sample_ids)
 
+    def training_groups(self, sample_ids: Sequence[str]) -> dict[str, str]:
+        return self.store.training_groups(sample_ids)
+
     def identity_digest(self, sample_ids: Sequence[str]) -> str:
         return self.store.identity_digest(sample_ids)
 
@@ -394,7 +403,6 @@ __all__ = [
     "STALE_KEY",
     "ListedSample",
     "MemoryTrainingState",
-    "SampleListing",
     "SampleStore",
     "StoredSample",
     "TrainerSamples",

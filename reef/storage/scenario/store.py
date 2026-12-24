@@ -137,8 +137,9 @@ class ScenarioStore(ABC):
     @property
     @abstractmethod
     def training_state(self) -> TrainingState:
-        """The training state of this scenario: the train counts of its samples and the records that its stages
-        consumed. It closes with this session, and survives a restart if ``durable`` is true."""
+        """The training state of this scenario: the train counts of its samples and the records that the
+        trainers of an older Reef consumed. It closes with this session, and survives a restart if ``durable`` is true.
+        """
 
     @property
     @abstractmethod
@@ -204,7 +205,7 @@ class ScenarioStorage(ABC):
     shared resources only; sessions remain owned by their scenarios.
 
     Every piece of per-scenario state that Reef owns goes through this
-    interface: records, commits, generated tasks, training state and evaluations through sessions, settings
+    interface: records, commits, task stores, training state and evaluations through sessions, settings
     through ``read_settings``, ``write_settings`` and ``advance_owner_change``. ``task_reads`` and ``append_record``
     serve a caller that needs the task stores or the records alone, once. Archiving a scenario
     retires all of it. Reef keeps scenarios in SQLite or PostgreSQL (``storage.record_backend``).
