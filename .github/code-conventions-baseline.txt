@@ -610,7 +610,6 @@ underscore-name|tests/slime_backend/test_opsd_worker.py|1
 underscore-name|tests/slime_backend/test_qwen35_bridge.py|8
 underscore-name|tests/slime_backend/test_rollout_recovery.py|8
 underscore-name|tests/slime_backend/test_sao_parity.py|4
-underscore-name|tests/slime_backend/test_sao_reference.py|1
 underscore-name|tests/slime_backend/test_sao_slime_component.py|7
 underscore-name|tests/slime_backend/test_scheduler_resume.py|1
 underscore-name|tests/slime_backend/test_sglang_arguments.py|1

@@ -939,11 +939,12 @@ def test_task_generation_contracts_do_not_depend_on_their_consumers() -> None:
             assert _imports_of(imported, dependency) == [], module_name
 
 
-def test_execution_jobs_depend_only_on_processes_and_lifecycle() -> None:
+def test_execution_jobs_depend_only_on_processes_lifecycle_and_the_cancellation_wait() -> None:
     # Keep the shared worker independent of the sandbox subsystem.
     assert all(
         target.split(".")[0] in sys.stdlib_module_names
         or target.startswith(("reef.execution.processes.", "reef.execution.lifecycle."))
+        or target == "reef.core.cancellation.wait_ended"
         for target in module_imports(source_of("reef.execution.jobs"))
     )
 
