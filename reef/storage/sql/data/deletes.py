@@ -137,15 +137,21 @@ class ItemDeletes(DeletedItems):
         return tuple(stored_item(rows[item_id]) for item_id in wanted)
 
     def delete_rows(self, connection: Connection, owner: str, rows: Mapping[str, RowMapping]) -> None:
-        """Move the items ``rows`` of ``owner``, by item ID, to ``data_deleted_item``, and end their uses and sets."""
+        """Move the items ``rows`` of ``owner``, by item ID, to ``data_deleted_item``, and end their uses and sets.
+
+        ``rows`` was read without a lock. An item that another write deleted since then is left out, and so is a new
+        item with its ID: the caller did not check that one."""
         items, deleted = self.database.items_table, self.database.deleted_table
         # A deleted item with the same ID goes for good, and its record's node is released under its lock too.
         earlier = list(self.deleted_rows(connection, owner, list(rows)).values())
-        metadata = {item_id: json.loads(row["metadata_json"]) for item_id, row in rows.items()}
         self.item_uses.lock_uses(
-            connection, owner, [*metadata.values(), *(json.loads(row["metadata_json"]) for row in earlier)]
+            connection, owner, [json.loads(row["metadata_json"]) for row in (*rows.values(), *earlier)]
         )
-        self.purge_rows(connection, owner, earlier)
+        # Every delete locks its items before it writes a deleted item, so two deletes of one item do not deadlock.
+        locked = self.database.rows(connection, owner, list(rows), lock=True, content=False)
+        rows = {item_id: row for item_id, row in locked.items() if row["sequence"] == rows[item_id]["sequence"]}
+        metadata = {item_id: json.loads(row["metadata_json"]) for item_id, row in rows.items()}
+        self.purge_rows(connection, owner, [row for row in earlier if row["item_id"] in rows])
         names = [column.name for column in items.columns]
         deleted_at = time.time()
         for batch in batches(rows):

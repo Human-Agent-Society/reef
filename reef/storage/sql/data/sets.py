@@ -13,6 +13,7 @@ from reef.core.work.data import check_owner
 from reef.storage.data.items import ItemGroup
 from reef.storage.data.sets import HOLD_ITEM_KINDS, ScenarioHold, ScenarioHolds, check_held, check_hold, held_sets
 from reef.storage.data.task_collections import CollectionNotFoundError, TaskCollection, collection_benchmarks
+from reef.storage.data.tasks import SPLIT_NAMES
 from reef.storage.sql.data.database import SQLDataDatabase
 from reef.storage.sql.tables import IN_LIST_SIZE, batches
 
@@ -410,6 +411,8 @@ class ItemSets(ScenarioHolds):
 
     def holders(self, owner: str, kind: str, names: Sequence[str], *, split: str | None = None) -> tuple[str, ...]:
         check_owner(owner)
+        if split is not None and split not in SPLIT_NAMES:
+            raise ValueError(f"a hold's split is one of {', '.join(SPLIT_NAMES)}")
         with self.database.transaction(read_only=True) as connection:
             holds = self.holds_of(connection, owner, {kind: names})
         return tuple(

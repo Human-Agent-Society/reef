@@ -114,6 +114,8 @@ class RecordStore(ABC):
     retention deletes a record. Reads include all retained bodies regardless of consumption.
     Implementations serialize conflicting writes so callers
     can append while training and eviction run in other threads.
+    The records outlive the scenario's storage session: reads stay valid after ``close``, so a
+    caller can take the store under the scenario's lock and read without the lock.
     """
 
     @abstractmethod

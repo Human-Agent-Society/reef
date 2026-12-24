@@ -6,11 +6,13 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Awaitable, Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
 from aiohttp.test_utils import TestClient
+from tests.support.polling import became_true
 from tests.support.records import inference, report
 from tests.support.round_scripts import TOKEN, SavingComponent, bearer
 from tests.support.runtime_stubs import RecordedJob, StubInferenceRuntime, live_objects
@@ -26,6 +28,7 @@ from reef.samples.context import PipelineContext
 from reef.samples.reports import ReportContext
 from reef.samples.scored_rollout import ScoredRolloutSamples
 from reef.storage.data.queries import ItemFilter
+from reef.storage.scenario.record_items import ItemRecordStore
 
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
 ROUND = "/reef/scenarios/s/rounds/v1"
@@ -473,21 +476,43 @@ def test_a_record_s_teacher_and_weight_are_in_each_of_its_trajectories(tmp_path:
 
 
 @pytest.mark.integration
-def test_a_record_or_a_call_that_the_scenario_no_longer_keeps_is_skipped(tmp_path: Path) -> None:
+def test_a_record_or_a_call_that_the_scenario_no_longer_keeps_is_skipped(tmp_path: Path, monkeypatch) -> None:
     dispatcher = dispatcher_for(tmp_path)
+    read_ids: list[str] = []
+    lock_was_free: list[bool] = []
+    read_many = ItemRecordStore.read_many
+
+    def recorded_read(records, scenario, record_ids):
+        def takes_the_lock() -> bool:
+            with dispatcher.lifecycle.registry.lock_for("s", blocking=False) as acquired:
+                return acquired
+
+        read_ids.extend(record_ids)
+        with ThreadPoolExecutor(1) as pool:
+            # A worker can hold the lock for a moment. It never becomes free while the caller of this read holds it.
+            lock_was_free.append(pool.submit(became_true, takes_the_lock).result())
+        return read_many(records, scenario, record_ids)
 
     async def check(client: TestClient, run_id: str, src: dict[str, str]) -> None:
         for number in range(2):
             dispatcher.records.accept_record(call(f"i{number}", "2+2?"))
             metadata = {"teacher_context": "Answer: 4"}
             dispatcher.records.accept_record(report(f"r{number}", f"i{number}", scenario="s", metadata=metadata))
+        dispatcher.records.accept_record(call("i2", "3+3?"))
+        dispatcher.records.accept_record(report("r2", "i1", "i2", scenario="s"))
         # Retention removed the call of r1 since the script read r1.
         remove_records(dispatcher, "i1")
+        monkeypatch.setattr(ItemRecordStore, "read_many", recorded_read)
         # A record that the scenario does not keep, and a report whose call is gone, give no trajectory.
-        made = await client.post(f"{ROUND}/sets", headers=src, json={"key": "k", "records": ["r0", "r1", "gone"]})
+        made = await client.post(
+            f"{ROUND}/sets", headers=src, json={"key": "k", "records": ["r0", "r1", "r2", "gone"]}
+        )
         assert made.status == 200, await made.text()
         result = await made.json()
-        assert (result["trajectory_count"], result["skipped"]) == (1, ["r1", "gone"])
+        assert (result["trajectory_count"], result["skipped"]) == (1, ["r1", "r2", "gone"])
+        # r2 gives no trajectory without i1, so its other call is not read. No read holds the scenario's lock.
+        assert "i0" in read_ids and "i2" not in read_ids
+        assert lock_was_free and all(lock_was_free)
 
     in_round(dispatcher, check)
 

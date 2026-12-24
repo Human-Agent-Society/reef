@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 
 from sqlalchemy import Column, FromClause, Table, and_, exists, func, select
+from sqlalchemy.engine import RowMapping
 from sqlalchemy.sql.elements import ColumnElement
 
 from reef.core.trajectory.index import RecordLink
@@ -258,24 +259,20 @@ class ItemReads:
                         sequence = int(row["sequence"])
                         linked[sequence] = item_id
                         linked_by_item[item_id] = sequence
+            nodes: dict[int, RowMapping] = {}
             if linked:
+                trajectory_nodes = self.database.trajectory_nodes(owner)
+                # The path query also tells which nodes have a stored item, so the number of queries does not grow
+                # with the length of a trajectory.
+                is_stored = exists().where(
+                    items.c.owner == owner, items.c.sequence == trajectory_nodes.nodes.table.c.node_sequence
+                )
                 nodes = {
                     int(row["node_sequence"]): row
-                    for row in self.database.trajectory_nodes(owner).paths(
-                        connection, linked, "agent_record_id", "entry_count"
+                    for row in trajectory_nodes.paths(
+                        connection, linked, "agent_record_id", "entry_count", is_stored.label("is_stored")
                     )
                 }
-                stored = set(linked)
-                for ancestors in batches(sorted(set(nodes) - stored)):
-                    stored.update(
-                        int(sequence)
-                        for sequence in connection.scalars(
-                            select(items.c.sequence).where(items.c.owner == owner, items.c.sequence.in_(ancestors))
-                        )
-                    )
-            else:
-                nodes = {}
-                stored = set()
         chains: dict[str, tuple[tuple[str, int], ...]] = {}
         for item_id in present:
             start = linked_by_item.get(item_id)
@@ -286,7 +283,7 @@ class ItemReads:
             current: int | None = start
             while current is not None:
                 node = nodes[current]
-                if current in stored:
+                if node["is_stored"]:
                     path.append((str(node["agent_record_id"]), int(node["entry_count"])))
                 parent = node["parent_sequence"]
                 current = None if parent is None else int(parent)

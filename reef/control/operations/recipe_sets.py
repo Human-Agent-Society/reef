@@ -465,12 +465,13 @@ def set_trajectories(
 def group_trajectories(
     dispatcher: Dispatcher, scenario: str, group: Sequence[str], chosen: Mapping[str, RecordChoice]
 ) -> tuple[list[tuple[str, Mapping[str, Any], str | None]], list[str]]:
-    """``set_trajectories`` for the records ``group``, in their order. It takes the scenario's lock only for the
-    reads."""
+    """``set_trajectories`` for the records ``group``, in their order. It reads without the scenario's lock, so
+    that new records do not wait for it."""
     trajectories: list[tuple[str, Mapping[str, Any], str | None]] = []
     skipped: list[str] = []
     with dispatcher.lifecycle.access.locked(scenario) as current:
-        available, paths = set_calls(current.records, scenario, group, chosen)
+        records = current.records
+    available, paths = set_calls(records, scenario, group, chosen)
     for record_id in group:
         if record_id not in paths:
             # Retention removed it, or it never was: a script's records may be older than what the scenario keeps.
@@ -512,7 +513,7 @@ def set_calls(
     report."""
     available = records.read_many(scenario, record_ids)
     ends: dict[str, tuple[str, ...]] = {}
-    whole: list[str] = []
+    wanted: list[str] = []
     for record_id in record_ids:
         record = available.get(record_id)
         if record is None:
@@ -522,9 +523,9 @@ def set_calls(
         if choice.calls is not None and not is_report:
             raise ValueError(f"record {record_id!r} is no report: only a report names calls")
         ends[record_id] = tuple(record.references) if is_report else (record_id,)
-        if choice.calls is None and not choice.gives_calls_alone:
-            whole.extend(ends[record_id])
-    resolved = records.trajectories(scenario, whole) if whole else {}
+        wanted.extend(ends[record_id] if choice.calls is None else choice.calls)
+    # A call that the scenario does not keep has no entry.
+    resolved = records.trajectories(scenario, wanted) if wanted else {}
     paths: dict[str, tuple[tuple[str, ...], ...]] = {}
     for record_id, record_ends in ends.items():
         choice = chosen.get(record_id, RecordChoice())
@@ -534,7 +535,10 @@ def set_calls(
             paths[record_id] = tuple((end,) for end in record_ends)
         else:
             paths[record_id] = tuple(resolved.get(end, ()) for end in record_ends)
-    named = dict.fromkeys(call for given in paths.values() for calls in given for call in calls)
+    # A record with a missing call gives no trajectory, so the content of its other calls is not read.
+    kept = {call for path in resolved.values() for call in path} | set(resolved) | set(available)
+    complete = [given for given in paths.values() if all(calls and kept.issuperset(calls) for calls in given)]
+    named = dict.fromkeys(call for given in complete for calls in given for call in calls)
     missing = [call for call in named if call not in available]
     if missing:
         available.update(records.read_many(scenario, missing))

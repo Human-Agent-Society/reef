@@ -32,8 +32,10 @@ from reef.storage.scenario.record_items import (
 )
 from reef.storage.scenario.records import AppendResult, RecordConflictError
 from reef.storage.scenario.store import ScenarioSettings
+from reef.storage.sql.data import reads
 from reef.storage.sql.data.store import SQLiteDataStore
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+from reef.storage.sql.tables import batches
 
 
 def record(record_id: str, request_type: RequestType = RequestType.REPORT, **payload) -> AgentRecord:
@@ -451,7 +453,9 @@ def test_append_new_record_hashes_once_and_skips_empty_read_many(item_records, m
 
 
 @pytest.mark.unit
-def test_trajectory_reads_use_constant_queries_and_skip_content_json(item_records) -> None:
+def test_trajectory_reads_use_constant_queries_and_skip_content_json(
+    item_records, monkeypatch: pytest.MonkeyPatch
+) -> None:
     import sqlalchemy.event
 
     for turns in range(1, 7):
@@ -488,5 +492,15 @@ def test_trajectory_reads_use_constant_queries_and_skip_content_json(item_record
             "call-6": ("call-1", "call-2", "call-3", "call-4", "call-5", "call-6"),
         }
         assert len(statements) == one_count
+
+        # An ancestor that retention removed is left out, and its lookup takes no query of its own.
+        monkeypatch.setattr(reads, "batches", lambda values: batches(values, 1))
+        assert item_records.data.delete(item_records.owner, "math/call-3")
+        statements.clear()
+        assert item_records.trajectory("math", "call-2") == ("call-1", "call-2")
+        short_count = len(statements)
+        statements.clear()
+        assert item_records.trajectory("math", "call-6") == ("call-1", "call-2", "call-4", "call-5", "call-6")
+        assert len(statements) == short_count
     finally:
         sqlalchemy.event.remove(engine, "before_cursor_execute", capture)

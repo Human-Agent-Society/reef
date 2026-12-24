@@ -8,6 +8,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
+from concurrent.futures import wait
 from contextlib import closing
 from dataclasses import asdict, replace
 
@@ -265,6 +266,52 @@ def test_a_reader_sees_only_whole_trajectory_revisions(open_durable_store, monke
                 resume.set()
             job.result(timeout=5)
         assert [r.item_id for r in reader.query("acme", ItemFilter(), content=False)] == ["one", "two"]
+
+
+def test_a_replacement_deletes_only_the_rows_that_it_checked(open_durable_store, monkeypatch, tmp_path):
+    """Another writer cannot put an item of another kind in the place of a previous trajectory before its delete."""
+    task = tmp_path / "old"
+    task.mkdir()
+    (task / "task.toml").write_text("[metadata]\n")
+    (task / "instruction.md").write_text("hi\n")
+    with closing(open_durable_store()) as writer, closing(open_durable_store()) as other:
+        writer.create("acme", [trajectory("old")])
+        deletes = writer.item_writes.item_deletes
+        delete_rows = deletes.delete_rows
+
+        def successor() -> None:
+            other.delete("acme", "old")
+            other.create("acme", [NewItem("old", task, {"kind": "task"})])
+
+        with ThreadPoolExecutor(1) as pool:
+            jobs = []
+
+            def delete_after_successor(connection, owner, rows):
+                jobs.append(pool.submit(successor))
+                # On PostgreSQL, the other writer ends here. SQLite makes it wait for this transaction.
+                wait([jobs[0]], timeout=1)
+                delete_rows(connection, owner, rows)
+
+            monkeypatch.setattr(deletes, "delete_rows", delete_after_successor)
+            writer.replace_trajectories("acme", iter([trajectory("new")]), ["old"])
+            jobs[0].result(timeout=30)
+        assert other.read("acme", "old").metadata["kind"] == "task"
+        assert other.read("acme", "new") is not None
+
+
+def test_concurrent_deletes_of_the_same_items_both_end(open_durable_store):
+    ids = [f"t{number}" for number in range(8)]
+    with closing(open_durable_store()) as first, closing(open_durable_store()) as second:
+        for _ in range(5):
+            first.create("acme", [trajectory(item_id) for item_id in ids])
+            with ThreadPoolExecutor(2) as pool:
+                jobs = [
+                    pool.submit(store.replace_trajectories, "acme", iter(()), order)
+                    for store, order in ((first, ids), (second, ids[::-1]))
+                ]
+                for job in jobs:
+                    job.result(timeout=30)
+            assert first.query("acme", ItemFilter()) == ()
 
 
 def test_each_owner_sees_only_its_own_items(store):
@@ -3573,6 +3620,8 @@ def test_wave_7c_bulk_replace_delete_restore_metadata_and_counts(tmp_path, monke
         store.create("acme", [NewItem("t1", t1_dir, {"kind": "task", "benchmarks": ["b1", "b2"]})])
         store.create("acme", [NewItem("t2", t2_dir, {"kind": "task", "benchmarks": ["b2"]})])
         assert store.benchmark_counts("acme", ["b1", "b2", "missing"]) == {"b1": 1, "b2": 2, "missing": 0}
+        with pytest.raises(ValueError, match="split is one of"):
+            store.holds.holders("acme", "benchmark", ["b1"], split="test")
         sqlalchemy.event.listen(store.engine, "before_cursor_execute", capture)
         try:
             statements.clear()

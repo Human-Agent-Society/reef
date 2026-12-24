@@ -1705,6 +1705,10 @@ def test_collections_use_aggregate_counts_and_batched_export_and_sync(
         store.create("acme", [rec1, rec2])
 
         class FakeQueue:
+            """A work queue whose items are final as soon as ``request`` makes them. ``states`` has the final state of
+            each item by ID, and ``read_items_calls`` the arguments of each ``read_items`` call, in order. The test
+            gives it to ``sync_touched`` and checks that the polls are batched and read no payload."""
+
             def __init__(self) -> None:
                 self.read_items_calls: list[tuple[str, list[str], bool]] = []
                 self.seq = 0
@@ -1765,6 +1769,8 @@ def test_collections_use_aggregate_counts_and_batched_export_and_sync(
         written: list[bytes] = []
 
         class FakeWriters:
+            """An archive writer: ``write`` adds the bytes of ``source`` to ``written``, and writes nothing to ``uri``."""
+
             def write(self, uri, source):
                 written.append(Path(source).read_bytes())
 
