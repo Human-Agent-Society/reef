@@ -1243,8 +1243,13 @@ replayed an already retried selection, in which case the evaluation keeps its cu
    404
        An unknown evaluation.
    409
-       No rollout to run again, the rollouts expired, or ``retry_selection_conflict`` when retention removed a
-       selected rollout. Start a new evaluation, or read the rollouts again and make a new selection.
+       ``evaluation_state_conflict``: no matching rollout can run again, or the whole-evaluation retention check
+       rejected an ended evaluation whose rollouts expired. That check runs before ``expected_attempts`` validation.
+       It rejects a ``finished`` evaluation missing any rollout, or an ended evaluation with no kept items or a gap
+       in the retained rollout or template layout. Start a new evaluation. ``retry_selection_conflict``: the
+       whole-evaluation check passed, but retention removed a rollout in ``expected_attempts`` (count 1 or more)
+       while a later rollout of the same run remains. Read the rollouts again and make a new selection, or start a
+       new evaluation.
 
 **Example:**
 
