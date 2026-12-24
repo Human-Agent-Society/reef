@@ -159,8 +159,15 @@ class TarUploadStream:
             self.producer = None
 
 
+#: The statuses that a proxy sends when it lost the request or its answer. The component's control routes send none.
+PROXY_FAILURE_STATUSES = frozenset({408, 502, 504})
+
+
 class ComponentUnreachableError(InternalError, RuntimeError):
-    """A control request ended without an answer from the component, so its result is unknown."""
+    """A control request ended without an answer from the component, so its result is unknown.
+
+    The connection failed, or a proxy answered in place of the component (``PROXY_FAILURE_STATUSES``).
+    """
 
 
 class RemoteControl:
@@ -261,7 +268,10 @@ class RemoteControl:
             detail = response.text[:1000]
             if response.status_code == 412:
                 raise InferenceOwnerLostError(f"remote inference owner was superseded: {detail}")
-            raise RuntimeError(f"remote inference {method} {route} returned {response.status_code}: {detail}")
+            message = f"remote inference {method} {route} returned {response.status_code}: {detail}"
+            if response.status_code in PROXY_FAILURE_STATUSES:
+                raise ComponentUnreachableError(message)
+            raise RuntimeError(message)
         return json.loads(response.content or b"null")
 
 
@@ -326,6 +336,10 @@ class StagedUpload(StagedWeightLoad):
         # The upload was lost, such as with a component that restarted or a proxy that closed the idle connection.
         # A load can repeat, so send the files again while the engines are paused.
         logger.warning("the staged weight upload failed; uploading the files again: %s", self.error)
+        if not failed_before_load:
+            # The component may have started the load, which leaves its engines uncertain. It loads nothing into such
+            # engines, so replace them first. This raises while that load still runs.
+            self.backend.recover()
         self.backend.load_weight_files(self.files, adapter_name=None, runtime_load_id=self.runtime_load_id)
 
     def discard(self) -> None:

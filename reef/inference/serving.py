@@ -720,6 +720,8 @@ class FullWeightServingRuntime(SavedWeightServingRuntime):
             staged = backend.stage_weight_files(files, runtime_load_id=version)
             try:
                 with self.lock:
+                    if self.stopping.is_set():
+                        raise ReefError("the serving runtime shut down while the weights were sent")
                     self.recovery_pending = True
                     backend.pause()
                     # The load writes every engine, so an engine that recovery replaced serves the snapshot too.

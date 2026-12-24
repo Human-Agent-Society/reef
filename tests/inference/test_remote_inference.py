@@ -1693,7 +1693,9 @@ def test_full_weights_reach_the_component_before_the_engines_pause(component, se
     pause = FakeEngines.pause
 
     def recording_pause(engines):
-        # The previous weights still serve, and the new files are complete on the component's disk.
+        # Every byte was sent. The component can still write the last ones, so wait for its files.
+        wait_until(lambda: [path.read_text() for path in work.glob("*/marker.txt")] == ["second"])
+        # The previous weights still serve.
         arrived.append((engines.marker, [path.read_text() for path in work.glob("*/marker.txt")]))
         pause(engines)
 
@@ -1740,6 +1742,49 @@ def test_a_lost_staged_upload_is_sent_again_by_the_load(component, server, tmp_p
     staged = backend.stage_weight_files(marker_files(tmp_path, "retried"), runtime_load_id="base:1")
     staged.load()
     assert uploads == ["weights", "weights"] and services[0].engines.marker == "retried"
+
+
+def test_a_staged_load_whose_answer_is_lost_loads_again_into_replaced_engines(
+    component, server, tmp_path, monkeypatch
+):
+    services = component[3]
+    service, backend = pinned_service(component, server)
+    call = service.control.call
+    uploads = []
+
+    def lose_first_answer(method, route, **options):
+        answer = call(method, route, **options)
+        if "upload_stream" in options:
+            uploads.append(route)
+            if len(uploads) == 1:
+                # A connection that closes during a load leaves the component without proof of what its engines hold.
+                default_group(server).pins.quarantine()
+                raise ComponentUnreachableError("the connection closed")
+        return answer
+
+    monkeypatch.setattr(service.control, "call", lose_first_answer)
+    staged = backend.stage_weight_files(marker_files(tmp_path, "retried"), runtime_load_id="base:1")
+    staged.load()
+    assert uploads == ["weights", "weights"]
+    assert len(services) == 2 and services[1].engines.marker == "retried"
+    assert not default_group(server).pins.uncertain
+
+
+@pytest.mark.parametrize(
+    ("status", "unreachable"), [(408, True), (502, True), (504, True), (500, False), (503, False)]
+)
+def test_a_proxy_failure_is_no_answer_from_the_component(status, unreachable):
+    async def fail(request):
+        return web.Response(status=status, text="failed")
+
+    app = web.Application()
+    app.router.add_route("*", "/{path:.*}", fail)
+    with serving(app) as url:
+        control = RemoteControl(url, CONTROL_TOKEN)
+        with pytest.raises(RuntimeError, match=str(status)) as raised:
+            control.call("GET", "health")
+        control.close()
+    assert isinstance(raised.value, ComponentUnreachableError) is unreachable
 
 
 def test_a_staged_load_that_the_component_refuses_raises_without_a_second_upload(component, server, tmp_path):

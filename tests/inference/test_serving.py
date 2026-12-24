@@ -1235,3 +1235,21 @@ def test_a_runtime_that_control_did_not_open_changes_no_engine(engines, tmp_path
         serving.activate_checkpoint(published_snapshot(saved_adapter(tmp_path / "math"), "m"), scenario="math")
     serving.shutdown()
     assert engines.events == []
+
+
+def test_a_shutdown_while_the_weights_are_sent_leaves_the_engines_alone(tmp_path, monkeypatch):
+    engines = Engines()
+    runtime = opened(FullWeightServingRuntime(RunningEngines(engines), Handler()))
+    stage = engines.stage_weight_files
+
+    def shut_down_meanwhile(files, *, runtime_load_id):
+        staged = stage(files, runtime_load_id=runtime_load_id)
+        runtime.shutdown()
+        return staged
+
+    monkeypatch.setattr(engines, "stage_weight_files", shut_down_meanwhile)
+    calls = len(engines.events)
+    with pytest.raises(ReefError, match="shut down while the weights were sent"):
+        runtime.activate_checkpoint(published_snapshot(saved_full_weights(tmp_path / "w1"), "w1"), scenario="math")
+    assert engines.events[calls:] == []
+    assert runtime.served_artifact("w1", "math") is None
