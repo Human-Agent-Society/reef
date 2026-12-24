@@ -381,8 +381,13 @@ class ArtifactEndpoint(ArtifactCallResponder):
             if not tries.may_start(resume_at, latest_start, rate_bounded=rate_bounded):
                 return None
             tries.waited = True
-            while not self.closed.is_set() and (left_seconds := resume_at - time.monotonic()) > 0:  # noqa: ASYNC110
-                await asyncio.sleep(min(left_seconds, CLOSE_CHECK_SECONDS))
+            while not self.closed.is_set() and (left_seconds := resume_at - time.monotonic()) > 0:
+                try:
+                    await asyncio.sleep(min(left_seconds, CLOSE_CHECK_SECONDS))
+                except asyncio.CancelledError:
+                    if self.closed.is_set():
+                        return None
+                    raise
             if self.closed.is_set():
                 return None
         now = time.monotonic()
@@ -532,7 +537,9 @@ class ArtifactEndpoint(ArtifactCallResponder):
             if self.closed.is_set() or (bounds is not None and (now > bounds[0] or now >= bounds[1])):
                 return None
             # The handler reads the key in this task, or in a copy of its context.
-            session = REQUEST_SESSION_KEY.set(self.session_key)
+            session = (
+                None if REQUEST_SESSION_KEY.get() == self.session_key else REQUEST_SESSION_KEY.set(self.session_key)
+            )
             try:
                 artifact = self.sampled_artifact
                 if not streams:
@@ -548,7 +555,8 @@ class ArtifactEndpoint(ArtifactCallResponder):
                     await opened.close()
                     raise
             finally:
-                REQUEST_SESSION_KEY.reset(session)
+                if session is not None:
+                    REQUEST_SESSION_KEY.reset(session)
         finally:
             if held is not None:
                 held.release()

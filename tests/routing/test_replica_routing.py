@@ -13,6 +13,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, closing
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import urlsplit
 
 import pytest
@@ -237,6 +238,31 @@ def test_stopping_the_replica_stores_the_record_of_an_open_stream(
     asyncio.run(run())
     routing = stored_records(tmp_path)[0]["metadata"]["routing"]  # type: ignore[index]
     assert routing["delivery_outcome"] == "incomplete"
+
+
+@pytest.mark.unit
+def test_verified_runtime_hash_calls_hashes_and_ready_concurrently(tmp_path: Path) -> None:
+    import threading
+
+    from reef.inference.api.routed import ReplicaRouter
+
+    barrier = threading.Barrier(2, timeout=2.0)
+
+    class ConcurrentManagement:
+        def runtime_hashes(self):
+            barrier.wait()
+            return SimpleNamespace(
+                activation_status="active",
+                active_runtime_hash=RUNTIME_HASH,
+                generated_runtime_hash=RUNTIME_HASH,
+            )
+
+        def ready(self) -> bool:
+            barrier.wait()
+            return True
+
+    router = ReplicaRouter(None, None, None, ConcurrentManagement())  # type: ignore[arg-type]
+    assert asyncio.run(router.verified_runtime_hash()) == RUNTIME_HASH
 
 
 @pytest.mark.unit

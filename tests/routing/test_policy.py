@@ -1589,3 +1589,31 @@ def test_a_management_reply_whose_body_ends_early_is_lost() -> None:
     reply = b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\n{}"
     with raw_management_reply(reply) as port, pytest.raises(RouterPolicyError):
         RouterManagementClient(port, "token").call("GET", "/ready")
+
+
+@pytest.mark.unit
+def test_policy_state_store_stat_cache_and_invalidation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    store = PolicyStateStore(tmp_path / "policy-state.json")
+    store.path.write_text(json.dumps({"committed": COMMITTED}))
+    reads = 0
+    original_read_text = Path.read_text
+
+    def counting_read_text(path: Path, *args: object, **kwargs: object) -> str:
+        nonlocal reads
+        if path == store.path:
+            reads += 1
+        return original_read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", counting_read_text)
+    first = store.load()
+    second = store.load()
+    assert first == second and reads == 1
+
+    store.write(PolicyState())
+    after_write = store.load()
+    assert after_write == PolicyState() and reads == 2
+
+    store.path.unlink()
+    assert store.load() == PolicyState()
+    store.path.write_text(json.dumps({"committed": COMMITTED}))
+    assert store.load() == first and reads == 3
