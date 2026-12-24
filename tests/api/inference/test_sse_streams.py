@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 import asyncio
+import json
 
+import pytest
+from aiohttp import web
 from reef_client.provider_protocol import SSEFrameDecoder, frame_data
 from tests.support.sse_streams import OPENAI_SSE, FakeStream
 
 from reef.core.errors import INFERENCE_ABORT_ERROR
+from reef.inference.api import streaming
 from reef.inference.api.streaming import (
     SSERelay,
     aggregate_sse_text,
@@ -243,3 +247,84 @@ def test_sse_relay_aggregates_text_in_single_pass_and_stream_record_reuses_it() 
     assert reused["message"] == {"role": "assistant", "content": "precomputed"}
     skipped = stream_record(FakeStream(), OPENAI_SSE.encode("utf-8"), complete=True, aggregated_text=None)
     assert "message" not in skipped
+
+
+class WrittenFrames(web.StreamResponse):
+    """The client's stream of a relay under test: it keeps each write, and sends none."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.written: list[bytes] = []
+
+    async def write(self, data: bytes | bytearray | memoryview) -> None:
+        self.written.append(bytes(data))
+
+
+def chat_chunk(**choice: object) -> bytes:
+    """One Chat Completions frame as a token-native handler writes it, with ``choice`` as its first choice."""
+    chunk = {"id": "chat-1", "object": "chat.completion.chunk", "created": 1, "model": "m", "choices": [choice]}
+    return f"data: {json.dumps(chunk)}\n\n".encode()
+
+
+def test_a_captured_stream_is_relayed_without_reading_the_frames_that_change_nothing(monkeypatch) -> None:
+    read: list[str] = []
+    real_loads = json.loads
+
+    def counting_loads(data: str) -> object:
+        read.append(data)
+        return real_loads(data)
+
+    monkeypatch.setattr(streaming.json, "loads", counting_loads)
+    frames = [
+        chat_chunk(index=0, delta={"role": "assistant"}),
+        chat_chunk(index=0, delta={"content": "The answer"}),
+        # Text of the model that names a checked word: the relay reads the frame, and it reports no failure.
+        chat_chunk(index=0, delta={"content": " is no error."}),
+        chat_chunk(index=0, delta={}, finish_reason="stop"),
+    ]
+    sink = WrittenFrames()
+    relay = SSERelay("/v1/chat/completions", sink, for_codex=False, captured_stream=True)
+    assert asyncio.run(relay.feed(b"".join(frames) + b"data: [DONE]\n\n")) is True
+    assert asyncio.run(relay.finish()) is True
+
+    assert sink.written == frames
+    assert relay.terminal == b"data: [DONE]\n\n"
+    assert relay.chat_identity == {"id": "chat-1", "object": "chat.completion.chunk", "created": 1, "model": "m"}
+    assert relay.error is None and relay.aggregated_text is None
+    # The first frame gives the identity, and one frame holds a checked word.
+    assert len(read) == 2
+
+
+@pytest.mark.parametrize(
+    ("path", "frame", "error"),
+    [
+        ("/v1/chat/completions", chat_chunk(index=0, delta={}, finish_reason="abort"), INFERENCE_ABORT_ERROR),
+        (
+            "/v1/chat/completions",
+            b'data: {"error":{"type":"server_error","message":"engine failed"}}\n\n',
+            "the provider reported a stream error",
+        ),
+        (
+            "/v1/messages",
+            b'event: error\ndata: {"type":"error","error":{"type":"api_error","message":"engine failed"}}\n\n',
+            "the provider reported a stream error",
+        ),
+    ],
+)
+def test_a_captured_stream_still_reports_a_failure_and_data_after_its_terminal_event(
+    path: str, frame: bytes, error: str
+) -> None:
+    plain = (
+        chat_chunk(index=0, delta={"content": "partial"})
+        if path == "/v1/chat/completions"
+        else b'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"partial"}}\n\n'
+    )
+    relay = SSERelay(path, WrittenFrames(), for_codex=False, captured_stream=True)
+    asyncio.run(relay.feed(plain + plain + frame))
+    assert relay.error == error
+
+    terminal = b"data: [DONE]\n\n" if path == "/v1/chat/completions" else b'data: {"type":"message_stop"}\n\n'
+    relay = SSERelay(path, WrittenFrames(), for_codex=False, captured_stream=True)
+    assert asyncio.run(relay.feed(plain + terminal)) is True
+    with pytest.raises(ValueError, match="after its terminal event"):
+        asyncio.run(relay.feed(plain))
