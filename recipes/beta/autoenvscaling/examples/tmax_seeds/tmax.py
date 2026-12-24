@@ -30,7 +30,8 @@ original image, or one with a binary file is refused.
 A task with a binary fixture (a reef task holds text files only), a fixture that no file or several files of the
 task directory match, two fixtures with the same name under ``fixtures/``, no ``From:`` image, no description or no
 final-state tests is refused. So is a task with an environment file that the recipe refuses in a variant,
-which starts with its seed's environment.
+which starts with its seed's environment. Imported files must be regular files; symbolic links in their paths
+and at the task directory are refused.
 ``test_initial_state.py`` is not used. ``conversion.json`` in the output directory lists the converted tasks with the
 sections of ``container.def`` they leave out, and the refused tasks with the reason.
 """
@@ -39,10 +40,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
+import stat
 import sys
 import tomllib
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
@@ -166,15 +170,69 @@ def task_name(task_id: str) -> str:
     return name
 
 
-def text_file(path: Path) -> str:
-    """The file's text as its bytes hold it. Raises ``ValueError`` for a file that is not UTF-8 text."""
+@contextmanager
+def source_directory(path: Path | str, *, dir_fd: int | None = None) -> Iterator[int]:
+    """Pin a directory without following a link at its final component."""
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
     try:
-        return path.read_bytes().decode("utf-8")
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def text_file(root: int, path: Path) -> str:
+    """Read a task-relative regular file as UTF-8 without following symbolic links."""
+    if not path.parts or path.is_absolute() or ".." in path.parts:
+        raise ValueError(f"{path} is not a file path relative to the task")
+    try:
+        with ExitStack() as stack:
+            directory = root
+            for part in path.parts[:-1]:
+                directory = stack.enter_context(source_directory(part, dir_fd=directory))
+            # A substituted FIFO must not block the converter before fstat can reject it.
+            fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+            stack.callback(os.close, fd)
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ValueError(f"{path} is not a regular file")
+            with os.fdopen(fd, "rb", closefd=False) as file:
+                return file.read().decode("utf-8")
+    except FileNotFoundError as exc:
+        raise ValueError(f"the task has no {path}") from exc
+    except OSError as exc:
+        raise ValueError(f"cannot read {path} without following symbolic links: {exc.strerror}") from exc
     except UnicodeDecodeError as exc:
         raise ValueError(f"{path.name} is a binary file; a reef task holds text files only") from exc
 
 
-def fixture_file(task_dir: Path, source: str) -> Path:
+def source_files(root: int, prefix: Path = Path(), *, strict: bool = False) -> Iterator[Path]:
+    """List source paths from a pinned directory without following links."""
+    with os.scandir(root) as entries:
+        for entry in sorted(entries, key=lambda item: item.name):
+            path = prefix / entry.name
+            if entry.is_dir(follow_symlinks=False):
+                with source_directory(entry.name, dir_fd=root) as child:
+                    yield from source_files(child, path, strict=strict)
+            elif entry.is_file(follow_symlinks=False):
+                yield path
+            elif strict:
+                raise ValueError(f"{path} is not a regular file or directory (symbolic links are refused)")
+            elif entry.is_symlink():
+                # A named legacy fixture will be refused by text_file if it selects this link.
+                yield path
+
+
+def source_tree(root: int, name: str) -> dict[str, str]:
+    """Read one Harbor environment or verifier tree without following links."""
+    try:
+        with source_directory(name, dir_fd=root) as directory:
+            return {path.as_posix(): text_file(directory, path) for path in source_files(directory, strict=True)}
+    except FileNotFoundError as exc:
+        raise ValueError(f"the task has no {name}") from exc
+    except OSError as exc:
+        raise ValueError(f"cannot read {name} without following symbolic links: {exc.strerror}") from exc
+
+
+def fixture_file(root: int, source: str) -> Path:
     """The file in ``task_dir`` that a ``%files`` source names.
 
     The source is a path on the TMax authors' machine, and the file ships in the task directory: of the files with
@@ -184,10 +242,10 @@ def fixture_file(task_dir: Path, source: str) -> Path:
     wanted = PurePosixPath(source).parts
     best: list[Path] = []
     best_shared = 0
-    for path in sorted(task_dir.rglob("*")):
-        if not wanted or path.name != wanted[-1] or not path.is_file():
+    for path in source_files(root):
+        if not wanted or path.name != wanted[-1]:
             continue
-        parts = path.relative_to(task_dir).parts
+        parts = path.parts
         shared = 0
         while shared < min(len(parts), len(wanted)) and parts[-1 - shared] == wanted[-1 - shared]:
             shared += 1
@@ -198,7 +256,7 @@ def fixture_file(task_dir: Path, source: str) -> Path:
     if not best:
         raise ValueError(f"the fixture {source} is not in the task directory")
     if len(best) > 1:
-        found = ", ".join(path.relative_to(task_dir).as_posix() for path in best)
+        found = ", ".join(path.as_posix() for path in sorted(best))
         raise ValueError(f"the fixture {source} matches several files in the task directory: {found}")
     return best[0]
 
@@ -214,16 +272,23 @@ def fixture_name(relative: Path) -> str:
     return "/".join((FIXTURES_DIR, *parts))
 
 
-def converted_task(task_dir: Path, verifier: str) -> tuple[HarborTask, ContainerDefinition]:
+def converted_task(
+    task_dir: Path, verifier: str, *, dir_fd: int | None = None
+) -> tuple[HarborTask, ContainerDefinition]:
     """The seed task of one extracted TMax task directory, with ``verifier`` as its ``tests/test.sh``, and its
     container definition. Raises ``ValueError`` for a task it refuses."""
-    for required in ("container.def", "task.json", "test_final_state.py"):
-        if not (task_dir / required).is_file():
-            raise ValueError(f"the task has no {required}")
-    definition = container_definition(text_file(task_dir / "container.def"))
+    try:
+        with source_directory(task_dir, dir_fd=dir_fd) as root:
+            return convert_legacy_source(root, task_dir.name, verifier)
+    except OSError as exc:
+        raise ValueError(f"cannot read task directory without following symbolic links: {exc.strerror}") from exc
+
+
+def convert_legacy_source(root: int, task_id: str, verifier: str) -> tuple[HarborTask, ContainerDefinition]:
+    definition = container_definition(text_file(root, Path("container.def")))
     if not definition.image:
         raise ValueError("container.def has no From: image")
-    task_json = json.loads(text_file(task_dir / "task.json"))
+    task_json = json.loads(text_file(root, Path("task.json")))
     description = task_json.get("description") if isinstance(task_json, dict) else None
     if not isinstance(description, str) or not description.strip():
         raise ValueError("task.json has no description")
@@ -231,13 +296,13 @@ def converted_task(task_dir: Path, verifier: str) -> tuple[HarborTask, Container
     copies: list[str] = []
     fixtures: dict[str, Path] = {}
     for source, destination in definition.files:
-        local = fixture_file(task_dir, source)
-        name = fixture_name(local.relative_to(task_dir))
+        local = fixture_file(root, source)
+        name = fixture_name(local)
         # Two entries may copy one file; two files must not share a name.
         if fixtures.setdefault(name, local) != local:
-            first, second = (path.relative_to(task_dir).as_posix() for path in (fixtures[name], local))
+            first, second = fixtures[name], local
             raise ValueError(f"the fixtures {first} and {second} share the name {name}")
-        environment[name] = text_file(local)
+        environment[name] = text_file(root, local)
         copies.append(f"COPY {name} {destination}")
     environment[BUILD_SCRIPT] = "#!/bin/bash\nset -e\n" + "".join(f"{line}\n" for line in definition.post)
     environment["Dockerfile"] = (
@@ -258,15 +323,15 @@ def converted_task(task_dir: Path, verifier: str) -> tuple[HarborTask, Container
     for name in environment:
         if not FILE_PATTERN.fullmatch(name):
             raise ValueError(f"a variant could not keep the environment: the recipe refuses the file name {name!r}")
-    metadata: dict[str, object] = {"tmax_task": task_dir.name}
+    metadata: dict[str, object] = {"tmax_task": task_id}
     metadata.update({key: task_json[key] for key in TASK_JSON_KEYS if isinstance(task_json.get(key), str)})
     try:
         task = HarborTask(
-            name=task_name(task_dir.name),
+            name=task_name(task_id),
             files={
                 "instruction.md": description,
                 "tests/test.sh": verifier,
-                "tests/test_outputs.py": text_file(task_dir / "test_final_state.py"),
+                "tests/test_outputs.py": text_file(root, Path("test_final_state.py")),
                 **{f"environment/{path}": text for path, text in environment.items()},
                 "solution/solve.sh": SOLVE_SCRIPT,
             },
@@ -278,17 +343,22 @@ def converted_task(task_dir: Path, verifier: str) -> tuple[HarborTask, Container
     return task, definition
 
 
-def harbor_task_seed(task_dir: Path) -> HarborTask:
+def harbor_task_seed(task_dir: Path, *, dir_fd: int | None = None) -> HarborTask:
     """The seed task of one TMax v1.1 Harbor task directory. Raises ``ValueError`` for a task it refuses.
 
     The task keeps its instruction, its environment and its verifier; its Dockerfile gains the tool steps, and its
     solution does nothing. Its ``[agent]``, ``[verifier]`` and ``[environment]`` tables stay as the v1.1 audit
     validated them.
     """
-    for required in ("task.toml", "instruction.md", "environment/Dockerfile", "tests/test.sh"):
-        if not (task_dir / required).is_file():
-            raise ValueError(f"the task has no {required}")
-    config = tomllib.loads(text_file(task_dir / "task.toml"))
+    try:
+        with source_directory(task_dir, dir_fd=dir_fd) as root:
+            return convert_harbor_source(root, task_dir.name)
+    except OSError as exc:
+        raise ValueError(f"cannot read task directory without following symbolic links: {exc.strerror}") from exc
+
+
+def convert_harbor_source(root: int, task_id: str) -> HarborTask:
+    config = tomllib.loads(text_file(root, Path("task.toml")))
     audit = config.get("metadata", {})
     if audit.get("validation_status") != "validated":
         raise ValueError(f"the v1.1 audit did not validate the task: {audit.get('validation_status')}")
@@ -296,18 +366,14 @@ def harbor_task_seed(task_dir: Path) -> HarborTask:
         raise ValueError("the v1.1 audit found a defect in its verifier")
     if audit.get("rubric_label") == "ANSWER-LEAK" and not audit.get("image_rebuilt"):
         raise ValueError("the task leaks its answer, and v1.1 kept its original image")
-    environment = {
-        path.relative_to(task_dir / "environment").as_posix(): text_file(path)
-        for path in sorted((task_dir / "environment").rglob("*"))
-        if path.is_file()
-    }
+    environment = source_tree(root, "environment")
+    if "Dockerfile" not in environment:
+        raise ValueError("the task has no environment/Dockerfile")
     environment["Dockerfile"] = environment["Dockerfile"].rstrip("\n") + "\n" + "\n".join(HARBOR_TOOL_STEPS) + "\n"
-    tests = {
-        path.relative_to(task_dir / "tests").as_posix(): text_file(path)
-        for path in sorted((task_dir / "tests").rglob("*"))
-        if path.is_file()
-    }
-    metadata: dict[str, object] = {"tmax_task": task_dir.name, "tmax_release": "v1.1"}
+    tests = source_tree(root, "tests")
+    if "test.sh" not in tests:
+        raise ValueError("the task has no tests/test.sh")
+    metadata: dict[str, object] = {"tmax_task": task_id, "tmax_release": "v1.1"}
     metadata.update({key: audit[key] for key in HARBOR_METADATA_KEYS if isinstance(audit.get(key), str)})
     environment_config = dict(config.get("environment", {}))
     # Harbor 0.23, which reef reads, names the network setting network_mode; v1.1's newer schema says allow_internet.
@@ -320,9 +386,9 @@ def harbor_task_seed(task_dir: Path) -> HarborTask:
     }
     try:
         return HarborTask(
-            name=task_name(task_dir.name),
+            name=task_name(task_id),
             files={
-                "instruction.md": text_file(task_dir / "instruction.md"),
+                "instruction.md": text_file(root, Path("instruction.md")),
                 **{f"tests/{path}": text for path, text in tests.items()},
                 **{f"environment/{path}": text for path, text in environment.items()},
                 "solution/solve.sh": SOLVE_SCRIPT,
@@ -344,27 +410,60 @@ def convert(
     A task that is refused, or whose name another task took, is listed with the reason and not written. A task
     written before with the same content is kept; one with different content is refused.
     """
-    marker = "task.toml" if harbor else "task.json"
+    with source_directory(tasks_dir) as root:
+        return convert_sources(root, out_dir, task_ids, harbor=harbor)
+
+
+def discover_task_ids(root: int, marker: str) -> list[str]:
+    ids = []
+    with os.scandir(root) as entries:
+        for entry in entries:
+            try:
+                if entry.is_symlink():
+                    # Report the link without looking for a marker through it.
+                    ids.append(entry.name)
+                elif entry.is_dir(follow_symlinks=False):
+                    with source_directory(entry.name, dir_fd=root) as task:
+                        mode = os.stat(marker, dir_fd=task, follow_symlinks=False).st_mode
+                        if stat.S_ISREG(mode) or stat.S_ISLNK(mode):
+                            ids.append(entry.name)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                # Let conversion report errors opening a candidate.
+                ids.append(entry.name)
+    return sorted(ids)
+
+
+def convert_sources(
+    root: int, out_dir: Path, task_ids: Sequence[str] | None, *, harbor: bool
+) -> dict[str, list[dict[str, object]]]:
     if task_ids is None:
-        task_ids = sorted(path.name for path in tasks_dir.iterdir() if (path / marker).is_file())
+        task_ids = discover_task_ids(root, "task.toml" if harbor else "task.json")
     verifier = VERIFIER.read_text(encoding="utf-8")
     converted: list[dict[str, object]] = []
     refused: list[dict[str, object]] = []
     names: dict[str, str] = {}
     out_dir.mkdir(parents=True, exist_ok=True)
     for task_id in task_ids:
-        task_dir = tasks_dir / task_id
         try:
-            if not task_dir.is_dir():
+            task_dir = Path(task_id)
+            if task_dir.parts != (task_id,) or task_id == ".." or task_dir.is_absolute():
+                raise ValueError("a task id must name one directory directly under --tasks")
+            try:
+                mode = os.stat(task_id, dir_fd=root, follow_symlinks=False).st_mode
+            except FileNotFoundError as exc:
+                raise ValueError("no task directory has this id") from exc
+            if not (stat.S_ISDIR(mode) or stat.S_ISLNK(mode)):
                 raise ValueError("no task directory has this id")
             if harbor:
-                task, definition = harbor_task_seed(task_dir), None
+                task, definition = harbor_task_seed(task_dir, dir_fd=root), None
             else:
-                task, definition = converted_task(task_dir, verifier)
+                task, definition = converted_task(task_dir, verifier, dir_fd=root)
             if task.name in names:
                 raise ValueError(f"its task name {task.name} is taken by the task {names[task.name]}")
             write_harbor_task(task, out_dir)
-        except (ValueError, HarborTaskError) as exc:
+        except (ValueError, HarborTaskError, OSError) as exc:
             refused.append({"task_id": task_id, "reason": str(exc)})
             continue
         names[task.name] = task_id

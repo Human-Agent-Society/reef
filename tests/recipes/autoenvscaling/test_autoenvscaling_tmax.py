@@ -119,6 +119,55 @@ def harbor_task(
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize(
+    ("harbor", "relative"),
+    [
+        (False, "."),
+        (False, "task.json"),
+        (False, "container.def"),
+        (False, "test_final_state.py"),
+        (False, "data/config.ini"),
+        (True, "task.toml"),
+        (True, "instruction.md"),
+        (True, "environment"),
+        (True, "environment/Dockerfile"),
+        (True, "tests"),
+        (True, "tests/.truth.json"),
+    ],
+)
+def test_conversion_refuses_linked_sources_and_keeps_other_tasks(tmp_path: Path, harbor: bool, relative: str) -> None:
+    tasks = tmp_path / "tasks"
+    make_task = harbor_task if harbor else tmax_task
+    make_task(tasks, "good")
+    linked = make_task(tasks, "linked") / relative
+    target = tmp_path / "outside"
+    is_dir = linked.is_dir()
+    linked.rename(target)
+    linked.symlink_to(target, target_is_directory=is_dir)
+
+    out = tmp_path / "seeds"
+    result = tmax.convert(tasks, out, harbor=harbor)
+
+    assert [entry["task_id"] for entry in result["converted"]] == ["good"]
+    assert [entry["task_id"] for entry in result["refused"]] == ["linked"]
+    assert "symbolic links" in str(result["refused"][0]["reason"])
+    assert not (out / "linked").exists()
+
+
+@pytest.mark.unit
+def test_selection_refuses_ids_outside_the_tasks_directory(tmp_path: Path) -> None:
+    tasks = tmp_path / "tasks"
+    tmax_task(tasks, "good")
+    outside = tmax_task(tmp_path, "outside")
+    ids = ["../outside", str(outside), "good"]
+
+    result = tmax.convert(tasks, tmp_path / "seeds", ids)
+
+    assert [entry["task_id"] for entry in result["converted"]] == ["good"]
+    assert [entry["task_id"] for entry in result["refused"]] == ids[:2]
+
+
+@pytest.mark.unit
 def test_a_tmax_v11_harbor_task_becomes_a_seed_that_keeps_its_verifier_and_settings(tmp_path: Path) -> None:
     harbor_task(tmp_path / "tasks", "task_000007_ab12cd34")
     arguments = ["--harbor", "--tasks", str(tmp_path / "tasks"), "--out", str(tmp_path / "seeds")]
