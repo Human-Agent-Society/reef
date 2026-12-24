@@ -26,6 +26,7 @@ from urllib.parse import quote
 import pytest
 from tests.support.harness_jobs import IdleMethod, harness_jobs
 from tests.support.harness_service import harness_dispatcher
+from tests.support.polling import became_true
 from tests.support.records import inference
 from tests.support.script_process import run_script
 from tests.support.served_app import Served
@@ -64,18 +65,22 @@ Answer = Mapping[str, str | None] | Exception
 
 class ScriptedMethod:
     """Stands for ``ReefineMethod.run``. ``answers`` maps the text of a request to what its job does. ``jobs`` holds
-    the text, the files that the job started from, and the number of its traces, for each job that ran."""
+    the text, the files that the job started from, and the number of its traces, for each job that ran. A job ends only
+    while ``may_end`` is set."""
 
     def __init__(self) -> None:
         self.answers: dict[str, Answer] = {}
         self.jobs: list[tuple[str, dict[str, str], int]] = []
         self.trial_timeouts: list[float] = []
+        self.may_end = threading.Event()
+        self.may_end.set()
 
     def run(self, method: ReefineMethod, job: HarnessJob) -> None:
         request, tree = job.workspace.request(), job.workspace.tree()
         assert request is not None
         self.jobs.append((request.text, dict(tree.files), len(job.workspace.traces())))
         self.trial_timeouts.append(method.trial_timeout_s)
+        assert self.may_end.wait(60), "the test did not let the job end"
         answer = self.answers[request.text]
         if isinstance(answer, Exception):
             raise answer
@@ -525,11 +530,14 @@ def test_a_request_starts_again_when_a_person_serves_another_harness(rounds) -> 
     run.ask("speak", answer={EXTENSION: EXTENSION_TEXT})
     run.finished()
     held = run.call("GET", "/reef/harness/artifacts")["artifacts"][-1]["artifact_id"]
+    run.method.may_end.clear()
     report = run.ask("rules", answer={"rules.md": "Rules.\n"})
     item = run.due()
     assert item is not None and run.attempt(item)["decision"]["reason"].endswith("is under way")
     # The person serves the change that waited, while the job of the next request runs from the harness before it.
-    run.call("POST", "/reef/scenarios/s/update", {"served": {held: 100}})
+    assert became_true(lambda: len(run.method.jobs) == 2)
+    run.serve(held)
+    run.method.may_end.set()
     reason = run.finished()
     assert [tree for text, tree, _ in run.method.jobs if text == "rules"] == [{}, {EXTENSION: EXTENSION_TEXT}]
     assert f"recipe:round:{run.run.run_id}:again-2-request-{report}" in reason

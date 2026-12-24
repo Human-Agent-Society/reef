@@ -6,13 +6,11 @@ import json
 import time
 
 import pytest
-from tests.support.artifact_versions import ImportingComponent, finished_jobs
+from tests.support.artifact_versions import ImportingComponent
 from tests.support.conversations import conversation
 from tests.support.coordination import memory_coordination
-from tests.support.fixed_recipe import FixedRecipe
-from tests.support.policy_recipe import TestPolicyRecipe
-from tests.support.polling import wait_until
 from tests.support.records import report, token_inference
+from tests.support.request_training import train_on_request
 from tests.support.runtime_stubs import live_objects
 from tests.support.sse_streams import FakeStream
 
@@ -27,7 +25,7 @@ from reef.observability.tracing import TracingSettings
 from reef.protocol.records import AgentRecord, RequestType
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.observer import RecordObserver
-from reef.storage.scenario.samples import consumed_sample_id, stage_item_id
+from reef.storage.scenario.samples import consumed_sample_id
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 # -- configuration -----------------------------------------------------------
@@ -446,21 +444,20 @@ def test_dispatcher_traffic_reaches_the_observer_through_the_storage(tmp_path) -
         local_artifact_dir=tmp_path / "staged",
         scenario_storage=SQLiteScenarioStorage(tmp_path / "records", observers=(observer,)),
         coordination=memory_coordination(),
-        recipes=FixedRecipe(TestPolicyRecipe()),
     ).start()
     try:
         served = dispatcher.lifecycle.registry.get_or_create("math").serving_artifact_id()
         dispatcher.records.accept_record(token_inference("i1", artifact_id=served))
         dispatcher.records.accept_record(token_inference("i1", artifact_id=served))
         dispatcher.records.accept_record(report("r1", "i1"))
-        wait_until(lambda: finished_jobs(dispatcher) == 1, message="the job did not finish")
+        train_on_request(dispatcher, "math", "t1", request_id="q1")
     finally:
         dispatcher.close()
 
     assert observer.accepted == ["i1", "r1"]
-    # The job's submission consumes the records; its checkpoint and its end commit after it.
+    # The job's submission consumes the request and its sample; its checkpoint and its end commit after it.
     assert [(commit.scenario, commit.commit_number, commit.consumed_ids) for commit in observer.committed] == [
-        ("math", 1, frozenset({"i1", "r1", consumed_sample_id(stage_item_id("math", "r1:0"))})),
+        ("math", 1, frozenset({"q1", consumed_sample_id("t1")})),
         ("math", 2, frozenset()),
         ("math", 3, frozenset()),
     ]

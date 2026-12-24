@@ -4,18 +4,14 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from contextlib import closing
-from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Self
+from typing import Any
 
 import pytest
 from tests.support.coordination import memory_coordination
-from tests.support.fixed_recipe import FixedRecipe
 
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.assembly import assemble_dispatcher
-from reef.control.recipe.base import Recipe
-from reef.control.recipe.stages import PipelineSpec
 from reef.control.scenario.factory import ScenarioFactory
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.trainers.trainer import Trainer
@@ -24,7 +20,6 @@ from reef.core.errors import ScenarioDeletedError
 from reef.core.work.scenario import DELETES_QUEUE
 from reef.protocol.records import AgentRecord, RequestType
 from reef.samples.base import NoSamples
-from reef.samples.context import PipelineContext
 from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.data.store import DataStore
 from reef.storage.data.tasks import TaskFileStore, TaskStorage
@@ -138,23 +133,6 @@ class OpaqueStorage(ScenarioStorage):
         self.close_count += 1
         self.events.append(("close_storage", ""))
         self._inner.close()
-
-
-class FailingSamples(NoSamples):
-    """A samples class that fails when a scenario builds it."""
-
-    @classmethod
-    def from_config(cls, config: Mapping[str, Any], *, context: PipelineContext, environ: Mapping[str, str]) -> Self:
-        raise RuntimeError("injected trainers failure")
-
-
-@dataclass(frozen=True)
-class FailingStageRecipe(Recipe):
-    """A recipe whose trainer cannot be built: its samples class is ``FailingSamples``."""
-
-    @classmethod
-    def pipeline_spec(cls) -> PipelineSpec:
-        return PipelineSpec(samples=FailingSamples)
 
 
 class IncompleteRecords(RecordStore):
@@ -283,13 +261,19 @@ def test_injected_storage_keeps_records_in_the_data_store_that_retention_prunes(
 
 
 @pytest.mark.parametrize("failure_point", ("recovery", "trainers"))
-def test_failed_construction_closes_injected_store(tmp_path: Path, failure_point: str) -> None:
+def test_failed_construction_closes_injected_store(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure_point: str
+) -> None:
+    def fail_trainers(*args: object, **kwargs: object) -> NoSamples:
+        raise RuntimeError("injected trainers failure")
+
+    if failure_point == "trainers":
+        monkeypatch.setattr(NoSamples, "from_config", fail_trainers)
     factory = OpaqueStorage(tmp_path / "private-store", fail_recovery=failure_point == "recovery")
     dispatcher = assemble_dispatcher(
         backend_factory(tmp_path),
         scenario_storage=factory,
         coordination=memory_coordination(),
-        recipes=FixedRecipe(FailingStageRecipe() if failure_point == "trainers" else Recipe()),
     ).start()
     try:
         with pytest.raises(RuntimeError, match=f"injected {failure_point} failure"):
