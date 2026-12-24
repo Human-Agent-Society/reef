@@ -65,6 +65,7 @@ from reef.train.slime_backend.rollout_state import (
     TaskJobSource,
     check_rollout_can_train,
     read_task_rollout_results,
+    read_task_rollout_results_since,
     task_job_metrics,
 )
 from reef.train.slime_backend.rollouts import has_group_baseline
@@ -561,7 +562,7 @@ class SlimeJobRunner(SlimeJobs):
             previous_metrics = self.saved(directory)[-1].metrics
             if "rollout/raw_reward" in previous_metrics:
                 metrics["rollout/raw_reward"] = previous_metrics["rollout/raw_reward"]
-        results_read = 0
+        results_offset = 0
         for index in range(done, total):
             if self.stopping(directory):
                 break
@@ -577,10 +578,9 @@ class SlimeJobRunner(SlimeJobs):
                 raise
             self.rollout_group.release()
             if tasks is not None:
-                results = [r for r in read_task_rollout_results(directory) if r.token == tasks.token]
-                new_results = results[results_read:]
+                appended, results_offset = read_task_rollout_results_since(directory, results_offset)
+                new_results = [result for result in appended if result.token == tasks.token]
                 check_rollout_can_train(new_results, group_size=2 if has_group_baseline(self.args) else 1)
-                results_read = len(results)
                 task_reward = fmean(result.reward for result in new_results if result.reward is not None)
             else:
                 task_reward = None

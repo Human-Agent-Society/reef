@@ -84,8 +84,15 @@ def test_the_written_out_loss_is_the_library_loss(
     def no_library_loss(*_arguments):
         raise AssertionError("SDFT's method does not call the library's general loss")
 
-    # The algorithm's hook runs its own steps for these settings.
+    # The algorithm's hook runs its own steps for these settings and avoids recomputing student log-probs.
     monkeypatch.setattr(worker, "distill_loss", no_library_loss)
+
+    def forbid_log_probs(*_args, **_kwargs):
+        raise AssertionError("sdft_loss must reuse sampled_log_probs instead of calling get_log_probs_and_entropy")
+
+    monkeypatch.setattr(
+        sys.modules["slime.backends.megatron_utils.loss"], "get_log_probs_and_entropy", forbid_log_probs
+    )
     loss, metrics, gradient = loss_and_gradient(worker.sdft_loss, args, batch)
 
     assert torch.equal(loss, expected_loss)

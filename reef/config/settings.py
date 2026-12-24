@@ -993,6 +993,7 @@ class ServiceSettings:
         )
 
 
+@lru_cache(maxsize=1)
 def service_owned_keys() -> frozenset[str]:
     """Every ``reef.*`` key the Reef server consumes."""
     non_reef_fields = {"generator_settings", "harness_settings", "tracing_config", "training_settings", "wandb_config"}

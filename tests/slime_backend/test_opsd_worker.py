@@ -363,28 +363,163 @@ def test_the_loss_does_not_depend_on_the_size_of_a_block_of_rows(
 
 @pytest.mark.unit
 @pytest.mark.parametrize("block_size", [1, 2, 16])
-def test_half_precision_logits_give_the_values_of_their_float32_rows(block_size: int) -> None:
+def test_half_precision_logits_give_the_values_of_their_float32_rows(
+    monkeypatch: pytest.MonkeyPatch, block_size: int
+) -> None:
+    install_cpu_batch_adapters(monkeypatch)
     torch.manual_seed(0)
-    logits = torch.randn(1, 6, 9).to(torch.bfloat16).requires_grad_(True)
-    rows = torch.tensor([0, 2, 3, 5])
-    row_weights = torch.tensor([1.0, 0.5, 0.1, 2.0])
+    args, batch = top_k_loss_inputs(
+        OpsdAlgorithm(), OpsdSettings(top_k=4), sample_weights=[1.0, 0.1], rollout_log_probs=False
+    )
+    args.log_probs_chunk_size = block_size
+    base_logits = torch.randn(5, 11, dtype=torch.float32)
+    bf16_logits = base_logits.to(torch.bfloat16).requires_grad_(True)
+    ref_logits = bf16_logits.detach().float().requires_grad_(True)
+    settings = worker.settings_from_args(args)
 
-    def first_id_surprisal(block: torch.Tensor, _positions: slice) -> torch.Tensor:
-        return -block.log_softmax(-1)[:, 0]
+    values = worker.block_top_k_divergences(args, settings, batch, bf16_logits)
+    torch.cat(values).sum().backward()
+    ref_values = objective.top_k_divergences(settings, batch, objective.student_response_rows(args, batch, ref_logits))
+    ref_masks = batch["loss_masks"]
+    sum((val * mask).sum() for val, mask in zip(ref_values, ref_masks, strict=True)).backward()
 
-    values = worker.RowBlocks.apply(logits, rows, first_id_surprisal, block_size)
-    (values * row_weights).sum().backward()
+    for val, ref_val, mask in zip(values, ref_values, ref_masks, strict=True):
+        assert val.dtype == torch.float32
+        keep = mask > 0
+        torch.testing.assert_close(val[keep], ref_val[keep], rtol=1e-5, atol=1e-6)
+        assert torch.count_nonzero(val[~keep]) == 0
+    assert bf16_logits.grad.dtype == torch.bfloat16
+    torch.testing.assert_close(bf16_logits.grad.float(), ref_logits.grad, rtol=2e-2, atol=1e-5)
+    # The masked token of sample 0 (row 1) trains nothing.
+    assert torch.count_nonzero(bf16_logits.grad[1]) == 0
 
-    reference = logits.detach().float().requires_grad_(True)
-    reference_values = first_id_surprisal(reference.view(-1, 9)[rows], slice(None))
-    (reference_values * row_weights).sum().backward()
-    # Each block is float32, so the values are those of the float32 rows; the gradient has the logits' dtype.
-    assert values.dtype == torch.float32
-    torch.testing.assert_close(values, reference_values, rtol=1e-6, atol=1e-7)
-    assert logits.grad.dtype == torch.bfloat16
-    torch.testing.assert_close(logits.grad.float(), reference.grad, rtol=1e-2, atol=1e-6)
-    # The rows that the function was not given train nothing.
-    assert torch.count_nonzero(logits.grad[0, [1, 4]]) == 0
+
+@pytest.mark.unit
+@pytest.mark.parametrize("divergence", ["forward", "reverse", "jsd"])
+@pytest.mark.parametrize("distribution", ["renormalized", "tail"])
+@pytest.mark.parametrize("temperature", [1.0, 0.7])
+@pytest.mark.parametrize("chunk_size", [0, 1, 2])
+@pytest.mark.parametrize("cap,level", [(0.0, "sequence"), (2.0, "sequence"), (2.0, "token")])
+def test_block_top_k_parity_and_skips_log_prob_recompute(
+    monkeypatch: pytest.MonkeyPatch,
+    divergence: str,
+    distribution: str,
+    temperature: float,
+    chunk_size: int,
+    cap: float,
+    level: str,
+) -> None:
+    install_cpu_batch_adapters(monkeypatch)
+    loss_module = sys.modules["slime.backends.megatron_utils.loss"]
+    original_get_responses = loss_module.get_responses
+
+    def scaled_responses(logits, *, args, unconcat_tokens, total_lengths, response_lengths, apply_temperature=True):
+        scaled = logits / float(args.rollout_temperature) if apply_temperature else logits
+        return original_get_responses(
+            scaled,
+            args=args,
+            unconcat_tokens=unconcat_tokens,
+            total_lengths=total_lengths,
+            response_lengths=response_lengths,
+            apply_temperature=apply_temperature,
+        )
+
+    def forbid_log_probs(*_args, **_kwargs):
+        raise AssertionError("opsd_loss must reuse sampled_log_probs instead of calling get_log_probs_and_entropy")
+
+    monkeypatch.setattr(loss_module, "get_responses", scaled_responses)
+    args, batch = top_k_loss_inputs(
+        OpsdAlgorithm(),
+        OpsdSettings(
+            top_k=4,
+            divergence=divergence,
+            top_k_distribution=distribution,
+            importance_sampling_cap=cap,
+            importance_sampling_level=level,
+        ),
+        sample_weights=[1.0, 0.1],
+        rollout_log_probs=cap > 0,
+    )
+    args.rollout_temperature = temperature
+    args.log_probs_chunk_size = chunk_size
+    batch["opsd_anchor_samples"] = [0.0, 1.0]
+    expected_loss, expected_metrics, expected_grad = loss_and_gradient(objective.distill_loss, args, batch)
+
+    monkeypatch.setattr(loss_module, "get_log_probs_and_entropy", forbid_log_probs)
+    loss, metrics, grad = loss_and_gradient(worker.opsd_loss, args, batch)
+
+    torch.testing.assert_close(loss, expected_loss, rtol=1e-12, atol=1e-15)
+    torch.testing.assert_close(grad, expected_grad, rtol=1e-12, atol=1e-15)
+    for name, value in expected_metrics.items():
+        torch.testing.assert_close(metrics[name], value, rtol=1e-12, atol=1e-15)
+
+
+def _sharded_block_top_k_worker(rank: int, world: int, rendezvous_file: str) -> None:
+    import torch.distributed as dist
+
+    dist.init_process_group("gloo", init_method=f"file://{rendezvous_file}", rank=rank, world_size=world)
+    original_all_reduce = dist.all_reduce
+    counts = {"all_reduce": 0}
+
+    def counted_all_reduce(*args, **kwargs):
+        counts["all_reduce"] += 1
+        return original_all_reduce(*args, **kwargs)
+
+    dist.all_reduce = counted_all_reduce
+    try:
+        group = dist.group.WORLD
+        generator = torch.Generator().manual_seed(17)
+        vocab = 16
+        rows_count = 5
+        logits_full = torch.randn(rows_count, vocab, generator=generator, dtype=torch.float64)
+        teacher_full = torch.log_softmax(torch.randn(rows_count, vocab, generator=generator, dtype=torch.float64), -1)
+        topk_vals, topk_ids = torch.topk(teacher_full, 4, dim=-1)
+        sampled = torch.tensor([1, 4, 9, 12, 15], dtype=torch.long)
+        teacher_sampled = teacher_full.gather(-1, sampled[:, None]).squeeze(-1)
+        gather_ids = torch.cat([topk_ids, sampled[:, None]], dim=-1)
+        rows = torch.arange(rows_count, dtype=torch.long)
+        row_weights = torch.tensor([1.0, 0.5, 0.25, 0.75, 1.5], dtype=torch.float64)
+        shard = slice(rank * vocab // world, (rank + 1) * vocab // world)
+
+        for divergence in ("forward", "reverse", "jsd"):
+            for distribution in ("renormalized", "tail"):
+                ns = SimpleNamespace()
+                OpsdAlgorithm().apply_driver_options(
+                    ns, OpsdSettings(divergence=divergence, top_k=4, top_k_distribution=distribution)
+                )
+                settings = worker.settings_from_args(ns)
+                use_ids = (
+                    sampled[:, None] if (divergence == "reverse" and distribution == "renormalized") else gather_ids
+                )
+                dense = logits_full.clone().requires_grad_(True)
+                dense_vals, dense_lp = worker.BlockTopKDivergence.apply(
+                    dense, rows, use_ids, topk_vals, teacher_sampled, 0.8, settings, 1, None, 1, 0
+                )
+                (dense_vals * row_weights).sum().backward()
+
+                local = logits_full[:, shard].clone().requires_grad_(True)
+                counts["all_reduce"] = 0
+                local_vals, local_lp = worker.BlockTopKDivergence.apply(
+                    local, rows, use_ids, topk_vals, teacher_sampled, 0.8, settings, 1, group, world, rank
+                )
+                assert counts["all_reduce"] == 2, (divergence, distribution, counts)
+                counts["all_reduce"] = 0
+                (local_vals * row_weights).sum().backward()
+                assert counts["all_reduce"] == 0, (divergence, distribution, counts)
+                torch.testing.assert_close(local_vals, dense_vals.detach(), atol=1e-9, rtol=1e-9)
+                torch.testing.assert_close(local_lp, dense_lp.detach(), atol=1e-9, rtol=1e-9)
+                torch.testing.assert_close(local.grad, dense.grad[:, shard], atol=1e-9, rtol=1e-9)
+    finally:
+        dist.all_reduce = original_all_reduce
+        dist.destroy_process_group()
+
+
+@pytest.mark.unit
+def test_sharded_block_top_k_uses_two_forward_and_zero_backward_collectives(tmp_path) -> None:
+    import torch.multiprocessing as multiprocessing
+
+    rendezvous_file = str(tmp_path / "opsd-ranks")
+    multiprocessing.spawn(_sharded_block_top_k_worker, args=(2, rendezvous_file), nprocs=2, join=True)
 
 
 class HalfPrecisionWrapper(torch.nn.Module):

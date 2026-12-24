@@ -278,11 +278,14 @@ def test_zero_megatron_lora_adapters_removes_resumed_reference_delta() -> None:
 
 
 def test_adapter_merge_tasks_use_cpu_actor_backup_instead_of_paused_model() -> None:
+    calls = []
+
     class BackupWeight:
         def __init__(self, value):
             self.value = value
 
         def cuda(self):
+            calls.append(self.value)
             return f"cuda:{self.value}"
 
     @dataclass(frozen=True)
@@ -301,7 +304,11 @@ def test_adapter_merge_tasks_use_cpu_actor_backup_instead_of_paused_model() -> N
         AdapterTask(
             linear_in_task=Task(0, "decoder.layer.adapter.linear_in.weight", paused_weight),
             linear_out_task=Task(0, "decoder.layer.adapter.linear_out.weight", paused_weight),
-        )
+        ),
+        AdapterTask(
+            linear_in_task=Task(0, "decoder.layer.adapter.linear_in.weight", paused_weight),
+            linear_out_task=Task(0, "decoder.layer.adapter.linear_out.weight", paused_weight),
+        ),
     ]
     backup = {
         "vp_stages.0.decoder.layer.adapter.linear_in.weight": BackupWeight("A"),
@@ -310,8 +317,13 @@ def test_adapter_merge_tasks_use_cpu_actor_backup_instead_of_paused_model() -> N
 
     replaced = replace_adapter_task_weights_from_backup(adapter_tasks, backup)
 
-    assert replaced[0].linear_in_task.param_weight == "cuda:A"
-    assert replaced[0].linear_out_task.param_weight == "cuda:B"
+    # Lazy: no transfer happens until a task is accessed.
+    assert calls == []
+    assert len(replaced) == 2
+    first = replaced[0]
+    assert first.linear_in_task.param_weight == "cuda:A"
+    assert first.linear_out_task.param_weight == "cuda:B"
+    assert calls == ["A", "B"]
     assert adapter_tasks[0].linear_in_task.param_weight is paused_weight
 
 
@@ -325,5 +337,19 @@ def test_lora_export_gathers_the_adapter_chunks_of_the_actor_weights() -> None:
             return [adapter[:1], adapter[1:]]
 
     weights = {"vp_stages.0.layer.adapter.linear_in.weight": torch.ones(1)}
-    assert export_lora_adapter_tensors(WeightIterator(), weights) == adapter
+    exported = export_lora_adapter_tensors(WeightIterator(), weights)
+    assert exported == adapter
+    assert all(tensor.device.type == "cpu" and tensor.is_contiguous() for _, tensor in exported)
     assert calls == [(weights, "lora")]
+
+
+def test_move_backup_to_cuda_uses_non_blocking_for_pinned_tensors(monkeypatch) -> None:
+    from reef.train.slime_backend.reef_adapters.megatron.lora import move_backup_to_cuda
+
+    calls = []
+    tensor = torch.ones(2)
+    monkeypatch.setattr(tensor, "is_pinned", lambda: True)
+    monkeypatch.setattr(tensor, "cuda", lambda *, non_blocking=False: calls.append(non_blocking) or "moved")
+
+    assert move_backup_to_cuda(tensor) == "moved"
+    assert calls == [True]

@@ -53,7 +53,6 @@ from typing import Any
 
 import torch
 import torch.distributed as dist
-from torch.utils.checkpoint import checkpoint
 
 from reef.train.slime_backend.objectives.distill.algorithm import (
     DIVERGENCES,
@@ -64,11 +63,173 @@ from reef.train.slime_backend.objectives.distill.teacher_engine import ENGINE_TE
 from reef.train.slime_backend.objectives.score_centering import ScoreCentering
 from reef.train.slime_backend.objectives.score_centering import settings_from_args as centering_settings_from_args
 from reef.train.slime_backend.objectives.score_centering.term import score_centering_term
-from reef.train.slime_backend.vocab_parallel import (
-    gather_log_probs_at_ids,
-    global_log_sum_exp,
-    sum_across_vocab_shards,
-)
+from reef.train.slime_backend.vocab_parallel import gather_log_probs_at_ids
+
+
+class ChunkedTokenDivergence(torch.autograd.Function):
+    """Per-position full-vocabulary divergence and optional sampled log-prob, chunked with 0 backward collectives.
+
+    Values: ``student_logits`` and ``teacher_log_probs`` are ``[R, V_local]`` rows of one vocab shard;
+    ``sampled_tokens`` is ``[R]`` global token ids or ``None``; ``divergence`` is one of ``DIVERGENCES``;
+    ``jsd_beta`` is the teacher mixture weight in ``(0, 1)``; ``chunk_size`` is the row count per chunk (``<= 0``
+    processes all rows as one chunk); ``tp_group``, ``tp_world``, and ``tp_rank`` describe the vocab shard split.
+    Returns ``(values, sampled_log_probs)`` in ``promote_types(student_logits.dtype, teacher_log_probs.dtype,
+    float32)``. ``sampled_log_probs`` is non-differentiable and empty when ``sampled_tokens`` is ``None``.
+    Purpose: ``token_divergence``, ``chunked_token_divergence``, and ``full_vocabulary_divergences_with_sampled``
+    call it. Forward runs 2 coalesced ``all_reduce`` collectives for ``forward`` KL and 3 for ``reverse`` or
+    ``jsd`` regardless of chunk count; backward recomputes only local chunk intermediates with 0 collectives.
+    """
+
+    @staticmethod
+    def forward(  # type: ignore[override]
+        ctx: Any,
+        student_logits: torch.Tensor,
+        teacher_log_probs: torch.Tensor,
+        sampled_tokens: torch.Tensor | None,
+        divergence: str,
+        jsd_beta: float,
+        chunk_size: int,
+        tp_group: Any,
+        tp_world: int,
+        tp_rank: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if divergence not in DIVERGENCES:
+            raise ValueError(f"distill divergence must be one of {', '.join(DIVERGENCES)}, got {divergence!r}")
+        rows = student_logits.size(0)
+        v_local = student_logits.size(-1)
+        device = student_logits.device
+        work_dtype = torch.promote_types(
+            torch.promote_types(student_logits.dtype, teacher_log_probs.dtype), torch.float32
+        )
+        if rows == 0:
+            ctx.save_for_backward(student_logits)
+            ctx.empty = True
+            empty = student_logits.new_zeros(0, dtype=work_dtype)
+            ctx.mark_non_differentiable(empty)
+            return empty, empty
+
+        step = rows if chunk_size <= 0 else chunk_size
+        want_sampled = sampled_tokens is not None
+        if sampled_tokens is not None:
+            shard_start = tp_rank * v_local
+            sampled_ids = sampled_tokens.to(device=device, dtype=torch.long)
+            in_shard = (sampled_ids >= shard_start) & (sampled_ids < shard_start + v_local)
+            local_sampled = (sampled_ids - shard_start).clamp(min=0, max=v_local - 1)
+        else:
+            in_shard = student_logits.new_empty(0, dtype=torch.bool)
+            local_sampled = student_logits.new_empty(0, dtype=torch.long)
+
+        row_max = torch.empty(rows, dtype=work_dtype, device=device)
+        if divergence == "forward":
+            # Rows: 0=shard_sum, 1=teacher_mass, 2=cross, 3=negative_entropy, optional 4=raw_sampled.
+            accum = torch.empty((5 if want_sampled else 4, rows), dtype=work_dtype, device=device)
+            for start in range(0, rows, step):
+                pos = slice(start, start + step)
+                student_chunk = student_logits[pos].to(work_dtype)
+                teacher_chunk = teacher_log_probs[pos].to(work_dtype)
+                teacher_probs = teacher_chunk.exp()
+                row_max[pos] = student_chunk.max(dim=-1).values
+                accum[1, pos] = teacher_probs.sum(dim=-1)
+                accum[2, pos] = (teacher_probs * student_chunk).sum(dim=-1)
+                accum[3, pos] = (teacher_probs * teacher_chunk).sum(dim=-1)
+                if want_sampled:
+                    gathered = torch.gather(student_chunk, dim=-1, index=local_sampled[pos, None]).squeeze(-1)
+                    accum[4, pos] = torch.where(in_shard[pos], gathered, torch.zeros_like(gathered))
+            if tp_world > 1:
+                dist.all_reduce(row_max, op=dist.ReduceOp.MAX, group=tp_group)
+            for start in range(0, rows, step):
+                pos = slice(start, start + step)
+                student_chunk = student_logits[pos].to(work_dtype)
+                accum[0, pos] = (student_chunk - row_max[pos, None]).exp().sum(dim=-1)
+            if tp_world > 1:
+                dist.all_reduce(accum, op=dist.ReduceOp.SUM, group=tp_group)
+            lse = row_max + accum[0].log()
+            row_scale = accum[1]
+            values = accum[3] - accum[2] + row_scale * lse
+            sampled_lp = (accum[4] - lse).detach() if want_sampled else student_logits.new_zeros(0, dtype=work_dtype)
+        else:
+            # Rows: 0=shard_sum, optional 1=raw_sampled.
+            lse_accum = torch.empty((2 if want_sampled else 1, rows), dtype=work_dtype, device=device)
+            for start in range(0, rows, step):
+                pos = slice(start, start + step)
+                student_chunk = student_logits[pos].to(work_dtype)
+                row_max[pos] = student_chunk.max(dim=-1).values
+                if want_sampled:
+                    gathered = torch.gather(student_chunk, dim=-1, index=local_sampled[pos, None]).squeeze(-1)
+                    lse_accum[1, pos] = torch.where(in_shard[pos], gathered, torch.zeros_like(gathered))
+            if tp_world > 1:
+                dist.all_reduce(row_max, op=dist.ReduceOp.MAX, group=tp_group)
+            for start in range(0, rows, step):
+                pos = slice(start, start + step)
+                student_chunk = student_logits[pos].to(work_dtype)
+                lse_accum[0, pos] = (student_chunk - row_max[pos, None]).exp().sum(dim=-1)
+            if tp_world > 1:
+                dist.all_reduce(lse_accum, op=dist.ReduceOp.SUM, group=tp_group)
+            lse = row_max + lse_accum[0].log()
+            sampled_lp = (
+                (lse_accum[1] - lse).detach() if want_sampled else student_logits.new_zeros(0, dtype=work_dtype)
+            )
+            totals = torch.empty((2, rows), dtype=work_dtype, device=device)
+            for start in range(0, rows, step):
+                pos = slice(start, start + step)
+                student_chunk = student_logits[pos].to(work_dtype)
+                teacher_chunk = teacher_log_probs[pos].to(work_dtype)
+                student_lp = student_chunk - lse[pos, None]
+                probs = student_lp.exp()
+                if divergence == "reverse":
+                    factor = student_lp - teacher_chunk
+                    terms = probs * factor
+                else:
+                    mixture = torch.logaddexp(teacher_chunk + math.log(jsd_beta), student_lp + math.log1p(-jsd_beta))
+                    factor = (1.0 - jsd_beta) * (student_lp - mixture)
+                    terms = jsd_beta * teacher_chunk.exp() * (teacher_chunk - mixture) + probs * (
+                        student_lp - mixture
+                    ) * (1.0 - jsd_beta)
+                totals[0, pos] = terms.sum(dim=-1)
+                totals[1, pos] = (probs * factor).sum(dim=-1)
+            if tp_world > 1:
+                dist.all_reduce(totals, op=dist.ReduceOp.SUM, group=tp_group)
+            values = totals[0]
+            row_scale = totals[1]
+
+        ctx.save_for_backward(student_logits, teacher_log_probs, lse, row_scale)
+        ctx.empty = False
+        ctx.divergence = divergence
+        ctx.jsd_beta = jsd_beta
+        ctx.step = step
+        ctx.work_dtype = work_dtype
+        ctx.mark_non_differentiable(sampled_lp)
+        return values, sampled_lp
+
+    @staticmethod
+    def backward(  # type: ignore[override]
+        ctx: Any, grad_output: torch.Tensor, _grad_sampled: torch.Tensor
+    ) -> tuple[torch.Tensor, None, None, None, None, None, None, None, None]:
+        if ctx.empty:
+            (student_logits,) = ctx.saved_tensors
+            return (torch.zeros_like(student_logits), None, None, None, None, None, None, None, None)
+
+        student_logits, teacher_log_probs, lse, row_scale = ctx.saved_tensors
+        grad = torch.empty_like(student_logits)
+        for start in range(0, student_logits.size(0), ctx.step):
+            pos = slice(start, start + ctx.step)
+            student_chunk = student_logits[pos].to(ctx.work_dtype)
+            teacher_chunk = teacher_log_probs[pos].to(ctx.work_dtype)
+            student_lp = student_chunk - lse[pos, None]
+            probs = student_lp.exp()
+            if ctx.divergence == "forward":
+                chunk_grad = grad_output[pos, None] * (row_scale[pos, None] * probs - teacher_chunk.exp())
+            elif ctx.divergence == "reverse":
+                factor = student_lp - teacher_chunk
+                chunk_grad = grad_output[pos, None] * probs * (factor - row_scale[pos, None])
+            else:
+                mixture = torch.logaddexp(
+                    teacher_chunk + math.log(ctx.jsd_beta), student_lp + math.log1p(-ctx.jsd_beta)
+                )
+                factor = (1.0 - ctx.jsd_beta) * (student_lp - mixture)
+                chunk_grad = grad_output[pos, None] * probs * (factor - row_scale[pos, None])
+            grad[pos] = chunk_grad.to(student_logits.dtype)
+        return (grad, None, None, None, None, None, None, None, None)
 
 
 def token_divergence(
@@ -88,74 +249,11 @@ def token_divergence(
     KL(teacher || student), ``reverse`` is KL(student || teacher) and ``jsd``
     the generalized Jensen-Shannon divergence with ``jsd_beta`` the teacher's
     weight in the mixture. Returns one value per row.
-
-    The forward KL is assembled from three shard sums, ``sum p_T log p_T``,
-    ``sum p_T z_S`` and the teacher's total mass, plus the student's global
-    log-sum-exp; the mass is one up to the storage precision of the teacher
-    rows, so its gradient is the exact ``p_S - p_T``.
     """
-    if divergence not in DIVERGENCES:
-        raise ValueError(f"distill divergence must be one of {', '.join(DIVERGENCES)}, got {divergence!r}")
-    student_logits = student_logits.to(torch.promote_types(student_logits.dtype, torch.float32))
-    teacher_log_probs = teacher_log_probs.to(torch.promote_types(teacher_log_probs.dtype, torch.float32))
-    log_sum_exp = global_log_sum_exp(student_logits, tp_group, tp_world)
-    if divergence == "forward":
-        teacher_probs = teacher_log_probs.exp()
-        teacher_mass = sum_across_vocab_shards(teacher_probs.sum(dim=-1), tp_group, tp_world)
-        cross = sum_across_vocab_shards((teacher_probs * student_logits).sum(dim=-1), tp_group, tp_world)
-        negative_entropy = sum_across_vocab_shards((teacher_probs * teacher_log_probs).sum(dim=-1), tp_group, tp_world)
-        return negative_entropy - cross + teacher_mass * log_sum_exp
-    return _ExplicitGradientDivergence.apply(
-        student_logits, teacher_log_probs, log_sum_exp.detach(), divergence, jsd_beta, tp_group, tp_world
+    values, _ = ChunkedTokenDivergence.apply(
+        student_logits, teacher_log_probs, None, divergence, jsd_beta, 0, tp_group, tp_world, 0
     )
-
-
-class _ExplicitGradientDivergence(torch.autograd.Function):
-    """A divergence ``sum_v f_v(p_v)`` of the student's probabilities, with its gradient written out.
-
-    For any such sum the gradient on the student's logit ``u`` is
-    ``p_u (g_u - sum_v p_v g_v)`` with ``g_v = f_v'(p_v)``: the local factor
-    and the all-reduced ``sum_v p_v g_v`` are all a shard needs. The reverse
-    KL has ``g_v = log p_v - log t_v`` (its sum is the KL itself); the
-    generalized JSD with mixture ``m = beta t + (1 - beta) p`` has
-    ``g_v = (1 - beta) (log p_v - log m_v)``.
-    """
-
-    @staticmethod
-    def forward(
-        ctx: Any,
-        student_logits: torch.Tensor,
-        teacher_log_probs: torch.Tensor,
-        log_sum_exp: torch.Tensor,
-        divergence: str,
-        jsd_beta: float,
-        tp_group: Any,
-        tp_world: int,
-    ) -> torch.Tensor:
-        student_log_probs = student_logits - log_sum_exp[:, None]
-        probs = student_log_probs.exp()
-        if divergence == "reverse":
-            factor = student_log_probs - teacher_log_probs
-            terms = probs * factor
-        else:
-            mixture_log_probs = torch.logaddexp(
-                teacher_log_probs + math.log(jsd_beta), student_log_probs + math.log1p(-jsd_beta)
-            )
-            factor = (1.0 - jsd_beta) * (student_log_probs - mixture_log_probs)
-            terms = jsd_beta * teacher_log_probs.exp() * (teacher_log_probs - mixture_log_probs) + probs * (
-                student_log_probs - mixture_log_probs
-            ) * (1.0 - jsd_beta)
-        totals = torch.stack([terms.sum(dim=-1), (probs * factor).sum(dim=-1)])
-        if tp_world > 1:
-            dist.all_reduce(totals, op=dist.ReduceOp.SUM, group=tp_group)
-        ctx.save_for_backward(probs, factor, totals[1])
-        return totals[0]
-
-    @staticmethod
-    def backward(ctx: Any, grad_output: torch.Tensor) -> tuple[torch.Tensor, None, None, None, None, None, None]:
-        probs, factor, weighted_factor = ctx.saved_tensors
-        grad = grad_output[:, None] * probs * (factor - weighted_factor[:, None])
-        return grad, None, None, None, None, None, None
+    return values
 
 
 def chunked_token_divergence(
@@ -168,16 +266,11 @@ def chunked_token_divergence(
     tp_group: Any,
     tp_world: int,
 ) -> torch.Tensor:
-    """:func:`token_divergence` over row chunks, each recomputed in backward.
+    """:func:`token_divergence` over row chunks with coalesced forward collectives and 0 backward collectives.
 
-    A chunk's full-vocabulary intermediates (the teacher's probabilities, the
-    student's exponentials) are the size of the logits themselves; recomputing
-    them in backward keeps only the chunk inputs resident, the way Slime
-    chunks its own log-prob and entropy computation. ``chunk_size <= 0``
-    computes the rows in one piece.
+    ``chunk_size <= 0`` computes the rows in one piece.
     """
-    rows = student_logits.size(0)
-    if chunk_size <= 0 or rows <= chunk_size:
+    if chunk_size <= 0 or student_logits.size(0) <= chunk_size:
         return token_divergence(
             student_logits,
             teacher_log_probs,
@@ -186,22 +279,10 @@ def chunked_token_divergence(
             tp_group=tp_group,
             tp_world=tp_world,
         )
-
-    def _chunk(student_rows: torch.Tensor, teacher_rows: torch.Tensor) -> torch.Tensor:
-        return token_divergence(
-            student_rows, teacher_rows, divergence=divergence, jsd_beta=jsd_beta, tp_group=tp_group, tp_world=tp_world
-        )
-
-    pieces = [
-        checkpoint(
-            _chunk,
-            student_logits[start : start + chunk_size],
-            teacher_log_probs[start : start + chunk_size],
-            use_reentrant=False,
-        )
-        for start in range(0, rows, chunk_size)
-    ]
-    return torch.cat(pieces, dim=0)
+    values, _ = ChunkedTokenDivergence.apply(
+        student_logits, teacher_log_probs, None, divergence, jsd_beta, chunk_size, tp_group, tp_world, 0
+    )
+    return values
 
 
 def restricted_divergence(
@@ -326,6 +407,54 @@ def student_response_rows(
     )
 
 
+def full_vocabulary_divergences_with_sampled(
+    args: Namespace,
+    batch: dict[str, Any],
+    student_rows: list[tuple[torch.Tensor, torch.Tensor]],
+    *,
+    divergence: str,
+    jsd_beta: float = 0.5,
+) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
+    """Per sample, the full-vocabulary divergence and detached sampled log-prob, each ``[R]``.
+
+    ``batch["distill_teacher_log_probs"]`` holds the rows that the teacher pass kept: per sample ``[R, V_local]``
+    log-probabilities, normalized over the whole vocabulary. ``student_rows`` is the value of
+    :func:`student_response_rows`. ``divergence`` and ``jsd_beta`` are as in :func:`token_divergence`.
+    ``RuntimeError``: the teacher pass did not score the batch. ``ValueError``: a sample's teacher rows and its
+    response differ in length.
+    """
+    from megatron.core import mpu
+
+    teacher_rows = batch.get("distill_teacher_log_probs")
+    if teacher_rows is None:
+        raise RuntimeError("distill_teacher_log_probs is missing: the pre-train hook did not score this batch")
+    tp_group = mpu.get_tensor_model_parallel_group()
+    tp_world = dist.get_world_size(group=tp_group) if dist.is_initialized() else 1
+    tp_rank = dist.get_rank(group=tp_group) if dist.is_initialized() else 0
+    chunk_size = int(args.log_probs_chunk_size)
+    per_sample: list[torch.Tensor] = []
+    per_sample_sampled: list[torch.Tensor] = []
+    for index, ((rows, sampled_tokens), teacher) in enumerate(zip(student_rows, teacher_rows, strict=True)):
+        if teacher.size(0) != rows.size(0):
+            raise ValueError(
+                f"distill sample {index} has {teacher.size(0)} teacher rows for a {rows.size(0)}-token response"
+            )
+        values, sampled_lp = ChunkedTokenDivergence.apply(
+            rows,
+            teacher.to(device=rows.device, non_blocking=True),
+            sampled_tokens,
+            divergence,
+            jsd_beta,
+            chunk_size,
+            tp_group,
+            tp_world,
+            tp_rank,
+        )
+        per_sample.append(values)
+        per_sample_sampled.append(sampled_lp)
+    return per_sample, per_sample_sampled
+
+
 def full_vocabulary_divergences(
     args: Namespace,
     batch: dict[str, Any],
@@ -370,10 +499,10 @@ def full_vocabulary_divergences(
     return per_sample
 
 
-def top_k_divergences(
+def top_k_divergences_with_sampled(
     settings: DistillAlgorithmSettings, batch: dict[str, Any], student_rows: list[tuple[torch.Tensor, torch.Tensor]]
-) -> list[torch.Tensor]:
-    """Per sample, the divergence on the K ids that the teacher pass kept, ``[R]``.
+) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
+    """Per sample, the divergence on the K ids that the teacher pass kept and detached sampled log-probs, ``[R]``.
 
     The batch holds the ids, the teacher's log-probabilities at them, and its log-probability of each sampled
     token. With the ``reverse`` divergence on the ``renormalized`` distribution the value is the reverse KL
@@ -390,6 +519,7 @@ def top_k_divergences(
     tp_world = dist.get_world_size(group=tp_group) if dist.is_initialized() else 1
     tp_rank = dist.get_rank(group=tp_group) if dist.is_initialized() else 0
     per_sample: list[torch.Tensor] = []
+    per_sample_sampled: list[torch.Tensor] = []
     rows_and_teacher = zip(
         student_rows,
         batch["distill_teacher_topk_ids"],
@@ -397,16 +527,17 @@ def top_k_divergences(
         batch["distill_teacher_sampled_log_probs"],
         strict=True,
     )
+    sampled_only = settings.divergence == "reverse" and settings.top_k_distribution == "renormalized"
     for index, ((rows, sampled_tokens), ids, teacher_at_ids, teacher_at_sampled) in enumerate(rows_and_teacher):
         if ids.size(0) != rows.size(0):
             raise ValueError(
                 f"distill sample {index} has {ids.size(0)} teacher rows for a {rows.size(0)}-token response"
             )
         device = rows.device
-        ids = ids.to(device=device, dtype=torch.long)
         sampled = sampled_tokens.to(device=device, dtype=torch.long)[:, None]
-        student_at = gather_log_probs_at_ids(rows, torch.cat([ids, sampled], dim=-1), tp_group, tp_world, tp_rank)
-        if settings.divergence == "reverse" and settings.top_k_distribution == "renormalized":
+        if sampled_only:
+            student_at = gather_log_probs_at_ids(rows, sampled, tp_group, tp_world, tp_rank)
+            per_sample_sampled.append(student_at[:, -1].detach())
             per_sample.append(
                 sampled_reverse_kl(
                     student_at[:, -1],
@@ -415,9 +546,64 @@ def top_k_divergences(
                 )
             )
         else:
+            ids = ids.to(device=device, dtype=torch.long)
+            student_at = gather_log_probs_at_ids(rows, torch.cat([ids, sampled], dim=-1), tp_group, tp_world, tp_rank)
+            per_sample_sampled.append(student_at[:, -1].detach())
             per_sample.append(
                 restricted_divergence(
                     student_at[:, :-1],
+                    teacher_at_ids.to(device=device),
+                    divergence=settings.divergence,
+                    jsd_beta=settings.jsd_beta,
+                    distribution=settings.top_k_distribution,
+                )
+            )
+    return per_sample, per_sample_sampled
+
+
+def top_k_divergences(
+    settings: DistillAlgorithmSettings, batch: dict[str, Any], student_rows: list[tuple[torch.Tensor, torch.Tensor]]
+) -> list[torch.Tensor]:
+    """Per sample, the divergence on the K ids that the teacher pass kept, ``[R]``."""
+    from megatron.core import mpu
+
+    for key in ("distill_teacher_topk_ids", "distill_teacher_topk_log_probs", "distill_teacher_sampled_log_probs"):
+        if batch.get(key) is None:
+            raise RuntimeError(f"{key} is missing: the pre-train hook did not score this batch")
+    tp_group = mpu.get_tensor_model_parallel_group()
+    tp_world = dist.get_world_size(group=tp_group) if dist.is_initialized() else 1
+    tp_rank = dist.get_rank(group=tp_group) if dist.is_initialized() else 0
+    per_sample: list[torch.Tensor] = []
+    rows_and_teacher = zip(
+        student_rows,
+        batch["distill_teacher_topk_ids"],
+        batch["distill_teacher_topk_log_probs"],
+        batch["distill_teacher_sampled_log_probs"],
+        strict=True,
+    )
+    sampled_only = settings.divergence == "reverse" and settings.top_k_distribution == "renormalized"
+    for index, ((rows, sampled_tokens), ids, teacher_at_ids, teacher_at_sampled) in enumerate(rows_and_teacher):
+        if ids.size(0) != rows.size(0):
+            raise ValueError(
+                f"distill sample {index} has {ids.size(0)} teacher rows for a {rows.size(0)}-token response"
+            )
+        device = rows.device
+        if sampled_only:
+            sampled = sampled_tokens.to(device=device, dtype=torch.long)[:, None]
+            student_at = gather_log_probs_at_ids(rows, sampled, tp_group, tp_world, tp_rank)
+            per_sample.append(
+                sampled_reverse_kl(
+                    student_at[:, -1],
+                    teacher_at_sampled.to(device=device).float(),
+                    advantage_clip=settings.advantage_clip,
+                )
+            )
+        else:
+            ids = ids.to(device=device, dtype=torch.long)
+            student_at = gather_log_probs_at_ids(rows, ids, tp_group, tp_world, tp_rank)
+            per_sample.append(
+                restricted_divergence(
+                    student_at,
                     teacher_at_ids.to(device=device),
                     divergence=settings.divergence,
                     jsd_beta=settings.jsd_beta,
@@ -473,10 +659,12 @@ def truncated_importance_weights(
     *,
     cap: float,
     level: str,
+    student_log_probs: list[torch.Tensor] | None = None,
 ) -> tuple[list[torch.Tensor] | None, dict[str, torch.Tensor]]:
     """Per sample, the truncated importance weight ``min(p / q, cap)`` of its response, and the weights' metrics.
 
-    ``p`` is the probability that the current weights give a sampled token. ``q`` is the probability of the
+    ``p`` is the probability that the current weights give a sampled token, read from ``student_log_probs`` when
+    supplied so the loss avoids a second full-vocabulary log-softmax pass. ``q`` is the probability of the
     sampler that generated the token: ``batch["rollout_log_probs"]`` when every sample of the batch records it.
     Otherwise ``q`` is the probability under the weights of the job's start: ``batch["log_probs"]`` when the actor
     computed it, else this step's own values, which give a weight of 1.
@@ -489,19 +677,23 @@ def truncated_importance_weights(
     of the sampled tokens now and under ``q``, and the absolute difference of the two. A sequence weight counts
     at each token of its sample, so a per-token reduction weights it by the sample's token count.
     """
-    from slime.backends.megatron_utils.loss import get_log_probs_and_entropy
-
     if not cap > 0:
         return None, {}
     with torch.no_grad():
-        _, outputs = get_log_probs_and_entropy(
-            logits,
-            args=args,
-            unconcat_tokens=batch["unconcat_tokens"],
-            total_lengths=batch["total_lengths"],
-            response_lengths=batch["response_lengths"],
-            with_entropy=False,
-        )
+        if student_log_probs is not None:
+            current_log_probs = [values.detach() for values in student_log_probs]
+        else:
+            from slime.backends.megatron_utils.loss import get_log_probs_and_entropy
+
+            _, outputs = get_log_probs_and_entropy(
+                logits,
+                args=args,
+                unconcat_tokens=batch["unconcat_tokens"],
+                total_lengths=batch["total_lengths"],
+                response_lengths=batch["response_lengths"],
+                with_entropy=False,
+            )
+            current_log_probs = outputs["log_probs"]
         sampler_log_probs = batch.get("rollout_log_probs")
         if sampler_log_probs:
             # The sampler's own log-probabilities: the weight corrects the difference between sampler and trainer.
@@ -509,20 +701,20 @@ def truncated_importance_weights(
         else:
             # The weights of the job's start: the actor's values when it computed them, else this step's own,
             # which are the same, as a distill family trains one optimizer step per rollout.
-            rollout_log_probs = batch.get("log_probs") or [values.detach() for values in outputs["log_probs"]]
+            rollout_log_probs = batch.get("log_probs") or [values.detach() for values in current_log_probs]
         if level == "token":
             # This is the correction's own f(p / q) = min(p / q, cap); the clamp on the log ratio only
             # moves ratios below about 2e-9, where the weight is negligible and exp would underflow.
             weights = [
                 token_importance_weights(student, rollout, cap)
-                for student, rollout in zip(outputs["log_probs"], rollout_log_probs, strict=True)
+                for student, rollout in zip(current_log_probs, rollout_log_probs, strict=True)
             ]
         else:
             weights = [
                 sequence_importance_weight(student, rollout, mask, cap)
-                for student, rollout, mask in zip(outputs["log_probs"], rollout_log_probs, loss_masks, strict=True)
+                for student, rollout, mask in zip(current_log_probs, rollout_log_probs, loss_masks, strict=True)
             ]
-        student_log_probs = torch.cat(outputs["log_probs"], dim=0).float()
+        student_log_probs_cat = torch.cat(current_log_probs, dim=0).float()
         engine_log_probs = torch.cat(rollout_log_probs, dim=0).float()
     # Slime sums a micro-batch's metrics over its samples and divides the
     # step's total by the global batch size, so every value here is a sum
@@ -532,14 +724,12 @@ def truncated_importance_weights(
         metrics["distill_is_weight"] = sum_of_sample_mean(torch.cat(weights))
     else:
         metrics["distill_is_weight"] = sum_of_sample_mean(
-            torch.cat(
-                [weight.expand_as(student) for weight, student in zip(weights, outputs["log_probs"], strict=True)]
-            )
+            torch.cat([weight.expand_as(student) for weight, student in zip(weights, current_log_probs, strict=True)])
         )
     # How far the trainer's probabilities are from ``q`` on the trained tokens.
-    metrics["distill_student_log_prob"] = sum_of_sample_mean(student_log_probs)
+    metrics["distill_student_log_prob"] = sum_of_sample_mean(student_log_probs_cat)
     metrics["distill_rollout_log_prob"] = sum_of_sample_mean(engine_log_probs)
-    metrics["distill_log_prob_abs_diff"] = sum_of_sample_mean((student_log_probs - engine_log_probs).abs())
+    metrics["distill_log_prob_abs_diff"] = sum_of_sample_mean((student_log_probs_cat - engine_log_probs).abs())
     return weights, metrics
 
 
@@ -655,12 +845,22 @@ def distill_loss(
     if centering_settings is not None and settings.importance_sampling_cap > 0 and not batch.get("rollout_log_probs"):
         # Score centering reads the sampler's distribution, so the importance weight must use the same sampler.
         raise ValueError("score centering with importance sampling requires the sampler's log-probabilities")
+    sampled_log_probs: list[torch.Tensor] | None
     if settings.exact:
-        divergences = full_vocabulary_divergences(
-            args, batch, student_rows, divergence=settings.divergence, jsd_beta=settings.jsd_beta
-        )
+        if settings.importance_sampling_cap > 0:
+            divergences, sampled_log_probs = full_vocabulary_divergences_with_sampled(
+                args, batch, student_rows, divergence=settings.divergence, jsd_beta=settings.jsd_beta
+            )
+        else:
+            divergences = full_vocabulary_divergences(
+                args, batch, student_rows, divergence=settings.divergence, jsd_beta=settings.jsd_beta
+            )
+            sampled_log_probs = None
+    elif settings.importance_sampling_cap > 0:
+        divergences, sampled_log_probs = top_k_divergences_with_sampled(settings, batch, student_rows)
     else:
         divergences = top_k_divergences(settings, batch, student_rows)
+        sampled_log_probs = None
     loss_masks, sum_of_sample_mean = leave_out_first_response_tokens(
         args, batch, settings.skip_response_tokens, sum_of_sample_mean
     )
@@ -673,6 +873,7 @@ def distill_loss(
         sum_of_sample_mean,
         cap=settings.importance_sampling_cap,
         level=settings.importance_sampling_level,
+        student_log_probs=sampled_log_probs,
     )
     loss = sum_of_weighted_sample_means(divergences, importance_weights, sample_weights, sum_of_sample_mean, logits)
     if centering_settings is not None:
@@ -726,6 +927,7 @@ __all__ = [
     "distill_actor_pre_train",
     "distill_loss",
     "full_vocabulary_divergences",
+    "full_vocabulary_divergences_with_sampled",
     "leave_out_first_response_tokens",
     "loss_metrics",
     "restricted_divergence",
@@ -737,5 +939,6 @@ __all__ = [
     "token_divergence",
     "token_importance_weights",
     "top_k_divergences",
+    "top_k_divergences_with_sampled",
     "truncated_importance_weights",
 ]

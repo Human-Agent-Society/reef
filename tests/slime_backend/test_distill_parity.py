@@ -270,20 +270,41 @@ def _sharded_worker(rank: int, world: int, rendezvous_file: str, seed: int) -> N
     import torch.distributed as dist
 
     dist.init_process_group("gloo", init_method=f"file://{rendezvous_file}", rank=rank, world_size=world)
+    original_all_reduce = dist.all_reduce
+    original_all_gather = dist.all_gather
+    counts = {"all_reduce": 0, "all_gather": 0}
+
+    def counted_all_reduce(*args, **kwargs):
+        counts["all_reduce"] += 1
+        return original_all_reduce(*args, **kwargs)
+
+    def counted_all_gather(*args, **kwargs):
+        counts["all_gather"] += 1
+        return original_all_gather(*args, **kwargs)
+
+    dist.all_reduce = counted_all_reduce
+    dist.all_gather = counted_all_gather
     try:
         group = dist.group.WORLD
         vocab = 24
         student, teacher = _rows(seed, vocab=vocab, scale=3.0)
         shard = slice(rank * vocab // world, (rank + 1) * vocab // world)
 
-        # The exact representation: the shard's rows against the dense value and gradient.
+        # The exact representation: the shard's rows against the dense value and gradient, with 0 backward collectives.
         for divergence in _DIVERGENCES:
             dense = student.clone().requires_grad_(True)
             dense_value = token_divergence(dense, teacher, divergence=divergence, tp_group=None, tp_world=1)
             dense_value.sum().backward()
             local = student[:, shard].clone().requires_grad_(True)
-            value = token_divergence(local, teacher[:, shard], divergence=divergence, tp_group=group, tp_world=world)
+            counts["all_reduce"] = 0
+            value = chunked_token_divergence(
+                local, teacher[:, shard], divergence=divergence, chunk_size=2, tp_group=group, tp_world=world
+            )
+            expected_forward = 2 if divergence == "forward" else 3
+            assert counts["all_reduce"] == expected_forward, (rank, divergence, counts)
+            counts["all_reduce"] = 0
             value.sum().backward()
+            assert counts["all_reduce"] == 0, (rank, divergence, counts)
             assert torch.allclose(value, dense_value.detach(), atol=1e-9), (rank, divergence, value, dense_value)
             expected = dense.grad[:, shard]
             assert torch.allclose(local.grad, expected, atol=1e-9), (rank, divergence, local.grad, expected)
@@ -299,7 +320,100 @@ def _sharded_worker(rank: int, world: int, rendezvous_file: str, seed: int) -> N
         at_ids.sum().backward()
         assert torch.allclose(at_ids, dense_at.detach(), atol=1e-9), (rank, at_ids, dense_at)
         assert torch.allclose(local.grad, dense.grad[:, shard], atol=1e-9), (rank, local.grad, dense.grad[:, shard])
+
+        # Batched teacher callbacks across a multi-sample micro-batch including an empty response.
+        import sys
+        from types import SimpleNamespace
+
+        from reef.train.slime_backend.objectives.distill.teacher import gather_teacher_log_probs, gather_teacher_topk
+
+        prev_megatron = sys.modules.get("megatron")
+        prev_core = sys.modules.get("megatron.core")
+        mpu = SimpleNamespace(get_tensor_model_parallel_group=lambda: group, get_context_parallel_world_size=lambda: 1)
+        sys.modules["megatron"] = SimpleNamespace(core=SimpleNamespace(mpu=mpu))
+        sys.modules["megatron.core"] = SimpleNamespace(mpu=mpu)
+        try:
+            packed = torch.cat(
+                [student[:3], torch.zeros(1, vocab), torch.zeros(1, vocab), student[3:5], torch.zeros(1, vocab)]
+            )
+            total_lengths = [4, 1, 3]
+            response_lengths = [3, 0, 2]
+            unconcat_tokens = [
+                torch.tensor([0, 1, 9, 17], dtype=torch.long),
+                torch.tensor([5], dtype=torch.long),
+                torch.tensor([0, 4, 21], dtype=torch.long),
+            ]
+            cb_args = SimpleNamespace(rollout_temperature=1.0, distill_top_k=4, log_probs_chunk_size=2)
+            counts["all_reduce"] = 0
+            counts["all_gather"] = 0
+            _, sharded_lp = gather_teacher_log_probs(
+                packed[:, shard][None],
+                args=cb_args,
+                unconcat_tokens=unconcat_tokens,
+                total_lengths=total_lengths,
+                response_lengths=response_lengths,
+            )
+            assert counts == {"all_reduce": 2, "all_gather": 0}, (rank, counts)
+            dense_lp = torch.log_softmax(student.float(), dim=-1).clamp_min(-1.0e4).to(torch.float16)
+            torch.testing.assert_close(
+                sharded_lp["distill_teacher_log_probs"][0], dense_lp[:3, shard], atol=1e-2, rtol=1e-2
+            )
+            assert sharded_lp["distill_teacher_log_probs"][1].shape == (0, vocab // world)
+            torch.testing.assert_close(
+                sharded_lp["distill_teacher_log_probs"][2], dense_lp[3:5, shard], atol=1e-2, rtol=1e-2
+            )
+
+            counts["all_reduce"] = 0
+            counts["all_gather"] = 0
+            _, sharded_topk = gather_teacher_topk(
+                packed[:, shard][None],
+                args=cb_args,
+                unconcat_tokens=unconcat_tokens,
+                total_lengths=total_lengths,
+                response_lengths=response_lengths,
+            )
+            assert counts == {"all_reduce": 2, "all_gather": 2}, (rank, counts)
+            full_lp = torch.log_softmax(student.float(), dim=-1)
+            full_vals, full_ids = torch.topk(full_lp, 4, dim=-1)
+            assert torch.equal(sharded_topk["distill_teacher_topk_ids"][0], full_ids[:3])
+            assert sharded_topk["distill_teacher_topk_ids"][1].shape == (0, 4)
+            assert torch.equal(sharded_topk["distill_teacher_topk_ids"][2], full_ids[3:5])
+            assert torch.allclose(sharded_topk["distill_teacher_topk_log_probs"][0], full_vals[:3], atol=1e-5)
+            assert torch.allclose(sharded_topk["distill_teacher_topk_log_probs"][2], full_vals[3:5], atol=1e-5)
+            sampled_expected_0 = full_lp[:3].gather(-1, torch.tensor([[1], [9], [17]])).squeeze(-1)
+            sampled_expected_2 = full_lp[3:5].gather(-1, torch.tensor([[4], [21]])).squeeze(-1)
+            assert torch.allclose(sharded_topk["distill_teacher_sampled_log_probs"][0], sampled_expected_0, atol=1e-5)
+            assert sharded_topk["distill_teacher_sampled_log_probs"][1].shape == (0,)
+            assert torch.allclose(sharded_topk["distill_teacher_sampled_log_probs"][2], sampled_expected_2, atol=1e-5)
+
+            selected = [full_ids[:3], torch.empty((0, 4), dtype=torch.long), full_ids[3:5]]
+            counts["all_reduce"] = 0
+            counts["all_gather"] = 0
+            _, sharded_selected = gather_teacher_topk(
+                packed[:, shard][None],
+                args=cb_args,
+                unconcat_tokens=unconcat_tokens,
+                total_lengths=total_lengths,
+                response_lengths=response_lengths,
+                topk_indices=selected,
+            )
+            assert counts == {"all_reduce": 2, "all_gather": 0}, (rank, counts)
+            assert torch.allclose(sharded_selected["distill_teacher_topk_log_probs"][0], full_vals[:3], atol=1e-5)
+            assert torch.allclose(
+                sharded_selected["distill_teacher_sampled_log_probs"][2], sampled_expected_2, atol=1e-5
+            )
+        finally:
+            if prev_megatron is None:
+                sys.modules.pop("megatron", None)
+            else:
+                sys.modules["megatron"] = prev_megatron
+            if prev_core is None:
+                sys.modules.pop("megatron.core", None)
+            else:
+                sys.modules["megatron.core"] = prev_core
     finally:
+        dist.all_reduce = original_all_reduce
+        dist.all_gather = original_all_gather
         dist.destroy_process_group()
 
 

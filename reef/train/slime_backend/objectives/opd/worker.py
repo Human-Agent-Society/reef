@@ -36,6 +36,7 @@ from reef.train.slime_backend.objectives.distill.objective import (
     student_response_rows,
     sum_of_weighted_sample_means,
     top_k_divergences,
+    top_k_divergences_with_sampled,
     truncated_importance_weights,
 )
 from reef.train.slime_backend.objectives.distill.teacher import compute_teacher_rows, process_teacher_weights
@@ -114,7 +115,12 @@ def opd_loss(
     #    probability and t the teacher's. Its mean is the estimate of KL(student || teacher). The gradient is
     #    the gap, held fixed, times the gradient of log p(y). A positive ``advantage_clip`` bounds the gap in
     #    the gradient to [-clip, clip].
-    divergences = top_k_divergences(settings, batch, student_rows)
+    sampled_log_probs: list[torch.Tensor] | None
+    if settings.importance_sampling_cap > 0:
+        divergences, sampled_log_probs = top_k_divergences_with_sampled(settings, batch, student_rows)
+    else:
+        divergences = top_k_divergences(settings, batch, student_rows)
+        sampled_log_probs = None
 
     # 3. The first ``skip_response_tokens`` tokens of each reply are left out of the loss. OPD trains every
     #    token by default.
@@ -136,6 +142,7 @@ def opd_loss(
         sum_of_sample_mean,
         cap=settings.importance_sampling_cap,
         level=settings.importance_sampling_level,
+        student_log_probs=sampled_log_probs,
     )
 
     # 6. The loss: for each sample, the mean of the gap over its tokens; then the sum over the samples.

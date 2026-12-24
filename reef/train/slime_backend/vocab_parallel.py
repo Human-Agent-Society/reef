@@ -95,11 +95,10 @@ def gather_log_probs_at_ids(
     return raw - global_log_sum_exp(logits, tp_group, tp_world)[:, None]
 
 
-def native_topk_ids(rows: torch.Tensor, k: int, tp_group: Any, tp_world: int, tp_rank: int) -> torch.Tensor:
-    """The global ids of the ``k`` largest values per row of ``[R, V_local]`` rows."""
-    v_local = rows.size(-1)
-    local_values, local_index = torch.topk(rows, k=min(k, v_local), dim=-1)
-    local_ids = local_index + tp_rank * v_local
+def merge_topk_shards(
+    local_values: torch.Tensor, local_ids: torch.Tensor, k: int, tp_group: Any, tp_world: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Global top-``k`` values and ids merged across tensor-parallel vocab shards."""
     if tp_world > 1:
         values_per_rank = [torch.empty_like(local_values) for _ in range(tp_world)]
         ids_per_rank = [torch.empty_like(local_ids) for _ in range(tp_world)]
@@ -109,8 +108,22 @@ def native_topk_ids(rows: torch.Tensor, k: int, tp_group: Any, tp_world: int, tp
         ids = torch.cat(ids_per_rank, dim=-1)
     else:
         values, ids = local_values, local_ids
-    _, best = torch.topk(values, k=k, dim=-1)
-    return torch.gather(ids, dim=-1, index=best)
+    top_values, best = torch.topk(values, k=k, dim=-1)
+    return top_values, torch.gather(ids, dim=-1, index=best)
 
 
-__all__ = ["gather_log_probs_at_ids", "global_log_sum_exp", "native_topk_ids", "sum_across_vocab_shards"]
+def native_topk_ids(rows: torch.Tensor, k: int, tp_group: Any, tp_world: int, tp_rank: int) -> torch.Tensor:
+    """The global ids of the ``k`` largest values per row of ``[R, V_local]`` rows."""
+    v_local = rows.size(-1)
+    local_values, local_index = torch.topk(rows, k=min(k, v_local), dim=-1)
+    local_ids = local_index + tp_rank * v_local
+    return merge_topk_shards(local_values, local_ids, k, tp_group, tp_world)[1]
+
+
+__all__ = [
+    "gather_log_probs_at_ids",
+    "global_log_sum_exp",
+    "merge_topk_shards",
+    "native_topk_ids",
+    "sum_across_vocab_shards",
+]

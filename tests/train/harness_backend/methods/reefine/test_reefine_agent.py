@@ -370,6 +370,36 @@ def test_a_binary_scratch_file_and_the_links_of_an_install_leave_the_change_read
 
 
 @pytest.mark.unit
+def test_agent_run_read_prunes_excluded_directories(tmp_path, monkeypatch) -> None:
+    import os
+
+    workspace, services = agent_step(tmp_path, ModelBindings(served=ModelBinding(base_url="http://m", model="m")))
+    run = AgentRun(workspace, services, TREE, agent_of(tmp_path / "pi"))
+    harness = workspace.harness
+    (harness / "node_modules" / "pkg" / "deep").mkdir(parents=True)
+    (harness / "node_modules" / "pkg" / "deep" / "index.js").write_text("module.exports = {};\n")
+    (harness / ".git" / "objects" / "aa").mkdir(parents=True)
+    (harness / ".git" / "objects" / "aa" / "deadbeef").write_bytes(b"\x00\x01")
+    (harness / "empty_excluded" / "nested").mkdir(parents=True)
+    visited: list[str] = []
+    original_walk = os.walk
+
+    def recording_walk(top, *args, **kwargs):
+        for directory, subdirectories, names in original_walk(top, *args, **kwargs):
+            visited.append(Path(directory).relative_to(harness).as_posix())
+            yield directory, subdirectories, names
+
+    monkeypatch.setattr(os, "walk", recording_walk)
+    _candidate, unread = run.read()
+
+    assert unread == [
+        "harness/.git/ holds no file of the harness tree, so nothing in it is read",
+        "harness/node_modules/ holds no file of the harness tree, so nothing in it is read",
+    ]
+    assert not any(path.startswith(("node_modules", ".git", "empty_excluded")) for path in visited)
+
+
+@pytest.mark.unit
 def test_concurrent_tool_calls_pull_the_sandbox_tree_one_at_a_time(tmp_path) -> None:
     """pi runs the tool calls of one turn at once, and each pull replaces the tree's directory: they take turns, and
     every one answers from a whole copy."""
