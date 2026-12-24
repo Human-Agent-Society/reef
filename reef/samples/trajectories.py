@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import logging
 import time
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, replace
 from typing import Any, Self
 
@@ -34,7 +34,7 @@ from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.samples import SampleResult, TrajectorySample
 from reef.samples.base import Samples, SampleStage, is_unfinished_call
 from reef.samples.context import PipelineContext
-from reef.samples.sets import RecordSet
+from reef.samples.sets import RecordSet, RecordSetUnit
 
 logger = logging.getLogger(__name__)
 
@@ -178,12 +178,14 @@ class TrajectoryStage(SampleStage):
         self.cuts: set[str] = set()
         #: The first call that follows each call by the class's ``follows``, by the ID of the call it follows.
         self.followers: dict[str, str] = {}
+        #: The records that joined ``terminal`` since the last ``take_releasable_record_ids``.
+        self.newly_terminal: set[str] = set()
 
     def push(self, record: AgentRecord, link: RecordLink | None = None) -> None:
         if record.scenario != self.scenario:
             raise ValueError("records must belong to the pipeline's scenario")
         if record.request_type is not RequestType.INFERENCE or not self.samples.admits(record):
-            self.terminal.add(record.agent_record_id)
+            self.end_records((record.agent_record_id,))
             return
         if record.agent_record_id in self.inferences:
             return
@@ -258,7 +260,7 @@ class TrajectoryStage(SampleStage):
         unavailable = [call for call in calls if call not in self.inferences]
         taken = [call for call in calls if call in self.set_of_record]
         ending = replaced if not (unavailable or taken) else [*calls, *replaced]
-        self.terminal.update(call for call in ending if call in self.inferences and call not in self.set_of_record)
+        self.end_records(call for call in ending if call in self.inferences and call not in self.set_of_record)
         if unavailable or taken:
             logger.warning(
                 "scenario %r: the run that ends at %s does not train; its calls %r are in another set or already "
@@ -277,6 +279,25 @@ class TrajectoryStage(SampleStage):
         """The time at which the earliest waiting run ends, unless a call continues it first."""
         ends = [end for record_id in self.called_at if (end := self.run_end(record_id)) is not None]
         return min(ends) if ends else None
+
+    def reject(self, record_set: RecordSet) -> None:
+        super().reject(record_set)
+        self.newly_terminal.update(record_set.record_ids())
+
+    def consume(self, unit: RecordSetUnit) -> None:
+        super().consume(unit)
+        self.newly_terminal |= unit.consumed_ids()
+
+    def end_records(self, record_ids: Iterable[str]) -> None:
+        """End ``record_ids``, which no set holds: they are releasable."""
+        ended = frozenset(record_ids)
+        self.terminal |= ended
+        self.newly_terminal |= ended
+
+    def take_releasable_record_ids(self) -> frozenset[str]:
+        """The records of ``newly_terminal`` that no call of ``release_records`` released since."""
+        ended, self.newly_terminal = self.newly_terminal, set()
+        return frozenset(ended & self.terminal)
 
     def release_records(self, agent_record_ids: frozenset[str]) -> None:
         super().release_records(agent_record_ids)

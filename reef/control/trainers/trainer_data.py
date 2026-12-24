@@ -13,7 +13,7 @@ from typing import Any
 from reef.artifact.artifact import Artifact
 from reef.control.trainers.job_loop import JobLoop, JobLoopState
 from reef.control.trainers.pipeline import TrainingPipeline
-from reef.control.trainers.trainer_types import CommittedJob, JobDataReservation, PendingTrainingResult
+from reef.control.trainers.trainer_types import CommittedJob, JobDataReservation, PendingTrainingResult, committed_jobs
 from reef.core.errors import CommitPendingError, TrainingStartRefusedError
 from reef.core.trajectory.index import RecordLink
 from reef.core.work.samples import ProducedSamples
@@ -55,6 +55,7 @@ class TrainerDataHost(ABC):
     job_ends_read: int
     memory_store: DataStore | None
     pending_commit: JobDataReservation | PendingTrainingResult | None
+    read_commit_number: int
     skipped_record_ids: set[str]
 
     @property
@@ -191,24 +192,35 @@ class TrainerData:
                 record_sequences=None if first_sequence is None else (first_sequence, self.trainer._data_sequence),
             )
 
-    def read_commits(self, records: Iterable[CommitRecord], jobs: Mapping[str, CommittedJob] | None = None) -> None:
-        """Read ``records``, this trainer's newer training commits in commit number order: give the pipeline each job end that
-        it has not read, and hold the record IDs that they name. ``jobs`` is what the trainer's whole commit history
-        says of its jobs (``committed_jobs``): the pipeline gets the request and the artifact of each job with its
-        end. The record selection calls it (``Scenario.produce_samples``)."""
-        with self.trainer._lock:
-            if jobs is not None:
-                self.trainer.committed_jobs = jobs
-            for record in records:
-                self.read_job_end(JobLoopState.from_dict(record.algorithm_state or {}))
-                self.trainer.consumed_record_ids.update(record.consumed_ids)
-                self.trainer.committed_record_ids.update(record.consumed_ids)
+    def read_commits(self, records: Iterable[CommitRecord], loaded_commit_number: int = 0) -> None:
+        """Read the commits of ``records`` after ``read_commit_number``. ``records`` are this trainer's training
+        commits in commit number order, with every one after that number.
 
-    def read_job_end(self, state: JobLoopState) -> None:
-        """Give the pipeline ``state``'s last job end unless it has read that end. The caller holds the lock."""
+        Add what they say of the trainer's jobs to ``committed_jobs``: the pipeline gets the request and the artifact
+        of each job with its end. The trainer was built from the state of the commits up to ``loaded_commit_number``.
+        For each later commit, give the pipeline a job end that it has not read, and hold the record IDs that the
+        commit names. When a step fails, ``committed_jobs`` and ``read_commit_number`` stay as they were, so the next
+        call reads the same commits again. The record selection calls it (``Scenario.produce_samples``)."""
+        with self.trainer._lock:
+            unread = [record for record in records if record.commit_number > self.trainer.read_commit_number]
+            if not unread:
+                return
+            jobs = committed_jobs(unread, self.trainer.committed_jobs)
+            for record in unread:
+                if record.commit_number > loaded_commit_number:
+                    self.read_job_end(JobLoopState.from_dict(record.algorithm_state or {}), jobs)
+                    self.trainer.consumed_record_ids.update(record.consumed_ids)
+                    self.trainer.committed_record_ids.update(record.consumed_ids)
+            self.trainer.committed_jobs = jobs
+            self.trainer.read_commit_number = unread[-1].commit_number
+
+    def read_job_end(self, state: JobLoopState, jobs: Mapping[str, CommittedJob] | None = None) -> None:
+        """Give the pipeline ``state``'s last job end unless it has read that end, with what ``jobs`` says of the job;
+        None takes the trainer's ``committed_jobs``. The caller holds the lock."""
         if state.finished_jobs > self.trainer.job_ends_read and state.last_job is not None:
             self.trainer._pipeline.decisions.retry_task_writes()
-            job = self.trainer.committed_jobs.get(state.last_job.job_id, CommittedJob())
+            known = self.trainer.committed_jobs if jobs is None else jobs
+            job = known.get(state.last_job.job_id, CommittedJob())
             outcome = state.last_job
             # A job can fail before the sampler reports rewards. Its submission still identifies its tasks.
             reported = outcome.metrics.get("rollout_rewards", {})

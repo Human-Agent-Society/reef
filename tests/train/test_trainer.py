@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Mapping
 from contextlib import closing
 from dataclasses import fields, replace
 from functools import partial
@@ -41,7 +42,7 @@ from reef.control.trainers.job_loop import JobLoop, JobLoopState
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.pipeline_job_data import PipelineStores
 from reef.control.trainers.trainer import ComponentTrainer, Trainer
-from reef.control.trainers.trainer_types import PendingTrainingResult
+from reef.control.trainers.trainer_types import CommittedJob, PendingTrainingResult, committed_jobs
 from reef.core.errors import TrainingStartRefusedError
 from reef.core.plugins import PluginConfigError
 from reef.core.snapshot import SnapshotRef
@@ -52,7 +53,7 @@ from reef.core.trajectory.rendering import rendered_job_data
 from reef.core.work.samples import ProducedSamples
 from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.reports import ReportValidationError
-from reef.protocol.training.job_data import JobData
+from reef.protocol.training.job_data import JobData, JobOutcome
 from reef.samples.context import PipelineContext
 from reef.samples.scored_rollout import ScoredRolloutSamples
 from reef.samples.trajectories import TrajectorySamples
@@ -424,6 +425,92 @@ def test_the_trainer_builds_jobs_only_from_samples_that_the_samples_service_made
     )
     result = advance_job(trainer.jobs)
     assert result is not None and len(trainer.pending_job_data.samples) == 1
+
+
+def job_history(job_count: int) -> list[CommitRecord]:
+    """The commits of ``job_count`` finished jobs, two for each: job ``n`` answers ``request-n`` in its submission, and
+    the commit of its end names the record ``record-n``."""
+    history: list[CommitRecord] = []
+    before = JobLoopState("base")
+    for job in range(1, job_count + 1):
+        ended = JobOutcome(f"job-{job}", "recording", "finished")
+        after = JobLoopState("base", finished_jobs=job, last_job=ended)
+        request = {"training_request": {"id": f"request-{job}"}}
+        for metrics, state, consumed in (
+            (request, before, frozenset()),
+            ({"training_job": {"event": "finished"}}, after, frozenset({f"record-{job}"})),
+        ):
+            history.append(
+                CommitRecord(
+                    scenario="math",
+                    commit_number=len(history) + 1,
+                    snapshot=SnapshotRef("a0", None),
+                    checkpoint=False,
+                    algorithm_state=state.to_dict(),
+                    high_water_sequence=0,
+                    high_water_offset=0,
+                    training_job_id=ended.job_id,
+                    metrics=metrics,
+                    consumed_ids=consumed,
+                )
+            )
+        before = after
+    return history
+
+
+@pytest.mark.unit
+def test_a_trainer_reads_each_commit_of_its_history_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    trainer = preparing_trainer(memory_records("math"))
+    folded: list[list[int]] = []
+    ends: list[tuple[str, str | None]] = []
+
+    def counted(records: list[CommitRecord], earlier: Mapping[str, CommittedJob]) -> dict[str, CommittedJob]:
+        folded.append([record.commit_number for record in records])
+        return committed_jobs(records, earlier)
+
+    monkeypatch.setattr("reef.control.trainers.trainer_data.committed_jobs", counted)
+    monkeypatch.setattr(
+        trainer.pipeline,
+        "job_ended",
+        lambda outcome, request_id, artifact_id: ends.append((outcome.job_id, request_id)),
+    )
+    history = job_history(3)
+    # The trainer was built from the state of the first job's commits, so they give no job end and no record.
+    trainer.data.read_commits(history[:2], 2)
+    assert trainer.committed_jobs == committed_jobs(history[:2]) and ends == []
+    assert not trainer.committed_record_ids
+    # The submission and the end of the second job come in two reads. The state of the submission holds the end of the
+    # first job, which gets the request that the earlier commits name.
+    trainer.data.read_commits(history[:3], 2)
+    trainer.data.read_commits(history[:4], 2)
+    trainer.data.read_commits(history[:4], 2)
+    trainer.data.read_commits(history, 2)
+    assert folded == [[1, 2], [3], [4], [5, 6]]
+    assert ends == [("job-1", "request-1"), ("job-2", "request-2"), ("job-3", "request-3")]
+    assert trainer.committed_jobs == committed_jobs(history) and trainer.read_commit_number == 6
+    assert trainer.committed_record_ids == {"record-2", "record-3"} <= trainer.consumed_record_ids
+
+
+@pytest.mark.unit
+def test_a_commit_whose_read_failed_is_read_again(monkeypatch: pytest.MonkeyPatch) -> None:
+    trainer = preparing_trainer(memory_records("math"))
+    ends: list[tuple[str, str | None]] = []
+
+    def fail_once(outcome: JobOutcome, request_id: str | None, artifact_id: str | None) -> None:
+        ends.append((outcome.job_id, request_id))
+        if outcome.job_id == "job-2" and ends.count(("job-2", "request-2")) == 1:
+            raise OSError("the task store does not answer")
+
+    monkeypatch.setattr(trainer.pipeline, "job_ended", fail_once)
+    history = job_history(3)
+    trainer.data.read_commits(history[:2])
+    with pytest.raises(OSError, match="does not answer"):
+        trainer.data.read_commits(history)
+    assert trainer.committed_jobs == committed_jobs(history[:2]) and trainer.read_commit_number == 2
+    trainer.data.read_commits(history)
+    assert trainer.committed_jobs == committed_jobs(history) and trainer.read_commit_number == 6
+    assert ends[-1] == ("job-3", "request-3")
+    assert trainer.committed_record_ids == {"record-1", "record-2", "record-3"}
 
 
 @pytest.mark.unit

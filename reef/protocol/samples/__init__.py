@@ -75,7 +75,7 @@ class TrajectorySample:
     def policy_sampled(self) -> bool:
         """Whether a model sampled the turns that train: False when ``extra.reef.policy_sampled`` is false, as for a
         fixed target such as a demonstration, else True. A sample that a model did not sample never goes stale
-        (``reef.samples.staleness.lags_behind``)."""
+        (``reef.samples.staleness.sampling_artifacts``)."""
         return self.metadata.get("policy_sampled", True) is not False
 
     @property
@@ -94,7 +94,7 @@ class TrajectorySample:
         """The artifact that produced the trajectory: ``training.artifact_id``, which a rollout of a training component
         names, else the ``artifact_id`` of the last call that the trajectory recorded (``extra.reef.records``), or
         None when it names none, as an upload does. The staleness check of control's trainers reads it
-        (``reef.samples.staleness.lags_behind``)."""
+        (``reef.samples.staleness.sampling_artifacts``)."""
         named = self.training.get("artifact_id")
         if isinstance(named, str) and named:
             return named

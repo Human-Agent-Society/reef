@@ -268,7 +268,13 @@ def test_the_pipeline_keeps_requests_and_sends_records_through_its_stage() -> No
     )
     assert processor.classic_recipe.samples.assembled == ["i1"]
     assert len(processor.requests.queued) == 1
+    # The stage says which records it ended with ``releasable_record_ids`` alone, and the pipeline skips each one once.
     assert processor.classic_recipe.stage.releasable_record_ids() == {"drop-1"}
+    assert processor.skipped_record_ids == {"drop-1"}
+    processor.push(inference("drop-2"))
+    assert processor.skipped_record_ids == {"drop-1", "drop-2"}
+    processor.settle_ended_records({"drop-1"})
+    assert processor.classic_recipe.stage.released == {"drop-1"} and processor.classic_recipe.skipped == {"drop-2"}
 
 
 @pytest.mark.unit

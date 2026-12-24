@@ -367,10 +367,6 @@ class TaskGenerationRound:
         ):
             raise ValueError("a round that finishes a generation takes only sessions of that generation")
 
-    def record_ids(self) -> frozenset[str]:
-        """Return the IDs of the records of the sources, which the stage holds while the round runs."""
-        return frozenset(record_id for source in self.sources for record_id in source.record_ids())
-
 
 @dataclass(frozen=True)
 class RoundResult:

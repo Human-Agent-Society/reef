@@ -39,7 +39,7 @@ from __future__ import annotations
 
 import logging
 from collections import deque
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import replace
 from typing import Any, Self
 
@@ -495,7 +495,7 @@ class GeneratedTaskStage(ReportStage):
             self.source_calls[record.agent_record_id] = stored
 
     def handle_other_report(self, report: AgentRecord) -> None:
-        # The report ends here. releasable_record_ids holds back a session's records until its round ends.
+        # The report ends here. A source session claims its records until its round ends.
         super().handle_other_report(report)
         if self.sources_per_round == 0 or self.rounds_stopped:
             return
@@ -505,7 +505,9 @@ class GeneratedTaskStage(ReportStage):
         # A session is a source when each of its calls carries the source tag (is_source_call). It waits with the
         # IDs of its calls only; its round reads the calls that it needs (start_round).
         if calls is not None and all(call in self.source_calls for call in calls):
-            self.waiting_sources.append(SourceSession(report, calls))
+            session = SourceSession(report, calls)
+            self.claim(session.record_ids())
+            self.waiting_sources.append(session)
 
     def release_records(self, agent_record_ids: frozenset[str]) -> None:
         super().release_records(agent_record_ids)
@@ -588,6 +590,8 @@ class GeneratedTaskStage(ReportStage):
             if result.retry and finished is not None and not self.rounds_stopped:
                 # The sessions wait again, before the later ones, for the round that finishes the generation.
                 self.waiting_sources = [*finished.sources, *self.waiting_sources]
+            elif finished is not None:
+                self.end_source_claims(finished.sources)
         # A wait that passed holds nothing back, and next_due must not name a past time.
         if self.retry_after is not None and now >= self.retry_after:
             self.retry_after = None
@@ -621,13 +625,13 @@ class GeneratedTaskStage(ReportStage):
     def stop_rounds(self) -> None:
         """No round runs again, so no session waits for one."""
         self.rounds_stopped = True
+        self.end_source_claims(self.waiting_sources)
         self.waiting_sources = []
 
-    def releasable_record_ids(self) -> frozenset[str]:
-        held = {record_id for source in self.waiting_sources for record_id in source.record_ids()}
-        if self.running_round is not None:
-            held |= self.running_round.record_ids()
-        return super().releasable_record_ids() - held
+    def end_source_claims(self, sources: Iterable[SourceSession]) -> None:
+        """End the claims of ``sources``, which neither wait for a round nor run in one any more."""
+        for source in sources:
+            self.end_claim(source.record_ids())
 
     def background_jobs_running(self) -> bool:
         """Return True while a round runs: its end can start the next round without a new record."""

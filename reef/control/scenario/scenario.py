@@ -19,7 +19,6 @@ from reef.control.scenario.scenario_artifacts import ScenarioArtifactCatalog
 from reef.control.scenario.training_commits import TrainingCommits
 from reef.control.scenario.training_starts import training_start
 from reef.control.trainers.trainer import ComponentTrainer, Trainer
-from reef.control.trainers.trainer_types import committed_jobs
 from reef.control.training_requests import ScenarioTrainingRequests
 from reef.core.activation import ActivationRule
 from reef.core.artifact_selection import ArtifactSelection
@@ -107,10 +106,9 @@ class Scenario:
         self._serves = True
         self._store = store
         self._closed = False
-        #: The newest commit number that each trainer has read (``Trainer.read_commits``), by component; the commit number that this
-        #: instance loaded before that. A new pipeline reads the last job end from its own state.
+        #: The commit number that this instance loaded: its trainers' states hold the commits up to it
+        #: (``TrainerData.read_commits``). A new pipeline reads the last job end from its own state.
         self.loaded_commit_number = commit_number
-        self.job_ends_read_commit_number: dict[str, int] = {}
         #: For a store without a durable history: the artifacts that this instance saw selected, oldest first, and the
         #: commit number at the last change (``served_artifacts``).
         self.selected_artifacts: list[str] = []
@@ -327,16 +325,10 @@ class Scenario:
         name = self.commit_artifacts.component_on_record(component_trainer.component)
         trainer = component_trainer.trainer
         records = self._store.history() if self._store.durable else ()
-        read_commit_number = self.job_ends_read_commit_number.get(
-            component_trainer.component, self.loaded_commit_number
-        )
         own = [record for record in records if self.commit_artifacts.own_record(record, name)]
-        new = [record for record in own if record.commit_number > read_commit_number]
         before_replay_samples = trainer.pipeline.stored_sample_count
-        trainer.data.read_commits(new, committed_jobs(own))
+        trainer.data.read_commits(own, self.loaded_commit_number)
         replay_samples = trainer.pipeline.stored_sample_count - before_replay_samples
-        if new:
-            self.job_ends_read_commit_number[component_trainer.component] = new[-1].commit_number
         produced = trainer.data.produce_samples(selection, self.served_artifacts())
         if replay_samples > 0:
             return replace(produced, changed=True, samples_created=(produced.samples_created or 0) + replay_samples)

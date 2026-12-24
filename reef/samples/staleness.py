@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Set
 from dataclasses import dataclass
 from itertools import pairwise
 from typing import Any
@@ -51,31 +51,31 @@ class ServedArtifacts:
         return cls(tuple(value["artifact_ids"]), frozenset(value["beside_artifact_ids"]), value["commit_number"])
 
 
-def lags_behind(samples: Sequence[Sample], served: ServedArtifacts, max_artifact_lag: int) -> bool:
-    """Whether the data of a sample of ``samples`` lags more than ``max_artifact_lag`` artifacts behind the artifact
-    that ``served`` serves now.
+def sampling_artifacts(samples: Iterable[Sample]) -> frozenset[str | None]:
+    """The artifacts that the staleness of ``samples`` depends on: the artifact that produced each ``TrajectorySample``
+    (``TrajectorySample.artifact_id``), or None for one that names none.
 
-    A ``TrajectorySample`` lags when the artifact that produced it (``TrajectorySample.artifact_id``) is unknown, is
-    not in ``served.artifact_ids``, or has more than ``max_artifact_lag`` artifacts after its last position there. A
-    trajectory of an artifact that the scenario serves beside its active selection does not lag, nor does one whose
-    turns no model sampled (``TrajectorySample.policy_sampled``), such as a demonstration. A ``TaskSample`` never
-    lags: the algorithm rolls it out with the weights that it trains. With an empty ``served.artifact_ids`` no
-    sample lags.
+    A trajectory whose turns no model sampled (``TrajectorySample.policy_sampled``), such as a demonstration, adds
+    nothing. Neither does a ``TaskSample``: the algorithm rolls it out with the weights that it trains. The content of
+    a stored sample does not change, so neither does its result: ``ClassicRecipe.judge`` keeps it.
+    """
+    return frozenset(
+        sample.artifact_id for sample in samples if isinstance(sample, TrajectorySample) and sample.policy_sampled
+    )
+
+
+def lags_behind(artifact_ids: Set[str | None], served: ServedArtifacts, max_artifact_lag: int) -> bool:
+    """Whether an artifact of ``artifact_ids``, the ``sampling_artifacts`` of some samples, lags more than
+    ``max_artifact_lag``, a non-negative int, artifacts behind the artifact that ``served`` serves now.
+
+    An artifact lags when it is unknown (None), is not in ``served.artifact_ids``, or has more than
+    ``max_artifact_lag`` artifacts after its last position there. An artifact that the scenario serves beside its
+    active selection does not lag. With an empty ``served.artifact_ids`` none lags.
     """
     if not served.artifact_ids:
         return False
-    newest_position = len(served.artifact_ids) - 1
-    positions = {artifact_id: position for position, artifact_id in enumerate(served.artifact_ids)}
-    for sample in samples:
-        if not isinstance(sample, TrajectorySample) or not sample.policy_sampled:
-            continue
-        produced = sample.artifact_id
-        if produced is not None and produced in served.beside_artifact_ids:
-            continue
-        position = None if produced is None else positions.get(produced)
-        if position is None or newest_position - position > max_artifact_lag:
-            return True
-    return False
+    newest = served.artifact_ids[-(max_artifact_lag + 1) :]
+    return not artifact_ids <= served.beside_artifact_ids.union(newest)
 
 
-__all__ = ["ServedArtifacts", "lags_behind"]
+__all__ = ["ServedArtifacts", "lags_behind", "sampling_artifacts"]

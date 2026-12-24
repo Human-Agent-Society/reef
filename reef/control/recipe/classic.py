@@ -72,7 +72,7 @@ from reef.samples.context import PipelineContext
 from reef.samples.generated_tasks.generation import job_to_json, outcome_from_json
 from reef.samples.generated_tasks.samples import GeneratedTaskSamples, GeneratedTaskStage
 from reef.samples.service.making import set_to_make
-from reef.samples.staleness import ServedArtifacts, lags_behind
+from reef.samples.staleness import ServedArtifacts, lags_behind, sampling_artifacts
 from reef.storage.data.job_data import StoredJobData, WrittenSamples
 from reef.train.jobs.base import Jobs
 
@@ -163,6 +163,8 @@ class ClassicRecipe(RecipeAlgorithm):
         )
         self.stage = samples.make_stage(context)
         self.served = ServedArtifacts()
+        #: The ``sampling_artifacts`` of each sample that was untrained at the last judgment (``judge``), by ID.
+        self.sample_artifacts: dict[str, frozenset[str | None]] = {}
         #: The records that the stage ended and the recipe skipped (``SkipRecords``), until a commit consumes them.
         self.skipped: set[str] = set()
 
@@ -269,7 +271,9 @@ class ClassicRecipe(RecipeAlgorithm):
     def stale(self, samples: tuple[Sample, ...]) -> bool:
         """Whether ``samples`` lag more than ``max_artifact_lag`` behind the served artifacts that the recipe last
         read; never with no bound."""
-        return self.max_artifact_lag is not None and lags_behind(samples, self.served, self.max_artifact_lag)
+        return self.max_artifact_lag is not None and lags_behind(
+            sampling_artifacts(samples), self.served, self.max_artifact_lag
+        )
 
     def made_samples(self) -> list[RecipeDecision]:
         """The decisions of what the stage made: each ready unit, each sample of no set, and the ended records."""
@@ -282,7 +286,7 @@ class ClassicRecipe(RecipeAlgorithm):
         for name, sample in self.stage.made_samples():
             # Each made sample trains by itself, so the stage judges each one alone.
             decisions.append(MakeNamedSample(name, sample, self.stale((sample,))))
-        ended = self.stage.releasable_record_ids() - self.skipped
+        ended = self.stage.take_releasable_record_ids() - self.skipped
         if ended:
             decisions.append(SkipRecords(tuple(sorted(ended)), ENDED_REASON))
             self.skipped |= ended
@@ -296,34 +300,32 @@ class ClassicRecipe(RecipeAlgorithm):
         return summaries
 
     def judge(self, control: ControlQueries) -> list[RecipeDecision]:
-        """``MarkStale`` of each group of the recipe's own untrained samples that the stage finds stale."""
+        """``MarkStale`` of each group of the recipe's own untrained samples that lags behind (``lags_behind``). It
+        reads the content of a sample once, and later judgments use its ``sample_artifacts``."""
         if self.max_artifact_lag is None or not self.served.artifact_ids:
             return []
         groups: dict[str, list[str]] = {}
         for summary in self.untrained(control):
             if summary.origin == "recipe":
                 groups.setdefault(summary.group or summary.sample_id, []).append(summary.sample_id)
-        stale: list[str] = []
-        batch: list[list[str]] = []
-        for members in groups.values():
-            batch.append(members)
-            if sum(map(len, batch)) >= SUMMARY_PAGE:
-                stale.extend(self.stale_members(batch, control))
-                batch = []
-        stale.extend(self.stale_members(batch, control))
-        return [MarkStale(tuple(stale))] if stale else []
-
-    def stale_members(self, groups: Sequence[Sequence[str]], control: ControlQueries) -> list[str]:
-        """Every sample of each group of ``groups``, lists of sample IDs, that the stage finds stale; it reads the
-        samples of all of them at once."""
-        sample_ids = tuple(sample_id for members in groups for sample_id in members)
-        samples = dict(zip(sample_ids, control.samples(sample_ids), strict=True))
-        return [
+        sample_ids = [sample_id for members in groups.values() for sample_id in members]
+        unread = [sample_id for sample_id in sample_ids if sample_id not in self.sample_artifacts]
+        for batch in batched(unread, SUMMARY_PAGE):
+            for sample_id, sample in zip(batch, control.samples(batch), strict=True):
+                self.sample_artifacts[sample_id] = sampling_artifacts((sample,))
+        # The samples that trained or went stale since the last judgment leave.
+        self.sample_artifacts = {sample_id: self.sample_artifacts[sample_id] for sample_id in sample_ids}
+        stale = tuple(
             sample_id
-            for members in groups
-            if self.stale(tuple(samples[member] for member in members))
+            for members in groups.values()
+            if lags_behind(
+                frozenset().union(*(self.sample_artifacts[member] for member in members)),
+                self.served,
+                self.max_artifact_lag,
+            )
             for sample_id in members
-        ]
+        )
+        return [MarkStale(stale)] if stale else []
 
     def trainable(self, summary: SampleSummary) -> bool:
         """Whether the trainer trains ``summary``: its own sample, an upload that the jobs class accepts, or an

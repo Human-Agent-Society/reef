@@ -252,9 +252,10 @@ class Trainer(TrainerJobsBase, TrainerDataHost):
         #: durable commit of a job's end and the pipeline reading it, so a new pipeline with no running job reads the
         #: last end again.
         self.job_ends_read = 0
-        #: What the trainer's commit history says of its jobs, as the record selection last read it
-        #: (``read_commits``); empty before the first read.
+        #: What the trainer's commits up to ``read_commit_number`` say of its jobs. The record selection reads the
+        #: commits (``read_commits``), which changes both together; empty and 0 before the first read.
         self.committed_jobs: Mapping[str, CommittedJob] = {}
+        self.read_commit_number = 0
         if job_loop is not None:
             restored = JobLoopState.from_dict(self._state)
             self.job_ends_read = restored.finished_jobs - (not restored.jobs and restored.last_job is not None)

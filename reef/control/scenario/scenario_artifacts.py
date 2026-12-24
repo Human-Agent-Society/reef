@@ -69,7 +69,8 @@ class ScenarioArtifactCatalog:
         record = self.making_record(artifact_id, history=records)
         if record is None or record.training_job_id is None:
             return None
-        return committed_jobs(records)[record.training_job_id].request_id
+        job_id = record.training_job_id
+        return committed_jobs(commit for commit in records if commit.training_job_id == job_id)[job_id].request_id
 
     def source_uri(self, artifact_id: str) -> str | None:
         """The URI from which ``artifact_id`` was imported, or None for an artifact of no import."""

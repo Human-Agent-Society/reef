@@ -5,14 +5,14 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import pytest
 from tests.support.interface_control import MemoryControl, StoredEntry
 from tests.support.recipe_files import sft_recipe
 from tests.support.sample_entries import grouped, request_entries
-from tests.support.trajectories import recorded_trajectory
+from tests.support.trajectories import policy_trajectory, recorded_trajectory
 
 from reef.control.recipe.classic import ClassicRecipe
 from reef.control.recipe.host import SubprocessHost
@@ -26,9 +26,12 @@ from reef.control.recipe.interface.events import (
 from reef.core.activation import MadeArtifact
 from reef.core.training_request import TrainingRequest
 from reef.protocol.records import AgentRecord
+from reef.protocol.samples import Sample, TaskSample
 from reef.samples.context import PipelineContext
+from reef.samples.reports import ReportSamples
 from reef.samples.staleness import ServedArtifacts
 from reef.testing import OfflinePipeline
+from reef.train.jobs.base import NoJobData
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 ENVIRONMENT = {"REEF_TOKEN": "test-token", "TINKER_API_KEY": "test-key", "REEF_MINIMAL_STATE_DIR": "/tmp/reef-minimal"}
@@ -184,6 +187,49 @@ def test_new_served_artifacts_mark_the_samples_that_lag_behind_as_the_pipeline_d
     assert len(stale) == 3
     assert {sample_id for sample_id, entry in control.entries.items() if entry.stale} == stale
     assert not control.jobs
+
+
+@dataclass
+class ReadCountingControl(MemoryControl):
+    """A memory control that keeps the IDs of the samples whose content the recipe read (``reads``)."""
+
+    reads: list[str] = field(default_factory=list)
+
+    def samples(self, sample_ids: tuple[str, ...]) -> tuple[Sample, ...]:
+        self.reads.extend(sample_ids)
+        return super().samples(sample_ids)
+
+
+@pytest.mark.unit
+def test_the_judgment_reads_the_content_of_each_sample_once():
+    context = PipelineContext("s")
+    stages = (ReportSamples(context), NoJobData(context), context)
+    control = ReadCountingControl(ClassicRecipe(*stages, max_artifact_lag=1))
+    made = {"old": "a1", "new": "a2", "mate": "a2", "unknown": None}
+    for name, artifact_id in made.items():
+        sample = policy_trajectory(name, [1], [1], [0.0], 1.0, artifact_id=artifact_id)
+        control.entries[name] = StoredEntry(sample, "pair" if name in ("old", "mate") else None)
+    control.entries["target"] = StoredEntry(control.entries["old"].sample.with_metadata(policy_sampled=False), None)
+    control.entries["task"] = StoredEntry(TaskSample(Path("task")), None)
+    control.entries["upload"] = StoredEntry(control.entries["old"].sample, None, origin="upload")
+
+    def stale_after(*served: str) -> set[str]:
+        control.reads.clear()
+        control.give(ServedChanged(ServedArtifacts(served, commit_number=len(served))))
+        return {name for name, entry in control.entries.items() if entry.stale}
+
+    assert stale_after("a1", "a2") == {"unknown"}
+    assert set(control.reads) == {*made, "target", "task"} and len(control.reads) == 6
+    control.entries["late"] = StoredEntry(policy_trajectory("late", [1], [1], [0.0], 1.0, artifact_id="a3"), None)
+    # One stale sample makes its group stale, and only the content of the new sample is read.
+    assert stale_after("a1", "a2", "a3") == {"unknown", "old", "mate"}
+    assert control.reads == ["late"]
+    assert stale_after("a1", "a2", "a3", "a4") == {"unknown", "old", "mate", "new"}
+    assert control.reads == []
+    # A new recipe, as after a restart, reads the content of the untrained samples again.
+    control.recipe = ClassicRecipe(*stages, max_artifact_lag=0)
+    assert stale_after("a1", "a2", "a3", "a4") == {"unknown", "old", "mate", "new", "late"}
+    assert set(control.reads) == {"late", "target", "task"}
 
 
 @pytest.mark.unit

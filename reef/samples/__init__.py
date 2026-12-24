@@ -60,8 +60,9 @@ Values and shared parts:
 
 * ``RecordSet`` and ``RecordSetUnit`` (``sets.py``): the records whose samples are made together, and the record
   sets whose samples the pipeline stores as one group, which trains together.
-* ``ServedArtifacts`` and ``lags_behind`` (``staleness.py``): the artifacts that the scenario served, and whether
-  training data lags more than a given number of them behind the served one.
+* ``ServedArtifacts``, ``sampling_artifacts`` and ``lags_behind`` (``staleness.py``): the artifacts that the scenario
+  served, the ones that produced training data, and whether that data lags more than a given number of them behind the
+  served one.
 * ``recorded.py``: readers of recorded inferences and the policy sample builders. Its ``SampleAssembly`` makes a
   report and its inference records, or the calls of a task rollout, into one policy sample, or one multi-turn
   sample.

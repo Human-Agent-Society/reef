@@ -15,7 +15,7 @@ from __future__ import annotations
 import logging
 import math
 import time
-from collections.abc import Hashable, Mapping
+from collections.abc import Hashable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Any, ClassVar, Self
@@ -378,7 +378,8 @@ class ReportStage(SampleStage):
 
     It forms report candidates, and makes singleton reports and ready groups ready as report sets. Invalid
     references raise immediately. Deduplication, consumed-source tracking, and group slots preserve retry behavior.
-    Release keeps every live report and the inference records that it references.
+    Release keeps every live report and the inference records that it references. A subclass keeps other records with
+    ``claim``, and ends that with ``end_claim``.
 
     Values: ``samples`` is the ``ReportSamples`` of the pipeline, whose ``grouping`` places each report.
     ``scenario``, ``report_type`` and ``admitted_report_type`` come from the pipeline's context.
@@ -403,6 +404,11 @@ class ReportStage(SampleStage):
         self.stored_sources: set[str] = set()
         #: Inference records that ended reports own. They are released once no live report references them.
         self.owned_sources: set[str] = set()
+        #: How many claims hold back each record that has one (``claim``): the live reports whose calls name it, and
+        #: what a subclass adds.
+        self.claim_counts: dict[str, int] = {}
+        #: The records that can have become releasable since the last ``take_releasable_record_ids``.
+        self.changed_record_ids: set[str] = set()
         self.groups: dict[Hashable, ReportGroup] = {}
 
     def context_changed(self, context: PipelineContext) -> None:
@@ -474,7 +480,7 @@ class ReportStage(SampleStage):
         context = ReportContext(record, report_score(record), trained, parsed_report)
         # The report is live before its samples are made: a contract failure must not let
         # buffer release drop its inputs or turn a retry into a successful no-op.
-        self.reports[record.agent_record_id] = ReportState(record, ReportStatus.FORMED, calls)
+        self.set_report(record, ReportStatus.FORMED, calls)
         left_out = tuple(call for call in calls if call not in context.references)
         self.form(ReportCandidate(set_id=record.agent_record_id, context=context, left_out=left_out))
 
@@ -555,10 +561,11 @@ class ReportStage(SampleStage):
         state = self.reports.get(report.agent_record_id)
         was_candidate = state is not None and state.live
         sources = calls or (state.calls if state is not None else report.references)
-        self.reports[report.agent_record_id] = ReportState(report, ReportStatus.ENDED, sources)
+        self.set_report(report, ReportStatus.ENDED, sources)
         self.end_set(report.agent_record_id)
         if was_candidate or self.samples.exclusive_sources or len(sources) > 1:
             self.owned_sources.update(sources)
+            self.changed_record_ids.update(sources)
 
     # ---------------------------------------------------------------- groups
 
@@ -597,7 +604,7 @@ class ReportStage(SampleStage):
         for entry in report_set(unit).entries:
             # The state's calls also hold the calls that the candidate left out.
             calls = self.reports[entry.report_id].calls
-            self.reports[entry.report_id] = ReportState(entry.context.report, ReportStatus.STORED, calls)
+            self.set_report(entry.context.report, ReportStatus.STORED, calls)
             self.stored_sources.update(calls)
             self.end_set(entry.report_id)
             if entry.group_key is not None:
@@ -605,20 +612,52 @@ class ReportStage(SampleStage):
 
     # ---------------------------------------------------------------- release
 
-    def live_references(self) -> set[str]:
-        return {call for state in self.reports.values() if state.live for call in state.calls}
+    def set_report(self, report: AgentRecord, status: ReportStatus, calls: tuple[str, ...]) -> None:
+        """Set where ``report`` is and its ``calls``. A live report claims its calls, and any other one can be
+        releasable."""
+        report_id = report.agent_record_id
+        before = self.reports.get(report_id)
+        state = self.reports[report_id] = ReportState(report, status, calls)
+        if state.live:
+            self.claim(state.calls)
+        else:
+            self.changed_record_ids.add(report_id)
+        if before is not None and before.live:
+            self.end_claim(before.calls)
+
+    def claim(self, record_ids: Iterable[str]) -> None:
+        """Hold ``record_ids`` back from release until ``end_claim`` ends this claim on each of them."""
+        for record_id in record_ids:
+            self.claim_counts[record_id] = self.claim_counts.get(record_id, 0) + 1
+
+    def end_claim(self, record_ids: Iterable[str]) -> None:
+        """End one claim on each of ``record_ids``, which ``claim`` made. A record without another claim can be
+        releasable."""
+        for record_id in record_ids:
+            self.claim_counts[record_id] -= 1
+            if not self.claim_counts[record_id]:
+                self.claim_counts.pop(record_id)
+                self.changed_record_ids.add(record_id)
 
     def releasable_record_ids(self) -> frozenset[str]:
-        """Find completed records with no remaining live dependents.
+        """Every record that ``is_releasable``."""
+        return frozenset(filter(self.is_releasable, {*self.reports, *self.owned_sources, *self.stored_sources}))
 
-        The releasable-source set is recomputed here every time: a source is
-        releasable while an ended report owns it (or a stored report used it)
-        and no live report references it. Live claims and ownership both
-        move between reads, so the answer is never latched at event time.
-        """
-        ended_reports = {report_id for report_id, state in self.reports.items() if not state.live}
-        releasable_sources = (self.owned_sources | self.stored_sources) - self.live_references()
-        return frozenset(ended_reports | releasable_sources)
+    def take_releasable_record_ids(self) -> frozenset[str]:
+        """The records of ``changed_record_ids`` that are releasable at this call. A record that a report claimed
+        again since its change is not one: it changes again when that claim ends."""
+        changed, self.changed_record_ids = self.changed_record_ids, set()
+        return frozenset(filter(self.is_releasable, changed))
+
+    def is_releasable(self, record_id: str) -> bool:
+        """Whether the record is a report that is not live, or an inference that an ended report owns or a stored
+        report used, and nothing claims it now. Claims and ownership both move, so no caller may keep the answer."""
+        if record_id in self.claim_counts:
+            return False
+        state = self.reports.get(record_id)
+        if state is not None:
+            return not state.live
+        return record_id in self.owned_sources or record_id in self.stored_sources
 
     def release_records(self, agent_record_ids: frozenset[str]) -> None:
         super().release_records(agent_record_ids)

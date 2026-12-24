@@ -1294,7 +1294,7 @@ def test_a_new_pipeline_judges_the_stored_samples_once_under_the_same_config(
     row_two = stage_item_id("agent", f"{WEIGHTS}:r2:0")
     assert [stored.stale for stored in scenario.trainer_for(WEIGHTS).pipeline.store.read([row_two])] == [False]
 
-    monkeypatch.setattr("reef.control.recipe.classic.lags_behind", lambda samples, served, max_artifact_lag: True)
+    monkeypatch.setattr("reef.control.recipe.classic.lags_behind", lambda artifact_ids, served, max_artifact_lag: True)
     upgraded = dispatcher.lifecycle.registry.reload("agent")
     pipeline = upgraded.trainer_for(WEIGHTS).pipeline
     make_samples(upgraded)

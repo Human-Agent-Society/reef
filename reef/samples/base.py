@@ -360,6 +360,16 @@ class SampleStage(ABC):
         """Return the IDs of records that the stage ended and that no live set references."""
         return frozenset(self.terminal)
 
+    def take_releasable_record_ids(self) -> frozenset[str]:
+        """Return a subset of ``releasable_record_ids`` with every ID that joined it since the last call. An ID that
+        an earlier call returned can come again. The recipe calls it after each event.
+
+        The default returns all of ``releasable_record_ids``, so a stage that overrides only that method is correct.
+        A stage that knows which records changed returns those alone: then the cost of an event does not grow with
+        the records that wait for their release.
+        """
+        return self.releasable_record_ids()
+
     def release_records(self, agent_record_ids: frozenset[str]) -> None:
         """Forget released records. Stored records do not change."""
         self.terminal -= agent_record_ids

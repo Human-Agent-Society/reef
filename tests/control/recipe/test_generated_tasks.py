@@ -733,13 +733,16 @@ def test_a_source_sessions_records_stay_until_the_round_that_uses_it_finishes(tm
         "rep-untagged",
     } <= task_stage(p).releasable_record_ids(), "an untagged session is released"
     assert not {"rec-a", "rep-a"} & task_stage(p).releasable_record_ids()
+    assert p.classic_recipe.skipped == {"rec-untagged", "rep-untagged"}
     assert p.operational_metrics()["waiting_source_sessions"] == 1
     p.ready(BATCH_SIZE)
     assert [record.agent_record_id for record in worker.submitted[0].source_records] == ["rec-a", "rep-a"]
     assert not {"rec-a", "rep-a"} & task_stage(p).releasable_record_ids(), "the round runs"
+    assert not {"rec-a", "rep-a"} & p.classic_recipe.skipped
     worker.finish()
     p.ready(BATCH_SIZE)
     assert {"rec-a", "rep-a"} <= task_stage(p).releasable_record_ids()
+    assert {"rec-a", "rep-a"} <= p.classic_recipe.skipped, "the next commit names them"
 
 
 def test_without_a_share_of_sessions_the_rounds_read_only_the_description(tmp_path: Path) -> None:
@@ -754,10 +757,14 @@ def test_without_a_share_of_sessions_the_rounds_read_only_the_description(tmp_pa
 def test_no_session_waits_once_the_rounds_are_over(tmp_path: Path) -> None:
     task_generator = ScriptedGenerator()
     p, _ = rounds(tmp_path, task_generator, rounds=1, **SOURCES)
+    sessions(p, "a", "b", "left")
+    assert not p.classic_recipe.skipped, "the sessions wait for a round"
     for _ in range(3):
         looked(p)
+    assert {"rec-left", "rep-left"} <= p.classic_recipe.skipped, "no second round takes the third session"
     sessions(p, "late")
     assert {"rec-late", "rep-late"} <= task_stage(p).releasable_record_ids()
+    assert {"rec-late", "rep-late"} <= p.classic_recipe.skipped
     assert len(task_generator.requests) == 1
 
 

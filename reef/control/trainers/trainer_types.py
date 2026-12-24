@@ -131,12 +131,15 @@ class CommittedJob:
             raise ValueError("generated tasks must be a frozenset of non-empty names")
 
 
-def committed_jobs(records: Iterable[CommitRecord]) -> dict[str, CommittedJob]:
+def committed_jobs(
+    records: Iterable[CommitRecord], earlier: Mapping[str, CommittedJob] | None = None
+) -> dict[str, CommittedJob]:
     """The ``CommittedJob`` of each job that ``records`` name, by job ID. ``records`` are the training commits of one
     trainer in commit number order. A commit names its job's request in ``metrics["training_request"]``, a
     commit that saved a checkpoint names the artifact of its trainer's component, and the commit of a job's end
-    names its outcome in ``metrics["training_job"]["event"]``."""
-    jobs: dict[str, CommittedJob] = {}
+    names its outcome in ``metrics["training_job"]["event"]``. ``earlier`` is the result for the trainer's commits
+    before ``records``, which the call does not change: the result is then that of all these commits."""
+    jobs: dict[str, CommittedJob] = {} if earlier is None else dict(earlier)
     for record in records:
         job_id = record.training_job_id
         if job_id is None:

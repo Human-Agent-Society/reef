@@ -1,7 +1,9 @@
-"""Record sets and record set units: the type definitions, the one-set-per-record rule, ready units, and staleness."""
+"""Record sets and record set units: the type definitions, the one-set-per-record rule, ready units, the release of
+records, and staleness."""
 
 from __future__ import annotations
 
+import random
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -13,12 +15,21 @@ from tests.support.trajectories import policy_trajectory
 
 from reef.core.plugins import NoSettings, PluginConfigError
 from reef.protocol.records import AgentRecord, RequestType
-from reef.protocol.samples import SampleResult, SampleStatus, TaskSample
-from reef.samples.base import SampleStage
+from reef.protocol.samples import Sample, SampleResult, SampleStatus, TaskSample, TrajectorySample
+from reef.samples.base import Samples, SampleStage
 from reef.samples.context import PipelineContext
-from reef.samples.reports import ReportSamples
+from reef.samples.reports import (
+    GroupDecision,
+    ReportContext,
+    ReportGrouping,
+    ReportSamples,
+    ReportStage,
+    SkippedReport,
+)
 from reef.samples.sets import RecordSet, RecordSetUnit, SingleRecordSet, SingleSetUnit
-from reef.samples.staleness import ServedArtifacts, lags_behind
+from reef.samples.staleness import ServedArtifacts, lags_behind, sampling_artifacts
+from reef.samples.traces import InferenceSamples
+from reef.samples.trajectories import TrajectorySet
 
 inference = partial(records.inference, scenario="s")
 report = partial(records.report, scenario="s")
@@ -129,11 +140,13 @@ def test_lag_counts_the_artifacts_the_scenario_served() -> None:
     # The scenario never served a2: lag counts the artifacts that it served, not the artifacts that it made.
     served = ServedArtifacts(("a1", "a3", "a4", "a5"))
     behind = {"two-behind", "never-served", "unknown", "mixed"}
-    assert {name for name, group in samples.items() if lags_behind(group, served, 1)} == behind
+    assert {name for name, group in samples.items() if lags_behind(sampling_artifacts(group), served, 1)} == behind
     # A bound of 0 keeps only data of the served artifact, and data that the algorithm rolls out.
-    assert {name for name, group in samples.items() if lags_behind(group, served, 0)} == behind | {"one-behind"}
+    assert {name for name, group in samples.items() if lags_behind(sampling_artifacts(group), served, 0)} == behind | {
+        "one-behind"
+    }
     # A scenario that loads no weights serves no artifact, so nothing lags.
-    assert not any(lags_behind(group, ServedArtifacts(), 0) for group in samples.values())
+    assert not any(lags_behind(sampling_artifacts(group), ServedArtifacts(), 0) for group in samples.values())
 
 
 def test_served_artifacts_have_no_equal_neighbors_and_a_non_negative_commit_number() -> None:
@@ -145,7 +158,9 @@ def test_served_artifacts_have_no_equal_neighbors_and_a_non_negative_commit_numb
 
 
 def test_the_bound_zero_trains_only_the_data_of_the_served_artifact() -> None:
-    stale = partial(lags_behind, max_artifact_lag=0)
+    def stale(group: tuple[Sample, ...], served: ServedArtifacts) -> bool:
+        return lags_behind(sampling_artifacts(group), served, max_artifact_lag=0)
+
     old, new, unnamed = trajectory("old", "a1"), trajectory("new", "a2"), trajectory("unnamed")
     assert not stale((old, unnamed), ServedArtifacts())
     served = ServedArtifacts(("a1", "a2"))
@@ -230,3 +245,123 @@ def test_a_rejected_set_formed_twice_frees_its_records_on_release_for_a_retry(re
         stage.push(inference("clean"))
     stage.push(retry)
     assert ready_set_ids(stage) == [set_id]
+
+
+class PairsOrNothing(ReportGrouping):
+    """Groups the reports that name a group: ready at two reports, and discarded by a negative score."""
+
+    def is_training_report(self, report: AgentRecord) -> bool:
+        return report.payload["score"] != 0
+
+    def placement(self, context: ReportContext) -> tuple[str | None, None]:
+        return context.report.payload.get("group"), None
+
+    def decide(self, key: object, members: tuple[ReportContext, ...]) -> GroupDecision:
+        if any(member.require_score() < 0 for member in members):
+            return GroupDecision.DISCARD
+        return GroupDecision.READY if len(members) >= 2 else GroupDecision.INCOMPLETE
+
+
+class GroupedTasks(ReportSamples):
+    """One task sample for each report, and none for a report that asks to be skipped."""
+
+    def make_grouping(self) -> ReportGrouping:
+        return PairsOrNothing()
+
+    def make_sample(self, context: ReportContext) -> Sample | SkippedReport:
+        if context.report.payload.get("skip"):
+            return SkippedReport("asked")
+        return TaskSample(Path(context.report.agent_record_id))
+
+
+class MarkedRuns(InferenceSamples):
+    """One trace sample of each run, which ends at a call that says so, or none when that call asks to be skipped. A
+    noisy call belongs to no run."""
+
+    def admits(self, record: AgentRecord) -> bool:
+        return not record.payload["noise"]
+
+    def run_ends_after(self, last_call: AgentRecord, next_call: AgentRecord | None) -> float | None:
+        return 0.0 if last_call.payload["ends"] else None
+
+    def trajectory_sample(self, record_set: TrajectorySet) -> TrajectorySample | None:
+        return None if record_set.calls[-1].payload["skip"] else super().trajectory_sample(record_set)
+
+
+def releasable_by_full_scan(stage: SampleStage) -> set[str]:
+    """The releasable records of ``stage``, from the state of every record that it holds."""
+    if not isinstance(stage, ReportStage):
+        return set(stage.terminal)
+    ended = {report_id for report_id, state in stage.reports.items() if not state.live}
+    live_calls = {call for state in stage.reports.values() if state.live for call in state.calls}
+    return ended | ((stage.owned_sources | stage.stored_sources) - live_calls)
+
+
+def random_call(choice: random.Random, record_id: str, earlier: list[AgentRecord]) -> AgentRecord:
+    """A call that starts a conversation, or that continues or retries one of ``earlier``."""
+    messages = [{"role": "user", "content": record_id}]
+    if earlier and choice.random() < 0.6:
+        parent = choice.choice(earlier)
+        reply = parent.payload["response"]["choices"][0]["message"]
+        messages = [*parent.payload["messages"], *([] if choice.random() < 0.3 else [reply, *messages])]
+    finish_reason = "abort" if choice.random() < 0.1 else "stop"
+    message = {"role": "assistant", "content": f"answer {record_id}"}
+    return inference(
+        record_id,
+        messages=messages,
+        response={"choices": [{"message": message, "finish_reason": finish_reason}]},
+        ends=choice.random() < 0.5,
+        noise=choice.random() < 0.1,
+        skip=choice.random() < 0.2,
+    )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("samples_class", [GroupedTasks, MarkedRuns])
+@pytest.mark.parametrize("seed", range(20))
+def test_a_stage_names_the_records_that_became_releasable(samples_class: type[Samples], seed: int) -> None:
+    """After every event, the records that the stage names and did not name before are those that a scan of all its
+    records finds: a claim that ends, a report that ends, and a group that is stored or discarded all count."""
+    choice = random.Random(seed)
+    stage = samples_class(PipelineContext("s")).make_stage(PipelineContext("s"))
+    calls: list[AgentRecord] = []
+    held: list[str] = []
+    named: set[str] = set()
+    for index in range(80):
+        if not held or choice.random() < 0.6:
+            calls.append(random_call(choice, f"i{index}", calls))
+            held.append(f"i{index}")
+            stage.push(calls[-1])
+        else:
+            references = choice.sample(held, min(len(held), choice.randint(1, 2)))
+            group = choice.choice([None, "a", "b"])
+            score = choice.choice([0, 1.0, 1.0, 1.0, -1.0])
+            stage.push(report(f"r{index}", *references, score=score, group=group, skip=choice.random() < 0.2))
+        for ready in stage.take_ready_units():
+            stage.consume(ready.unit)
+        releasable = releasable_by_full_scan(stage)
+        assert stage.releasable_record_ids() == releasable
+        assert stage.take_releasable_record_ids() - named == releasable - named
+        named |= releasable
+        if choice.random() < 0.1:
+            # A commit names some of them. A later call can still continue a released one, but no report names it.
+            released = frozenset(choice.sample(sorted(named), len(named) // 2))
+            stage.release_records(released)
+            named -= released
+            held = [call for call in held if call not in released]
+    assert named
+
+
+@pytest.mark.unit
+def test_a_claimed_record_is_named_when_its_last_claim_ends() -> None:
+    stage = GroupedTasks(PipelineContext("s")).make_stage(PipelineContext("s"))
+    for record_id in ("i1", "i2", "i3"):
+        stage.push(inference(record_id))
+    stage.push(report("waits", "i1", group="a"))
+    assert stage.take_releasable_record_ids() == frozenset()
+    # The second report ends, because ``waits`` holds one of its calls, and owns both calls.
+    stage.push(report("late", "i1", "i2"))
+    assert stage.take_releasable_record_ids() == {"late", "i2"}
+    assert stage.take_releasable_record_ids() == frozenset(), "nothing changed since"
+    stage.push(report("discards", "i3", group="a", score=-1.0))
+    assert stage.take_releasable_record_ids() == {"waits", "i1", "discards", "i3"}
