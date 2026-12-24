@@ -200,7 +200,10 @@ class DispatcherSettings(ItemSync, ScenarioUses, EvaluationSource):
         """``activation``, the rule that a request gives a new ``scenario`` that mounts ``recipe``, in the form that
         ``ScenarioSettings.activation`` stores. None stays None: the recipe's rule applies. The checks are those of
         ``set_evaluation_and_activation`` for a scenario without ``artifact_evaluation``, and raise the same errors.
-        It stores nothing, and the scenario need not exist."""
+        A scenario that exists keeps its rule, so ``activation`` is not checked and the result is None. It stores
+        nothing."""
+        if self.work.access.registry.directory.has(scenario):
+            return None
         stored = ScenarioSettings(recipe=recipe)
         settings = replace(stored, activation=checked_activation(activation))
         if settings.activation is not None:

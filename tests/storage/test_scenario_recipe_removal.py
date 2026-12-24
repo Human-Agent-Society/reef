@@ -122,6 +122,8 @@ def test_a_new_scenario_has_its_activation_rule_from_the_first_write(start: Star
         assert changes and all(settings.activation == NEVER for settings in changes)
         assert isinstance(dispatcher.lifecycle.registry.require("math").activation_rule, NeverActivate)
         # An existing scenario keeps its rule.
+        # An existing scenario ignores the field, also a rule that a new scenario could not have.
+        assert post(dispatcher, "/reef/scenarios", {"name": "math", "activation": EVALUATED})[0] == 200
         status, _ = post(dispatcher, "/reef/scenarios", {"name": "math", "activation": ALWAYS})
         assert status == 200 and dispatcher.storage.read_settings("math").activation == NEVER
     with closing(start()) as restarted:
@@ -133,6 +135,7 @@ def test_a_new_scenario_has_its_activation_rule_from_the_first_write(start: Star
     ("activation", "message"),
     [
         ({"module": "sometimes"}, "one of always, never, evaluated"),
+        ({"module": []}, "one of always, never, evaluated"),
         (OWN_RULE, "one of always, never, evaluated"),
         ("never", "must be an object"),
         ({"module": "always", "config": {"kinds": []}}, "takes only review_kinds"),

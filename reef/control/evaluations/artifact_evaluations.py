@@ -440,7 +440,10 @@ class ArtifactEvaluations:
     def remove_recipe(self, scenario: str, changes: Mapping[str, object]) -> dict[str, object]:
         """Unmount the recipe of ``scenario`` and apply ``changes``, which ``configure`` describes, in one stored
         change (``DispatcherSettings.remove_recipe``). Return ``recipe`` and each setting of ``changes`` as stored. Raise
-        as ``configure`` and ``DispatcherSettings.remove_recipe`` do; then nothing changes."""
+        as ``configure`` and ``DispatcherSettings.remove_recipe`` do; then nothing changes.
+
+        The check of an ``artifact_evaluation`` loads the scenario with its recipe. When that recipe no longer loads,
+        remove it with ``activation`` first, then send ``artifact_evaluation``."""
         with self.access.registry.lock_for(scenario):
             checked = dict(changes)
             if changes.get("artifact_evaluation") is not None:

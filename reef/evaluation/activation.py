@@ -309,7 +309,8 @@ def scenario_activation_reference(value: object) -> PluginReference:
     ``PluginConfigError`` for any other value, also for a ``package.module:ClassName``. Raise it also when the rule
     refuses the config.
     """
-    if not isinstance(value, Mapping) or value.get("module") not in BUILT_IN_RULES:
+    module = value.get("module") if isinstance(value, Mapping) else None
+    if not isinstance(module, str) or module not in BUILT_IN_RULES:
         raise PluginConfigError(f"activation must be an object whose module is one of {', '.join(BUILT_IN_RULES)}")
     return activation_reference(value)
 
