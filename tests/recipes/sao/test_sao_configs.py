@@ -28,10 +28,11 @@ Level of validation achieved on CPU (no Megatron, no sglang installed):
   are stripped by prefix, unvalidated — the same convention slime itself uses
   to route them.
 
-Slime's parser transitively imports torch (megatron_utils.lora), so this
-module skips where torch is unavailable, and the parse checks skip where Slime
-is not installed; the CI gate with the training dependencies runs them. The
-discovery and deployment checks need neither.
+Slime's parser transitively imports torch (megatron_utils.lora), so the parse
+checks skip where torch or Slime is not installed; CI installs both. The
+discovery and deployment checks need neither, and run everywhere: a new example
+fails here until its deployment is in the expected set and its variables are in
+``_CONFIG_ENV``.
 
 Discovery covers every user-facing deployment under ``recipes`` and
 ``tutorials``.  A new example that selects ``training.backend: slime`` is
@@ -59,8 +60,6 @@ from unittest.mock import patch
 import pytest
 import yaml
 from tests.support.config_helpers import load_deployment, mounted_deployment, recipe_file_of
-
-pytest.importorskip("torch")
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 CONFIG_ROOTS = (REPO_ROOT / "recipes", REPO_ROOT / "tutorials")
@@ -341,6 +340,7 @@ def _install_slime_parser_stubs() -> None:
 
 
 def _build_slime_parser() -> argparse.ArgumentParser:
+    pytest.importorskip("torch")
     _install_slime_parser_stubs()
     pytest.importorskip("slime.utils.arguments")
     from slime.utils.arguments import get_slime_extra_args_provider
@@ -616,6 +616,7 @@ def test_tttd_deployment_anchors_git_and_checkpoint_state_to_absolute_root() -> 
 @pytest.mark.unit
 @pytest.mark.parametrize("config_path", TRAINING_CONFIGS, ids=_config_id)
 def test_cookbook_training_config_parses_and_validates(config_path: Path) -> None:
+    pytest.importorskip("torch")
     from reef.train.slime_backend.objectives.loss_families import loss_family_reference
     from reef.train.slime_backend.reef_adapters.preflight import (
         validate_slime_args,
