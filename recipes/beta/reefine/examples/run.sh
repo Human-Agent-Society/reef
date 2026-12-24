@@ -70,8 +70,9 @@ done
 # The demo's scenario (run.py's SCENARIO) runs the recipe directory. A run of an earlier start of this script goes on.
 if ! python3 -m reef recipe status reefine-demo --url http://127.0.0.1:8901 2> /dev/null \
     | grep -q '"state": "running"'; then
+    # Only this script sends reports here, so configs/config-demo.json lets all but an extension serve by itself.
     python3 -m reef recipe run reefine-demo "$REPO/recipes/beta/reefine/recipe" --model "$REEFINE_MODEL" \
-        --url http://127.0.0.1:8901
+        --config "@configs/config-demo.json" --url http://127.0.0.1:8901
 fi
 
 # The served tree, rendered for pi with a binding at this Reef, and its snapshot file land under work/harness.

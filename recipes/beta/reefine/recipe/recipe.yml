@@ -1,7 +1,8 @@
 # The Reefine recipe (beta): change a coding harness from a person's requests. A request is a report whose feedback says
 # in plain language what the harness should do. The rounds answer one request after another: a job of Reef's built-in
-# method reefine writes a new harness, a health task checks that it still works, and then it serves. A harness that
-# changes an extension waits for a person, who reads it and serves it. See ../README.md.
+# method reefine writes a new harness, and a health task checks that it still works. Then the harness waits for a person,
+# who reads it and serves it with the service token. A deployment whose reporters are all trusted can let some changes
+# serve by themselves (review_parts). See ../README.md.
 schema: reef.recipe/1
 name: reefine
 version: "1"
@@ -17,8 +18,11 @@ tests:
 config:
   # The seconds of each trial that the coding agent runs of its change.
   trial_timeout_s: 300
-  # A harness that adds, changes or removes a file of these parts never serves by itself: a person serves it.
-  review_parts: [extension]
+  # A harness that changes one of these parts never serves by itself: a person serves it. "all" is every part of the
+  # harness adapter: whoever can send a report, such as a holder of a client token, then changes nothing for the other
+  # clients of the scenario. When you trust every reporter, a list narrows it: [extension] lets changes of rules, skills
+  # and commands serve by themselves.
+  review_parts: all
   # The first round of a run leaves out the requests that are older than this many seconds, which an earlier run had.
   first_request_age_s: 300
 permissions:

@@ -1,7 +1,7 @@
 # Reefine example: refine a pi harness from plain-language requests
 
 This example asks [Reefine](../README.md), a beta recipe, for a harness change over HTTP. You follow the request on
-its page, activate the new snapshot where it waits for you, and pull the result. Scripted demos then run the same path
+its page, read and activate the new snapshot, and pull the result. Scripted demos then run the same path
 end to end and run a pi session on the new tree.
 
 - **You will:** turn one plain-language request into a reviewed, served pi harness change.
@@ -97,15 +97,23 @@ The health task checks only that the harness can run `echo reef-ok` and write it
 that your requested behavior works: read the design and the review. A request without a new snapshot, or with one that
 fails the health task, leaves the active selection unchanged.
 
-A snapshot that changes an extension waits for you, because an extension runs in pi's process with your privileges.
-Inspect its files and declared requirements on the page before you serve it. Then activate it: set `served` to the
-artifact ID that the reason names, with weight 100:
+Every new snapshot waits for you. Whoever can send a report to the scenario can ask for a change, and the snapshot that
+serves reaches all its clients. Inspect the files and the declared requirements on the page before you serve it, above
+all an extension, which runs in pi's process with your privileges. Then activate it: set `served` to the artifact ID that
+the reason names, with weight 100. This needs the service token:
 
 ```bash
 curl -fsS -H "Authorization: Bearer $REEF_TOKEN" -H 'Content-Type: application/json' \
   -d '{"served": {"<artifact_id>": 100}}' \
   "$REEF_URL/reef/scenarios/reefine-example/update"
 ```
+
+When you trust everyone who can send a report to the scenario, `--config '{"review_parts": ["extension"]}'` of
+`reef recipe run` lets a snapshot that changes no extension serve by itself
+([Who can change the harness](../README.md#who-can-change-the-harness)).
+
+Put no credential in a request: Reef refuses to train on it, but its report stays stored
+([The request](../README.md#the-request)).
 
 ## 5. Pull the result
 
@@ -175,6 +183,8 @@ the behavior is incomplete, submit a more specific request.
 
 - [configs/serve-demo.yaml](configs/serve-demo.yaml), the demo's deployment file, answers requests in text, with no
   agent, and stores state under `work/`.
+- [configs/config-demo.json](configs/config-demo.json) narrows `review_parts` to `extension` for the demos, because only
+  the script sends reports there. So the bug-fix change serves by itself, and a change of an extension waits.
 - [configs/serve.yaml](configs/serve.yaml), the deployment file of steps 1-5, runs the agent where the host can
   isolate it.
 - `run.sh` starts the [recipe directory](../recipe/) on the demo's scenario, or goes on with the run of an earlier

@@ -38,7 +38,7 @@ from reef.control.recipe.rounds.store import scenario_recipe_runs
 from reef.control.recipe.rounds.worker import RoundTrialWorker, round_routes_url
 from reef.control.recipe.sources import DirectorySources, source_digest
 from reef.control.scenario.snapshot_files import component_files
-from reef.core.http.auth import RoundCredential, round_token_for
+from reef.core.http.auth import ClientCredential, RoundCredential, client_token_for, round_token_for
 from reef.core.recipe_rounds.manifest import read_recipe_manifest
 from reef.core.recipe_rounds.report_schema import read_report_schema
 from reef.core.recipe_rounds.round_values import RoundCheckResult
@@ -135,7 +135,7 @@ class HealthLab(TaskLab):
 
 class ReefineRounds:
     """A run of the recipe directory on the scenario ``s``, which has an empty pi harness. The round loop opens and
-    decides each round; ``round`` runs its two scripts, and the worker of the app the evaluations."""
+    decides each round; ``attempt`` runs its two scripts, and the worker of the app the evaluations."""
 
     def __init__(
         self, tmp_path: Path, method: ScriptedMethod, *, review_kinds: list[str] | None = None, **config: Any
@@ -188,11 +188,12 @@ class ReefineRounds:
         self.start(**config)
 
     def start(self, **config: Any) -> None:
+        """Start a run whose changes serve by themselves, but one of an extension, unless ``config`` says otherwise."""
         with self.dispatcher.lifecycle.access.locked("s") as current:
             self.run = scenario_recipe_runs(current).start(
                 self.source,
                 "harness",
-                {**self.manifest.config, **config},
+                {**self.manifest.config, "review_parts": ["extension"], **config},
                 actions=self.manifest.permissions.actions,
                 objectives=self.manifest.permissions.objectives,
                 report_schema=read_report_schema(self.recipe, self.manifest),
@@ -204,13 +205,13 @@ class ReefineRounds:
         self.model.shutdown()
         self.model.server_close()
 
-    def call(self, method: str, path: str, body: Mapping[str, Any] | None = None) -> Any:
-        """The answer of the app to a client with the service token: the JSON, or the text of a page."""
+    def call(self, method: str, path: str, body: Mapping[str, Any] | None = None, *, token: str = TOKEN) -> Any:
+        """The answer of the app to a client with ``token``: the JSON, or the text of a page."""
         request = urllib.request.Request(
             f"http://127.0.0.1:{self.served.port}{path}",
             data=None if body is None else json.dumps(body).encode(),
             headers={
-                "Authorization": f"Bearer {TOKEN}",
+                "Authorization": f"Bearer {token}",
                 "Content-Type": "application/json",
                 "x-reef-scenario": "s",
             },
@@ -281,6 +282,32 @@ class ReefineRounds:
         self.loop.step_scenario("s")
         return self.rounds()[-1]
 
+    def serve(self, artifact_id: str) -> None:
+        """Serve ``artifact_id``, as a person does."""
+        self.call("POST", "/reef/scenarios/s/update", {"served": {artifact_id: 100}})
+
+    def made(self) -> str:
+        """The newest harness that a job made."""
+        return self.call("GET", "/reef/harness/artifacts")["artifacts"][-1]["artifact_id"]
+
+    def waiting(self) -> str:
+        """A harness with an extension, which waits for a person."""
+        self.ask("speak", answer={EXTENSION: EXTENSION_TEXT})
+        assert "waits for a person" in self.finished()
+        return self.made()
+
+    def last_of_request(self) -> WorkItem:
+        """Run rounds until the one that ends the request, and return its item, which has not run."""
+        checked = len(self.lab.runs)
+        for _ in range(1000):
+            item = self.due()
+            if item is not None:
+                if len(self.lab.runs) > checked:
+                    return item
+                self.attempt(item)
+            time.sleep(0.02)
+        raise AssertionError("the health task does not run")
+
     def rounds(self) -> list[dict[str, Any]]:
         return self.call("GET", f"/reef/scenarios/s/recipe-runs/{self.run.run_id}")["rounds"]
 
@@ -328,6 +355,14 @@ def test_a_request_becomes_a_version_that_serves(rounds) -> None:
     assert reason == f"request {run.request_id(report)}: {run.serving()} passed the health task"
     assert run.method.jobs == [("Answer briefly.", {}, 0)] and run.method.trial_timeouts == [45.0]
     assert [rules for rules, _ in run.lab.runs] == ["Answer briefly.\n"] and "echo reef-ok" in run.lab.runs[0][1]
+    assert run.rounds()[-1]["decision"]["feedback"] == {
+        "report": report,
+        "result": "served",
+        "request_id": run.request_id(report),
+        "artifact": run.serving(),
+    }
+    # The next round reads Reef's decision, and then waits for a request.
+    assert run.finished() == "no request waits" and run.rounds()[-1]["decision"]["feedback"] == {}
     assert run.due() is None
 
     # The person reads the result at the request's page, whose ID follows from the run and the report.
@@ -387,6 +422,32 @@ def test_a_change_of_an_extension_waits_for_a_person(rounds) -> None:
     run.ask("quiet", answer={EXTENSION: None})
     assert "waits for a person" in run.finished()
     assert EXTENSION in run.files()
+
+
+def test_no_change_serves_by_itself_by_default(rounds) -> None:
+    run = rounds(review_parts="all")
+    first = run.serving()
+    skill = {"skills/a/SKILL.md": "---\nname: a\ndescription: A.\n---\na\n", "rules.md": "Rules.\n"}
+    run.ask("change", answer=skill)
+    assert "waits for a person, since it changes rules.md, skills/a/SKILL.md. Read " in run.finished()
+    assert run.serving() == first and run.rounds()[-1]["candidates"] == []
+    # A client of the scenario sent the request. It cannot serve the change, and a person with the service token can.
+    client = client_token_for(TOKEN, ClientCredential("s", int(time.time()) + 600))
+    held = run.made()
+    run.call("POST", "/reef/report", {"feedback": "x"}, token=client)
+    with pytest.raises(urllib.error.HTTPError) as refused:
+        run.call("POST", "/reef/scenarios/s/update", {"served": {held: 100}}, token=client)
+    assert refused.value.code == 403 and run.serving() == first
+    run.serve(held)
+    assert run.files() == skill
+
+
+def test_the_recipe_refuses_review_parts_that_are_no_list(rounds) -> None:
+    run = rounds(review_parts="extension")
+    item = run.due()
+    assert item is not None
+    script = run.script("src", RECIPE_ROUND_KIND_CONTRACT.payload_of(item))
+    assert script.returncode == 1 and "review_parts is all, or a list" in script.stderr
 
 
 def test_the_config_and_the_rule_of_the_scenario_name_more_parts_that_wait(rounds) -> None:
@@ -473,8 +534,92 @@ def test_a_request_starts_again_when_a_person_serves_another_harness(rounds) -> 
     run.call("POST", "/reef/scenarios/s/update", {"served": {held: 100}})
     reason = run.finished()
     assert [tree for text, tree, _ in run.method.jobs if text == "rules"] == [{}, {EXTENSION: EXTENSION_TEXT}]
-    assert f"recipe:round:{run.run.run_id}:again-2-{report}" in reason
+    assert f"recipe:round:{run.run.run_id}:again-2-request-{report}" in reason
     assert run.files() == {EXTENSION: EXTENSION_TEXT, "rules.md": "Rules.\n"}
+
+
+def test_a_retry_after_a_person_served_another_harness_starts_the_request_again(rounds) -> None:
+    """The attempt that ended the request stopped after its script, and a person served another harness meanwhile."""
+    run = rounds()
+    other = run.waiting()
+    report = run.ask("rules", answer={"rules.md": "Rules.\n"})
+    item = run.last_of_request()
+    run.serve(other)
+    run.attempt(item, stops=True)
+    assert f":again-2-request-{report}: " in run.finished()
+    assert run.files() == {EXTENSION: EXTENSION_TEXT, "rules.md": "Rules.\n"}
+
+
+def test_a_request_that_reef_did_not_serve_starts_again_from_the_harness_of_the_person(rounds) -> None:
+    """A person serves another harness while the round that proposes runs, so Reef keeps the one of the person."""
+    run = rounds()
+    other = run.waiting()
+    report = run.ask("rules", answer={"rules.md": "Rules.\n"})
+    item = run.last_of_request()
+    run.serve(other)
+    decision = run.attempt(item)["decision"]
+    assert (decision["outcome"], decision["feedback"]["result"]) == ("kept", "served")
+    assert run.serving() == other
+    end_of = runpy.run_path(str(EXAMPLES / "run.py"))["end_of"]
+    assert end_of(run.rounds(), report) is None
+    assert f":again-2-request-{report}: " in run.finished()
+    assert run.files() == {EXTENSION: EXTENSION_TEXT, "rules.md": "Rules.\n"}
+    assert end_of(run.rounds(), report)["result"] == "served"
+    assert run.finished() == "no request waits"
+    assert [text for text, _, _ in run.method.jobs] == ["speak", "rules", "rules"]
+
+
+def test_a_harness_that_reef_did_not_serve_is_proposed_again_when_the_first_one_serves_again(rounds) -> None:
+    run = rounds()
+    first, other = run.serving(), run.waiting()
+    run.ask("rules", answer={"rules.md": "Rules.\n"})
+    item = run.last_of_request()
+    run.serve(other)
+    assert run.attempt(item)["decision"]["outcome"] == "kept"
+    run.serve(first)
+    assert "passed the health task" in run.finished()
+    assert run.files() == {"rules.md": "Rules.\n"} and len(run.method.jobs) == 2
+
+
+def test_a_person_who_serves_the_harness_of_the_request_ends_it(rounds) -> None:
+    run = rounds(review_parts="all")
+    run.ask("rules", answer={"rules.md": "Rules.\n"})
+    item = run.last_of_request()
+    made = run.made()
+    run.serve(made)
+    # The round opened before the person's change, and its next attempt after it.
+    run.attempt(item, stops=True)
+    assert f": a person serves {made}" in run.finished()
+    assert run.serving() == made and run.rounds()[-1]["decision"]["feedback"]["result"] == "served"
+    assert run.finished() == "no request waits" and len(run.method.jobs) == 1
+
+
+def test_a_report_id_never_gives_the_key_of_another_report(rounds) -> None:
+    run = rounds()
+    run.method.answers.update({"one": {"rules.md": "one\n"}, "two": {"rules.md": "two\n"}})
+    run.call("POST", "/reef/report", {"feedback": "one", "agent_record_id": "a/b"})
+    # A client chooses the ID of its report: here the name that the first one gets.
+    (first,) = run.call("GET", "/reef/scenarios/s/records?request_type=report")["records"]
+    name = f"sequence-{first['sequence']}"
+    run.call("POST", "/reef/report", {"feedback": "two", "agent_record_id": name})
+    assert f":{name}: " in run.finished()
+    assert f":request-{name}: " in run.finished()
+    assert run.files() == {"rules.md": "two\n"}
+
+
+def test_a_request_with_a_credential_keeps_the_text_in_its_report_alone(rounds) -> None:
+    run = rounds()
+    secret = "sk-" + "a" * 24
+    report = run.ask(f"use {secret}")
+    reason = run.finished()
+    assert reason.startswith(f"report {report}: Reef refused the request: ") and secret not in reason
+    assert run.method.jobs == []
+    # The report has the text, and nothing of the run copies it.
+    assert secret in json.dumps(run.call("GET", f"/reef/scenarios/s/records/{report}"))
+    assert secret not in json.dumps(run.call("GET", f"/reef/scenarios/s/recipe-runs/{run.run.run_id}"))
+    store = scenario_recipe_runs(run.current).store
+    documents = [store.state_document(key) or "" for key in store.state_document_keys(prefix="")]
+    assert documents and not any(secret in document for document in documents)
 
 
 @pytest.mark.parametrize("score", [None, 0.0])
@@ -556,21 +701,21 @@ def test_the_demo_driver_follows_its_requests(
         driver["recipe_run"](client)
 
 
-@pytest.mark.parametrize(
-    ("reason", "outcome", "result"),
-    [
-        ("request run:again-2-r1: a does not serve, the health task failed: it scored 0.0", "kept", "unhealthy"),
-        ("request run:request-r1: the job failed: no reply", "kept", "no version"),
-        ("request run:request-r12: a passed the health task", "served", None),
-        ("no request waits", "kept", None),
-    ],
-)
-def test_the_demo_driver_reads_the_reason_of_a_round(reason: str, outcome: str, result: str | None) -> None:
+def test_the_demo_driver_reads_the_fields_of_a_round() -> None:
     end_of = runpy.run_path(str(EXAMPLES / "run.py"))["end_of"]
-    round_ = {"round": 3, "decision": {"reason": reason, "outcome": outcome}, "activation_commit": 5}
-    end = end_of([round_], "r1")
-    assert (end and end["result"]) == result
-    # A harness that the round chose serves once its activation is committed.
-    chosen = {"decision": {"reason": "request run:request-r1: a passed the health task", "outcome": "served"}}
-    assert end_of([chosen], "r1") is None
-    assert end_of([{**chosen, "activation_commit": 5}], "r1")["result"] == "served"
+
+    def round_of(result: str, outcome: str = "kept", **fields: Any) -> dict[str, Any]:
+        feedback = {"report": "r1", "result": result, "request_id": "run:request-r1", "artifact": None}
+        # The words of a method's summary say nothing about the end.
+        reason = "no new version: it waits for a person, the health task failed"
+        return {"decision": {"reason": reason, "outcome": outcome, "feedback": feedback}, **fields}
+
+    under_way = {"decision": {"reason": "request request-r1 is under way", "outcome": "kept", "feedback": {}}}
+    assert end_of([{"round": 0}, under_way], "r1") is None
+    assert end_of([under_way, round_of("no version")], "r1")["result"] == "no version"
+    assert end_of([round_of("no version")], "1") is None
+    # A harness that the round chose serves once its activation is committed, and never when Reef kept another one.
+    assert end_of([round_of("served", "served")], "r1") is None
+    assert end_of([round_of("served", activation_commit=5)], "r1") is None
+    chosen = round_of("served", "served", activation_commit=5)
+    assert end_of([round_of("served", activation_commit=3), chosen], "r1")["result"] == "served"

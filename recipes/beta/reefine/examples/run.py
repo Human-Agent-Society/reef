@@ -8,7 +8,7 @@ One demo (``./run.sh bugfix`` or ``./run.sh research``):
               method designs the change, writes it and reviews it, and run
               the health task on the harness that the job made. The reason
               of a round says how the request ended
-    activate - a harness that changes an extension waits for a person; the
+    activate - a harness that changes an extension waits for a person here; the
               page of the request says what it changed, and the demo
               activates it through the route (a person reads the page first)
     install - the active selection's source tree
@@ -34,7 +34,6 @@ Every mode writes work/<mode>-<timestamp>.json with the raw rows it read.
 import argparse
 import json
 import os
-import re
 import shutil
 import subprocess
 import time
@@ -274,29 +273,19 @@ def ask(text):
 def end_of(rounds, report):
     """How the request of ``report`` ended, or None while it is under way: ``result``, ``reason`` and ``request_id``.
 
-    ``result`` is ``served``, ``waits`` (a person must activate the harness), ``unhealthy`` (the health task failed),
-    ``no version`` (the job failed or changed nothing) or ``refused`` (Reef refused the request, which has no
-    ``request_id``). The reason of a round starts with the training request, whose ID ends with the ID of the report.
+    The feedback of the round that ended it has these fields. ``result`` is ``served``, ``waits`` (a person must
+    activate the harness), ``unhealthy`` (the health task failed), ``no version`` (the job failed or changed nothing) or
+    ``refused`` (Reef refused the request, which has no ``request_id``).
     """
     for entry in rounds:
         decision = entry.get("decision") or {}
-        reason = decision.get("reason") or ""
-        if reason.startswith(f"report {report}: "):
-            return {"result": "refused", "reason": reason, "request_id": None}
-        named = re.match(rf"request (\S+-{re.escape(report)}): ", reason)
-        if named is None:
+        end = decision.get("feedback") or {}
+        if end.get("report") != report:
             continue
-        if decision.get("outcome") == "served":
-            if entry.get("activation_commit") is None:
-                return None  # The round chose the harness, and it does not serve yet.
-            result = "served"
-        elif "waits for a person" in reason:
-            result = "waits"
-        elif "the health task failed" in reason:
-            result = "unhealthy"
-        else:
-            result = "no version"
-        return {"result": result, "reason": reason, "request_id": named[1]}
+        if end["result"] == "served" and (decision["outcome"] != "served" or entry.get("activation_commit") is None):
+            # The harness does not serve yet, or Reef kept the one that a person activated: the request goes on.
+            continue
+        return {"result": end["result"], "reason": decision["reason"], "request_id": end["request_id"]}
     return None
 
 

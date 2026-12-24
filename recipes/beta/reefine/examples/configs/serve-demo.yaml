@@ -2,7 +2,8 @@
 # ./run.sh starts it, runs the recipe directory on the demo's scenario, installs the served tree and runs
 # run.py <demo>. By hand, from the repository root, with REEF_TOKEN and REEF_UPSTREAM_URL set:
 #   reef serve -c recipes/beta/reefine/examples/configs/serve-demo.yaml
-#   reef recipe run reefine-demo recipes/beta/reefine/recipe --model gemma4:26b --url http://127.0.0.1:8901
+#   reef recipe run reefine-demo recipes/beta/reefine/recipe --model gemma4:26b --url http://127.0.0.1:8901 \
+#     --config @recipes/beta/reefine/examples/configs/config-demo.json
 reef:
   host: 127.0.0.1
   port: 8901

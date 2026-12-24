@@ -1,8 +1,8 @@
 # Reefine
 
 Reefine changes a coding harness from plain-language requests, such as "reproduce a bug with a failing test first".
-Each request becomes a new harness tree with a design and a review that a person can read. A tree that changes an
-extension does not serve until a person activates it.
+Each request becomes a new harness tree with a design and a review that a person can read. No tree serves until a
+person activates it, unless the deployment [trusts every reporter](#who-can-change-the-harness).
 
 The recipe is beta: it stays in `recipes/beta/` until it has complete, reproducible results ([RFC
 #938](https://github.com/Human-Agent-Society/reef/issues/938)). It is a recipe directory, [`recipe/`](recipe/), whose
@@ -65,7 +65,8 @@ first. For each request:
      up to three answers.
 2. When the job ended, a round runs the [health task](recipe/src/health/) with the new tree in a container. It checks that
    the harness still works, not that the change does what was asked: the design and the review say that.
-3. When the health task passed, the new tree serves, unless it [waits for a person](#a-tree-that-waits-for-a-person).
+3. When the health task passed, the new tree [waits for a person](#a-tree-that-waits-for-a-person), who reads it and
+   serves it. With a narrower `review_parts`, a tree that changes no part of it serves by itself.
 
 A job that fails, a job that changes nothing and a tree that fails the health task leave the version that serves as it
 is, and the run goes on with the next request.
@@ -86,6 +87,33 @@ A request is a report: `POST /reef/report`, with the header `x-reef-scenario`:
 While the recipe runs, each report of the scenario is a request, and Reef refuses a report without `feedback`.
 [Report feedback](../../../docs/reference/http-api-records.rst#report-feedback) gives the whole route.
 
+**Put no credential in a request.** Reef stores the text as a report before the recipe reads it. When the text holds
+something that looks like a key, Reef refuses the training request, and the round's reason says so without the text. But
+the report stays, and whoever can read the records of the scenario can read it. Then replace the key at its provider.
+
+### Who can change the harness
+
+A report needs less authority than a change of the harness. Whoever holds a client token of the scenario can send
+one, and a new harness reaches every client of the scenario. So by default (`review_parts: all`) no request changes what
+serves: a person with the service token reads the tree and activates it. A client token cannot do that.
+
+When you trust everyone who can send a report to the scenario, name only the parts that a person must still read. Then
+the other changes serve by themselves:
+
+```bash
+reef recipe run my-harness recipes/beta/reefine/recipe --model gemma4:26b --config '{"review_parts": ["extension"]}'
+```
+
+Each request also uses the deployment before a person reads its tree. It spends model calls, and it can lead the model
+to write code that then runs:
+
+- **The health task** runs the tree in a container of its own. The container holds no key of Reef or of the model. It
+  reaches the model through a proxy, and it also reaches the internet and the services that the Docker host offers to
+  containers.
+- **The coding agent** and its trials run in the sandbox of `sandbox.harness-agent`, without a key, and reach the
+  network. Do not set its provider to `none` when you do not trust every reporter: the code then runs as the user of
+  Reef.
+
 ### Read the result
 
 `reef recipe status my-harness RUN_ID` prints the newest 20 rounds. The `decision.reason` of a round says how a request
@@ -93,14 +121,19 @@ ended:
 
 | The reason says | Meaning |
 |---|---|
-| `ARTIFACT passed the health task` | The tree serves |
-| `ARTIFACT waits for a person` | The tree changes an extension. [Activate it](#a-tree-that-waits-for-a-person) or leave it |
+| `ARTIFACT waits for a person` | [Read it and activate it](#a-tree-that-waits-for-a-person), or leave it |
+| `ARTIFACT passed the health task` | The tree changes no part of `review_parts`, and serves. When the reason goes on with `does not serve`, a person activated another tree meanwhile, and the request starts again |
+| `a person serves ARTIFACT` | A person activated the tree before the request ended |
 | `ARTIFACT does not serve, the health task failed` | The tree is kept, but do not activate it |
 | `the job failed`, `no new version` | The job made no tree |
 | `Reef refused the request` | The text did not pass a check, such as a text of more than 4000 characters |
 
 The reason starts with the ID of the training request, `recipe:round:RUN_ID:request-REPORT_ID`. `REPORT_ID` is the
-`agent_record_id` of your request, so you know the ID before the request ends.
+`agent_record_id` of your request, so you know the ID before the request ends. For a report that you gave an ID with
+other characters than letters, digits, `.`, `_` and `-`, `sequence-N` with the report's `sequence` replaces
+`request-REPORT_ID`. The `decision.feedback` of the same round gives a program the end as fields: `report`, `result`
+(`waits`, `served`, `unhealthy`, `no version` or `refused`), `request_id` and `artifact`. A `served` tree serves when
+the round's `decision.outcome` is `served` too.
 `GET /reef/scenarios/my-harness/requests` lists these requests with their texts.
 
 The page of a training request shows its state, then the design, the files, the review and how to use the change. In a
@@ -117,9 +150,10 @@ tree that failed the health task `inactive`, as one that waits for a person, so 
 
 ### A tree that waits for a person
 
-An extension runs in the process of the harness with your privileges. So a tree that adds, changes or removes a file of
-a part in `review_parts` does not serve by itself. Nothing else activates it. Read the page of the request, then set the
-artifact that the reason names as served:
+A tree that adds, changes or removes a file of a part in `review_parts` does not serve by itself, and by default that is
+every tree. Read the page of the request: a rule or a skill steers the agent of every client, and an extension runs in
+the process of the harness with the client's privileges. Then set the artifact that the reason names as served, with the
+service token:
 
 ```bash
 curl -sS -H "Authorization: Bearer $REEF_TOKEN" -H "Content-Type: application/json" \
@@ -131,7 +165,7 @@ serves. So activate a tree before you send the next request. When you activate i
 served since. Then send those requests again.
 
 When you activate a tree while a request is under way, the request starts again from that tree. Its request ID then
-starts with `again-2-` in place of `request-`.
+has `again-2-` before `request-`.
 
 ## When to use it
 
@@ -149,7 +183,7 @@ To improve a harness on fixed tasks with a scorer, use [GEPA](../../gepa/README.
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `trial_timeout_s` | number | 300 | The seconds of each trial of the agent |
-| `review_parts` | list of strings | `[extension]` | A person activates each tree that changes a file of these parts of the adapter. The parts that Reef always reviews need no entry. `[]` lets a tree with a new extension serve by itself |
+| `review_parts` | `all` or list of strings | `all` | A person activates each tree that changes a file of these parts of the adapter. `all` is every part. Name fewer only when you [trust every reporter](#who-can-change-the-harness). The parts that Reef always reviews need no entry. `[]` lets a tree with a new extension serve by itself |
 | `first_request_age_s` | number | 300 | The first round of a run leaves out older requests, so that a new run does not answer the requests of an earlier one again |
 
 Deployment file ([`configs/serve.yaml`](examples/configs/serve.yaml),
