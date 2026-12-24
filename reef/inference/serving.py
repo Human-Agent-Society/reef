@@ -655,6 +655,7 @@ class FullWeightServingRuntime(SavedWeightServingRuntime):
         self.served_files: WeightFiles | None = None
         # One activation at a time, also while it sends files outside ``lock``; taken before ``lock``.
         self.activation_lock = threading.Lock()
+        self.release_count = 0
         super().__init__(
             engines,
             handler,
@@ -708,6 +709,7 @@ class FullWeightServingRuntime(SavedWeightServingRuntime):
             with self.lock:
                 if self.served_artifact_id == artifact_id and not self.recovery_pending:
                     return self.loaded_version
+                release_count = self.release_count
             # Download and inspect checkpoint files outside self.lock so reads and shutdowns do not stall.
             path = artifact.materialize().local_path
             if path is None:
@@ -722,6 +724,8 @@ class FullWeightServingRuntime(SavedWeightServingRuntime):
                 with self.lock:
                     if self.stopping.is_set():
                         raise ReefError("the serving runtime shut down while the weights were sent")
+                    if self.release_count != release_count:
+                        raise ReefError("a release of the checkpoint ended this activation before its load")
                     self.recovery_pending = True
                     backend.pause()
                     # The load writes every engine, so an engine that recovery replaced serves the snapshot too.
@@ -762,9 +766,13 @@ class FullWeightServingRuntime(SavedWeightServingRuntime):
         pause that raises keeps the checkpoint as the recovery target, with ``recovery_pending`` true until a
         recovery or an activation loads it again. A runtime that binds no checkpoint only pauses its engines
         again, so engines that an unfinished first activation left stay paused.
+
+        The call does not wait for an activation that still prepares or sends its files. That activation then
+        raises ``ReefError`` before its load.
         """
-        # An activation in progress commits first, so none can resume generation after the release.
-        with self.activation_lock, self.lock:
+        with self.lock:
+            # An activation that still prepares or sends its files must not resume generation after this release.
+            self.release_count += 1
             backend = self.backend
             # As in an activation, the binding is uncertain from here until the pause is confirmed.
             self.recovery_pending = True

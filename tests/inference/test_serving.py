@@ -1272,7 +1272,7 @@ class SignallingLock:
 
 
 @pytest.mark.parametrize("later", ["activate the served artifact", "release"])
-def test_a_later_call_waits_for_the_activation_in_progress_and_decides_what_serves(tmp_path, monkeypatch, later):
+def test_the_later_call_decides_what_serves_while_an_activation_sends_its_files(tmp_path, monkeypatch, later):
     engines = Engines()
     runtime = opened(FullWeightServingRuntime(RunningEngines(engines), Handler(), model_path="toy"))
     first = published_snapshot(saved_full_weights(tmp_path / "w1"), "w1")
@@ -1294,15 +1294,21 @@ def test_a_later_call_waits_for_the_activation_in_progress_and_decides_what_serv
             try:
                 assert sending.wait(5)
                 if later == "release":
-                    last = pool.submit(runtime.release_checkpoint)
+                    # The release pauses the engines at once and does not wait for the files.
+                    pool.submit(runtime.release_checkpoint).result(timeout=5)
+                    assert not newer.done() and engines.events[-1] == "pause"
                 else:
                     last = pool.submit(runtime.activate_checkpoint, first, scenario="math")
-                assert lock.contended.wait(5)
-                assert not last.done()
+                    assert lock.contended.wait(5)
+                    assert not last.done()
             finally:
                 release.set()
-            newer.result(timeout=5)
-            last.result(timeout=5)
+            if later == "release":
+                with pytest.raises(ReefError, match="a release of the checkpoint ended this activation"):
+                    newer.result(timeout=5)
+            else:
+                newer.result(timeout=5)
+                last.result(timeout=5)
         assert runtime.served_artifact("w2", "math") is None
         assert (runtime.served_artifact("w1", "math") is None) is (later == "release")
         assert engines.events[-1] == ("pause" if later == "release" else "resume")
