@@ -1,5 +1,5 @@
 """Slime jobs in a process outside the server:
-``python -m reef.train.slime_backend.driver JOB_DIRECTORY [LOCK_DESCRIPTOR]``.
+``python -m reef.train.slime_backend.driver JOB_DIRECTORY [LOCK_DESCRIPTOR READY_DESCRIPTOR]``.
 
 ``SlimeTrainingComponent`` starts the driver for a job, with the job's
 directory: ``job.json`` (the submitted job) and ``driver.json`` (the
@@ -12,6 +12,11 @@ of the job's objective (``SlimeWorkers``) and trains the job with ``SlimeJobRunn
 which records its checkpoints in the directory, and writes the job's metrics to
 ``driver-result.json``, with the seconds since the driver started (``driver_uptime_s``).
 
+The component starts the process while an idle driver can still hold the GPUs. After its imports, the process writes a
+byte to the pipe ``READY_DESCRIPTOR`` and waits for a line of standard input, its start. Until then it takes no GPU and
+no workers, and reads and writes no file of the job or the save root. Its output goes to the job's log from the start
+on. If the input ends first, the component ended or needs no driver, and the process ends.
+
 The component can send another job ID as a JSON string on one line of standard input. The driver switches to
 that job's directory and log and trains on the same workers. On EOF or SIGTERM it releases its workers and
 placement or detaches from the serving session. The exit status is then 0 after EOF and the signal's number, 15,
@@ -21,9 +26,10 @@ exits with status 1.
 When the release fails or does not run to its end, it logs the error and exits with ``RELEASE_FAILED_EXIT_STATUS``.
 Only a complete release takes that status away, so repeated signals that prevent the release keep it.
 
-``LOCK_DESCRIPTOR`` is the open file with the component's lock of the drivers. The driver holds the lock until it ends,
-also when the component's process ended before. It writes ``UNRELEASED_DRIVER_FILE`` before it takes workers, and
-removes the file after their release. So a component that did not start this driver also knows if it released them.
+``LOCK_DESCRIPTOR`` is the open file on which the component takes the lock of the drivers, before the start at the
+latest. The driver holds the lock until it ends, also when the component's process ended before. It writes
+``UNRELEASED_DRIVER_FILE`` before it takes workers, and removes the file after their release. So a component that did
+not start this driver also knows if it released them.
 """
 
 from __future__ import annotations
@@ -66,14 +72,24 @@ T = TypeVar("T")
 
 
 def main(argv: Sequence[str] | None = None) -> None:
-    started_at = time.monotonic()
     arguments = sys.argv[1:] if argv is None else list(argv)
-    if len(arguments) not in (1, 2):
-        raise SystemExit("usage: python -m reef.train.slime_backend.driver JOB_DIRECTORY [LOCK_DESCRIPTOR]")
-    if len(arguments) == 2:
-        # A process that this one starts can outlive it, and must not keep the lock.
-        os.set_inheritable(int(arguments[1]), False)
+    if len(arguments) not in (1, 3):
+        raise SystemExit(
+            "usage: python -m reef.train.slime_backend.driver JOB_DIRECTORY [LOCK_DESCRIPTOR READY_DESCRIPTOR]"
+        )
     directory = Path(arguments[0])
+    if len(arguments) == 3:
+        lock_file, ready = int(arguments[1]), int(arguments[2])
+        # A process that this one starts can outlive it, and must not keep the lock.
+        os.set_inheritable(lock_file, False)
+        # The component reads the output of the imports once the process is ready.
+        sys.stdout.flush()
+        os.write(ready, b"\n")
+        os.close(ready)
+        if not sys.stdin.readline():
+            return
+        enter_job_directory(directory)
+    started_at = time.monotonic()
     job = read_job(directory)
     settings_value = read_json(directory / DRIVER_FILE)
     if settings_value is None:

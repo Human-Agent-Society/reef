@@ -37,8 +37,10 @@ SETTINGS = SlimeSettings(
 #: workers, ``skipping`` saves no checkpoint, ``failing`` stops the job after its training started, and the workers'
 #: release hangs with ``stuck`` and raises with ``failing-close``. With ``leaving-child`` the job starts a process that
 #: outlives the driver, and adds the event ``child <process ID>``. While ``held-start`` exists, the driver writes the
-#: file ``starting`` and does not start its workers. While ``hanging`` exists, the job trains and does not end. While
-#: ``held-close`` exists, the workers' release waits after the event ``closing``.
+#: file ``starting`` after the component started it, and does not start its workers. While ``hanging`` exists, the job
+#: trains and does not end. While ``held-close`` exists, the workers' release waits after the event ``closing``. Two
+#: files change the process before it is ready: ``failing-import`` ends it, and while ``held-import`` exists, it writes
+#: the file ``importing`` and waits. It writes the file ``ended`` when ``driver.main`` ends.
 REUSABLE_DRIVER = """
 import os, signal, subprocess, sys, time, types
 from pathlib import Path
@@ -123,10 +125,38 @@ runner = types.ModuleType("reef.train.slime_backend.runner")
 runner.SlimeWorkers = SlimeWorkers
 sys.modules[runner.__name__] = runner
 from reef.train.slime_backend import driver
-while Path("held-start").exists():
-    Path("starting").touch()
+
+read_job = driver.read_job
+
+def held_read_job(directory):
+    while Path("held-start").exists():
+        Path("starting").touch()
+        time.sleep(0.01)
+    return read_job(directory)
+
+driver.read_job = held_read_job
+if Path("failing-import").exists():
+    raise ImportError("a library is missing")
+while Path("held-import").exists():
+    Path("importing").touch()
     time.sleep(0.01)
-driver.main()
+print("the imports ended")
+try:
+    driver.main()
+finally:
+    Path("ended").touch()
+"""
+#: The start of a driver's script that does not call ``driver.main``. As that call, it reports the ready process, waits
+#: for its start and then writes its output to the job's log.
+STANDBY = """
+import os, sys
+os.write(int(sys.argv[3]), b"\\n")
+os.close(int(sys.argv[3]))
+if not sys.stdin.readline():
+    sys.exit()
+with open("driver.log", "ab") as log:
+    os.dup2(log.fileno(), 1)
+    os.dup2(log.fileno(), 2)
 """
 
 
@@ -176,14 +206,16 @@ disposal.main()
 
 
 class ScriptedComponent(SlimeTrainingComponent):
-    """The component with a driver that runs ``script`` on the job's directory. The script ``disposal`` disposes the
-    serving session, with the arguments of the real command. With None, the real command runs."""
+    """The component with a driver that runs ``script`` on the job's directory, after ``STANDBY`` unless the script
+    calls ``driver.main``. The script ``disposal`` disposes the serving session, with the arguments of the real
+    command. With None, the real command runs."""
 
     script = REUSABLE_DRIVER
     disposal: str | None = SERVING_DISPOSAL
 
     def driver_command(self, directory: Path) -> list[str]:
-        return [sys.executable, "-c", self.script, str(directory)]
+        start = "" if "driver.main()" in self.script else STANDBY
+        return [sys.executable, "-c", start + self.script, str(directory)]
 
     def dispose_command(self, lease: str) -> list[str]:
         command = super().dispose_command(lease)
