@@ -2608,3 +2608,57 @@ def test_a_closed_remote_control_keeps_no_exit_hook_for_its_pool(monkeypatch):
     control.close()
     # The process can turn over many temporary controls: a closed one leaves nothing behind until the exit.
     assert registered == unregistered == [pool.close]
+
+
+def test_check_health_calls_health_once_when_request_pinning_enabled(monkeypatch):
+    from reef.core.http import remote
+    from reef.inference.remote import service as service_module
+
+    service = service_module.RemoteInferenceService(
+        remote_settings("http://127.0.0.1:9"),
+        engine="vllm",
+        engine_config={},
+        num_gpus=1,
+        control_token=CONTROL_TOKEN,
+        request_pinning=True,
+    )
+    service.started = True
+    service.instance = "inst-1"
+    calls: list[tuple[str, str]] = []
+
+    def fake_call(method, route, **kwargs):
+        calls.append((method, route))
+        return {
+            "instance": "inst-1",
+            "engines": True,
+            "request_pinning": True,
+            "binding_uncertain": False,
+        }
+
+    monkeypatch.setattr(service.control, "call", fake_call)
+    service.check_health()
+    assert calls == [remote.HEALTH]
+
+
+def test_streaming_weight_upload_stages_no_tar_and_cleans_producer(component, tmp_path):
+    from reef.inference.remote.service import TarUploadStream
+
+    url, events, work_dir, _ = component
+    service = started_service(url)
+    backend = service.backend(InferenceConnection(None))
+    weights = tmp_path / "weights"
+    weights.mkdir()
+    (weights / "config.json").write_text('{"ok": true}')
+    (weights / "model.bin").write_bytes(b"weights" * 1024)
+
+    backend.load_weight_files(WeightFiles(weights, "full"), adapter_name=None, runtime_load_id=None)
+    assert list(work_dir.glob("*.tar")) == []
+    loaded_events = [event for event in events if isinstance(event, tuple) and event[0] == "load"]
+    assert len(loaded_events) == 1
+
+    stream = TarUploadStream(weights)
+    chunks = stream.iter_chunks()
+    first = next(chunks)
+    assert first
+    stream.close()
+    assert stream.producer is None

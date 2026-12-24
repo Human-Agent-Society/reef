@@ -8,6 +8,7 @@ deltas and records the completed sample once the stream finishes.
 
 from __future__ import annotations
 
+import asyncio
 import threading
 from collections.abc import AsyncIterator, Mapping, Sequence
 from dataclasses import dataclass
@@ -41,6 +42,8 @@ from reef.inference.http import HttpInferenceHandler, UpstreamRequestHeaders
 from reef.inference.types import EngineAnswerError, InferenceArtifact, InferenceStream
 
 VLLM_GENERATE_PATH = "/inference/v1/generate"
+#: Maximum token window kept after the last non-whitespace anchor in ``IncrementalTokenDecoder``.
+MAX_DECODE_WINDOW_TOKENS = 64
 
 
 def require_full_distribution_sampling(sampling: Mapping[str, Any]) -> None:
@@ -227,14 +230,18 @@ class IncrementalTokenDecoder:
 
     Values: ``tokenizer`` supplies ``decode(ids, skip_special_tokens=True)``. ``lock`` serializes calls to
     ``tokenizer.decode``. ``token_ids`` holds every token ID passed to ``push`` so far. ``prefix_offset`` is an
-    index into ``token_ids`` with ``0 <= prefix_offset <= len(token_ids)``; ``prefix_text`` is the already-emitted
-    decoded text of ``token_ids[prefix_offset:]`` up to the last complete character boundary.
+    index into ``token_ids`` with ``0 <= prefix_offset <= len(token_ids)``. ``anchor_id`` is None or the latest
+    non-whitespace anchor token ID; when set, ``anchor_text`` is its decoded text and ``tail_offset`` is the index
+    in ``token_ids`` where the bounded trailing window begins (``prefix_offset < tail_offset <= len(token_ids)``).
+    ``prefix_text`` is the already-emitted decoded text of the active decode window up to the last complete
+    character boundary.
 
     ``push`` appends ``new_ids`` and returns the newly completed text suffix, or ``""`` when ``new_ids`` is empty,
     when the decoded window ends with the UTF-8 replacement character ``\\ufffd``, or when the decoded window does
-    not start with ``prefix_text``. It advances ``prefix_offset`` to the newest token only when that token decodes
-    on its own to non-whitespace text without ``\\ufffd``, keeping a stable anchor for SentencePiece-style leading
-    spaces and skipped special tokens.
+    not start with ``prefix_text``. It advances the anchor to the newest token when that token decodes on its own
+    to non-whitespace text without ``\\ufffd``, keeping SentencePiece-style leading spaces intact. When the trailing
+    window exceeds ``MAX_DECODE_WINDOW_TOKENS``, it trims the window to ``MAX_DECODE_WINDOW_TOKENS // 2`` tokens
+    only when the trimmed suffix decodes without ``\\ufffd`` and matches the tail of the current window.
     Purpose: ``VLLMInferenceHandler`` creates one for each stream to feed decoded deltas to
     ``ReasoningStreamSplitter``.
     """
@@ -244,6 +251,9 @@ class IncrementalTokenDecoder:
         self.lock = lock
         self.token_ids: list[int] = []
         self.prefix_offset = 0
+        self.tail_offset = 0
+        self.anchor_id: int | None = None
+        self.anchor_text = ""
         self.prefix_text = ""
 
     def push(self, new_ids: Sequence[int]) -> str:
@@ -252,20 +262,45 @@ class IncrementalTokenDecoder:
             return ""
         self.token_ids.extend(new_ids)
         with self.lock:
-            window = self.tokenizer.decode(self.token_ids[self.prefix_offset :], skip_special_tokens=True)
+            if self.anchor_id is None:
+                decode_ids = self.token_ids[self.prefix_offset :]
+            else:
+                decode_ids = [self.anchor_id, *self.token_ids[self.tail_offset :]]
+            window = self.tokenizer.decode(decode_ids, skip_special_tokens=True)
             if window.endswith("\ufffd") or not window.startswith(self.prefix_text):
                 return ""
             delta = window[len(self.prefix_text) :]
             last_index = len(self.token_ids) - 1
-            if last_index > self.prefix_offset:
+            if self.anchor_id is None or last_index > self.prefix_offset:
                 anchor = self.tokenizer.decode(self.token_ids[last_index:], skip_special_tokens=True)
                 if anchor.strip() and "\ufffd" not in anchor:
                     self.prefix_offset = last_index
+                    self.tail_offset = last_index + 1
+                    self.anchor_id = self.token_ids[last_index]
+                    self.anchor_text = anchor
                     self.prefix_text = anchor
+                    return delta
+            self.prefix_text = window
+            if len(self.token_ids) - self.tail_offset > MAX_DECODE_WINDOW_TOKENS:
+                new_tail = len(self.token_ids) - (MAX_DECODE_WINDOW_TOKENS // 2)
+                if self.anchor_id is None:
+                    candidate = self.tokenizer.decode(self.token_ids[new_tail:], skip_special_tokens=True)
+                    if candidate and "\ufffd" not in candidate and window.endswith(candidate):
+                        self.prefix_offset = new_tail
+                        self.tail_offset = new_tail
+                        self.prefix_text = candidate
                 else:
-                    self.prefix_text = window
-            else:
-                self.prefix_text = window
+                    candidate = self.tokenizer.decode(
+                        [self.anchor_id, *self.token_ids[new_tail:]], skip_special_tokens=True
+                    )
+                    tail_text = candidate[len(self.anchor_text) :]
+                    if (
+                        "\ufffd" not in candidate
+                        and candidate.startswith(self.anchor_text)
+                        and window.endswith(tail_text)
+                    ):
+                        self.tail_offset = new_tail
+                        self.prefix_text = candidate
         return delta
 
 
@@ -423,7 +458,7 @@ class VLLMInferenceHandler(TokenNativeChatHandler):
         self, artifact: InferenceArtifact, path: str, payload: dict[str, Any]
     ) -> InferenceStream:
         self._validate_stream_path(path)
-        call = self._chat_call(path, payload)
+        call = await asyncio.to_thread(self._chat_call, path, payload)
         native_payload = self.client.payload(call.request, call.prompt_ids, call.sampling_params, stream=True)
         upstream = await HttpInferenceHandler.inference_stream(
             self, artifact, self.client.generate_path, native_payload
@@ -460,29 +495,40 @@ class VLLMInferenceHandler(TokenNativeChatHandler):
         """Forward vLLM's incremental token events as client frames, then record the exact sample."""
         capture = VLLMStreamCapture()
         decoder = IncrementalTokenDecoder(self._require_tokenizer(), self.tokenizer_lock)
-        reasoning = ReasoningStreamSplitter(
-            enabled=self.SPLIT_REASONING, force_reasoning=self.reasoning_is_pre_opened(call.prompt_ids)
-        )
+        pre_opened = await asyncio.to_thread(self.reasoning_is_pre_opened, call.prompt_ids)
+        reasoning = ReasoningStreamSplitter(enabled=self.SPLIT_REASONING, force_reasoning=pre_opened)
         wants_logprobs = not call.anthropic and call.request.get("logprobs") is True
         path = ANTHROPIC_MESSAGES_PATH if call.anthropic else CHAT_COMPLETIONS_PATH
+
+        def decode_step(new_ids: list[int], new_logprobs: list[float]) -> tuple[str, list[dict[str, Any]] | None]:
+            delta = decoder.push(new_ids)
+            decoded_logprobs = self._openai_logprobs(new_ids, new_logprobs) if wants_logprobs and new_ids else None
+            return delta, decoded_logprobs
+
+        def assemble_response() -> dict[str, Any]:
+            captured = self.client.parse(capture.response())
+            return self._response_from_capture(call, captured, call.tool_parser)
+
         try:
             for frame in relay.writer.start():
                 yield frame
             async for native_event in sse_json_events(upstream.chunks):
                 new_ids, new_logprobs = capture.accept(native_event)
-                delta = decoder.push(new_ids)
+                if new_ids:
+                    delta, decoded_logprobs = await asyncio.to_thread(decode_step, new_ids, new_logprobs)
+                else:
+                    delta, decoded_logprobs = "", None
                 for kind, value in reasoning.feed(delta):
                     for frame in relay.piece(kind, value):
                         yield frame
-                if wants_logprobs and new_ids:
-                    for frame in relay.writer.logprobs(self._openai_logprobs(new_ids, new_logprobs)):
+                if decoded_logprobs is not None:
+                    for frame in relay.writer.logprobs(decoded_logprobs):
                         yield frame
             for kind, value in reasoning.finish():
                 for frame in relay.piece(kind, value):
                     yield frame
 
-            captured = self.client.parse(capture.response())
-            response = self._response_from_capture(call, captured, call.tool_parser)
+            response = await asyncio.to_thread(assemble_response)
             provider_response, frames = self._finish_frames(call, relay, response, chat_id, message_id, created)
             stream.record_response = provider_response
             for frame in frames:
