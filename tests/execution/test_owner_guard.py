@@ -66,7 +66,10 @@ def test_a_closed_owner_pipe_kills_a_command_that_ignores_sigterm_after_the_grac
 
 def test_a_timeout_retires_the_group_while_the_owner_is_present(tmp_path: Path) -> None:
     pid_file = tmp_path / "pid"
-    guard, owner = start_guard("--timeout-seconds", "0.3", "--", sys.executable, "-c", STUBBORN, str(pid_file))
+    # A shell writes its process ID long before the timeout. Python can take longer to start on a loaded machine.
+    guard, owner = start_guard(
+        "--timeout-seconds", "0.5", "--", "/bin/sh", "-c", 'echo $$ > "$0"; exec sleep 60', str(pid_file)
+    )
     command = written_pid(pid_file)
     try:
         assert guard.wait(timeout=10) == -signal.SIGKILL

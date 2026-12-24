@@ -199,20 +199,38 @@ def test_service_application_healthz_reflects_worker_health(tmp_path) -> None:
     asyncio.run(run())
 
 
-def test_queue_worker_clears_finished_threads_and_signals_slot_freed(tmp_path) -> None:
-    worker = _make_worker(tmp_path, slots=1)
-    worker.queue.append(NewWork("evaluations", "item-1", "scenario-1", "rollout", {"task": "t1"}))
-    worker.release_item.set()
-    assert worker.run_once() is True
-    wait_deadline = time.monotonic() + 2.0
-    while worker.finished_items != ["item-1"] and time.monotonic() < wait_deadline:
-        time.sleep(0.01)
-    assert worker.slot_freed.wait(timeout=2.0)
-    assert worker.item_threads == []
+def start_with_both_slots_busy(tmp_path, *, items: int) -> _NoopQueueWorker:
+    """A running worker whose two slots are busy, and that looks at the queue by itself only every minute."""
+    worker = _make_worker(tmp_path, slots=2)
+    worker.poll_seconds = 60.0
+    for number in range(items):
+        worker.queue.append(NewWork("evaluations", f"item-{number}", "scenario-1", "rollout", {}))
+    worker.start()
+    wait_until(lambda: len(worker.queue.items("evaluations", states=("running",))) == 2)
+    return worker
 
-    worker.slot_freed.clear()
-    worker.begin_stop()
-    assert worker.slot_freed.is_set()
+
+def test_a_worker_takes_the_next_item_as_soon_as_a_slot_is_free(tmp_path) -> None:
+    worker = start_with_both_slots_busy(tmp_path, items=3)
+    try:
+        worker.release_item.set()
+        wait_until(lambda: len(worker.finished_items) == 3, timeout_seconds=10.0)
+    finally:
+        worker.release_item.set()
+        worker.stop()
+
+
+def test_a_stop_ends_the_polls_of_a_worker_whose_slots_are_busy(tmp_path) -> None:
+    worker = start_with_both_slots_busy(tmp_path, items=2)
+    polls = worker.thread
+    try:
+        worker.begin_stop()
+        polls.join(timeout=4.0)
+        assert not polls.is_alive()
+        assert worker.finished_items == []
+    finally:
+        worker.release_item.set()
+        worker.stop()
 
 
 class PlainWorker(ServiceWorker):
