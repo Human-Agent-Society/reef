@@ -392,11 +392,11 @@ def test_a_cancelled_variant_leaves_its_parent_its_slot(tmp_path: Path) -> None:
 
     async def cancelled() -> None:
         generation = asyncio.ensure_future(blocked.generate(REQUEST))
-        await asyncio.to_thread(designer.started.wait, 10)
+        assert await asyncio.to_thread(designer.started.wait, 10)
         generation.cancel()
         with pytest.raises(asyncio.CancelledError):
             await generation
-        await asyncio.to_thread(designer.stopped.wait, 10)
+        assert await asyncio.to_thread(designer.stopped.wait, 10), "the run went on after its cancellation"
 
     asyncio.run(cancelled())
     assert designer.varied == [NAMES[0]], "the cancelled run was the parent's variant"
