@@ -939,6 +939,10 @@ def test_a_recipe_that_keeps_the_harness_waits_for_a_submission_alone(tmp_path: 
         # The new instance would not know the job: its submission is not in the log yet.
         status, text = await mount_harness(client, dispatcher)
         assert status == 409 and "submitting" in text
+        config = {"samples_config": {"harness": {"max_artifact_lag": 3}}}
+        refused = await client.post("/reef/scenarios/s/update", headers=AUTH, json=config)
+        assert refused.status == 409 and "submitting" in await refused.text()
+        assert dispatcher.storage.read_settings("s").samples_config == {}
         held.submitting.set()
         async with asyncio.timeout(20):
             while not job_state(registry.require("s"), "harness").jobs:
@@ -1031,6 +1035,26 @@ def test_a_refused_recipe_leaves_the_trainers_of_the_scenario_at_work(tmp_path: 
             assert mounting[0] in woken
         await settled(dispatcher, 1)
         assert len(deployment.harness.jobs) == 1
+
+    deployment.run(check)
+
+
+@pytest.mark.integration
+def test_the_trainers_go_on_when_the_old_settings_cannot_be_stored_again(tmp_path: Path, monkeypatch) -> None:
+    deployment = Deployment(tmp_path)
+
+    async def check(client: TestClient, dispatcher: Dispatcher) -> None:
+        current = dispatcher.lifecycle.registry.get_or_create("s")
+
+        def fail(*args: object) -> None:
+            raise OSError("the storage is away")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(dispatcher.storage, "write_settings", fail)
+            assert (await mount_weights(client, dispatcher))[0] == 500
+        assert dispatcher.lifecycle.registry.require("s") is current
+        await train(client, **HARNESS_REQUEST)
+        await settled(dispatcher, 1)
 
     deployment.run(check)
 

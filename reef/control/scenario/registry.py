@@ -521,7 +521,8 @@ class ScenarioRegistry:
         The new instance recovers as a restart does: each trainer reads the records after its committed progress
         again. ``config`` replaces the stored mapping as a whole; an empty mapping goes back to the deployment's
         config. Raise ``ValueError`` when ``config`` names a component that has no trainer, or when a stage refuses
-        its config; then the stored setting and the loaded instance stay as they were.
+        its config; then the stored setting and the loaded instance stay as they were. Raise
+        ``TrainingJobRunningError`` while a job is being submitted.
 
         A scenario whose stored config no longer loads, such as one that sets a removed key, loads with ``config``
         in its place, so this call repairs it.
@@ -541,16 +542,10 @@ class ScenarioRegistry:
                 )
             if changed.samples_config == current.samples_config:
                 return current
-            self.storage.write_settings(scenario, changed)
             try:
-                return self.reload(scenario)
-            except BaseException as exc:
-                # Keep the previous instance if reload failed before publishing; otherwise unload the new one so
-                # storage and the registry stay consistent.
-                self.rollback_settings(scenario, settings, previous=current)
-                if isinstance(exc, RecipeConfigError):
-                    raise ValueError(f"scenario {scenario!r} refused samples_config: {exc}") from exc
-                raise
+                return self.load_changed(scenario, settings, changed, current)
+            except RecipeConfigError as exc:
+                raise ValueError(f"scenario {scenario!r} refused samples_config: {exc}") from exc
 
     def replace_refused_samples_config(
         self, scenario: str, settings: ScenarioSettings, changed: ScenarioSettings
@@ -637,20 +632,33 @@ class ScenarioRegistry:
         # Python finds recipes equal that differ in 1 and true, so the digests decide too.
         if changed == settings and current is not None and recipe_sha256(changed.recipe) == current.recipe_sha256:
             return current
+        try:
+            return self.load_changed(scenario, settings, changed, current)
+        except (PluginConfigError, RecipeConfigError, NotImplementedError) as exc:
+            # NotImplementedError: the recipe's stages do not implement its training_mode.
+            raise ValueError(f"scenario {scenario!r} refused the recipe: {exc}") from exc
+
+    def load_changed(
+        self, scenario: str, settings: ScenarioSettings, changed: ScenarioSettings, current: Scenario | None
+    ) -> Scenario:
+        """Store ``changed`` in place of ``settings``, and load the scenario with it in place of ``current``, the loaded
+        instance or None. The trainers of ``current`` stop first (``stop_trainers``).
+
+        After any failure, ``settings`` are stored again, and ``current`` stays and trains as before. The caller holds
+        the scenario's lock."""
         stopped = self.stop_trainers(scenario, changed, current)
         try:
             self.storage.write_settings(scenario, changed)
             if current is None:
                 return self._resolve(scenario, None, True)
             return self.reload(scenario)
-        except BaseException as exc:
-            # Keep the previous instance if reload failed before publishing; otherwise unload the new one so
-            # storage and the registry stay consistent.
-            self.rollback_settings(scenario, settings, previous=current)
-            self.resume_trainers(current, stopped)
-            if isinstance(exc, PluginConfigError | RecipeConfigError | NotImplementedError):
-                # NotImplementedError: the recipe's stages do not implement its training_mode.
-                raise ValueError(f"scenario {scenario!r} refused the recipe: {exc}") from exc
+        except BaseException:
+            try:
+                # Keep the previous instance if reload failed before publishing; otherwise unload the new one so
+                # storage and the registry stay consistent.
+                self.rollback_settings(scenario, settings, previous=current)
+            finally:
+                self.resume_trainers(current, stopped)
             raise
 
     def stop_trainers(self, scenario: str, changed: ScenarioSettings, current: Scenario | None) -> tuple[Trainer, ...]:
@@ -659,13 +667,10 @@ class ScenarioRegistry:
 
         Raise ``TrainingJobRunningError`` when one of them is submitting a job, or has a running job of a component that
         the scenario does not train with ``changed``. The same holds when the log of a scenario that is not loaded names
-        such a running job. Every trainer then takes jobs as before. Raise ``ValueError`` when the recipe of ``changed``
-        is refused.
+        such a running job. Every trainer then takes jobs as before. Raise ``PluginConfigError`` or
+        ``RecipeConfigError`` when the recipe of ``changed`` is refused.
         """
-        try:
-            trained = self.factory.trained_components(scenario, changed)
-        except (PluginConfigError, RecipeConfigError) as exc:
-            raise ValueError(f"scenario {scenario!r} refused the recipe: {exc}") from exc
+        trained = self.factory.trained_components(scenario, changed)
         stopped: list[Trainer] = []
         busy: set[str] = set()
         if current is None:
