@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from tests.support import component_trainers
-from tests.support.component_trainers import HARNESS, HELD, WEIGHTS, seeded_start
+from tests.support.component_trainers import HARNESS, WEIGHTS, seeded_start
 from tests.support.fixed_recipe import FixedRecipe
 from tests.support.harness_jobs import TEST_METHOD
 from tests.support.recipe_stages import job_sized_stages
@@ -27,7 +27,6 @@ from reef.control.recipe.composite import CompositeRecipe
 from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.control.recipe.stages import PipelineSettings, PipelineSpec
 from reef.control.scenario.scenario import Scenario
-from reef.evaluation.activation import activation_reference
 from reef.evaluation.harness.settings import EvaluationSettings
 from reef.execution.jobs import SupportsReceipt
 from reef.protocol.records import AgentRecord, RequestType
@@ -129,15 +128,13 @@ def two_trainer_recipe(
 ) -> CompositeRecipe:
     """A composite recipe of a scenario that serves weights and a harness tree, each evolved by its own trainer:
     ``weights`` (a ``WeightsRecipe`` by default) on the deployment's training component, and ``harness`` (a
-    ``harness_recipe()`` by default) on its harness component.  The activation rule does not activate a checkpoint that changes the ``HELD`` part.
-    """
+    ``harness_recipe()`` by default) on its harness component."""
     if weights is None:
         weights = WeightsRecipe(training_mode=training_mode)
     if harness is None:
         harness = harness_recipe(training_mode=training_mode)
     return CompositeRecipe(
         components={WEIGHTS: weights, HARNESS: harness},
-        activation=activation_reference({"module": "always", "config": {"review_kinds": [HELD]}}),
         training_mode=training_mode,
     )
 

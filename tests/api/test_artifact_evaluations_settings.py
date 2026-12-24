@@ -398,6 +398,12 @@ def test_a_scenario_activation_overrides_the_default_rule_and_applies_again_afte
             settings = await settings_of(client)
             assert settings["activation"] == rule and settings["effective_activation"] == rule
             assert isinstance(dispatcher.lifecycle.registry.get_loaded("s").activation_rule, NeverActivate)
+            # A client that still sends the setting of an earlier Reef gets a refusal, and the rule stays.
+            body = {"activation": {"module": "always", "config": {"review_kinds": ["skill"]}}}
+            response = await client.post("/reef/scenarios/s/update", headers=AUTH, json=body)
+            assert response.status == 400
+            assert "takes no config, got review_kinds" in await response.text()
+            assert (await settings_of(client))["activation"] == rule
 
     asyncio.run(run())
     dispatcher.close()

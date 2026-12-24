@@ -533,8 +533,8 @@ class TrainingComponent(ABC):
         raise InternalError(f"the {self.facts.name} training component checks no artifact on a service")
 
     def changed_parts(self, start: str, checkpoint: SavedCheckpoint) -> frozenset[str]:
-        """The parts of the scenario component that ``checkpoint`` changed from ``start``, which the scenario's
-        activation rule reads (``TrainingCommit.changed_kinds``). The default is none."""
+        """The parts of the scenario component that ``checkpoint`` changed from ``start``, which the
+        training service records with the checkpoint for the job listing. The default is none."""
         return frozenset()
 
     @abstractmethod

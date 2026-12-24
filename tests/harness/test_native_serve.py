@@ -536,8 +536,8 @@ def test_a_trial_that_fails_validation_or_load_is_refused_and_the_served_tree_st
     assert "native/tools/shout.md: not a path of the native harness tree" in json.loads(results[0]["content"])["error"]
     assert "binds no run(args, workdir) at its top level" in json.loads(results[1]["content"])["error"]
     assert "boom.py failed to import: RuntimeError: boom" in json.loads(results[2]["content"])["error"]
-    # A native loop is reviewed code: a trial never mounts one.
-    assert results[3]["error"]["code"] == "TOOL_FAILED" and "is reviewed code" in results[3]["content"]
+    # A trial never mounts a native loop, which would run in this process.
+    assert results[3]["error"]["code"] == "TOOL_FAILED" and "is a native loop" in results[3]["content"]
     assert (
         results[4]["error"]["code"] == "TOOL_FAILED" and "patch must change at least one path" in results[4]["content"]
     )

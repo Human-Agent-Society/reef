@@ -35,6 +35,7 @@ from reef.control.scenario.live_objects import LiveObjects, ServedEndpoint, chec
 from reef.core.snapshot import RootSource
 from reef.core.training_jobs import SavedCheckpoint
 from reef.deploy.server.startup_recipes import with_harness_components
+from reef.evaluation.activation import NeverActivate
 from reef.execution.workers import ServiceSet
 from reef.harness.adapters import get_adapter
 from reef.harness.sync import HarnessFiles
@@ -444,9 +445,7 @@ def test_the_check_of_a_component_judges_each_tree_of_a_commit_once_and_no_carri
         return Artifact.local(directory)
 
     with closing(serve(tmp_path / "service", live=live)) as dispatcher:
-        # A commit that changes the "held" kind waits for a person to activate it.
-        rule = {"module": "always", "config": {"review_kinds": ["held"]}}
-        scenario, _ = dispatcher.lifecycle.create_scenario("agent", activation=rule)
+        scenario, _ = dispatcher.lifecycle.create_scenario("agent")
         current = scenario.repository.require_current_artifact
 
         def commit(artifact: Artifact, **fields: Any) -> None:
@@ -466,7 +465,9 @@ def test_the_check_of_a_component_judges_each_tree_of_a_commit_once_and_no_carri
         assert scenario.repository.materialize(current()).component("harness").artifact_id == first
         assert checks.count == 0
         head = current()
-        commit(tree("third", "three"), changed_kinds=frozenset({"held"}))
+        # A held commit waits for a person to activate it.
+        scenario.set_activation_rule(NeverActivate())
+        commit(tree("third", "three"))
         assert current() == head
         assert checks.count == 1
         held = scenario.repository.materialize(scenario.store.history()[-1].snapshot).component("harness").artifact_id
