@@ -18,7 +18,7 @@ from reef_client.serve import has_tools
 
 from reef.core.evaluation.calls import Caller, EvaluationCall
 from reef.core.trajectory.atif import TrajectoryBuilder
-from reef.core.trajectory.index import RecordLink, RequestValues, TrajectoryIndex
+from reef.core.trajectory.index import RecordLink, RequestValues, TrajectoryIndex, declared_parent
 from reef.core.work.evaluation import EVALUATION_ROLLOUT_KIND_CONTRACT, EvaluationRollout, rollout_of
 from reef.core.work.queue import WorkItem
 from reef.protocol.records import AgentRecord, RequestType
@@ -178,6 +178,12 @@ def calls_at(calls: Sequence[EvaluationCall], positions: Sequence[int]) -> Itera
             yield calls[position]
 
 
+def title_positions(calls: Sequence[EvaluationCall], positions: Sequence[int]) -> set[int]:
+    """The positions of ``positions`` whose call in ``calls`` is a title call (``is_title_generation_call``)."""
+    read = zip(positions, calls_at(calls, positions), strict=True)
+    return {position for position, call in read if is_title_generation_call(call)}
+
+
 def stored_call_links(calls: StoredCalls) -> dict[str, RecordLink]:
     """The link of each call of ``calls`` with HTTP status 200 and a message list, by item ID, as ``calls.data`` made
     it when it stored the call; empty when the store keeps no links. It reads no body.
@@ -207,7 +213,10 @@ def conversation_positions(
     last branch. The first remaining call of each earlier branch still has its full request history.
 
     The links that the data store keeps give the conversations without a body (``stored_call_links``). Calls without
-    stored links are linked from their bodies, one body at a time."""
+    stored links are linked from their bodies, one body at a time. Both follow the parent that a call declares
+    (``declared_parent``). Stored calls that all failed need neither."""
+    if isinstance(calls, StoredCalls) and all(evaluation_call_summary(item).status != 200 for item in calls.items):
+        return {}
     links = stored_call_links(calls) if isinstance(calls, StoredCalls) else {}
     indexes: dict[int, TrajectoryIndex] = {}
     # The position of each HTTP 200 call of an attempt, by its ID in the attempt's index.
@@ -230,7 +239,9 @@ def conversation_positions(
             if call.summary.status != 200:
                 continue
             record = call_record(scenario, evaluation_id, call)
-            indexes.setdefault(call.summary.attempt, TrajectoryIndex()).add(record, request_values)
+            indexes.setdefault(call.summary.attempt, TrajectoryIndex()).add(
+                record, request_values, named_parent=declared_parent(record.payload)
+            )
             positions.setdefault(call.summary.attempt, {})[record.agent_record_id] = position
     conversations: dict[int, list[list[int]]] = {}
     for attempt in sorted(positions):
@@ -261,8 +272,8 @@ def iter_attempt_trajectories(
     """Yield the trajectories described by ``attempt_trajectories``, assembling one conversation at a time.
 
     ``chosen`` is ``(attempt, conversation)``, both non-negative: yield only the trajectory with these numbers, or
-    none when there is no such conversation. It then reads the calls of that conversation, and the bodies of the
-    single-call conversations of the attempt only when the conversation is one of them."""
+    none when there is no such conversation. It then reads the calls of that conversation, and the bodies of the other
+    single-call conversations of the attempt only when the conversation is a title call."""
     rollout = rollout_of(item)
     result = EVALUATION_ROLLOUT_KIND_CONTRACT.result_of(item) if item.state == "finished" else None
     score = None if result is None else result.score.value
@@ -272,16 +283,12 @@ def iter_attempt_trajectories(
         numbers = range(len(groups)) if chosen is None else range(len(groups))[chosen[1] : chosen[1] + 1]
         # Only a conversation of one call can be a title call. A conversation of several calls is a primary one.
         single = [positions[0] for positions in groups if len(positions) == 1]
-        needs_titles = any(len(groups[number]) == 1 for number in numbers)
-        titles = (
-            {
-                position
-                for position, call in zip(single, calls_at(calls, single), strict=True)
-                if is_title_generation_call(call)
-            }
-            if needs_titles
-            else set()
+        titles = title_positions(
+            calls, [positions[0] for positions in groups[numbers.start : numbers.stop] if len(positions) == 1]
         )
+        if chosen is not None and titles:
+            # Whether the attempt has a primary conversation decides if a title call is scored.
+            titles = title_positions(calls, single)
         attempt_has_primary = len(titles) < len(groups)
         members = calls_at(calls, [position for number in numbers for position in groups[number]])
         for conversation in numbers:

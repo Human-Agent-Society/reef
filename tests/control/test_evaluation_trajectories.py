@@ -21,6 +21,7 @@ from reef.core.evaluation.policy import PolicyModel
 from reef.core.trajectory.atif import CONVERSATION_FIELDS
 from reef.core.work.evaluation import EVALUATION_ROLLOUT_KIND, EVALUATIONS_QUEUE, EvaluationRollout
 from reef.core.work.queue import WorkItem
+from reef.storage.data.item_kinds import evaluation_call_id
 from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.scenario.record_items import evaluation_call_item
 from reef.storage.sql.data.store import SQLiteDataStore
@@ -231,6 +232,13 @@ def test_stored_calls_are_read_in_batches_and_stitched_like_calls_in_memory() ->
     assert [len(trajectory["steps"]) for trajectory in read] == [40, 40]
 
 
+def store_calls(calls: list[EvaluationCall]) -> StoredCalls:
+    """``calls`` in a new store, which links each call when it keeps it, as a rollout writes them."""
+    store = CountedReads(None, LocalTaskFileStore())
+    items = (store.create("o", [evaluation_call_item("s", "a1", "e1", call)])[0] for call in calls)
+    return StoredCalls(store, "o", tuple(items))
+
+
 @pytest.mark.unit
 def test_stored_links_give_the_conversations_of_the_bodies_and_one_conversation_reads_only_its_calls() -> None:
     rollout = EvaluationRollout("s", "e1", "a1", "weights", 2, "add", 0, PolicyModel("m"), {}, "docker", {})
@@ -254,11 +262,8 @@ def test_stored_links_give_the_conversations_of_the_bodies_and_one_conversation_
         chat_call(2, 5, right, "other"),
         chat_call(2, 6, left_again, "done"),
     ]
-    store = CountedReads(None, LocalTaskFileStore())
-    # The store links each call when it keeps it, as a rollout writes them.
-    stored = StoredCalls(
-        store, "o", tuple(store.create("o", [evaluation_call_item("s", "a1", "e1", call)])[0] for call in calls)
-    )
+    stored = store_calls(calls)
+    store = stored.data
     assert conversation_positions("s", "e1", stored) == conversation_positions("s", "e1", calls)
     assert conversation_positions("s", "e1", stored) == {1: [[0]], 2: [[1], [6], [2, 5, 7]]}
 
@@ -268,10 +273,33 @@ def test_stored_links_give_the_conversations_of_the_bodies_and_one_conversation_
         chosen = (evaluation["attempt"], evaluation["conversation"])
         store.reads = 0
         assert list(iter_attempt_trajectories("s", "e1", item, stored, chosen=chosen)) == [document]
-        # A conversation of one call can be a title call, so its read also reads the attempt's single calls.
-        assert store.reads == (2 if len(document["extra"]["reef"]["records"]) == 1 else 1)
+        # A conversation of one call can be a title call: its call is read first, and the attempt's other single calls
+        # only when it is one.
+        reads = {(1, 0): 2, (2, 0): 3, (2, 1): 2, (2, 2): 1}
+        assert store.reads == reads[chosen]
     for missing in ((2, 3), (3, 0)):
         assert list(iter_attempt_trajectories("s", "e1", item, stored, chosen=missing)) == []
+
+
+@pytest.mark.unit
+def test_a_declared_parent_and_failed_calls_give_the_same_conversations_with_and_without_stored_links() -> None:
+    question = [{"role": "user", "content": "question"}]
+    more = [*question, {"role": "assistant", "content": "same"}, {"role": "user", "content": "more"}]
+    follow = chat_call(1, 2, more, "done")
+    # Both first calls match the third. The newer one replaces the older one, unless the third names the older one.
+    named = {**follow.request, "metadata": {"parent": evaluation_call_id("e1", 2, 0, 1, 0, "agent")}}
+    for request, groups in ((follow.request, [[1, 2]]), (named, [[1], [0, 2]])):
+        calls = [
+            chat_call(1, 0, question, "same"),
+            chat_call(1, 1, question, "same"),
+            replace(follow, request=request),
+        ]
+        for given in (calls, store_calls(calls)):
+            positions = conversation_positions("s", "e1", given)
+            assert sorted(positions[1]) == sorted(groups)
+    failed = store_calls([chat_call(1, 0, question, "the engine stopped", status=502)])
+    assert conversation_positions("s", "e1", failed) == {}
+    assert failed.data.reads == 0
 
 
 @pytest.mark.unit
