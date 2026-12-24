@@ -514,9 +514,16 @@ each optimizer step (`sdft/worker.py <../../reef/train/slime_backend/objectives/
 
    # 2. The divergence between the teacher's distribution and the student's over the whole vocabulary, at each
    #    token. The ``divergence`` setting names it: ``forward``, SDFT's default, is KL(teacher || student).
-   divergences, sampled_log_probs = full_vocabulary_divergences_with_sampled(
-       args, batch, student_rows, divergence=settings.divergence, jsd_beta=settings.jsd_beta
-   )
+   #    The sampled tokens' log-probs are read in the same pass only when step 4 uses them.
+   sampled_log_probs: list[torch.Tensor] | None = None
+   if settings.importance_sampling_cap > 0:
+       divergences, sampled_log_probs = full_vocabulary_divergences_with_sampled(
+           args, batch, student_rows, divergence=settings.divergence, jsd_beta=settings.jsd_beta
+       )
+   else:
+       divergences = full_vocabulary_divergences(
+           args, batch, student_rows, divergence=settings.divergence, jsd_beta=settings.jsd_beta
+       )
 
    # 3. The first ``skip_response_tokens`` tokens of each reply are left out of the loss.
    loss_masks, sum_of_sample_mean = leave_out_first_response_tokens(
