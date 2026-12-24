@@ -2,9 +2,9 @@ Evolve a model: the SDFT recipe
 ===============================
 
 `SDFT <https://arxiv.org/abs/2601.19897>`__, Self-Distillation Fine-Tuning, teaches a model from demonstrations
-without training on the demonstrations themselves. The model first answers a request on its own: this is the
-student. The same model then reads the request with a demonstration added: this is the teacher. The loss moves the
-student's answer toward the teacher's distribution.
+without training on the demonstrations themselves. The student answers a request on its own. The teacher, a
+copy of the student that updates gradually, reads the request with a demonstration. The loss moves the student's
+answer toward the teacher's distribution.
 
 Here you run the SDFT quickstart. At the end, a small model has trained five steps on your reports, and the scenario
 serves the trained version. Then the page walks through the recipe directory,

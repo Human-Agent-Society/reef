@@ -2,10 +2,9 @@
 
 Self-Distillation Fine-Tuning ([arXiv:2601.19897](https://arxiv.org/abs/2601.19897)) teaches the served model a new
 skill from demonstrations, and makes it forget less of its old skills than SFT does. The model trains on its own
-responses: the same model, with the demonstration in its prompt, is the teacher. The SDFT recipe is a recipe
-directory: each round trains Slime's built-in `sdft` algorithm on the reports that came since the round before. The
-reference implementation is [idanshen/Self-Distillation](https://github.com/idanshen/Self-Distillation) at
-`d77573212fa0`.
+responses. Only the teacher sees the demonstration. The recipe directory runs Slime's built-in `sdft` algorithm
+each round on the reports that came since the round before. The reference implementation is
+[idanshen/Self-Distillation](https://github.com/idanshen/Self-Distillation) at `d77573212fa0`.
 
 - **You will:** train Qwen2.5-1.5B-Instruct for five steps on sums, with a demonstration for each answer, and see each
   new version serve.
@@ -57,9 +56,11 @@ reef recipe stop sdft-quickstart RUN_ID
 
 ## What it trains
 
-The served model's weights. The served model that reads the demonstration in its prompt is the teacher. The same model
-without it is the student. The `sdft` loss is the forward KL over the whole vocabulary along the student's response.
-Serving and training must use the same chat template.
+The served model is the student. It answers the request alone. The teacher reads it with the demonstration.
+By default, the teacher uses a copy of the student's weights that workers keep across jobs. The copy updates
+gradually, so its weights can differ from the student's.
+The `sdft` loss is the forward KL over the whole vocabulary along the student's response. Serving and training
+must use the same chat template.
 
 ### The report
 

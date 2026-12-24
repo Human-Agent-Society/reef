@@ -64,10 +64,11 @@ reef recipe stop sdpo-chemistry RUN_ID
 
 ## What it trains
 
-The served model's weights, on the student's own tokens. The teacher is the served model that reads the question with a
-correct sibling's response: a sibling is another attempt at the same question. The student reads the question alone.
-The `sdpo` loss is the Jensen-Shannon divergence over the student's top 100 tokens, plus one bucket for the rest of the
-vocabulary.
+The served model trains on its own tokens. As the student, it reads the question alone. The teacher also sees
+a correct response from a sibling (another attempt at the same question). By default, the teacher uses a copy
+of the student's weights that workers keep across jobs. The copy updates gradually, so its weights can differ
+from the student's. The `sdpo` loss is the Jensen-Shannon divergence over the student's top 100 tokens, plus one
+bucket for the rest of the vocabulary.
 
 One **step** is a complete grid: `groups_per_step` questions with `rollouts_per_group` attempts each. One step is one
 job and one optimizer step.
