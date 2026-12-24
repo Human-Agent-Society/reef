@@ -108,7 +108,7 @@ class ChunkedTokenDivergence(torch.autograd.Function):
     in ``sample_tensors``; each student/teacher pair has shape ``[R_i, V_local]`` on one vocab shard;
     ``sampled_tokens`` is ``[sum(R_i)]`` global token ids or ``None``; ``divergence`` is one of ``DIVERGENCES``;
     ``jsd_beta`` is the teacher mixture weight in ``(0, 1)``; ``chunk_size`` is the row count per chunk (``<= 0``
-    processes all rows as one chunk); ``tp_group``, ``tp_world``, and ``tp_rank`` describe the vocab shard split.
+    uses the row count of the longest sample); ``tp_group``, ``tp_world``, and ``tp_rank`` describe the vocab shard split.
     Returns ``(values, sampled_log_probs)`` of length ``sum(R_i)`` in ``promote_types(student_dtype, teacher_dtype,
     float32)``. ``sampled_log_probs`` is non-differentiable and empty when ``sampled_tokens`` is ``None``.
     Purpose: ``token_divergence``, ``chunked_token_divergence``, ``full_vocabulary_divergences``, and
@@ -150,7 +150,8 @@ class ChunkedTokenDivergence(torch.autograd.Function):
             ctx.mark_non_differentiable(sampled_empty)
             return values, sampled_empty
 
-        step = rows if chunk_size <= 0 else chunk_size
+        # Without a row limit, a chunk holds at most the rows of the longest sample, as one sample did before.
+        step = max(lengths) if chunk_size <= 0 else chunk_size
         spans_list = row_chunk_spans(lengths, step)
         want_sampled = sampled_tokens is not None
         if sampled_tokens is not None:

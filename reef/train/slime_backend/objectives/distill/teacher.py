@@ -248,7 +248,8 @@ def gather_teacher_log_probs(
     """``forward_only`` callback of the exact representation: per sample, the teacher's rows of this vocab shard.
 
     All response rows of the micro-batch are normalized over the full vocabulary together in chunks of
-    ``log_probs_chunk_size`` with 2 coalesced TP collectives, then streamed into preallocated float16 CPU tensors.
+    ``log_probs_chunk_size`` rows, or of the longest response's rows when it is ``<= 0``, with 2 coalesced TP
+    collectives, then streamed into preallocated float16 CPU tensors.
     Returns Megatron's legacy 2-tuple ``(loss, reduced)``: an empty loss tensor, and the collected rows dict.
     """
     from megatron.core import mpu
@@ -264,7 +265,8 @@ def gather_teacher_log_probs(
         empty = [torch.empty((0, v_local), dtype=torch.float16) for _ in lengths]
         return torch.empty((0,), device=logits.device), {"distill_teacher_log_probs": empty}
 
-    step = total_rows if chunk_size <= 0 else chunk_size
+    # Without a row limit, a chunk holds at most the rows of the longest response, as one sample did before.
+    step = max(lengths) if chunk_size <= 0 else chunk_size
     device = logits.device
     with torch.no_grad():
         row_max = torch.empty(total_rows, dtype=torch.float32, device=device)
@@ -314,7 +316,8 @@ def gather_teacher_topk(
     """Score teacher-selected or supplied top-K ids and the sampled response token; ``top_k`` is K, or
     ``--distill-top-k`` when None.
 
-    All response rows of the micro-batch are processed together in chunks of ``log_probs_chunk_size``.
+    All response rows of the micro-batch are processed together in chunks of ``log_probs_chunk_size`` rows, or of
+    the longest response's rows when it is ``<= 0``.
     When ``topk_indices`` is None, the merged top-K logit values are reused so only the sampled token is gathered
     across shards; compact tensors stay on GPU until one CPU copy after chunking.
     """
@@ -344,7 +347,8 @@ def gather_teacher_topk(
     v_local = flat.size(-1)
     shard_start = tp_rank * v_local
     device = logits.device
-    step = total_rows if chunk_size <= 0 else chunk_size
+    # Without a row limit, a chunk holds at most the rows of the longest response, as one sample did before.
+    step = max(lengths) if chunk_size <= 0 else chunk_size
     with torch.no_grad():
         all_sampled = torch.cat(
             [

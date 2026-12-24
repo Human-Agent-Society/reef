@@ -628,6 +628,52 @@ def test_full_vocabulary_divergences_cut_rows_across_samples_and_keep_values_and
 
 
 @pytest.mark.unit
+def test_unlimited_chunk_size_reads_at_most_the_longest_sample_rows_at_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+    from types import SimpleNamespace
+
+    from reef.train.slime_backend.objectives.distill import objective, teacher
+
+    mpu = SimpleNamespace(get_tensor_model_parallel_group=lambda: None, get_context_parallel_world_size=lambda: 1)
+    monkeypatch.setitem(sys.modules, "megatron.core", SimpleNamespace(mpu=mpu))
+    chunk_rows: list[int] = []
+    original_chunk_slice = objective.chunk_slice
+    original_tempered = teacher._tempered
+
+    def recorded_chunk_slice(samples, spans, work_dtype):  # type: ignore[no-untyped-def]
+        chunk = original_chunk_slice(samples, spans, work_dtype)
+        chunk_rows.append(chunk.size(0))
+        return chunk
+
+    def recorded_tempered(rows, args):  # type: ignore[no-untyped-def]
+        chunk_rows.append(rows.size(0))
+        return original_tempered(rows, args)
+
+    monkeypatch.setattr(objective, "chunk_slice", recorded_chunk_slice)
+    monkeypatch.setattr(teacher, "_tempered", recorded_tempered)
+    student, teacher_lp = _rows(19)
+    # Samples of 2 and 3 response rows: the longest sample has 3 rows, the micro-batch 5.
+    bounds = [(0, 2), (2, 5)]
+    student_rows = [(student[a:b], torch.arange(b - a)) for a, b in bounds]
+    batch = {"distill_teacher_log_probs": [teacher_lp[a:b] for a, b in bounds]}
+    args = SimpleNamespace(log_probs_chunk_size=0, rollout_temperature=1.0, distill_top_k=2)
+    objective.full_vocabulary_divergences(args, batch, student_rows, divergence="forward")
+    assert chunk_rows and max(chunk_rows) == 3
+
+    chunk_rows.clear()
+    # Each sequence has a prompt token before its response, so the teacher logits hold 3 + 4 packed rows.
+    packed = torch.cat([student[:3], student[1:5]])[None]
+    callback_inputs = {
+        "unconcat_tokens": [torch.tensor([0, 1, 2]), torch.tensor([0, 1, 2, 3])],
+        "total_lengths": [3, 4],
+        "response_lengths": [2, 3],
+    }
+    teacher.gather_teacher_log_probs(packed, args=args, **callback_inputs)
+    teacher.gather_teacher_topk(packed, args=args, **callback_inputs)
+    assert chunk_rows and max(chunk_rows) == 3
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize("chunk_size", [0, 1, 2, 3, 7])
 def test_full_vocabulary_divergences_with_sampled_matches_values_and_gradients(
     monkeypatch: pytest.MonkeyPatch, chunk_size: int
