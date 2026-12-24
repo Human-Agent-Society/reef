@@ -5,6 +5,7 @@ import pytest
 from reef.core.trajectory.atif import source_record_id, trajectory_reward
 from reef.inference.api.served_models import provider_response
 from reef.protocol.records import AgentRecord, RequestType
+from reef.samples import recorded
 from reef.samples.recorded import make_multi_turn_policy_trajectory, make_policy_trajectory
 
 
@@ -249,6 +250,71 @@ def test_multi_turn_policy_sample_rejects_forks_and_mixed_weights(turns) -> None
             turns,
             1.0,
             source_agent_record_id="report-1",
+        )
+        is None
+    )
+
+
+@pytest.mark.unit
+def test_a_multi_turn_rollout_encodes_its_messages_once_and_only_when_it_trains(monkeypatch) -> None:
+    encoded: list[list[str]] = []
+    make_trajectory = recorded.make_trajectory
+
+    def _counted_trajectory(records, reward):
+        encoded.append([record.agent_record_id for record in records])
+        return make_trajectory(records, reward)
+
+    monkeypatch.setattr(recorded, "make_trajectory", _counted_trajectory)
+    first = _turn("i1", [1, 2, 3], [1], [-0.3])
+    second = _turn("i2", [1, 2, 3, 4, 5], [1], [-0.4])
+    assert make_multi_turn_policy_trajectory([first, second], 1.0, source_agent_record_id="r1") is not None
+    assert encoded == [["i1", "i2"]]
+
+    encoded.clear()
+    for last in (
+        _turn("fork", [9, 2, 3, 4, 5], [1], [-0.4]),
+        _turn("no-prompt", [5], [1], [-0.4]),
+        _turn("not-finite", [1, 2, 3, 4, 5], [1], [float("nan")]),
+        _turn("no-log-probs", [1, 2, 3, 4, 5], [1], []),
+        _turn("other-artifact", [1, 2, 3, 4, 5], [1], [-0.4], artifact_id="artifact-2"),
+    ):
+        assert make_multi_turn_policy_trajectory([first, last], 1.0, source_agent_record_id="r1") is None
+    assert encoded == []
+
+
+@pytest.mark.unit
+def test_a_multi_turn_sample_holds_plain_numbers_and_shares_no_list_with_its_calls() -> None:
+    """A backend can record a token as a float or a bool: the sample holds the int, and a later call that records the
+    same token as an int still repeats the history."""
+    turns = [_turn("i1", [True, 2.0, 3], [True], [-1]), _turn("i2", [1, 2, 3, 4, 5.0], [1.0], [-0.5])]
+
+    sample = make_multi_turn_policy_trajectory(turns, 1.0, source_agent_record_id="r1")
+
+    assert sample is not None
+    assert repr(sample.training["tokens"]) == "[1, 2, 3, 4, 5]"
+    assert repr(sample.training["loss_mask"]) == "[1, 0, 1]"
+    assert repr(sample.training["rollout_log_probs"]) == "[-1.0, 0.0, -0.5]"
+    single = make_policy_trajectory(_turn("i1", tokens := [1, 2, 3], [1], [-0.1]), 1.0)
+    single.training["tokens"].append(4)
+    assert tokens == [1, 2, 3]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("drift", range(3, 11))
+def test_the_realign_threshold_counts_from_the_first_token_that_differs(drift: int) -> None:
+    """The first call has 2 prompt tokens and 9 output tokens, and the second prompt first differs at ``drift``."""
+    history = list(range(100, 111))
+    rewritten = [*history[:drift], 7, *history[drift + 1 :]]
+    turns = [_turn("i1", history, [1] * 9, [-0.1] * 9), _turn("i2", [*rewritten, 5], [1], [-0.4])]
+
+    sample = make_multi_turn_policy_trajectory(
+        turns, 1.0, source_agent_record_id="r1", realign_threshold=len(history) - drift
+    )
+
+    assert sample is not None and sample.training["tokens"] == [*rewritten, 5]
+    assert (
+        make_multi_turn_policy_trajectory(
+            turns, 1.0, source_agent_record_id="r1", realign_threshold=len(history) - drift - 1
         )
         is None
     )
