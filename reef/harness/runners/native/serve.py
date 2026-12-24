@@ -17,6 +17,7 @@ the run form: one process, one turn.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import secrets
@@ -166,6 +167,9 @@ class Server(ServeState, ArtifactUpdateListener):
         self._pending: _Pending | None = None
         self._next_generation = 0
         self._mounted_generation = 0
+        self._failed_generation = 0
+        #: The last head of the watch that a newer mount replaced, until a mount succeeds or the head is announced again.
+        self._replaced_head: str | None = None
         self._preparing_count = 0
         self._trial: str | None = None
         self._builtin_tools: list[HostTool] = []
@@ -298,7 +302,7 @@ class Server(ServeState, ArtifactUpdateListener):
             self._stopped.set()
             queued, self._pending = self._pending, None
         if queued is not None:
-            queued.settle({"mounted": False, **queued.identity, "error": "server stopped"})
+            self._settle(queued, {"mounted": False, **queued.identity, "error": "server stopped"})
         if self._socket_server is not None:
             self._socket_server.shutdown()
             self._socket_server.server_close()
@@ -364,7 +368,7 @@ class Server(ServeState, ArtifactUpdateListener):
             return
         # Only the id is queued here: the caller may be the proxy's relay thread, and the manifest fetch belongs
         # to the thread that mounts, so an inference answer is never held behind a round trip to reef.
-        self._enqueue(_Pending(artifact_id, "release"))
+        self._enqueue(_Pending(artifact_id, "release", watched=True))
         self._drain_if_idle()
 
     def _enqueue(self, pending: _Pending) -> _Pending:
@@ -378,17 +382,44 @@ class Server(ServeState, ArtifactUpdateListener):
                 pending.generation = self._next_generation
                 previous, self._pending = self._pending, pending
         if stopped:
-            pending.settle({"mounted": False, **pending.identity, "error": "server stopped"})
+            self._settle(pending, {"mounted": False, **pending.identity, "error": "server stopped"})
             return pending
         if previous is not None:
-            previous.settle(
+            self._settle(
+                previous,
                 {
                     "mounted": False,
                     **previous.identity,
                     "error": f"superseded by {next(iter(pending.identity.values()))}",
-                }
+                },
             )
         return pending
+
+    def _settle(self, pending: _Pending, result: Mapping[str, Any]) -> None:
+        """Answer ``pending`` with ``result``; the caller does not hold the state lock.
+
+        The watch announces a head once. When a newer mount replaces a head of the watch and then fails, nothing
+        would mount that head any more, so the watch forgets it here and the next poll announces it again."""
+        with self._state_lock:
+            if result["mounted"]:
+                self._replaced_head = None
+            else:
+                self._failed_generation = max(self._failed_generation, pending.generation)
+                if pending.watched and self._mounted_generation < pending.generation < self._next_generation:
+                    self._replaced_head = pending.artifact_id
+            lost_head = None
+            if self._failed_generation == self._next_generation:
+                lost_head, self._replaced_head = self._replaced_head, None
+        if lost_head is not None:
+            self._watch.forget(lost_head)
+        pending.settle(result)
+
+    def _log_mount_failure(self, artifact_id: str | None, source: str, error: Exception) -> None:
+        """Log a failed mount. A full disk can fail the log too, and the caller must still get the failure."""
+        with contextlib.suppress(OSError):
+            self._log.write(
+                "harness/mount-failed", {"artifact_id": artifact_id, "source": source, "error": str(error)}
+            )
 
     def _drain_if_idle(self) -> None:
         while True:
@@ -434,7 +465,7 @@ class Server(ServeState, ArtifactUpdateListener):
                             self._pending = pending
                             drain_again = True
                     if settle_error is not None:
-                        pending.settle({"mounted": False, **pending.identity, "error": settle_error})
+                        self._settle(pending, {"mounted": False, **pending.identity, "error": settle_error})
                 else:
                     try:
                         with self._state_lock:
@@ -445,7 +476,7 @@ class Server(ServeState, ArtifactUpdateListener):
                                 or pending.generation <= self._mounted_generation
                             )
                         if stopped:
-                            pending.settle({"mounted": False, **pending.identity, "error": "server stopped"})
+                            self._settle(pending, {"mounted": False, **pending.identity, "error": "server stopped"})
                             return
                         if self._trial is not None:
                             settle_error = None
@@ -462,22 +493,23 @@ class Server(ServeState, ArtifactUpdateListener):
                                 else:
                                     self._pending = pending
                             if settle_error is not None:
-                                pending.settle({"mounted": False, **pending.identity, "error": settle_error})
+                                self._settle(pending, {"mounted": False, **pending.identity, "error": settle_error})
                             return
                         if superseded is not None:
-                            pending.settle(
+                            self._settle(
+                                pending,
                                 {
                                     "mounted": False,
                                     **pending.identity,
                                     "error": f"superseded by {next(iter(superseded.identity.values()))}",
-                                }
+                                },
                             )
                         elif is_stale:
-                            pending.settle(
-                                {"mounted": False, **pending.identity, "error": "superseded by a newer mount"}
+                            self._settle(
+                                pending, {"mounted": False, **pending.identity, "error": "superseded by a newer mount"}
                             )
                         elif isinstance(prepared, dict):
-                            pending.settle(prepared)
+                            self._settle(pending, prepared)
                         else:
                             # Build under the turn lock, as a turn's own mount does: loading native modules runs their
                             # top-level code in this process, so no turn may run while they load.
@@ -492,10 +524,13 @@ class Server(ServeState, ArtifactUpdateListener):
                                 generation=pending.generation,
                             )
                             if failure is None:
-                                pending.settle({"mounted": True, "artifact_id": pending.artifact_id, "error": None})
+                                self._settle(
+                                    pending, {"mounted": True, "artifact_id": pending.artifact_id, "error": None}
+                                )
                             else:
-                                pending.settle(
-                                    {"mounted": False, "artifact_id": pending.artifact_id, "error": failure["error"]}
+                                self._settle(
+                                    pending,
+                                    {"mounted": False, "artifact_id": pending.artifact_id, "error": failure["error"]},
                                 )
                         self._drain_pending()
                         # Another preparation can requeue its request between this drain and the release of the turn
@@ -517,10 +552,7 @@ class Server(ServeState, ArtifactUpdateListener):
             manifest = pending.fetch(self.client)
             tree = tree_of(manifest)
         except (ServeError, ArtifactClientError) as exc:
-            self._log.write(
-                "harness/mount-failed",
-                {**pending.identity, "source": pending.source, "error": str(exc)},
-            )
+            self._log_mount_failure(pending.artifact_id, pending.source, exc)
             if isinstance(exc, ArtifactClientError) and exc.timed_out and pending.artifact_id is not None:
                 self._watch.forget(pending.artifact_id)
             return {"mounted": False, **pending.identity, "error": str(exc)}
@@ -536,22 +568,19 @@ class Server(ServeState, ArtifactUpdateListener):
             if pending is None:
                 return
             if stopped:
-                pending.settle({"mounted": False, **pending.identity, "error": "server stopped"})
+                self._settle(pending, {"mounted": False, **pending.identity, "error": "server stopped"})
                 return
             if is_stale:
-                pending.settle({"mounted": False, **pending.identity, "error": "superseded by a newer mount"})
+                self._settle(pending, {"mounted": False, **pending.identity, "error": "superseded by a newer mount"})
                 continue
-            pending.settle(self._mount_manifest(pending))
+            self._settle(pending, self._mount_manifest(pending))
 
     def _mount_manifest(self, pending: _Pending) -> dict[str, Any]:
         try:
             manifest = pending.fetch(self.client)
             tree = tree_of(manifest)
         except (ServeError, ArtifactClientError) as exc:
-            self._log.write(
-                "harness/mount-failed",
-                {**pending.identity, "source": pending.source, "error": str(exc)},
-            )
+            self._log_mount_failure(pending.artifact_id, pending.source, exc)
             if isinstance(exc, ArtifactClientError) and exc.timed_out and pending.artifact_id is not None:
                 # Reef is busy (an evolve step holds the manifest as it holds the catalog), not gone: the next poll
                 # that names this head announces it again, so the mount is retried at the interval, not forgotten.
@@ -593,7 +622,7 @@ class Server(ServeState, ArtifactUpdateListener):
             host, directory = self.build_host(tree)
         except (RenderError, LoadError, GraphError, OSError) as exc:
             # OSError: the rendered files could not be written, for example on a full disk.
-            self._log.write("harness/mount-failed", {"artifact_id": artifact_id, "source": source, "error": str(exc)})
+            self._log_mount_failure(artifact_id, source, exc)
             return {"error": str(exc)}
         self.activate_host(
             host,

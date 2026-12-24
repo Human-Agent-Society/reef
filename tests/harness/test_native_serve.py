@@ -1036,7 +1036,9 @@ def test_a_mount_queued_during_a_refused_turn_lands(tmp_path: Path, reef: FakeRe
             server.turn("two", "abc123", dest)
 
 
-def test_a_mount_that_cannot_write_its_files_fails_and_keeps_the_tree(tmp_path: Path, reef: FakeReef) -> None:
+def test_a_mount_that_cannot_write_its_files_fails_and_keeps_the_tree(
+    tmp_path: Path, reef: FakeReef, monkeypatch: pytest.MonkeyPatch
+) -> None:
     reef.publish("r1", {**RULES, **tool_files("shout")})
     reef.publish("r2", {**RULES, **tool_files("shout")})
     with running(pulled_tree(tmp_path, reef, "r1"), follow="pinned") as server:
@@ -1045,7 +1047,57 @@ def test_a_mount_that_cannot_write_its_files_fails_and_keeps_the_tree(tmp_path: 
             raise OSError("No space left on device")
 
         server.build_host = full_disk  # type: ignore[method-assign]
-        assert server.mount("r2") == {"mounted": False, "artifact_id": "r2", "error": "No space left on device"}
+        refused = {"mounted": False, "artifact_id": "r2", "error": "No space left on device"}
+        assert server.mount("r2") == refused
+        assert server.artifact_id == "r1"
+
+        def full_log(type_: str, data: Any) -> None:
+            raise OSError("No space left on device")
+
+        # The log is on the same full disk: the caller still gets the failure.
+        monkeypatch.setattr(server._log, "write", full_log)
+        assert server.mount("r2") == refused
+        assert server.mount("missing")["mounted"] is False
+
+
+@pytest.mark.parametrize("manual_fails_first", [True, False])
+def test_a_head_that_a_failed_manual_mount_replaced_is_announced_again(
+    tmp_path: Path, reef: FakeReef, manual_fails_first: bool
+) -> None:
+    for artifact_id in ("r1", "r2"):
+        reef.publish(artifact_id, {**RULES, **tool_files("shout")})
+    with running(pulled_tree(tmp_path, reef, "r1"), follow="head", poll_interval_s=3600.0) as server:
+        fetching, fetched = threading.Event(), threading.Event()
+        prepare_manifest = server.prepare_manifest
+
+        def slow_first_fetch(pending: Any) -> Any:
+            if pending.artifact_id == "r2" and not fetching.is_set():
+                fetching.set()
+                assert fetched.wait(5.0)
+            return prepare_manifest(pending)
+
+        server.prepare_manifest = slow_first_fetch  # type: ignore[method-assign]
+        watch = threading.Thread(target=server._watch._consider, args=("r2", "poll"))
+        watch.start()
+        assert fetching.wait(5.0)
+        if manual_fails_first:
+            assert server.mount("missing")["mounted"] is False
+            fetched.set()
+            watch.join(5.0)
+        else:
+            manual = server._enqueue(serve._Pending("missing", "release"))
+            fetched.set()
+            watch.join(5.0)
+            server._drain_if_idle()
+            assert manual.wait(5.0)["mounted"] is False
+        assert server.artifact_id == "r1"
+
+        # The next poll names the same head: it mounts now, and a later poll does not mount it again.
+        server._watch._consider("r2", "poll")
+        assert server.artifact_id == "r2"
+        assert server.mount("r1")["mounted"] is True
+        assert server.mount("missing")["mounted"] is False
+        server._watch._consider("r2", "poll")
         assert server.artifact_id == "r1"
 
 

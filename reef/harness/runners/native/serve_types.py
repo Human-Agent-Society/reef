@@ -184,10 +184,14 @@ class BuiltinToolEnforcer(Enforcer):
 class _Pending:
     """One queued harness mount and the answer whoever queued it waits for; the manifest is fetched when it lands.
 
-    Values: ``artifact_id`` is the artifact to mount. ``identity`` names the mount in status and logs.
+    Values: ``artifact_id`` is the artifact to mount. ``identity`` names the mount in status and logs. ``watched`` is
+    true for a head that the watch announced, and false for a mount that an operator asked for.
     """
 
-    def __init__(self, artifact_id: str, source: str, manifest: Mapping[str, Any] | None = None) -> None:
+    def __init__(
+        self, artifact_id: str, source: str, manifest: Mapping[str, Any] | None = None, *, watched: bool = False
+    ) -> None:
+        self.watched = watched
         self.manifest: dict[str, Any] | None = None if manifest is None else dict(manifest)
         self.source = source
         self.artifact_id = artifact_id
