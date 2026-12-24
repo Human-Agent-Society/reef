@@ -6,10 +6,15 @@ import threading
 import time
 
 import pytest
+from tests.support.serving import serve_payload, take_inference_owner
 
+from reef.core.serving import ServedArtifact
+from reef.core.work.inference import SERVING_QUEUE
 from reef.core.work.queue import NewWork
 from reef.protocol.base import ReefError
+from reef.storage.sql.coordination.control_lease import SQLControlLease
 from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
+from reef.storage.sql.coordination.served_models import SQLServedModels
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 
 pytestmark = pytest.mark.unit
@@ -82,6 +87,31 @@ def test_a_transaction_announces_its_changes_when_it_is_stored(queue) -> None:
         raise RuntimeError("undone")
     assert queue.read("jobs", "c") is None
     assert queue.announcements("jobs") == 1
+
+
+def test_the_serving_requests_announce_their_changes_of_the_serving_queue(queue) -> None:
+    lease = SQLControlLease(queue.database)
+    control = lease.acquire("control")
+    assert control is not None
+    serving = SQLServedModels(queue, lease)
+    serving.request("demo", serve_payload("a"), control_lease_number=control.number)
+    assert queue.announcements(SERVING_QUEUE) == 1
+
+    owner = take_inference_owner(queue, "worker")
+    item = queue.take(SERVING_QUEUE, "worker", ["serve"])
+    assert item is not None
+    route = ServedArtifact("a", "http://engine:8000", "demo-a")
+    # The end of a serving item lets the next item of its serial key run.
+    serving.complete_request(item, "worker", {"active": route}, serving_config={}, stop_delay_seconds=0, owner=owner)
+    assert queue.announcements(SERVING_QUEUE) == 2
+    serving.recover_completed(owner, "worker", stop_delay_seconds=0, kept=(route,))
+    assert queue.announcements(SERVING_QUEUE) == 3
+
+    with queue.transaction() as bound:
+        bound_serving = SQLServedModels(bound, SQLControlLease(bound.database))
+        bound_serving.request("other", serve_payload("b"), control_lease_number=control.number)
+        assert queue.announcements(SERVING_QUEUE) == 3, "nothing is stored yet"
+    assert queue.announcements(SERVING_QUEUE) == 4
 
 
 def test_a_wait_for_work_ends_at_an_announcement_of_its_queue_and_at_its_time_limit(queue) -> None:

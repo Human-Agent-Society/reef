@@ -546,9 +546,12 @@ class QueueWorker(ServiceWorker):
         self.lease_pool.close()
 
     def run(self) -> None:
-        while not self.stopped.is_set():
-            # Read before the look: an item that arrives during the look ends the wait at once.
+        while True:
+            # Read before the check of the stop and before the look: a stop or an item that comes after the read ends
+            # the wait at once.
             announcements = self.queue.announcements(self.queue_name)
+            if self.stopped.is_set():
+                return
             try:
                 took = self.run_once()
             except Exception:

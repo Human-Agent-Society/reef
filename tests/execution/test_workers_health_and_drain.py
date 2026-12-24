@@ -268,6 +268,26 @@ def test_a_stop_ends_the_wait_of_a_worker_without_an_item(tmp_path, stop) -> Non
         assert not polls.is_alive()
 
 
+def test_a_stop_between_two_looks_ends_the_worker_without_a_wait(tmp_path, monkeypatch) -> None:
+    worker = _make_worker(tmp_path)
+    worker.poll_seconds = 60.0
+    read_count = worker.queue.announcements
+
+    def stop_then_read(queue_name: str) -> int:
+        worker.stopped.set()
+        return read_count(queue_name)
+
+    # The stop comes just before the worker reads the count, so the count already holds the stop's announcement.
+    monkeypatch.setattr(worker.queue, "announcements", stop_then_read)
+    polls = threading.Thread(target=worker.run, daemon=True)
+    polls.start()
+    polls.join(timeout=4.0)
+    stopped_at_once = not polls.is_alive()
+    worker.queue.announce(worker.queue_name)
+    polls.join(timeout=4.0)
+    assert stopped_at_once
+
+
 def test_a_worker_takes_the_next_item_as_soon_as_a_slot_is_free(tmp_path) -> None:
     with worker_with_busy_slots(tmp_path, items=3) as worker:
         worker.release_item.set()
