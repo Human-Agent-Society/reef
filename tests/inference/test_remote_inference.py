@@ -2015,12 +2015,22 @@ def test_engine_groups_serve_each_scenario_on_the_components_that_have_room(comp
         assert (server.control.groups[full(1)].reserved_gpus, other.free_gpus(EngineGroup("probe"))) == (1, 0)
         with pytest.raises(ReefError, match="has no group"):
             runtime.serve_artifact(artifacts[3], scenario="code", serving_config={})
-        # A stopped group frees its GPUs, and the next group starts there.
+        # A released group keeps its GPUs, admits no request, and takes the next checkpoint of its model.
         assert beside is not None
         runtime.stop_serving(beside)
-        assert not other.control.groups[full(3)].reserved_gpus
-        moved = runtime.serve_artifact(artifacts[3], scenario="code", serving_config={})
-        assert moved is not None and moved.url == engine_group_url(other_url, full(4))
+        released = other.control.groups[full(3)]
+        assert released.reserved_gpus == 1 and not released.pins.accepting
+        reused = runtime.serve_artifact(artifacts[3], scenario="code", serving_config={})
+        assert reused is not None and reused.url == beside.url and reused.model_name != beside.model_name
+        assert released.pins.accepting
+        # A group of another model needs its GPUs: the idle group stops, and the new one starts there.
+        runtime.stop_serving(reused)
+        coder = engine_group_name("full", 4, "org/coder")
+        runtime.set_scenario_model("chat", "org/coder")
+        runtime.activate_checkpoint(artifacts[3], scenario="chat")
+        moved = runtime.served_artifact(artifacts[3].artifact_id, "chat")
+        assert moved is not None and moved.url == engine_group_url(other_url, coder)
+        assert not released.reserved_gpus and other.control.groups[coder].reserved_gpus == 1
         runtime.shutdown()
         assert "close" not in events[-3:]
         # A new owner stops every group of the components before its scenarios load again.

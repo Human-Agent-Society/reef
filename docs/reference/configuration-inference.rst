@@ -165,8 +165,9 @@ An engine group is the engines that serve one set of weights on GPUs of their ow
 its scenario (`The model of a scenario <http-api-scenarios.rst#the-model-of-a-scenario>`__).
 
 - With full-weight snapshots, Reef starts a group for each version that a scenario serves: its active version, and
-  each version that it serves beside that one. A group starts when its version first serves, and stops when no
-  route uses the version any more. So scenarios that train full weights share one deployment, each on its own
+  each version that it serves beside that one. When no route uses a version any more, its group stays paused on its
+  GPUs. The next version of the same model loads into that group, without an engine start. A paused group stops when
+  a version of another model needs its GPUs. So scenarios that train full weights share one deployment, each on its own
   engines.
 - With adapter snapshots, Reef starts a group for each model when a scenario of that model first serves. The group
   serves the adapters of every scenario of its model, and runs until Reef stops.

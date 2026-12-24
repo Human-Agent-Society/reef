@@ -761,16 +761,65 @@ def test_engine_groups_serve_each_scenario_in_groups_of_its_own(tmp_path):
     assert len(launcher.engines[full(1)].backend.loads()) == loads and list(launcher.engines) == [full(1), full(2)]
     route_c = group_route(full(1), "c", loaded_c)
     assert serving.served_artifact("c", "math") == route_c and serving.served_artifact("a", "math") is None
-    # Only the route of a group's last verified load stops the group: the route of the replaced load stops nothing.
+    # Only the route of a group's last verified load releases the group: the route of the replaced load does nothing.
     serving.stop_serving(route_a)
-    assert launcher.stopped == [] and serving.served_artifact("c", "math") == route_c
+    assert serving.idle == {} and serving.served_artifact("c", "math") == route_c
 
-    # A stopped group frees its GPUs: the active checkpoint of its scenario is gone, and a new group can start.
+    # A released group is idle: the active checkpoint of its scenario is gone, and its engines run paused.
+    released = launcher.engines[full(2)].backend
     serving.stop_serving(route_b)
-    assert launcher.stopped == [full(2)] and serving.served_model_name("code") == "test-model"
+    assert list(serving.idle) == [full(2)] and serving.served_model_name("code") == "test-model"
+    with pytest.raises(RuntimeError, match="paused"):
+        released.generate()
+    # The next checkpoint of the model loads into the idle group, under a new load ID and without an engine start.
     route_beside = serving.serve_artifact(b, scenario="math", serving_config={})
-    assert route_beside is not None and route_beside.url == f"{GROUPS_URL}/groups/{full(3)}"
+    assert route_beside is not None and route_beside.url == route_b.url
+    assert route_beside.model_name != route_b.model_name and released.generate() == (b.local_path, b.local_path)
+    assert serving.idle == {} and launcher.stopped == [] and list(launcher.engines) == [full(1), full(2)]
     assert serving.served_model_name("math") == route_c.model_name
+
+
+def test_an_idle_group_stops_only_when_a_group_of_another_model_needs_its_gpus(tmp_path):
+    launcher = GroupLauncher(capacity=3)
+    serving = opened(EngineGroupsRuntime(launcher))
+    a, b, c = checkpoints(tmp_path)
+    serving.set_scenario_model("code", "org/coder")
+    for artifact in (a, b):
+        serving.serve_artifact(artifact, scenario="math", serving_config={})
+    serving.release_unreferenced_artifacts([])
+    assert list(serving.idle) == [full(1), full(2)] and serving.groups == {}
+    # The GPUs have room for a third group, so both idle groups stay.
+    serving.activate_checkpoint(a, scenario="code")
+    assert launcher.stopped == [] and list(serving.groups) == [engine_group_name("full", 3, "org/coder")]
+    # Then the group that is idle for the longest time stops for the next one of the other model.
+    serving.serve_artifact(b, scenario="code", serving_config={})
+    assert launcher.stopped == [full(1)] and list(serving.idle) == [full(2)]
+    # The last idle group serves its model again, and a further checkpoint has no group.
+    serving.activate_checkpoint(c, scenario="math")
+    assert launcher.stopped == [full(1)] and serving.idle == {} and serving.active["math"] == full(2)
+    with pytest.raises(ReefError, match="each of the 3 engine groups"):
+        serving.serve_artifact(a, scenario="math", serving_config={})
+
+
+def test_a_group_that_fails_its_release_or_its_next_load_stops(tmp_path, monkeypatch):
+    launcher = GroupLauncher()
+    serving = opened(EngineGroupsRuntime(launcher))
+    a, b, _ = checkpoints(tmp_path)
+    route_a = group_route(full(1), "a", serving.activate_checkpoint(a, scenario="math"))
+    serving.stop_serving(route_a)
+    launcher.engines[full(1)].backend.fail_load = True
+    with pytest.raises(RuntimeError, match="one replica changed"):
+        serving.activate_checkpoint(b, scenario="math")
+    assert launcher.stopped == [full(1)] and serving.named_groups() == () and serving.active == {}
+    # The retry starts new engines.
+    route_b = group_route(full(2), "b", serving.activate_checkpoint(b, scenario="math"))
+
+    def refused_pause():
+        raise RuntimeError("the engines did not pause")
+
+    monkeypatch.setattr(launcher.engines[full(2)].backend, "pause", refused_pause)
+    serving.stop_serving(route_b)
+    assert launcher.stopped == [full(1), full(2)] and serving.named_groups() == () and serving.bindings == {}
 
 
 def test_a_load_that_fails_in_a_new_group_stops_the_group_and_binds_nothing(tmp_path):
@@ -806,10 +855,10 @@ def test_an_in_place_load_that_fails_keeps_the_last_verified_route_as_the_group_
     assert serving.served_artifact("a", "math") is None and serving.served_artifact("b", "math") is None
     assert serving.bindings[full(1)].route == route_a and serving.active == {"math": full(1)}
     serving.stop_serving(route_a)
-    assert launcher.stopped == [full(1)] and serving.active == {}
+    assert list(serving.idle) == [full(1)] and serving.active == {}
 
 
-def test_engine_groups_stop_only_the_groups_that_no_retained_route_uses(tmp_path):
+def test_engine_groups_release_only_the_groups_that_no_retained_route_uses(tmp_path):
     launcher = GroupLauncher(capacity=3)
     serving = opened(EngineGroupsRuntime(launcher))
     a, b, c = checkpoints(tmp_path)
@@ -819,7 +868,7 @@ def test_engine_groups_stop_only_the_groups_that_no_retained_route_uses(tmp_path
     assert route_b is not None
     # A route uses a group through its URL and model name, whatever artifact it names.
     serving.release_unreferenced_artifacts([ServedArtifact("alias", route_a.url, route_a.model_name), route_c])
-    assert launcher.stopped == [full(2)] and serving.served_artifact("b", "math") is None
+    assert list(serving.idle) == [full(2)] and serving.served_artifact("b", "math") is None
     assert serving.served_artifact("a", "math") == route_a and serving.served_artifact("c", "code") == route_c
 
 
@@ -828,11 +877,13 @@ def test_a_shutdown_shuts_every_group_down_and_starts_no_group_after_it(tmp_path
     serving = opened(EngineGroupsRuntime(launcher))
     a, b, _ = checkpoints(tmp_path)
     serving.activate_checkpoint(a, scenario="math")
-    serving.activate_checkpoint(b, scenario="code")
+    serving.stop_serving(group_route(full(2), "b", serving.activate_checkpoint(b, scenario="code")))
     serving.shutdown()
     serving.shutdown()
-    # The groups shut down, and their engines keep running until the next owner stops them (``stop_all``).
-    assert launcher.stopped == [] and all(group.stopping.is_set() for group in serving.groups.values())
+    # The groups shut down, also the idle one, and their engines keep running until the next owner stops them
+    # (``stop_all``).
+    assert launcher.stopped == [] and list(serving.idle) == [full(2)]
+    assert all(group.stopping.is_set() for _, group in serving.named_groups())
     with pytest.raises(ReefError, match="shut down"):
         serving.activate_checkpoint(a, scenario="other")
     with pytest.raises(ReefError, match="shut down"):
