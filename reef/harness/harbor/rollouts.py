@@ -28,10 +28,10 @@ import urllib.request
 import uuid
 from abc import ABC, abstractmethod
 from collections import Counter
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 from reef_client.client import ReefClient, ReefClientError
 
@@ -63,6 +63,8 @@ TASK_EXTRA_INSTRUCTIONS_FILE = "extra_instructions.md"
 #: A label rides every call as an ``x-reef-tag-<name>`` header; the service keeps the name in lower case.
 LABEL_NAME = re.compile(r"[a-z0-9][a-z0-9_.-]{0,63}")
 RESERVED_LABELS = ("task", "rollout")
+
+ResultT = TypeVar("ResultT")
 
 
 class TaskRolloutError(InternalError, RuntimeError):
@@ -144,6 +146,18 @@ class ReefEvalLab(TaskLab):
             task_path, {"name": "nop"}, key=uuid.uuid4().hex, tags={}, overrides={**overrides, "install_only": True}
         )
         return row.error
+
+
+async def with_logging_flushed(work: Awaitable[ResultT]) -> ResultT:
+    """Await ``work``, the trials of a loop, and then their logging callbacks, also when ``work`` raises
+    (``flush_logging_callbacks``). Return what ``work`` returned."""
+    try:
+        return await work
+    finally:
+        # Imported here for the same reason as in ``ReefEvalLab.run``, which has imported it by now.
+        from reef.harness.harbor.event_loops import flush_logging_callbacks
+
+        await flush_logging_callbacks()
 
 
 #: The file under the agent's log directory that holds the command's exit code and output. ``AdapterAgent`` writes it.
@@ -495,7 +509,7 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
 
     def run(self, task_path: Path) -> TaskRollout:
         """Run one rollout of a task directory and report it when the verifier scored it."""
-        return asyncio.run(self.run_async(task_path))
+        return asyncio.run(with_logging_flushed(self.run_async(task_path)))
 
     def run_rollouts(self, requests: Sequence[RolloutRequest]) -> list[TaskRollout]:
         """Run one rollout of each request's task directory, ``concurrency`` at a time, in request order."""
@@ -503,7 +517,7 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
         async def run_all() -> list[TaskRollout]:
             return await self.run_rollouts_async(requests, asyncio.Semaphore(self.concurrency))
 
-        return asyncio.run(run_all())
+        return asyncio.run(with_logging_flushed(run_all()))
 
     async def run_rollouts_async(
         self, requests: Sequence[RolloutRequest], slots: asyncio.Semaphore

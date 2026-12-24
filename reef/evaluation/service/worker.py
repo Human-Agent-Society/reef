@@ -91,6 +91,7 @@ from reef.harness.harbor.releases import PACKAGE, bind_release, scope_of
 from reef.harness.harbor.rollouts import TaskLab, TaskRolloutRunner, trial_exception_type
 from reef.harness.harbor.runner import task_agent_tools, trial_directory
 from reef.protocol.base import JsonValue, ReefError
+from reef.protocol.samples.generator import TaskRollout
 from reef.storage.coordination.work_queue import WorkLeaseLostError, WorkQueue
 
 logger = logging.getLogger(__name__)
@@ -597,14 +598,7 @@ class EvaluationRolloutWorker(QueueWorker):
                     runner.offline_agent = True
                 request = RolloutRequest(runner.harness, runner.policy_model, str(task_directory))
                 try:
-                    [result] = asyncio.run(
-                        run_while_held(
-                            runner.run_rollouts_async([request], asyncio.Semaphore(1)),
-                            lease_lost,
-                            self.rollouts_cancelled,
-                            movable,
-                        )
-                    )
+                    [result] = asyncio.run(self.run_trial(runner, request, lease_lost, movable))
                 finally:
                     calls.close()
                     self.records.write_agent_calls(rollout, attempt, calls.submitted)
@@ -627,6 +621,25 @@ class EvaluationRolloutWorker(QueueWorker):
                     ),
                 )
                 return trial_result(attempt, runner, result, calls, exception_type)
+
+    async def run_trial(
+        self,
+        runner: TaskRolloutRunner,
+        request: RolloutRequest,
+        lease_lost: threading.Event,
+        movable: MovableAttempt | None,
+    ) -> list[TaskRollout]:
+        """Run the one trial of ``request`` while the worker holds the rollout (``run_while_held``), then let the
+        logging callbacks of its model calls end. A trial that the worker cancels raises before that wait, so its
+        rollout goes back to the queue at once; a stop during the wait keeps the result."""
+        # litellm takes a second or more to import, so a worker imports it with its first trial.
+        from reef.harness.harbor import event_loops
+
+        result = await run_while_held(
+            runner.run_rollouts_async([request], asyncio.Semaphore(1)), lease_lost, self.rollouts_cancelled, movable
+        )
+        await event_loops.flush_logging_callbacks()
+        return result
 
     def prepared_template(self, rollout: EvaluationRollout) -> WorkItem | None:
         """The template item of ``rollout``'s task on ``e2b``; None on another sandbox, or when the queue no longer
