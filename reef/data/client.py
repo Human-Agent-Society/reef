@@ -1,7 +1,8 @@
 """Synchronous work queues through the Data Service's authenticated HTTP boundary.
 
 Only ``locked_item`` can use an explicitly supplied local training queue. All other operations use HTTP.
-The server's clock is authoritative; the inherited ``now`` arguments do not override it.
+The server's clock is authoritative; the inherited ``now`` arguments do not override it. ``backlog`` is the exception:
+it reads the open items over HTTP, and this process compares their times with its own clock.
 """
 
 from __future__ import annotations

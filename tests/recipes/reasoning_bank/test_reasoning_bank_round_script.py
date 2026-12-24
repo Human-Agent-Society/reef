@@ -19,8 +19,8 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from tests.support.harness_jobs import PI_SEED, IdleMethod, harness_recipe
-from tests.support.harness_service import harness_dispatcher
+from tests.support.harness_jobs import PI_SEED, IdleMethod, harness_jobs
+from tests.support.harness_service import create_harness_scenario, harness_dispatcher
 from tests.support.records import recorded_call, report
 from tests.support.script_process import run_script
 from tests.support.served_app import Served
@@ -28,7 +28,6 @@ from tests.support.serving import wait_for_serving
 
 from reef.control.api.app import create_app
 from reef.control.dispatcher import Dispatcher
-from reef.control.recipe.base import Recipe
 from reef.control.recipe.rounds.loop import RoundLoop
 from reef.control.recipe.rounds.models import RecipeRun
 from reef.control.recipe.rounds.store import scenario_recipe_rounds, scenario_recipe_runs
@@ -40,7 +39,6 @@ from reef.core.recipe_rounds.manifest import read_recipe_manifest
 from reef.core.work.evaluation import RECIPE_ROUND_KIND_CONTRACT
 from reef.core.work.recipe_rounds import RECIPE_ROUND_KIND, RECIPE_ROUNDS_QUEUE, RoundTrialResult
 from reef.deploy.recipe_cli import pack_recipe_directory
-from reef.evaluation.activation import activation_reference
 from reef.harness.adapters import get_adapter
 from reef.harness.tree.tree import HarnessTree, TreePatch
 from reef.inference.http import InferenceProxyRuntime
@@ -294,19 +292,13 @@ def start(tmp_path: Path, model: ScriptedModel) -> Iterator[Any]:
         review_kinds: tuple[str, ...] = (),
         extra: Mapping[str, str] | None = None,
     ) -> Rounds:
-        activation = (
-            activation_reference({"module": "always", "config": {"review_kinds": list(review_kinds)}})
-            if review_kinds
-            else None
-        )
-        recipe, live = harness_recipe(tmp_path, IdleMethod(), seed=seed or HarnessTree({}), activation=activation)
+        activation = {"module": "always", "config": {"review_kinds": list(review_kinds)}} if review_kinds else None
+        _, live = harness_jobs(tmp_path, IdleMethod())
         runtime = InferenceProxyRuntime(model_path="served-model", base_url=model.url, api_key="provider-key")
         # No trainer of the scenario runs: only the rounds change the harness.
-        dispatcher = harness_dispatcher(
-            tmp_path, recipe if seed else Recipe(), replace(live, runtime=runtime), hold_local_cycles=True
-        )
+        dispatcher = harness_dispatcher(tmp_path, replace(live, runtime=runtime), hold_local_cycles=True)
         dispatcher.lifecycle.round_loop.stop()
-        dispatcher.lifecycle.registry.get_or_create("s")
+        create_harness_scenario(dispatcher, "s", seed or HarnessTree({}), activation=activation)
         wait_for_serving(dispatcher, "s")
         data = pack_recipe_directory(RECIPE)
         sources = DirectorySources(tmp_path / "sources")

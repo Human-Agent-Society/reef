@@ -16,6 +16,7 @@ from pathlib import Path
 from statistics import fmean
 from typing import Any
 
+from reef.core.closing import CloseErrors
 from reef.core.training_jobs import SavedCheckpoint
 from reef.core.trajectory.rendering import ChatTemplate, TokenizerChatTemplate, needs_rendering, render_job_data
 from reef.execution.executor.base import resolve
@@ -66,6 +67,7 @@ from reef.train.slime_backend.rollout_state import (
     TaskJobSource,
     check_rollout_can_train,
     read_task_rollout_results,
+    read_task_rollout_results_since,
     task_job_metrics,
 )
 from reef.train.slime_backend.rollouts import has_group_baseline
@@ -247,30 +249,17 @@ class SlimeJobRunner(SlimeJobs):
         return self.template
 
     def close_resources(self) -> None:
-        errors = []
-        try:
-            self.algorithm.close()
-        except Exception as exc:
-            errors.append(exc)
+        errors = CloseErrors()
+        errors.attempt(self.algorithm.close)
         for group in (self.critic_group, self.group):
             if group is not None:
-                try:
-                    group.release()
-                except Exception as exc:
-                    errors.append(exc)
+                errors.attempt(group.release)
         # After the workers: the serving session releases whatever trainers are still attached to it.
         if self.rollout_group is not None:
-            try:
-                self.rollout_group.close()
-            except Exception as exc:
-                errors.append(exc)
+            errors.attempt(self.rollout_group.close)
         if self.resources is not None:
-            try:
-                self.resources.close()
-            except Exception as exc:
-                errors.append(exc)
-        if errors:
-            raise errors[0]
+            errors.attempt(self.resources.close)
+        errors.raise_first()
 
     # -- One job
 
@@ -598,7 +587,7 @@ class SlimeJobRunner(SlimeJobs):
             previous_metrics = self.saved(directory)[-1].metrics
             if "rollout/raw_reward" in previous_metrics:
                 metrics["rollout/raw_reward"] = previous_metrics["rollout/raw_reward"]
-        results_read = 0
+        results_offset = 0
         for index in range(done, total):
             if self.stopping(directory):
                 break
@@ -618,10 +607,9 @@ class SlimeJobRunner(SlimeJobs):
                 raise
             self.rollout_group.release()
             if tasks is not None:
-                results = [r for r in read_task_rollout_results(directory) if r.token == tasks.token]
-                new_results = results[results_read:]
+                appended, results_offset = read_task_rollout_results_since(directory, results_offset)
+                new_results = [result for result in appended if result.token == tasks.token]
                 check_rollout_can_train(new_results, group_size=2 if has_group_baseline(self.args) else 1)
-                results_read = len(results)
                 task_reward = fmean(result.reward for result in new_results if result.reward is not None)
             else:
                 task_reward = None

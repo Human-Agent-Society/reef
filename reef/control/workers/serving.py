@@ -16,7 +16,7 @@ from reef.artifact.artifact import Artifact
 from reef.artifact.backend import ArtifactBackend
 from reef.artifact.repository import Repository
 from reef.control.scenario.binding import activate_snapshot
-from reef.control.scenario.live_objects import LiveObjects, RuntimeLifecycle, scenario_components
+from reef.control.scenario.live_objects import LiveObjects, scenario_components
 from reef.core.messages import EmptyMessage
 from reef.core.serving import ServedArtifact
 from reef.core.work.evaluation import EVALUATIONS_QUEUE, PREPARATION_PREFIX, candidate_rollout
@@ -41,6 +41,7 @@ from reef.core.work.inference import (
 from reef.core.work.queue import WorkItem
 from reef.execution.workers import ItemFailedError, QueueWorker, WorkerStoppedError
 from reef.inference.contracts import InferenceRuntime
+from reef.inference.lifecycle import RuntimeLifecycle
 from reef.inference.startup import (
     STARTUP_FAILED_PREFIX,
     RequestingAttempt,

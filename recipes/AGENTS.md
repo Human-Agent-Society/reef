@@ -4,7 +4,8 @@
 
 `recipes/` holds recipes and their examples, and the Reef wheel ships none. A recipe is a **recipe directory**:
 `recipe.yml`, `environment/Dockerfile`, the `src/` script of each round and optionally `tests/`. Reef runs it on a
-scenario in rounds. `basic/` is the record-only example, with no recipe.
+scenario in rounds. The recipe of `basic/` only reads: it
+trains nothing.
 
 A training algorithm, such as a loss on Slime or Tinker, belongs to its backend. `reef/` must not import `recipes`.
 
@@ -198,14 +199,14 @@ logic: call the model through Reef's `/v1/chat/completions`, write the answer
 to the path the instruction names, and stash the inference receipt in
 `context.metadata` so the reporter can link the verifier reward back to it.
 
-The harness needs the Reef URL, the token and the scenario. `basic/harness/agent.py` writes them as constants
-that match its `run.sh`. A harness that runs in another environment, such as a `uv run` environment or a task
+The harness needs the Reef URL, the token and the scenario. `basic/examples/arithmetic/harness/agent.py` writes the URL
+and the scenario as constants that match its `run.sh`, which exports a random `REEF_TOKEN`. A harness that runs in another environment, such as a `uv run` environment or a task
 container, reads them from environment variables that `run.sh` sets, such as `REEF_SERVICE_URL`, `REEF_SCENARIO`
 and `REEF_TOKEN`.
 
 When the task verifier's reward is feedback consumed by the scenario's recipe,
 a background thread watches for Harbor's `result.json` and posts it to Reef via
-`harness.report.post_report`. See `basic/harness/agent.py` for the complete
+`harness.report.post_report`. See `basic/examples/arithmetic/harness/agent.py` for the complete
 pattern. Do not add that reporter when the harness already posts its training
 feedback and the final Harbor reward is evaluation-only; Harbor keeps that
 value in the trial result.
@@ -285,7 +286,7 @@ it calls `reef.model_url + "/v1/chat/completions"`. For a name, it calls `$REEF_
    `uv run` environment adds `--with-editable "$PWD"` (installs `harness/`)
    and `--with reef-client`.
 
-See `basic/run.sh` for the minimal version (35 lines). `tttd/examples/tttd/run.sh`
+See `basic/examples/arithmetic/run.sh` for the minimal version. `tttd/examples/tttd/run.sh`
 adds model download and GPU stack startup.
 
 ## harbor/`task.toml`

@@ -143,12 +143,12 @@ COOKBOOK_PACKAGE = "recipes"
 def recipe_source_root(config_path: str | Path) -> Path | None:
     """The directory that the recipe cookbook (``COOKBOOK_PACKAGE``) imports from, found beside the deployment file.
 
-    A scenario mounts a recipe such as ``recipes.beta.reefine.recipe:ReefineRecipe``, whose package is not pip-installed: the
-    ``recipes/`` cookbook ships at the root of the source checkout, beside its ``pyproject.toml`` and above the
-    deployment file that serves it. Walk up from the file to the nearest project root that holds the package and
-    return it, so ``reef serve`` can put it on the import path of every process. A ``recipes`` package below the
-    root, such as the one of the test suite, is not the cookbook. ``None`` when no project root holds it; a mounted
-    class then imports from the installed packages and ``PYTHONPATH`` alone.
+    A scenario mounts a recipe file that names classes such as ``recipes.beta.spade:SpadeTaskGenerator``, whose
+    package is not pip-installed: the ``recipes/`` cookbook ships at the root of the source checkout, beside its
+    ``pyproject.toml`` and above the deployment file that serves it. Walk up from the file to the nearest project
+    root that holds the package and return it, so ``reef serve`` can put it on the import path of every process. A
+    ``recipes`` package below the root, such as the one of the test suite, is not the cookbook. ``None`` when no
+    project root holds it; a mounted class then imports from the installed packages and ``PYTHONPATH`` alone.
     """
     config_dir = Path(config_path).resolve().parent
     for ancestor in (config_dir, *config_dir.parents):

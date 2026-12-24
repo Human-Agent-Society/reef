@@ -1,21 +1,22 @@
-"""Loopback HTTP server lifecycle and stream relay for ``ArtifactEndpoint``."""
+"""Loopback aiohttp HTTP server lifecycle and stream relay for ``ArtifactEndpoint``."""
 
 from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import contextvars
 import json
 import logging
 import threading
+import uuid
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterator, Coroutine, Mapping
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from collections.abc import AsyncIterator, Mapping
+from contextlib import suppress
 from typing import Any
-from urllib.parse import urlsplit
 
+from aiohttp import web
 from reef_client.provider_protocol import MODEL_CALL_ROUTES
 
-from reef.core.http.wire import parse_content_length
 from reef.inference.connections import REQUEST_PROVIDER_CONNECTIONS, ProviderConnections
 from reef.inference.types import REQUEST_SESSION_KEY, InferenceAdmissionHandle, InferenceArtifact, InferenceStream
 
@@ -28,6 +29,9 @@ CLOSED_ERROR = "the evaluation endpoint closed: its rollout ended"
 #: The longest wait for one step of an endpoint's start or stop, and for one call with its stream, in seconds.
 LOOP_STEP_TIMEOUT_SECONDS = 5.0
 CALL_TIMEOUT_SECONDS = 3600.0
+#: The largest request body that a listener reads, for aiohttp's ``client_max_size``. 0 sets no limit, as the
+#: earlier server had: a model call with a long conversation or images can be larger than aiohttp's 1 MiB default.
+REQUEST_BODY_MAX_BYTES = 0
 
 
 class OpenedStream:
@@ -93,52 +97,199 @@ class ArtifactCallResponder(ABC):
         """Return the HTTP status and JSON body, or an ``OpenedStream`` for a streamed call."""
 
 
-class ArtifactEndpointServer:
-    """Loopback HTTP server, event loop, connection pool, and stream relay for one ``ArtifactCallResponder``.
+def json_error_response(status: int, message: str, *, close_connection: bool = False) -> web.Response:
+    """Build a JSON error response matching ``ArtifactEndpoint``'s wire format."""
+    return json_payload_response(status, {"error": {"message": message}}, close_connection=close_connection)
 
-    Values: ``responder`` handles each validated model call. ``http_server`` is the bound loopback server from
-    ``start`` to ``close``, else None. ``loop`` and ``loop_thread`` run every call on one event loop from ``start``
-    to ``close``, else None. ``connections`` holds the provider HTTP session opened on ``loop``. ``inflight_lock``
-    guards ``responder.closed`` against new calls, the in-flight counts, and each call's ``reply_started``.
-    ``inflight_count``, ``inflight_futures``, ``inflight_tasks``, and ``inflight_done`` track active calls so
-    ``stop_loop`` can cancel and drain them. ``url`` is the loopback base URL after ``start``.
 
-    Purpose: ``ArtifactEndpoint.server``.
+def json_payload_response(status: int, body: Mapping[str, Any], *, close_connection: bool = False) -> web.Response:
+    """Build a JSON response with optional ``Retry-After`` on refusal statuses."""
+    headers: dict[str, str] = {"Content-Type": "application/json"}
+    error = body.get("error") if status in REFUSAL_STATUSES else None
+    wait = error.get("retry_after_seconds") if isinstance(error, Mapping) else None
+    if isinstance(wait, int) and not isinstance(wait, bool) and wait >= 0:
+        headers["Retry-After"] = str(wait)
+    if close_connection:
+        headers["Connection"] = "close"
+    return web.Response(status=status, body=json.dumps(body).encode(), headers=headers)
+
+
+async def relay_opened_stream(
+    request: web.Request,
+    responder: ArtifactCallResponder,
+    opened: OpenedStream,
+    *,
+    deadline: float,
+) -> web.StreamResponse:
+    """Relay ``opened`` over aiohttp ``StreamResponse`` and always close it before returning.
+
+    A stream that fails, passes ``deadline``, or is cut because its rollout ended closes the connection: the client
+    reads a transport error, not a complete answer. A stream whose chunks end normally gets a normal end of the body.
+    """
+    stream = opened.stream
+    lowered = {name.lower(): value for name, value in stream.headers.items()}
+    response = web.StreamResponse(
+        status=stream.status,
+        headers={
+            "Content-Type": lowered.get("content-type", "text/event-stream"),
+            "Cache-Control": "no-cache",
+        },
+    )
+    prepared = False
+    complete = False
+    try:
+        if responder.closed.is_set():
+            return json_error_response(503, CLOSED_ERROR)
+        await response.prepare(request)
+        prepared = True
+        try:
+            async with asyncio.timeout_at(deadline):
+                async for chunk in stream.chunks:
+                    if responder.closed.is_set():
+                        break
+                    await response.write(chunk)
+                else:
+                    complete = True
+        except TimeoutError:
+            logger.warning("a stream of artifact %s timed out", responder.sampled_artifact.artifact_id)
+        except asyncio.CancelledError:
+            # The rollout ended or the client left. The answer is cut, and the cleanup below still runs.
+            pass
+        except Exception as exc:
+            logger.warning(
+                "a stream of artifact %s ended early: %s: %s",
+                responder.sampled_artifact.artifact_id,
+                type(exc).__name__,
+                exc,
+            )
+    finally:
+        await opened.close()
+        if prepared and not complete:
+            # Standard SDKs accept a clean HTTP EOF even without an SSE terminal event.
+            if request.transport is not None:
+                request.transport.abort()
+        elif prepared:
+            with suppress(ConnectionResetError, RuntimeError, OSError):
+                await response.write_eof()
+    return response
+
+
+class EndpointRegistration:
+    """One active rollout responder registered on ``ArtifactEndpointServer`` or ``SharedArtifactEndpointHost``.
+
+    Values: ``responder`` handles validated model calls. ``inflight_lock`` protects ``responder.closed`` and
+    ``inflight_tasks``. ``inflight_tasks`` holds every active call task executing for ``responder`` so closing
+    a single rollout cancels only that rollout's tasks. ``abort_event`` is created on the serving loop and set
+    when draining times out so handlers return 503 instead of blocking ``runner.cleanup()``.
+    Purpose: shared tracking unit for standalone and multiplexed aiohttp artifact endpoints.
     """
 
     def __init__(self, responder: ArtifactCallResponder) -> None:
         self.responder = responder
-        self.http_server: ThreadingHTTPServer | None = None
+        self.inflight_lock = threading.Lock()
+        self.inflight_tasks: set[asyncio.Task[Any]] = set()
+        self.abort_event: asyncio.Event | None = None
+
+    def signal_abort(self) -> None:
+        """Wake waiting HTTP handlers after a drain timeout so shutdown finishes without hanging."""
+        if self.abort_event is not None:
+            self.abort_event.set()
+
+    async def handle_http_request(
+        self,
+        request: web.Request,
+        route: str,
+        connections: ProviderConnections,
+    ) -> web.StreamResponse:
+        """Validate ``request``, run ``responder.answer`` in an isolated ``Context``, and relay the response."""
+        if route not in MODEL_CALL_ROUTES:
+            return json_error_response(404, f"no route {request.path_qs}")
+        try:
+            raw = await request.read()
+            payload = json.loads(raw or b"{}")
+        except json.JSONDecodeError as exc:
+            return json_error_response(400, f"the request is not JSON: {exc}")
+        if not isinstance(payload, dict):
+            return json_error_response(400, "the request is not a JSON object")
+        with self.inflight_lock:
+            if self.responder.closed.is_set():
+                return json_error_response(503, CLOSED_ERROR)
+            loop = asyncio.get_running_loop()
+            if self.abort_event is None:
+                self.abort_event = asyncio.Event()
+            abort_event = self.abort_event
+            deadline = loop.time() + CALL_TIMEOUT_SECONDS
+            ctx = contextvars.Context()
+            ctx.run(REQUEST_PROVIDER_CONNECTIONS.set, connections)
+            ctx.run(REQUEST_SESSION_KEY.set, self.responder.session_key)
+
+            async def run_call() -> web.StreamResponse:
+                try:
+                    status, body = await asyncio.wait_for(
+                        self.responder.answer(route, payload),
+                        timeout=max(deadline - loop.time(), 0.0),
+                    )
+                except TimeoutError:
+                    return json_error_response(504, "the model call timed out")
+                if not isinstance(body, OpenedStream):
+                    return json_payload_response(status, body)
+                return await relay_opened_stream(request, self.responder, body, deadline=deadline)
+
+            task = loop.create_task(run_call(), context=ctx)
+            self.inflight_tasks.add(task)
+        abort_waiter = loop.create_task(abort_event.wait())
+        try:
+            done, _ = await asyncio.wait({task, abort_waiter}, return_when=asyncio.FIRST_COMPLETED)
+        except asyncio.CancelledError:
+            if task.cancelling() == 0:
+                task.cancel()
+            return json_error_response(503, CLOSED_ERROR)
+        finally:
+            abort_waiter.cancel()
+            with suppress(asyncio.CancelledError):
+                await abort_waiter
+            with self.inflight_lock:
+                self.inflight_tasks.discard(task)
+        if task in done:
+            if task.cancelled():
+                return json_error_response(503, CLOSED_ERROR)
+            task_error = task.exception()
+            if task_error is not None:
+                return json_error_response(502, f"the runtime could not answer from the artifact: {task_error}")
+            return task.result()
+        return json_error_response(503, CLOSED_ERROR)
+
+    async def cancel_inflight_tasks(self) -> None:
+        """Cancel all active tasks for this responder and wait for their cleanup to finish."""
+        with self.inflight_lock:
+            self.responder.closed.set()
+            pending = list(self.inflight_tasks)
+        for task in pending:
+            if task.cancelling() == 0:
+                task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+
+
+class LoopbackAiohttpRuntime:
+    """Own one background asyncio loop, ``ProviderConnections``, and aiohttp loopback site.
+
+    Values: ``connections`` is opened on ``loop`` when ``start`` runs and closed on ``close``. ``loop`` and
+    ``loop_thread`` are active between ``start`` and ``close`` and None otherwise. ``runner`` is the active
+    ``web.AppRunner``. ``url`` is the bound ``http://127.0.0.1:<port>`` base URL.
+    Purpose: shared lifecycle helper for ``ArtifactEndpointServer`` and ``SharedArtifactEndpointHost``.
+    """
+
+    def __init__(self, label: str, thread_name: str) -> None:
+        self.label = label
+        self.thread_name = thread_name
+        self.connections = ProviderConnections()
         self.loop: asyncio.AbstractEventLoop | None = None
         self.loop_thread: threading.Thread | None = None
-        self.connections = ProviderConnections()
-        self.inflight_lock = threading.Lock()
-        self.inflight_count = 0
-        self.inflight_futures: set[concurrent.futures.Future[Any]] = set()
-        self.inflight_tasks: set[asyncio.Task[Any]] = set()
-        self.inflight_done = threading.Event()
-        self.inflight_done.set()
+        self.runner: web.AppRunner | None = None
         self.url = ""
 
-    def start(self) -> None:
-        """Start the event loop of the calls (``start_loop``), then bind the loopback port and serve it in a thread.
-        When the port cannot be bound, stop the loop again (``stop_loop``) and raise the error."""
-        self.responder.closed.clear()
-        self.start_loop()
-        # Each endpoint has its own handler class, because the server makes a handler from the class alone.
-        handler_class = type("ArtifactEndpointHandler", (ArtifactCallHandler,), {"endpoint_server": self})
-        try:
-            self.http_server = ThreadingHTTPServer(("127.0.0.1", 0), handler_class)
-            self.url = f"http://127.0.0.1:{self.http_server.server_address[1]}"
-            threading.Thread(target=self.http_server.serve_forever, name="reef-artifact-endpoint", daemon=True).start()
-        except BaseException:
-            self.stop_loop()
-            raise
-
-    def start_loop(self) -> None:
-        """Start ``loop`` in its own thread, and open ``connections`` on it within
-        ``LOOP_STEP_TIMEOUT_SECONDS``. When they cannot be opened,
-        stop the loop again (``stop_loop``) and raise the error."""
+    def start(self, app: web.Application) -> None:
         loop = asyncio.new_event_loop()
         loop_ready = threading.Event()
 
@@ -147,95 +298,68 @@ class ArtifactEndpointServer:
             loop_ready.set()
             loop.run_forever()
 
-        loop_thread = threading.Thread(target=run_loop, name="reef-artifact-endpoint-loop", daemon=True)
+        loop_thread = threading.Thread(target=run_loop, name=self.thread_name, daemon=True)
         loop_thread.start()
         loop_ready.wait()
         self.loop = loop
         self.loop_thread = loop_thread
+
+        async def setup() -> str:
+            await self.connections.open()
+            runner = web.AppRunner(app, access_log=None)
+            await runner.setup()
+            site = web.TCPSite(runner, "127.0.0.1", 0)
+            await site.start()
+            self.runner = runner
+            host, port = runner.addresses[0][:2]
+            return f"http://{host}:{port}"
+
         try:
-            asyncio.run_coroutine_threadsafe(self.connections.open(), loop).result(timeout=LOOP_STEP_TIMEOUT_SECONDS)
+            self.url = asyncio.run_coroutine_threadsafe(setup(), loop).result(timeout=LOOP_STEP_TIMEOUT_SECONDS)
         except BaseException:
-            self.stop_loop()
+            self.stop(())
             raise
 
-    def begin_call(self) -> asyncio.AbstractEventLoop | None:
-        """Count a new call as in flight and return the loop that runs it; None, with no count, when the endpoint
-        closed or its loop is gone. The check and the count are one step, so ``close`` cannot stop the loop
-        between them."""
-        with self.inflight_lock:
-            active_loop = self.loop
-            if self.responder.closed.is_set() or active_loop is None or active_loop.is_closed():
-                return None
-            self.inflight_count += 1
-            self.inflight_done.clear()
-            return active_loop
-
-    def end_call(self, call_future: concurrent.futures.Future[Any] | None) -> None:
-        """End a call that ``begin_call`` counted, with its future on the loop or None when it got none, and set
-        ``inflight_done`` when it was the last."""
-        with self.inflight_lock:
-            if call_future is not None:
-                self.inflight_futures.discard(call_future)
-            self.inflight_count -= 1
-            if self.inflight_count == 0:
-                self.inflight_done.set()
-
-    async def track_task(self, coro: Coroutine[Any, Any, Any]) -> Any:
-        """Await ``coro`` as one of ``inflight_tasks``, which ``stop_loop`` cancels, and return its result."""
-        task = asyncio.current_task()
-        if task is not None:
-            self.inflight_tasks.add(task)
-        try:
-            return await coro
-        finally:
-            if task is not None:
-                self.inflight_tasks.discard(task)
-
-    async def cancel_inflight_tasks(self) -> None:
-        """Cancel each of ``inflight_tasks`` that is not cancelling yet, and wait until all of them end."""
-        pending = list(self.inflight_tasks)
-        for task in pending:
-            if task.cancelling() == 0:
-                task.cancel()
-        if pending:
-            await asyncio.gather(*pending, return_exceptions=True)
-
-    def stop_loop(self) -> None:
-        """Stop the calls, close ``connections`` and stop ``loop``, with a wait of at most ``LOOP_STEP_TIMEOUT_SECONDS`` for
-        each step.
-
-        The steps are: wait for the calls in flight to end, else cancel their futures; cancel and drain their tasks
-        while the loop still runs; wait for them again; close the connections; stop the loop, join its thread, and
-        close the loop when its thread ended. A step that times out is logged, and the next step runs."""
-        if not self.inflight_done.wait(timeout=LOOP_STEP_TIMEOUT_SECONDS):
-            with self.inflight_lock:
-                pending = list(self.inflight_futures)
-            for future in pending:
-                future.cancel()
+    def stop(self, registrations: tuple[EndpointRegistration, ...]) -> None:
         loop = self.loop
         thread = self.loop_thread
         if loop is not None and not loop.is_closed():
+            if registrations:
+                try:
+                    asyncio.run_coroutine_threadsafe(
+                        self.cancel_all(registrations),
+                        loop,
+                    ).result(timeout=LOOP_STEP_TIMEOUT_SECONDS)
+                except (RuntimeError, concurrent.futures.TimeoutError):
+                    logger.warning("timed out draining artifact endpoint tasks for %s", self.label)
+                    for entry in registrations:
+                        loop.call_soon_threadsafe(entry.signal_abort)
+                    with suppress(RuntimeError, concurrent.futures.TimeoutError):
+                        asyncio.run_coroutine_threadsafe(asyncio.sleep(0.05), loop).result(
+                            timeout=LOOP_STEP_TIMEOUT_SECONDS
+                        )
+            runner = self.runner
+            self.runner = None
+            if runner is not None:
+                try:
+                    asyncio.run_coroutine_threadsafe(runner.cleanup(), loop).result(timeout=LOOP_STEP_TIMEOUT_SECONDS)
+                except (RuntimeError, concurrent.futures.TimeoutError):
+                    logger.warning("timed out stopping aiohttp runner for %s", self.label)
             try:
-                asyncio.run_coroutine_threadsafe(self.cancel_inflight_tasks(), loop).result(
+                asyncio.run_coroutine_threadsafe(loop.shutdown_asyncgens(), loop).result(
                     timeout=LOOP_STEP_TIMEOUT_SECONDS
                 )
             except (RuntimeError, concurrent.futures.TimeoutError):
-                logger.warning(
-                    "timed out draining artifact endpoint tasks for %s", self.responder.sampled_artifact.artifact_id
-                )
-        self.inflight_done.wait(timeout=LOOP_STEP_TIMEOUT_SECONDS)
-        if loop is not None and not loop.is_closed():
+                logger.warning("timed out shutting down async generators for %s", self.label)
             try:
                 asyncio.run_coroutine_threadsafe(self.connections.close(), loop).result(
                     timeout=LOOP_STEP_TIMEOUT_SECONDS
                 )
             except (RuntimeError, concurrent.futures.TimeoutError):
-                logger.warning(
-                    "timed out closing artifact endpoint connections for %s",
-                    self.responder.sampled_artifact.artifact_id,
-                )
+                logger.warning("timed out closing artifact endpoint connections for %s", self.label)
         self.loop = None
         self.loop_thread = None
+        self.url = ""
         if loop is None:
             return
         if not loop.is_closed():
@@ -245,182 +369,157 @@ class ArtifactEndpointServer:
         if not loop.is_closed() and (thread is None or not thread.is_alive()):
             loop.close()
 
-    def close(self) -> None:
-        # Mark closed under inflight_lock so no new call can be registered after stop_loop begins.
-        with self.inflight_lock:
-            self.responder.closed.set()
-        if self.http_server is not None:
-            self.http_server.shutdown()
-            self.http_server.server_close()
-            self.http_server = None
-        self.stop_loop()
+    @staticmethod
+    async def cancel_all(registrations: tuple[EndpointRegistration, ...]) -> None:
+        await asyncio.gather(*(entry.cancel_inflight_tasks() for entry in registrations), return_exceptions=True)
 
 
-class ArtifactCallHandler(BaseHTTPRequestHandler):
-    """The HTTP handler of the loopback server of one ``ArtifactEndpointServer``: it answers one model call.
+class ArtifactEndpointServer:
+    """Loopback aiohttp server, event loop, connection pool, and stream relay for one ``ArtifactCallResponder``.
 
-    Values: ``endpoint_server`` is the server that answers the call; ``ArtifactEndpointServer.start`` sets it on a
-    subclass for each server. ``reply_started`` is set, under ``endpoint_server.inflight_lock``, by the first branch
-    that sends the head of the response (``claim_reply``, ``relay``), so that a call gets one response. Purpose: the
-    server's ``ThreadingHTTPServer`` makes one for each request.
+    Values: ``responder`` handles each validated model call. ``runtime`` owns the background loop, aiohttp runner,
+    and ``ProviderConnections``. ``loop``, ``loop_thread``, ``connections``, and ``url`` mirror ``runtime`` for
+    callers and tests.
+    Purpose: ``ArtifactEndpoint.server`` for standalone endpoints serving ``/v1/...``.
     """
 
-    endpoint_server: ArtifactEndpointServer
-    reply_started: bool
+    def __init__(self, responder: ArtifactCallResponder) -> None:
+        self.responder = responder
+        self.registration = EndpointRegistration(responder)
+        self.runtime = LoopbackAiohttpRuntime(
+            responder.sampled_artifact.artifact_id,
+            "reef-artifact-endpoint-loop",
+        )
 
-    def do_POST(self) -> None:
-        """Answer one call: 404 for a path outside ``MODEL_CALL_ROUTES``, 400 for a body that is not a JSON object,
-        and 503 with ``CLOSED_ERROR`` when the endpoint closed. Else run ``handle_post`` on the endpoint's loop for
-        at most an hour, and send its answer: 503 when the call was cancelled, 504 when it timed out, and 502 for
-        any other failure. A stream that ``relay`` already began gets nothing more."""
-        endpoint_server = self.endpoint_server
-        # The Anthropic SDK posts /v1/messages?beta=true: a route is the path without its query.
-        route = urlsplit(self.path).path
-        if route not in MODEL_CALL_ROUTES:
-            self.reply(404, {"error": {"message": f"no route {self.path}"}})
+    @property
+    def loop(self) -> asyncio.AbstractEventLoop | None:
+        return self.runtime.loop
+
+    @property
+    def loop_thread(self) -> threading.Thread | None:
+        return self.runtime.loop_thread
+
+    @property
+    def connections(self) -> ProviderConnections:
+        return self.runtime.connections
+
+    @property
+    def url(self) -> str:
+        return self.runtime.url
+
+    def start(self) -> None:
+        """Start the event loop, open ``connections``, and bind the aiohttp loopback server."""
+        self.responder.closed.clear()
+        # The abort event of an earlier start belongs to that start's loop, which is closed.
+        self.registration.abort_event = None
+        app = web.Application(client_max_size=REQUEST_BODY_MAX_BYTES)
+
+        async def handle(request: web.Request) -> web.StreamResponse:
+            return await self.registration.handle_http_request(request, request.path, self.runtime.connections)
+
+        app.router.add_post("/{tail:.*}", handle)
+        self.runtime.start(app)
+
+    def close(self) -> None:
+        """Mark closed, cancel active calls immediately, stop aiohttp, and close ``connections`` and ``loop``."""
+        with self.registration.inflight_lock:
+            self.responder.closed.set()
+        self.runtime.stop((self.registration,))
+
+
+class SharedArtifactEndpointHost:
+    """Multiplex many evaluation rollouts over one aiohttp loopback server and ``ProviderConnections``.
+
+    Values: ``runtime`` owns the shared event loop, HTTP listener, and outbound provider pool. ``lock`` guards
+    ``registrations``, which maps each active rollout's ``endpoint_id`` to its ``EndpointRegistration``.
+    Purpose: ``LocalCandidateEndpoints`` opens one shared host per worker instead of one server and TCP pool per
+    rollout.
+    """
+
+    def __init__(self) -> None:
+        self.runtime = LoopbackAiohttpRuntime("shared-eval-host", "reef-artifact-shared-loop")
+        self.lock = threading.Lock()
+        self.registrations: dict[str, EndpointRegistration] = {}
+
+    @property
+    def url(self) -> str:
+        return self.runtime.url
+
+    @property
+    def connections(self) -> ProviderConnections:
+        return self.runtime.connections
+
+    def start(self) -> None:
+        """Start the shared aiohttp loopback listener and provider connection pool."""
+        with self.lock:
+            if self.runtime.loop is not None:
+                return
+            app = web.Application(client_max_size=REQUEST_BODY_MAX_BYTES)
+
+            async def handle(request: web.Request) -> web.StreamResponse:
+                endpoint_id = request.match_info["endpoint_id"]
+                with self.lock:
+                    registration = self.registrations.get(endpoint_id)
+                if registration is None:
+                    return json_error_response(404, f"no rollout endpoint {endpoint_id!r}")
+                tail = request.match_info["tail"]
+                route = f"/{tail}"
+                return await registration.handle_http_request(request, route, self.runtime.connections)
+
+            app.router.add_post("/rollouts/{endpoint_id}/{tail:.*}", handle)
+            self.runtime.start(app)
+
+    def register(self, responder: ArtifactCallResponder) -> tuple[str, str]:
+        """Register ``responder`` under a unique URL prefix and return ``(endpoint_id, base_url)``."""
+        responder.closed.clear()
+        endpoint_id = uuid.uuid4().hex
+        registration = EndpointRegistration(responder)
+        with self.lock:
+            if self.runtime.loop is None:
+                raise RuntimeError("shared artifact endpoint host is not running")
+            self.registrations[endpoint_id] = registration
+            base_url = f"{self.runtime.url}/rollouts/{endpoint_id}"
+        return endpoint_id, base_url
+
+    def unregister(self, endpoint_id: str) -> None:
+        """Remove ``endpoint_id`` and cancel only its in-flight requests without affecting sibling rollouts."""
+        with self.lock:
+            registration = self.registrations.pop(endpoint_id, None)
+            loop = self.runtime.loop
+        if registration is None:
             return
-        try:
-            length = parse_content_length(self.headers)
-        except ValueError as exc:
-            self.close_connection = True
-            self.reply(400, {"error": {"message": str(exc)}})
-            return
-        try:
-            payload = json.loads((self.rfile.read(length) if length else b"") or b"{}")
-        except json.JSONDecodeError as exc:
-            self.reply(400, {"error": {"message": f"the request is not JSON: {exc}"}})
-            return
-        if not isinstance(payload, dict):
-            self.reply(400, {"error": {"message": "the request is not a JSON object"}})
-            return
-        active_loop = endpoint_server.begin_call()
-        if active_loop is None:
-            self.reply(503, {"error": {"message": CLOSED_ERROR}})
-            return
-        self.reply_started = False
-        call_future: concurrent.futures.Future[tuple[int, Mapping[str, Any]] | None] | None = None
-        try:
+        with registration.inflight_lock:
+            registration.responder.closed.set()
+        if loop is not None and not loop.is_closed():
             try:
-                # Run answer, stream relay, and stream close in one coroutine so cancellation cannot drop
-                # an OpenedStream between separate loop submissions.
-                call_future = asyncio.run_coroutine_threadsafe(
-                    endpoint_server.track_task(self.handle_post(route, payload)), active_loop
+                asyncio.run_coroutine_threadsafe(
+                    registration.cancel_inflight_tasks(),
+                    loop,
+                ).result(timeout=LOOP_STEP_TIMEOUT_SECONDS)
+            except (RuntimeError, concurrent.futures.TimeoutError):
+                logger.warning(
+                    "timed out draining artifact endpoint tasks for %s",
+                    registration.responder.sampled_artifact.artifact_id,
                 )
-            except RuntimeError:
-                self.reply(503, {"error": {"message": CLOSED_ERROR}})
-                return
-            with endpoint_server.inflight_lock:
-                endpoint_server.inflight_futures.add(call_future)
-            try:
-                result = call_future.result(timeout=CALL_TIMEOUT_SECONDS)
-            except concurrent.futures.CancelledError:
-                if self.claim_reply():
-                    self.reply(503, {"error": {"message": CLOSED_ERROR}})
-                return
-            except concurrent.futures.TimeoutError:
-                call_future.cancel()
-                if self.claim_reply():
-                    self.reply(504, {"error": {"message": "the model call timed out"}})
-                else:
-                    logger.warning(
-                        "a stream of artifact %s timed out", endpoint_server.responder.sampled_artifact.artifact_id
-                    )
-                return
-            except Exception as exc:
-                if self.claim_reply():
-                    self.reply(502, {"error": {"message": f"the runtime could not answer from the artifact: {exc}"}})
-                return
-            if result is not None and self.claim_reply():
-                self.reply(*result)
-        finally:
-            endpoint_server.end_call(call_future)
+                # The waiting handlers of this rollout alone answer 503; sibling rollouts keep running.
+                loop.call_soon_threadsafe(registration.signal_abort)
 
-    def claim_reply(self) -> bool:
-        """Claim the response of this call: True for the first branch that claims it, False when another branch,
-        such as ``relay``, already did."""
-        with self.endpoint_server.inflight_lock:
-            if self.reply_started:
-                return False
-            self.reply_started = True
-            return True
-
-    async def handle_post(self, route: str, payload: dict[str, Any]) -> tuple[int, Mapping[str, Any]] | None:
-        """The status and body that answer ``payload`` at ``route`` (``ArtifactEndpoint.answer``), with the endpoint's
-        provider connections. For a stream, relay it and close it, and return None; or 503 with ``CLOSED_ERROR``
-        when the response was claimed before its head was sent."""
-        endpoint_server = self.endpoint_server
-        token = REQUEST_PROVIDER_CONNECTIONS.set(endpoint_server.connections)
-        try:
-            status, body = await endpoint_server.responder.answer(route, payload)
-            if not isinstance(body, OpenedStream):
-                return status, body
-            try:
-                sent = await self.relay(body.stream)
-            finally:
-                await body.close()
-            if not sent:
-                return 503, {"error": {"message": CLOSED_ERROR}}
-            return None
-        finally:
-            REQUEST_PROVIDER_CONNECTIONS.reset(token)
-
-    async def relay(self, stream: InferenceStream) -> bool:
-        """Send ``stream`` as it comes: the engine's content type and bytes, unchanged. The answer has no length, so
-        it ends when the connection closes, as an HTTP/1.0 answer does. A chunk that the client cannot take,
-        or a rollout that ended, ends it early; so does a stream that fails, which the client reads as a cut
-        answer. Returns False when shutdown or another branch claimed the response before headers were sent."""
-        endpoint_server = self.endpoint_server
-        with endpoint_server.inflight_lock:
-            if endpoint_server.responder.closed.is_set() or self.reply_started:
-                return False
-            self.reply_started = True
-        self.send_response(stream.status)
-        headers = {name.lower(): value for name, value in stream.headers.items()}
-        self.send_header("Content-Type", headers.get("content-type", "text/event-stream"))
-        self.send_header("Cache-Control", "no-cache")
-        self.end_headers()
-        session = REQUEST_SESSION_KEY.set(endpoint_server.responder.session_key)
-        try:
-            async for chunk in stream.chunks:
-                if endpoint_server.responder.closed.is_set():
-                    return True
-                # Offload synchronous socket writes so a slow client cannot stall the shared event loop.
-                await asyncio.to_thread(self.wfile.write, chunk)
-        except Exception as exc:
-            # The client already has the head: a failure can only end the answer.
-            logger.warning(
-                "a stream of artifact %s ended early: %s: %s",
-                endpoint_server.responder.sampled_artifact.artifact_id,
-                type(exc).__name__,
-                exc,
-            )
-        finally:
-            REQUEST_SESSION_KEY.reset(session)
-        return True
-
-    def reply(self, status: int, body: Mapping[str, Any]) -> None:
-        """Send ``body`` as JSON with ``status``, and a ``Retry-After`` header for a refusal that names a wait."""
-        data = json.dumps(body).encode()
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(data)))
-        # Only a refusal tells the agent when to try again: no 200 or 5xx body gets the header.
-        error = body.get("error") if status in REFUSAL_STATUSES else None
-        wait = error.get("retry_after_seconds") if isinstance(error, Mapping) else None
-        if isinstance(wait, int) and not isinstance(wait, bool) and wait >= 0:
-            self.send_header("Retry-After", str(wait))
-        self.end_headers()
-        self.wfile.write(data)
-
-    def log_message(self, format: str, *args: Any) -> None:
-        return
+    def close(self) -> None:
+        """Cancel every active rollout registration and tear down the shared server and connection pool."""
+        with self.lock:
+            registrations = tuple(self.registrations.values())
+            self.registrations.clear()
+        for entry in registrations:
+            with entry.inflight_lock:
+                entry.responder.closed.set()
+        self.runtime.stop(registrations)
 
 
 __all__ = [
     "CLOSED_ERROR",
     "REFUSAL_STATUSES",
-    "ArtifactCallHandler",
     "ArtifactCallResponder",
     "ArtifactEndpointServer",
     "OpenedStream",
+    "SharedArtifactEndpointHost",
 ]

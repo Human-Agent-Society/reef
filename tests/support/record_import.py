@@ -69,8 +69,8 @@ class LearningRecipe(WeightTrainingRecipe):
         return ScoredRolloutReport
 
 
-def dispatcher_for(tmp_path, recipe, live=None):
-    """A dispatcher for ``recipe`` on ``live``. A ``LearningRecipe`` also gets a ``RecordingComponent``, whose jobs
+def dispatcher_for(tmp_path, recipe=None, live=None):
+    """A dispatcher for ``recipe``, or for scenarios without a recipe, on ``live``. A ``LearningRecipe`` also gets a ``RecordingComponent``, whose jobs
     the dispatcher's training worker runs, and a stub runtime when ``live`` has none."""
     if isinstance(recipe, LearningRecipe):
         component = RecordingComponent(recipe.batches)
@@ -83,5 +83,5 @@ def dispatcher_for(tmp_path, recipe, live=None):
         live=live,
         scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
         coordination=memory_coordination(),
-        recipes=FixedRecipe(recipe),
+        recipes=None if recipe is None else FixedRecipe(recipe),
     ).start()

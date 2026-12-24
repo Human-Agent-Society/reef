@@ -1,11 +1,9 @@
 """Worker sizing is generic; only component capability checks know the role."""
 
 import pytest
-from tests.support.harness_jobs import configured_component, evolution_config
+from tests.support.harness_jobs import deployed_live, harness_component, job_settings
 from tests.support.strategies import resolve_task_scorer
 
-from reef.control.recipe.harness import HarnessEvolutionRecipe
-from reef.control.recipe.loading import load_recipe
 from reef.control.scenario.live_objects import LiveObjects
 from reef.deploy.execution import process_executor_config
 from reef.evaluation.harness.runner import evaluation_executor_config, evaluation_selection
@@ -20,17 +18,16 @@ def scorer(task, result):
 
 
 @pytest.mark.parametrize("workers, backend", [(1, "uni"), (8, "mp"), ("8", "mp")])
-def test_generic_sizing_drives_real_recipe(workers, backend):
+def test_generic_sizing_drives_real_jobs(workers, backend):
     config = {
         "execution": {
             "evolution": {"workers": workers, "resources": {"cpus_per_worker": "2", "gpus_per_worker": "0"}}
         },
-        **evolution_config(),
     }
-    recipe = load_recipe(HarnessEvolutionRecipe, config, {})
     live = LiveObjects(runtime=InferenceProxyRuntime(model_path="test", base_url="http://unused", api_key="dummy"))
-    component = configured_component(recipe, live, execution=config)
-    scorer = component.job_objects(recipe.job_settings()).scorer
+    settings = job_settings()
+    component = harness_component(deployed_live(settings, live, execution=config))
+    scorer = component.job_objects(settings).scorer
     assert scorer is not None
     selected, needs = evaluation_selection(scorer, component.worker_executor)
     assert selected.settings.backend == backend

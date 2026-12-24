@@ -18,7 +18,8 @@ from tests.support.activation_rule_plugin import ComponentRule
 from tests.support.artifact_versions import inference, report
 from tests.support.coordination import memory_coordination
 from tests.support.fixed_recipe import FixedRecipe
-from tests.support.harness_jobs import IdleMethod, evolution_config
+from tests.support.harness_jobs import IdleMethod
+from tests.support.harness_recipes import evolution_config
 from tests.support.policy_recipe import TestPolicyRecipe
 from tests.support.polling import written_pid
 from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent, live_objects

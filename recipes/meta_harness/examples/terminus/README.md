@@ -3,9 +3,10 @@
 `reef_terminus` is an example of a harness adapter in a Python package of its own. It adds Harbor's Terminus 2, which
 Reef does not bundle. Read it to [write an adapter](../../../../docs/user-guide/connect-an-agent.rst#write-an-adapter).
 
-No recipe directory uses it. A recipe directory such as [Meta-Harness](../../README.md) evaluates a harness in the
-task's container, and Terminus 2 does not run there. The adapter serves a harness whose rules, skills, commands, config
-and code you [run yourself](#run-a-published-tree-yourself).
+No recipe directory uses it. A recipe directory such as [Meta-Harness](../../README.md) or
+[Reefine](../../../beta/reefine/README.md) evaluates a harness in the task's container, and Terminus 2 does not run
+there. The adapter serves a harness whose rules, skills, commands, config and code you
+[run yourself](#run-a-published-tree-yourself).
 
 From the repository root, in Reef's environment:
 
@@ -82,8 +83,22 @@ reward nor verifier output is reported as a possible mount problem.
 - **E2B:** set `E2B_API_KEY`.
 - **Modal:** set `MODAL_TOKEN_ID` and `MODAL_TOKEN_SECRET`, and install the `modal` package.
 
-An `extension` file is Python that runs in the process of `reef-terminus`, outside the task's environment. Read the file
-before you run its tree.
+An `extension` file is Python that runs in the process of `reef-terminus`, outside the task's environment. So the runner
+refuses a tree with one unless Reef runs it in its sandbox and the task runs in a remote environment. In a run of your
+own, it always refuses such a tree. In a service, the sandbox is `sandbox.harness-runs`, here for E2B:
+
+```yaml
+sandbox:
+  harness-runs:
+    provider: host
+    egress_hosts: [api.e2b.dev]
+    env_from: [REEF_TERMINUS_ENVIRONMENT, E2B_API_KEY]
+```
+
+Start that service with `REEF_TERMINUS_ENVIRONMENT=e2b` and `E2B_API_KEY`. It needs Linux and bubblewrap.
+
+Use this only with extensions that you trust. The extension runs in the process that holds `E2B_API_KEY`, and
+`egress_hosts` is not a firewall: the process can reach any host.
 
 ## Tests
 

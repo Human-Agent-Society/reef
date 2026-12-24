@@ -47,16 +47,33 @@ fi
 # The config of the recipe run, with SAO_BATCH rollouts in each optimizer step when it is set. The drivers read the
 # batch from SAO_BATCH.
 SAO_BATCH="$(python3 run_config.py "$SAO_CONFIG_JSON" work/new-config.json)"
-# The drivers' scenario runs the SAO recipe directory. A run of an earlier start of this script goes on.
+# The drivers' scenario runs the SAO recipe directory. A run of an earlier start of this script goes on, when it has the
+# same config and the same recipe: the drivers count the steps by the rules of this checkout's recipe. work/recipe is
+# the directory that the run was started with.
 if python3 -m reef recipe status sao-smoke 2> /dev/null | grep '"state": "running"' > /dev/null; then
+    if [ ! -f work/config.json ]; then
+        echo "sao-smoke runs a recipe, but the start that began it stopped before it wrote $PWD/work/config.json, so its" \
+            "config is not known. To start anew, move ./work away and set another SAO_CKPT_DIR" >&2
+        exit 1
+    fi
     if ! cmp -s work/new-config.json work/config.json; then
         echo "sao-smoke runs the recipe with another config, $PWD/work/config.json. To start anew, move ./work away" \
             "and set another SAO_CKPT_DIR" >&2
         exit 1
     fi
+    if ! diff -r -x __pycache__ -x '.*_cache' -x .DS_Store ../../recipe work/recipe > /dev/null 2>&1; then
+        echo "sao-smoke runs another version of the recipe than $PWD/../../recipe. To start anew, move ./work away" \
+            "and set another SAO_CKPT_DIR" >&2
+        exit 1
+    fi
 else
+    # The copies in work/ change only once Reef started the run. Reef refuses a second one, for the status above also
+    # fails when Reef does not answer it.
+    python3 -m reef recipe run sao-smoke "$PWD/../../recipe" --model "$SAO_MODEL_PATH" \
+        --config "@$PWD/work/new-config.json"
     mv work/new-config.json work/config.json
-    python3 -m reef recipe run sao-smoke "$PWD/../../recipe" --model "$SAO_MODEL_PATH" --config "@$PWD/work/config.json"
+    rm -rf work/recipe
+    cp -R ../../recipe work/recipe
 fi
 export SAO_BATCH
 

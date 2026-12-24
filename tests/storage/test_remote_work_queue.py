@@ -17,7 +17,7 @@ from reef.data.client import RemoteWorkQueue
 from reef.data.http_client import RemoteQueueSizeError, RemoteQueueUnavailableError
 from reef.data.wire import claim_for
 from reef.storage.coordination.served_models import ControlLeaseConflictError
-from reef.storage.coordination.work_queue import WorkConflictError
+from reef.storage.coordination.work_queue import WorkBacklog, WorkConflictError
 
 
 def remote_queue(respond: Callable[[httpx.Request], httpx.Response]) -> AbstractContextManager[RemoteWorkQueue]:
@@ -219,6 +219,30 @@ def test_items_sends_states_when_filtered_and_rejects_invalid_states():
     assert len(found) == 1
     assert requests[0]["states"] == ["assigned", "running"]
     assert len(requests) == 1
+
+
+def test_a_backlog_counts_the_open_items_of_every_page_without_their_payloads():
+    stored = tuple(replace(queued_item(sequence), available_at=float(sequence)) for sequence in range(1, 252))
+    requests = []
+
+    def respond(request):
+        assert request.url.path == "/internal/v1/training/jobs/search"
+        body = json.loads(request.content)
+        requests.append(body)
+        remaining = [item for item in stored if item.created_sequence > body["after_sequence"]]
+        return httpx.Response(
+            200,
+            json={
+                "items": [task_response(item) for item in remaining[: body["limit"]]],
+                "has_more": len(remaining) > body["limit"],
+            },
+        )
+
+    with remote_queue(respond) as queue:
+        assert queue.backlog("jobs", now=250.0) == WorkBacklog(250, 1, 0, 249.0)
+    assert [body["after_sequence"] for body in requests] == [0, 200]
+    assert all(set(body["states"]) == {"queued", "assigned", "running"} for body in requests)
+    assert all(body["payload"] is False for body in requests)
 
 
 def test_changes_uses_change_order_and_never_exceeds_the_total_requested_limit():

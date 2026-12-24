@@ -512,9 +512,16 @@ each optimizer step (`sdft/worker.py <../../reef/train/slime_backend/objectives/
 
    # 2. The divergence between the teacher's distribution and the student's over the whole vocabulary, at each
    #    token. The ``divergence`` setting names it: ``forward``, SDFT's default, is KL(teacher || student).
-   divergences = full_vocabulary_divergences(
-       args, batch, student_rows, divergence=settings.divergence, jsd_beta=settings.jsd_beta
-   )
+   #    The sampled tokens' log-probs are read in the same pass only when step 4 uses them.
+   sampled_log_probs: list[torch.Tensor] | None = None
+   if settings.importance_sampling_cap > 0:
+       divergences, sampled_log_probs = full_vocabulary_divergences_with_sampled(
+           args, batch, student_rows, divergence=settings.divergence, jsd_beta=settings.jsd_beta
+       )
+   else:
+       divergences = full_vocabulary_divergences(
+           args, batch, student_rows, divergence=settings.divergence, jsd_beta=settings.jsd_beta
+       )
 
    # 3. The first ``skip_response_tokens`` tokens of each reply are left out of the loss.
    loss_masks, sum_of_sample_mean = leave_out_first_response_tokens(
@@ -533,6 +540,7 @@ each optimizer step (`sdft/worker.py <../../reef/train/slime_backend/objectives/
        sum_of_sample_mean,
        cap=settings.importance_sampling_cap,
        level=settings.importance_sampling_level,
+       student_log_probs=sampled_log_probs,
    )
 
    # 5. The loss: for each sample, its weight times the mean of the divergence over its tokens; then the sum
@@ -622,8 +630,10 @@ For another weight recipe, `choose it <recipes.rst>`__ and start from the deploy
 
 To train a LoRA adapter instead of full weights, start from the
 `TTT-Discover example <../../recipes/tttd/examples/tttd/README.md>`__. Reef's SGLang integration serves adapters; its
-vLLM integration serves full weights only. Each adapter load pauses generation, and
-``inference.max-loaded-adapters`` (default 1) sets how many stay loaded. An imported adapter must hold
+vLLM integration serves full weights only. ``inference.max-loaded-adapters`` (default 1) sets how many adapters
+stay loaded. Set it to the number of scenarios plus one, so that a new adapter loads while the engines generate.
+Without a free slot, each load first waits for the running requests, and the engines refuse new ones until it ends.
+An imported adapter must hold
 its weights and ``adapter/adapter_config.json`` in ``adapter/``, with a rank and target modules within the training
 settings (`artifact imports <../reference/http-api-artifacts.rst#post-reef-scenarios-scenario-artifacts>`__). Poll
 ``inference/status`` until the new artifact is ``ready``.

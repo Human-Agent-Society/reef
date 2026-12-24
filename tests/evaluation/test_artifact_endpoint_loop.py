@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import http.client
 import json
 import threading
 import urllib.error
@@ -156,8 +157,9 @@ def test_artifact_endpoint_drains_suspended_stream_cleanup_before_stopping_loop(
     assert close_started.is_set()
     assert close_finished.is_set()
     assert released.is_set()
-    # The stream is cut: the client got the head and the bytes sent before the end.
-    assert answer.result(timeout=5.0)[0] == 200
+    # The stream is cut, and the client reads a transport error in place of a complete answer.
+    with pytest.raises((http.client.IncompleteRead, ConnectionError)):
+        answer.result(timeout=5.0)
     pool.shutdown()
 
 
@@ -282,7 +284,9 @@ def test_a_stream_that_fails_or_never_ends_cuts_its_answer_alone(kind: str, monk
         ):
             caplog.clear()
             answer_chunks(endpoint, chunks)
-            assert post_json(endpoint.url, {}) == (200, b"data: start\n\n")
+            # The client reads a transport error, so it cannot take the cut answer for a complete one.
+            with pytest.raises((http.client.IncompleteRead, ConnectionError)):
+                post_json(endpoint.url, {})
             assert [record.getMessage() for record in caplog.records] == [message]
             monkeypatch.setattr(artifact_endpoint_server, "CALL_TIMEOUT_SECONDS", 1.0)
 
@@ -322,3 +326,166 @@ def test_an_endpoint_stops_its_loop_when_a_call_or_the_connections_do_not_end(ki
     ]
     assert endpoint.server.loop is None and thread is not None and not thread.is_alive()
     assert loop is not None and loop.is_closed()
+
+
+def test_artifact_endpoint_closes_fast_without_five_second_stall() -> None:
+    import time
+
+    endpoint = open_endpoint()
+    started = threading.Event()
+    cancelled = threading.Event()
+
+    async def slow_answer(path: str, payload: dict):
+        started.set()
+        try:
+            await asyncio.sleep(60.0)
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+        return 200, {"ok": True}
+
+    endpoint.answer = slow_answer  # type: ignore[method-assign]
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with endpoint:
+            future = pool.submit(post_json, endpoint.url, {})
+            assert started.wait(timeout=5.0)
+            close_started = time.monotonic()
+        elapsed = time.monotonic() - close_started
+        with pytest.raises(urllib.error.HTTPError) as failed:
+            future.result(timeout=5.0)
+    assert failed.value.code == 503
+    assert cancelled.is_set()
+    assert elapsed < 1.5
+
+
+def test_local_candidate_endpoints_share_one_port_and_pool_across_rollouts(monkeypatch) -> None:
+    from unittest.mock import Mock
+    from urllib.parse import urlparse
+
+    from reef.core.evaluation.policy import PolicyModel
+    from reef.core.work.evaluation import EvaluationRollout
+    from reef.evaluation.service import endpoints as service_endpoints
+    from reef.evaluation.service.endpoints import LocalCandidateEndpoints
+
+    seen_sessions: list[int] = []
+
+    async def fake_answer(self, path: str, payload: dict):
+        from reef.inference.connections import REQUEST_PROVIDER_CONNECTIONS
+
+        connections = REQUEST_PROVIDER_CONNECTIONS.get()
+        assert connections is not None
+        seen_sessions.append(id(connections))
+        return 200, {"session_key": self.session_key}
+
+    monkeypatch.setattr(ArtifactEndpoint, "answer", fake_answer)
+    artifacts = Mock()
+    artifacts.candidate.side_effect = lambda scenario, artifact_id, component: (
+        SimpleNamespace(serves_any_artifact=True),
+        SimpleNamespace(ref=SimpleNamespace(revision="r1"), artifact_id=artifact_id, local_path=None),
+    )
+    endpoints = LocalCandidateEndpoints(artifacts)
+    try:
+        r0 = EvaluationRollout(
+            scenario="s",
+            evaluation_id="e1",
+            artifact_id="art-1",
+            component="model",
+            task_index=0,
+            task_name="t",
+            repeat=0,
+            model=PolicyModel(name="m"),
+            agent={"name": "a"},
+            sandbox="local",
+            selection={"model": "art-1"},
+        )
+        r1 = EvaluationRollout(
+            scenario="s",
+            evaluation_id="e1",
+            artifact_id="art-2",
+            component="model",
+            task_index=0,
+            task_name="t",
+            repeat=1,
+            model=PolicyModel(name="m"),
+            agent={"name": "a"},
+            sandbox="local",
+            selection={"model": "art-2"},
+        )
+        with endpoints.open(r0, None) as ep0, endpoints.open(r1, None) as ep1:
+            assert urlparse(ep0.url).port == urlparse(ep1.url).port
+            assert ep0.url != ep1.url
+            s0, b0 = post_json(ep0.url, {})
+            s1, b1 = post_json(ep1.url, {})
+            assert (s0, json.loads(b0)) == (200, {"session_key": "evaluation:e1:0:0"})
+            assert (s1, json.loads(b1)) == (200, {"session_key": "evaluation:e1:0:1"})
+            assert len(set(seen_sessions)) == 1
+        # After exiting, the unregistered rollout URL returns 404 while the host stays clean.
+        with pytest.raises(urllib.error.HTTPError) as missing:
+            post_json(ep0.url, {})
+        assert missing.value.code == 404
+    finally:
+        endpoints.close()
+    assert endpoints.shared_host is None
+    assert service_endpoints.SharedArtifactEndpointHost is not None
+
+
+def test_an_endpoint_answers_calls_after_it_starts_again() -> None:
+    endpoint = open_endpoint()
+
+    async def answer(path: str, payload: dict):
+        return 200, {"ok": True}
+
+    endpoint.answer = answer  # type: ignore[method-assign]
+    for _ in range(2):
+        with endpoint:
+            assert post_json(endpoint.url, {}) == (200, b'{"ok": true}')
+            assert endpoint.server.registration.inflight_tasks == set()
+
+
+def test_an_endpoint_reads_a_request_body_larger_than_one_mebibyte() -> None:
+    endpoint = open_endpoint()
+    sizes: list[int] = []
+
+    async def answer(path: str, payload: dict):
+        sizes.append(len(payload["text"]))
+        return 200, {"ok": True}
+
+    endpoint.answer = answer  # type: ignore[method-assign]
+    text = "x" * (2 * 1024 * 1024)
+    host = artifact_endpoint_server.SharedArtifactEndpointHost()
+    host.start()
+    try:
+        with endpoint:
+            assert post_json(endpoint.url, {"text": text})[0] == 200
+        _, base_url = host.register(endpoint)
+        assert post_json(base_url, {"text": text})[0] == 200
+    finally:
+        host.close()
+    assert sizes == [len(text), len(text)]
+
+
+def test_a_shared_host_refuses_the_call_of_a_rollout_that_does_not_drain(monkeypatch) -> None:
+    endpoint = open_endpoint()
+    started = threading.Event()
+
+    async def ignores_cancellation(path: str, payload: dict):
+        started.set()
+        while True:
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.sleep(60.0)
+
+    endpoint.answer = ignores_cancellation  # type: ignore[method-assign]
+    host = artifact_endpoint_server.SharedArtifactEndpointHost()
+    host.start()
+    try:
+        endpoint_id, base_url = host.register(endpoint)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            call = pool.submit(post_json, base_url, {})
+            assert started.wait(timeout=5.0)
+            monkeypatch.setattr(artifact_endpoint_server, "LOOP_STEP_TIMEOUT_SECONDS", 0.5)
+            host.unregister(endpoint_id)
+            with pytest.raises(urllib.error.HTTPError) as refused:
+                call.result(timeout=5.0)
+        assert refused.value.code == 503
+    finally:
+        host.close()

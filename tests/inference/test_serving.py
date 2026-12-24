@@ -1235,3 +1235,86 @@ def test_a_runtime_that_control_did_not_open_changes_no_engine(engines, tmp_path
         serving.activate_checkpoint(published_snapshot(saved_adapter(tmp_path / "math"), "m"), scenario="math")
     serving.shutdown()
     assert engines.events == []
+
+
+def test_a_shutdown_while_the_weights_are_sent_leaves_the_engines_alone(tmp_path, monkeypatch):
+    engines = Engines()
+    runtime = opened(FullWeightServingRuntime(RunningEngines(engines), Handler()))
+    stage = engines.stage_weight_files
+
+    def shut_down_meanwhile(files, *, runtime_load_id):
+        staged = stage(files, runtime_load_id=runtime_load_id)
+        runtime.shutdown()
+        return staged
+
+    monkeypatch.setattr(engines, "stage_weight_files", shut_down_meanwhile)
+    calls = len(engines.events)
+    with pytest.raises(ReefError, match="shut down while the weights were sent"):
+        runtime.activate_checkpoint(published_snapshot(saved_full_weights(tmp_path / "w1"), "w1"), scenario="math")
+    assert engines.events[calls:] == []
+    assert runtime.served_artifact("w1", "math") is None
+
+
+class SignallingLock:
+    """A lock that sets ``contended`` when a caller asks for it while another one holds it."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.contended = threading.Event()
+
+    def __enter__(self) -> None:
+        if not self.lock.acquire(blocking=False):
+            self.contended.set()
+            self.lock.acquire()
+
+    def __exit__(self, *error: object) -> None:
+        self.lock.release()
+
+
+@pytest.mark.parametrize("later", ["activate the served artifact", "release"])
+def test_the_later_call_decides_what_serves_while_an_activation_sends_its_files(tmp_path, monkeypatch, later):
+    engines = Engines()
+    runtime = opened(FullWeightServingRuntime(RunningEngines(engines), Handler(), model_path="toy"))
+    first = published_snapshot(saved_full_weights(tmp_path / "w1"), "w1")
+    second = published_snapshot(saved_full_weights(tmp_path / "w2"), "w2")
+    runtime.activate_checkpoint(first, scenario="math")
+    lock = runtime.activation_lock = SignallingLock()
+    stage = engines.stage_weight_files
+    sending, release = threading.Event(), threading.Event()
+
+    def held_stage(files, *, runtime_load_id):
+        sending.set()
+        assert release.wait(10)
+        return stage(files, runtime_load_id=runtime_load_id)
+
+    monkeypatch.setattr(engines, "stage_weight_files", held_stage)
+    try:
+        with ThreadPoolExecutor(3) as pool:
+            newer = pool.submit(runtime.activate_checkpoint, second, scenario="math")
+            try:
+                assert sending.wait(5)
+                last = pool.submit(runtime.activate_checkpoint, first, scenario="math")
+                assert lock.contended.wait(5)
+                assert not last.done()
+                if later == "release":
+                    # The release pauses the engines at once and does not wait for the files.
+                    pool.submit(runtime.release_checkpoint).result(timeout=5)
+                    assert not newer.done() and engines.events[-1] == "pause"
+            finally:
+                release.set()
+            if later == "release":
+                for ended in (newer, last):
+                    with pytest.raises(ReefError, match="a release of the checkpoint ended this activation"):
+                        ended.result(timeout=5)
+            else:
+                newer.result(timeout=5)
+                last.result(timeout=5)
+        assert runtime.served_artifact("w2", "math") is None
+        assert (runtime.served_artifact("w1", "math") is None) is (later == "release")
+        assert engines.events[-1] == ("pause" if later == "release" else "resume")
+        if later == "release":
+            runtime.activate_checkpoint(second, scenario="math")
+            assert runtime.served_artifact("w2", "math") is not None
+            assert engines.events[-1] == "resume"
+    finally:
+        runtime.shutdown()

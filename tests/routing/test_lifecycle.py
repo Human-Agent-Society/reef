@@ -1318,7 +1318,7 @@ async def child_on_socket(
 def test_an_open_with_two_slow_healthy_providers_opens_on_its_first_attempt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Two sequential provider checks outlast a budget that counts only Scenario previews."""
+    """Two concurrent provider checks stay within the per-provider timeout while finishing within the open budget."""
     policy = RoutingDeploymentSettings(deployment_id="unit-routing", selection_timeout_seconds=1)
     controller = RoutingDeploymentController(
         policy,
@@ -1332,9 +1332,9 @@ def test_an_open_with_two_slow_healthy_providers_opens_on_its_first_attempt(
             loop = asyncio.get_running_loop()
             real_loop_time = loop.time
 
-            # Charge each actual check and preview to the command and HTTP timeouts.
+            # Charge concurrent provider checks as one parallel wave plus each Scenario preview.
             def readiness_seconds() -> float:
-                return 5.8 * len(child.checks) + 0.8 * len(child.router.previews)
+                return (5.8 if child.checks else 0.0) + 0.8 * len(child.router.previews)
 
             allowance = controller.open_timeout_seconds(child.router.snapshot)
             client = ReefLifecycleClient(
@@ -1352,7 +1352,7 @@ def test_an_open_with_two_slow_healthy_providers_opens_on_its_first_attempt(
             assert status.to_json() == child.acceptance.status()
             # One attempt and one check per provider: a retry that read an applied open would hide a short budget.
             assert child.posts == ["/reef/lifecycle"]
-            assert child.checks == ["student", "teacher"]
+            assert set(child.checks) == {"student", "teacher"} and len(child.checks) == 2
             assert len(child.router.previews) == 1
 
     asyncio.run(run())
@@ -1409,7 +1409,10 @@ def test_an_open_whose_deadline_passes_during_readiness_stays_closed(
             status = child.acceptance.status()
             assert (status["accepting"], status["control_revision"]) == (False, -1)
             # Readiness ran once and stopped in the held phase.
-            assert child.checks == (["student"] if phase == "provider_check" else ["student", "teacher"])
+            if phase == "provider_check":
+                assert child.checks and set(child.checks) <= {"student", "teacher"}
+            else:
+                assert set(child.checks) == {"student", "teacher"} and len(child.checks) == 2
             assert len(child.router.previews) == (0 if phase == "provider_check" else 1)
 
     asyncio.run(run())
@@ -1476,8 +1479,12 @@ def test_a_candidate_check_probes_the_candidates_providers_with_the_childs_crede
             expected, deadline = str(before["snapshot_version"]), time.monotonic() + 5
             await asyncio.to_thread(client.check_candidate, str(path), version, expected, deadline=deadline)
             # A variable present at startup is usable although no earlier policy named it; only its provider sees it.
-            assert child.checks == ["student", "teacher", "teacher"]
-            assert child.authorizations == ["", "", "Bearer spare-secret"]
+            # The checks run concurrently, so compare each provider with the credential that its request carried.
+            assert sorted(zip(child.checks, child.authorizations, strict=True)) == [
+                ("student", ""),
+                ("teacher", ""),
+                ("teacher", "Bearer spare-secret"),
+            ]
             # Not a command: no revision, publication, admission change or preview, and nothing kept.
             assert client.revision == 0 and child.acceptance.status() == before
             assert child.acceptance.publisher.current() is current and child.router.previews == []
@@ -1535,7 +1542,10 @@ def test_a_refused_candidate_check_answers_a_bounded_reason_and_changes_nothing(
             assert "distinctive" not in text.casefold() and str(tmp_path) not in text and "spare-secret" not in text
             assert child.acceptance.status() == before and child.acceptance.publisher.current() is current
             # Only a candidate that passed every local check reaches a provider.
-            assert child.checks == (["student"] if change == "unreachable" else [])
+            if change == "unreachable":
+                assert set(child.checks) <= {"student"}
+            else:
+                assert child.checks == []
 
     asyncio.run(run())
 

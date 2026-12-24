@@ -34,6 +34,7 @@ from reef.harness.harbor import runner, uv_runtime
 from reef.harness.harbor.agent import (
     AGENT_SETUP_TIMEOUT_SECONDS,
     CONTAINER_INSTRUCTION,
+    CONTAINER_PYTHON,
     CONTAINER_ROOT,
     MUSL_CHECK,
     NPM_AGENT_PATH,
@@ -209,11 +210,13 @@ class RecordingEnvironment:
         manager: str = "apt-get",
         musl: bool = False,
         platform: str = "x86_64\nglibc 2.39\n",
+        container_python: bool = False,
     ) -> None:
         self.missing = missing
         self.manager = manager
         self.musl = musl
         self.platform = platform
+        self.container_python = container_python
         self.commands: list[str] = []
         self.uploads: dict[str, str] = {}
         self.events: list[str] = []
@@ -228,6 +231,8 @@ class RecordingEnvironment:
             return SimpleNamespace(return_code=0, stdout=self.platform, stderr="")
         if command == "uname -m":
             return SimpleNamespace(return_code=0, stdout=self.platform.splitlines()[0] + "\n", stderr="")
+        if command.startswith(f'[ -x "{CONTAINER_PYTHON}/bin/python3" ]'):
+            return SimpleNamespace(return_code=0 if self.container_python else 1, stdout="", stderr="")
         absent = any(command.startswith(f"command -v {name} >/dev/null") for name in self.missing)
         absent = absent or (command == RELAY_PYTHON_CHECK and "python3" in self.missing)
         failed = absent or (command == MUSL_CHECK and not self.musl)
@@ -305,6 +310,12 @@ def test_the_relay_runs_without_downloading_python_in_the_task(
     assert old.uploads == {"/tmp/reef-relay/python.tar.gz": "standalone Python"}
     assert "tar -xzf /tmp/reef-relay/python.tar.gz -C /tmp/reef-relay" in old.commands[-1]
     assert not any("uv" in command or "curl" in command for command in old.commands)
+
+    # Reuse CONTAINER_PYTHON when the image lacks python3 but the git-agent interpreter is installed.
+    reused = RecordingEnvironment(missing=("python3",), musl=musl, platform=machine, container_python=True)
+    assert asyncio.run(agent.relay_python(reused)) == f'"{CONTAINER_PYTHON}/bin/python3" -I'
+    assert builds == [(machine, musl)]
+    assert not reused.uploads
 
 
 def test_an_instruction_that_starts_with_a_dash_reaches_the_agent_after_the_end_of_its_options(
@@ -420,6 +431,88 @@ def test_the_hermes_adapter_uploads_standalone_python_and_a_host_built_git_bundl
         "/tmp/reef-python.tar.gz": "the aarch64-musl python build",
         "/tmp/reef-agent.tar.gz": "the aarch64-unknown-linux-musl git bundle",
     }
+
+
+def test_git_agent_and_bridge_run_uploads_concurrently(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    hermes = get_adapter("hermes")
+    active = 0
+    peak = 0
+
+    class BarrierUploadEnvironment(RecordingEnvironment):
+        def __init__(self, expected: int) -> None:
+            super().__init__(missing=("curl", "git"), platform="x86_64\nglibc 2.27\n")
+            self.expected = expected
+            self.arrived = 0
+            self.gate = asyncio.Event()
+
+        async def upload_file(self, source, target) -> None:
+            nonlocal active, peak
+            active += 1
+            peak = max(peak, active)
+            self.arrived += 1
+            if self.arrived >= self.expected:
+                self.gate.set()
+            await asyncio.wait_for(self.gate.wait(), timeout=2.0)
+            active -= 1
+            await super().upload_file(source, target)
+
+    def make_archive(name: str) -> Path:
+        path = tmp_path / name
+        path.write_text(name, encoding="utf-8")
+        return path
+
+    monkeypatch.setattr("reef.harness.harbor.agent.relay_python_archive", lambda *_a: make_archive("py.tar.gz"))
+    monkeypatch.setattr("reef.harness.harbor.agent.git_agent_bundle", lambda *_a, **_k: make_archive("git.tar.gz"))
+    agent = AdapterAgent(
+        tmp_path, **adapter_agent_kwargs(hermes, hermes.install, tmp_path / "files", 60.0), bridge_port=4321
+    )
+    install_env = BarrierUploadEnvironment(expected=2)
+    asyncio.run(agent.install(install_env))
+    assert peak == 2
+    assert set(install_env.uploads) == {"/tmp/reef-python.tar.gz", "/tmp/reef-agent.tar.gz"}
+
+    peak = 0
+    bridge_env = BarrierUploadEnvironment(expected=3)
+
+    async def exercise_bridge() -> None:
+        async with agent.bridged(bridge_env):
+            return
+
+    asyncio.run(exercise_bridge())
+    assert peak == 3
+    assert set(bridge_env.uploads) == {
+        "/tmp/reef-relay/relay.py",
+        "/tmp/reef-relay/client.py",
+        "/tmp/reef-relay/secret",
+    }
+
+
+def test_a_failed_relay_upload_waits_for_the_other_uploads_before_the_staging_directory_goes(
+    tmp_path: Path,
+) -> None:
+    hermes = get_adapter("hermes")
+    agent = AdapterAgent(
+        tmp_path, **adapter_agent_kwargs(hermes, hermes.install, tmp_path / "files", 60.0), bridge_port=4321
+    )
+
+    class FailingRelayUploadEnvironment(RecordingEnvironment):
+        async def upload_file(self, source, target) -> None:
+            if target.endswith("/relay.py"):
+                raise OSError("the relay upload failed")
+            if target.endswith("/secret"):
+                # The upload reads its source after the failure of the relay upload.
+                await asyncio.sleep(0.05)
+            await super().upload_file(source, target)
+
+    environment = FailingRelayUploadEnvironment()
+
+    async def exercise_bridge() -> None:
+        async with agent.bridged(environment):
+            return
+
+    with pytest.raises(OSError, match="the relay upload failed"):
+        asyncio.run(exercise_bridge())
+    assert len(environment.uploads["/tmp/reef-relay/secret"]) == 32
 
 
 @pytest.fixture
@@ -1546,6 +1639,17 @@ def test_dsh_turns_its_own_sandbox_off_in_a_tasks_container_and_not_on_the_reef_
     spec = tree_agent(dsh, api="openai", tree_dir=tmp_path / "tree", files_dir=tmp_path / "files", timeout=60.0)
     assert spec["kwargs"]["env"]["DSH_PERMISSION_MODE"] == "danger-full-access"
     assert "DSH_PERMISSION_MODE" not in headless_env(dsh, tmp_path)
+
+
+def test_codex_turns_its_own_sandbox_off_in_a_tasks_container_and_not_on_the_reef_host(tmp_path: Path) -> None:
+    codex = get_adapter("codex")
+    (tmp_path / "tree").mkdir()
+    spec = tree_agent(codex, api="responses", tree_dir=tmp_path / "tree", files_dir=tmp_path / "files", timeout=60.0)
+    argv = list(codex.argv)
+    mode = argv.index("--sandbox") + 1
+    assert argv[mode] == "workspace-write"
+    # The two commands differ only in the sandbox.
+    assert spec["kwargs"]["argv"] == [*argv[:mode], "danger-full-access", *argv[mode + 1 :]]
 
 
 def test_a_container_reaches_a_loopback_model_route_at_the_agent_host() -> None:

@@ -27,16 +27,17 @@ Environment:
   SAO_RECORDS_PATH  where one JSON line per scored rollout is appended
   SAO_SEED          sampling seed for the problem order (default 0)
   SAO_BATCH         rollouts per optimizer step (the global batch size); the
-                    driver waits until BUDGET // SAO_BATCH new versions served
-                    before exiting, so the stack is not torn down mid-step.
-                    run.sh sets it to the batch of the recipe run
+                    driver waits until each full batch of rollouts that train
+                    has a new version that served before exiting, so the stack
+                    is not torn down mid-step. A rollout whose reply reached
+                    the token limit does not train. run.sh sets it to the
+                    batch of the recipe run
   SAO_TRAIN_DRAIN_TIMEOUT_S  how long to wait for that drain (default 14400)
-  SAO_PROGRESS_FILE  optional file holding the number of optimizer steps done
-                    (written by whoever can see the trainer's checkpoints); with
-                    it the driver keeps at most SAO_AHEAD batches (default 3)
-                    generated beyond the trained ones, so engines do not run
-                    far ahead of a slower trainer and pile up stale rollouts
-  SAO_STALL_S       seconds without trainer progress before the pacer releases
+  SAO_AHEAD         the batches that the driver generates, at most, beyond the
+                    one that trains next (default 3), so engines do not run far
+                    ahead of a slower trainer and pile up stale rollouts. The
+                    rollouts in flight count
+  SAO_STALL_S       seconds without a new version before the pacer releases
                     one extra batch (default 2700). Must exceed the step time,
                     or the pacer releases batches the trainer will drop as stale
 """
@@ -58,6 +59,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from training_state import SCENARIO, SERVICE_URL, TrainingProgress, read_scenario
 
+from harness.finish import reply_trains
 from harness.grader import answers_equal, extract_answer
 
 RECIPE = "sao"
@@ -69,11 +71,13 @@ RECORDS_PATH = Path(os.environ.get("SAO_RECORDS_PATH", "work/records/stream.json
 SEED = int(os.environ.get("SAO_SEED", "0"))
 BATCH = int(os.environ.get("SAO_BATCH", "1"))
 TRAIN_DRAIN_TIMEOUT_S = int(os.environ.get("SAO_TRAIN_DRAIN_TIMEOUT_S", "14400"))
-PROGRESS_FILE = os.environ.get("SAO_PROGRESS_FILE")
 AHEAD = int(os.environ.get("SAO_AHEAD", "3"))
 STALL_S = int(os.environ.get("SAO_STALL_S", "2700"))
 MAX_FAILURE_STREAK = 24
+#: The seconds after a failed rollout in which no new one starts, so that the engine can come back.
 FAILURE_PAUSE_S = 60
+#: The seconds between two reads of the training's progress, also while no rollout ends.
+PROGRESS_POLL_S = 15
 INSTRUCTION_SUFFIX = "\n\nPut your final answer within \\boxed{}."
 #: A failed request, or a completion without the fields the grader reads; the prompt is retried later.
 ROLLOUT_FAILURES = (ReefClientError, OSError, KeyError, IndexError, TypeError)
@@ -114,43 +118,33 @@ def serving_artifact() -> str | None:
 
 
 class TrainerPacer:
-    """Hold new submissions while more than AHEAD batches are out beyond the trainer.
+    """Hold new submissions while AHEAD batches are out beyond the one that trains next.
 
     The recipe leaves out rollouts that exceed its max_artifact_lag, and the driver
-    cannot see that, so an idle trainer (no progress for STALL_S) releases one
+    cannot see that, so an idle trainer (no new version for STALL_S) releases one
     batch of credit; otherwise a burst of dropped rollouts would deadlock.
     """
 
-    def __init__(self, progress_file: str | None) -> None:
-        self.progress_file = progress_file
-        self.started_at = time.time()
+    def __init__(self, progress: TrainingProgress) -> None:
+        self.progress = progress
+        self.steps = 0
+        #: When the steps last changed, or the pacer last released a batch.
+        self.moved_at = time.time()
         self.credit = 0
 
-    def trained_steps(self) -> tuple[int, float] | None:
-        """(steps done, seconds since the progress file last changed); None when pacing is off."""
-        if not self.progress_file:
-            return None
-        try:
-            with open(self.progress_file) as handle:
-                steps = int(handle.read().strip() or 0)
-            return steps, time.time() - os.path.getmtime(self.progress_file)
-        except (OSError, ValueError):
-            return 0, time.time() - self.started_at  # no file yet: pace from zero, count idleness from launch
-
-    def wait(self, completed: int) -> None:
-        """Block until one more rollout fits within AHEAD batches of the trainer's progress."""
-        while True:
-            progress = self.trained_steps()
-            if progress is None:
-                return
-            steps, idle = progress
-            if completed < (steps + 1 + AHEAD) * BATCH + self.credit:
-                return
-            if idle > STALL_S:
-                self.credit += BATCH
-                print(f"pace: trainer idle {idle:.0f}s at step {steps}; releasing one more batch", flush=True)
-                continue
-            time.sleep(10)
+    def has_room(self, out: int) -> bool:
+        """Whether one more rollout may start. ``out`` is the number of the rollouts that trained or still may: the scored
+        ones that train, and those in flight. Raise what ``TrainingProgress.check`` raises."""
+        steps = self.progress.check()
+        if steps != self.steps:
+            self.steps, self.moved_at = steps, time.time()
+        limit = (steps + 1 + AHEAD) * BATCH
+        idle = time.time() - self.moved_at
+        if out >= limit + self.credit and idle > STALL_S:
+            self.credit += BATCH
+            self.moved_at = time.time()
+            print(f"pace: trainer idle {idle:.0f}s at step {steps}; releasing one more batch", flush=True)
+        return out < limit + self.credit
 
 
 def one_rollout(client: ReefClient, model: str, problem: dict, position: int) -> dict:
@@ -182,6 +176,7 @@ def one_rollout(client: ReefClient, model: str, problem: dict, position: int) ->
         "prompt_tokens": response["usage"]["prompt_tokens"],
         "completion_tokens": response["usage"]["completion_tokens"],
         "finish_reason": response["choices"][0].get("finish_reason"),
+        "trains": reply_trains(response),
         "seconds": round(time.time() - started, 1),
         "recorded_at": time.time(),
     }
@@ -202,58 +197,56 @@ def main() -> None:
     order = problem_order(problems, BUDGET)
     client = ReefClient(SERVICE_URL, token=os.environ["REEF_TOKEN"], timeout_s=7200)
     # The versions of an earlier start of run.sh do not count.
-    progress = TrainingProgress(TRAIN_DRAIN_TIMEOUT_S, poll_s=15)
+    progress = TrainingProgress(TRAIN_DRAIN_TIMEOUT_S, poll_s=PROGRESS_POLL_S)
     model = os.environ.get("SAO_MODEL_NAME", "reef")  # the name run.py sends; Reef's SGLang serves it
-    pacer = TrainerPacer(PROGRESS_FILE)
+    pacer = TrainerPacer(progress)
     print(
         f"pool={len(problems)} problems, budget={BUDGET}, in_flight={IN_FLIGHT}, max_tokens={MAX_TOKENS}", flush=True
     )
 
     done = 0
+    trainable = 0
     failures = 0
     streak = 0
-    problems_by_future: dict[Future, dict] = {}
-
-    def settle(futures) -> list[dict]:
-        """Count finished rollouts; a failure is retried later rather than spent from the budget."""
-        nonlocal done, failures, streak
-        retry = []
-        for future in futures:
-            problem = problems_by_future.pop(future)
-            try:
-                future.result()
-            except ROLLOUT_FAILURES as error:
-                failures += 1
-                streak += 1
-                retry.append(problem)
-                print(f"rollout failed: {type(error).__name__}: {error}", flush=True)
-            else:
-                done += 1
-                streak = 0
-        if streak >= MAX_FAILURE_STREAK:
-            raise SystemExit(f"{streak} rollouts failed in a row; the serving stack is down")
-        if retry:
-            time.sleep(FAILURE_PAUSE_S)  # give the engine time to come back before re-sending
-        return retry
-
+    position = 0
+    #: No rollout starts before this time.
+    paused_until = 0.0
+    pending: dict[Future, dict] = {}
     with ThreadPoolExecutor(max_workers=IN_FLIGHT) as pool:
-        pending: set[Future] = set()
-        queue = list(order)
-        position = 0
         while done < BUDGET:
-            while len(pending) < IN_FLIGHT and queue:
-                pacer.wait(done)  # the in-flight set stays full while the trainer catches up
-                problem = queue.pop(0)
-                future = pool.submit(one_rollout, client, model, problem, position)
-                problems_by_future[future] = problem
-                pending.add(future)
+            progress.check()  # a failed job or an ended recipe run ends the driver, not only after the budget
+            while (
+                order
+                and len(pending) < IN_FLIGHT
+                and time.time() >= paused_until
+                and pacer.has_room(trainable + len(pending))
+            ):
+                problem = order.pop(0)
+                pending[pool.submit(one_rollout, client, model, problem, position)] = problem
                 position += 1
             if not pending:
-                break
-            finished, pending = wait(pending, return_when=FIRST_COMPLETED)
-            queue = settle(finished) + queue  # failed prompts go back to the front
-    print(f"finished: {done} rollouts, {failures} failures", flush=True)
-    progress.wait(done // BATCH)
+                time.sleep(PROGRESS_POLL_S)
+                continue
+            finished, _ = wait(pending, timeout=PROGRESS_POLL_S, return_when=FIRST_COMPLETED)
+            for future in finished:
+                problem = pending.pop(future)
+                try:
+                    record = future.result()
+                except ROLLOUT_FAILURES as error:
+                    # A failure takes nothing of the budget: the problem goes back to the front.
+                    order.insert(0, problem)
+                    failures += 1
+                    streak += 1
+                    paused_until = time.time() + FAILURE_PAUSE_S
+                    print(f"rollout failed: {type(error).__name__}: {error}", flush=True)
+                else:
+                    done += 1
+                    trainable += record["trains"]
+                    streak = 0
+            if streak >= MAX_FAILURE_STREAK:
+                raise SystemExit(f"{streak} rollouts failed in a row; the serving stack is down")
+    print(f"finished: {done} rollouts, {trainable} of them train, {failures} failures", flush=True)
+    progress.wait(trainable // BATCH)
 
 
 if __name__ == "__main__":

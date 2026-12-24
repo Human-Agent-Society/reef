@@ -8,12 +8,13 @@ RFC #2658): it then holds each benchmark that the collection has, now and after 
 
 from __future__ import annotations
 
+import re
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from reef.core.errors import MissingResourceError
+from reef.core.errors import MissingResourceError, RequestStatusError, ResourceConflictError
 from reef.core.work.data import ItemKind
 from reef.protocol.base import canonical_json
 from reef.storage.data.tasks import SPLIT_NAMES
@@ -26,6 +27,29 @@ class SetNotFoundError(MissingResourceError):
     """
 
     code = "set_not_found"
+
+
+class SetRevisionConflictError(RequestStatusError):
+    """A stored set is absent or its validator does not match the caller's precondition (HTTP 412).
+
+    Its code is ``precondition_failed``, its status is 412, and it is not retryable: the caller reads the set again
+    before sending another change.
+    """
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, code="precondition_failed", status=412, retryable=False)
+
+
+class SetInUseError(ResourceConflictError):
+    """A set cannot be deleted because items, restorable deleted items, holds, collections, or a Reef workflow
+    still use it (HTTP 409).
+
+    Its code is ``set_in_use``, and it is not retryable. Remove items, purge restorable deleted items, and remove
+    holds and collection references before retrying the delete. Stored sets with a source key prefix in
+    ``PROTECTED_SOURCE_KEY_PREFIXES`` cannot be deleted.
+    """
+
+    code = "set_in_use"
 
 
 #: The kinds of sets that a scenario holds, each with the kind of its items: a benchmark is a set of tasks, and a
@@ -45,6 +69,28 @@ SET_KEYS: Mapping[str, str] = {"benchmark": "benchmarks", "trajectory_set": "tra
 
 #: The most bytes of the canonical JSON of the attributes of a stored set.
 MAX_SET_ATTRIBUTES_BYTES = 16384
+
+
+#: Allowed characters for a stored set's incarnation identifier (``StoredSet.instance_id``).
+INSTANCE_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
+#: Source key prefix for stored sets that record a completed recipe round action.
+RECIPE_ROUND_SOURCE_KEY_PREFIX = "recipe-round:"
+
+
+#: Source key prefix for stored sets written by scored rollout processing runs (``ScoredRolloutProcessor``).
+RECIPE_RUN_SOURCE_KEY_PREFIX = "recipe-run:"
+
+
+#: Source key prefixes of Reef-managed stored sets that cannot be deleted: completed recipe round actions
+#: (``recipe-round:``), scored rollout processing runs (``recipe-run:``), and scenario sample sets (``samples:``,
+#: created by ``record_samples_key``).
+PROTECTED_SOURCE_KEY_PREFIXES: tuple[str, ...] = (
+    RECIPE_ROUND_SOURCE_KEY_PREFIX,
+    RECIPE_RUN_SOURCE_KEY_PREFIX,
+    "samples:",
+)
 
 
 def check_set_attributes(attributes: object) -> dict[str, Any]:
@@ -81,6 +127,18 @@ def check_set_key(kind: object, name: object, source_key: object) -> None:
             raise ValueError(f"a set's {label} is a non-empty string")
 
 
+def check_expected_version(expected_revision: object, expected_instance_id: object = None) -> None:
+    """Raise ``ValueError`` unless ``expected_revision`` is None or a positive int and ``expected_instance_id`` is
+    None or matches ``INSTANCE_ID_PATTERN`` while ``expected_revision`` is given."""
+    if expected_revision is not None and (type(expected_revision) is not int or expected_revision < 1):
+        raise ValueError("a set's expected_revision is a positive int or None")
+    if expected_instance_id is not None:
+        if expected_revision is None:
+            raise ValueError("a set's expected_instance_id requires expected_revision")
+        if not isinstance(expected_instance_id, str) or not INSTANCE_ID_PATTERN.fullmatch(expected_instance_id):
+            raise ValueError("a set's expected_instance_id matches ^[A-Za-z0-9_-]+$")
+
+
 @dataclass(frozen=True)
 class StoredSet:
     """A set of items as a stored object of the data store (RFC #2047): a benchmark or a trajectory set that exists
@@ -92,7 +150,11 @@ class StoredSet:
     nothing about the set's source. ``source_key`` is None or a non-empty string that names the one thing that the
     set is for; an owner has at most one set of a kind with a given ``source_key``. ``attributes`` is a JSON object
     (``check_set_attributes``): ``title`` is the set's shown name, ``source`` says where its items come from, and
-    Reef reads no other key. ``created_at`` is the time of the create, in seconds since the epoch.
+    Reef reads no other key. ``created_at`` is the time of the create, in seconds since the epoch. ``revision`` is a
+    positive int (``type(revision) is int and revision >= 1``): it starts at 1 on create and increases by 1 on each
+    accepted update. ``instance_id`` is a string matching ``INSTANCE_ID_PATTERN`` that identifies one created row
+    incarnation so a recreated set with the same name never matches a prior validator; it defaults to ``"1"`` for
+    in-memory construction and existing callers. ``etag`` returns ``f'"{self.instance_id}:{self.revision}"'``.
 
     A set can have no item. A set of items that no create made has no ``StoredSet``: it is only the name in the
     metadata of its items, as before RFC #2047.
@@ -107,6 +169,8 @@ class StoredSet:
     source_key: str | None
     attributes: Mapping[str, Any]
     created_at: float
+    revision: int = 1
+    instance_id: str = "1"
 
     def __post_init__(self) -> None:
         check_set_key(self.kind, self.name, self.source_key)
@@ -115,6 +179,15 @@ class StoredSet:
         check_set_attributes(self.attributes)
         if isinstance(self.created_at, bool) or not isinstance(self.created_at, int | float):
             raise ValueError("a set's created_at is a number of seconds")
+        if type(self.revision) is not int or self.revision < 1:
+            raise ValueError("a set's revision is a positive int")
+        if not isinstance(self.instance_id, str) or not INSTANCE_ID_PATTERN.fullmatch(self.instance_id):
+            raise ValueError("a set's instance_id matches ^[A-Za-z0-9_-]+$")
+
+    @property
+    def etag(self) -> str:
+        """The strong quoted HTTP validator binding ``instance_id`` and ``revision``."""
+        return f'"{self.instance_id}:{self.revision}"'
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -123,6 +196,7 @@ class StoredSet:
             "source_key": self.source_key,
             "attributes": dict(self.attributes),
             "created_at": self.created_at,
+            "revision": self.revision,
         }
 
 
@@ -172,8 +246,8 @@ class ListedSet:
             raise ValueError("a listed set with items has the metadata of its first item")
 
     def to_json(self) -> dict[str, Any]:
-        """``{kind, name, item_count, first_sequence, last_sequence, metadata, source_key, attributes, created_at}``.
-        The last three are those of ``stored``, or null without it."""
+        """``{kind, name, item_count, first_sequence, last_sequence, metadata, source_key, attributes, created_at,
+        revision}``. The last four are those of ``stored``, or null without it."""
         stored = self.stored
         return {
             "kind": self.kind,
@@ -185,6 +259,7 @@ class ListedSet:
             "source_key": None if stored is None else stored.source_key,
             "attributes": None if stored is None else dict(stored.attributes),
             "created_at": None if stored is None else stored.created_at,
+            "revision": None if stored is None else stored.revision,
         }
 
 
@@ -359,6 +434,70 @@ class StoredSets(ABC):
         the one with ``source_key`` when it is given."""
 
     @abstractmethod
-    def update(self, owner: str, kind: str, name: str, attributes: Mapping[str, Any]) -> StoredSet | None:
-        """Replace the attributes of the stored set and return it, or return None when the owner has no such
-        stored set."""
+    def update(
+        self,
+        owner: str,
+        kind: str,
+        name: str,
+        attributes: Mapping[str, Any],
+        *,
+        expected_revision: int | None = None,
+        expected_instance_id: str | None = None,
+    ) -> StoredSet | None:
+        """Replace the attributes of the stored set, increment its ``revision`` by 1, and return it.
+
+        Return None on an unconditional update when the owner has no such stored set. Every accepted update increments
+        ``revision`` by 1 and keeps ``instance_id`` unchanged, including when ``attributes`` equal the current
+        attributes. Validate ``expected_revision`` and ``expected_instance_id`` with ``check_expected_version``. Check
+        that precondition first: raise ``SetRevisionConflictError`` when ``expected_revision`` is given and the
+        stored set is absent, its ``revision`` differs from ``expected_revision``, or ``expected_instance_id`` is
+        given and differs from ``instance_id``."""
+
+    @abstractmethod
+    def delete(
+        self,
+        owner: str,
+        kind: str,
+        name: str,
+        *,
+        expected_revision: int | None = None,
+        expected_instance_id: str | None = None,
+    ) -> bool:
+        """Delete the stored set when it is empty and unreferenced, and return True; return False on an unconditional
+        delete when the owner has no stored set, no item, no restorable deleted item, no hold, and no collection
+        reference for it.
+
+        Validate ``expected_revision`` and ``expected_instance_id`` with ``check_expected_version``. Check that
+        precondition first: raise ``SetRevisionConflictError`` when ``expected_revision`` is given and the stored set
+        is absent, its ``revision`` differs from ``expected_revision``, or ``expected_instance_id`` is given and
+        differs from ``instance_id``. Raise ``SetInUseError`` when ``source_key`` starts with a prefix in
+        ``PROTECTED_SOURCE_KEY_PREFIXES``, items remain in the set, any restorable deleted item still names the set,
+        a scenario holds it directly or through a collection, or (for ``benchmark``) a collection names it."""
+
+
+__all__ = [
+    "HOLD_ITEM_KINDS",
+    "HOLD_KINDS",
+    "INSTANCE_ID_PATTERN",
+    "MAX_SET_ATTRIBUTES_BYTES",
+    "PROTECTED_SOURCE_KEY_PREFIXES",
+    "RECIPE_ROUND_SOURCE_KEY_PREFIX",
+    "RECIPE_RUN_SOURCE_KEY_PREFIX",
+    "SET_KEYS",
+    "ListedSet",
+    "ScenarioHold",
+    "ScenarioHolds",
+    "SetInUseError",
+    "SetNotFoundError",
+    "SetRevisionConflictError",
+    "StoredSet",
+    "StoredSets",
+    "check_expected_version",
+    "check_held",
+    "check_hold",
+    "check_set_attributes",
+    "check_set_key",
+    "existing_set",
+    "held_sets",
+    "in_set",
+]

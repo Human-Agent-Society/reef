@@ -48,6 +48,8 @@ async def relay_routed_stream(
 ) -> web.StreamResponse:
     """Relay an open provider SSE stream and store its attempt before sending its receipt.
 
+    A stream that fails, or ends without a terminal event, ends without a receipt, and its connection closes: the
+    client reads a transport error. A stream that the engine aborted keeps its terminal frame and a normal end.
     A stream that ends early still gets one record. Closing the stream and recording the attempt also run
     when the client disconnects or the deployment cancels this request.
     """
@@ -73,7 +75,8 @@ async def relay_routed_stream(
         # An external target has no Reef capture: its stream ends at its terminal frame, as an opaque proxy's does.
         relay = SSERelay(request.path, response, for_codex=for_codex, captured_stream=False)
         async for chunk in upstream.chunks:
-            body.extend(chunk)
+            if upstream.record_response is None:
+                body.extend(chunk)
             if await relay.feed(chunk):
                 break
         if relay.terminal is None:
@@ -135,6 +138,9 @@ async def relay_routed_stream(
                         aborted=None,
                     )
                 )
+    if error is not None and error != INFERENCE_ABORT_ERROR and request.transport is not None:
+        # Standard SDKs accept a clean HTTP EOF even without an SSE terminal event.
+        request.transport.abort()
     return response
 
 

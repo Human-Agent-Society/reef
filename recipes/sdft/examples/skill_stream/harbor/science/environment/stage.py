@@ -31,8 +31,8 @@ import skills
 
 TASK = json.loads((Path(__file__).with_name("task.json")).read_text())["task"]
 EPOCHS = int(os.environ.get("SDFT_EPOCHS", "2"))
-# MUST equal job_samples and global-batch-size in config.json, the config of the recipe's run.
-PROMPTS_PER_STEP = int(os.environ.get("SDFT_PROMPTS_PER_STEP", "32"))
+#: job_samples and global-batch-size of config.json, the config of the recipe's run: one step is one job.
+PROMPTS_PER_STEP = 32
 SEED = int(os.environ.get("SDFT_SEED", "42"))
 MAX_TOKENS = int(os.environ.get("SDFT_MAX_TOKENS", "2048"))
 EVAL_EVERY = int(os.environ.get("SDFT_EVAL_EVERY", "10"))

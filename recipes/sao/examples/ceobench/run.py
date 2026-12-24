@@ -20,6 +20,7 @@ so the adapter on disk is the one the rollout ended with.
 """
 
 import asyncio
+import http.client
 import os
 import time
 import urllib.error
@@ -51,21 +52,25 @@ SERVICE_GONE = -1
 def training_step_count(steps: ScenarioStatus) -> int | None:
     """The trained versions that served so far; ``None`` while the service is busy or loads a version.
 
-    A timeout and a 503 are "try again". A refused connection or another HTTP rejection is terminal: the stack is
-    gone, or this loop is talking to something that is not its deployment.
+    A timeout, a lost connection and an HTTP status from 500 are "try again". A refused connection or an HTTP rejection
+    is terminal: the stack is gone, or this loop is talking to something that is not its deployment.
     """
     try:
         return steps.served_steps()
     except urllib.error.HTTPError as error:
-        return None if error.code == 503 else SERVICE_GONE
+        return None if error.code >= 500 else SERVICE_GONE
     except urllib.error.URLError as error:
         return SERVICE_GONE if isinstance(error.reason, ConnectionRefusedError) else None
-    except TimeoutError:
+    except (OSError, http.client.HTTPException):
         return None
 
 
 def wait_for_training() -> int:
-    """Block until the count of trained versions that served stops moving; return that count."""
+    """Block until the count of trained versions that served stops moving; return that count.
+
+    Only a read that gives the same count ``TRAIN_QUIET_S`` after the last change shows that training stopped. A read
+    that fails, or that finds Reef loading a version, does not.
+    """
     steps = ScenarioStatus(SERVICE_URL, SCENARIO, TOKEN)
     deadline = time.time() + TRAIN_DRAIN_TIMEOUT_S
     last, last_change = training_step_count(steps), time.time()
@@ -74,11 +79,14 @@ def wait_for_training() -> int:
             print("    WARNING: the Reef server is not reachable; skipping the training drain")
             return 0
         time.sleep(10)
+        read_at = time.time()
         current = training_step_count(steps)
-        if current is not None and current != last:
+        if current is None:
+            continue
+        if current != last:
             last, last_change = current, time.time()
-        elif time.time() - last_change >= TRAIN_QUIET_S:
-            return last or 0
+        elif read_at - last_change >= TRAIN_QUIET_S:
+            return current
     print(f"    WARNING: training still moving after {TRAIN_DRAIN_TIMEOUT_S}s")
     return last or 0
 

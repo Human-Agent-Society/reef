@@ -114,8 +114,9 @@ def call_view(record: AgentRecord) -> dict[str, Any] | None:
 def train(dispatcher: Dispatcher, credential: RoundCredential, body: Mapping[str, JsonValue]) -> dict[str, JsonValue]:
     """File a training request of the scenario, as ``POST /reef/train`` does, and answer ``{request_id}``.
 
-    ``body`` is ``{key, sets, objective?, parameters?, train_from?, text?}``. ``sets``, ``train_from`` and ``text`` are
-    those of a training request; ``parameters`` is a JSON object of job parameters, and ``objective`` goes in it as
+    ``body`` is ``{key, sets?, objective?, parameters?, train_from?, text?}``. ``sets``, ``train_from`` and ``text``
+    are those of a training request, which has no ``sets`` when its text alone gives the job its input (a harness
+    method such as ``reefine``); ``parameters`` is a JSON object of job parameters, and ``objective`` goes in it as
     ``parameters.objective``, which must be one of the run's ``objectives`` when it is given. ``session`` and
     ``artifact_id`` are empty: the request comes from no person's session. The text defaults to one of the run and
     the key, the same in every round, so a later round can repeat the call.
@@ -145,7 +146,8 @@ def train(dispatcher: Dispatcher, credential: RoundCredential, body: Mapping[str
     request: dict[str, JsonValue] = {
         "session": "",
         "artifact_id": "",
-        "sets": body.get("sets"),
+        # A body without the key makes a request without it: a given empty list or null is no list of sets.
+        **({"sets": body["sets"]} if "sets" in body else {}),
         "parameters": parameters,
         "text": body.get("text") or f"recipe run {credential.run_id}: {key}",
         **({"train_from": body["train_from"]} if body.get("train_from") is not None else {}),

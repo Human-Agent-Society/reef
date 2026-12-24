@@ -11,7 +11,6 @@ from tests.support.trajectory_uploads import dispatcher_for
 
 from reef.control.api.app import assemble_evaluations
 from reef.control.evaluations.activations import ACTIVATION_ATTEMPTS
-from reef.control.recipe.base import Recipe
 from reef.core.errors import CommitPendingError
 from reef.core.evaluation.policy import PolicyEvaluation, PolicyHarness, PolicyModel
 from reef.core.evaluation.requests import ArtifactEvaluationRequest
@@ -68,7 +67,7 @@ def test_fail_stopped_reconciles_persisted_pending_activation(
     dispatcher_stack, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     dispatcher = dispatcher_stack.enter_context(
-        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(StubInferenceRuntime()))
+        dispatcher_for(tmp_path, live=served_weights_live(StubInferenceRuntime()))
     )
     dispatcher.lifecycle.create_scenario("s")
     results = assemble_evaluations(dispatcher).results
@@ -98,7 +97,7 @@ def test_exhausted_activation_attempts_stay_pending_until_reconciled(
     dispatcher_stack, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     dispatcher = dispatcher_stack.enter_context(
-        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(StubInferenceRuntime()))
+        dispatcher_for(tmp_path, live=served_weights_live(StubInferenceRuntime()))
     )
     dispatcher.lifecycle.create_scenario("s")
     results = assemble_evaluations(dispatcher).results
@@ -140,7 +139,7 @@ def test_permanent_failure_clears_pending_activation(
     dispatcher_stack, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     dispatcher = dispatcher_stack.enter_context(
-        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(StubInferenceRuntime()))
+        dispatcher_for(tmp_path, live=served_weights_live(StubInferenceRuntime()))
     )
     dispatcher.lifecycle.create_scenario("s")
     results = assemble_evaluations(dispatcher).results
@@ -164,7 +163,7 @@ def test_superseding_activation_clears_older_pending_activation(
     dispatcher_stack, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     dispatcher = dispatcher_stack.enter_context(
-        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(StubInferenceRuntime()))
+        dispatcher_for(tmp_path, live=served_weights_live(StubInferenceRuntime()))
     )
     dispatcher.lifecycle.create_scenario("s")
     results = assemble_evaluations(dispatcher).results
@@ -195,7 +194,7 @@ def test_superseding_activation_clears_older_pending_activation(
 
 def test_end_persists_pending_activation_atomically_with_finish(dispatcher_stack, tmp_path: Path) -> None:
     dispatcher = dispatcher_stack.enter_context(
-        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(StubInferenceRuntime()))
+        dispatcher_for(tmp_path, live=served_weights_live(StubInferenceRuntime()))
     )
     dispatcher.lifecycle.create_scenario("s")
     results = assemble_evaluations(dispatcher).results
@@ -217,7 +216,7 @@ def test_activation_rule_error_still_finishes_and_later_activation_clears_older_
     dispatcher_stack, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     dispatcher = dispatcher_stack.enter_context(
-        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(StubInferenceRuntime()))
+        dispatcher_for(tmp_path, live=served_weights_live(StubInferenceRuntime()))
     )
     dispatcher.lifecycle.create_scenario("s")
     results = assemble_evaluations(dispatcher).results
@@ -256,7 +255,7 @@ def test_reopened_evaluation_drops_queued_activation_retry(
     dispatcher_stack, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     dispatcher = dispatcher_stack.enter_context(
-        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(StubInferenceRuntime()))
+        dispatcher_for(tmp_path, live=served_weights_live(StubInferenceRuntime()))
     )
     dispatcher.lifecycle.create_scenario("s")
     results = assemble_evaluations(dispatcher).results
@@ -295,7 +294,7 @@ def test_transient_marker_read_failure_requeues_activation_retry(
     dispatcher_stack, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     dispatcher = dispatcher_stack.enter_context(
-        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(StubInferenceRuntime()))
+        dispatcher_for(tmp_path, live=served_weights_live(StubInferenceRuntime()))
     )
     dispatcher.lifecycle.create_scenario("s")
     results = assemble_evaluations(dispatcher).results

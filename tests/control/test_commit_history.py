@@ -22,8 +22,13 @@ import pytest
 from tests.support.component_trainers import checked_commit
 from tests.support.coordination import memory_coordination
 from tests.support.fixed_recipe import FixedRecipe
-from tests.support.harness_jobs import harness_recipe
-from tests.support.harness_service import harness_repository
+from tests.support.harness_jobs import HarnessJobs, harness_jobs
+from tests.support.harness_service import (
+    create_harness_scenario,
+    harness_dispatcher,
+    harness_repository,
+    train_request,
+)
 from tests.support.policy_recipe import TestPolicyRecipe
 from tests.support.polling import wait_until
 from tests.support.records import report, token_inference
@@ -854,17 +859,14 @@ def test_checkpoint_status_metrics_survive_without_a_commit_log(tmp_path) -> Non
 
 def build_harness_evolve_dispatcher(
     tmp_path, backend_factory, *, method=lambda workspace, services: None, agent_record_dir=None
-):
-    """A dispatcher over a pi harness recipe; these tests need an artifact-producing recipe, not its semantics."""
-    recipe, live = harness_recipe(tmp_path, method)
-    return assemble_dispatcher(
-        backend_factory,
-        live=live,
-        local_artifact_dir=tmp_path / "staged",
-        scenario_storage=SQLiteScenarioStorage(agent_record_dir),
-        coordination=memory_coordination(),
-        recipes=FixedRecipe(recipe),
-    ).start()
+) -> tuple[Dispatcher, HarnessJobs]:
+    """A dispatcher over a pi harness that trains on requests, and the jobs of its requests; these tests need a
+    training that makes artifacts, not its semantics."""
+    jobs, live = harness_jobs(tmp_path, method)
+    dispatcher = harness_dispatcher(
+        tmp_path, live, repository=backend_factory, storage=SQLiteScenarioStorage(agent_record_dir)
+    )
+    return dispatcher, jobs
 
 
 def trace_inference(
@@ -884,18 +886,27 @@ def trace_inference(
 trace_report = partial(report, scenario="skills", score=0.0)
 
 
+def train(dispatcher: Dispatcher, jobs: HarnessJobs, request_id: str, *, scenario: str = "skills") -> None:
+    """Accept the training request ``request_id`` of ``scenario``, which runs one job of ``jobs``."""
+    dispatcher.records.accept_request(scenario, train_request(request_id, jobs), request_id=request_id)
+
+
 @pytest.mark.unit
 def test_harness_growth_does_not_block_acceptance_or_other_scenarios(tmp_path) -> None:
     started = Event()
     release = Event()
 
     def blocking_method(workspace, services):
-        if workspace.traces()[0].record != "a-i1":
+        if workspace.request().id != "a-t1":
             return
         started.set()
         assert release.wait(10)
 
-    dispatcher = build_harness_evolve_dispatcher(tmp_path, harness_repository(tmp_path), method=blocking_method)
+    dispatcher, jobs = build_harness_evolve_dispatcher(tmp_path, harness_repository(tmp_path), method=blocking_method)
+    for name in ("skills-a", "skills-b"):
+        create_harness_scenario(dispatcher, name)
+    train(dispatcher, jobs, "a-t1", scenario="skills-a")
+    assert started.wait(5), "harness growth did not start in time"
     dispatcher.records.accept_record(trace_inference("a-i1", scenario="skills-a"))
 
     returned = Event()
@@ -913,7 +924,6 @@ def test_harness_growth_does_not_block_acceptance_or_other_scenarios(tmp_path) -
 
     request = Thread(target=accept_report)
     request.start()
-    assert started.wait(5), "harness growth did not start in time"
     status_values = []
     status_returned = Event()
 
@@ -935,10 +945,7 @@ def test_harness_growth_does_not_block_acceptance_or_other_scenarios(tmp_path) -
         # The step's job is submitted, and runs while the scenario takes reports.
         assert status["commit_number"] == 1
         assert status["last_training_commit"]["metrics"]["training_job"]["event"] == "submitted"
-        dispatcher.records.accept_record(trace_inference("b-i1", scenario="skills-b"))
-        dispatcher.records.accept_record(
-            trace_report("b-r1", "b-i1", scenario="skills-b"),
-        )
+        train(dispatcher, jobs, "b-t1", scenario="skills-b")
         wait_for_commit(dispatcher, 1, scenario="skills-b")
     finally:
         release.set()
@@ -953,7 +960,7 @@ def test_harness_growth_does_not_block_acceptance_or_other_scenarios(tmp_path) -
 
 
 @pytest.mark.unit
-def test_a_failed_harness_job_ends_with_its_error_and_the_next_batch_trains(tmp_path) -> None:
+def test_a_failed_harness_job_ends_with_its_error_and_the_next_request_trains(tmp_path) -> None:
     calls = 0
     should_fail = True
 
@@ -963,21 +970,20 @@ def test_a_failed_harness_job_ends_with_its_error_and_the_next_batch_trains(tmp_
         if should_fail:
             raise RuntimeError("the method failed")
 
-    dispatcher = build_harness_evolve_dispatcher(tmp_path, harness_repository(tmp_path), method=method)
-    dispatcher.records.accept_record(trace_inference("i1"))
-    dispatcher.records.accept_record(trace_report("r1", "i1"))
+    dispatcher, jobs = build_harness_evolve_dispatcher(tmp_path, harness_repository(tmp_path), method=method)
+    create_harness_scenario(dispatcher, "skills")
+    train(dispatcher, jobs, "t1")
 
-    # The step's job fails, and its end names the error: the job consumed the batch, and no step runs it again.
+    # The step's job fails, and its end names the error: the job consumed the request, and no step runs it again.
     wait_for_commit(dispatcher, 2, scenario="skills")
     committed = dispatcher.training_status.build()["scenarios"]["skills"]["last_training_commit"]
-    assert committed["metrics"]["skipped"] == "step failed"
+    assert committed["metrics"]["skipped"] == "request failed"
     assert committed["metrics"]["error"] == "RuntimeError: the method failed"
     assert committed["metrics"]["training_job"]["event"] == "failed"
     assert calls == 1
 
     should_fail = False
-    dispatcher.records.accept_record(trace_inference("i2"))
-    dispatcher.records.accept_record(trace_report("r2", "i2"))
+    train(dispatcher, jobs, "t2")
     wait_for_commit(dispatcher, 4, scenario="skills")
     assert calls == 2
     committed = dispatcher.training_status.build()["scenarios"]["skills"]["last_training_commit"]
@@ -1160,11 +1166,10 @@ def test_a_commit_failure_keeps_one_retryable_batch_and_one_record(tmp_path, mon
 def test_durable_local_backend_recovers_after_post_commit_notification_failure(tmp_path) -> None:
     synchronization_timeout_seconds = 10
     agent_record_dir = tmp_path / "agent-record"
-    dispatcher = build_harness_evolve_dispatcher(
+    dispatcher, jobs = build_harness_evolve_dispatcher(
         tmp_path, harness_repository(tmp_path), agent_record_dir=agent_record_dir
     )
-    original = dispatcher.lifecycle.registry.get_or_create("skills")
-    assert original is not None
+    original = create_harness_scenario(dispatcher, "skills")
     # The creation's artifact is the scenario's root snapshot.
     activation_target = original.repository.materialize(original.repository.start_artifact).artifact_id
     release_failed = Event()
@@ -1188,6 +1193,7 @@ def test_durable_local_backend_recovers_after_post_commit_notification_failure(t
     dispatcher.lifecycle.registry.reload = blocking_reload
     dispatcher.records.accept_record(trace_inference("i1"))
     dispatcher.records.accept_record(trace_report("r1", "i1"))
+    train(dispatcher, jobs, "t1")
 
     assert release_failed.wait(synchronization_timeout_seconds)
     assert reload_started.wait(synchronization_timeout_seconds)
@@ -1230,8 +1236,7 @@ def test_durable_local_backend_recovers_after_post_commit_notification_failure(t
     assert records[1].metrics is not None
     assert records[1].metrics["skipped"] == "the method left the head tree unchanged"
 
-    dispatcher.records.accept_record(trace_inference("i2"))
-    dispatcher.records.accept_record(trace_report("r2", "i2"))
+    train(dispatcher, jobs, "t2")
     wait_for_commit(dispatcher, 4, scenario="skills")
 
     assert [record.commit_number for record in committed_records(agent_record_dir, scenario="skills")] == [1, 2, 3, 4]
@@ -1253,10 +1258,12 @@ def test_no_artifact_commit_appends_a_record_and_survives_a_restart(tmp_path) ->
     """
     agent_record_dir = tmp_path / "agent-record"
     backend_factory = harness_repository(tmp_path)
-    first = build_harness_evolve_dispatcher(tmp_path, backend_factory, agent_record_dir=agent_record_dir)
+    first, jobs = build_harness_evolve_dispatcher(tmp_path, backend_factory, agent_record_dir=agent_record_dir)
+    create_harness_scenario(first, "skills")
     first.records.accept_record(trace_inference("i1"))
     first.records.accept_record(trace_report("r1", "i1"))
-    # The step's job commits its submission, which consumes the batch, and its end.
+    train(first, jobs, "t1")
+    # The step's job commits its submission, which consumes the request, and its end.
     wait_for_commit(first, 2, scenario="skills")
     scenario = first.lifecycle.registry.get_or_create("skills")
     assert scenario.commit_number == 2
@@ -1272,9 +1279,9 @@ def test_no_artifact_commit_appends_a_record_and_survives_a_restart(tmp_path) ->
     state = JobLoopState.from_dict(ended.algorithm_state)
     assert state.jobs == () and state.finished_jobs == 1 and state.last_job.event == "finished"
     assert submitted.high_water_sequence == ended.high_water_sequence == 2
-    assert submitted.consumed_ids == frozenset({"i1", "r1", consumed_sample_id(stage_item_id("skills", "r1:0"))})
+    assert submitted.consumed_ids == frozenset({"t1"})
 
-    second = build_harness_evolve_dispatcher(tmp_path, backend_factory, agent_record_dir=agent_record_dir)
+    second, jobs = build_harness_evolve_dispatcher(tmp_path, backend_factory, agent_record_dir=agent_record_dir)
     recovered = second.lifecycle.registry.get_or_create("skills")
     assert recovered.commit_number == 2
     assert recovered.trainer.state == ended.algorithm_state

@@ -35,19 +35,6 @@ from reef.core.errors import (
     UpstreamStatusError,
 )
 from reef.core.evaluation.policy import PolicyModel
-from reef.core.http.wire import (
-    ARTIFACT_HEADER,
-    ATTEMPT_HEADER,
-    BINDING_HEADER,
-    CLIENT_RECORDS_CUT_HEADER,
-    PARENT_HEADER,
-    RECORD_HEADER,
-    ROLLOUT_HEADER,
-    SCENARIO_HEADER,
-    SERVED_MODEL_HEADER,
-    SESSION_KEY_HEADER,
-    TAG_HEADER_PREFIX,
-)
 from reef.core.messages import Message
 from reef.core.plugins import Plugin, PluginConfigError, PluginReference
 from reef.core.serving import ServedArtifact
@@ -95,6 +82,19 @@ from reef.inference.types import (
     RuntimeLoadMismatchError,
     converted_apis,
     new_runtime_load_id_incarnation,
+)
+from reef.protocol.headers import (
+    ARTIFACT_HEADER,
+    ATTEMPT_HEADER,
+    BINDING_HEADER,
+    CLIENT_RECORDS_CUT_HEADER,
+    PARENT_HEADER,
+    RECORD_HEADER,
+    ROLLOUT_HEADER,
+    SCENARIO_HEADER,
+    SERVED_MODEL_HEADER,
+    SESSION_KEY_HEADER,
+    TAG_HEADER_PREFIX,
 )
 
 __all__ = [

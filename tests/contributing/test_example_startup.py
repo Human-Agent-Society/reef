@@ -31,6 +31,9 @@ def test_example_startup_and_cleanup(tmp_path: Path, example: str, mode: str) ->
     tmp_path.mkdir(parents=True)
     script = tmp_path / "run.sh"
     shutil.copyfile(ROOT / example / "run.sh", script)
+    recipe_script = tmp_path.parents[1] / "recipe" / "src" / "round.py"
+    recipe_script.parent.mkdir(parents=True)
+    recipe_script.write_text("# the first version")
     commands = tmp_path / "bin"
     commands.mkdir()
     _write_command(
@@ -51,6 +54,8 @@ if sys.argv[1:2] == ['run_config.py']:
 if sys.argv[1:4] == ['-m', 'reef', 'recipe']:
     with open('work/recipe-commands', 'a') as commands:
         print(*sys.argv[4:], file=commands)
+    if os.environ.get('REEF_TEST_RECIPE_FAILS'):
+        raise SystemExit(1)  # Reef does not answer the status, and refuses a second run.
     if sys.argv[4] == 'run':
         Path('work/recipe-run').write_text(' '.join(sys.argv[4:]))
         print('  "run_id": "r1",')
@@ -166,7 +171,7 @@ raise SystemExit(0 if mode in ('ready', 'workload-error') and Path('work/service
             started = (tmp_path / "work/recipe-run").read_text()
             model = Path(env["HOME"]) / "models" / "Qwen2.5-1.5B-Instruct"
             assert started == (
-                f"run sao-smoke {tmp_path}/../../recipe --model {model} --config @{tmp_path}/work/config.json"
+                f"run sao-smoke {tmp_path}/../../recipe --model {model} --config @{tmp_path}/work/new-config.json"
             )
             # A second start goes on with that run, and refuses another config.
             (tmp_path / "work/recipe-run").write_text("the first start")
@@ -181,6 +186,42 @@ raise SystemExit(0 if mode in ('ready', 'workload-error') and Path('work/service
                 )
                 assert again.returncode == code, again.stderr
                 assert ("runs the recipe with another config" in again.stderr) == (config == "other.json")
+            # A start that Reef refuses changes nothing of what is known about the run.
+            source = recipe_script.read_text()
+            recipe_script.write_text("# the next version")
+            again = subprocess.run(
+                ["bash", str(script)],
+                cwd=tmp_path,
+                env={**env, "SAO_CONFIG_JSON": "other.json", "REEF_TEST_RECIPE_FAILS": "1"},
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            assert again.returncode == 1, again.stderr
+            assert (tmp_path / "work/config.json").read_text() == "config.json"
+            assert (tmp_path / "work/recipe/src/round.py").read_text() == source
+            recipe_script.write_text(source)
+            # Python's cache is no part of the recipe. Another source is another recipe, and so is one that is not known.
+            (recipe_script.parent / "__pycache__").mkdir()
+            (recipe_script.parent / "__pycache__" / "round.pyc").write_text("")
+            for change, code in (
+                (lambda: None, expected),
+                (lambda: recipe_script.write_text("# the next version"), 1),
+                (lambda: shutil.rmtree(tmp_path / "work/recipe"), 1),
+            ):
+                change()
+                again = subprocess.run(
+                    ["bash", str(script)], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=30
+                )
+                assert again.returncode == code, again.stderr
+                refused = "another version of the recipe" in again.stderr and "move ./work away" in again.stderr
+                assert refused == (code != expected)
+            # An earlier start began the run, and stopped before it wrote the config.
+            (tmp_path / "work/config.json").unlink()
+            again = subprocess.run(
+                ["bash", str(script)], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=30
+            )
+            assert again.returncode == 1 and "its config is not known" in again.stderr, again.stderr
             assert (tmp_path / "work/recipe-run").read_text() == "the first start"
         if mode not in ("ready", "workload-error", "signal"):
             assert "Reef failed to start" in stderr
@@ -195,3 +236,21 @@ raise SystemExit(0 if mode in ('ready', 'workload-error') and Path('work/service
         with suppress(ProcessLookupError):
             os.killpg(process.pid, signal.SIGKILL)
         process.communicate(timeout=5)
+
+
+@pytest.mark.parametrize(
+    "example",
+    ["recipes/sao/examples/imo_answerbench", "recipes/sao/examples/ceobench", "recipes/sdft/examples/skill_stream"],
+)
+def test_only_the_owner_reads_the_token_that_a_launcher_makes(tmp_path: Path, example: str) -> None:
+    [command] = [line for line in (ROOT / example / "run.sh").read_text().splitlines() if "openssl rand" in line]
+    (tmp_path / "work").mkdir()
+    subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", f"umask 022\n{command}"],
+        cwd=tmp_path,
+        env={**os.environ, "RUN_DIR": str(tmp_path / "work")},
+        check=True,
+    )
+    token = tmp_path / "work" / "token"
+    assert token.read_text().strip()
+    assert token.stat().st_mode & 0o777 == 0o600

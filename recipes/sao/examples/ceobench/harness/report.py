@@ -37,13 +37,13 @@ engine served it and Reef recorded it, but the trainer could not hold it,
 so it stays evaluation-only.
 """
 
+import http.client
 import json
 import logging
 import re
 import statistics
 import threading
 import time
-import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
@@ -110,6 +110,41 @@ class ScoreScale:
         return max(-SCORE_CAP, min(SCORE_CAP, clipped / scale))
 
 
+class TurnRecord(TypedDict):
+    """A successfully served turn linked to its receipt and simulated week.
+
+    ``decision`` is the company-changing call the turn made, or ``None`` when it only read. ``finish_reason`` is that
+    of the chat completion, or ``None`` when it gives none.
+    """
+
+    receipt: str
+    tokens: int
+    week: int
+    decision: str | None
+    finish_reason: str | None
+
+
+#: The finish reasons of a chat completion with which a reply does not train: its token limit, an abort of the engine,
+#: a filter, an error. The recipe leaves such a turn out (``recipe/src/replies.py``).
+UNTRAINED_FINISH_REASONS = frozenset({"length", "abort", "content_filter", "error"})
+
+
+def turn_trains(turn: TurnRecord, max_tokens: int) -> bool:
+    """Whether ``turn`` is reported and trains: a decision whose reply ended normally, of at most ``max_tokens`` tokens
+    when that is above 0."""
+    return (
+        turn["decision"] is not None
+        and turn["finish_reason"] not in UNTRAINED_FINISH_REASONS
+        and (not max_tokens or turn["tokens"] <= max_tokens)
+    )
+
+
+def turn_finish_reason(turn: dict) -> str | None:
+    """The finish reason of a captured turn's first choice, or ``None`` when its response gives none."""
+    choices = (turn.get("response") or {}).get("choices") or []
+    return choices[0].get("finish_reason") if choices else None
+
+
 def post_week_reports(
     client: ReefClient,
     scenario: str,
@@ -122,26 +157,26 @@ def post_week_reports(
     value_end: float,
     credit: float,
     score: float,
-    turns: Sequence[tuple[str, int, str | None]],
+    turns: Sequence[TurnRecord],
     max_tokens: int = 0,
 ) -> list[dict]:
     """Report one finished week against the receipts of its decision turns.
 
-    ``turns`` are ``(receipt, tokens, decision)`` triples in call order, the
-    decision being the company-changing call the turn made or ``None`` when
-    it only read; ``score`` is the scaled ``credit`` and is what Reef trains
+    ``turns`` are the week's turns in call order. The ones that train
+    (``turn_trains``) are reported; ``score`` is the scaled ``credit`` and is what Reef trains
     on, the rest travels along for the record.
     """
-    decisions = sum(1 for receipt, tokens, decision in turns if decision is not None)
+    decisions = sum(1 for turn in turns if turn["decision"] is not None)
     feedback = (
         f"ceobench week {week} (from day {day}): credit {credit:.4f}, score {score:.2f};"
         f" value {value_start:.0f} -> {value_end:.0f} (cash {cash_start:.0f} -> {cash_end:.0f})"
         f" over {decisions} decision turns of {len(turns)}"
     )
     posted = []
-    for index, (receipt, tokens, decision) in enumerate(turns):
-        if decision is None or (max_tokens and tokens > max_tokens):
+    for index, turn in enumerate(turns):
+        if not turn_trains(turn, max_tokens):
             continue
+        receipt = turn["receipt"]
         payload = {
             # A report id derived from the receipt makes a duplicate post a
             # no-op on Reef's side, not a second report about the same turn.
@@ -158,7 +193,7 @@ def post_week_reports(
                     "value_start": value_start,
                     "value_end": value_end,
                     "credit": credit,
-                    "decision": decision,
+                    "decision": turn["decision"],
                     "turn": index,
                     "turns": len(turns),
                     "decisions": decisions,
@@ -243,16 +278,7 @@ class WeekRecord:
     """The opening state and captured decision turns of one simulated week."""
 
     start: WeekStart
-    turns: list[tuple[str, int, str | None]] = field(default_factory=list)
-
-
-class TurnRecord(TypedDict):
-    """A successfully served turn linked to its receipt and simulated week."""
-
-    receipt: str
-    tokens: int
-    week: int
-    decision: str | None
+    turns: list[TurnRecord] = field(default_factory=list)
 
 
 def dashboards(content: str) -> list[WeekStart]:
@@ -374,9 +400,10 @@ class WeekRecords:
                 "tokens": turn_tokens(turn),
                 "week": week,
                 "decision": turn_decision(turn, self.scripts),
+                "finish_reason": turn_finish_reason(turn),
             }
             self.turns.append(record)
-            self.weeks[week].turns.append((record["receipt"], record["tokens"], record["decision"]))
+            self.weeks[week].turns.append(record)
             records.append(record)
         return records
 
@@ -448,7 +475,7 @@ class WeekRecords:
                     "credit": closing[2],
                     "score": self.scores.get(week),
                     "turns": len(entry.turns),
-                    "decisions": sum(1 for receipt, tokens, decision in entry.turns if decision is not None),
+                    "decisions": sum(1 for turn in entry.turns if turn["decision"] is not None),
                     "reported": week in self.posted,
                 }
             )
@@ -493,7 +520,7 @@ class ScenarioStatus(TrainingStepCount):
     def training_steps(self) -> int | None:
         try:
             return self.served_steps()
-        except (urllib.error.URLError, TimeoutError, ValueError):
+        except (OSError, http.client.HTTPException, ValueError):  # no answer, or one that broke off
             return None
 
 

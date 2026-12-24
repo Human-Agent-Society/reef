@@ -15,10 +15,8 @@ from pathlib import Path
 
 import pytest
 from tests.support.coordination import memory_coordination
-from tests.support.fixed_recipe import FixedRecipe
-from tests.support.policy_recipe import TestPolicyRecipe
 from tests.support.polling import wait_until
-from tests.support.records import report, token_inference
+from tests.support.request_training import file_request, trained_sessions
 from tests.support.runtime_stubs import StubTrainingComponent, live_objects
 
 from reef.artifact.artifact import Artifact, ArtifactConflictError
@@ -62,7 +60,7 @@ def run_workers(thread_count: int, worker: Callable[[int], None]) -> None:
         tuple(executor.map(run, range(thread_count)))
 
 
-#: The commits of one batch: the job's submission, its one checkpoint and its end.
+#: The commits of one request: the job's submission, its one checkpoint and its end.
 COMMITS_PER_JOB = 3
 
 
@@ -78,7 +76,7 @@ def wait_for_jobs(dispatcher: Dispatcher, expected: int) -> None:
 def poll_jobs_quickly(dispatcher: Dispatcher) -> None:
     """Poll each queue in the training path quickly.
 
-    Every batch needs samples and a job check before training, and the start of
+    Every request needs a job check before training, and the start of
     the last checkpoint's serving. Leaving any of these queues at its production
     interval adds a wait to each of the sequential jobs.
     """
@@ -107,10 +105,10 @@ def test_activate_requires_the_observed_head(tmp_path) -> None:
 
 
 @pytest.mark.unit
-def test_concurrent_accepts_train_and_commit_exactly_once_per_batch(tmp_path, monkeypatch) -> None:
+def test_concurrent_requests_train_and_commit_exactly_once_each(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr("reef.control.workers.training.POLL_SECONDS", 0.01)
     component = CountingComponent(tmp_path / "checkpoints")
-    pairs_per_thread = 2
+    requests_per_thread = 2
     thread_count = 4
     with closing(
         assemble_dispatcher(
@@ -119,26 +117,26 @@ def test_concurrent_accepts_train_and_commit_exactly_once_per_batch(tmp_path, mo
             local_artifact_dir=tmp_path / "staged",
             scenario_storage=SQLiteScenarioStorage(),
             coordination=memory_coordination(),
-            recipes=FixedRecipe(TestPolicyRecipe(max_artifact_lag=pairs_per_thread * thread_count)),
         ).start()
     ) as dispatcher:
         poll_jobs_quickly(dispatcher)
-        base_artifact_id = dispatcher.lifecycle.registry.get_or_create("math").serving_artifact_id()
+        dispatcher.lifecycle.registry.get_or_create("math")
 
         def worker(seed: int) -> None:
-            for offset in range(pairs_per_thread):
-                index = seed * pairs_per_thread + offset
-                # Accepts race with commits: the lag window keeps each record trainable under every later artifact.
-                dispatcher.records.accept_record(token_inference(f"i{index}", artifact_id=base_artifact_id))
-                dispatcher.records.accept_record(report(f"r{index}", f"i{index}"))
+            for offset in range(requests_per_thread):
+                # Accepts race with commits.
+                file_request(dispatcher, "math", f"t{seed * requests_per_thread + offset}")
 
         run_workers(thread_count, worker)
 
-        total = pairs_per_thread * thread_count
+        total = requests_per_thread * thread_count
         wait_for_jobs(dispatcher, total)
         scenario = dispatcher.lifecycle.registry.get_or_create("math")
         assert component.train_calls == total
         assert len({job.job_id for job in component.submitted}) == total
+        assert sorted(session for job in component.submitted for session in trained_sessions(job)) == [
+            f"t{index}" for index in range(total)
+        ]
         assert scenario.trainer.state["jobs"] == []
         assert scenario.commit_number == COMMITS_PER_JOB * total
         # Each job published one saved checkpoint; the head is the last one.

@@ -3,25 +3,32 @@
 from __future__ import annotations
 
 import atexit
+import io
 import json
+import logging
 import math
 import os
+import queue
 import tarfile
-import tempfile
 import threading
 from collections.abc import Iterator, Mapping, Sequence
+from pathlib import Path
 from typing import Any, BinaryIO, Self
 from urllib.parse import urlencode
 
 import httpx
 
+from reef.core.errors import InternalError
 from reef.core.http import remote
 from reef.core.http.remote import CONTROL_PATH, DEFAULT_ENGINE_GROUP, OWNER_SEQUENCE_HEADER, engine_group_url
 from reef.core.weight_layout import WEIGHT_LAYOUTS, WeightFiles, WeightLayout
 from reef.inference.deployment import InferenceConnection, InferenceResources, InferenceService
-from reef.inference.engine_contracts import InferenceBackend
+from reef.inference.engine_contracts import InferenceBackend, StagedWeightLoad
 from reef.inference.remote.config import RemoteInferenceSettings
 from reef.inference.types import InferenceOwnerLostError
+from reef.protocol.base import ReefError
+
+logger = logging.getLogger(__name__)
 
 #: Bound on one control call other than an engine start; a full-weight upload legitimately takes hours.
 CONTROL_TIMEOUT_S = 14_400
@@ -32,6 +39,135 @@ UPLOAD_STREAM_CHUNK_BYTES = 1024 * 1024
 def read_upload_chunks(upload: BinaryIO) -> Iterator[bytes]:
     while chunk := upload.read(UPLOAD_STREAM_CHUNK_BYTES):
         yield chunk
+
+
+class UploadAbortedError(ReefError):
+    """Raised inside the tar producer thread when the HTTP upload stops reading early."""
+
+
+class TarQueueWriter(io.RawIOBase):
+    """Buffered writer that pushes tar bytes onto a bounded queue for streaming HTTP upload.
+
+    Values: ``chunk_queue`` carries non-empty ``bytes`` chunks, ``None`` for EOF, or an ``Exception`` on failure.
+    ``stop_event`` stops a blocked ``put`` when the reader closes early. ``buffer`` accumulates up to
+    ``UPLOAD_STREAM_CHUNK_BYTES`` before flushing a chunk to ``chunk_queue``.
+    Purpose: ``TarUploadStream`` gives one ``tarfile.open(..., mode="w|")`` writer thread a sequential sink that
+    never stages a temporary ``.tar`` file on disk.
+    """
+
+    def __init__(self, chunk_queue: queue.Queue[bytes | Exception | None], stop_event: threading.Event) -> None:
+        self.chunk_queue = chunk_queue
+        self.stop_event = stop_event
+        self.buffer = bytearray()
+
+    def writable(self) -> bool:
+        return True
+
+    def write(self, data: Any) -> int:
+        view = memoryview(data)
+        if not view:
+            return 0
+        self.buffer.extend(view)
+        while len(self.buffer) >= UPLOAD_STREAM_CHUNK_BYTES:
+            chunk = bytes(self.buffer[:UPLOAD_STREAM_CHUNK_BYTES])
+            self.buffer = self.buffer[UPLOAD_STREAM_CHUNK_BYTES:]
+            self.emit(chunk)
+        return len(view)
+
+    def flush(self) -> None:
+        if self.buffer:
+            chunk = bytes(self.buffer)
+            self.buffer.clear()
+            self.emit(chunk)
+
+    def emit(self, chunk: bytes) -> None:
+        while not self.stop_event.is_set():
+            try:
+                self.chunk_queue.put(chunk, timeout=0.1)
+                return
+            except queue.Full:
+                continue
+        raise UploadAbortedError("tar upload stopped before finishing")
+
+
+class TarUploadStream:
+    """Stream a weight directory as a tar archive from one producer thread to an HTTP iterator.
+
+    Values: ``directory`` is the directory archived with ``dereference=True`` so symlinked Hugging Face cache
+    files ship their bytes. ``chunk_queue`` holds at most 8 buffered chunks between producer and consumer.
+    ``stop_event`` interrupts the producer on early close. ``producer`` is the background thread started once by
+    ``iter_chunks``.
+    Purpose: ``RemoteInferenceBackend.load_weight_files`` uploads weight directories without writing a ``.tar``
+    file on disk.
+    """
+
+    def __init__(self, directory: Path) -> None:
+        self.directory = directory
+        self.chunk_queue: queue.Queue[bytes | Exception | None] = queue.Queue(maxsize=8)
+        self.stop_event = threading.Event()
+        self.producer: threading.Thread | None = None
+
+    def put_terminal(self, value: Exception | None) -> None:
+        while not self.stop_event.is_set():
+            try:
+                self.chunk_queue.put(value, timeout=0.1)
+                return
+            except queue.Full:
+                continue
+
+    def produce(self) -> None:
+        writer = TarQueueWriter(self.chunk_queue, self.stop_event)
+        try:
+            # A Hugging Face snapshot directory, such as the base model's, links each file into its cache: the
+            # archive holds the files themselves, since the component refuses a link that leaves its directory.
+            with tarfile.open(fileobj=writer, mode="w|", dereference=True) as tar:
+                for entry in sorted(self.directory.iterdir()):
+                    if self.stop_event.is_set():
+                        return
+                    tar.add(entry, arcname=entry.name)
+            writer.flush()
+            self.put_terminal(None)
+        except UploadAbortedError:
+            return
+        except Exception as exc:
+            self.put_terminal(exc)
+
+    def iter_chunks(self) -> Iterator[bytes]:
+        if self.producer is None:
+            self.producer = threading.Thread(target=self.produce, name="reef-tar-upload", daemon=True)
+            self.producer.start()
+        try:
+            while True:
+                item = self.chunk_queue.get()
+                if item is None:
+                    return
+                if isinstance(item, Exception):
+                    raise item
+                yield item
+        finally:
+            self.close()
+
+    def close(self) -> None:
+        self.stop_event.set()
+        while True:
+            try:
+                self.chunk_queue.get_nowait()
+            except queue.Empty:
+                break
+        if self.producer is not None and self.producer is not threading.current_thread():
+            self.producer.join()
+            self.producer = None
+
+
+#: The statuses that a proxy sends when it lost the request or its answer. The component's control routes send none.
+PROXY_FAILURE_STATUSES = frozenset({408, 502, 504})
+
+
+class ComponentUnreachableError(InternalError, RuntimeError):
+    """A control request ended without an answer from the component, so its result is unknown.
+
+    The connection failed, or a proxy answered in place of the component (``PROXY_FAILURE_STATUSES``).
+    """
 
 
 class RemoteControl:
@@ -97,15 +233,21 @@ class RemoteControl:
         payload: Mapping[str, Any] | None = None,
         upload: BinaryIO | None = None,
         upload_bytes: int = 0,
+        upload_stream: Iterator[bytes] | None = None,
         query: Mapping[str, str] | None = None,
         timeout_s: float = CONTROL_TIMEOUT_S,
     ) -> Any:
-        """Send one control request with a JSON ``payload`` or a streamed ``upload`` of ``upload_bytes``."""
+        """Send one control request with a JSON ``payload``, a sized ``upload``, or a chunked ``upload_stream``."""
+        if upload is not None and upload_stream is not None:
+            raise ValueError("pass either upload or upload_stream, not both")
         headers = {"Authorization": f"Bearer {self.token}"}
         if self.owner_sequence is not None:
             headers[OWNER_SEQUENCE_HEADER] = str(self.owner_sequence)
         content: bytes | Iterator[bytes] | None = None
-        if upload is not None:
+        if upload_stream is not None:
+            content = upload_stream
+            headers["Content-Type"] = "application/x-tar"
+        elif upload is not None:
             content = read_upload_chunks(upload)
             headers.update({"Content-Type": "application/x-tar", "Content-Length": str(upload_bytes)})
         elif payload is not None:
@@ -121,13 +263,90 @@ class RemoteControl:
                 timeout=timeout_s,
             )
         except httpx.HTTPError as exc:
-            raise RuntimeError(f"remote inference component at {self.url} is unreachable: {exc}") from exc
+            raise ComponentUnreachableError(f"remote inference component at {self.url} is unreachable: {exc}") from exc
         if response.status_code >= 400:
             detail = response.text[:1000]
             if response.status_code == 412:
                 raise InferenceOwnerLostError(f"remote inference owner was superseded: {detail}")
-            raise RuntimeError(f"remote inference {method} {route} returned {response.status_code}: {detail}")
+            message = f"remote inference {method} {route} returned {response.status_code}: {detail}"
+            if response.status_code in PROXY_FAILURE_STATUSES:
+                raise ComponentUnreachableError(message)
+            raise RuntimeError(message)
         return json.loads(response.content or b"null")
+
+
+class StagedUpload(StagedWeightLoad):
+    """A full-weight upload that has sent every file and holds back the end of its request.
+
+    The component unpacks the archive while it arrives, and takes its engines only after the end of the request. So
+    the engines can serve while the files travel, and the end of the request starts the load. A request that stops
+    before its end changes no engine, and the component deletes the files that it unpacked.
+
+    Values: ``files`` have the ``"full"`` layout and become ``runtime_load_id``. ``thread`` runs the request.
+    ``sent`` is set once every byte was sent, or the request ended. ``decided`` is set by ``load`` and by
+    ``discard``; ``loading`` is True only after ``load``. ``error`` is the failure of an ended request, or None.
+    Purpose: ``RemoteInferenceBackend.stage_weight_files`` returns it.
+    """
+
+    def __init__(self, backend: RemoteInferenceBackend, files: WeightFiles, runtime_load_id: str) -> None:
+        self.backend = backend
+        self.files = files
+        self.runtime_load_id = runtime_load_id
+        self.stream = TarUploadStream(files.path)
+        self.sent = threading.Event()
+        self.decided = threading.Event()
+        self.loading = False
+        self.error: Exception | None = None
+        self.thread = threading.Thread(target=self.run, name="reef-weight-upload", daemon=True)
+
+    def start(self) -> None:
+        """Send the files, and return once they are sent or the request failed."""
+        self.thread.start()
+        self.sent.wait()
+
+    def body(self) -> Iterator[bytes]:
+        yield from self.stream.iter_chunks()
+        self.sent.set()
+        self.decided.wait()
+        if not self.loading:
+            raise UploadAbortedError("the staged weights were discarded")
+
+    def run(self) -> None:
+        query = remote.weight_query("full", None, self.runtime_load_id)
+        try:
+            self.backend.control.call(*remote.WEIGHTS, upload_stream=self.body(), query=query)
+        except Exception as exc:
+            self.error = exc
+        finally:
+            self.stream.close()
+            self.sent.set()
+
+    def load(self) -> None:
+        if self.decided.is_set():
+            raise ReefError("a staged load ends once")
+        # ``run`` stores the failure before it sets ``sent``, which ``start`` waited for.
+        failed_before_load = self.error is not None
+        self.loading = True
+        self.decided.set()
+        self.thread.join()
+        if self.error is None:
+            self.backend.full_load_id = self.runtime_load_id
+            return
+        if not failed_before_load and not isinstance(self.error, ComponentUnreachableError):
+            raise self.error
+        # The upload was lost, such as with a component that restarted or a proxy that closed the idle connection.
+        # A load can repeat, so send the files again while the engines are paused.
+        logger.warning("the staged weight upload failed; uploading the files again: %s", self.error)
+        if not failed_before_load:
+            # The component may have started the load, which leaves its engines uncertain. It loads nothing into such
+            # engines, so replace them first. This raises while that load still runs.
+            self.backend.recover()
+        self.backend.load_weight_files(self.files, adapter_name=None, runtime_load_id=self.runtime_load_id)
+
+    def discard(self) -> None:
+        self.decided.set()
+        self.stream.close()
+        self.thread.join()
 
 
 class RemoteInferenceBackend(InferenceBackend):
@@ -142,12 +361,16 @@ class RemoteInferenceBackend(InferenceBackend):
     the last runtime load ID that ``initialize_version`` set. ``pause`` then
     has no engine to pause and returns, because the restarted engines start
     paused.
+
+    ``full_load_id`` is the runtime load ID of the last full-weight load that the component confirmed to this
+    object, or None. ``resume`` names it, so a load request that this object gave up cannot start to serve.
     """
 
     def __init__(self, control: RemoteControl, service: RemoteInferenceService) -> None:
         self.control = control
         self.service = service
         self.initial_version: str | None = None
+        self.full_load_id: str | None = None
 
     def initialize_version(self, runtime_load_id: str) -> None:
         self.control.call(*remote.INITIALIZE, payload={"runtime_load_id": runtime_load_id})
@@ -172,7 +395,8 @@ class RemoteInferenceBackend(InferenceBackend):
         self.control.call(*remote.PAUSE)
 
     def resume(self) -> None:
-        self.control.call(*remote.RESUME)
+        query = None if self.full_load_id is None else {"runtime_load_id": self.full_load_id}
+        self.control.call(*remote.RESUME, query=query)
 
     def recover(self) -> int:
         if self.service.request_pinning:
@@ -213,16 +437,31 @@ class RemoteInferenceBackend(InferenceBackend):
         query = remote.weight_query(files.layout, adapter_name, runtime_load_id)
         if self.service.settings.shared_filesystem:
             self.control.call(*remote.WEIGHTS, query={**query, "path": str(files.path.resolve())})
-            return
-        with tempfile.TemporaryFile() as archive:
-            # A Hugging Face snapshot directory, such as the base model's, links each file into its cache: the
-            # archive holds the files themselves, since the component refuses a link that leaves its directory.
-            with tarfile.open(fileobj=archive, mode="w", dereference=True) as tar:
-                for entry in sorted(files.path.iterdir()):
-                    tar.add(entry, arcname=entry.name)
-            size = archive.tell()
-            archive.seek(0)
-            self.control.call(*remote.WEIGHTS, upload=archive, upload_bytes=size, query=query)
+        else:
+            stream = TarUploadStream(files.path)
+            try:
+                self.control.call(*remote.WEIGHTS, upload_stream=stream.iter_chunks(), query=query)
+            finally:
+                stream.close()
+        if files.layout == "full":
+            self.full_load_id = runtime_load_id
+
+    def can_load_adapters_while_serving(self) -> bool:
+        if not self.service.adapter_loads_while_serving:
+            return False
+        health = self.control.call(*remote.HEALTH, timeout_s=HEALTH_TIMEOUT_S)
+        return health.get("binding_uncertain") is not True and not remote.engines_lost(health, self.service.instance)
+
+    def stage_weight_files(self, files: WeightFiles, *, runtime_load_id: str) -> StagedWeightLoad:
+        if files.layout != "full":
+            raise ValueError("only full weights are staged")
+        if self.service.settings.shared_filesystem:
+            return super().stage_weight_files(files, runtime_load_id=runtime_load_id)
+        if not files.path.is_dir():
+            raise RuntimeError(f"weight files directory does not exist: {files.path}")
+        staged = StagedUpload(self, files, runtime_load_id)
+        staged.start()
+        return staged
 
 
 class RemoteInferenceService(InferenceService):
@@ -238,6 +477,8 @@ class RemoteInferenceService(InferenceService):
     are lost when the component reports another process or no engines in the group
     (``engines_lost``), and ``restart_engines`` starts them again.
     ``close`` stops the group's engines.
+    ``adapter_loads_while_serving`` is what the component's last start answer says
+    (``remote.adapter_loads_while_serving``), and False before the first start.
 
     ``request_pinning`` separates weight serving from uses that claim no artifact binding. Serving of published
     weights always sets it
@@ -288,6 +529,7 @@ class RemoteInferenceService(InferenceService):
         self.started = False
         self.closed = False
         self.instance: str | None = None
+        self.adapter_loads_while_serving = False
         self.request_pinning = request_pinning
         self.weight_layout = weight_layout
         self.drain_timeout_s = drain_timeout_s
@@ -349,6 +591,7 @@ class RemoteInferenceService(InferenceService):
             timeout_s=self.settings.startup_timeout_s,
         )
         self.instance = remote.started_instance(answer, pinned=self.request_pinning)
+        self.adapter_loads_while_serving = remote.adapter_loads_while_serving(answer)
         return max(1, self.num_gpus // int(self.engine_config.get("gpus_per_engine") or self.num_gpus))
 
     def engines_lost(self) -> bool:
@@ -362,12 +605,15 @@ class RemoteInferenceService(InferenceService):
         return RemoteInferenceBackend(self.control, self)
 
     def check_health(self) -> None:
-        if self.engines_lost():
+        if not self.started or self.closed:
+            raise RuntimeError("remote inference service is not running")
+        answer = self.control.call(*remote.HEALTH, timeout_s=HEALTH_TIMEOUT_S)
+        if remote.engines_lost(answer, self.instance):
             raise RuntimeError("the remote inference component restarted and runs none of this service's engines")
-        if self.request_pinning:
-            answer = self.control.call(*remote.HEALTH, timeout_s=HEALTH_TIMEOUT_S)
-            if answer.get("request_pinning") is not True or answer.get("binding_uncertain") is not False:
-                raise RuntimeError("the inference component needs binding recovery")
+        if self.request_pinning and (
+            answer.get("request_pinning") is not True or answer.get("binding_uncertain") is not False
+        ):
+            raise RuntimeError("the inference component needs binding recovery")
 
     def poll(self) -> None:
         self.check_health()

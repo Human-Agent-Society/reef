@@ -437,9 +437,11 @@ def _dispatcher(
     components: frozenset[str] = frozenset(SERVICE_NAMES),
     live: LiveObjects | None = None,
     harness_spec: ComponentSpec | None = None,
+    runs_recipe: bool = True,
 ) -> tuple[Dispatcher, dict[str, Any]]:
     """A dispatcher over the two trainer recipe, or over ``recipe`` when one is given, and the training components
-    of its deployment by scenario component.
+    of its deployment by scenario component. Without ``runs_recipe``, its scenarios run no recipe: they have one
+    trainer, of ``WEIGHTS``, which trains on requests.
 
     ``backends`` gives the training component of ``WEIGHTS`` and the harness component of ``HARNESS``; each one
     that it leaves out is a ``ComponentJobs``. ``training`` is another way to give the component of ``WEIGHTS``.
@@ -453,7 +455,7 @@ def _dispatcher(
         HARNESS: ComponentJobs(HARNESS, tmp_path / "candidates", spec=harness_spec),
         **({} if backends is None else backends),
     }
-    if recipe is None:
+    if recipe is None and runs_recipe:
         recipe = two_trainer_recipe(auto_only_components=auto_only_components)
     live = two_trainer_live(built) if live is None else live
     records = tmp_path / "records" if records_dir is None else records_dir
@@ -468,7 +470,7 @@ def _dispatcher(
         # The work queues live beside the records, so a restarted dispatcher finds the running job, as in a deployment.
         coordination=open_coordination("sqlite", agent_record_dir=str(records), record_database_url=None),
         components=components,
-        recipes=FixedRecipe(recipe),
+        recipes=None if recipe is None else FixedRecipe(recipe),
     ).start()
     return dispatcher, built
 

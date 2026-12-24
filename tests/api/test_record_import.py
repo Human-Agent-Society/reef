@@ -9,10 +9,9 @@ from aiohttp.test_utils import TestClient, TestServer
 from tests.support.inference import wait_for_inference
 from tests.support.polling import async_wait_until
 from tests.support.record_import import LearningRecipe, dispatcher_for, imported, inference_payload
-from tests.support.runtime_stubs import StubInferenceRuntime
+from tests.support.runtime_stubs import RecordedJob, RecordingComponent, StubInferenceRuntime
 
 from reef.control.api.app import create_app
-from reef.control.recipe.base import Recipe
 from reef.control.scenario.live_objects import LiveObjects
 from reef.core.http.records import MAX_RECORD_IMPORT_BYTES
 from reef.inference.contracts import InferenceHandler
@@ -25,6 +24,12 @@ def served_live() -> LiveObjects:
     """Live objects whose runtime names an HTTP engine and a model, so a recipe's scenarios have a served model; the
     app's ``inference_handler`` answers for that engine."""
     return LiveObjects(runtime=StubInferenceRuntime(base_url="http://engine.test", model_path="example-model"))
+
+
+def trained_live(batches: list[RecordedJob] | None = None) -> LiveObjects:
+    """A deployment that trains weights, whose jobs go into ``batches``."""
+    component = RecordingComponent([] if batches is None else batches)
+    return LiveObjects(runtime=StubInferenceRuntime(), training=component)
 
 
 def imported_image() -> dict[str, object]:
@@ -62,7 +67,7 @@ async def wait_for_training(scenario, recipe, count):
 
 
 def test_large_inference_context_reaches_the_handler(tmp_path):
-    dispatcher = dispatcher_for(tmp_path, LearningRecipe(), served_live())
+    dispatcher = dispatcher_for(tmp_path, live=served_live())
     dispatcher.lifecycle.registry.get_or_create("s")
     handler = EchoHandler()
     text = "x" * (3 * 1024 * 1024)
@@ -88,7 +93,7 @@ def test_large_inference_context_reaches_the_handler(tmp_path):
 
 @pytest.mark.parametrize("bulk", (False, True))
 def test_record_import_takes_a_long_trajectory_and_keeps_its_body_limit(tmp_path, bulk):
-    dispatcher = dispatcher_for(tmp_path, LearningRecipe())
+    dispatcher = dispatcher_for(tmp_path, live=trained_live())
     long_record = imported("long", {"text": "x" * (3 * 1024 * 1024)})
     too_large = imported("too-large", {"text": "x" * MAX_RECORD_IMPORT_BYTES})
 
@@ -197,7 +202,7 @@ def test_import_then_chat_continue_with_the_same_reported_processor(tmp_path, bu
 
 
 def test_import_admission_authentication_and_scenario_isolation(tmp_path):
-    dispatcher = dispatcher_for(tmp_path, Recipe())
+    dispatcher = dispatcher_for(tmp_path)
 
     async def run():
         async with TestClient(TestServer(create_app(dispatcher, tokens="import-test-token"))) as client:
@@ -252,7 +257,7 @@ def test_import_admission_authentication_and_scenario_isolation(tmp_path):
             assert response.status == 400
             assert scenario.records.count("s") == 1
 
-            # A recipe that trains no weights stores an image.
+            # A scenario that trains no weights stores an image.
             image = imported_image()
             response = await client.post("/reef/records", headers=HEADERS, json=image)
             assert response.status == 200, await response.text()
@@ -265,8 +270,8 @@ def test_import_admission_authentication_and_scenario_isolation(tmp_path):
 
 
 def test_batch_admission_is_atomic_and_ordered(tmp_path):
-    recipe = LearningRecipe()
-    dispatcher = dispatcher_for(tmp_path, recipe)
+    batches: list[RecordedJob] = []
+    dispatcher = dispatcher_for(tmp_path, live=trained_live(batches))
 
     async def run():
         async with TestClient(TestServer(create_app(dispatcher, tokens="import-test-token"))) as client:
@@ -281,7 +286,7 @@ def test_batch_admission_is_atomic_and_ordered(tmp_path):
                 {"records": [{}]},
                 {"records": [imported("first")], "scenario": "other"},
                 {"records": [imported(str(index)) for index in range(1001)]},
-                {"records": [imported("first"), imported("bad", {"references": ["first"]}, "report")]},
+                {"records": [imported("first"), imported("bad", {"references": ["first", "first"]}, "report")]},
                 {"records": [imported("first"), imported("bad", {"score": 1, "references": ["missing"]}, "report")]},
                 {"records": [imported("bad", {"score": 1, "references": ["first"]}, "report"), imported("first")]},
                 {"records": [imported("first"), imported("request", {}, "train")]},
@@ -289,7 +294,7 @@ def test_batch_admission_is_atomic_and_ordered(tmp_path):
             for body in invalid:
                 response = await client.post(endpoint, headers=HEADERS, json=body)
                 assert response.status == 400, await response.text()
-            # A recipe that trains weights refuses an image.
+            # A scenario that trains weights refuses an image.
             image = imported_image()
             for path, body in (("/reef/records", image), (endpoint, {"records": [imported("text"), image]})):
                 response = await client.post(path, headers=HEADERS, json=body)
@@ -304,9 +309,6 @@ def test_batch_admission_is_atomic_and_ordered(tmp_path):
             assert scenario.records.count("s") == 0
             response = await client.post(endpoint, headers=HEADERS, json={"records": [imported("first")] * 2})
             assert response.status == 200
-            # The recipe's report type requires a score.
-            unscored = imported("unscored", {"references": ["first"]}, "report")
-            assert (await client.post("/reef/records", headers=HEADERS, json=unscored)).status == 400
             assert scenario.records.count("s") == 1
             response = await client.post(
                 endpoint,
@@ -328,7 +330,7 @@ def test_batch_admission_is_atomic_and_ordered(tmp_path):
                 },
             )
             assert response.status == 400
-            assert not recipe.batches
+            assert not batches
 
     try:
         asyncio.run(run())

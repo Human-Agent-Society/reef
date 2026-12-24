@@ -17,6 +17,7 @@ reports; their base class ``Report`` is defined in ``reef.protocol.reports``.
 ``weight_layout`` defines saved weights, ``training_jobs`` defines checkpoint progress, and ``serving`` defines model routes, startup phases and the served artifact. ``requirements`` reads requirements across a snapshot chain.
 ``training_request`` adds resolved sample IDs and client context to a learning request.
 ``messages`` defines the service message base and field readers.
+``closing`` runs the steps that close several resources and keeps the error of each one.
 ``recipe_rounds/`` reads a recipe directory, writes the Harbor task of one round and reads its tests' result.
 ``reasoning`` splits a sampled reply into its
 reasoning and its answer for ``reef.inference.chat`` and ``reef.integration.tinker.sampling``;
