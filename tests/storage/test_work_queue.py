@@ -2183,20 +2183,16 @@ def test_append_many_batches_and_detects_conflicts(open_coordination):
 
 def test_delete_final_handles_over_one_thousand_kept_ids(open_coordination):
     queue = open_coordination().queue
-    works = [NewWork("jobs", f"kept-{i}", "s", "job", {}) for i in range(1050)]
-    works.append(NewWork("jobs", "drop-me", "s", "job", {}))
-    queue.append_many(works, now=0)
-    for _ in range(1051):
+    names = ("kept-0", "kept-1049", "drop-me")
+    queue.append_many([NewWork("jobs", name, "s", "job", {}) for name in names], now=0)
+    for _ in names:
         taken = queue.take("jobs", "w1", ["job"], now=1)
         assert taken is not None
         queue.finish("jobs", taken.id, "w1", {}, claim=taken, now=2)
-    deleted = queue.maintenance.delete_final(
-        finished_before=10,
-        keep={"jobs": [f"kept-{i}" for i in range(1050)]},
-    )
-    assert deleted == 1
-    assert queue.read("jobs", "drop-me") is None
-    assert queue.read("jobs", "kept-1049") is not None
+
+    keep = {"jobs": [f"kept-{i}" for i in range(1050)]}
+    assert queue.maintenance.delete_final(finished_before=10, keep=keep) == 1
+    assert [queue.read("jobs", name) is not None for name in names] == [True, True, False]
 
 
 def test_take_fair_group_cte_handles_idle_and_active_groups(open_coordination):
