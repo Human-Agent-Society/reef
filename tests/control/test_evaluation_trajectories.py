@@ -13,6 +13,7 @@ from reef.control.evaluation_trajectories import (
     READ_CALLS,
     StoredCalls,
     attempt_trajectories,
+    conversation_positions,
     iter_attempt_trajectories,
 )
 from reef.core.evaluation.calls import EvaluationCall, EvaluationCallSummary
@@ -222,12 +223,55 @@ def test_stored_calls_are_read_in_batches_and_stitched_like_calls_in_memory() ->
     stored = store.create("o", [evaluation_call_item("s", "a1", "e1", call) for call in calls])
     store.reads = 0
     read = attempt_trajectories("s", "e1", item, StoredCalls(store, "o", stored), include_records=False)
-    # Two reads of the 40 calls, 16 calls a read: 3 reads each, not one read for each call.
-    assert store.reads == 2 * math.ceil(40 / READ_CALLS)
+    # The stored links give the conversations, so the 40 calls are read once, 16 calls a read.
+    assert store.reads == math.ceil(40 / READ_CALLS)
     in_memory = attempt_trajectories("s", "e1", item, calls, include_records=False)
     assert [trajectory["steps"] for trajectory in read] == [trajectory["steps"] for trajectory in in_memory]
     # Each role: its system message, 20 replies and the 19 turns between them.
     assert [len(trajectory["steps"]) for trajectory in read] == [40, 40]
+
+
+@pytest.mark.unit
+def test_stored_links_give_the_conversations_of_the_bodies_and_one_conversation_reads_only_its_calls() -> None:
+    rollout = EvaluationRollout("s", "e1", "a1", "weights", 2, "add", 0, PolicyModel("m"), {}, "docker", {})
+    item = WorkItem(
+        EVALUATIONS_QUEUE, rollout.item_id(), "s", EVALUATION_ROLLOUT_KIND, rollout.to_json(),
+        state="finished", started_at=1.0, ended_at=2.0, attempt_count=2, result={"score": 0.5},
+    )  # fmt: skip
+    title = [{"role": "system", "content": "You are a title generator."}, {"role": "user", "content": "add"}]
+    question = [{"role": "user", "content": "question"}]
+    shared = [*question, {"role": "assistant", "content": "shared"}]
+    left, right = ([*shared, {"role": "user", "content": side}] for side in ("left", "right"))
+    left_again = [*left, {"role": "assistant", "content": "answer"}, {"role": "user", "content": "more"}]
+    calls = [
+        chat_call(1, 0, question, "shared"),
+        chat_call(2, 0, title, "Add"),
+        chat_call(2, 1, question, "shared"),
+        # A failed call and a replaced call are in no conversation. The store links the later calls to them.
+        chat_call(2, 2, left, "the engine stopped", status=502),
+        chat_call(2, 3, left, ""),
+        chat_call(2, 4, left, "answer"),
+        chat_call(2, 5, right, "other"),
+        chat_call(2, 6, left_again, "done"),
+    ]
+    store = CountedReads(None, LocalTaskFileStore())
+    # The store links each call when it keeps it, as a rollout writes them.
+    stored = StoredCalls(
+        store, "o", tuple(store.create("o", [evaluation_call_item("s", "a1", "e1", call)])[0] for call in calls)
+    )
+    assert conversation_positions("s", "e1", stored) == conversation_positions("s", "e1", calls)
+    assert conversation_positions("s", "e1", stored) == {1: [[0]], 2: [[1], [6], [2, 5, 7]]}
+
+    whole = attempt_trajectories("s", "e1", item, calls)
+    for document in whole:
+        evaluation = document["extra"]["reef"]["evaluation"]
+        chosen = (evaluation["attempt"], evaluation["conversation"])
+        store.reads = 0
+        assert list(iter_attempt_trajectories("s", "e1", item, stored, chosen=chosen)) == [document]
+        # A conversation of one call can be a title call, so its read also reads the attempt's single calls.
+        assert store.reads == (2 if len(document["extra"]["reef"]["records"]) == 1 else 1)
+    for missing in ((2, 3), (3, 0)):
+        assert list(iter_attempt_trajectories("s", "e1", item, stored, chosen=missing)) == []
 
 
 @pytest.mark.unit

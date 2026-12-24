@@ -18,14 +18,14 @@ from reef_client.serve import has_tools
 
 from reef.core.evaluation.calls import Caller, EvaluationCall
 from reef.core.trajectory.atif import TrajectoryBuilder
-from reef.core.trajectory.index import RequestValues, TrajectoryIndex
+from reef.core.trajectory.index import RecordLink, RequestValues, TrajectoryIndex
 from reef.core.work.evaluation import EVALUATION_ROLLOUT_KIND_CONTRACT, EvaluationRollout, rollout_of
 from reef.core.work.queue import WorkItem
 from reef.protocol.records import AgentRecord, RequestType
 from reef.storage.data.item_kinds import evaluation_call_id
 from reef.storage.data.items import StoredItem
 from reef.storage.data.store import DataStore
-from reef.storage.scenario.record_items import stored_evaluation_call
+from reef.storage.scenario.record_items import evaluation_call_summary, stored_evaluation_call
 
 logger = logging.getLogger(__name__)
 
@@ -168,6 +168,86 @@ def attempt_trajectories(
     )
 
 
+def calls_at(calls: Sequence[EvaluationCall], positions: Sequence[int]) -> Iterator[EvaluationCall]:
+    """Yield the calls of ``calls`` at ``positions``, in that order. Stored calls are read in batches
+    (``StoredCalls``), other calls one at a time."""
+    if isinstance(calls, StoredCalls):
+        yield from replace(calls, items=tuple(calls.items[position] for position in positions))
+    else:
+        for position in positions:
+            yield calls[position]
+
+
+def stored_call_links(calls: StoredCalls) -> dict[str, RecordLink]:
+    """The link of each call of ``calls`` with HTTP status 200 and a message list, by item ID, as ``calls.data`` made
+    it when it stored the call; empty when the store keeps no links. It reads no body.
+
+    The store links a failed call too, but a conversation has none. So a ``parent`` here is the nearest ancestor with
+    status 200, or None. Calls that a store linked have the same parents as calls that ``TrajectoryIndex`` links from
+    their bodies."""
+    links = calls.data.record_links(calls.owner, [item.item_id for item in calls.items])
+    answered = {item.item_id for item in calls.items if evaluation_call_summary(item).status == 200}
+    found: dict[str, RecordLink] = {}
+    for item_id in answered & links.keys():
+        parent = links[item_id].parent
+        while parent is not None and parent not in answered:
+            parent = links[parent].parent if parent in links else None
+        found[item_id] = RecordLink(parent, links[item_id].entry_count)
+    return found
+
+
+def conversation_positions(
+    scenario: str, evaluation_id: str, calls: Sequence[EvaluationCall]
+) -> dict[int, list[list[int]]]:
+    """The conversations of each attempt of ``calls``, which hold one caller's calls of a rollout in attempt and call
+    order: each attempt with an HTTP 200 call, in order, maps to its conversations in the order of their first calls.
+    A conversation is the positions in ``calls`` of its calls, ascending and never empty.
+
+    A retry replaces its earlier call, which is then in no conversation. A prefix shared by branches belongs to the
+    last branch. The first remaining call of each earlier branch still has its full request history.
+
+    The links that the data store keeps give the conversations without a body (``stored_call_links``). Calls without
+    stored links are linked from their bodies, one body at a time."""
+    links = stored_call_links(calls) if isinstance(calls, StoredCalls) else {}
+    indexes: dict[int, TrajectoryIndex] = {}
+    # The position of each HTTP 200 call of an attempt, by its ID in the attempt's index.
+    positions: dict[int, dict[str, int]] = {}
+    if links and isinstance(calls, StoredCalls):
+        for position, item in enumerate(calls.items):
+            summary = evaluation_call_summary(item)
+            if summary.status != 200:
+                continue
+            index = indexes.setdefault(summary.attempt, TrajectoryIndex())
+            link = links.get(item.item_id)
+            # The store links each call that has a message list. Another call is a conversation of its own.
+            record = AgentRecord(item.item_id, scenario, RequestType.INFERENCE, {}, summary.started_at)
+            index.add(record, link=RecordLink(None, 0) if link is None else link)
+            positions.setdefault(summary.attempt, {})[item.item_id] = position
+    else:
+        # Each call resends the messages of the calls before it, so the rollout's calls share their request values.
+        request_values = RequestValues()
+        for position, call in enumerate(calls):
+            if call.summary.status != 200:
+                continue
+            record = call_record(scenario, evaluation_id, call)
+            indexes.setdefault(call.summary.attempt, TrajectoryIndex()).add(record, request_values)
+            positions.setdefault(call.summary.attempt, {})[record.agent_record_id] = position
+    conversations: dict[int, list[list[int]]] = {}
+    for attempt in sorted(positions):
+        ids = positions[attempt]
+        conversation_of: dict[str, int] = {}
+        groups: list[list[int]] = []
+        for conversation, linked in enumerate(indexes[attempt].iter_conversations(list(ids))):
+            groups.append([])
+            conversation_of.update(dict.fromkeys(linked, conversation))
+        for record_id, position in ids.items():
+            group = conversation_of.get(record_id)
+            if group is not None:
+                groups[group].append(position)
+        conversations[attempt] = groups
+    return conversations
+
+
 def iter_attempt_trajectories(
     scenario: str,
     evaluation_id: str,
@@ -176,56 +256,40 @@ def iter_attempt_trajectories(
     caller: Caller = "agent",
     *,
     include_records: bool = True,
+    chosen: tuple[int, int] | None = None,
 ) -> Iterator[dict[str, Any]]:
-    """Yield the trajectories described by ``attempt_trajectories``, assembling one conversation at a time."""
+    """Yield the trajectories described by ``attempt_trajectories``, assembling one conversation at a time.
+
+    ``chosen`` is ``(attempt, conversation)``, both non-negative: yield only the trajectory with these numbers, or
+    none when there is no such conversation. It then reads the calls of that conversation, and the bodies of the
+    single-call conversations of the attempt only when the conversation is one of them."""
     rollout = rollout_of(item)
     result = EVALUATION_ROLLOUT_KIND_CONTRACT.result_of(item) if item.state == "finished" else None
     score = None if result is None else result.score.value
-    indexes: dict[int, TrajectoryIndex] = {}
-    record_ids: dict[int, list[str]] = {}
-    positions: dict[str, int] = {}
-    title_positions: set[int] = set()
-    # Each call resends the messages of the calls before it, so the rollout's calls share their request values.
-    request_values = RequestValues()
-    for position, call in enumerate(calls):
-        if call.summary.status != 200:
+    for attempt, groups in conversation_positions(scenario, evaluation_id, calls).items():
+        if chosen is not None and attempt != chosen[0]:
             continue
-        record = call_record(scenario, evaluation_id, call)
-        indexes.setdefault(call.summary.attempt, TrajectoryIndex()).add(record, request_values)
-        record_ids.setdefault(call.summary.attempt, []).append(record.agent_record_id)
-        positions[record.agent_record_id] = position
-        if is_title_generation_call(call):
-            title_positions.add(position)
-    # The calls are linked: the messages need not stay while the conversations are read.
-    request_values.made.clear()
-    for attempt in sorted(record_ids):
-        ids = record_ids[attempt]
-        conversation_of: dict[str, int] = {}
-        groups: list[list[int]] = []
-        # A retry replaces its earlier call. A prefix shared by branches belongs to the last branch, as in the
-        # recorded rollout. The first remaining call of each earlier branch still has its full request history.
-        for conversation, linked in enumerate(indexes[attempt].iter_conversations(ids)):
-            groups.append([])
-            conversation_of.update(dict.fromkeys(linked, conversation))
-        for record_id in ids:
-            group = conversation_of.get(record_id)
-            if group is not None:
-                groups[group].append(positions[record_id])
-        group_is_auxiliary = [
-            len(group_positions) == 1 and group_positions[0] in title_positions for group_positions in groups
-        ]
-        attempt_has_primary = any(not auxiliary for auxiliary in group_is_auxiliary)
-        ordered = (pos for group_positions in groups for pos in group_positions)
-        if isinstance(calls, StoredCalls):
-            # Read originals in bounded batches, even when a rollout has hundreds of single-call conversations.
-            members = iter(replace(calls, items=tuple(calls.items[pos] for pos in ordered)))
-        else:
-            members = (calls[pos] for pos in ordered)
-        for conversation, group_positions in enumerate(groups):
+        numbers = range(len(groups)) if chosen is None else range(len(groups))[chosen[1] : chosen[1] + 1]
+        # Only a conversation of one call can be a title call. A conversation of several calls is a primary one.
+        single = [positions[0] for positions in groups if len(positions) == 1]
+        needs_titles = any(len(groups[number]) == 1 for number in numbers)
+        titles = (
+            {
+                position
+                for position, call in zip(single, calls_at(calls, single), strict=True)
+                if is_title_generation_call(call)
+            }
+            if needs_titles
+            else set()
+        )
+        attempt_has_primary = len(titles) < len(groups)
+        members = calls_at(calls, [position for number in numbers for position in groups[number]])
+        for conversation in numbers:
+            group_positions = groups[conversation]
             builder = TrajectoryBuilder(include_records)
             for _ in group_positions:
                 builder.add(call_record(scenario, evaluation_id, next(members)))
-            is_auxiliary = attempt_has_primary and group_is_auxiliary[conversation]
+            is_auxiliary = attempt_has_primary and group_positions[0] in titles
             scored = caller == "agent" and score is not None and attempt == item.attempt_count and not is_auxiliary
             trajectory = builder.sample(reward=score if scored else None).trajectory
             evaluation = {
