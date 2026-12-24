@@ -41,14 +41,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import copy
 import errno
 import json
 import logging
 import tempfile
 import threading
 import time
-from collections.abc import Awaitable, Mapping
+from collections.abc import Awaitable, Iterator, Mapping
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TypeVar
@@ -246,6 +246,28 @@ async def run_while_held(
     finally:
         if move is not None:
             move.cancel()
+
+
+@contextlib.contextmanager
+def preparation_of(preparation: AbstractContextManager[PreparedRollout]) -> Iterator[PreparedRollout]:
+    """Open ``preparation`` and give its ``PreparedRollout``; close it with the end of the attempt.
+
+    An attempt that ends without a failure and gives its rollout back to the queue keeps that end when the close
+    raises: the worker stops (``WorkerStoppedError``), hands the rollout back (``ItemHandedBackError``), or lost its
+    lease (``WorkLeaseLostError``). The worker logs the error of the close. A counted failure in place of a stop could
+    end the rollout for good while a record of sandboxes to stop stays in it, and no attempt then stops them. Any
+    other end of the attempt, a score included, is replaced by the error of the close."""
+    with contextlib.ExitStack() as opened:
+        prepared = opened.enter_context(preparation)
+        try:
+            yield prepared
+        except (WorkerStoppedError, ItemHandedBackError, WorkLeaseLostError) as end:
+            try:
+                opened.__exit__(type(end), end, end.__traceback__)
+            except Exception as close_error:
+                if close_error is not end:
+                    logger.exception("the rollout preparation did not close; the attempt keeps its end: %s", end)
+            raise
 
 
 async def stop_sandboxes(sandboxes: AttemptSandboxes, lease_lost: threading.Event, stopped: threading.Event) -> None:
@@ -556,10 +578,10 @@ class EvaluationRolloutWorker(QueueWorker):
                 prepared = PreparedRollout(rollout)
             else:
                 no_harness = {"agent": None, "tree": None}
-                # A copy: the preparer can change the values of the rollout's mappings in place.
-                queued_fields = copy.deepcopy({**rollout.to_json(), **no_harness})
-                prepared = resources.enter_context(self.rollout_preparer.prepare(rollout, attempt))
-                if {**prepared.rollout.to_json(), **no_harness} != queued_fields:
+                # A JSON text: the preparer can change the rollout's mappings in place, and 1 == True in Python.
+                queued_fields = json.dumps({**rollout.to_json(), **no_harness}, sort_keys=True)
+                prepared = resources.enter_context(preparation_of(self.rollout_preparer.prepare(rollout, attempt)))
+                if json.dumps({**prepared.rollout.to_json(), **no_harness}, sort_keys=True) != queued_fields:
                     raise ItemFailedError("the rollout preparer changed more than the harness of the rollout")
             rollout = prepared.rollout
             # The trial reads the task directory again when its verifier starts, so the directory stays until it ends.

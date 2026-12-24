@@ -420,6 +420,9 @@ def test_a_preparer_that_changes_more_than_the_harness_fails_the_rollout_for_goo
 @pytest.mark.unit
 def test_a_preparer_that_changes_the_selection_in_place_fails_the_rollout_for_good(tmp_path):
     class SelectionEditor(RolloutPreparer):
+        """A test preparer, with no state, for a rollout whose ``selection`` maps ``"weights"`` to a mapping with the
+        key ``"model"``. ``prepare`` sets that key to ``"other"`` in place, and gives the same rollout."""
+
         @contextmanager
         def prepare(self, rollout, attempt):
             rollout.selection["weights"]["model"] = "other"
@@ -434,6 +437,35 @@ def test_a_preparer_that_changes_the_selection_in_place_fails_the_rollout_for_go
     )
     with pytest.raises(ItemFailedError, match="changed more than the harness"):
         worker.score(replace(rollout(), selection={"weights": {"model": "a"}}), threading.Event(), 1)
+
+
+@pytest.mark.unit
+def test_a_preparer_that_gives_1_for_a_true_serving_setting_fails_the_rollout_for_good(tmp_path):
+    queued = replace(rollout(), serving_config={"dedicated_evaluation": True})
+    preparer = RecordingPreparer({"serving_config": {"dedicated_evaluation": 1}})
+    worker = ServingRefusedWorker(
+        memory_coordination().work_queue,
+        OpenEndpoints(tmp_path / "tasks"),
+        worker_id="w",
+        lab=NoSandboxLab(tmp_path / "trials"),
+        rollout_preparer=preparer,
+    )
+    # Python's 1 == True, but only True selects the dedicated server.
+    with pytest.raises(ItemFailedError, match="changed more than the harness"):
+        worker.score(queued, threading.Event(), 1)
+
+
+@pytest.mark.unit
+def test_an_error_of_a_closing_preparation_replaces_a_score(tmp_path):
+    worker = ServedWorker(
+        memory_coordination().work_queue,
+        AnsweringEndpoints(tmp_path / "tasks"),
+        worker_id="w",
+        lab=EnvironmentLab(),
+        rollout_preparer=RecordingPreparer(close_error=RuntimeError("the cleanup failed")),
+    )
+    with pytest.raises(RuntimeError, match="the cleanup failed"):
+        worker.score(rollout(), threading.Event(), 1)
 
 
 @pytest.mark.unit

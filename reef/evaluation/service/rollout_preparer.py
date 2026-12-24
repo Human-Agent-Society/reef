@@ -71,7 +71,9 @@ class RolloutPreparer(ABC):
 
         The block must not suppress an exception: the attempt then has no result, and fails. An error while the block
         closes replaces the end of the attempt. The attempt then fails with that error, also when the trial had a score
-        or the rollout had to wait for capacity. So log a cleanup error that must not cost the score."""
+        or the rollout had to wait for capacity. So log a cleanup error that must not cost the score. When the worker
+        stops, hands the rollout back after a move of its sandboxes, or lost its lease, the worker logs the error, and
+        the attempt keeps that end: the rollout goes back to the queue, and the attempt does not count."""
 
 
 __all__ = ["PreparedRollout", "RolloutPreparer"]

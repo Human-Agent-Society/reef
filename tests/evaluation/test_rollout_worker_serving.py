@@ -770,6 +770,9 @@ def test_the_preparation_of_a_moved_attempt_closes_once_its_sandboxes_are_gone(
     running_at_close: list[tuple[int, set[str]]] = []
 
     class ClosingPreparer(RolloutPreparer):
+        """A test preparer with no state of its own. ``prepare`` gives the queued rollout unchanged. When its block
+        closes, for any end, it adds the attempt and the sandboxes that still run to ``running_at_close``."""
+
         @contextmanager
         def prepare(self, rollout: EvaluationRollout, attempt: int) -> Iterator[PreparedRollout]:
             try:
@@ -790,6 +793,35 @@ def test_the_preparation_of_a_moved_attempt_closes_once_its_sandboxes_are_gone(
     case.finish.set()
     assert worker.run_once()
     assert running_at_close == [(1, set()), (2, {"sandbox-2"})]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("confirmed", [True, False], ids=["sandboxes-gone", "worker-stops-first"])
+def test_an_error_of_a_closing_preparation_keeps_the_hand_back_of_a_moved_attempt(
+    quick_handoffs: None, tmp_path: Path, confirmed: bool
+) -> None:
+    case = HandoffCase(tmp_path)
+    if not confirmed:
+        case.service.stop_answers = [False]
+    worker = case.worker(rollout_preparer=RecordingPreparer(close_error=RuntimeError("the cleanup failed")))
+
+    def request_move() -> None:
+        case.wait_for_sandboxes(1)
+        case.service.moving.set()
+        if not confirmed:
+            wait_until(lambda: case.service.stops > 0, message="the worker did not try to stop the sandbox")
+            worker.rollouts_cancelled.set()
+
+    threading.Thread(target=request_move, daemon=True).start()
+    assert worker.run_once()
+    item = case.item()
+    # The attempt does not count, so the rollout keeps its attempts, and the next owner stops what still runs.
+    assert (item.state, item.attempt_count, item.stopped_attempt_count) == ("queued", 1, 1)
+    record = item.metadata.get(SANDBOX_STOP_RECORD_METADATA)
+    if confirmed:
+        assert record is None and item.metadata[SANDBOX_REQUEUE_COUNT_METADATA] == 1
+    else:
+        assert record == {"service": "service", "sandboxes": ["sandbox-1"]}
 
 
 @pytest.mark.unit
