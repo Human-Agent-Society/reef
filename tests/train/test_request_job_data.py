@@ -35,9 +35,14 @@ def request_pipeline(stores: PipelineStores | None = None) -> TrainingPipeline:
     return TrainingPipeline(context, stores=stores, jobs=SFTJobData(context, None, None))
 
 
+def upload_metadata(samples: SampleStore) -> dict[str, Any]:
+    """The metadata of a trajectory for the training of the scenario."""
+    return {"kind": "trajectory", "scenarios": {samples.scenario: "train"}}
+
+
 def upload(samples: SampleStore, *trajectory_ids: str) -> None:
     """Upload ``TRAJECTORY`` under each of ``trajectory_ids`` for the training of the scenario."""
-    metadata = {"kind": "trajectory", "scenarios": {samples.scenario: "train"}}
+    metadata = upload_metadata(samples)
     samples.data.create(
         samples.owner, [NewItem(item_id, TRAJECTORY.trajectory, metadata) for item_id in trajectory_ids]
     )
@@ -61,6 +66,14 @@ def test_a_request_names_stored_samples_of_one_kind_that_the_trainer_can_train(t
     processor.sample_reads.check_request(training_request("upload"))
     with pytest.raises(ValueError, match="one kind"):
         processor.sample_reads.check_request(training_request("upload", "task"))
+    # The trainer "other" of the scenario made this sample.
+    metadata = {
+        **upload_metadata(samples),
+        "origin": {"scenario": samples.scenario, "component": "other", "records": []},
+    }
+    samples.data.create(samples.owner, [NewItem("of-other", TRAJECTORY.trajectory, metadata)])
+    with pytest.raises(ValueError, match=r"cannot train the samples \['of-other'\]"):
+        processor.sample_reads.check_request(training_request("upload", "of-other"))
     with pytest.raises(ValueError, match="holds no samples"):
         processor.sample_reads.check_request(training_request("missing"))
     with pytest.raises(ValueError, match="names no samples"):

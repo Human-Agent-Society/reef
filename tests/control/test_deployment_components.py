@@ -432,8 +432,8 @@ class CountedChecks(ArtifactValidator):
 @pytest.mark.unit
 def test_the_check_of_a_component_judges_each_tree_of_a_commit_once_and_no_carried_component(tmp_path: Path) -> None:
     """The facts of the harness backend declare the check of the harness component. It admits each commit of that
-    component, and a tree that it refuses is not published. The activation of an earlier version runs no check: its
-    commit admitted each component. A held version is judged when it is activated."""
+    component before the commit is stored, and a tree that it refuses is not published. An activation runs no check,
+    of an earlier version or of a held one: the commit of the version admitted each component."""
     checks = CountedChecks()
     live = composite_live(training=config_facts(DefaultStart()), harness=tree_facts({}, validator=checks))
 
@@ -468,6 +468,7 @@ def test_the_check_of_a_component_judges_each_tree_of_a_commit_once_and_no_carri
         head = current()
         commit(tree("third", "three"), changed_kinds=frozenset({"held"}))
         assert current() == head
+        assert checks.count == 1
         held = scenario.repository.materialize(scenario.store.history()[-1].snapshot).component("harness").artifact_id
         assert dispatcher.serving.activate("agent", held, "harness").artifact_id == held
         assert checks.count == 1

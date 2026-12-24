@@ -253,7 +253,9 @@ def commit_submission(scenario: Scenario, component: str) -> str | None:
     batch = scenario.trainer_for(component).pending_job_data
     assert batch is not None
     scenario.training_commits.commit(result, component=component)
-    return batch.data_id.rpartition(":")[2]
+    prefix = f"{scenario.name}:request:"
+    assert batch.data_id.startswith(prefix)
+    return batch.data_id.removeprefix(prefix)
 
 
 def train(
