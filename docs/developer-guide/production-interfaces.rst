@@ -472,6 +472,81 @@ route, such as ``/v1/chat/completions``. ``payload`` is the request body, and th
      - ``UpstreamStatusError(message, status=...)``
      - The client gets that HTTP status
 
+**Calls to a provider or a gateway.** A runtime of your own can return an ``HttpInferenceHandler``
+(`reef/inference/http.py <../../reef/inference/http.py>`__) from ``inference_handler``. It sends each call to one
+base URL. These arguments of its constructor control each call:
+
+.. list-table::
+   :header-rows: 1
+
+   * - Argument
+     - Default
+     - What it does
+   * - ``timeout_s``
+     - 300 seconds
+     - Limits the whole call, from the connection to the last byte of the answer
+   * - ``connect_timeout_s``
+     - ``None``: no limit of its own
+     - Limits one attempt to open a connection, with TLS. A host with several addresses can get several attempts. The
+       DNS lookup and the wait for a free connection of the pool do not count. After a timeout, the client gets a 504.
+   * - ``stream_idle_timeout_s``
+     - ``None``: no limit of its own
+     - Limits the silence of an open stream. It counts after the response headers only, and never for a call without
+       a stream: such a call is silent until the generation ends. Some providers send the headers before the first
+       token, so set a limit above the longest wait for that token. After a timeout, the stream of the client ends with
+       a connection error.
+   * - ``allow_redirects``
+     - ``True``
+     - ``False`` refuses a redirect with a 502. No other address then gets the request and its headers.
+   * - ``call_policy``
+     - ``None``: each call starts at once
+     - Decides when a call starts: an ``UpstreamCallPolicy``
+
+``UpstreamCallPolicy.admit(artifact, path)`` returns an async context manager for one call. Reef enters it before the
+call. Reef leaves it when the call ends: after the JSON answer, at the close of the stream, or after a failure. The exit
+gets the error that ended the call, or none. This policy limits the calls that run at once
+(`call_policy_plugin.py <../../tests/support/call_policy_plugin.py>`__):
+
+.. code:: python
+
+   class CallLimit(UpstreamCallPolicy):
+       """Run at most ``limit`` calls at once, and refuse any other call with a 429."""
+
+       def __init__(self, limit: int) -> None:
+           self.limit = limit
+           self.active = 0
+           # One handler can serve several event loops, in more than one thread.
+           self.lock = threading.Lock()
+
+       @asynccontextmanager
+       async def admit(self, artifact: InferenceArtifact | None, path: str) -> AsyncIterator[None]:
+           with self.lock:
+               if self.active >= self.limit:
+                   raise UpstreamStatusError(
+                       f"the limit of {self.limit} concurrent calls is reached",
+                       status=429,
+                       retry_after_seconds=1.0,
+                       limit=UpstreamLimit.RATE,
+                   )
+               self.active += 1
+           try:
+               yield
+           finally:
+               with self.lock:
+                   self.active -= 1
+
+- An error that the entry raises refuses the call, and Reef sends nothing. The client of this policy gets the 429 with
+  ``Retry-After``. An evaluation waits and sends the call again, and fails it after a few refusals.
+- An entry can also wait. Give the wait a limit, because ``timeout_s`` does not count it.
+- Do not share an ``asyncio`` lock or semaphore among the calls: one handler can serve several event loops.
+- Each process that builds your runtime has its own policy. With two inference replicas, this policy lets ``limit``
+  calls run at once in each of them.
+
+The ``request_headers`` argument takes an ``UpstreamRequestHeaders``. Reef asks it for the headers of each call, after
+the policy admits the call. So ``headers(artifact, path)`` can return a fresh credential, and read
+``REQUEST_SESSION_KEY`` or a context variable that your ``RequestAuthorizer`` set in ``authorize``. It must not block:
+refresh the credential outside it.
+
 **Setting.** The ``inference`` section of the deployment file, ``serve.yaml``, selects the runtime
 (`serve-sglang.yaml <../../recipes/basic/examples/arithmetic/serve-sglang.yaml>`__):
 

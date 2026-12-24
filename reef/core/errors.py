@@ -226,7 +226,8 @@ class UpstreamStatusError(ReefError):
     502, and ``retry_after_seconds`` and ``limit`` are None. The upstream processed that request, so a caller
     that sends a refused request again does not send this one again. The constructor raises ``ValueError`` for
     another combination. ``HttpInferenceHandler.post_json`` makes both kinds, ``TokenNativeChatHandler`` makes
-    the second kind for an answer without a usable sample, and the evaluation endpoint reads the flag.
+    the second kind for an answer without a usable sample, and the evaluation endpoint reads the flag. An
+    ``UpstreamCallPolicy`` makes the first kind for a call that it refuses in the upstream's place.
 
     ``code`` is the value of ``limit``, or ``upstream_error`` without a limit. ``retryable`` is True when ``limit`` is
     ``RATE``, or when there is no limit and the upstream answered 408, 429 or a 5xx; an unusable answer is not

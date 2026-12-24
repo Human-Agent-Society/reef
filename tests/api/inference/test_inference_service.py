@@ -9,8 +9,9 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from aiohttp import ClientSession, web
+from aiohttp import ClientConnectionError, ClientSession, ConnectionTimeoutError, web
 from aiohttp.test_utils import TestClient, TestServer
+from tests.support.call_policy_plugin import CallLimit
 from tests.support.coordination import memory_coordination
 from tests.support.inference_app import build_inference_app
 from tests.support.serving import serve_payload, take_inference_owner
@@ -24,7 +25,7 @@ from reef.inference.api.service import KnownScenarios
 from reef.inference.contracts import InferenceHandler
 from reef.inference.engine_contracts import EngineClients, FixedEngineClients
 from reef.inference.engines.sglang.chat import SGLangGenerateClient, SGLangInferenceHandler
-from reef.inference.http import HttpInferenceHandler
+from reef.inference.http import HttpInferenceHandler, UpstreamCallPolicy
 from reef.inference.replicas import EngineReplica, EngineReplicaLoad, EngineReplicas, StartupStep, StartupSteps
 from reef.protocol.records import RequestType
 from reef.storage.scenario.commits import CommitRecord
@@ -49,10 +50,13 @@ def engine_app() -> web.Application:
 
 
 class Engines(EngineClients):
-    """An HTTP handler for each engine URL."""
+    """An HTTP handler for each engine URL, with ``call_policy``."""
+
+    def __init__(self, call_policy: UpstreamCallPolicy | None = None) -> None:
+        self.call_policy = call_policy
 
     def handler(self, served: ServedArtifact) -> InferenceHandler:
-        return HttpInferenceHandler(served.url)
+        return HttpInferenceHandler(served.url, call_policy=self.call_policy)
 
 
 def commit(revision: str) -> CommitRecord:
@@ -81,9 +85,10 @@ async def ask(
     engine_url: str | None = None,
     write: bool = True,
     stream: bool = False,
+    call_policy: UpstreamCallPolicy | None = None,
 ) -> tuple[int, dict[str, Any], str, Any]:
     """Send one chat request and return the status, the headers, the text and the record store. ``engine`` answers
-    it, or nothing at ``engine_url``. ``write`` False writes no served model."""
+    it, or nothing at ``engine_url``. ``write`` False writes no served model. ``call_policy`` admits the call."""
     storage = storage_type(tmp_path / "records")
     store = storage.open("math")
     store.append_commit(expected_commit_number=0, commit=commit("artifact-1"))
@@ -93,7 +98,7 @@ async def ask(
         if write:
             served = ServedArtifact("artifact-1", engine_url or str(server.make_url("/")), "math-v1")
             coordination.served_models.write(ScenarioModel("math", ACTIVE), served, control_lease_number=number)
-        app = build_inference_app(coordination, storage, Engines(), tokens=TOKEN)
+        app = build_inference_app(coordination, storage, Engines(call_policy), tokens=TOKEN)
         async with TestClient(TestServer(app)) as client:
             body = {"model": "any", "messages": [{"role": "user"}], "stream": stream}
             response = await client.post("/v1/chat/completions", headers=HEADERS, json=body)
@@ -198,6 +203,31 @@ def test_an_engine_that_refuses_a_request_answers_with_its_own_status_and_one_th
     failing = refusing_engine_app(500, "the engine ran out of memory")
     status, _, body, _ = asyncio.run(ask(tmp_path / "failed", failing, stream=stream))
     assert status == 502 and "the engine ran out of memory" in body
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    ("failure", "status"),
+    # ConnectionTimeoutError is both a TimeoutError and a ClientError; the timeout wins.
+    [(ConnectionTimeoutError, 504), (ClientConnectionError, 502)],
+)
+def test_an_engine_whose_connection_times_out_is_a_gateway_timeout_and_a_lost_one_a_bad_gateway(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stream: bool, failure: type[Exception], status: int
+) -> None:
+    async def fail(handler: HttpInferenceHandler, session: ClientSession, arguments: object) -> None:
+        raise failure("no connection")
+
+    monkeypatch.setattr(HttpInferenceHandler, "send", fail)
+    assert asyncio.run(ask(tmp_path, engine_app(), stream=stream))[0] == status
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("stream", [False, True])
+def test_a_call_that_the_call_policy_refuses_answers_429_with_the_wait(tmp_path: Path, stream: bool) -> None:
+    status, headers, body, records = asyncio.run(ask(tmp_path, engine_app(), stream=stream, call_policy=CallLimit(0)))
+    assert (status, headers["Retry-After"]) == (429, "1") and "concurrent calls is reached" in body
+    assert inference_records(records) == ()
 
 
 @pytest.mark.unit

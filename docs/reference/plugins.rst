@@ -32,7 +32,7 @@ This page is generated from ``reef/plugins`` (``python .github/scripts/check_plu
      - 2
    * - `inference_runtime`_
      - A serving runtime: what answers the model calls of a scenario and serves its artifacts.
-     - 5
+     - 6
    * - `recipe_host`_
      - The recipe directories of a deployment: where Reef keeps each one that a client uploads.
      - 1
@@ -246,7 +246,7 @@ Import from ``reef.plugins.harness``.
 inference_runtime
 -----------------
 
-The inference service asks the deployment's ``InferenceRuntime`` to serve an artifact, and sends each model call through an ``InferenceHandler`` to the engine that serves it. A deployment names a ``RuntimeFactory`` in ``inference.serving``. A runtime reads the context of its serving work with ``stopping``, ``redeploying`` and ``serving_evaluation``, and reports its progress with ``report_startup``. A serving worker of a deployment, or a test of a runtime, gives that context with ``serving_work`` and ``reporting_startup``. When control admits an artifact evaluation, ``InferenceRuntime.evaluation_serving_config`` selects the settings to keep with the candidate. Override ``evaluation_model`` if the harness needs a model name that depends on those settings. The default calls ``artifact_model``. Each rollout gives the saved settings to both ``InferenceHandler.request_payload`` and ``InferenceArtifact.serving_config``, even if the scenario changes while the evaluation waits.
+The inference service asks the deployment's ``InferenceRuntime`` to serve an artifact, and sends each model call through an ``InferenceHandler`` to the engine that serves it. A deployment names a ``RuntimeFactory`` in ``inference.serving``. A runtime reads the context of its serving work with ``stopping``, ``redeploying`` and ``serving_evaluation``, and reports its progress with ``report_startup``. A serving worker of a deployment, or a test of a runtime, gives that context with ``serving_work`` and ``reporting_startup``. When control admits an artifact evaluation, ``InferenceRuntime.evaluation_serving_config`` selects the settings to keep with the candidate. Override ``evaluation_model`` if the harness needs a model name that depends on those settings. The default calls ``artifact_model``. Each rollout gives the saved settings to both ``InferenceHandler.request_payload`` and ``InferenceArtifact.serving_config``, even if the scenario changes while the evaluation waits. An ``HttpInferenceHandler`` takes the headers of each call from an ``UpstreamRequestHeaders``, and starts each call under an ``UpstreamCallPolicy`` when it has one.
 
 Import from ``reef.plugins.inference_runtime``.
 
@@ -260,6 +260,8 @@ Import from ``reef.plugins.inference_runtime``.
   Abstract: ``inference``.
 - ``UpstreamRequestHeaders``: Produce request headers for one artifact-bound upstream call.
   Abstract: ``headers``.
+- ``UpstreamCallPolicy``: Decide when each upstream call of an ``HttpInferenceHandler`` starts, and learn when and how it ends.
+  Abstract: ``admit``.
 - ``StartupReporter``: Keeps the startup reports of one serving work (``StartupReport``).
   Abstract: ``add``.
 
