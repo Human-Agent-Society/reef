@@ -447,6 +447,18 @@ class AdapterDescriptor:
     #: Commands the agent needs on its PATH in a Harbor trial, regardless of how the agent installs.
     deps: tuple[str, ...] = ()
 
+    def __post_init__(self) -> None:
+        # The instruction goes on stdin or in the arguments, never in both.
+        if self.task_on_stdin and self.takes_task_directory:
+            raise DescriptorError(f"adapter {self.name!r} run task 'stdin' needs an instruction, not a task directory")
+        commands = {"argv": self.argv, "resume_argv": self.resume_argv, "container_argv": self.container_argv}
+        for name, arguments in commands.items():
+            if self.task_on_stdin and any("{task}" in token and token != "{task}" for token in arguments):
+                raise DescriptorError(
+                    f"adapter {self.name!r} run task 'stdin' needs an instruction in {name} tokens that are "
+                    "'{task}' alone"
+                )
+
     def tree_facts(self) -> dict[str, Any]:
         """What code that edits a tree of the adapter needs to know, as JSON: ``adapter``, the adapter's name;
         ``parts``, each part of the tree by its name (``Part.to_json``); and ``config_targets``, the names that the

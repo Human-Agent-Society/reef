@@ -123,7 +123,6 @@ def load_descriptor(path: Path) -> AdapterDescriptor:
     self_isolating = require_bool(data, "self_isolating", where)
     takes_task_directory = require_bool(data, "takes_task_directory", where)
     is_root_bind_mounted = require_bool(data, "is_root_bind_mounted", where)
-    argv, resume_argv, container_argv, task_on_stdin = parse_task_argv(task_run, takes_task_directory, where)
     renderer = AdapterRenderer
     if data.get("renderer") is not None:
         renderer = AdapterRenderer.referenced_class(
@@ -146,7 +145,7 @@ def load_descriptor(path: Path) -> AdapterDescriptor:
         deps=deps,
         name=name,
         binary=require_str(data, "binary", where),
-        argv=argv,
+        argv=str_list(task_run.get("argv"), f"{where} run task 'argv'"),
         env=env,
         config_targets=config_targets,
         layout=layout,
@@ -158,9 +157,9 @@ def load_descriptor(path: Path) -> AdapterDescriptor:
         install=parse_install(data.get("install"), where),
         self_isolating=self_isolating,
         takes_task_directory=takes_task_directory,
-        resume_argv=resume_argv,
-        container_argv=container_argv,
-        task_on_stdin=task_on_stdin,
+        resume_argv=str_list(task_run.get("resume_argv", []), f"{where} run task 'resume_argv'"),
+        container_argv=str_list(task_run.get("container_argv", []), f"{where} run task 'container_argv'"),
+        task_on_stdin=require_bool(task_run, "stdin", f"{where} run task"),
         task_skills_path=task_skills_path,
         task_mcp=parse_task_mcp(task_run.get("mcp"), config_targets, where),
         container_env=dict(container_env),
@@ -204,32 +203,6 @@ def parse_host_env(raw: Any, env: Mapping[str, str], where: str) -> dict[str, st
     if overlap:
         raise DescriptorError(f"{where} 'host_env' names variables the run 'env' already sets: {', '.join(overlap)}")
     return dict(raw)
-
-
-def parse_task_argv(
-    task_run: Mapping[str, Any], takes_task_directory: bool, where: str
-) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...], bool]:
-    """The ``argv``, ``resume_argv``, ``container_argv`` and ``stdin`` of the ``run.task`` object ``task_run``.
-
-    Output: the three argument lists (the last two empty without one) and whether the task's instruction goes on
-    stdin. DescriptorError when an argument list is not a list of non-empty strings, when ``stdin`` is not a boolean,
-    or when ``stdin`` is true and the instruction would also go in the arguments: in the task directory
-    (``takes_task_directory``), or in a token that holds ``{task}`` with other text.
-    """
-    argv = str_list(task_run.get("argv"), f"{where} run task 'argv'")
-    task_on_stdin = require_bool(task_run, "stdin", f"{where} run task")
-    if task_on_stdin and (takes_task_directory or any("{task}" in token and token != "{task}" for token in argv)):
-        raise DescriptorError(
-            f"{where} run task 'stdin' needs an instruction in argv tokens that are '{{task}}' alone"
-        )
-    resume_argv = str_list(task_run.get("resume_argv", []), f"{where} run task 'resume_argv'")
-    container_argv = str_list(task_run.get("container_argv", []), f"{where} run task 'container_argv'")
-    for name, arguments in (("resume_argv", resume_argv), ("container_argv", container_argv)):
-        if task_on_stdin and any("{task}" in token and token != "{task}" for token in arguments):
-            raise DescriptorError(
-                f"{where} run task 'stdin' needs an instruction in {name} tokens that are '{{task}}' alone"
-            )
-    return argv, resume_argv, container_argv, task_on_stdin
 
 
 def parse_task_mcp(raw: Any, config_targets: Mapping[str, ConfigTarget], where: str) -> TaskMcpServers | None:

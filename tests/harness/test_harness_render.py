@@ -1189,6 +1189,21 @@ def test_an_agent_that_reads_its_task_from_stdin_has_the_task_in_tokens_of_its_o
 
 
 @pytest.mark.parametrize(
+    "fields",
+    [
+        {"argv": ("task: {task}",)},
+        {"resume_argv": ("task: {task}",)},
+        {"container_argv": ("task: {task}",)},
+        {"takes_task_directory": True},
+    ],
+)
+def test_a_descriptor_made_in_code_sends_the_instruction_on_stdin_alone(fields) -> None:
+    # An adapter of another distribution can make its descriptor without a file.
+    with pytest.raises(DescriptorError, match="'stdin' needs an instruction"):
+        replace(get_adapter("pi"), **{"task_on_stdin": True, **fields})
+
+
+@pytest.mark.parametrize(
     ("adapter", "install", "message"),
     [
         ("opencode", {"packages": ["@vscode/ripgrep"]}, "'packages' must be a list of npm packages as name@version"),
