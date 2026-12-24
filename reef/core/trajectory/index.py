@@ -549,8 +549,10 @@ def conversations(records: Sequence[AgentRecord]) -> list[list[AgentRecord]]:
     """The inference records of ``records`` linked into conversations by ``TrajectoryIndex``, in the order of their
     first records. Each conversation holds its records oldest first, without the calls that a retry replaced."""
     index = TrajectoryIndex()
+    # Each call resends the messages of the calls before it.
+    request_values = RequestValues()
     for record in records:
-        index.add(record)
+        index.add(record, request_values)
     by_id = {record.agent_record_id: record for record in records}
     return [[by_id[record_id] for record_id in calls] for calls in index.conversations(list(by_id))]
 
