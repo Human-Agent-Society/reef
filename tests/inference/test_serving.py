@@ -859,13 +859,12 @@ def test_a_release_that_finds_another_owner_raises_also_when_no_stop_reaches_the
 
 
 class FailedStartLauncher(GroupLauncher):
-    """A launcher with ``failed_starts`` groups whose start and stop failed. A cleanup stops them all when
-    ``cleanup_stops``, else none; ``cleanups`` counts the cleanups."""
+    """A launcher with ``failed_starts`` groups whose start and stop failed. A cleanup stops them all, and
+    ``cleanups`` counts the cleanups."""
 
-    def __init__(self, capacity: int, *, cleanup_stops: bool) -> None:
+    def __init__(self, capacity: int) -> None:
         super().__init__(capacity)
         self.failed_starts = 1
-        self.cleanup_stops = cleanup_stops
         self.cleanups = 0
 
     @property
@@ -874,27 +873,27 @@ class FailedStartLauncher(GroupLauncher):
 
     def stop_unstarted(self) -> None:
         self.cleanups += 1
-        if self.cleanup_stops:
-            self.failed_starts = 0
+        self.failed_starts = 0
 
 
 @pytest.mark.parametrize(
-    ("capacity", "cleanup_stops", "cleanups", "stopped"),
+    ("capacity", "released", "cleanups", "stopped"),
     [
-        pytest.param(3, False, 0, [], id="free-gpus"),
-        pytest.param(2, True, 1, [], id="cleanup-frees-gpus"),
-        pytest.param(2, False, 1, [full(1)], id="idle-group-stops"),
+        pytest.param(3, True, 0, [], id="free-gpus"),
+        pytest.param(2, True, 0, [full(1)], id="an-idle-group-stops"),
+        pytest.param(2, False, 1, [], id="no-idle-group"),
     ],
 )
-def test_a_new_group_needs_the_gpus_of_a_failed_start_only_when_none_are_free(
-    tmp_path, capacity, cleanup_stops, cleanups, stopped
+def test_a_load_waits_for_the_cleanup_of_a_failed_start_only_when_nothing_else_frees_gpus(
+    tmp_path, capacity, released, cleanups, stopped
 ):
-    launcher = FailedStartLauncher(capacity, cleanup_stops=cleanup_stops)
+    launcher = FailedStartLauncher(capacity)
     serving = opened(EngineGroupsRuntime(launcher))
     a, b, _ = checkpoints(tmp_path)
     serving.set_scenario_model("code", "org/coder")
-    serving.stop_serving(group_route(full(1), "a", serving.activate_checkpoint(a, scenario="math")))
-    launcher.cleanups = 0
+    route = group_route(full(1), "a", serving.activate_checkpoint(a, scenario="math"))
+    if released:
+        serving.stop_serving(route)
     serving.activate_checkpoint(b, scenario="code")
     assert (launcher.cleanups, launcher.stopped) == (cleanups, stopped)
 

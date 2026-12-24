@@ -376,18 +376,20 @@ class EngineGroupsRuntime(LaunchedGroupsRuntime[FullWeightServingRuntime]):
     def take_group(self, model: str, refusal: str) -> tuple[str, FullWeightServingRuntime]:
         """An idle group of ``model``, the latest one released, else a new one (``start_group``), with its name.
 
-        When the GPUs hold no further group, with the launcher's ``unstarted_group_count`` included, the groups of ``retiring`` stop first, then the idle ones, the earliest
-        release first, until one stopped. The result is in none of the collections. Raise as ``start_group`` does, and
-        ``ReefError`` when the GPUs hold no further group because a group of ``retiring`` did not stop.
+        When the GPUs hold no further group (``held_group_count``), groups stop until one stopped: the idle ones, the
+        earliest release first, then the ones of ``retiring``, then the launcher's failed starts. The last two failed
+        to stop before, so a component that may not answer delays the load only when no idle group gives its GPUs.
+        The result is in none of the collections. Raise as ``start_group`` does, and ``ReefError`` when the GPUs
+        hold no further group because a group of ``retiring`` did not stop.
         """
         for name in reversed(self.idle):
             if self.idle[name].model_path == model:
                 return name, self.idle.pop(name)
-        self.reclaim_failed_starts()
-        for name in (*self.retiring, *self.idle):
+        for name in (*self.idle, *self.retiring):
             if self.held_group_count() < self.launcher.capacity:
                 break
-            self.retire(name, self.retiring.pop(name) if name in self.retiring else self.idle.pop(name))
+            self.retire(name, self.idle.pop(name) if name in self.idle else self.retiring.pop(name))
+        self.reclaim_failed_starts()
         if self.retiring and self.held_group_count() >= self.launcher.capacity:
             raise ReefError(f"no GPUs are free: the engine groups {', '.join(self.retiring)} did not stop")
         return self.start_group(model, refusal)

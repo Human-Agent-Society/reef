@@ -454,7 +454,7 @@ class RemoteEngineGroupLauncher(EngineGroupLauncher):
         except BaseException:
             # No caller knows this group, so the launcher stops it again when the stop fails (``stop_unstarted``).
             self.unstarted[name] = group
-            self.stop_unstarted()
+            self.stop_unstarted_group(name)
             raise
         return group
 
@@ -465,15 +465,19 @@ class RemoteEngineGroupLauncher(EngineGroupLauncher):
     def stop_unstarted(self) -> None:
         """Stop each group of ``unstarted``, and forget the ones that stopped; log the error of each other one. Raise
         ``InferenceOwnerLostError`` when another owner took the engines."""
-        for name, group in tuple(self.unstarted.items()):
-            try:
-                self.stop_group(name, group)
-            except InferenceOwnerLostError:
-                raise
-            except Exception:
-                logger.exception("the engine group %s, whose start failed, did not stop", name)
-            else:
-                self.unstarted.pop(name)
+        for name in tuple(self.unstarted):
+            self.stop_unstarted_group(name)
+
+    def stop_unstarted_group(self, name: str) -> None:
+        """Stop the group ``name`` of ``unstarted``, as ``stop_unstarted`` does."""
+        try:
+            self.stop_group(name, self.unstarted[name])
+        except InferenceOwnerLostError:
+            raise
+        except Exception:
+            logger.exception("the engine group %s, whose start failed, did not stop", name)
+        else:
+            self.unstarted.pop(name)
 
     def stop_group(self, name: str, group: SavedWeightServingRuntime) -> None:
         try:
