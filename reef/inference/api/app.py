@@ -11,6 +11,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from aiohttp import web
 
 from reef.control.recipe.rounds.access import require_open_round
+from reef.core.errors import MissingResourceError
 from reef.core.http.auth import round_credential
 from reef.core.http.errors import MODEL_ROUTES
 from reef.core.http.public import ROUTES
@@ -48,7 +49,7 @@ def add_inference_routes(app: web.Application, replica: InferenceReplica) -> Non
     def checked(route: str) -> str:
         path = "/v1/" + route
         if path not in INFERENCE_PATHS:
-            raise web.HTTPNotFound(text=f"{path} is not an inference route")
+            raise MissingResourceError(f"{path} is not an inference route")
         return path
 
     def recorded(path: str) -> Callable[[web.Request], Awaitable[web.StreamResponse]]:
@@ -67,7 +68,7 @@ def add_inference_routes(app: web.Application, replica: InferenceReplica) -> Non
     async def target(request: web.Request) -> web.Response:
         name = request.query.get("model", ACTIVE)
         if not name or len(name) > 256:
-            raise web.HTTPBadRequest(text="model must contain 1 to 256 characters.")
+            raise ValueError("model must contain 1 to 256 characters.")
         served, _, binding_id = await asyncio.to_thread(replica.bound_target, request.match_info["scenario"], name)
         return web.json_response(
             {

@@ -83,7 +83,10 @@ from reef.core.errors import (
     CLIENT_DISCONNECT_ERROR,
     INFERENCE_ABORT_ERROR,
     STREAM_CANCELLED_ERROR,
+    MissingResourceError,
+    ResourceConflictError,
     ScenarioNotFoundError,
+    ServiceUnavailableError,
     UpstreamStatusError,
     inference_aborted,
 )
@@ -325,20 +328,20 @@ class InferenceReplica:
             item = self.serving_status.current_request(scenario)
         except (SQLAlchemyError, ReefError, OSError, ValueError) as exc:
             logger.warning("Could not read inference startup status for %s: %s", scenario, type(exc).__name__)
-            raise web.HTTPServiceUnavailable(text="Inference startup status is unavailable.") from exc
+            raise ServiceUnavailableError("Inference startup status is unavailable.") from exc
         try:
             request = None if item is None else SERVE_KIND_CONTRACT.payload_of(item).request
             reports = () if item is None else SERVE_KIND_CONTRACT.progress_of(item)
         except MessageError as exc:
             logger.warning("The serving request of %s is not valid: %s", scenario, exc)
-            raise web.HTTPServiceUnavailable(text="Inference startup status is unavailable.") from exc
+            raise ServiceUnavailableError("Inference startup status is unavailable.") from exc
         if item is None or request is None:
             if check_scenario and self.scenarios is not None:
                 try:
                     known = self.scenarios.has(scenario)
                 except (ReefError, OSError) as exc:
                     logger.warning("Could not check scenario registration for %s: %s", scenario, type(exc).__name__)
-                    raise web.HTTPServiceUnavailable(text="Inference startup status is unavailable.") from exc
+                    raise ServiceUnavailableError("Inference startup status is unavailable.") from exc
                 if not known:
                     raise ScenarioNotFoundError(f"unknown scenario {scenario!r}")
             try:
@@ -360,7 +363,7 @@ class InferenceReplica:
         artifact_id = request.artifact_id
         if model not in (ACTIVE, artifact_id) and model not in request.aliases:
             if model not in request.beside:
-                raise web.HTTPNotFound(text=f"scenario {scenario!r} serves no model {model!r}")
+                raise MissingResourceError(f"scenario {scenario!r} serves no model {model!r}")
             artifact_id = model
         try:
             route = self.cache.read_named(scenario, model)
@@ -449,7 +452,8 @@ class InferenceReplica:
                 self.startup_status, scenario, ACTIVE if name is None else name, check_scenario=False
             )
             if status["state"] == "not_serving":
-                raise web.HTTPNotFound(text=unserved) from exc
+                raise MissingResourceError(unserved) from exc
+            # Keep the provider JSON body (and Retry-After header while starting).
             if status["state"] in ("pending", "starting"):
                 raise web.HTTPServiceUnavailable(
                     text=json.dumps(
@@ -463,9 +467,9 @@ class InferenceReplica:
                     text=json.dumps({"error": {"type": "inference_start_failed", "message": status["error"]}}),
                     content_type="application/json",
                 ) from exc
-            raise web.HTTPServiceUnavailable(text="The inference route is unavailable.") from exc
+            raise ServiceUnavailableError("The inference route is unavailable.") from exc
         except StaleServedModelsError as exc:
-            raise web.HTTPServiceUnavailable(text=str(exc)) from exc
+            raise ServiceUnavailableError(str(exc)) from exc
 
     async def row_for_retry(
         self, scenario: str, payload: Mapping[str, Any], *, kept_row: str | None, kept_artifact: str | None
@@ -495,9 +499,10 @@ class InferenceReplica:
             # The row of the model's name, else the active row, as at the first read.
             served = row_for_model(scenario, serving.rows, kept_artifact)
         except NotServedError as exc:
+            # Keep HTTPServiceUnavailable so Retry-After is preserved.
             raise web.HTTPServiceUnavailable(text=gone, headers={"Retry-After": "1"}) from exc
         except StaleServedModelsError as exc:
-            raise web.HTTPServiceUnavailable(text=str(exc)) from exc
+            raise ServiceUnavailableError(str(exc)) from exc
         if served.artifact_id != kept_artifact:
             # The artifact lost its row: the model now reaches the active artifact, which is another one.
             raise web.HTTPServiceUnavailable(text=gone, headers={"Retry-After": "1"})
@@ -508,7 +513,7 @@ class InferenceReplica:
         try:
             handler = self.engines.handler(served)
         except LookupError as exc:
-            raise web.HTTPServiceUnavailable(text=str(exc)) from exc
+            raise ServiceUnavailableError(str(exc)) from exc
         handler.use_connections(self.connections)
         return handler
 
@@ -522,7 +527,7 @@ class InferenceReplica:
                 self.handler(served), path, payload, model_name=served.model_name, serving_config=serving_config
             )
         except ValueError as exc:
-            raise web.HTTPBadRequest(text=str(exc)) from exc
+            raise ValueError(str(exc)) from exc
 
     async def forward(
         self,
@@ -551,6 +556,7 @@ class InferenceReplica:
             if exc.status == 421:
                 raise RuntimeLoadMismatchError("the engine refused the selected binding") from exc
             raise
+        # Keep plain-text 502/504; RequestStatusError adds a "<code>: " prefix on model routes.
         except (aiohttp.ClientError, TypeError, json.JSONDecodeError) as exc:
             raise web.HTTPBadGateway(text=f"the engine at {served.url} failed: {exc}") from exc
         except TimeoutError as exc:
@@ -567,12 +573,13 @@ class InferenceReplica:
             sequence = table.changed_sequence()
             served = table.read_scenario(scenario).get(name)
             config = table.read_serving_config(scenario)
-            if sequence != table.changed_sequence():
-                raise web.HTTPServiceUnavailable(text="The serving state changed during target resolution.")
+            after = table.changed_sequence()
         except (SQLAlchemyError, ReefError, OSError) as exc:
-            raise web.HTTPServiceUnavailable(text="The serving state could not be read.") from exc
+            raise ServiceUnavailableError("The serving state could not be read.") from exc
+        if sequence != after:
+            raise ServiceUnavailableError("The serving state changed during target resolution.")
         if served is None:
-            raise web.HTTPNotFound(text="The requested model has no serving route.")
+            raise MissingResourceError("The requested model has no serving route.")
         value = [1, scenario, name, served.to_json(), config]
         binding_id = hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
         return served, config, binding_id
@@ -594,12 +601,12 @@ class InferenceReplica:
         headers = {name.lower(): value for name, value in request.headers.items()}
         if scenario is not None:
             if scenario != scenario.strip():
-                raise web.HTTPBadRequest(text="scenario path parameter must not have leading or trailing whitespace")
+                raise ValueError("scenario path parameter must not have leading or trailing whitespace")
             headers["x-reef-scenario"] = scenario
         try:
             parsed = parse_request_headers(headers, RequestType.INFERENCE)
         except HeaderError as exc:
-            raise web.HTTPBadRequest(text=str(exc)) from exc
+            raise ValueError(str(exc)) from exc
         payload = await read_object(request)
         # A request without the header, or with an empty one, has no session key.
         session_key = request.headers.get(SESSION_KEY_HEADER) or None
@@ -607,7 +614,7 @@ class InferenceReplica:
         attempt_id = request.headers.get(ATTEMPT_HEADER)
         strict = single_attempt
         if not strict and (binding_id is not None or attempt_id is not None):
-            raise web.HTTPBadRequest(text="Use the chat completions attempt route with binding headers.")
+            raise ValueError("Use the chat completions attempt route with binding headers.")
         strict_config: Mapping[str, JsonValue] = {}
         if strict:
             if (
@@ -619,10 +626,10 @@ class InferenceReplica:
                 or attempt_id is None
                 or re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", attempt_id) is None
             ):
-                raise web.HTTPBadRequest(text="Use both binding headers on a non-streaming artifact chat call.")
+                raise ValueError("Use both binding headers on a non-streaming artifact chat call.")
             served, strict_config, current_binding = await asyncio.to_thread(self.bound_target, parsed.scenario, name)
             if binding_id != current_binding:
-                raise web.HTTPConflict(text="The serving binding changed. Resolve the target again.")
+                raise ResourceConflictError("The serving binding changed. Resolve the target again.")
             traffic = None
             serving_config = strict_config
         else:
@@ -636,7 +643,7 @@ class InferenceReplica:
             )
         streaming = payload.get("stream") is True
         if streaming and rollout:
-            raise web.HTTPBadRequest(text="a rollout's call does not stream; send it without stream")
+            raise ValueError("a rollout's call does not stream; send it without stream")
         # A retry keeps an artifact that the request selected: a split's choice, a named route's row, or the artifact
         # whose ID the body's model is. Any other request reads its row again, which can name a new active artifact.
         kept_row = name if traffic is None else traffic.artifact_id
@@ -673,6 +680,7 @@ class InferenceReplica:
                     response = answered
                 except RuntimeLoadMismatchError as exc:
                     if attempt == attempts - 1:
+                        # Keep HTTPServiceUnavailable so Retry-After is preserved.
                         raise web.HTTPServiceUnavailable(text=str(exc), headers={"Retry-After": "1"}) from exc
                     served, serving_config = await self.row_for_retry(
                         parsed.scenario, payload, kept_row=kept_row, kept_artifact=kept_artifact
@@ -681,7 +689,7 @@ class InferenceReplica:
                 if not inference_aborted(response):
                     break
                 if attempt == attempts - 1:
-                    raise web.HTTPConflict(text=INFERENCE_ABORT_ERROR)
+                    raise ResourceConflictError(INFERENCE_ABORT_ERROR)
                 served, serving_config = await self.row_for_retry(
                     parsed.scenario, payload, kept_row=kept_row, kept_artifact=kept_artifact
                 )
@@ -697,7 +705,7 @@ class InferenceReplica:
                 )
             except Exception as exc:
                 logger.exception("could not append the record of a request to %s", parsed.scenario)
-                raise web.HTTPServiceUnavailable(text="the record store cannot take the request's record") from exc
+                raise ServiceUnavailableError("the record store cannot take the request's record") from exc
         return web.json_response(provider_response(response), headers=reply_headers)
 
     async def relay_stream(
@@ -745,6 +753,7 @@ class InferenceReplica:
             if exc.status == 421:
                 raise RuntimeLoadMismatchError("the engine refused the selected binding") from exc
             raise
+        # Keep plain-text 502/504; RequestStatusError adds a "<code>: " prefix on model routes.
         except aiohttp.ClientError as exc:
             raise web.HTTPBadGateway(text=f"the engine at {served.url} failed: {exc}") from exc
         except TimeoutError as exc:
@@ -906,6 +915,7 @@ class InferenceReplica:
             logger.warning("model %s failed (HTTP %d)", name, answer.status)
             raise raised_answer(answer) from exc
         # A timeout of the connection is both a TimeoutError and a ClientError.
+        # Keep plain-text 502/504; RequestStatusError adds a "<code>: " prefix on model routes.
         except TimeoutError as exc:
             raise web.HTTPGatewayTimeout(text=f"model {name!r} did not answer in time") from exc
         except aiohttp.ClientError as exc:
