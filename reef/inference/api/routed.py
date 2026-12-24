@@ -52,7 +52,7 @@ class ReplicaRecords(RoutedRecords):
         self.storage = storage
         self.operations = OperationMetrics(("serve/request",))
 
-    def open_scenario(self, name: str, model: str) -> RoutedScenario:
+    def open_scenario(self, name: str, model: str, *, create: bool) -> RoutedScenario:
         return RoutedScenario(self.operations, self.cache.serving_config(name))
 
     def accept_record(self, item: AgentRecord) -> AgentRecord:

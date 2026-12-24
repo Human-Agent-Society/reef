@@ -557,18 +557,20 @@ def test_cancelled_scenario_initialization_remains_in_finalization(
     snapshot = routing_adapter(tmp_path, "http://127.0.0.1:1").snapshot
     decision = RoutingDecision(snapshot.targets["student"], snapshot.version, "coding", "student", "explicit_pin")
 
-    def initialize(scenario: str, start: ModelStart | None = None):
+    def initialize(scenario: str, start: ModelStart | None = None, *, allow_implicit_creation: bool | None = None):
         started.set()
         if not finish.wait(5):
             raise TimeoutError("test initialization was not released")
-        return original(scenario, start)
+        return original(scenario, start, allow_implicit_creation=allow_implicit_creation)
 
     monkeypatch.setattr(dispatcher.lifecycle.registry, "get_or_create", initialize)
 
     async def run() -> None:
         writes = PendingWrites()
         service = RequestHandling(dispatcher, writes=writes)
-        task = asyncio.create_task(service.routed.scenario({"x-reef-scenario": "coding"}, decision, "student-v1"))
+        task = asyncio.create_task(
+            service.routed.scenario({"x-reef-scenario": "coding"}, decision, "student-v1", create=True)
+        )
         await asyncio.to_thread(started.wait, 5)
         try:
             task.cancel()

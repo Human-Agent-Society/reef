@@ -84,10 +84,12 @@ class DispatcherRecords:
                 record_ids=record_ids,
             )
 
-    def accept_record(self, item: AgentRecord) -> AgentRecord:
+    def accept_record(self, item: AgentRecord, *, create: bool = True) -> AgentRecord:
+        """Store ``item`` in its scenario and return the stored record. A missing scenario is created when ``create`` is
+        true and the deployment allows it; otherwise raise ``ScenarioNotFoundError``."""
         self.check_record_images((item,))
         with self.registry.lock_for(item.scenario):
-            current = self.registry.get_or_create(item.scenario)
+            current = self.registry.get_or_create(item.scenario, allow_implicit_creation=None if create else False)
             if current is None:
                 raise ScenarioNotFoundError(f"unknown scenario {item.scenario!r}")
             if self.record_access is not None:

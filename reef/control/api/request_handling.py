@@ -36,8 +36,10 @@ class DispatcherRecords(RoutedRecords):
     def __init__(self, dispatcher: Dispatcher) -> None:
         self.dispatcher = dispatcher
 
-    def open_scenario(self, name: str, model: str) -> RoutedScenario:
-        scenario = self.dispatcher.lifecycle.registry.get_or_create(name, ModelStart(model))
+    def open_scenario(self, name: str, model: str, *, create: bool) -> RoutedScenario:
+        scenario = self.dispatcher.lifecycle.registry.get_or_create(
+            name, ModelStart(model), allow_implicit_creation=None if create else False
+        )
         if scenario is None:
             raise ScenarioNotFoundError(f"unknown scenario {name!r}")
         return RoutedScenario(scenario.operations, scenario.served_serving_config())
@@ -99,11 +101,14 @@ class RequestHandling:
         *,
         request_type: RequestType,
         agent_record_id: str | None = None,
+        create: bool = True,
     ) -> AgentRecord:
+        """Store a request that is no model call. A missing scenario is created only when ``create`` is true
+        (``DispatcherRecords.accept_record``)."""
         if request_type is RequestType.INFERENCE:
             raise ValueError("inference requests must use infer()")
         parsed = parse_request_headers(headers, request_type)
-        return self._accept(parsed, payload, agent_record_id=agent_record_id)
+        return self._accept(parsed, payload, agent_record_id=agent_record_id, create=create)
 
     def import_record(self, headers: Mapping[str, str], body: Mapping[str, object]) -> AgentRecord:
         """Persist an existing inference or report through ordinary admission.
@@ -131,6 +136,7 @@ class RequestHandling:
         payload: Mapping[str, Any],
         *,
         agent_record_id: str | None = None,
+        create: bool = True,
     ) -> AgentRecord:
         normalized_payload, references = normalize_request_payload(parsed.request_type, payload)
         normalized_payload = with_request_tags(normalized_payload, parsed)
@@ -145,7 +151,7 @@ class RequestHandling:
         try:
             if parsed.request_type is RequestType.REPORT:
                 self._dispatcher.records.check_report(item, payload)
-            return self._dispatcher.records.accept_record(item)
+            return self._dispatcher.records.accept_record(item, create=create)
         except Exception as exc:
             logger.warning(
                 "dispatcher rejected %s record for scenario %r (record %s): %s: %s",

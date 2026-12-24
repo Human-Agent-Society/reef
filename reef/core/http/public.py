@@ -38,6 +38,8 @@ ROUND_SCRIPT: frozenset[ScopedCredential] = frozenset({"round_token"})
 EVALUATION_CALL: frozenset[ScopedCredential] = frozenset({"evaluation_token"})
 #: The credentials of a call that the ``src`` script of a round makes to the model that its scenario serves.
 SRC_SCRIPT_CALL: frozenset[ScopedCredential] = frozenset({"src_round_token"})
+#: The credentials of a route that a client of one scenario needs: recorded model calls, reports and reads (RFC #2797).
+CLIENT_ROUTE: frozenset[ScopedCredential] = frozenset({"client_token"})
 #: The credentials of a harness page that a person opens by a link.
 PAGE_LINK: frozenset[ScopedCredential] = frozenset({"page_key"})
 #: The credentials of a download that a signed URL opens.
@@ -176,7 +178,9 @@ ROUTES = MappingProxyType(
         "recipe_rounds.post_finish": PublicRoute("POST", ROUND + "/finish", access="manage", credentials=ROUND_SCRIPT),
         "records.post_import_record": PublicRoute("POST", "/reef/records", access="use", scenario_header=True),
         "records.post_import_records": PublicRoute("POST", "/reef/records/batch", access="use", scenario_header=True),
-        "records.post_report": PublicRoute("POST", "/reef/report", access="use", scenario_header=True),
+        "records.post_report": PublicRoute(
+            "POST", "/reef/report", access="use", scenario_header=True, credentials=CLIENT_ROUTE
+        ),
         "records.post_train": PublicRoute("POST", "/reef/train", access="use", scenario_header=True),
         "samples.get_samples": PublicRoute("GET", "/reef/scenarios/{scenario}/samples", access="read"),
         "samples.get_processing": PublicRoute("GET", "/reef/scenarios/{scenario}/sample-processing", access="read"),
@@ -194,14 +198,22 @@ ROUTES = MappingProxyType(
         "scenario_files.get_requests": PublicRoute("GET", "/reef/scenarios/{scenario}/requests", access="read"),
         "scenarios.get_scenarios": PublicRoute("GET", "/reef/scenarios", access="read"),
         "scenarios.get_scenario_settings": PublicRoute("GET", "/reef/scenarios/{scenario}/settings", access="read"),
-        "scenarios.get_scenario_contract": PublicRoute("GET", "/reef/scenarios/{scenario}/contract", access="read"),
-        "scenarios.get_record_list": PublicRoute("GET", "/reef/scenarios/{scenario}/records", access="read"),
-        "scenarios.get_commit_list": PublicRoute("GET", "/reef/scenarios/{scenario}/commits", access="read"),
+        "scenarios.get_scenario_contract": PublicRoute(
+            "GET", "/reef/scenarios/{scenario}/contract", access="read", credentials=CLIENT_ROUTE
+        ),
+        "scenarios.get_record_list": PublicRoute(
+            "GET", "/reef/scenarios/{scenario}/records", access="read", credentials=CLIENT_ROUTE
+        ),
+        "scenarios.get_commit_list": PublicRoute(
+            "GET", "/reef/scenarios/{scenario}/commits", access="read", credentials=CLIENT_ROUTE
+        ),
         "scenarios.get_operation_list": PublicRoute("GET", "/reef/scenarios/{scenario}/operations", access="read"),
         "scenarios.get_record_detail": PublicRoute(
-            "GET", "/reef/scenarios/{scenario}/records/{record_id}", access="read"
+            "GET", "/reef/scenarios/{scenario}/records/{record_id}", access="read", credentials=CLIENT_ROUTE
         ),
-        "scenarios.get_artifacts": PublicRoute("GET", "/reef/scenarios/{scenario}/artifacts", access="read"),
+        "scenarios.get_artifacts": PublicRoute(
+            "GET", "/reef/scenarios/{scenario}/artifacts", access="read", credentials=CLIENT_ROUTE
+        ),
         "scenarios.put_recipe_source": PublicRoute("PUT", "/reef/recipe-sources/{sha256}", access="manage"),
         "scenarios.get_recipe_source": PublicRoute("GET", "/reef/recipe-sources/{sha256}", access="read"),
         "scenarios.post_create_scenario": PublicRoute("POST", "/reef/scenarios", access="manage"),
@@ -251,19 +263,23 @@ ROUTES = MappingProxyType(
             "GET", "/reef/scenarios/{scenario}/task-store/state-documents", access="read"
         ),
         "inference.post_chat_completions": PublicRoute(
-            "POST", "/v1/chat/completions", access="use", scenario_header=True
+            "POST", "/v1/chat/completions", access="use", scenario_header=True, credentials=CLIENT_ROUTE
         ),
-        "inference.post_responses": PublicRoute("POST", "/v1/responses", access="use", scenario_header=True),
-        "inference.post_messages": PublicRoute("POST", "/v1/messages", access="use", scenario_header=True),
+        "inference.post_responses": PublicRoute(
+            "POST", "/v1/responses", access="use", scenario_header=True, credentials=CLIENT_ROUTE
+        ),
+        "inference.post_messages": PublicRoute(
+            "POST", "/v1/messages", access="use", scenario_header=True, credentials=CLIENT_ROUTE
+        ),
         "inference.post_count_tokens": PublicRoute(
-            "POST", "/v1/messages/count_tokens", access="use", scenario_header=True
+            "POST", "/v1/messages/count_tokens", access="use", scenario_header=True, credentials=CLIENT_ROUTE
         ),
         "inference.get_startup_status": PublicRoute(
-            "GET", "/reef/scenarios/{scenario}/inference/status", access="read"
+            "GET", "/reef/scenarios/{scenario}/inference/status", access="read", credentials=CLIENT_ROUTE
         ),
         "inference.get_target": PublicRoute("GET", "/reef/scenarios/{scenario}/inference/target", access="read"),
         "inference.post_scenario_inference": PublicRoute(
-            "POST", "/reef/scenarios/{scenario}/v1/{route:.+}", access="use"
+            "POST", "/reef/scenarios/{scenario}/v1/{route:.+}", access="use", credentials=CLIENT_ROUTE
         ),
         "inference.post_evaluation": PublicRoute(
             "POST", EVALUATION + "/v1/{route:.+}", access="use", credentials=EVALUATION_CALL | SRC_SCRIPT_CALL
@@ -281,6 +297,7 @@ ROUTES = MappingProxyType(
             "POST",
             "/reef/scenarios/{scenario}/artifacts/{artifact_id}/v1/{route:chat/completions}/{attempt:attempt}",
             access="use",
+            credentials=CLIENT_ROUTE,
         ),
         "inference.post_artifact_evaluation_attempt": PublicRoute(
             "POST",
@@ -289,7 +306,10 @@ ROUTES = MappingProxyType(
             credentials=EVALUATION_CALL,
         ),
         "inference.post_artifact": PublicRoute(
-            "POST", "/reef/scenarios/{scenario}/artifacts/{artifact_id}/v1/{route:.+}", access="use"
+            "POST",
+            "/reef/scenarios/{scenario}/artifacts/{artifact_id}/v1/{route:.+}",
+            access="use",
+            credentials=CLIENT_ROUTE,
         ),
         "inference.post_artifact_evaluation": PublicRoute(
             "POST",

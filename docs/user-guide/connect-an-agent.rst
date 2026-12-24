@@ -545,7 +545,9 @@ adapter meets. The docstring of `descriptor.py <../../reef/harness/adapters/desc
 Limits
 ------
 
-- Every token opens every route except the round routes. For per-user permissions, put a gateway in front of Reef.
+- A service token opens every route except the round routes. Give an agent a client token, which opens one scenario
+  (`Give a client a token <production.rst#give-a-client-a-token>`__). ``reef-client harness connect`` still needs the
+  service token. For per-user permissions, put a gateway in front of Reef.
 - Reef serves HTTP. Put a proxy that ends TLS in front of it.
 - A stream that fails after its first event gives no receipt, so its run cannot be reported.
 - In a split deployment, the model calls go to the inference service and the reports to control

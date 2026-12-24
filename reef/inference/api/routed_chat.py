@@ -8,6 +8,7 @@ import logging
 from aiohttp import web
 
 from reef.core.errors import INFERENCE_ABORT_ERROR, ROUTED_CANCELLED_ERROR, ROUTED_DISCONNECT_ERROR, inference_aborted
+from reef.core.http.auth import client_credential
 from reef.core.http.payload import read_object
 from reef.core.http.wire import ARTIFACT_HEADER, RECORD_HEADER, ROLLOUT_HEADER
 from reef.inference.api.routed_inference import RoutedAttempt, RoutedInference
@@ -153,12 +154,20 @@ async def serve_routed_chat(
     payload = {**client_payload, "model": decision.target.provider_model}
     # A Scenario that this request creates serves the model of its default target.
     scenario_model = routing.snapshot.targets[scenario.default_target].provider_model
+    # A client token creates no Scenario.
+    create = client_credential(request) is None
     if payload.get("stream") is True:
         stream, pending = await routed.start_routed_stream(
-            request.headers, payload, request.path, handler, decision=decision, scenario_model=scenario_model
+            request.headers,
+            payload,
+            request.path,
+            handler,
+            decision=decision,
+            scenario_model=scenario_model,
+            create=create,
         )
         return await relay_routed_stream(request, routed, for_codex, stream, pending)
     response, item = await routed.infer_routed(
-        request.headers, payload, request.path, decision, handler, scenario_model=scenario_model
+        request.headers, payload, request.path, decision, handler, scenario_model=scenario_model, create=create
     )
     return web.json_response(response, headers={RECORD_HEADER: item.agent_record_id})

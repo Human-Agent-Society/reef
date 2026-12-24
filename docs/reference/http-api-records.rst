@@ -93,7 +93,8 @@ takes now. An identical retry of a stored report passes, whatever the schema say
        scenario, or a reference to a call inside another referenced trajectory. Correct the body: the text names the
        field.
    404
-       An unknown scenario when ``reef.allow-implicit-scenario-creation`` is false; else the report creates it.
+       An unknown scenario when ``reef.allow-implicit-scenario-creation`` is false, or for a client token; else the
+       report creates it.
    409
        A known ``agent_record_id`` with other content. Use a new ID.
 

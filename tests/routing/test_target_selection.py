@@ -46,7 +46,7 @@ class DefaultTargetSelector(TargetSelector):
 class NoRecords(RoutedRecords):
     """Records that selection never reads."""
 
-    def open_scenario(self, name: str, model: str) -> RoutedScenario:
+    def open_scenario(self, name: str, model: str, *, create: bool) -> RoutedScenario:
         raise NotImplementedError
 
     def accept_record(self, item: AgentRecord) -> AgentRecord:
