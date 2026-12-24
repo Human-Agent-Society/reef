@@ -35,6 +35,7 @@ from reef.storage.coordination.work_queue import (
     check_prefix_state_counts,
     check_states,
 )
+from reef.storage.sql.tables import batches
 
 #: Completed attempts retain their credentials for late diagnostic flushes, within this bounded cache.
 MAX_CACHED_CLAIMS = 4096
@@ -590,15 +591,20 @@ class RemoteWorkQueue(WorkQueue):
     def cancel_items(self, queue: str, item_ids: Sequence[str], error: str) -> int:
         for item_id in item_ids:
             check_path_identifier(item_id, "item_id")
-        return self.response_count(
-            self.http.request_json(
-                "POST",
-                self.collection_path(queue, "cancel-batch"),
-                {
-                    "ids": list(item_ids),
-                    "reason": error,
-                },
+        # One request for each batch that the store cancels in one transaction. The service runs a request in one
+        # transaction, so a longer list would hold the change counter of every queue for all of its batches.
+        return sum(
+            self.response_count(
+                self.http.request_json(
+                    "POST",
+                    self.collection_path(queue, "cancel-batch"),
+                    {
+                        "ids": batch,
+                        "reason": error,
+                    },
+                )
             )
+            for batch in batches(item_ids)
         )
 
     def relabel_failed(
