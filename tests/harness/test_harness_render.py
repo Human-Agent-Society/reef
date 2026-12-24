@@ -1174,6 +1174,11 @@ def test_descriptor_host_env_and_root_placement_are_validated(tmp_path, field: s
     [
         ({"stdin": "yes"}, "run task 'stdin' must be a boolean"),
         ({"stdin": True, "argv": ["-p", "task: {task}"]}, "'stdin' needs an instruction in argv tokens that are"),
+        (
+            {"stdin": True, "container_argv": ["-p", "task: {task}"]},
+            "'stdin' needs an instruction in container_argv tokens that are",
+        ),
+        ({"container_argv": "-p {task}"}, "run task 'container_argv'"),
     ],
 )
 def test_an_agent_that_reads_its_task_from_stdin_has_the_task_in_tokens_of_its_own(tmp_path, task, message) -> None:
