@@ -38,7 +38,8 @@ PACKAGING_INPUT = re.compile(
 #: Added code that names one of these can read a file location or a package resource, or import a module by its name.
 FILE_ACCESS = re.compile(
     r"__file__|importlib\.resources|importlib\.metadata|importlib\.util|pkgutil|pkg_resources|entry_points"
-    r"|PROJECT_ROOT|sys\.path|site-packages|Path\.cwd|os\.getcwd|chdir|import_module|__import__"
+    r"|PROJECT_ROOT|sys\.path|site-packages|Path\.cwd|os\.getcwd|chdir|import_module|__import__|__path__|__spec__"
+    r"|getsourcefile|getfile"
 )
 #: A reference to a class by its module, such as ``reef.plugins.samples:SFTSamples``.
 CLASS_REFERENCE = re.compile(r"[A-Za-z_]\w*(\.[A-Za-z_]\w*)+:[A-Za-z_]\w*(\.[A-Za-z_]\w*)*")

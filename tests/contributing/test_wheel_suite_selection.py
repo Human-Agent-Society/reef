@@ -109,6 +109,7 @@ def test_a_new_moved_or_removed_module_runs_the_contracts_only_for_what_it_adds(
         "from io import open as read_file\nDATA = read_file(b'README.md').read()\n",
         "from pathlib import Path as P\nROOT = '.'\nTEXT = P(f'{ROOT}/README.md').read_text()\n",
         "PLUGIN = importlib.import_module(read.__name__)\n",
+        "ROOT = reef.__path__[0]\n",
         "STORE = 'numpy.lib.format:open_memmap'\n",
         "PLUGIN = __import__(read.__name__)\n",
     ],
@@ -145,12 +146,15 @@ def test_a_new_module_selects_the_contracts_for_the_start_or_the_end_of_a_tracke
 
 
 @pytest.mark.parametrize("status", ["R", "C"])
+@pytest.mark.parametrize(
+    "location", ["Path(__file__).parents[1]", "Path(reef.__path__[0]).parent", "files(__spec__.parent) / '..'"]
+)
 def test_a_module_that_moves_with_a_path_from_its_own_location_runs_every_contract(
-    selection: ModuleType, status: str
+    selection: ModuleType, status: str, location: str
 ) -> None:
     """The text of the module does not change, but its parents do."""
     change = selection.ChangedPath(status, "reef/core/deeper/example.py", "reef/core/example.py")
-    module = BASE_MODULE + "ROOT = Path(__file__).parents[1]\n"
+    module = BASE_MODULE + f"ROOT = {location}\n"
     sources = {change.path: (module, module)}
     assert selection.wheel_suite([change], sources, frozenset(), CHECKOUT).reasons == (
         "reef/core/deeper/example.py: moves code that reads a file location or a package resource",
