@@ -2829,7 +2829,7 @@ def test_an_update_replaces_the_attributes_of_a_stored_set(store):
         )
     assert store.stored_sets.read("acme", "trajectory_set") == (same,)
     assert store.stored_sets.update("acme", "trajectory_set", "unknown", {}) is None
-    with pytest.raises(SetRevisionConflictError, match="revision absent, not 1"):
+    with pytest.raises(SetRevisionConflictError, match="is absent, not at revision 1"):
         store.stored_sets.update("acme", "trajectory_set", "unknown", {}, expected_revision=1)
     with pytest.raises(SetRevisionConflictError, match=r'absent, not "other-instance:1"'):
         store.stored_sets.update(
@@ -2867,7 +2867,7 @@ def test_an_update_replaces_the_attributes_of_a_stored_set(store):
 
 def test_deleting_a_stored_set_checks_revision_items_holds_and_collections(store, tmp_path):
     assert store.stored_sets.delete("acme", "benchmark", "missing") is False
-    with pytest.raises(SetRevisionConflictError, match="absent"):
+    with pytest.raises(SetRevisionConflictError, match="is absent, not at revision 1"):
         store.stored_sets.delete("acme", "benchmark", "missing", expected_revision=1)
 
     # Empty, unreferenced stored set: stale revision fails with 412, matching validator deletes it.

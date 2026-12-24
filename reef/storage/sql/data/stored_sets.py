@@ -168,9 +168,12 @@ class SQLStoredSets(StoredSets):
                     actual = "absent" if current is None else current.etag
                     expected = f'"{expected_instance_id}:{expected_revision}"'
                     raise SetRevisionConflictError(f"{kind} {name!r} of {owner!r} is {actual}, not {expected}")
-                actual = "absent" if current is None else str(current.revision)
+                if current is None:
+                    raise SetRevisionConflictError(
+                        f"{kind} {name!r} of {owner!r} is absent, not at revision {expected_revision}"
+                    )
                 raise SetRevisionConflictError(
-                    f"{kind} {name!r} of {owner!r} is at revision {actual}, not {expected_revision}"
+                    f"{kind} {name!r} of {owner!r} is at revision {current.revision}, not {expected_revision}"
                 )
             if current is None:
                 return None
@@ -210,9 +213,12 @@ class SQLStoredSets(StoredSets):
                     actual = "absent" if current is None else current.etag
                     expected = f'"{expected_instance_id}:{expected_revision}"'
                     raise SetRevisionConflictError(f"{kind} {name!r} of {owner!r} is {actual}, not {expected}")
-                actual = "absent" if current is None else str(current.revision)
+                if current is None:
+                    raise SetRevisionConflictError(
+                        f"{kind} {name!r} of {owner!r} is absent, not at revision {expected_revision}"
+                    )
                 raise SetRevisionConflictError(
-                    f"{kind} {name!r} of {owner!r} is at revision {actual}, not {expected_revision}"
+                    f"{kind} {name!r} of {owner!r} is at revision {current.revision}, not {expected_revision}"
                 )
             if (
                 current is not None
