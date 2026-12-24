@@ -314,7 +314,6 @@ suppression|tests/artifact/test_reef_git_lfs.py|1
 suppression|tests/artifact/test_scenario_components.py|2
 suppression|tests/control/recipe/test_recipe_config_fields.py|1
 suppression|tests/control/recipe/test_recipe_declaration.py|1
-suppression|tests/control/test_component_trainers.py|3
 suppression|tests/control/test_composite_replay_parity.py|1
 suppression|tests/control/test_evaluation_activation_order.py|10
 suppression|tests/control/test_job_loop.py|5
@@ -342,7 +341,8 @@ suppression|tests/harness/test_harbor_tasks.py|1
 suppression|tests/harness/test_harness_tree.py|2
 suppression|tests/harness/test_native_serve.py|2
 suppression|tests/harness/test_task_rollout_runner.py|1
-suppression|tests/inference/engines/vllm/test_vllm_engine.py|2
+suppression|tests/inference/engines/sglang/test_sglang_engine.py|4
+suppression|tests/inference/engines/vllm/test_vllm_engine.py|1
 suppression|tests/inference/test_adapter_residency.py|1
 suppression|tests/inference/test_chat_stream.py|1
 suppression|tests/inference/test_dialects.py|3
@@ -364,10 +364,8 @@ suppression|tests/sandbox/test_task_environment.py|1
 suppression|tests/slime_backend/test_dataset_source_cursor.py|7
 suppression|tests/slime_backend/test_distill_parity.py|2
 suppression|tests/slime_backend/test_inference_resources.py|1
-suppression|tests/slime_backend/test_rollout_recovery.py|11
 suppression|tests/slime_backend/test_sao_parity.py|1
 suppression|tests/slime_backend/test_sglang_arguments.py|1
-suppression|tests/slime_backend/test_sglang_engine.py|40
 suppression|tests/slime_backend/test_single_job.py|2
 suppression|tests/slime_backend/test_slime_component.py|3
 suppression|tests/slime_backend/test_slime_driver.py|4
@@ -614,6 +612,7 @@ underscore-name|tests/harness/test_native_serve.py|5
 underscore-name|tests/harness/test_program_executor.py|4
 underscore-name|tests/inference/engines/sglang/test_inference_control.py|3
 underscore-name|tests/inference/engines/sglang/test_sglang_chat_capture.py|2
+underscore-name|tests/inference/engines/sglang/test_sglang_engine.py|3
 underscore-name|tests/inference/engines/vllm/test_vllm_deployment.py|1
 underscore-name|tests/inference/engines/vllm/test_vllm_engine.py|1
 underscore-name|tests/inference/test_serving.py|1
@@ -649,13 +648,12 @@ underscore-name|tests/slime_backend/test_megatron_lora.py|3
 underscore-name|tests/slime_backend/test_openclawrl_algorithm.py|6
 underscore-name|tests/slime_backend/test_opsd_worker.py|1
 underscore-name|tests/slime_backend/test_qwen35_bridge.py|8
-underscore-name|tests/slime_backend/test_rollout_recovery.py|10
+underscore-name|tests/slime_backend/test_rollout_recovery.py|8
 underscore-name|tests/slime_backend/test_sao_parity.py|4
 underscore-name|tests/slime_backend/test_sao_reference.py|1
 underscore-name|tests/slime_backend/test_sao_slime_component.py|7
 underscore-name|tests/slime_backend/test_scheduler_resume.py|1
 underscore-name|tests/slime_backend/test_sglang_arguments.py|1
-underscore-name|tests/slime_backend/test_sglang_engine.py|11
 underscore-name|tests/slime_backend/test_slime_algorithm_contract.py|13
 underscore-name|tests/slime_backend/test_slime_hf_autofill.py|2
 underscore-name|tests/slime_backend/test_slime_train_group.py|2

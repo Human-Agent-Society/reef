@@ -36,6 +36,14 @@ def policy(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
             "def f():\n    try:\n        run()\n    except Exception:\n        if x:\n            return\n        raise",
             "broad-except",
         ),
+        (
+            "while x:\n    try:\n        run()\n    except Exception:\n        for y in z: pass\n        else: continue\n        raise",
+            "broad-except",
+        ),
+        ("def make(*verdicts): ...", "uncommon-word"),
+        ("for gate in x:\n    pass", "uncommon-word"),
+        ("with x as gate:\n    pass", "uncommon-word"),
+        ("import x as gate", "uncommon-word"),
         ("class Store: ...", "class-docstring"),
         ("import missing  # type: ignore[import]", "suppression"),
         ("import unused  # noqa: F401", "suppression"),
@@ -55,6 +63,7 @@ def test_a_break_of_a_convention_is_found(policy: ModuleType, source: str, rule:
         "def read(value: dict[str, Any]) -> list[Any]: ...",
         "try:\n    run()\nexcept Exception as error:\n    raise RunError('no run') from error",
         "try:\n    run()\nexcept OSError:\n    pass",
+        "try:\n    run()\nexcept Exception:\n    try:\n        close()\n    finally:\n        raise",
         "try:\n    run()\nexcept Exception:\n    for item in items:\n        continue\n    raise",
         "try:\n    run()\nexcept Exception as error:\n    if error.args:\n        raise\n    else:\n        raise RunError",
         "def investigate(): ...\ndelegate = aggregate = navigates = 1",
@@ -74,9 +83,11 @@ def test_a_rule_applies_only_under_its_roots(policy: ModuleType) -> None:
         "from .test_routes import client",
         "from . import test_routes",
         "import tests.api.test_routes as routes",
+        "from tests.api.routes_test import client",
     ):
         found = policy.inspect_source(helper, "tests/api/test_jobs.py")
         assert [finding.rule for finding in found] == ["test-module-import"], helper
+    assert policy.inspect_source("from tests.support.cookbook import test_url as url", "tests/api/test_jobs.py") == []
     assert policy.inspect_source("from aiohttp.test_utils import TestClient", "tests/api/test_jobs.py") == []
     assert policy.inspect_source("from tests.support.cookbook import cookbook_files", "tests/api/test_jobs.py") == []
     assert policy.inspect_source("class Stand: ...", "tests/api/test_jobs.py") == []

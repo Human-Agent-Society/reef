@@ -3,8 +3,8 @@
 
 ``RULES`` holds each convention, where it applies, and what to do instead. The baseline counts the findings of each
 file from before the check existed. A file may not gain findings. A change that removes some passes without an update,
-so that it does not conflict with other changes; ``--write`` records the lower counts, or the counts of a moved file.
-It refuses a higher total.
+so that it does not conflict with other changes; ``--write`` records the lower counts, or the counts of moved code.
+It refuses a higher total. The difference of the baseline shows a reviewer each file whose count rose.
 """
 
 from __future__ import annotations
@@ -27,7 +27,7 @@ COMMAND = "python .github/scripts/check_code_conventions.py --write"
 #: Byte-exact fixtures, vendored benchmark inputs and published result programs, as in .pre-commit-config.yaml.
 EXCLUDED = re.compile(
     r"tests/harness/data/harness_goldens/|third_party/|recipes/tttd/examples/("
-    r"tttd/harbor/circle_packing_[^/]+/environment/score\.py|tttd/results/|guidance_ttt/solutions/)"
+    r"tttd/harbor/circle_packing_[^/]+/environment/score\.py|tttd/results/.*/best_solution\.py|guidance_ttt/solutions/)"
 )
 
 
@@ -66,7 +66,7 @@ UNCOMMON_WORDS = frozenset({"verdict", "verdicts", "gate", "gates"})
 #: Standard names of other fields that hold such a word, such as the gate of a neural network's layer.
 TECHNICAL_NAMES = frozenset({"gate_proj", "gate_projection", "router_gate"})
 #: A module that pytest collects, or a name of one.
-TEST_MODULE = re.compile(r"tests\.(\w+\.)*test_\w+$")
+TEST_MODULE = re.compile(r"tests\.(\w+\.)*(test_\w+|\w+_test)$")
 SUPPRESSION = re.compile(r"#\s*(noqa\b|type:\s*ignore\b|pragma:\s*no cover\b)")
 WORD_BOUNDARY = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|_+")
 
@@ -98,24 +98,28 @@ def is_bare_any(annotation: ast.expr | None) -> bool:
 
 
 def always_raises(statements: list[ast.stmt]) -> bool:
-    """Whether every path through ``statements`` meets a raise: directly, or in both branches of an ``if``."""
+    """Whether every path through ``statements`` meets a raise: directly, in both branches of an ``if``, or in the
+    ``finally`` of a ``try``."""
     return any(
         isinstance(statement, ast.Raise)
         or (isinstance(statement, ast.If) and always_raises(statement.body) and always_raises(statement.orelse))
+        or (isinstance(statement, ast.Try) and always_raises(statement.finalbody))
         for statement in statements
     )
 
 
 def leaves_early(node: ast.AST, exits: tuple[type[ast.stmt], ...] = (ast.Return, ast.Break, ast.Continue)) -> bool:
     """Whether a statement of ``exits`` below ``node`` leaves it without a raise. A nested function does not count, and
-    a ``break`` or ``continue`` of a loop below ``node`` stays inside it."""
-    if isinstance(node, (ast.For, ast.AsyncFor, ast.While)):
-        exits = (ast.Return,)
-    return any(
-        isinstance(child, exits)
-        or (not isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)) and leaves_early(child, exits))
-        for child in ast.iter_child_nodes(node)
-    )
+    a ``break`` or ``continue`` in the body of a loop below ``node`` stays inside it."""
+    looped = node.body if isinstance(node, (ast.For, ast.AsyncFor, ast.While)) else []
+    for child in ast.iter_child_nodes(node):
+        reachable = (ast.Return,) if child in looped else exits
+        if isinstance(child, reachable):
+            return True
+        is_function = isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda))
+        if not is_function and leaves_early(child, reachable):
+            return True
+    return False
 
 
 def is_broad(handler: ast.ExceptHandler) -> bool:
@@ -143,10 +147,10 @@ def definitions(node: ast.AST, in_function: bool = False) -> Iterator[tuple[int,
         inside = in_function
         if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
             yield child.lineno, child.name, in_function
-            arguments = [*child.args.posonlyargs, *child.args.args, *child.args.kwonlyargs]
-            # An unused parameter of an interface keeps its underscore.
-            yield from ((argument.lineno, argument.arg, True) for argument in arguments)
             inside = True
+        elif isinstance(child, ast.arg):
+            # An unused parameter of an interface keeps its underscore.
+            yield child.lineno, child.arg, True
         elif isinstance(child, ast.ClassDef):
             yield child.lineno, child.name, False
             inside = False
@@ -156,18 +160,28 @@ def definitions(node: ast.AST, in_function: bool = False) -> Iterator[tuple[int,
                 # An unpacked value that the code does not use keeps its underscore.
                 is_unpacked = isinstance(target, (ast.Tuple, ast.List))
                 yield from ((child.lineno, name, is_unpacked) for name in assigned_names(target))
+        elif isinstance(child, (ast.For, ast.AsyncFor, ast.comprehension, ast.NamedExpr)):
+            yield from ((child.target.lineno, name, True) for name in assigned_names(child.target))
+        elif isinstance(child, ast.withitem) and child.optional_vars:
+            yield from ((child.optional_vars.lineno, name, True) for name in assigned_names(child.optional_vars))
+        elif isinstance(child, ast.ExceptHandler) and child.name:
+            yield child.lineno, child.name, True
+        elif isinstance(child, ast.alias) and child.asname:
+            yield child.lineno, child.asname, True
         yield from definitions(child, inside)
 
 
 def imported_names(node: ast.Import | ast.ImportFrom, path: str) -> Iterator[str]:
-    """The full name of each module and of each name that ``node`` of the file ``path`` imports."""
+    """The full name of each module that ``node`` of the file ``path`` imports, also from its package."""
     if isinstance(node, ast.Import):
         yield from (alias.name for alias in node.names)
     else:
         package = path.split("/")[: -node.level] if node.level else []
         module = ".".join([*package, *([node.module] if node.module else [])])
         yield module
-        yield from (f"{module}.{alias.name}" for alias in node.names)
+        # Only a package has modules to import; a name of a module can start with test_ and be a helper.
+        if (ROOT / module.replace(".", "/")).is_dir():
+            yield from (f"{module}.{alias.name}" for alias in node.names)
 
 
 def inspect_source(source: str, path: str) -> list[Finding]:
