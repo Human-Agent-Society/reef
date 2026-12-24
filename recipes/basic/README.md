@@ -19,7 +19,7 @@ recipes/basic/examples/arithmetic/run.sh
 
 `run.sh` does these steps:
 
-1. It starts `reef serve` with `serve.yaml` and its state in `work/`, and waits for `/healthz`.
+1. It starts `reef serve` with `serve.yaml`, a random token and its state in `work/`, and waits for `/healthz`.
 2. It runs `run.py`, which prints `rollout reward: ...`. The task asks for `17 * 23` in `/workspace/answer.txt`. The
    harness asks the model through Reef and writes the answer. The verifier gives reward 1 for `391`, else 0. The harness
    sends the reward to Reef as a report that references the call.
@@ -30,7 +30,12 @@ recipes/basic/examples/arithmetic/run.sh
    "reason": "read 1 reports: the mean score is 1.000",
    ```
 
-The state stays in `work/`, so a second start reads two reports. The service log is `work/reef.log`.
+The script fails when the run fails. The state stays in `work/`, so a second start reads two reports. The service log
+is `work/reef.log`.
+
+The rounds run in Docker containers, which reach Reef on the host. On Linux, `run.sh` gives them the address of the host
+on Docker's bridge, `172.17.0.1`. Set `DOCKER_BRIDGE` when yours has another one: `docker network inspect bridge` shows
+it as `Gateway`.
 
 To run the recipe on another scenario:
 
@@ -45,15 +50,17 @@ reef recipe status SCENARIO
 needs a GPU. `run.sh` does not use it, so start the parts yourself:
 
 1. Set `MODEL` in `run.py` to a Hugging Face repository or a model directory, such as `Qwen/Qwen2.5-7B-Instruct`.
-2. Start Reef. The harness always sends the token `reef-local`, so let Reef listen on this machine only:
+2. Start Reef:
 
    ```bash
-   export REEF_TOKEN=reef-local
-   reef serve -c recipes/basic/examples/arithmetic/serve-sglang.yaml --reef.host 127.0.0.1
+   export REEF_TOKEN="$(openssl rand -hex 16)"
+   reef serve -c recipes/basic/examples/arithmetic/serve-sglang.yaml
    ```
 
-3. When `/healthz` answers, run `python recipes/basic/examples/arithmetic/run.py` in a second terminal, then
-   `reef recipe run basic-arithmetic recipes/basic/recipe`.
+   On Linux, add `--reef.recipe-api-url http://172.17.0.1:8900`.
+
+3. When `/healthz` answers, run `python recipes/basic/examples/arithmetic/run.py` in a second terminal with the same
+   `REEF_TOKEN`, then `reef recipe run basic-arithmetic recipes/basic/recipe`.
 
 The engine starts with that model when the scenario first serves, and serves only that model.
 

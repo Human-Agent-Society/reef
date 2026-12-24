@@ -26,6 +26,9 @@ def _write_command(directory: Path, name: str, source: str) -> None:
     "mode", ["exit", "exit-success", "stale-ready", "hanging-probe", "ready", "workload-error", "signal"]
 )
 def test_example_startup_and_cleanup(tmp_path: Path, example: str, mode: str) -> None:
+    # As deep as in the repository: the launcher puts its relative root on the import path, and Python lists it.
+    tmp_path = tmp_path / example
+    tmp_path.mkdir(parents=True)
     script = tmp_path / "run.sh"
     shutil.copyfile(ROOT / example / "run.sh", script)
     commands = tmp_path / "bin"
@@ -47,7 +50,9 @@ if sys.argv[1:4] == ['-m', 'reef', 'scenario']:
 if sys.argv[1:4] == ['-m', 'reef', 'recipe']:
     with open('work/recipe-commands', 'a') as commands:
         print(*sys.argv[4:], file=commands)
-    print('"state": "finished"')
+    name = 'run_id' if sys.argv[4] == 'run' else 'state'
+    value = 'r1' if name == 'run_id' else os.environ.get('REEF_TEST_RUN_STATE', 'finished')
+    print(f'  "{name}": "{value}",')
     raise SystemExit(0)
 Path('work/service.pid').write_text(str(os.getpid()))
 print('example startup output', flush=True)
@@ -136,9 +141,18 @@ raise SystemExit(0 if mode in ('ready', 'workload-error') and Path('work/service
             assert commands_run.exists() == (mode == "ready")
             if mode == "ready":
                 assert commands_run.read_text().splitlines() == [
-                    "run basic-arithmetic ../../recipe",
-                    "status basic-arithmetic",
+                    "run basic-arithmetic ../../recipe --url http://127.0.0.1:8900",
+                    "status basic-arithmetic r1 --url http://127.0.0.1:8900",
                 ]
+                failed = subprocess.run(
+                    ["bash", str(script)],
+                    cwd=tmp_path,
+                    env={**env, "REEF_TEST_RUN_STATE": "failed"},
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                assert failed.returncode == 1 and '"state": "failed"' in failed.stdout, failed.stderr
         elif mode in ("ready", "workload-error"):
             mounted = (tmp_path / "work/recipe-mounted").read_text()
             assert mounted == f"mount sao-smoke {tmp_path}/recipe.yaml --token reef-local"

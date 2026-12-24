@@ -26,4 +26,4 @@ for report in reef.records(request_type="report"):
 if len(scores) < needed:
     reef.resume_when(new_records=needed - len(scores), after_sequence=last, request_type="report")
 else:
-    reef.finish(f"read {len(scores)} reports: the mean score is {statistics.fmean(scores):.3f}")
+    reef.finish(f"read {len(scores)} reports: the mean score is {statistics.mean(scores):.3f}")

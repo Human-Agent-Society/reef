@@ -19,7 +19,8 @@ reef:
     module: reef.plugins.recipe_host:DirectorySources
     config:
       path: .reef/recipe-sources
-  # Each round of the recipe runs in a Docker container on this host and reaches Reef here.
+  # Each round of the recipe runs in a Docker container on this host and reaches Reef here. On Linux without Docker
+  # Desktop: http://172.17.0.1:8900, the usual address of the host on Docker's bridge.
   recipe-api-url: http://host.docker.internal:8900
 # The OpenAI-compatible provider (no /v1 suffix) and its credential. Each scenario
 # names its model: here run.py's MODEL, which the harness sends when it creates the scenario.
