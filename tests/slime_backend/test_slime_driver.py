@@ -929,6 +929,36 @@ def test_the_driver_holds_its_next_job_or_releases_its_workers(tmp_path, monkeyp
     assert not is_held(second)
 
 
+@pytest.mark.unit
+@pytest.mark.parametrize("report", [ROLLOUT_FILE, DRIVER_RESULT_FILE, DRIVER_ERROR_FILE, DRIVER_REFUSAL_FILE])
+def test_the_driver_does_not_run_a_next_job_that_another_driver_ran(tmp_path, monkeypatch, report) -> None:
+    first = job_directory(tmp_path, batch_for(0), False)
+    second = first.with_name("job-1")
+    shutil.copytree(first, second)
+    write_json(second / report, {"error": "3 of 4", "metrics": {"trained_steps": 1}})
+    events: list[str] = []
+
+    class ObservingRunner(Runner):
+        def run(self, job, directory):
+            events.append(directory.name)
+            return {}
+
+        def close(self) -> None:
+            events.append("close")
+
+    monkeypatch.setattr(
+        driver, "start_slime_runner", lambda settings, job, directory, *, serving: ObservingRunner(settings, {})
+    )
+    monkeypatch.setattr(driver, "enter_job_directory", lambda directory: None)
+    monkeypatch.setattr(sys, "stdin", io.StringIO('"job-1"\n'))
+    before = {path.name: path.read_bytes() for path in second.iterdir()}
+    with pytest.raises(RuntimeError, match="another driver already ran job job-1"):
+        driver.main([str(first)])
+    assert events == [first.name, "close"] and not is_held(second)
+    # The report of the other driver stays as it was.
+    assert {name: (second / name).read_bytes() for name in before} == before
+
+
 WARM_DRIVER = """
 import json, os, sys
 from pathlib import Path

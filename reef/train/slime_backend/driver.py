@@ -48,6 +48,7 @@ from reef.train.slime_backend.jobs import (
     DRIVER_LOG,
     DRIVER_REFUSAL_FILE,
     DRIVER_RESULT_FILE,
+    ROLLOUT_FILE,
     hold_job,
 )
 from reef.train.slime_backend.rollout_group import SERVING_FILE
@@ -59,6 +60,8 @@ from reef.train.task_rollouts import TooManyRolloutsFailedError
 DISPOSE_TIMEOUT_S = 120.0
 #: How long the driver tries to lock a next job, in seconds. The component closes its lock right after the request.
 NEXT_JOB_LOCK_TIMEOUT_S = 10.0
+#: The files that a driver writes in a job's directory when it trains, finishes, fails or refuses the job.
+ATTEMPT_FILES = (ROLLOUT_FILE, DRIVER_RESULT_FILE, DRIVER_ERROR_FILE, DRIVER_REFUSAL_FILE)
 
 
 def main(argv: Sequence[str] | None = None) -> None:
@@ -166,12 +169,17 @@ def record_failure(directory: Path, failure: Exception) -> None:
 def hold_next_job(directory: Path) -> TextIO:
     """The lock of the job in ``directory``, which the component sent to this driver.
 
-    ``RuntimeError``: another process still holds the lock after ``NEXT_JOB_LOCK_TIMEOUT_S``.
+    ``RuntimeError``: another process still holds the lock after ``NEXT_JOB_LOCK_TIMEOUT_S``, or another driver had the
+    job before this one. The component sends a job only while it has none of the files of ``ATTEMPT_FILES``, so such a
+    file comes from a driver that a restarted component started.
     """
     deadline = time.monotonic() + NEXT_JOB_LOCK_TIMEOUT_S
     while True:
         lock = hold_job(directory)
         if lock is not None:
+            if any((directory / name).exists() for name in ATTEMPT_FILES):
+                lock.close()
+                raise RuntimeError(f"another driver already ran job {directory.name}")
             return lock
         if time.monotonic() >= deadline:
             raise RuntimeError(f"another driver trains job {directory.name}")
