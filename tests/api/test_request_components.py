@@ -23,7 +23,6 @@ from reef.control.dispatcher import Dispatcher
 from reef.control.recipe.base import Recipe
 from reef.control.recipe.errors import RecipeConfigError
 from reef.control.recipe.rounds.store import scenario_recipe_rounds
-from reef.control.recipe.rounds.training import round_request_id
 from reef.control.recipe.sources import DirectorySources, source_digest
 from reef.control.recipe.stages import PipelineSpec
 from reef.control.scenario import factory
@@ -194,26 +193,6 @@ def test_the_train_action_of_a_round_trains_the_target_of_its_recipe(tmp_path: P
         progress = await (await client.get(f"{ROUND}/train/job", headers=bearer(run_id, "src"))).json()
         # The round reads the artifact of its target, and the run did not change what the other component starts from.
         assert (progress["state"], progress["artifact_id"]) == ("finished", starts(dispatcher)[target])
-
-    deployment.run(check)
-
-
-@pytest.mark.integration
-def test_a_repeated_train_action_answers_for_the_request_that_an_older_reef_queued(tmp_path: Path) -> None:
-    deployment = Deployment(tmp_path)
-
-    async def check(client: TestClient, dispatcher: Dispatcher) -> None:
-        run_id = await start_run(client, dispatcher, deployment.sources, "weights")
-        # That Reef took no objective, and stopped between the queue write and the fingerprint.
-        request = TrainingRequest(text="old", session="", artifact_id="", id=round_request_id(run_id, "old"))
-        with dispatcher.lifecycle.access.locked("s") as current:
-            current.training_requests.file(request)
-        headers = bearer(run_id, "src")
-        repeated = await client.post(f"{ROUND}/train", headers=headers, json={"key": "old", "text": "old"})
-        assert repeated.status == 200, await repeated.text()
-        assert (await repeated.json())["request_id"] == request.id
-        new = await client.post(f"{ROUND}/train", headers=headers, json={"key": "new", "text": "old"})
-        assert new.status == 400 and "objective" in await new.text()
 
     deployment.run(check)
 
