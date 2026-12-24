@@ -407,6 +407,9 @@ class Server(ServeState, ArtifactUpdateListener):
             try:
                 # Fetch the manifest outside _turn_lock so turns do not wait on network I/O.
                 prepared = self.prepare_manifest(pending)
+                if isinstance(prepared, tuple):
+                    # A requeued request mounts this manifest later without a second fetch.
+                    pending.manifest = prepared[0]
                 if not self._turn_lock.acquire(blocking=False):
                     settle_error: str | None = None
                     with self._state_lock:

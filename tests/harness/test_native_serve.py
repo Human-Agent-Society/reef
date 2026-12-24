@@ -845,7 +845,7 @@ def test_out_of_order_release_is_discarded_and_stop_waits_for_prepare(tmp_path: 
 
         release_r2.set()
         thread_r2.join(timeout=5.0)
-        assert pending_r2.wait(5.0)["mounted"] is False
+        assert pending_r2.wait(5.0) == {"mounted": False, "artifact_id": "r2", "error": "superseded by a newer mount"}
         assert server.artifact_id == "r3"
 
         # A failed preparation superseded by a newer mount must not raise KeyError.
@@ -867,7 +867,7 @@ def test_out_of_order_release_is_discarded_and_stop_waits_for_prepare(tmp_path: 
         pending_next = server._enqueue(serve._Pending("r2", "release"))
         release_bad.set()
         thread_bad.join(timeout=5.0)
-        assert pending_bad.wait(5.0)["mounted"] is False
+        assert pending_bad.wait(5.0) == {"mounted": False, "artifact_id": "missing", "error": "superseded by r2"}
         assert pending_next.wait(5.0)["mounted"] is True
         assert server.artifact_id == "r2"
 
@@ -893,7 +893,7 @@ def test_out_of_order_release_is_discarded_and_stop_waits_for_prepare(tmp_path: 
         thread_stop.join(timeout=5.0)
         stopper.join(timeout=5.0)
         assert not stopper.is_alive()
-        assert pending_stop.wait(5.0)["mounted"] is False
+        assert pending_stop.wait(5.0) == {"mounted": False, "artifact_id": "r3", "error": "server stopped"}
         assert server.artifact_id == "r2"
 
 
@@ -912,6 +912,38 @@ def test_an_idle_mount_loads_the_native_modules_under_the_turn_lock(tmp_path: Pa
         assert server.mount("r2")["mounted"] is True
         assert server.artifact_id == "r2"
         assert lock_held_at_build == [True]
+
+
+def test_a_mount_requeued_behind_a_turn_reuses_its_fetched_manifest(tmp_path: Path, reef: FakeReef) -> None:
+    reef.publish("r1", {**RULES, **tool_files("shout")})
+    reef.publish("r2", {**RULES, **tool_files("shout")})
+    with running(pulled_tree(tmp_path, reef, "r1"), follow="pinned") as server:
+        fetched: list[str] = []
+        real_fetch = server.client.fetch
+
+        def counting_fetch(artifact_id):
+            fetched.append(artifact_id)
+            return real_fetch(artifact_id)
+
+        server.client.fetch = counting_fetch
+        real_prepare = server.prepare_manifest
+        turn_started = []
+
+        def prepare_then_start_turn(pending):
+            prepared = real_prepare(pending)
+            if not turn_started:
+                # A turn takes the lock while the manifest is fetched, so the mount waits in the queue.
+                turn_started.append(server._turn_lock.acquire())
+            return prepared
+
+        server.prepare_manifest = prepare_then_start_turn
+        pending = server._enqueue(serve._Pending("r2", "release"))
+        server._drain_if_idle()
+        assert server._pending is pending
+        server._turn_lock.release()
+        server._drain_if_idle()
+        assert pending.wait(5.0) == {"mounted": True, "artifact_id": "r2", "error": None}
+        assert fetched == ["r2"]
 
 
 def test_stop_settles_queued_mount_and_rejects_post_stop_enqueue(tmp_path: Path, reef: FakeReef) -> None:

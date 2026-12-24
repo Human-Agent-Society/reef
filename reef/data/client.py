@@ -623,20 +623,14 @@ class RemoteWorkQueue(WorkQueue):
             return 0
         for item_id in item_ids:
             check_path_identifier(item_id, "item_id")
-        path = self.collection_path(queue, "cancel-batch")
-        total = 0
-        for start in range(0, len(item_ids), READ_PAGE_SIZE):
-            total += self.response_count(
-                self.http.request_json(
-                    "POST",
-                    path,
-                    {
-                        "ids": list(item_ids[start : start + READ_PAGE_SIZE]),
-                        "reason": error,
-                    },
-                )
+        # One request: the Data service cancels all the items in one transaction, so a cancel never ends half done.
+        return self.response_count(
+            self.http.request_json(
+                "POST",
+                self.collection_path(queue, "cancel-batch"),
+                {"ids": list(item_ids), "reason": error},
             )
-        return total
+        )
 
     def relabel_failed(
         self,

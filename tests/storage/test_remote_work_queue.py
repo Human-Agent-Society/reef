@@ -754,7 +754,7 @@ def test_read_pages_recovers_page_size_and_read_changes_forwards_payload_flag():
     ]
 
 
-def test_remote_work_logs_and_leased_write_metadata_skip_get_and_cancel_batches():
+def test_remote_work_logs_and_leased_write_metadata_skip_get_and_cancel_in_one_request():
     from reef.core.work.queue import WorkLogLine
 
     requests: list[tuple[str, str]] = []
@@ -799,7 +799,6 @@ def test_remote_work_logs_and_leased_write_metadata_skip_get_and_cancel_batches(
     assert requests == [
         ("POST", "/internal/v1/training/jobs/job-1/logs"),
         ("POST", "/internal/v1/training/jobs/job-1/metadata"),
-        ("POST", "/internal/v1/training/jobs/cancel-batch"),
         ("POST", "/internal/v1/training/jobs/cancel-batch"),
     ]
 
