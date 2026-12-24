@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import asyncio
-import time
 
 from aiohttp import web
 
@@ -33,19 +32,21 @@ def register_scenario_file_routes(app: web.Application, *, request_handling: Req
             url, expires_at = signed_download_url(request, download_seconds(request))
             return web.json_response({"url": url, "expires_at": expires_at})
         if not path:
-            if holds_download_signature(request) and not holds_service_token(request):
-                # The signature does not cover ``expires_in``: a backend URL lives no longer than the signed link.
-                url_seconds = max(1, int(request.query["expires"]) - int(time.time()))
-            else:
-                url_seconds = download_seconds(request)
+            # The signature does not cover ``expires_in``: a backend URL lives no longer than the signed link.
+            signed_until = (
+                int(request.query["expires"])
+                if holds_download_signature(request) and not holds_service_token(request)
+                else None
+            )
             listing = await asyncio.to_thread(
                 artifact_files,
                 dispatcher,
                 scenario,
                 artifact_id,
                 component,
-                url_seconds,
+                download_seconds(request),
                 sign_urls=holds_service_token(request) or holds_download_signature(request),
+                signed_until=signed_until,
             )
             return web.json_response(listing, headers={"Cache-Control": "no-store"})
         file = await asyncio.to_thread(artifact_file, dispatcher, scenario, artifact_id, component, path)

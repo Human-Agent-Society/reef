@@ -634,27 +634,27 @@ def scoped_credential_caller(
     ``ROUND_CREDENTIAL``), page key, download signature, evaluation token on a POST of an ``EVALUATION_ROUTES``
     path, or client token that opens the request (``client_token_caller``, setting ``CLIENT_CREDENTIAL``); else
     None. A header credential whose digest is in ``accepted`` is a service token, never a scoped credential, whatever
-    its prefix. When another presented header credential starts with ``ROUND_TOKEN_PREFIX`` and does not open the
+    its prefix, also when ``evaluation_accepted`` holds it. When another presented header credential starts with ``ROUND_TOKEN_PREFIX`` and does not open the
     route with ``accepted``, raises ``RequestStatusError`` with status 401 and code ``unauthenticated`` so a custom authorizer
     can never bypass round token checks. When the presented header credential starts with ``CLIENT_TOKEN_PREFIX``,
     raises 401 when invalid or expired and 403 with code ``forbidden`` when ``client_refusal`` rejects the request,
     so a custom authorizer can never bypass or widen a client token either.
     """
     presented = presented_credential(request)
-    if (
-        presented is not None
-        and accepted
-        and evaluation_accepted
-        and request.method == "POST"
-        and EVALUATION_ROUTES.match(request.rel_url.raw_path) is not None
-        and constant_time_match(token_digest(presented), evaluation_accepted)
-    ):
-        return Caller(principal="evaluation", admin=False)
     if presented is not None and accepted and constant_time_match(token_digest(presented), accepted):
         # A configured service token is no scoped credential, whatever its prefix: the authorizer judges it.
         signed = None
     else:
         signed = presented
+    if (
+        signed is not None
+        and accepted
+        and evaluation_accepted
+        and request.method == "POST"
+        and EVALUATION_ROUTES.match(request.rel_url.raw_path) is not None
+        and constant_time_match(token_digest(signed), evaluation_accepted)
+    ):
+        return Caller(principal="evaluation", admin=False)
     if signed is not None and signed.startswith(ROUND_TOKEN_PREFIX):
         if accepted and round_token_opens(request, signed, accepted):
             round_cred = request[ROUND_CREDENTIAL]

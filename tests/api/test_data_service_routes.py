@@ -417,9 +417,12 @@ def test_a_base_root_lists_and_downloads_its_base_file(tmp_path: Path) -> None:
 class SigningBackend(InMemoryRepositoryBackend):
     """An in-memory repository that signs a URL for each file of a snapshot, as an object store does."""
 
+    #: Seconds that pass between the call and the signature, as with a slow object store.
+    signing_delay_seconds = 0
+
     def file_downloads(self, ref: SnapshotRef, expires_in_seconds: int) -> tuple[FileDownload, ...]:
         files = DirectoryFiles(self.materialize(ref).local_path)
-        expires_at = int(time.time()) + expires_in_seconds
+        expires_at = int(time.time()) + self.signing_delay_seconds + expires_in_seconds
         return tuple(
             FileDownload(path, files.file(path).stat().st_size, f"https://store.example/{path}", expires_at)
             for path in files.paths()
@@ -451,7 +454,9 @@ def test_an_artifacts_file_list_gives_the_repositorys_urls_without_materializing
     served(dispatcher, check)
 
 
-def test_non_admin_custom_caller_gets_artifact_file_metadata_without_backend_urls(tmp_path: Path) -> None:
+def test_non_admin_custom_caller_gets_artifact_file_metadata_without_backend_urls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     class RoleAuthorizer(RequestAuthorizer):
         async def authorize(self, request: web.Request, route: PublicRoute | None, target: RouteTarget) -> Caller:
             del route, target
@@ -482,7 +487,8 @@ def test_non_admin_custom_caller_gets_artifact_file_metadata_without_backend_url
             # An admin-issued signed listing URL keeps backend-signed file URLs for its recipient.
             issued = await client.get(f"{files_route}?expires_in=600&signed=1", headers={"x-user": "root"})
             assert issued.status == 200
-            signed_url = (await issued.json())["url"]
+            issued_answer = await issued.json()
+            signed_url, signed_until = issued_answer["url"], issued_answer["expires_at"]
             signed_response = await client.get(signed_url)
             assert signed_response.status == 200
             assert signed_response.headers["Cache-Control"] == "no-store"
@@ -491,9 +497,14 @@ def test_non_admin_custom_caller_gets_artifact_file_metadata_without_backend_url
                 ("model.txt", 2, "https://store.example/model.txt")
             ]
             # The backend URLs end when the signed link ends, also when the holder appends an unsigned expires_in.
-            assert before + 599 <= signed_listing["files"][0]["url_expires_at"] <= int(time.time()) + 600
+            assert signed_until - 1 <= signed_listing["files"][0]["url_expires_at"] <= signed_until
             stretched = await (await client.get(f"{signed_url}&expires_in=86400")).json()
-            assert stretched["files"][0]["url_expires_at"] <= int(time.time()) + 600
+            assert signed_until - 1 <= stretched["files"][0]["url_expires_at"] <= signed_until
+            # A URL that the backend signs too late to end with the signed link is withheld.
+            monkeypatch.setattr(SigningBackend, "signing_delay_seconds", 5)
+            late = await (await client.get(signed_url)).json()
+            assert late["files"] == [{"path": "model.txt", "bytes": 2, "url": None, "url_expires_at": None}]
+            monkeypatch.setattr(SigningBackend, "signing_delay_seconds", 0)
 
             for user in ("reader", "download"):
                 reader_response = await client.get(f"{files_route}?expires_in=600", headers={"x-user": user})

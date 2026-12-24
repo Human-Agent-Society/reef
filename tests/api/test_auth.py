@@ -1281,3 +1281,34 @@ def test_a_bearer_authorizer_without_tokens_admits_nothing_when_the_deployment_h
             assert (await client.get("/protected", headers={"Authorization": "Bearer other"})).status == 401
 
     asyncio.run(run())
+
+
+def test_a_service_token_that_is_also_an_evaluation_token_reaches_the_custom_authorizer() -> None:
+    """A configured service token is judged by the authorizer, also on an evaluation route that its evaluation-token
+    copy would open."""
+
+    calls: list[str] = []
+
+    class RefusingAuthorizer(RequestAuthorizer):
+        async def authorize(self, request: web.Request, route: PublicRoute | None, target: RouteTarget) -> Caller:
+            del request, route, target
+            calls.append("called")
+            raise RequestStatusError("login required", code="unauthenticated", status=401)
+
+    app = service_application(tokens="svc", evaluation_tokens="svc", authorizer=RefusingAuthorizer())
+
+    async def ok(request: web.Request) -> web.Response:
+        del request
+        return web.Response(text="ok")
+
+    app.router.add_post("/reef/scenarios/{scenario}/evaluation/v1/{route:.+}", ok)
+
+    async def run() -> None:
+        async with TestClient(TestServer(app)) as client:
+            refused = await client.post(
+                "/reef/scenarios/mine/evaluation/v1/chat/completions", headers={"Authorization": "Bearer svc"}
+            )
+            assert refused.status == 401
+            assert calls == ["called"]
+
+    asyncio.run(run())
