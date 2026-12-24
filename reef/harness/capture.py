@@ -370,15 +370,20 @@ class TrialCallRelay(Relay):
         self.record(exchange.status, exchange.response, exchange.receipt, exchange.duration_s)
 
     def reply_error(self, status: int, message: str) -> None:
-        """Keep the failed call, then give the client ``status`` with the error ``message``."""
-        self.record(status, {"error": {"message": message}}, None, time.monotonic() - self.started)
-        super().reply_error(status, message)
+        """Keep the failed call, then give the client ``status`` with the error ``message``, also when the store's
+        observer raises. Its error then reaches the request handler."""
+        try:
+            self.record(status, {"error": {"message": message}}, None, time.monotonic() - self.started)
+        finally:
+            super().reply_error(status, message)
 
     def stream_error(self, message: str, status: int = 502) -> None:
-        """Keep the failed call, then give the client the error event of ``message``. After an answer that ended,
-        the store already has the call, with its own status."""
-        self.record(status, {"error": {"message": message}}, None, time.monotonic() - self.started)
-        super().stream_error(message, status)
+        """Keep the failed call, then give the client the error event of ``message``, also when the store's observer
+        raises. After an answer that ended, the store already has the call, with its own status."""
+        try:
+            self.record(status, {"error": {"message": message}}, None, time.monotonic() - self.started)
+        finally:
+            super().stream_error(message, status)
 
 
 class SharedCaptureProxy(BaseCaptureProxy):
