@@ -511,7 +511,9 @@ Starts a background export of items to one tar.gz. `Read an export`_ gives its s
        ``{"kind": "benchmark", "name": "<name>"}`` or ``{"kind": "trajectory_set", "name": "<name>"}``: every item
        in that set. Not with ``ids``, ``kind``, or ``scenario``. The export reads the members of the set while it
        runs, one page at a time. An item that joins or leaves the set during the export can be in the archive or not.
-       Each item that stays in the set for the whole export is in the archive once.
+       Each item that stays in the set for the whole export is in the archive once. A data service of an earlier
+       Reef refuses an export with ``set``: it fails the export and cannot show its status. Upgrade every data
+       service before clients send ``set``.
 
 **Response:** 202 with the status of the transfer:
 
