@@ -177,13 +177,14 @@ def hold_set(
             raise ValueError("the body holds 'split' and optionally 'set_instance_id'")
         split = checked_hold(data, owner, scenario, kind, body["split"])
     holds = data.require_store().holds
-    instance_id = body.get("set_instance_id")
-    # A store plugin whose hold lacks the keyword still serves a hold without set_instance_id.
-    if instance_id is None:
-        hold = holds.hold(owner, scenario, kind, name, split)
-    else:
+    # A store plugin whose hold lacks the keyword still serves a hold without set_instance_id. A key with null is
+    # refused: only a missing key checks nothing.
+    if "set_instance_id" in body:
+        instance_id = body["set_instance_id"]
         check_expected_instance_id(kind, instance_id)
         hold = holds.hold(owner, scenario, kind, name, split, expected_instance_id=instance_id)
+    else:
+        hold = holds.hold(owner, scenario, kind, name, split)
     return {"owner": owner, **hold.to_json(), "synced": sync_touched(data, owner, [scenario])}
 
 

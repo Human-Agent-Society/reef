@@ -1220,7 +1220,11 @@ def test_an_item_write_and_a_hold_answer_412_for_a_set_instance_that_is_not_curr
             assert refused.status == 412, await refused.text()
             error = (await refused.json())["error"]
             assert error["code"] == "precondition_failed" and error["retryable"] is False
-        for sets, set_instances in ((["day-1"], {"trajectory_set": {"day-2": day}}), (["day-1"], {"group": {}})):
+        for sets, set_instances in (
+            (["day-1"], {"trajectory_set": {"day-2": day}}),
+            (["day-1"], {"group": {}}),
+            (["day-1"], None),
+        ):
             assert (await upload("t2", sets, set_instances)).status == 400
         listing = await (await client.get(base, params={"kind": "trajectory"}, headers=AUTH)).json()
         assert [item["id"] for item in listing["items"]] == ["t1"]
@@ -1255,6 +1259,7 @@ def test_an_item_write_and_a_hold_answer_412_for_a_set_instance_that_is_not_curr
             ("trajectory-sets/day-1", {"set_instance_id": "other"}, 412),
             ("benchmarks/lite", {"split": "train", "set_instance_id": "a b"}, 400),
             ("collections/all", {"split": "eval", "set_instance_id": lite}, 400),
+            ("benchmarks/lite", {"split": "train", "set_instance_id": None}, 400),
         ):
             answer = await client.put(f"{holds}/{path}", headers=AUTH, json=body)
             assert answer.status == status, (path, body, await answer.text())

@@ -317,7 +317,8 @@ class ItemSets(ScenarioHolds):
     ) -> ScenarioHold:
         check_owner(owner)
         check_hold(scenario, kind, name, split)
-        check_expected_instance_id(kind, expected_instance_id)
+        if expected_instance_id is not None:
+            check_expected_instance_id(kind, expected_instance_id)
         holds = self.database.holds_table
         with self.database.transaction() as connection:
             # No item joins or leaves the set, no stored set is made or deleted, and no collection changes, until

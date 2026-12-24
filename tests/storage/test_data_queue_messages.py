@@ -85,6 +85,10 @@ IMPORT_BODIES: list[tuple[dict[str, Any], str | None]] = [
         "set_instances is an object that names at least one set kind",
     ),
     (
+        {"uri": URI, "metadata": {"kind": "task"}, "set_instances": None},
+        "set_instances is an object that names at least one set kind",
+    ),
+    (
         {"uri": URI, "metadata": {"kind": "task"}, "set_instances": {"group": {"math": "a1"}}},
         "a set kind of set_instances is one of benchmark, trajectory_set",
     ),

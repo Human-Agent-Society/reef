@@ -16,7 +16,7 @@ from reef.control.data_access import DataAccess
 from reef.control.operations.data import check_uses, item_json, new_use, sync_touched, using_scenarios
 from reef.control.operations.tasks import MAX_TASKS_PER_UPLOAD, unpack_task_archive
 from reef.core.tasks.harbor import TASK_NAME_PATTERN
-from reef.core.work.data import check_owner
+from reef.core.work.data import check_owner, check_set_instances
 from reef.storage.data.item_kinds import TaskFilesReference
 from reef.storage.data.items import NewItem
 from reef.storage.data.metadata import check_scenarios, check_set_names
@@ -24,7 +24,12 @@ from reef.storage.data.sets import check_expected_instances
 
 
 def create_task_items(
-    data: DataAccess, owner: str, archive: Path, metadata: Mapping[str, Any], *, set_instances: object = None
+    data: DataAccess,
+    owner: str,
+    archive: Path,
+    metadata: Mapping[str, Any],
+    *,
+    set_instances: Mapping[str, Mapping[str, str]] | None = None,
 ) -> dict[str, Any]:
     """Create a task item for each Harbor task of the tar.gz ``archive``, each with ``metadata``; return them.
     ``set_instances`` is as in ``store_task_items``.
@@ -69,9 +74,9 @@ def create_task_references(data: DataAccess, owner: str, body: Mapping[str, Any]
             references.append((name, TaskFilesReference(task["digest"])))
         except ValueError as exc:
             raise ValueError(f"task {name!r}: {exc}") from exc
-    return store_task_items(
-        data, owner, sorted(references), body.get("metadata", {}), set_instances=body.get("set_instances")
-    )
+    # A key with null is refused: only a missing key checks nothing.
+    set_instances = check_set_instances(body["set_instances"]) if "set_instances" in body else None
+    return store_task_items(data, owner, sorted(references), body.get("metadata", {}), set_instances=set_instances)
 
 
 def replace_task_item(data: DataAccess, owner: str, item_id: str, archive: Path) -> dict[str, Any]:
@@ -129,7 +134,7 @@ def create_task_directories(
     directories: Sequence[Path],
     metadata: Mapping[str, Any],
     *,
-    set_instances: object = None,
+    set_instances: Mapping[str, Mapping[str, str]] | None = None,
     wait: bool = True,
 ) -> dict[str, Any]:
     """Create a task item for each Harbor task directory of ``directories``, named after it, each with ``metadata``;
@@ -149,7 +154,7 @@ def store_task_items(
     tasks: Sequence[tuple[str, Path | TaskFilesReference]],
     metadata: Mapping[str, Any],
     *,
-    set_instances: object = None,
+    set_instances: Mapping[str, Mapping[str, str]] | None = None,
     wait: bool = True,
 ) -> dict[str, Any]:
     """Create a task item for each ``(name, files)`` of ``tasks``, with the ID ``name``, the files ``files`` and

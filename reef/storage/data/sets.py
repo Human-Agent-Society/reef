@@ -286,11 +286,9 @@ def check_expected_instances(
 
 
 def check_expected_instance_id(kind: str, expected_instance_id: object) -> None:
-    """Raise ``ValueError`` unless ``expected_instance_id`` is None, or ``kind`` is a key of ``HOLD_ITEM_KINDS`` and
-    ``expected_instance_id`` is a string that matches ``INSTANCE_ID_PATTERN``: the expected instance of a held set
-    (``ScenarioHolds.hold``). A collection is not a stored set, so it has no instance."""
-    if expected_instance_id is None:
-        return
+    """Raise ``ValueError`` unless ``kind`` is a key of ``HOLD_ITEM_KINDS`` and ``expected_instance_id`` is a string
+    that matches ``INSTANCE_ID_PATTERN``: the expected instance of a held set (``ScenarioHolds.hold``). A collection
+    is not a stored set, so it has no instance."""
     if kind not in HOLD_ITEM_KINDS:
         raise ValueError(f"only a hold of a {' or a '.join(HOLD_ITEM_KINDS)} has an expected set instance")
     if not isinstance(expected_instance_id, str) or not INSTANCE_ID_PATTERN.fullmatch(expected_instance_id):
@@ -404,7 +402,7 @@ class ScenarioHolds(ABC):
         exists stays as it is. ``CollectionNotFoundError`` for a collection that the owner does not store.
 
         ``expected_instance_id`` is None, or the ``instance_id`` of the stored set ``name`` that the caller read
-        (RFC #2953), checked with ``check_expected_instance_id``. With it, the store checks the stored set in the
+        (RFC #2953), which ``check_expected_instance_id`` takes. With it, the store checks the stored set in the
         transaction of the hold, under the lock of the owner's holds: a set that is absent or has another
         ``instance_id`` is a ``SetRevisionConflictError``, and nothing changes. None checks nothing. Control passes
         the keyword only when the caller sent a value, so a store whose ``hold`` lacks it serves the other calls."""

@@ -16,7 +16,14 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 from reef.control.data_access import DataAccess
-from reef.core.work.data import DATA_SYNC_QUEUE, ITEM_KINDS, MAX_QUERY_LIMIT, ItemKind, check_owner
+from reef.core.work.data import (
+    DATA_SYNC_QUEUE,
+    ITEM_KINDS,
+    MAX_QUERY_LIMIT,
+    ItemKind,
+    check_owner,
+    check_set_instances,
+)
 from reef.protocol.base import require_text
 from reef.protocol.samples import TrajectorySample
 from reef.protocol.training.images import check_training_image, has_image_content, image_parts
@@ -164,7 +171,9 @@ def create_items(data: DataAccess, owner: str, body: Mapping[str, Any]) -> dict[
         if kind == "task":
             raise ValueError("a task item needs its files: create it with POST .../data/tasks")
         items.append(NewItem(item_id, content, metadata))
-    return store_items(data, owner, items, set_instances=body.get("set_instances"))
+    # A key with null is refused: only a missing key checks nothing.
+    set_instances = check_set_instances(body["set_instances"]) if "set_instances" in body else None
+    return store_items(data, owner, items, set_instances=set_instances)
 
 
 def jsonl_trajectories(texts: Iterable[tuple[str, Iterable[str]]]) -> Iterator[tuple[str, Mapping[str, Any], int]]:
@@ -202,7 +211,7 @@ def create_trajectory_items(
     documents: Sequence[tuple[str, Mapping[str, Any]]],
     metadata: Mapping[str, Any],
     *,
-    set_instances: object = None,
+    set_instances: Mapping[str, Mapping[str, str]] | None = None,
     wait: bool = True,
 ) -> dict[str, Any]:
     """Create a trajectory item for each ATIF document of ``documents`` (``jsonl_trajectories``), each with
@@ -216,7 +225,12 @@ def create_trajectory_items(
 
 
 def store_items(
-    data: DataAccess, owner: str, items: Sequence[NewItem], *, set_instances: object = None, wait: bool = True
+    data: DataAccess,
+    owner: str,
+    items: Sequence[NewItem],
+    *,
+    set_instances: Mapping[str, Mapping[str, str]] | None = None,
+    wait: bool = True,
 ) -> dict[str, Any]:
     """Check and store 1 to ``MAX_ITEMS_PER_CREATE`` trajectory, record and artifact items of ``owner`` in one
     transaction, then sync the scenarios that they name; return ``{owner, items, synced}``, without content.
@@ -632,15 +646,16 @@ def parsed_metadata(text: str | None) -> Mapping[str, Any]:
     return value
 
 
-def parsed_set_instances(text: str | None) -> object:
-    """The JSON value of the ``set_instances`` query parameter of a trajectory or task upload, or None when it is not
-    given. ``store_items`` and ``store_task_items`` check its form (``check_expected_instances``)."""
+def parsed_set_instances(text: str | None) -> dict[str, dict[str, str]] | None:
+    """The value of the ``set_instances`` query parameter of a trajectory or task upload (``check_set_instances``),
+    or None when it is not given. Raise ``ValueError`` for text that is not JSON or not of that form, null too."""
     if text is None:
         return None
     try:
-        return json.loads(text)
+        value = json.loads(text)
     except json.JSONDecodeError as exc:
         raise ValueError(f"set_instances is not JSON: {exc}") from exc
+    return check_set_instances(value)
 
 
 __all__ = [

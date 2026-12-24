@@ -219,8 +219,9 @@ class DataImportRequest(Message):
         metadata = body.get("metadata")
         if body.keys() - {"set_instances"} != {"uri", "metadata"} or not isinstance(metadata, Mapping):
             raise MessageError(IMPORT_KEYS_ERROR)
-        set_instances = body.get("set_instances")
-        return cls(owner, uri, dict(metadata), None if set_instances is None else check_set_instances(set_instances))
+        # A key with null is refused: only a missing key checks nothing.
+        set_instances = check_set_instances(body["set_instances"]) if "set_instances" in body else None
+        return cls(owner, uri, dict(metadata), set_instances)
 
 
 @dataclass(frozen=True)

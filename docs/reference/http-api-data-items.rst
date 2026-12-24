@@ -1616,7 +1616,8 @@ Makes a scenario use the tasks of a benchmark in one split.
 
    ``set_instance_id`` : string : none
        The ``instance_id`` of the `stored set <#create-a-stored-set>`__ that the client read. Reef then makes the hold
-       only while the stored set exists with this ``instance_id``. Without it, Reef checks nothing.
+       only while the stored set exists with this ``instance_id``. Without the key, Reef checks nothing; ``null`` is
+       refused with 400.
 
 **Response:** 200:
 
