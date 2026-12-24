@@ -24,6 +24,7 @@ from reef.control.scenario.scenario import Scenario
 from reef.control.trainers.trainer_jobs import TrainerJobs
 from reef.core.snapshot import SnapshotRef
 from reef.core.training_jobs import JobStatus, SavedCheckpoint
+from reef.core.work.jobs import JobCheckPayload
 from reef.core.work.training import CHECKS_QUEUE
 from reef.observability.base import ExperimentTracker, NullExperimentLogger
 from reef.storage.data.training_job import TrainingJob
@@ -43,8 +44,7 @@ class ComponentJobs(StubTrainingComponent):
     Each job runs ``step``, which saves one checkpoint holding ``<component>.txt`` = ``<component> step <n>`` for the
     ``n``-th job, with the metrics ``{prepared}``. ``prepared`` counts the steps that started, a step that raised
     included; a step that raises fails the job. ``reject_next`` ends the next job without a checkpoint, with
-    ``selected: False``. ``hold_next`` adds the next checkpoint's snapshot path to ``held_paths``: such a checkpoint
-    changes the ``HELD`` part (``changed_parts``), which the activation rule of ``_scenario`` does not activate.
+    ``selected: False``.
     ``started`` is the text of the last start that ``import_start`` took. Its facts declare ``spec``; by default
     the ``HARNESS`` component is a tree of text files, and another component declares no part. A new scenario starts from
     ``<component>.txt`` = ``<component> seed``, or from no file when ``seeded`` is False. A subclass blocks or
@@ -62,12 +62,7 @@ class ComponentJobs(StubTrainingComponent):
         self.seeded = seeded
         self.prepared = 0
         self.reject_next = False
-        self.hold_next = False
-        self.held_paths: set[str] = set()
         self.started: str | None = None
-
-    def changed_parts(self, start: str, checkpoint: SavedCheckpoint) -> frozenset[str]:
-        return frozenset({HELD}) if checkpoint.artifact_path in self.held_paths else frozenset()
 
     def unblock(self) -> None:
         """Let go of any step the test holds, so the dispatcher can close."""
@@ -90,9 +85,6 @@ class ComponentJobs(StubTrainingComponent):
         path.mkdir(parents=True)
         (path / f"{self.component}.txt").write_text(f"{self.component} step {number}", encoding="utf-8")
         checkpoint = SavedCheckpoint(0, str(path), str(path), {"prepared": self.prepared})
-        if self.hold_next:
-            self.held_paths.add(str(path))
-        self.hold_next = False
         return JobStatus(job.job_id, "finished", (checkpoint,))
 
     def submit(self, job: TrainingJob) -> None:
@@ -128,7 +120,7 @@ def wait_for_job_check(scenario: Scenario, component: str | None = None, *, seco
     queued = job_loop.component
     assert isinstance(queued, JobQueueComponent)
     assert scenario.next_commit(component) is None and job_loop.waiting_job is not None
-    item_id = f"job:{job_loop.waiting_job.job_id}"
+    item_id = JobCheckPayload.of(job_loop.waiting_job).item_id
 
     def answered() -> bool:
         item = queued.queue.read(CHECKS_QUEUE, item_id)
@@ -186,13 +178,6 @@ class WeightsJobComponent(StubTrainingComponent):
         return checkpoints
 
 
-#: The node kind of a held artifact: the activation rule of ``_scenario`` does not activate it.
-HELD = "held"
-
-#: The activation rule of the scenarios of ``_scenario``.
-HOLDING_RULE = {"module": "always", "config": {"review_kinds": [HELD]}}
-
-
 def two_trainer_live(backends: Mapping[str, StubTrainingComponent]) -> LiveObjects:
     """The live objects of a deployment that trains two components: ``backends[WEIGHTS]`` as the training component
     and ``backends[HARNESS]`` as the harness component, and a stub runtime that serves the weights. A component
@@ -223,13 +208,13 @@ class _RecordingTracker(ExperimentTracker):
 
 
 def _scenario(dispatcher: Dispatcher, *, name: str = "agent") -> Scenario:
-    """The scenario ``name``, created with ``HOLDING_RULE`` or loaded on first use.
+    """The scenario ``name``, created or loaded on first use.
 
     Loading a scenario wakes its workers. The call that loads it stops them again, so the test, not a worker, decides
     when a trainer prepares. A filed request, ``local_workers.start`` or ``preload_scenarios`` starts them again.
     """
     loads = dispatcher.lifecycle.registry.get_optional(name) is None
-    scenario, _ = dispatcher.lifecycle.create_scenario(name, activation=HOLDING_RULE)
+    scenario, _ = dispatcher.lifecycle.create_scenario(name)
     if loads:
         stop_workers(dispatcher, name)
     return scenario

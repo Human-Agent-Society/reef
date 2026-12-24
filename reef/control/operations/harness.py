@@ -130,7 +130,7 @@ def harness_import(
     ``merge_trees`` puts the client's changes on the tree of the active
     artifact, not on the training start: a kept
     tree that the activation rule held stays inactive, so a sync never
-    serves a change that waits for review. A file that the active tree
+    serves it. A file that the active tree
     and the client both changed in a way its part's ``merge`` refuses
     raises ``ArtifactConflictError`` naming it. A merged tree that fails
     validation raises ``ValueError`` naming every problem. A sync that

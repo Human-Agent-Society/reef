@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 from collections.abc import Iterable, Mapping
 from typing import Any
 
@@ -23,6 +24,17 @@ RESPONSES_TERMINAL_EVENTS = frozenset({"response.completed", "response.incomplet
 #: for a web search (actions ``search``, ``open_page``, ``find_in_page``).
 OPENROUTER_WEB_SEARCH_ITEM = "openrouter:web_search"
 WEB_SEARCH_CALL_ITEM = "web_search_call"
+
+#: The bytes that a frame holds when ``SSERelay`` must read its JSON: a failure or an abort (``is_error_event``,
+#: ``payload_failure``), the terminal event of a dialect (``is_terminal_sse_payload``), or the item that
+#: ``frame_for_codex_from_payload`` rewrites. Each of those checks compares a key or a string value that has one of
+#: these ASCII texts. JSON can also write a character of such a text as an escape, ``\u0020`` to ``\u007f``, and a
+#: custom handler can use one, so such an escape is a match. A frame without a match passes every check. A match can
+#: be text of the model: the relay then reads the frame, and the checks decide.
+CHECKED_FRAME_BYTES = re.compile(
+    rb"error|failed|abort|\[DONE\]|message_stop|response\.completed|response\.incomplete|openrouter:web_search"
+    rb"|\\u00[2-7]"
+)
 
 
 def parse_sse_payload(data: str) -> dict[str, Any] | None:
@@ -240,10 +252,18 @@ class SSERelay:
 
     Values: ``path`` is the route; ``response`` the client's stream; ``for_codex`` whether frames are rewritten for
     a Codex client; ``chat_identity`` the chat-completion identity of the first frame that carries one; ``terminal``
-    the held-back terminal frame, once it arrived. ``captured_stream`` requires consuming and checking bytes
-    after that frame; an opaque proxy instead ends at the first terminal frame, regardless of chunk boundaries.
+    the held-back terminal frame, once it arrived. ``captured_stream`` is true when the handler keeps the response
+    of the stream for the record (``InferenceStream.record_response``). It requires consuming and checking bytes
+    after the terminal frame; an opaque proxy instead ends at the first terminal frame, regardless of chunk
+    boundaries.
     ``error`` is None until a decoded frame reports failure, then retains the first failure description.
     ``stream_error`` is None until a decoded frame reports a non-abort failure, then retains the first description.
+    ``aggregated_text`` is the text of an opaque stream's primary choice. It is None for a captured stream: the
+    record takes the handler's response, so the relay collects no text of it.
+
+    A captured stream is one frame for each token. The relay writes a frame of it without reading its JSON when
+    the frame can change none of the values above: the terminal frame has not arrived, ``chat_identity`` is known
+    or the route has none, and the frame has no match of ``CHECKED_FRAME_BYTES``.
 
     Purpose: the replica writes the record's receipt frames before the terminal event.
     """
@@ -321,6 +341,14 @@ class SSERelay:
 
     async def write(self, frames: Iterable[bytes]) -> bool:
         for frame in frames:
+            if (
+                self.captured_stream
+                and self.terminal is None
+                and (self.chat_identity or self.path != "/v1/chat/completions")
+                and CHECKED_FRAME_BYTES.search(frame) is None
+            ):
+                await self.response.write(frame)
+                continue
             data = frame_data(frame)
             if self.terminal is not None:
                 if not self.captured_stream:
@@ -333,7 +361,8 @@ class SSERelay:
             # ``stream_events`` reads it. The frame's event line is read once.
             payload = parse_sse_payload(data)
             failure = "the provider reported a stream error" if is_error_event(frame) else None
-            for part in frame_payloads(frame):
+            # Data of one line is one payload: only data of several lines can hold several (``frame_payloads``).
+            for part in frame_payloads(frame) if "\n" in data else (data,):
                 if part == SSE_DONE:
                     self.text_done = True
                     continue
@@ -341,7 +370,7 @@ class SSERelay:
                 if parsed is None:
                     continue
                 failure = failure or payload_failure(parsed)
-                if not self.text_done:
+                if not self.text_done and not self.captured_stream:
                     self.record_text_delta(parsed)
             if failure is not None:
                 self.error = self.error or failure

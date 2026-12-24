@@ -672,13 +672,47 @@ def test_a_sqlite_segment_read_keeps_another_stores_reclaim_out_until_it_ends(tm
         other = sqlite3.connect(tmp_path / "data" / "data-store.sqlite3", timeout=0, isolation_level=None)
         try:
             with (
-                reader.transaction(read_only=True, segment_access="read"),
+                reader.transaction(segment_access="read"),
                 pytest.raises(sqlite3.OperationalError, match="locked"),
             ):
                 other.execute("BEGIN IMMEDIATE")
-            with reader.transaction(read_only=True):
-                # A read of rows alone leaves the writers of other stores free.
+            with reader.transaction(read_only=True, segment_access="read"):
+                # A read of one snapshot leaves the writers of other stores free.
                 other.execute("BEGIN IMMEDIATE")
                 other.execute("ROLLBACK")
         finally:
             other.close()
+
+
+def test_a_sqlite_read_whose_segment_a_cleanup_deletes_reads_the_new_content(tmp_path, monkeypatch):
+    monkeypatch.setattr(compaction, "UNUSED_SEGMENT_SECONDS", -1)
+    task_files = LocalTaskFileStore(tmp_path / "task-files")
+    segments = LocalSegmentStore(tmp_path / "segments")
+    with (
+        closing(task_files),
+        closing(SQLiteDataStore(tmp_path / "data", task_files, segments)) as store,
+        closing(SQLiteDataStore(tmp_path / "data", task_files, LocalSegmentStore(tmp_path / "segments"))) as other,
+    ):
+        store.create("acme", [trajectory("t", "A")])
+        read = segments.read
+
+        def read_after_cleanup(partition, lines):
+            # The snapshot names the segment of "A". Its content moves, and the segment goes, before the file is open.
+            monkeypatch.setattr(segments, "read", read)
+            other.replace_trajectory("acme", "t", trajectory("t", "B").content)
+            assert other.segment_compaction.delete_unused_segments() == 1
+            return read(partition, lines)
+
+        for read_item in (
+            lambda: store.read("acme", "t"),
+            lambda: store.query("acme", ItemFilter())[0],
+        ):
+            other.replace_trajectory("acme", "t", trajectory("t", "A").content)
+            other.segment_compaction.delete_unused_segments()
+            monkeypatch.setattr(segments, "read", read_after_cleanup)
+            assert read_item().content == trajectory("t", "B").content
+        # A segment that a row still names is lost, not moved.
+        for path in segment_files(tmp_path):
+            path.unlink()
+        with pytest.raises(SegmentNotFoundError):
+            store.read("acme", "t")

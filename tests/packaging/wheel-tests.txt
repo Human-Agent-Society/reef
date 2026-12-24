@@ -46,7 +46,6 @@ tests/harness/test_model_binding.py
 tests/harness/test_native_enforce.py
 tests/harness/test_native_harness.py
 tests/harness/test_native_loop.py
-tests/harness/test_recipe_native_loop.py
 tests/harness/test_native_serve.py
 tests/harness/test_task_rollout_runner.py
 tests/harness/test_tree_checks.py

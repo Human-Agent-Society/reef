@@ -14,6 +14,7 @@ from reef.artifact.backend import ArtifactBackend
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.assembly import assemble_dispatcher
 from reef.control.recipe.base import Recipe
+from reef.control.recipe.errors import RecipeConfigError
 from reef.control.scenario.factory import RecipeLoader
 from reef.control.scenario.registry import ScenarioRegistry
 from reef.core.activation import ActivationRule
@@ -88,3 +89,20 @@ def test_the_default_rule_asks_no_recipe(tmp_path: Path, monkeypatch: pytest.Mon
     repository = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
     with opened(repository, tmp_path / "records") as registry:
         assert type(registry.get_or_create("s").activation_rule) is AlwaysActivate
+
+
+@pytest.mark.unit
+def test_a_refused_rule_of_the_recipe_still_stops_the_load(tmp_path: Path) -> None:
+    """Only the rule that a scenario stores for itself falls back to ``never``."""
+
+    class RefusedRecipes(RecipeLoader):
+        def load(self, recipe: Mapping[str, Any]) -> Recipe:
+            reference = activation_reference({"module": "always", "config": {"review_kinds": ["skill"]}})
+            return Recipe(activation=reference)
+
+    repository = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
+    with (
+        opened(repository, tmp_path / "records", RefusedRecipes()) as registry,
+        pytest.raises(RecipeConfigError, match="takes no config, got review_kinds"),
+    ):
+        registry.activation_rule("s", ScenarioSettings(recipe=MOUNT))

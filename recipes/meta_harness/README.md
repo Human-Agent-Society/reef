@@ -148,9 +148,6 @@ proposal, with an excerpt of the history.
 - A tree replaces only the harness that it was compared with. When a person activates another harness before the round
   that proposes the tree is decided, that harness stays. The next iteration goes on from it, and the search keeps the
   tree.
-- When a change of the tree needs a person's review
-  ([Propose a candidate](../../docs/reference/http-api-recipe-runs.rst#propose-a-candidate)), the tree does not serve.
-  It stays in the artifact list, where a person can activate it, and in the search.
 - A proposer that does not answer loses no iteration: the next round asks again after five minutes. After 12 rounds in a
   row without an answer, the iteration ends without a tree.
 - A proposer that refuses the request ends the run with the reason: a wrong key or model name, or a prompt that it
