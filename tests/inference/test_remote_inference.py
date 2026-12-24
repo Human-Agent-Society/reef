@@ -46,11 +46,9 @@ from reef.inference.remote.server import RemoteInferenceServer
 from reef.inference.remote.server_control import control_call
 from reef.inference.remote.service import (
     ComponentUnreachableError,
-    LoadRetiredError,
     RemoteControl,
     RemoteInferenceBackend,
     RemoteInferenceService,
-    StagedUpload,
 )
 from reef.inference.residency import AdapterCapacityExhaustedError, adapter_name
 from reef.inference.serving import AdapterServingRuntime, FullWeightServingRuntime
@@ -1772,46 +1770,31 @@ def test_a_staged_load_whose_answer_is_lost_loads_again_into_replaced_engines(
     assert not default_group(server).pins.uncertain
 
 
-@pytest.mark.parametrize("later", ["base:1", "base:2", "base:0"])
-def test_a_load_retires_the_requests_that_control_gave_up(component, server, tmp_path, later):
-    _, backend = pinned_service(component, server)
-    # The component still receives a request that control lost when the same, the next or the served load arrives.
-    lost = StagedUpload(backend, marker_files(tmp_path, "lost"), "base:1")
-    lost.start()
-    wait_until(lambda: len(default_group(server).load_requests) == 1)
-    backend.load_weight_files(marker_files(tmp_path, "later"), adapter_name=None, runtime_load_id=later)
-    lost.loading = True
-    lost.decided.set()
-    lost.thread.join()
-    assert isinstance(lost.error, LoadRetiredError)
-    assert component[3][0].engines.marker == "later" and backend.runtime_load_ids() == [later]
-    assert not default_group(server).pins.uncertain and not default_group(server).load_requests
-
-
-def test_a_staged_load_that_a_recovery_retired_sends_its_files_again(component, server, tmp_path):
-    _, backend = pinned_service(component, server)
+@pytest.mark.parametrize("abandoned", ["base:0", "base:2"])
+def test_a_load_that_control_gave_up_never_starts_to_serve(component, server, tmp_path, abandoned):
+    service, backend = pinned_service(component, server)
     served = marker_files(tmp_path, "served")
+    # Another client object stands for a request whose answer control lost, and which arrives late.
+    lost = service.backend(InferenceConnection(None))
     backend.load_weight_files(served, adapter_name=None, runtime_load_id="base:1")
-    staged = backend.stage_weight_files(marker_files(tmp_path, "newer"), runtime_load_id="base:2")
-    wait_until(lambda: len(default_group(server).load_requests) == 1)
+    lost.load_weight_files(marker_files(tmp_path, "abandoned"), adapter_name=None, runtime_load_id=abandoned)
+    with pytest.raises(RuntimeError, match=f"the engines hold load {abandoned}, not the expected base:1"):
+        backend.resume()
+    assert not default_group(server).pins.accepting and not default_group(server).pins.uncertain
+    # The restoration that follows a failed resume loads the served weights again.
     backend.load_weight_files(served, adapter_name=None, runtime_load_id="base:1")
-    staged.load()
-    assert len(component[3]) == 1, "a retired request changed no engine, so nothing is replaced"
-    assert component[3][0].engines.marker == "newer" and backend.runtime_load_ids() == ["base:2"]
+    backend.resume()
+    with pytest.raises(RuntimeError, match="pause and drain before loading weights"):
+        lost.load_weight_files(marker_files(tmp_path, "late"), adapter_name=None, runtime_load_id=abandoned)
+    assert component[3][0].engines.marker == "served" and default_group(server).pins.accepting
 
 
-def test_a_refused_load_retires_no_staged_load(component, server, tmp_path):
+def test_a_staged_load_becomes_the_load_that_resume_expects(component, server, tmp_path):
     _, backend = pinned_service(component, server)
     backend.load_weight_files(marker_files(tmp_path, "served"), adapter_name=None, runtime_load_id="base:1")
+    backend.stage_weight_files(marker_files(tmp_path, "newer"), runtime_load_id="base:2").load()
     backend.resume()
-    staged = backend.stage_weight_files(marker_files(tmp_path, "newer"), runtime_load_id="base:2")
-    wait_until(lambda: len(default_group(server).load_requests) == 1)
-    with pytest.raises(RuntimeError, match="pause and drain before loading weights"):
-        backend.load_weight_files(marker_files(tmp_path, "refused"), adapter_name=None, runtime_load_id="base:3")
-    assert len(default_group(server).load_requests) == 1
-    backend.pause()
-    staged.load()
-    assert component[3][0].engines.marker == "newer"
+    assert component[3][0].engines.marker == "newer" and default_group(server).pins.accepting
 
 
 @pytest.mark.parametrize(

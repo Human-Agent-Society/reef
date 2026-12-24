@@ -16,8 +16,8 @@ from uuid import uuid4
 from aiohttp import web
 
 from reef.core.http import remote
-from reef.core.weight_layout import WeightFiles, WeightLayout
-from reef.inference.remote.engine_group import EngineGroup, LoadedAdapter
+from reef.core.weight_layout import WeightFiles
+from reef.inference.remote.engine_group import LoadedAdapter
 from reef.inference.remote.server_control import EngineControl, control_call
 
 UPLOAD_CHUNK_BYTES = 1024 * 1024
@@ -162,7 +162,12 @@ class RemoteInferenceWeights:
         return web.json_response({"ok": True})
 
     async def receiver_operation(self, request: web.Request) -> web.StreamResponse:
-        """Pause, resume, recover or abort the group's engines, as the route names."""
+        """Pause, resume, recover or abort the group's engines, as the route names.
+
+        A resume of pinned full weights may name the ``runtime_load_id`` that control loaded last. It is refused
+        when the group holds another load, such as one of a request that control gave up. No load can start after
+        the resume, because loads need a paused group.
+        """
         group = self.control.authorized_group(request)
         operation = request.match_info["operation"]
         pins = group.pins
@@ -187,6 +192,11 @@ class RemoteInferenceWeights:
                         versions = await control_call(group, backend.runtime_load_ids, mutates=False)
                         if pins.full_load_id is None or set(versions) != {pins.full_load_id}:
                             raise web.HTTPServiceUnavailable(text="no verified full-weight binding to resume")
+                        expected_load_id = request.query.get("runtime_load_id", pins.full_load_id)
+                        if expected_load_id != pins.full_load_id:
+                            raise web.HTTPConflict(
+                                text=f"the engines hold load {pins.full_load_id}, not the expected {expected_load_id}"
+                            )
                 self.control.check_owner(request, group)
                 mutated = True
                 if pins.enabled and operation == "pause" and pins.uncertain:
@@ -233,29 +243,6 @@ class RemoteInferenceWeights:
             layout, adapter_name, runtime_load_id, path = remote.weight_fields(request.query)
         except ValueError as exc:
             raise web.HTTPBadRequest(text=str(exc)) from exc
-        # A full-weight request can outlive control's wait for it, so a later load must be able to retire it.
-        request_token = object()
-        if layout == "full":
-            group.load_requests.add(request_token)
-        try:
-            return await self.receive_load(request, group, layout, adapter_name, runtime_load_id, path, request_token)
-        finally:
-            group.load_requests.discard(request_token)
-
-    async def receive_load(
-        self,
-        request: web.Request,
-        group: EngineGroup,
-        layout: WeightLayout,
-        adapter_name: str | None,
-        runtime_load_id: str | None,
-        path: str | None,
-        request_token: object,
-    ) -> web.StreamResponse:
-        """Receive the weight files of one load request, and load them.
-
-        A full-weight request is refused with HTTP 410 when another full-weight load started after it arrived.
-        """
         # Only an uploaded directory is this component's own, to remove after the load.
         uploaded = path is None
         if path is not None:
@@ -345,8 +332,6 @@ class RemoteInferenceWeights:
             async with self.control.lock(request, group):
                 backend = group.running_backend()
                 pins = group.pins
-                if layout == "full" and request_token not in group.load_requests:
-                    raise web.HTTPGone(text="another load started after this request arrived; send the files again")
                 if pins.enabled:
                     if pins.uncertain or pins.accepting or pins.active:
                         raise web.HTTPConflict(
@@ -358,8 +343,6 @@ class RemoteInferenceWeights:
                         pins.full_load_id = None
                     elif adapter_name in pins.adapters:
                         raise web.HTTPConflict(text="an adapter name is immutable; load a fresh name")
-                if layout == "full":
-                    group.load_requests.intersection_update({request_token})
 
                 def run_load() -> None:
                     nonlocal backend_loaded

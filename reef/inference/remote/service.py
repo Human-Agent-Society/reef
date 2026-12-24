@@ -170,13 +170,6 @@ class ComponentUnreachableError(InternalError, RuntimeError):
     """
 
 
-class LoadRetiredError(InternalError, RuntimeError):
-    """The component refused a full-weight load because another load started after its request arrived (HTTP 410).
-
-    The refused request changed no engine, so the caller may send the files again.
-    """
-
-
 class RemoteControl:
     """Blocking calls to the control routes of one engine group, or of the component itself.
 
@@ -278,8 +271,6 @@ class RemoteControl:
             message = f"remote inference {method} {route} returned {response.status_code}: {detail}"
             if response.status_code in PROXY_FAILURE_STATUSES:
                 raise ComponentUnreachableError(message)
-            if response.status_code == 410:
-                raise LoadRetiredError(message)
             raise RuntimeError(message)
         return json.loads(response.content or b"null")
 
@@ -334,21 +325,19 @@ class StagedUpload(StagedWeightLoad):
         if self.decided.is_set():
             raise ReefError("a staged load ends once")
         # ``run`` stores the failure before it sets ``sent``, which ``start`` waited for.
-        changed_no_engine = self.error is not None
+        failed_before_load = self.error is not None
         self.loading = True
         self.decided.set()
         self.thread.join()
         if self.error is None:
+            self.backend.full_load_id = self.runtime_load_id
             return
-        if isinstance(self.error, LoadRetiredError):
-            changed_no_engine = True
-        if not changed_no_engine and not isinstance(self.error, ComponentUnreachableError):
+        if not failed_before_load and not isinstance(self.error, ComponentUnreachableError):
             raise self.error
-        # The upload was lost, such as with a component that restarted or a proxy that closed the idle connection,
-        # or a recovery loaded the served weights while the files travelled.
+        # The upload was lost, such as with a component that restarted or a proxy that closed the idle connection.
         # A load can repeat, so send the files again while the engines are paused.
         logger.warning("the staged weight upload failed; uploading the files again: %s", self.error)
-        if not changed_no_engine:
+        if not failed_before_load:
             # The component may have started the load, which leaves its engines uncertain. It loads nothing into such
             # engines, so replace them first. This raises while that load still runs.
             self.backend.recover()
@@ -372,12 +361,16 @@ class RemoteInferenceBackend(InferenceBackend):
     the last runtime load ID that ``initialize_version`` set. ``pause`` then
     has no engine to pause and returns, because the restarted engines start
     paused.
+
+    ``full_load_id`` is the runtime load ID of the last full-weight load that the component confirmed to this
+    object, or None. ``resume`` names it, so a load request that this object gave up cannot start to serve.
     """
 
     def __init__(self, control: RemoteControl, service: RemoteInferenceService) -> None:
         self.control = control
         self.service = service
         self.initial_version: str | None = None
+        self.full_load_id: str | None = None
 
     def initialize_version(self, runtime_load_id: str) -> None:
         self.control.call(*remote.INITIALIZE, payload={"runtime_load_id": runtime_load_id})
@@ -402,7 +395,8 @@ class RemoteInferenceBackend(InferenceBackend):
         self.control.call(*remote.PAUSE)
 
     def resume(self) -> None:
-        self.control.call(*remote.RESUME)
+        query = None if self.full_load_id is None else {"runtime_load_id": self.full_load_id}
+        self.control.call(*remote.RESUME, query=query)
 
     def recover(self) -> int:
         if self.service.request_pinning:
@@ -443,12 +437,14 @@ class RemoteInferenceBackend(InferenceBackend):
         query = remote.weight_query(files.layout, adapter_name, runtime_load_id)
         if self.service.settings.shared_filesystem:
             self.control.call(*remote.WEIGHTS, query={**query, "path": str(files.path.resolve())})
-            return
-        stream = TarUploadStream(files.path)
-        try:
-            self.control.call(*remote.WEIGHTS, upload_stream=stream.iter_chunks(), query=query)
-        finally:
-            stream.close()
+        else:
+            stream = TarUploadStream(files.path)
+            try:
+                self.control.call(*remote.WEIGHTS, upload_stream=stream.iter_chunks(), query=query)
+            finally:
+                stream.close()
+        if files.layout == "full":
+            self.full_load_id = runtime_load_id
 
     def stage_weight_files(self, files: WeightFiles, *, runtime_load_id: str) -> StagedWeightLoad:
         if files.layout != "full":

@@ -50,9 +50,6 @@ class EngineGroup:
     component's GPUs that the group holds: from the check of a start until that start fails, it is the start's
     GPU count; otherwise it is the GPU count of the running stack, or 0 when no engines run. Only the event loop
     writes it, so the check of a start and its reservation happen with no other check between them.
-    ``load_requests`` holds a token for each full-weight load request that may still load. A load that starts
-    removes the tokens of all other requests: control runs one load at a time, so it gave those up or must send
-    them again.
 
     Purpose: ``RemoteInferenceServer`` makes one the first time a control route names the group, and keeps it
     until the component stops. Its control routes call ``start_stack`` and ``stop_stack`` in a worker thread.
@@ -70,7 +67,6 @@ class EngineGroup:
         self.inference_url: str | None = None
         self.adapters: dict[str, LoadedAdapter] = {}
         self.reserved_gpus = 0
-        self.load_requests: set[object] = set()
 
     def running_backend(self) -> InferenceBackend:
         if self.backend is None:
