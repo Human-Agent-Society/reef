@@ -17,7 +17,7 @@ Routes:
   what it delivered (``POST /reef/records``), such as a gateway that ends a stream with its own text.
 - ``/reef/scenarios/{s}/evaluation/v1/...`` and ``/reef/scenarios/{s}/components/{c}/evaluation/v1/...``: an
   evaluation rollout's call to the active model; no record. The first also answers the ``src`` script of a recipe's
-  round while the round runs it (``reef.control.recipe.round_access``).
+  round while the round runs it (``reef.control.recipe.rounds.access``).
 - ``/reef/scenarios/{s}/artifacts/{a}/v1/...``: a recorded call to the row named ``a``;
   ``/reef/scenarios/{s}/artifacts/{a}/evaluation/v1/...``: the same call, unrecorded.
 - ``/reef/scenarios/{s}/models/{name}/v1/...``: a call to the model outside Reef that ``inference.models`` names
@@ -113,21 +113,21 @@ from reef.inference.api.served_models import (
     read_object,
     row_for_model,
 )
-from reef.inference.api.streaming import SSERelay, receipt_sse_events, stream_record
+from reef.inference.api.streaming import UNSET_AGGREGATED_TEXT, SSERelay, receipt_sse_events, stream_record
 from reef.inference.connections import ProviderConnections
-from reef.inference.contracts import (
-    REQUEST_SESSION_KEY,
-    EngineClients,
-    EngineState,
-    InferenceArtifact,
-    InferenceHandler,
-    InferenceStream,
-    RuntimeLoadMismatchError,
-)
+from reef.inference.contracts import InferenceHandler
 from reef.inference.dialects import ModelCall, model_call
+from reef.inference.engine_contracts import EngineClients
 from reef.inference.named_models import NamedModel, NamedModels
 from reef.inference.replicas import EngineReplicas, StartupSteps
 from reef.inference.startup import reported_steps, startup_error
+from reef.inference.types import (
+    REQUEST_SESSION_KEY,
+    EngineState,
+    InferenceArtifact,
+    InferenceStream,
+    RuntimeLoadMismatchError,
+)
 from reef.protocol.base import JsonValue, MessageError, ReefError
 from reef.protocol.records import AgentRecord, RequestType
 from reef.storage.coordination.served_models import ServingStatus
@@ -229,8 +229,9 @@ class InferenceReplica:
 
     def route(
         self, scenario: str, payload: Mapping[str, Any], session_key: str | None, *, refresh: bool
-    ) -> tuple[ServedArtifact, TrafficChoice | None]:
-        """The row that answers ``payload``, with the choice of the scenario's traffic split.
+    ) -> tuple[ServedArtifact, TrafficChoice | None, Mapping[str, JsonValue]]:
+        """The row that answers ``payload``, with the choice of the scenario's traffic split and the scenario's
+        serving config from the same cached read.
 
         The choice is None when the scenario has no split, the request names another row, Reef cannot identify the
         conversation, or the selected artifact has no route, as while it starts. Then ``row_for_model`` gives the row. Only a split computes
@@ -245,9 +246,9 @@ class InferenceReplica:
             artifact_id = weights.artifact_for(bucket)
             selected = serving.rows.get(artifact_id)
             if selected is not None:
-                return selected, TrafficChoice(artifact_id, bucket, weights)
+                return selected, TrafficChoice(artifact_id, bucket, weights), serving.serving_config
             # The artifact has no route yet, or the scenario stopped serving it: the active artifact answers.
-        return row_for_model(scenario, serving.rows, model), None
+        return row_for_model(scenario, serving.rows, model), None, serving.serving_config
 
     def record(
         self,
@@ -285,6 +286,23 @@ class InferenceReplica:
         finally:
             store.close()
         return item.agent_record_id
+
+    def record_stream(
+        self,
+        parsed: RequestHeaders,
+        payload: Mapping[str, Any],
+        upstream: InferenceStream,
+        raw_body: bytes,
+        artifact_id: str,
+        traffic: TrafficChoice | None,
+        *,
+        complete: bool,
+        error: str | None,
+        aggregated_text: str | object | None,
+    ) -> str:
+        """Build the stream record off the event loop and append it via ``record``."""
+        captured = stream_record(upstream, raw_body, complete=complete, error=error, aggregated_text=aggregated_text)
+        return self.record(parsed, payload, captured, artifact_id, traffic)
 
     def startup_status(
         self, scenario: str, model: str = ACTIVE, *, check_scenario: bool = True
@@ -409,16 +427,21 @@ class InferenceReplica:
         refresh: bool,
         use_split: bool = False,
         session_key: str | None = None,
-    ) -> tuple[ServedArtifact, TrafficChoice | None]:
-        """The serving row for ``name``, else for ``payload``, read off the event loop, with the choice of the traffic
-        split when ``use_split`` is true. A missing route answers 503 during startup or after failure, and 404 for an
-        unknown model."""
+    ) -> tuple[ServedArtifact, TrafficChoice | None, Mapping[str, JsonValue]]:
+        """The serving row for ``name``, else for ``payload``, with the traffic-split choice (when ``use_split``)
+        and the scenario's serving config, read once off the event loop. A missing route answers 503 during startup
+        or after failure, and 404 for an unknown model."""
         try:
             if name is not None:
-                return await asyncio.to_thread(self.cache.read_named, scenario, name, refresh=refresh), None
+                serving = await asyncio.to_thread(self.cache.serving, scenario, refresh=refresh)
+                row = serving.rows.get(name)
+                if row is None:
+                    raise NotServedError(f"scenario {scenario!r} serves no artifact {name!r}")
+                return row, None, serving.serving_config
             if use_split:
                 return await asyncio.to_thread(self.route, scenario, payload, session_key, refresh=refresh)
-            return await asyncio.to_thread(self.cache.read, scenario, payload.get("model"), refresh=refresh), None
+            serving = await asyncio.to_thread(self.cache.serving, scenario, refresh=refresh)
+            return row_for_model(scenario, serving.rows, payload.get("model")), None, serving.serving_config
         except NotServedError as exc:
             # A model call to a scenario that serves nothing, or to no scenario, answers 404 as it always has.
             unserved = f"scenario {scenario!r} has no inference startup request"
@@ -446,8 +469,9 @@ class InferenceReplica:
 
     async def row_for_retry(
         self, scenario: str, payload: Mapping[str, Any], *, kept_row: str | None, kept_artifact: str | None
-    ) -> ServedArtifact:
-        """The row for the retry of a request to ``scenario``, read again without running the split.
+    ) -> tuple[ServedArtifact, Mapping[str, JsonValue]]:
+        """The row and serving config for the retry of a request to ``scenario``, read again without running the
+        split.
 
         At most one of ``kept_row`` and ``kept_artifact`` is set. ``kept_row`` is the row that the request selected:
         the artifact of a split's choice, or a named route's row. ``kept_artifact`` is the artifact that the
@@ -458,13 +482,18 @@ class InferenceReplica:
         ``resolve`` reads it without a split, so its retry can reach a new active artifact.
         """
         if kept_row is None and kept_artifact is None:
-            return (await self.resolve(scenario, payload, name=None, refresh=True))[0]
+            served, _, config = await self.resolve(scenario, payload, name=None, refresh=True)
+            return served, config
         gone = f"artifact {kept_row or kept_artifact!r} of scenario {scenario!r} has no route any more"
         try:
+            serving = await asyncio.to_thread(self.cache.serving, scenario, refresh=True)
             if kept_row is not None:
-                return await asyncio.to_thread(self.cache.read_named, scenario, kept_row, refresh=True)
+                found = serving.rows.get(kept_row)
+                if found is None:
+                    raise NotServedError(f"scenario {scenario!r} serves no artifact {kept_row!r}")
+                return found, serving.serving_config
             # The row of the model's name, else the active row, as at the first read.
-            served = await asyncio.to_thread(self.cache.read, scenario, kept_artifact, refresh=True)
+            served = row_for_model(scenario, serving.rows, kept_artifact)
         except NotServedError as exc:
             raise web.HTTPServiceUnavailable(text=gone, headers={"Retry-After": "1"}) from exc
         except StaleServedModelsError as exc:
@@ -472,7 +501,7 @@ class InferenceReplica:
         if served.artifact_id != kept_artifact:
             # The artifact lost its row: the model now reaches the active artifact, which is another one.
             raise web.HTTPServiceUnavailable(text=gone, headers={"Retry-After": "1"})
-        return served
+        return served, serving.serving_config
 
     def handler(self, served: ServedArtifact) -> InferenceHandler:
         """The handler of ``served``'s engine, which sends its calls through ``connections``; 503 without one."""
@@ -482,13 +511,6 @@ class InferenceReplica:
             raise web.HTTPServiceUnavailable(text=str(exc)) from exc
         handler.use_connections(self.connections)
         return handler
-
-    def scenario_serving_config(self, scenario: str) -> Mapping[str, JsonValue]:
-        """The override that ``scenario``'s routes serve with; 503 when the cache cannot read it."""
-        try:
-            return self.cache.serving_config(scenario)
-        except StaleServedModelsError as exc:
-            raise web.HTTPServiceUnavailable(text=str(exc)) from exc
 
     def model_call(
         self, served: ServedArtifact, path: str, payload: Mapping[str, Any], serving_config: Mapping[str, JsonValue]
@@ -602,8 +624,9 @@ class InferenceReplica:
             if binding_id != current_binding:
                 raise web.HTTPConflict(text="The serving binding changed. Resolve the target again.")
             traffic = None
+            serving_config = strict_config
         else:
-            served, traffic = await self.resolve(
+            served, traffic, serving_config = await self.resolve(
                 parsed.scenario,
                 payload,
                 name=name,
@@ -627,12 +650,6 @@ class InferenceReplica:
         session = REQUEST_SESSION_KEY.set(session_key)
         try:
             for attempt in range(attempts):
-                serving_config = (
-                    strict_config
-                    if strict
-                    # The read can query the served_models table, so it runs off the event loop, as the row reads do.
-                    else await asyncio.to_thread(self.scenario_serving_config, parsed.scenario)
-                )
                 call = self.model_call(served, path, payload, serving_config)
                 try:
                     if streaming:
@@ -657,7 +674,7 @@ class InferenceReplica:
                 except RuntimeLoadMismatchError as exc:
                     if attempt == attempts - 1:
                         raise web.HTTPServiceUnavailable(text=str(exc), headers={"Retry-After": "1"}) from exc
-                    served = await self.row_for_retry(
+                    served, serving_config = await self.row_for_retry(
                         parsed.scenario, payload, kept_row=kept_row, kept_artifact=kept_artifact
                     )
                     continue
@@ -665,7 +682,7 @@ class InferenceReplica:
                     break
                 if attempt == attempts - 1:
                     raise web.HTTPConflict(text=INFERENCE_ABORT_ERROR)
-                served = await self.row_for_retry(
+                served, serving_config = await self.row_for_retry(
                     parsed.scenario, payload, kept_row=kept_row, kept_artifact=kept_artifact
                 )
         finally:
@@ -757,7 +774,8 @@ class InferenceReplica:
             )
             async with asyncio.timeout_at(deadline):
                 async for chunk in upstream.chunks:
-                    body.extend(chunk)
+                    if record:
+                        body.extend(chunk)
                     if relay is None:
                         await response.write(chunk)
                     else:
@@ -784,14 +802,18 @@ class InferenceReplica:
                     frames: tuple[bytes, ...] = (relay.terminal,)
                     if record:
                         recorded = True
-                        captured = stream_record(upstream, bytes(body), complete=True)
+                        raw_body = b"" if upstream.record_response is not None else bytes(body)
                         record_id = await asyncio.to_thread(
-                            self.record,
+                            self.record_stream,
                             parsed,
                             call.recorded,
-                            captured,
+                            upstream,
+                            raw_body,
                             served.artifact_id,
                             traffic,
+                            complete=True,
+                            error=None,
+                            aggregated_text=relay.aggregated_text,
                         )
                         frames = receipt_sse_events(path, relay.chat_identity, relay.terminal, record_id)
                     for frame in frames:
@@ -825,15 +847,21 @@ class InferenceReplica:
                 upstream.record_response is not None and inference_aborted(upstream.record_response)
             )
             if record and not recorded and not (client_cut and client_records_cut and not engine_failed):
-                captured = stream_record(upstream, bytes(body), complete=complete, error=error)
+                raw_body = b"" if upstream.record_response is not None else bytes(body)
                 try:
                     await asyncio.to_thread(
-                        self.record,
+                        self.record_stream,
                         parsed,
                         call.recorded,
-                        captured,
+                        upstream,
+                        raw_body,
                         served.artifact_id,
                         traffic,
+                        complete=complete,
+                        error=error,
+                        # A complete stream that no relay read, such as SSE sent as text/plain, keeps the text
+                        # that ``stream_record`` reads from its body.
+                        aggregated_text=UNSET_AGGREGATED_TEXT if complete and relay is None else None,
                     )
                 except Exception:
                     logger.exception("could not append the record of a stream of %s", parsed.scenario)

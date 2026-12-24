@@ -685,8 +685,7 @@ def keep_session(sessions: Path, target: Path) -> None:
     if not logs:
         return
     with open(target, "x", encoding="utf-8") as kept:
-        for log in logs:
-            kept.write(log.read_text(encoding="utf-8", errors="replace"))
+        kept.writelines(log.read_text(encoding="utf-8", errors="replace") for log in logs)
 
 
 def keep_left_tree(workspace: Workspace, candidate: HarnessTree) -> None:

@@ -41,7 +41,7 @@ from recipes.beta.autoenvscaling.generator import (
     seed_tasks,
 )
 from recipes.beta.autoenvscaling.recipe.src import limits
-from reef.control.recipe.round_store import MAX_STATE_VALUE_BYTES
+from reef.control.recipe.rounds.models import MAX_STATE_VALUE_BYTES
 from reef.core.recipe_rounds.manifest import read_recipe_manifest
 from reef.core.tasks.harbor import HarborTask, read_harbor_task, write_harbor_task
 from reef.protocol.samples.generator import OracleResult

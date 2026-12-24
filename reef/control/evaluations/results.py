@@ -5,7 +5,7 @@ The evaluation service's workers run each ``evaluation_rollout`` item of the ``e
 ``max_concurrent_rollouts``, stops an evaluation whose rollouts fail too often (``max_failed_fraction``), and, when
 every rollout is final, stores the evaluation's ``PolicyEvaluation`` and gives it to the scenario's activation rule.
 ``reef.control.evaluation_progress`` holds the pure rollout and progress helpers, and
-``reef.control.operations.artifact_evaluations`` starts evaluations and holds one ``EvaluationResults``.
+``reef.control.evaluations.artifact_evaluations`` starts evaluations and holds one ``EvaluationResults``.
 """
 
 from __future__ import annotations
@@ -28,14 +28,9 @@ from reef.control.evaluation_progress import (
     settled_state,
 )
 from reef.control.evaluation_reads import EvaluationReads
-from reef.control.operations.evaluation_activations import EvaluationActivations
-from reef.control.operations.evaluation_scheduling import queue_waiting_rollouts
-from reef.control.operations.evaluation_settlement import (
-    EvaluationFailure,
-    PendingRollouts,
-    plan_prefix,
-    plan_settlement,
-)
+from reef.control.evaluations.activations import EvaluationActivations
+from reef.control.evaluations.scheduling import queue_waiting_rollouts
+from reef.control.evaluations.settlement import EvaluationFailure, PendingRollouts, plan_prefix, plan_settlement
 from reef.control.recipe.interface.decisions import Activate
 from reef.control.recipe.interface.events import ArtifactEvaluated
 from reef.control.scenario.access import ScenarioAccess

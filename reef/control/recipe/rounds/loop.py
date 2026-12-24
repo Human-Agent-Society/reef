@@ -30,17 +30,16 @@ from abc import ABC, abstractmethod
 from datetime import UTC, datetime
 from pathlib import Path
 
-from reef.control.recipe.round_store import (
-    RecipeRun,
-    RoundRecord,
-    RoundResume,
+from reef.control.recipe.rounds.models import RecipeRun, RoundRecord, RoundResume
+from reef.control.recipe.rounds.store import (
     ScenarioRecipeRuns,
     ScenarioRounds,
     round_evaluation,
+    runs_generation,
     scenario_recipe_rounds,
     scenario_recipe_runs,
 )
-from reef.control.recipe.round_training import train_action_progress
+from reef.control.recipe.rounds.training import train_action_progress
 from reef.control.recipe.sources import RecipeSourceError, RecipeSourceNotFoundError, RecipeSources, unpack_source
 from reef.control.scenario.registry import ScenarioRegistry
 from reef.control.scenario.scenario import Scenario
@@ -141,6 +140,9 @@ class RoundLoop(IntervalWorker):
         self.activation = activation
         #: The manifest of each recipe source that the loop read, by its digest: a source never changes.
         self.manifests: dict[str, RecipeManifest] = {}
+        self.manifests_lock = threading.Lock()
+        #: Scenarios observed with no open runs at ``(id(current), runs_generation(name))``.
+        self.idle_scenarios: dict[str, tuple[int, tuple[int, int]]] = {}
         #: Serializes ``start`` with ``begin_stop`` and ``stop``, so a stop during a start is never cleared.
         self.lifecycle_lock = threading.Lock()
         #: Set by the first stop, and never cleared: the loop never runs again.
@@ -163,66 +165,103 @@ class RoundLoop(IntervalWorker):
         super().stop()
 
     def run_round(self) -> None:
-        """One step of each loaded scenario; a step that fails is logged, and the next step tries again."""
+        """One step of each loaded scenario with open runs; idle scenarios skip locking."""
         for current in self.registry.loaded_scenarios():
             if self.stopped.is_set():
                 # Control lost its lease, or the process stops: another instance runs the rounds now.
                 return
+            if self.idle_scenarios.get(current.name) == (id(current), runs_generation(current.name)):
+                continue
             try:
                 self.step_scenario(current.name)
             except Exception:
                 logger.exception("the round loop failed a step of scenario %r", current.name)
 
     def step_scenario(self, scenario: str) -> None:
-        """One step of the recipe runs of ``scenario``: close the open round of each run that ended (``close``), then
-        take the next step of the running run, if it has one."""
+        """One step of the recipe runs of ``scenario``: close the open round of each ended open run (``close``), then
+        take the next step of the running run, if it has one. Downloads and unpacks recipe manifests outside
+        ``lock_for(scenario)``."""
+        pending_run: RecipeRun | None = None
+        manifest: RecipeManifest | str | None = None
         with self.registry.lock_for(scenario):
             # A stop while the step waited for the lock: another control instance may run the rounds now.
             if self.stopped.is_set():
                 return
             current = self.registry.get_optional(scenario)
             if current is None:
+                self.idle_scenarios.pop(scenario, None)
                 return
             runs = scenario_recipe_runs(current)
-            for ended in runs.runs():
+            open_list = runs.open_runs()
+            for ended in open_list:
                 if ended.state != "running":
-                    self.close(current, ended)
-            run = runs.running()
+                    self.close(current, ended, runs=runs)
+            run = next((item for item in open_list if item.state == "running"), None)
             if run is None:
+                self.idle_scenarios[scenario] = (id(current), runs_generation(scenario))
                 return
-            manifest = self.manifest(run)
-            if isinstance(manifest, str):
-                runs.end(run, "failed", manifest)
+            self.idle_scenarios.pop(scenario, None)
+            with self.manifests_lock:
+                manifest = self.manifests.get(run.source)
+            if manifest is None:
+                pending_run = run
+            else:
+                self.step_running_run(current, run, manifest, runs)
                 return
-            deadline = manifest.budget.deadline
-            if deadline is not None and datetime.now(UTC) > deadline:
-                # The run ends first; the next step closes its open round (``close``).
-                runs.end(run, "finished", "the budget's deadline passed")
-                return
-            rounds = scenario_recipe_rounds(current, run.run_id)
-            record = rounds.current()
-            if record is not None and record.stage == "decided":
-                if record.finish_reason is not None:
-                    runs.end(run, "finished", record.finish_reason)
+        if pending_run is not None:
+            loaded_manifest = self.manifest(pending_run)
+            with self.registry.lock_for(scenario):
+                if self.stopped.is_set():
                     return
-                if record.resume is not None and not self.resumes(current, rounds, record.resume):
+                current = self.registry.get_optional(scenario)
+                if current is None:
+                    self.idle_scenarios.pop(scenario, None)
                     return
-            if record is None or record.stage == "decided":
-                self.open(current, run, manifest, rounds, 0 if record is None else record.round + 1, 1)
+                runs = scenario_recipe_runs(current)
+                latest_run = runs.read(pending_run.run_id)
+                if latest_run is None or latest_run.state != "running":
+                    return
+                self.step_running_run(current, latest_run, loaded_manifest, runs)
+
+    def step_running_run(
+        self,
+        current: Scenario,
+        run: RecipeRun,
+        manifest: RecipeManifest | str,
+        runs: ScenarioRecipeRuns,
+    ) -> None:
+        if isinstance(manifest, str):
+            runs.end(run, "failed", manifest)
+            return
+        deadline = manifest.budget.deadline
+        if deadline is not None and datetime.now(UTC) > deadline:
+            # The run ends first; the next step closes its open round (``close``).
+            runs.end(run, "finished", "the budget's deadline passed")
+            return
+        rounds = scenario_recipe_rounds(current, run.run_id)
+        record = rounds.current()
+        if record is not None and record.stage == "decided":
+            if record.finish_reason is not None:
+                runs.end(run, "finished", record.finish_reason)
                 return
-            item = self.queue.read(RECIPE_ROUNDS_QUEUE, round_item_id(run.run_id, record.round, record.attempt))
-            if item is None:
-                # The round opened, and its item was never queued, such as when control stopped in between.
-                self.queue_trial(current, run, manifest, rounds, record)
+            if record.resume is not None and not self.resumes(current, rounds, record.resume):
                 return
-            if not item.final:
-                return
-            result = RECIPE_ROUND_KIND_CONTRACT.result_of(item)
-            if result is None or result.error is not None:
-                error = "the round's trial failed" if result is None else result.error
-                self.retry(current, run, manifest, runs, rounds, record, str(error))
-                return
-            self.decide(current, run, manifest, runs, rounds, record, result)
+        if record is None or record.stage == "decided":
+            self.open(current, run, manifest, rounds, 0 if record is None else record.round + 1, 1)
+            return
+        item = self.queue.read(RECIPE_ROUNDS_QUEUE, round_item_id(run.run_id, record.round, record.attempt))
+        if item is None:
+            # The round opened, and its item was never queued, such as when control stopped in between.
+            self.queue_trial(current, run, manifest, rounds, record)
+            return
+        if not item.final:
+            return
+        result = RECIPE_ROUND_KIND_CONTRACT.result_of(item)
+        if result is None or result.error is not None:
+            error = "the round's trial failed" if result is None else result.error
+            self.retry(current, run, manifest, runs, rounds, record, str(error))
+            return
+        self.decide(current, run, manifest, runs, rounds, record, result)
 
     def resumes(self, current: Scenario, rounds: ScenarioRounds, resume: RoundResume) -> bool:
         """Whether the condition ``resume`` of the next round of ``rounds``' run holds now."""
@@ -248,23 +287,25 @@ class RoundLoop(IntervalWorker):
         evaluation = None if resume.script is None else round_evaluation(current, rounds, resume.script, done)
         return evaluation is None or evaluation.finished_at is not None
 
-    def close(self, current: Scenario, run: RecipeRun) -> None:
+    def close(self, current: Scenario, run: RecipeRun, *, runs: ScenarioRecipeRuns | None = None) -> None:
         """Close the open round of ``run``, which ended: cancel its trial, whose worker then stops it, and decide the
-        round as failed with the run's reason. A round that is decided, or none, needs nothing. Each step does it
-        again until the round is decided, so a run that ended keeps no trial and no open round, also when control
-        stopped between the writes."""
+        round as failed with the run's reason. A round that is decided, or none, needs nothing. Marks ``run`` closed
+        in the open-run index once decided."""
         rounds = scenario_recipe_rounds(current, run.run_id)
         record = rounds.current()
         if record is None or record.stage == "decided":
+            (runs or scenario_recipe_runs(current)).mark_closed(run.run_id)
             return
         reason = run.reason or f"the run {run.state}"
         self.queue.cancel(RECIPE_ROUNDS_QUEUE, round_item_id(run.run_id, record.round, record.attempt), reason)
         rounds.write_summary(RoundSummary(record.round, "failed", record.candidates, reason=reason))
         rounds.advance(record, "decided")
+        (runs or scenario_recipe_runs(current)).mark_closed(run.run_id)
 
     def manifest(self, run: RecipeRun) -> RecipeManifest | str:
         """The manifest of the recipe directory of ``run``, or why it cannot be read."""
-        known = self.manifests.get(run.source)
+        with self.manifests_lock:
+            known = self.manifests.get(run.source)
         if known is not None:
             return known
         if self.sources is None:
@@ -275,7 +316,8 @@ class RoundLoop(IntervalWorker):
                 manifest = read_recipe_manifest(Path(directory))
             except (RecipeSourceNotFoundError, RecipeSourceError, RecipeManifestError) as exc:
                 return f"recipe source {run.source}: {exc}"
-        self.manifests[run.source] = manifest
+        with self.manifests_lock:
+            self.manifests[run.source] = manifest
         return manifest
 
     def open(
@@ -339,7 +381,7 @@ class RoundLoop(IntervalWorker):
             self.open(current, run, manifest, rounds, record.round, record.attempt + 1)
             return
         ended = runs.end(run, "failed", f"round {record.round} failed {MAX_ATTEMPTS} times: {error}")
-        self.close(current, ended)
+        self.close(current, ended, runs=runs)
 
     def decide(
         self,

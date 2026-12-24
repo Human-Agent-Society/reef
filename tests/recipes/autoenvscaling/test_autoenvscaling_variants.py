@@ -52,7 +52,7 @@ from recipes.beta.autoenvscaling.generator import seed_tasks
 from recipes.beta.autoenvscaling.recipe.src import admission, claude
 from recipes.beta.autoenvscaling.recipe.src.sandbox import task_check
 from reef.control.operations import recipe_evaluations
-from reef.control.recipe.round_store import scenario_recipe_rounds
+from reef.control.recipe.rounds.store import scenario_recipe_rounds
 from reef.core.recipe_rounds.manifest import read_recipe_manifest
 from reef.core.tasks.harbor import HarborTask, HarborTaskError, read_harbor_task, write_harbor_task
 from reef.harness.harbor.rollouts import RolloutRow

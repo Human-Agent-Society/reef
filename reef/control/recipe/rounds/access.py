@@ -8,7 +8,8 @@ the scenario's store before a script's call to the served model or to a named mo
 
 from __future__ import annotations
 
-from reef.control.recipe.round_store import RUNS_STORE_NAME, RoundRecord, ScenarioRounds, read_run
+from reef.control.recipe.rounds.models import RUNS_STORE_NAME, RoundRecord
+from reef.control.recipe.rounds.store import ScenarioRounds, read_run
 from reef.core.errors import RequestStatusError
 from reef.core.http.auth import RoundCredential
 from reef.storage.data.tasks import TaskStore

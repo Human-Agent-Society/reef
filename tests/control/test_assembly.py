@@ -20,7 +20,7 @@ from reef.control.assembly import (
     assemble_service_workers,
     assemble_training_workers,
 )
-from reef.control.recipe.round_loop import RoundActivation
+from reef.control.recipe.rounds.loop import RoundActivation
 from reef.control.scenario.access import ScenarioAccess
 from reef.control.scenario.factory import RecipeLoader, ScenarioFactory
 from reef.control.scenario.live_objects import LiveObjects

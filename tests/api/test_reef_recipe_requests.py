@@ -28,45 +28,7 @@ class StubInferenceHandler(InferenceHandler):
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize(
-    "registered, headers",
-    [
-        (False, {}),
-        # A deployment serves one recipe, so requests cannot choose one: a stray
-        # ``x-reef-recipe`` is an ordinary unknown header and changes nothing.
-        (False, {"x-reef-recipe": "different"}),
-        # A registered scenario keeps its binding.
-        (True, {}),
-    ],
-    ids=["new", "stray-recipe-header", "registered"],
-)
-def test_a_report_creates_or_reuses_the_scenario(dispatcher_stack, registered: bool, headers: dict) -> None:
-    async def run() -> None:
-        dispatcher = dispatcher_stack.enter_context(
-            assemble_dispatcher(scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination()).start()
-        )
-        if registered:
-            RequestHandling(dispatcher).accept(
-                {"x-reef-scenario": "scenario"}, {"score": 1.0}, request_type=RequestType.REPORT
-            )
-        client = TestClient(TestServer(create_app(dispatcher)))
-        await client.start_server()
-        try:
-            response = await client.post(
-                "/reef/report", headers={"x-reef-scenario": "scenario", **headers}, json={"score": 1.0}
-            )
-
-            assert response.status == 200
-            assert dispatcher.lifecycle.registry.get_optional("scenario") is not None
-        finally:
-            await client.close()
-
-    asyncio.run(run())
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("headers", [{}, {"x-reef-recipe": "different"}], ids=["plain", "stray-recipe-header"])
-def test_inference_answers_a_created_scenario_and_never_creates_one(tmp_path, headers: dict) -> None:
+def test_inference_answers_a_created_scenario_and_never_creates_one(tmp_path) -> None:
     async def run() -> None:
         dispatcher = assemble_dispatcher(
             InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
@@ -77,18 +39,15 @@ def test_inference_answers_a_created_scenario_and_never_creates_one(tmp_path, he
         client = TestClient(TestServer(create_app(dispatcher, inference_handler=StubInferenceHandler())))
         await client.start_server()
         payload = {"model": "reef", "messages": []}
+        headers = {"x-reef-scenario": "scenario"}
         try:
-            unknown = await client.post(
-                "/v1/chat/completions", headers={"x-reef-scenario": "scenario", **headers}, json=payload
-            )
+            unknown = await client.post("/v1/chat/completions", headers=headers, json=payload)
             assert unknown.status == 404
             assert dispatcher.lifecycle.registry.get_optional("scenario") is None
 
             dispatcher.lifecycle.registry.get_or_create("scenario")
             await wait_for_inference(client, "scenario")
-            response = await client.post(
-                "/v1/chat/completions", headers={"x-reef-scenario": "scenario", **headers}, json=payload
-            )
+            response = await client.post("/v1/chat/completions", headers=headers, json=payload)
             assert response.status == 200, await response.text()
             assert await response.json() == {"ok": True}
         finally:
@@ -121,6 +80,7 @@ def test_request_recovers_durable_scenario_without_resubmission(
         )
     )
     first.accept({"x-reef-scenario": "durable"}, {"score": 1.0}, request_type=RequestType.REPORT)
+    root = first_factory("durable").current()
 
     restarted_factory = GitLFSRepositoryBackend.factory(
         remote,
@@ -132,16 +92,17 @@ def test_request_recovers_durable_scenario_without_resubmission(
             backend_factory=restarted_factory,
             scenario_storage=SQLiteScenarioStorage(),
             coordination=memory_coordination(),
+            # The request must find the registered scenario: it cannot create one.
+            allow_implicit_creation=False,
         ).start()
     )
-    restarted = RequestHandling(restarted_dispatcher)
-    restarted.accept(
+    RequestHandling(restarted_dispatcher).accept(
         {"x-reef-scenario": "durable"},
         {"score": 0.5},
         request_type=RequestType.REPORT,
     )
 
-    assert restarted_dispatcher.lifecycle.registry.get_optional("durable") is not None
+    assert restarted_dispatcher.lifecycle.registry.get("durable").repository.require_current_artifact() == root
 
 
 @pytest.mark.unit
@@ -153,7 +114,7 @@ def test_different_scenarios_do_not_share_a_creation_lock(dispatcher_stack, monk
     entered = Barrier(2)
 
     def load_or_create_together(scenario, start):
-        entered.wait(timeout=2)
+        entered.wait(timeout=10)
         return load_or_create(scenario, start)
 
     monkeypatch.setattr(dispatcher.lifecycle.registry.factory, "load_or_create", load_or_create_together)

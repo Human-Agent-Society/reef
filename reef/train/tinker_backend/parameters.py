@@ -2,13 +2,25 @@
 
 from __future__ import annotations
 
-import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Self
 
 from reef.protocol.samples import SampleKind
-from reef.train.learning_rate import LEARNING_RATE_DECAY_STYLES, LearningRateSchedule
+from reef.train.learning_rate import LearningRateSchedule
+from reef.train.parameters import (
+    LEARNING_RATE_SCHEDULE_SCHEMA,
+    OBJECTIVE_SCHEMA,
+    SAVE_INTERVAL_SCHEMA,
+    SCHEDULING_SCHEMA,
+    check_finite_number,
+    check_positive_int,
+    check_save_interval,
+    harbor_rollout_schema,
+    job_parameters_schema,
+    parse_optional_learning_rate_schedule,
+    require_objective_parameter,
+)
 from reef.train.step_scheduling import StepScheduling
 from reef.train.task_rollouts import RolloutSettings, task_rollout_settings
 from reef.train.tinker_backend.settings import TinkerServiceSettings
@@ -32,11 +44,9 @@ class TinkerJobDefaults:
     kl_coef: float
 
     def __post_init__(self) -> None:
-        if isinstance(self.batch_size, bool) or not isinstance(self.batch_size, int) or self.batch_size <= 0:
-            raise ValueError("batch_size must be a positive int")
+        check_positive_int("batch_size", self.batch_size)
         for name, rate in (("learning_rate", self.learning_rate), ("kl_coef", self.kl_coef)):
-            if isinstance(rate, bool) or not isinstance(rate, int | float) or not math.isfinite(rate):
-                raise ValueError(f"{name} must be a finite number")
+            check_finite_number(name, rate)
         if self.learning_rate <= 0 or self.kl_coef < 0:
             raise ValueError("learning_rate must be positive and kl_coef non-negative")
 
@@ -75,16 +85,10 @@ class TinkerJobParameters:
     rollout: RolloutSettings | None
 
     def __post_init__(self) -> None:
-        counts = {
-            "batch_size": self.batch_size,
-            "save_interval": 1 if self.save_interval is None else self.save_interval,
-        }
-        for name, count in counts.items():
-            if isinstance(count, bool) or not isinstance(count, int) or count <= 0:
-                raise ValueError(f"{name} must be a positive int")
+        check_positive_int("batch_size", self.batch_size)
+        check_save_interval(self.save_interval)
         for name, rate in (("learning_rate", self.learning_rate), ("kl_coef", self.kl_coef)):
-            if isinstance(rate, bool) or not isinstance(rate, int | float) or not math.isfinite(rate):
-                raise ValueError(f"{name} must be a finite number")
+            check_finite_number(name, rate)
         if self.learning_rate <= 0 or self.kl_coef < 0:
             raise ValueError("learning_rate must be positive and kl_coef non-negative")
 
@@ -100,15 +104,9 @@ class TinkerJobParameters:
         unknown = set(parameters) - set(cls.__dataclass_fields__) - {"algorithm_options"}
         if unknown:
             raise ValueError(f"Tinker jobs accept no parameters {sorted(unknown)}")
-        objective = parameters.get("objective")
-        if not isinstance(objective, str) or not objective.strip():
-            raise ValueError(
-                "a Tinker job needs the objective parameter: a name or a 'package.module:WeightAlgorithm' path"
-            )
-        schedule = parameters.get("learning_rate_schedule")
         return cls(
-            objective,
-            None if schedule is None else LearningRateSchedule.from_dict(schedule),
+            require_objective_parameter(parameters, "Tinker"),
+            parse_optional_learning_rate_schedule(parameters),
             StepScheduling.from_parameter(parameters.get("scheduling", {})),
             parameters.get("batch_size", config.batch_size),
             parameters.get("learning_rate", config.learning_rate),
@@ -124,23 +122,11 @@ class TinkerJobParameters:
 
 def tinker_parameters_schema(kind: SampleKind) -> dict[str, Any]:
     """The JSON Schema of a Tinker job's parameters, for a job of ``kind`` samples: a task job requires ``rollout``."""
-    rollout: dict[str, Any] = {
-        "type": "object",
-        "description": "Where a task job's samples come from: the Harbor rollouts of its tasks.",
-        "additionalProperties": False,
-        "required": ["rollouts_per_task"],
-        "properties": {
+    rollout = harbor_rollout_schema(
+        description="Where a task job's samples come from: the Harbor rollouts of its tasks.",
+        required=("rollouts_per_task",),
+        extra_properties={
             "rollouts_per_task": {"type": "integer", "minimum": 2},
-            "sandbox": {
-                "type": "string",
-                "minLength": 1,
-                "description": "The Harbor environment: docker, e2b or modal.",
-            },
-            "concurrency": {"type": "integer", "minimum": 1},
-            "agent": {"type": ["object", "null"]},
-            "agent_host": {"type": ["string", "null"], "minLength": 1},
-            "verifier_timeout_reward": {"type": ["number", "null"]},
-            "scaffold_tolerance": {"type": "integer", "minimum": 0},
             "max_failed_fraction": {
                 "type": ["number", "null"],
                 "exclusiveMinimum": 0,
@@ -156,55 +142,20 @@ def tinker_parameters_schema(kind: SampleKind) -> dict[str, Any]:
                 ),
             },
         },
-    }
-    return {
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "type": "object",
-        "additionalProperties": False,
-        "required": ["objective", "rollout"] if kind == "task" else ["objective"],
-        "properties": {
-            "objective": {
-                "type": "string",
-                "minLength": 1,
-                "description": (
-                    "An algorithm of the recipe, a built-in one, or a 'package.module:WeightAlgorithm' reference."
-                ),
-            },
-            "learning_rate_schedule": {
-                "type": ["object", "null"],
-                "description": "The schedule that the job selects; null or absent keeps the active schedule.",
-                "additionalProperties": False,
-                "required": ["name", "peak_learning_rate"],
-                "properties": {
-                    "name": {"type": "string", "minLength": 1},
-                    "peak_learning_rate": {"type": "number", "exclusiveMinimum": 0},
-                    "warmup_steps": {"type": "integer", "minimum": 0},
-                    "decay_style": {"enum": list(LEARNING_RATE_DECAY_STYLES)},
-                    "decay_steps": {"type": "integer", "minimum": 0},
-                    "min_learning_rate": {"type": "number", "minimum": 0},
-                    "initial_learning_rate": {"type": "number", "minimum": 0},
-                },
-            },
-            "scheduling": {
-                "type": "object",
-                "description": "How the job's data becomes optimizer steps.",
-                "additionalProperties": False,
-                "properties": {
-                    "epochs": {"type": "integer", "minimum": 1},
-                    "shuffle": {"type": "boolean"},
-                    "remainder": {"enum": ["partial", "drop", "error"]},
-                    "packing_length": {"type": ["integer", "null"], "minimum": 1},
-                },
-            },
-            "batch_size": {"type": "integer", "minimum": 1, "description": "The rollouts of one optimizer step."},
-            "learning_rate": {"type": "number", "exclusiveMinimum": 0},
-            "kl_coef": {"type": "number", "minimum": 0},
-            "save_interval": {"type": ["integer", "null"], "minimum": 1},
-            "algorithm_options": {
-                "type": "object",
-                "maxProperties": 0,
-                "description": "Tinker applies no options of an algorithm: the object is empty when present.",
-            },
-            "rollout": rollout if kind == "task" else {"type": "null"},
+    )
+    properties: dict[str, Any] = {
+        "objective": OBJECTIVE_SCHEMA,
+        "learning_rate_schedule": LEARNING_RATE_SCHEDULE_SCHEMA,
+        "scheduling": SCHEDULING_SCHEMA,
+        "batch_size": {"type": "integer", "minimum": 1, "description": "The rollouts of one optimizer step."},
+        "learning_rate": {"type": "number", "exclusiveMinimum": 0},
+        "kl_coef": {"type": "number", "minimum": 0},
+        "save_interval": SAVE_INTERVAL_SCHEMA,
+        "algorithm_options": {
+            "type": "object",
+            "maxProperties": 0,
+            "description": "Tinker applies no options of an algorithm: the object is empty when present.",
         },
+        "rollout": rollout if kind == "task" else {"type": "null"},
     }
+    return job_parameters_schema(properties, required=["objective", "rollout"] if kind == "task" else ["objective"])

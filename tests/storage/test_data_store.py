@@ -2743,6 +2743,20 @@ def test_a_store_makes_the_table_of_the_stored_sets_in_a_database_that_lacks_it(
             assert versions.fetchall() == [(10,)]
 
 
+def test_a_store_makes_the_table_of_the_segment_reclaims_in_a_database_that_lacks_it(open_durable_store):
+    # A Reef before ``data_segment_reclaim`` made the tables of this version without it. The version does not change,
+    # so that Reef still opens the database beside this one.
+    with closing(open_durable_store()) as store:
+        schema = getattr(store, "schema", None)
+        prefix = f'"{schema}".' if schema else ""
+        with store.transaction() as connection:
+            connection.exec_driver_sql(f"DROP TABLE {prefix}data_segment_reclaim")
+    with closing(open_durable_store()) as store, store.transaction(read_only=True) as connection:
+        assert sqlalchemy.inspect(connection).has_table("data_segment_reclaim", schema=schema)
+        versions = connection.exec_driver_sql(f"SELECT version FROM {prefix}data_schema_version")
+        assert versions.fetchall() == [(10,)]
+
+
 def test_a_store_upgrades_the_tables_of_the_version_before_holds(open_durable_store, tmp_path):
     with closing(open_durable_store()) as store:
         sets = [["day-1"], ["day-1"], []]
@@ -2875,7 +2889,7 @@ def test_a_store_upgrades_the_older_names_of_version_9_to_the_current_ones(open_
                 )
             connection.exec_driver_sql(f"UPDATE {prefix}data_schema_version SET version = 9")
     for _ in range(2):
-        # The second open finds version 10 and changes nothing.
+        # The second open finds the current version and changes nothing.
         with closing(open_durable_store()) as store:
             assert store.read("acme", "kept").content == current
             assert store.read("acme", "kept").digest == json_digest(current)
@@ -2925,3 +2939,53 @@ def test_a_job_directory_whose_delete_fails_stays_and_does_not_stop_the_others(s
     monkeypatch.setattr(store.job_directories.directories, "delete_directory", delete_directory)
     assert store.job_directories.delete_unused(100.0) == 1
     assert held(f"{JOB_DATA_PREFIX}/{stuck.key}") is None
+
+
+def test_batched_values_and_in_clauses_handle_large_sqlite_batches(tmp_path):
+    with closing(LocalTaskFileStore(tmp_path / "tasks")) as files, closing(SQLiteDataStore(tmp_path, files)) as store:
+        items = [
+            NewItem(
+                f"s/e1:{i}:0:1:0",
+                {
+                    "agent_record_id": f"e1:{i}:0:1:0",
+                    "artifact_id": None,
+                    "request_type": "inference",
+                    "payload": {},
+                    "references": [],
+                    "created_at": 1.0,
+                },
+                {
+                    "kind": "record",
+                    "scenarios": {},
+                    "origin": {
+                        "scenario": "s",
+                        "artifact_id": None,
+                        "source": "evaluation",
+                        "run": {"id": "e1", "session": f"{i}:0:1"},
+                        "call": {
+                            "index": 0,
+                            "path": "/v1/chat/completions",
+                            "status": 200,
+                            "started_at": 1.0,
+                            "duration_s": 0.1,
+                            "prompt_tokens": 1,
+                            "completion_tokens": 1,
+                            "finish_reason": "stop",
+                            "tool_calls": 0,
+                        },
+                    },
+                    "evaluation_id": "e1",
+                },
+            )
+            for i in range(180)
+        ]
+        # add_call_totals inserts >180 rows * 11 cols (>1,980 bind params > SQLite's older 999 limit).
+        created = store.create("acme", items)
+        assert len(created) == 180
+        with store.transaction(read_only=True) as connection:
+            found = store.metadata_of(
+                connection, "acme", [item.sequence for item in created] + list(range(10_000, 11_100))
+            )
+        assert len(found) == 180
+        totals = store.call_totals.read("acme", "s", "e1", [(i, 0) for i in range(1100)])
+        assert totals is not None and len(totals) == 180

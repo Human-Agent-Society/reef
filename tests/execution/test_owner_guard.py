@@ -135,3 +135,32 @@ def test_stop_on_signal_retires_the_group_when_the_guard_is_terminated(tmp_path:
         assert gone(command)
     finally:
         os.close(owner)
+
+
+def test_fast_exit_wakes_immediately_on_sigchld_without_polling_floor() -> None:
+    read_fd, write_fd = os.pipe()
+    driver = (
+        "import importlib.util, sys, time\n"
+        f"spec = importlib.util.spec_from_file_location('owner_guard', {str(owner_guard.SCRIPT)!r})\n"
+        "mod = importlib.util.module_from_spec(spec)\n"
+        "spec.loader.exec_module(mod)\n"
+        "mod.CHECK_SECONDS = 5.0\n"
+        "started = time.monotonic()\n"
+        f"code = mod.main([{str(read_fd)!r}, '--', sys.executable, '-c', 'pass'])\n"
+        "print(f'{code}:{time.monotonic() - started:.4f}')\n"
+    )
+    try:
+        result = subprocess.run(
+            [sys.executable, "-c", driver],
+            pass_fds=(read_fd,),
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=True,
+        )
+    finally:
+        os.close(read_fd)
+        os.close(write_fd)
+    code_text, elapsed_text = result.stdout.strip().split(":", 1)
+    assert int(code_text) == 0
+    assert float(elapsed_text) < 2.0

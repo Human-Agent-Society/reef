@@ -10,7 +10,7 @@ from tests.support.runtime_stubs import StubInferenceRuntime, served_weights_liv
 from tests.support.trajectory_uploads import dispatcher_for
 
 from reef.control.api.app import assemble_evaluations
-from reef.control.operations.evaluation_activations import ACTIVATION_ATTEMPTS
+from reef.control.evaluations.activations import ACTIVATION_ATTEMPTS
 from reef.control.recipe.base import Recipe
 from reef.core.errors import CommitPendingError
 from reef.core.evaluation.policy import PolicyEvaluation, PolicyHarness, PolicyModel

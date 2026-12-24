@@ -21,7 +21,8 @@ from reef.core.serving import ServedArtifact
 from reef.core.snapshot import SnapshotRef
 from reef.core.work.inference import ACTIVE, SERVING_KIND, SERVING_QUEUE, WITHDRAWAL, ScenarioModel
 from reef.inference.api.service import KnownScenarios
-from reef.inference.contracts import EngineClients, FixedEngineClients, InferenceHandler
+from reef.inference.contracts import InferenceHandler
+from reef.inference.engine_contracts import EngineClients, FixedEngineClients
 from reef.inference.engines.sglang.chat import SGLangGenerateClient, SGLangInferenceHandler
 from reef.inference.http import HttpInferenceHandler
 from reef.inference.replicas import EngineReplica, EngineReplicaLoad, EngineReplicas, StartupStep, StartupSteps
@@ -1288,3 +1289,97 @@ def test_the_service_answers_502_for_malformed_anthropic_tool_calls_and_400_for_
                 ).status == 400
 
     asyncio.run(run())
+
+
+@pytest.mark.unit
+def test_served_models_cache_singleflights_concurrent_refreshes(tmp_path: Path) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    from reef.inference.api.served_models import ServedModelsCache
+
+    coordination = memory_coordination()
+    number = coordination.control_lease.acquire("control-1").number
+    coordination.served_models.write(
+        ScenarioModel("math", ACTIVE),
+        ServedArtifact("artifact-1", "http://engine", "math-v1"),
+        control_lease_number=number,
+    )
+    reads = 0
+    read_lock = threading.Lock()
+    entered = threading.Event()
+    release = threading.Event()
+    original_read = coordination.served_models.read_scenario
+
+    def slow_read(scenario: str):
+        nonlocal reads
+        with read_lock:
+            reads += 1
+            entered.set()
+        assert release.wait(5.0)
+        return original_read(scenario)
+
+    coordination.served_models.read_scenario = slow_read  # type: ignore[method-assign]
+    cache = ServedModelsCache(coordination.served_models)
+    try:
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            futures = [pool.submit(cache.serving, "math") for _ in range(4)]
+            assert entered.wait(5.0)
+            release.set()
+            results = [future.result(timeout=5.0) for future in futures]
+    finally:
+        coordination.close()
+    assert reads == 1
+    assert all(result.rows["active"].artifact_id == "artifact-1" for result in results)
+
+
+@pytest.mark.unit
+def test_answer_reads_served_models_config_once_per_request(tmp_path: Path) -> None:
+    async def run() -> int:
+        storage = SQLiteScenarioStorage(tmp_path / "records")
+        storage.open("math").append_commit(expected_commit_number=0, commit=commit("artifact-1"))
+        coordination = memory_coordination()
+        table = coordination.served_models
+        number = coordination.control_lease.acquire("control-1").number
+        calls = 0
+        original_config = table.read_serving_config
+
+        def counted_config(scenario: str):
+            nonlocal calls
+            calls += 1
+            return original_config(scenario)
+
+        table.read_serving_config = counted_config  # type: ignore[method-assign]
+        async with TestServer(engine_app()) as engine:
+            table.write(
+                ScenarioModel("math", ACTIVE),
+                ServedArtifact("artifact-1", str(engine.make_url("/")), "math-v1"),
+                control_lease_number=number,
+            )
+            async with TestClient(
+                TestServer(build_inference_app(coordination, storage, Engines(), tokens=TOKEN))
+            ) as client:
+                body = {"model": "any", "messages": [{"role": "user"}]}
+                assert (await client.post("/v1/chat/completions", headers=HEADERS, json=body)).status == 200
+        storage.close()
+        coordination.close()
+        return calls
+
+    assert asyncio.run(run()) == 1
+
+
+@pytest.mark.unit
+def test_a_complete_stream_that_no_relay_reads_keeps_its_text_in_the_record(tmp_path: Path) -> None:
+    async def plain_sse(request: web.Request) -> web.StreamResponse:
+        # SSE data under another content type: the service forwards it, and no SSE relay reads it.
+        response = web.StreamResponse(headers={"Content-Type": "text/plain"})
+        await response.prepare(request)
+        await response.write(b'data: {"choices":[{"index":0,"delta":{"content":"The answer."}}]}\n\n')
+        await response.write(b"data: [DONE]\n\n")
+        return response
+
+    engine = web.Application()
+    engine.router.add_post("/v1/chat/completions", plain_sse)
+    status, _, text, records = asyncio.run(ask(tmp_path, engine, stream=True))
+    assert status == 200 and "[DONE]" in text
+    (item,) = inference_records(records)
+    assert item.payload["response"]["message"] == {"role": "assistant", "content": "The answer."}

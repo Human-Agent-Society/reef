@@ -24,7 +24,7 @@ from reef.core.http.routes import PARAMETER, PublicRoute, RouteTarget
 from reef.core.http.wire import scenario_header
 from reef.data.app import create_data_app
 from reef.inference.api.service import INFERENCE_PATHS
-from reef.inference.contracts import FixedEngineClients
+from reef.inference.engine_contracts import FixedEngineClients
 from reef.inference.null import NullInferenceHandler
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 

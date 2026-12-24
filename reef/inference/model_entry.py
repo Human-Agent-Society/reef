@@ -8,7 +8,7 @@ from typing import Any
 
 from reef.core.config import folded_keys
 from reef.core.model_metadata import ModelMetadata
-from reef.inference.contracts import PROVIDER_APIS
+from reef.inference.types import PROVIDER_APIS
 
 #: The keys of a model entry (``ModelEntry.from_config``).
 MODEL_KEYS = frozenset({"url", "model", "api", "timeout_s", "api_key", "api_key_env", "metadata"})

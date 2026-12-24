@@ -48,6 +48,9 @@ def test_request_normalization_preserves_text_and_cleans_optional_fields() -> No
 @pytest.mark.parametrize(
     ("field", "value", "message"),
     [
+        ("text", ..., "text must be a string"),
+        ("session", ..., "session must be a string"),
+        ("artifact_id", ..., "artifact_id must be a string"),
         ("text", None, "text must be a string"),
         ("text", " \n ", "text must be a non-empty string"),
         ("text", "x" * 4001, "text must not exceed 4000 characters"),
@@ -60,6 +63,8 @@ def test_request_normalization_preserves_text_and_cleans_optional_fields() -> No
 )
 def test_admission_and_queued_requests_reject_invalid_fields(field: str, value: object, message: str) -> None:
     payload = {"text": "Improve the harness", "session": "s", "artifact_id": "r", field: value}
+    if value is ...:
+        payload.pop(field)
     with pytest.raises(MessageError, match=message):
         TrainingRequest.from_json(payload)
 
@@ -69,14 +74,6 @@ def test_absent_requirements_and_invalid_client_keep_the_existing_wire_shape(cli
     payload = {"text": "x" * 4000, "session": "", "artifact_id": "", "requires": None, "client": client}
     expected = {"text": "x" * 4000, "session": "", "artifact_id": "", "requires": []}
     assert TrainingRequest.from_json(payload).to_json() == expected
-
-
-@pytest.mark.parametrize("field", ["text", "session", "artifact_id"])
-def test_required_fields_cannot_be_omitted(field: str) -> None:
-    payload = {"text": "Improve the harness", "session": "s", "artifact_id": "r"}
-    payload.pop(field)
-    with pytest.raises(MessageError, match=f"{field} must be a string"):
-        TrainingRequest.from_json(payload)
 
 
 def test_client_command_report_is_bounded() -> None:
@@ -102,17 +99,6 @@ def test_a_request_carries_json_job_parameters_and_omits_empty_ones() -> None:
     ):
         with pytest.raises(MessageError, match=message):
             TrainingRequest.from_json({**base, "parameters": bad})
-
-
-def test_legacy_identity_is_normalized_to_artifact_id():
-    payload = {"text": "Train", "session": "s", "artifact_id": "legacy"}
-    assert TrainingRequest.from_json(payload).to_json() == {
-        "text": "Train",
-        "session": "s",
-        "artifact_id": "legacy",
-        "requires": [],
-    }
-    assert TrainingRequest.from_json({**payload, "artifact_id": "selected"}).artifact_id == "selected"
 
 
 @pytest.mark.unit

@@ -12,7 +12,8 @@ from tests.support.trajectory_uploads import dispatcher_for
 
 from reef.control.api.app import create_app
 from reef.control.recipe.base import Recipe
-from reef.control.recipe.round_store import RoundStoreError, scenario_recipe_rounds, scenario_recipe_runs
+from reef.control.recipe.rounds.models import RoundStoreError
+from reef.control.recipe.rounds.store import scenario_recipe_rounds, scenario_recipe_runs
 
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
 ROUND = "/reef/scenarios/s/rounds/v1"
