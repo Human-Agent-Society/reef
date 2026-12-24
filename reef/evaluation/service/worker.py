@@ -84,6 +84,7 @@ from reef.execution.workers import (
     ItemHandedBackError,
     QueueWorker,
     WorkerStoppedError,
+    check_grace_seconds,
 )
 from reef.harness.adapters import get_adapter
 from reef.harness.harbor.releases import PACKAGE, bind_release, scope_of
@@ -375,6 +376,14 @@ class EvaluationRolloutWorker(QueueWorker):
             self.finish_timeout_s,
         )
         self.rollouts_cancelled.set()
+
+    def drain(self, grace_seconds: float) -> bool:
+        """As ``QueueWorker.drain``; the store write of each captured call (``pending_calls``) must also end in that
+        time. A write that failed ended too: the log names its call."""
+        deadline = time.monotonic() + check_grace_seconds(grace_seconds)
+        return super().drain(grace_seconds) and self.pending_calls.wait_at_most(
+            0, timeout_seconds=max(0.0, deadline - time.monotonic())
+        )
 
     def stop(self) -> None:
         """Begin to stop (``begin_stop``), wait until each running rollout has finished or gone back to the queue,

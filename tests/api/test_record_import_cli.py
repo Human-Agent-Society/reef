@@ -10,7 +10,6 @@ from reef_client.record_import import import_records_file
 from tests.support.record_import import dispatcher_for, imported
 
 from reef.control.api.request_handling import RequestHandling
-from reef.control.recipe.base import Recipe
 
 
 def write_records(path, count):
@@ -18,7 +17,7 @@ def write_records(path, count):
 
 
 def test_file_import_resumes_after_a_lost_reply_and_partial_upload(tmp_path):
-    dispatcher = dispatcher_for(tmp_path, Recipe())
+    dispatcher = dispatcher_for(tmp_path)
     service = RequestHandling(dispatcher)
     source = tmp_path / "records.jsonl"
     progress = tmp_path / "progress.json"

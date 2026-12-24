@@ -58,7 +58,7 @@ class AlwaysActivate(ActivationRule):
         if unknown:
             raise PluginConfigError(f"the always activation takes only review_kinds, not {unknown}")
         kinds = config.get("review_kinds", [])
-        if isinstance(kinds, str) or not isinstance(kinds, list):
+        if not isinstance(kinds, list) or not all(isinstance(kind, str) for kind in kinds):
             raise PluginConfigError("activation.config.review_kinds must be a list of node kind names")
         try:
             return cls(frozenset(kinds))
@@ -309,7 +309,8 @@ def scenario_activation_reference(value: object) -> PluginReference:
     ``PluginConfigError`` for any other value, also for a ``package.module:ClassName``. Raise it also when the rule
     refuses the config.
     """
-    if not isinstance(value, Mapping) or value.get("module") not in BUILT_IN_RULES:
+    module = value.get("module") if isinstance(value, Mapping) else None
+    if not isinstance(module, str) or module not in BUILT_IN_RULES:
         raise PluginConfigError(f"activation must be an object whose module is one of {', '.join(BUILT_IN_RULES)}")
     return activation_reference(value)
 
@@ -330,6 +331,28 @@ def activation_setting(reference: PluginReference | None) -> dict[str, object]:
     if plugin_class is EvaluatedActivation and config.get("min_scored_share") == 0:
         config.pop("min_scored_share")
     return {"module": module, "config": config}
+
+
+def built_in_setting(rule: ActivationRule) -> dict[str, object]:
+    """The ``activation`` setting (``scenario_activation_reference``) that gives a scenario the rule ``rule``.
+
+    It holds what the built rule does: ``review_kinds`` also names the parts that a harness recipe added to
+    ``always``. Raise ``PluginConfigError``, which names the class, for a rule that is none of ``BUILT_IN_RULES``,
+    because a scenario cannot store it.
+    """
+    config: dict[str, object] = {}
+    if type(rule) is AlwaysActivate:
+        if rule.review_kinds:
+            config["review_kinds"] = sorted(rule.review_kinds)
+    elif type(rule) is EvaluatedActivation:
+        config.update(min_mean_score=rule.min_mean_score, min_scored_share=rule.min_scored_share)
+    elif type(rule) is not NeverActivate:
+        decides = rule.evaluation if isinstance(rule, EvaluationActivation) else rule
+        raise PluginConfigError(
+            f"the activation rule {class_reference(type(decides))} is none of {', '.join(BUILT_IN_RULES)}, so a "
+            "scenario cannot store it"
+        )
+    return activation_setting(PluginReference(type(rule), config))
 
 
 def build_activation_rule(reference: PluginReference | None) -> ActivationRule:
@@ -365,6 +388,7 @@ __all__ = [
     "activation_reference",
     "activation_setting",
     "build_activation_rule",
+    "built_in_setting",
     "check_rule_can_activate",
     "scenario_activation_reference",
 ]

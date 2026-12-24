@@ -91,6 +91,10 @@ def test_the_agent_tools_render_with_every_part() -> None:
         ((step("user", "q"), step("agent", "a", metrics={"extra": {"finish_reason": "abort"}})), "ended abnormally"),
         ((step("agent", "a"),), "before its first trained agent step"),
         ((step("user", "q"), step("agent", "a", is_copied_context="yes")), "must be a boolean"),
+        (({**step("user", "q"), "message": [{"type": "image", "source": {}}]}, step("agent", "a")), "source.path"),
+        (({**step("user", "q"), "message": [{"type": "image", "source": "a"}]}, step("agent", "a")), "source.path"),
+        (({**step("user", "q"), "message": ["a.png"]}, step("agent", "a")), "content parts must be objects"),
+        (({**step("user", "q"), "message": [{"type": "text", "text": None}]}, step("agent", "a")), "string text"),
     ],
 )
 def test_a_trajectory_that_cannot_train_is_refused(steps, error) -> None:

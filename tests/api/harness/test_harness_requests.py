@@ -1,4 +1,4 @@
-"""Harness requests through ``POST /reef/train`` and its mode switch, and the ``requires`` a request carries
+"""Harness requests through ``POST /reef/train``, and the ``requires`` a request carries
 through the route, the commit, the manifest and the activation."""
 
 from __future__ import annotations
@@ -6,37 +6,32 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import json
+from contextlib import closing
 from pathlib import Path
 from threading import Event
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
-from tests.support.harness_jobs import COMPONENT, TreeArtifacts, changed_rules, harness_backend, harness_recipe
+from tests.support.harness_jobs import HarnessJobs, changed_rules, harness_backend, harness_jobs
+from tests.support.harness_recipes import harness_dispatcher as recipe_dispatcher
+from tests.support.harness_recipes import harness_recipe, mode_mount
 from tests.support.harness_service import (
     backend_step,
     catalog,
-    drive_trainer_job,
+    create_harness_scenario,
+    drive_job,
     harness_dispatcher,
-    mode_mount,
-    seed_root,
     train_request,
 )
-from tests.support.records import memory_records
-from tests.support.samples_service import make_samples
-from tests.support.trainers import recipe_trainer
 
 from reef.control.api.app import create_app
-from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.scenario.scenario import Scenario
-from reef.core.plugins import PluginReference
 from reef.core.requirements import merge_requires, required_by
 from reef.core.training_request import TrainingRequest
-from reef.evaluation.activation import NeverActivate
 from reef.harness.tree.tree import TreePatch
 from reef.protocol.training.job_data import JobData
 from reef.protocol.training.requirements import REQUIRE_KINDS, parse_requires
-from reef.train.harness_backend.job_values import ComponentArtifacts
 from reef.train.harness_backend.state import HarnessState
 from reef.train.harness_backend.workspace import Workspace
 
@@ -56,22 +51,17 @@ async def post_request(client: TestClient, body: object, scenario: str = "agents
     return await client.post("/reef/train", headers={"x-reef-scenario": scenario}, json=body)
 
 
-def manual_recipe(tmp_path: Path, method, **fields) -> tuple[HarnessEvolutionRecipe, LiveObjects]:
-    recipe, live = harness_recipe(tmp_path, method, **fields)
-    return dataclasses.replace(recipe, training_mode="manual"), live
-
-
-def growing_recipe(tmp_path: Path, method, **fields) -> tuple[HarnessEvolutionRecipe, LiveObjects]:
-    """A manual recipe whose scorer prefers the longer rules text, so every step that lengthens the rules publishes."""
+def growing_jobs(tmp_path: Path, method) -> tuple[HarnessJobs, LiveObjects]:
+    """Jobs whose scorer prefers the longer rules text, so every step that lengthens the rules publishes."""
 
     def longer(task: str, result) -> float:
         return float(len(result.trajectory[-1]["rules"]))
 
-    return manual_recipe(tmp_path, method, score=longer, **fields)
+    return harness_jobs(tmp_path, method, score=longer)
 
 
 def adding_rules(workspace: Workspace, services) -> TreePatch | None:
-    """A method whose every request step adds one more rule, which the growing recipe publishes."""
+    """A method whose every request step adds one more rule, which the growing jobs publish."""
     if workspace.request() is None:
         return None
     return TreePatch(changed_rules(workspace.tree().files["rules.md"] + f"rule {workspace.step}\n"))
@@ -99,7 +89,38 @@ async def committed(scenario: Scenario, count: int, seconds: float = 30.0) -> li
     raise AssertionError(f"{count} request step(s) did not commit in {seconds}s: {request_rows(scenario)}")
 
 
-def test_a_request_needs_a_request_mode_and_commits_through_the_train_route(tmp_path: Path) -> None:
+def test_a_request_commits_through_the_train_route(tmp_path: Path) -> None:
+    seen: list[tuple] = []
+
+    def method(workspace, services):
+        seen.append((workspace.traces(), workspace.request()))
+        return MARKER
+
+    jobs, live = harness_jobs(tmp_path, method)
+    dispatcher = harness_dispatcher(tmp_path, live)
+    scenario = create_harness_scenario(dispatcher, "agents")
+
+    async def run():
+        async with TestClient(TestServer(create_app(dispatcher))) as client:
+            response = await post_request(client, train_request("run tests first", jobs, artifact_id="rel-3"))
+            assert response.status == 200, await response.text()
+            (row,) = await committed(scenario, 1)
+            request = row["metrics"]["training_request"]
+            assert request["text"] == "run tests first" and request["artifact_id"] == "rel-3"
+            assert request["session"] == "3f1c2a9d0b7e"
+            # A request carries its requires list everywhere it goes, empty when the person named nothing.
+            assert request["requires"] == []
+            [(traces, asked)] = seen
+            assert traces == () and asked.id == request["id"] and asked.text == "run tests first"
+            assert row["metrics"]["selected"] is True
+
+    try:
+        asyncio.run(run())
+    finally:
+        dispatcher.close()
+
+
+def test_a_request_commits_whatever_mode_a_mounted_recipe_was_in(tmp_path: Path) -> None:
     seen: list[tuple] = []
 
     def method(workspace, services):
@@ -107,7 +128,7 @@ def test_a_request_needs_a_request_mode_and_commits_through_the_train_route(tmp_
         return MARKER
 
     # A large auto batch must not keep an explicit manual request waiting.
-    dispatcher = harness_dispatcher(tmp_path, *harness_recipe(tmp_path, method, job_samples=100))
+    dispatcher = recipe_dispatcher(tmp_path, *harness_recipe(tmp_path, method, job_samples=100))
     dispatcher.lifecycle.registry.get_or_create("agents")
 
     async def run():
@@ -216,16 +237,16 @@ def test_the_route_stores_requires_and_refuses_a_credential_or_directive_shaped_
         entered.set()
         release.wait(10)
 
-    dispatcher = harness_dispatcher(tmp_path, *manual_recipe(tmp_path, method))
+    jobs, live = harness_jobs(tmp_path, method)
+    dispatcher = harness_dispatcher(tmp_path, live)
 
     async def run() -> None:
-        scenario = dispatcher.lifecycle.registry.get_or_create("agents")
-        assert scenario is not None
+        scenario = create_harness_scenario(dispatcher, "agents")
         client = TestClient(TestServer(create_app(dispatcher)))
         await client.start_server()
         try:
             twilio = {"name": "twilio", "kind": "service", "extra": 1, "prompt": " Connect the Twilio account "}
-            response = await post_request(client, {**train_request(TEXT), "requires": [*REQUIRES, twilio]})
+            response = await post_request(client, {**train_request(TEXT, jobs), "requires": [*REQUIRES, twilio]})
             assert response.status == 200, await response.text()
             answer = await response.json()
             stored = scenario.training_requests.get(answer["agent_record_id"])
@@ -236,7 +257,7 @@ def test_the_route_stores_requires_and_refuses_a_credential_or_directive_shaped_
             ]
             assert await asyncio.to_thread(entered.wait, 5)
             # A request without the field is stored with an empty list, so every record has one shape.
-            plain = await (await post_request(client, train_request("plain"))).json()
+            plain = await (await post_request(client, train_request("plain", jobs))).json()
             assert scenario.training_requests.get(plain["agent_record_id"]).payload["requires"] == []
             # The two screens run over every name and check; the reason names the rule, never the literal.
             for item, rule in (
@@ -277,12 +298,12 @@ def test_the_route_stores_requires_and_refuses_a_credential_or_directive_shaped_
                     "instruction override",
                 ),
             ):
-                response = await post_request(client, {**train_request("with a bad item"), "requires": [item]})
+                response = await post_request(client, {**train_request("with a bad item", jobs), "requires": [item]})
                 reason = await response.text()
                 assert response.status == 400 and "a requires item" in reason and rule in reason, reason
                 assert "sk-" not in reason and "ghp_" not in reason and "<|" not in reason and "ignore" not in reason
             # A malformed list is a caller error naming the first bad item.
-            malformed = {**train_request(TEXT), "requires": [{"name": "x", "kind": "secret"}]}
+            malformed = {**train_request(TEXT, jobs), "requires": [{"name": "x", "kind": "secret"}]}
             response = await post_request(client, malformed)
             assert response.status == 400 and "kind must be one of" in await response.text()
             # Only the two accepted requests are stored; the first one's job submission consumed it.
@@ -327,9 +348,9 @@ def test_the_commit_carries_requires_and_merges_what_the_method_added_by_name(tm
         if patch is not None:
             answered(workspace, patch, requires=requires)
 
-    dispatcher = harness_dispatcher(tmp_path, *manual_recipe(tmp_path, method))
-    scenario = dispatcher.lifecycle.registry.get_or_create("agents")
-    assert scenario is not None
+    jobs, live = harness_jobs(tmp_path, method)
+    dispatcher = harness_dispatcher(tmp_path, live)
+    scenario = create_harness_scenario(dispatcher, "agents")
 
     async def run() -> None:
         client = TestClient(TestServer(create_app(dispatcher)))
@@ -338,7 +359,7 @@ def test_the_commit_carries_requires_and_merges_what_the_method_added_by_name(tm
             ids = []
             for step in range(4):
                 answer = await (
-                    await post_request(client, {**train_request(f"ask {step}"), "requires": REQUIRES})
+                    await post_request(client, {**train_request(f"ask {step}", jobs), "requires": REQUIRES})
                 ).json()
                 ids.append(answer["agent_record_id"])
                 # One at a time, so each step's answer lands on the request it means.
@@ -417,15 +438,15 @@ def test_requires_overflow_reason_reaches_request_page(tmp_path: Path) -> None:
             workspace, MARKER, requires=tuple({"name": f"ENV_{index}", "kind": "env"} for index in range(8))
         )
 
-    dispatcher = harness_dispatcher(tmp_path, *manual_recipe(tmp_path, method))
-    scenario = dispatcher.lifecycle.registry.get_or_create("agents")
-    assert scenario is not None
+    jobs, live = harness_jobs(tmp_path, method)
+    dispatcher = harness_dispatcher(tmp_path, live)
+    scenario = create_harness_scenario(dispatcher, "agents")
 
     async def run() -> None:
         client = TestClient(TestServer(create_app(dispatcher)))
         await client.start_server()
         try:
-            body = {**train_request("add a rule"), "requires": [{"name": "OWN", "kind": "env"}]}
+            body = {**train_request("add a rule", jobs), "requires": [{"name": "OWN", "kind": "env"}]}
             answer = await (await post_request(client, body)).json()
             await committed(scenario, 1)
             metrics = request_rows(scenario)[0]["metrics"]
@@ -462,36 +483,22 @@ def test_the_step_row_keeps_the_backends_training_request_and_fills_a_step_that_
 
     for index, (method, expected) in enumerate(((adding, merged), (keeping, REQUIRES))):
         (tmp_path / str(index)).mkdir()
-        recipe, live = manual_recipe(tmp_path / str(index), method)
-        records = memory_records("agents")
-        trainer = recipe_trainer(
-            recipe,
-            live,
-            "agents",
-            records,
-            artifacts=ComponentArtifacts(TreeArtifacts(recipe.seed), COMPONENT),
-            root=seed_root(recipe),
-        )
-        try:
-            trainer.queue_requests([TrainingRequest.from_json(payload, request_id="ask-1")])
-            make_samples(trainer)
-            result = drive_trainer_job(trainer)
-            assert result is not None
-            request = result.metrics["training_request"]
-            assert {key: request[key] for key in ("id", *payload)} == {"id": "ask-1", **payload, "requires": expected}
-        finally:
-            trainer.close()
-            for component in live.job_components():
-                component.close()
-            records.close()
+        jobs, live = harness_jobs(tmp_path / str(index), method)
+        with closing(harness_dispatcher(tmp_path / str(index), live, hold_local_cycles=True)) as dispatcher:
+            scenario = create_harness_scenario(dispatcher, "agents")
+            asked = {**payload, "parameters": jobs.parameters}
+            assert scenario.training_requests is not None
+            scenario.training_requests.file(TrainingRequest.from_json(asked, request_id="ask-1"))
+            request = drive_job(scenario).metrics["training_request"]
+            assert {key: request[key] for key in ("id", *asked)} == {"id": "ask-1", **asked, "requires": expected}
 
 
 def test_each_manifest_carries_its_chains_requires_also_past_the_cap_of_one_request(tmp_path: Path) -> None:
     """A request's items are per snapshot: a snapshot still needs what an earlier one named, so its manifest lists
     the union over its chain, while each snapshots row keeps its own step's list. The cap of eight is per request."""
-    dispatcher = harness_dispatcher(tmp_path, *growing_recipe(tmp_path, adding_rules))
-    scenario = dispatcher.lifecycle.registry.get_or_create("agents")
-    assert scenario is not None
+    jobs, live = growing_jobs(tmp_path, adding_rules)
+    dispatcher = harness_dispatcher(tmp_path, live)
+    scenario = create_harness_scenario(dispatcher, "agents")
     first = [REQUIRES[0], *({"name": f"FIRST_{index}", "kind": "env"} for index in range(3))]
     last = [REQUIRES[1], *({"name": f"LAST_{index}", "kind": "env"} for index in range(4))]
 
@@ -505,7 +512,7 @@ def test_each_manifest_carries_its_chains_requires_also_past_the_cap_of_one_requ
             base = seed["artifact_id"]
             ids = []
             for step, requires in enumerate((first, [], last), start=1):
-                response = await post_request(client, {**train_request(f"ask {step}"), "requires": requires})
+                response = await post_request(client, {**train_request(f"ask {step}", jobs), "requires": requires})
                 assert response.status == 200, await response.text()
                 rows = await committed(scenario, step)
                 assert rows[-1]["metrics"]["selected"] is True
@@ -545,11 +552,9 @@ def test_an_activated_artifact_needs_what_it_named(tmp_path: Path) -> None:
             return None
         return TreePatch({**changed_rules("marker rules, a longer text\n"), "config/primary.json": tuned})
 
-    dispatcher = harness_dispatcher(
-        tmp_path, *growing_recipe(tmp_path, method, activation=PluginReference(NeverActivate, {}))
-    )
-    scenario = dispatcher.lifecycle.registry.get_or_create("agents")
-    assert scenario is not None
+    jobs, live = growing_jobs(tmp_path, method)
+    dispatcher = harness_dispatcher(tmp_path, live)
+    scenario = create_harness_scenario(dispatcher, "agents", activation={"module": "never"})
 
     async def run() -> None:
         client = TestClient(TestServer(create_app(dispatcher)))
@@ -557,7 +562,7 @@ def test_an_activated_artifact_needs_what_it_named(tmp_path: Path) -> None:
         try:
             headers = {"x-reef-scenario": "agents"}
             base = (await (await client.get("/reef/harness", headers=headers)).json())["artifact_id"]
-            response = await post_request(client, {**train_request(TEXT), "requires": REQUIRES})
+            response = await post_request(client, {**train_request(TEXT, jobs), "requires": REQUIRES})
             assert response.status == 200, await response.text()
             await committed(scenario, 1)
             rows = (await (await client.get("/reef/harness/artifacts", headers=headers)).json())["artifacts"]

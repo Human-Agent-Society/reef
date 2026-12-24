@@ -27,7 +27,7 @@ import os
 import threading
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Mapping
-from contextlib import ExitStack, suppress
+from contextlib import ExitStack
 from dataclasses import replace
 from pathlib import Path
 
@@ -38,6 +38,7 @@ from reef.config.settings import ServiceSettings
 from reef.control.api.app import create_harness_app, own_dispatcher
 from reef.control.scenario.live_objects import ServedEndpoint, close_runtimes, deployment_checks, harness_adapter
 from reef.control.workers.serving import ServingWorker
+from reef.core.closing import CloseErrors, close_after_failure
 from reef.core.http.auth import RequestAuthorizer, evaluation_token_for
 from reef.core.http.web import service_application
 from reef.data.app import create_data_app
@@ -206,8 +207,7 @@ class InferenceApp(ServiceApp):
                 worker.start()
                 resources.callback(worker.stop)
         except BaseException:
-            with suppress(Exception):
-                resources.close()
+            close_after_failure(resources.close)
             raise
 
         async def inference_lifetime(app: web.Application) -> AsyncIterator[None]:
@@ -240,8 +240,7 @@ class DataServer(ServiceApp):
                 authorizer=authorizer,
             )
         except BaseException:
-            with suppress(Exception):
-                dispatcher.close()
+            close_after_failure(dispatcher.close)
             raise
 
 
@@ -268,8 +267,7 @@ class HarnessApp(ServiceApp):
                 authorizer=authorizer,
             )
         except BaseException:
-            with suppress(Exception):
-                dispatcher.close()
+            close_after_failure(dispatcher.close)
             raise
 
 
@@ -305,7 +303,7 @@ class TrainingApp(ServiceApp):
             # The harness training component reads the served endpoint, so it is built after ``live`` has it.
             live = harness_components(live, settings, environ, runs_training=True)
         except BaseException:
-            close_runtimes(live.job_components(), live.runtime_lifecycle)
+            close_runtimes(live.job_components(), live.runtime_lifecycle).log()
             raise
         components = live.job_components()
         coordination: Coordination | None = None
@@ -315,33 +313,18 @@ class TrainingApp(ServiceApp):
         check_workers: list[TrainingCheckWorker] = []
 
         def close_training() -> None:
-            errors: list[BaseException] = []
+            errors = CloseErrors()
             for check_worker in check_workers:
-                try:
-                    check_worker.stop()
-                except BaseException as exc:
-                    errors.append(exc)
-            unclosed_components = list(components[len(workers) :])
-            for worker in reversed(workers):
-                try:
-                    worker.stop()
-                except BaseException as exc:
-                    errors.append(exc)
-                    # A failed stop can precede component.close, for example when its thread never started.
-                    unclosed_components.append(worker.component)
-            try:
-                errors.extend(close_runtimes(unclosed_components, live.runtime_lifecycle))
-            except BaseException as exc:
-                errors.append(exc)
+                errors.attempt(check_worker.stop)
+            failed_workers = [worker for worker in reversed(workers) if not errors.attempt(worker.stop)]
+            # A failed stop can precede component.close, for example when its thread never started.
+            unclosed_components = [*components[len(workers) :], *(worker.component for worker in failed_workers)]
+            errors.extend(close_runtimes(unclosed_components, live.runtime_lifecycle))
             # The data store does not own the task file store, so the task files close after it.
             for store in (coordination, data_store, task_files):
                 if store is not None:
-                    try:
-                        store.close()
-                    except BaseException as exc:
-                        errors.append(exc)
-            if errors:
-                raise errors[0]
+                    errors.attempt(store.close)
+            errors.raise_first()
 
         try:
             if not components:
@@ -384,8 +367,7 @@ class TrainingApp(ServiceApp):
                 worker.start()
             app = service_application(settings.tokens, authorizer=authorizer)
         except BaseException:
-            with suppress(Exception):
-                close_training()
+            close_after_failure(close_training)
             raise
 
         async def training_lifetime(app: web.Application) -> AsyncIterator[None]:

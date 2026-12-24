@@ -9,7 +9,6 @@ from tests.support.trajectory_uploads import dispatcher_for
 from reef.control.api.app import assemble_evaluations
 from reef.control.operations.recipe_calls import RecipeCallRunner
 from reef.control.operations.trajectory_processor import TrajectoryProcessor
-from reef.control.recipe.base import Recipe
 from reef.control.recipe.interface.decisions import ProcessTrajectories
 from reef.control.recipe.interface.events import CallFinished
 from reef.control.trainers.recipe_calls import RecipeCall, RecipeCalls
@@ -39,7 +38,7 @@ class MemoryProcessor(TrajectoryProcessor):
 
 @pytest.fixture
 def runner(tmp_path: Path):
-    dispatcher = dispatcher_for(tmp_path, Recipe())
+    dispatcher = dispatcher_for(tmp_path)
     dispatcher.lifecycle.registry.get_or_create("s")
     try:
         yield RecipeCallRunner(dispatcher, RecipeCalls(), assemble_evaluations(dispatcher))

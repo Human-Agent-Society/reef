@@ -21,11 +21,11 @@ from tests.support.polling import async_wait_for_value
 from tests.support.task_service_stubs import task_for
 from tests.support.trajectory_uploads import (
     TOKEN,
-    UploadRecipe,
     atif,
     dispatcher_for,
     served,
     trajectory_lines,
+    upload_live,
     upload_trajectories,
 )
 
@@ -86,7 +86,7 @@ def test_an_import_from_a_uri_stores_tasks_and_trajectories_and_an_export_writes
     (trajectories / "t3.json").write_text(json.dumps(atif("t3")))
     exported = tmp_path / "out" / "export.tar.gz"
     exported.parent.mkdir()
-    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
 
     async def check(client: TestClient) -> None:
         started = []
@@ -156,7 +156,7 @@ def test_an_export_by_set_writes_only_the_owners_benchmark_or_trajectory_set_ite
     traj_export = tmp_path / "out" / "traj.tar.gz"
     empty_export = tmp_path / "out" / "empty.tar.gz"
     bench_export.parent.mkdir()
-    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
 
     async def check(client: TestClient) -> None:
         other = "/reef/namespaces/globex/data"
@@ -261,7 +261,7 @@ def test_a_trajectory_import_checks_every_line_then_stores_and_reports_one_batch
     (sources["empty"] / "a.jsonl").write_bytes(trajectory_lines("y1"))
     (sources["empty"] / "b.jsonl.gz").write_bytes(b"")
     (sources["conflict"] / "a.jsonl").write_bytes(trajectory_lines("x1", "x2", "x3"))
-    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
 
     async def check(client: TestClient) -> None:
         other_x3 = json.dumps({**atif("x3"), "agent": {"name": "other"}}) + "\n"
@@ -307,7 +307,7 @@ def test_a_retried_trajectory_import_stores_and_reports_nothing_twice(
     source = tmp_path / "source"
     source.mkdir()
     (source / "a.jsonl").write_bytes(trajectory_lines("t1", "t2", "t3", "t4", "t5"))
-    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
     job = DataImport(dispatcher.data, ArtifactSources.from_setting(()))
     payload = {"owner": "acme", "uri": source.as_uri(), "metadata": {"kind": "trajectory"}}
     try:
@@ -349,12 +349,12 @@ def test_an_item_archive_downloads_with_the_token_or_with_a_signed_url_alone(
         now += 61
         assert (await client.get(signed["url"])).status == 401
 
-    served(dispatcher_for(tmp_path, UploadRecipe()), check)
+    served(dispatcher_for(tmp_path, live=upload_live()), check)
 
 
 def test_an_artifacts_files_list_and_download_and_the_jobs_of_a_scenario_read_from_the_queue(tmp_path: Path) -> None:
     # The root snapshot that each scenario starts with holds one file.
-    dispatcher = dispatcher_for(tmp_path, UploadRecipe(start=DefaultStart(files={"model.txt": "w0"})))
+    dispatcher = dispatcher_for(tmp_path, live=upload_live(start=DefaultStart(files={"model.txt": "w0"})))
     dispatcher.coordination.work_queue.append(queued_job("job-1", "s"))
 
     async def check(client: TestClient) -> None:
@@ -397,7 +397,7 @@ def test_an_artifacts_files_list_and_download_and_the_jobs_of_a_scenario_read_fr
 
 def test_a_base_root_lists_and_downloads_its_base_file(tmp_path: Path) -> None:
     base = BaseRoot({"model": "/models/qwen", "lora_rank": "8"})
-    dispatcher = dispatcher_for(tmp_path, UploadRecipe(start=DefaultStart(files={BASE_FILE: base.to_text()})))
+    dispatcher = dispatcher_for(tmp_path, live=upload_live(start=DefaultStart(files={BASE_FILE: base.to_text()})))
 
     async def check(client: TestClient) -> None:
         assert (await client.post("/reef/scenarios", headers=AUTH, json={"name": "s"})).status == 201
@@ -433,7 +433,9 @@ def test_an_artifacts_file_list_gives_the_repositorys_urls_without_materializing
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     factory = SigningBackend.factory(directory=tmp_path / "repository")
-    dispatcher = dispatcher_for(tmp_path, UploadRecipe(start=DefaultStart(files={"model.txt": "w0"})), factory)
+    dispatcher = dispatcher_for(
+        tmp_path, live=upload_live(start=DefaultStart(files={"model.txt": "w0"})), factory=factory
+    )
 
     def materialized(*args: object) -> None:
         raise AssertionError("the file list materialized the artifact")
@@ -466,7 +468,9 @@ def test_non_admin_custom_caller_gets_artifact_file_metadata_without_backend_url
             raise RequestStatusError("login required", code="unauthenticated", status=401)
 
     factory = SigningBackend.factory(directory=tmp_path / "repository")
-    dispatcher = dispatcher_for(tmp_path, UploadRecipe(start=DefaultStart(files={"model.txt": "w0"})), factory)
+    dispatcher = dispatcher_for(
+        tmp_path, live=upload_live(start=DefaultStart(files={"model.txt": "w0"})), factory=factory
+    )
 
     async def run() -> None:
         app = create_app(dispatcher, tokens=TOKEN, authorizer=RoleAuthorizer())
@@ -526,7 +530,7 @@ def test_non_admin_custom_caller_gets_artifact_file_metadata_without_backend_url
 
 
 def test_a_client_cancels_a_training_job_of_its_scenario_and_an_ended_job_stays_as_it_is(tmp_path: Path) -> None:
-    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
     dispatcher.coordination.work_queue.append(queued_job("job-1", "s"))
     dispatcher.coordination.work_queue.append(queued_job("job-t", "t"))
 
@@ -554,7 +558,7 @@ def test_a_client_cancels_a_training_job_of_its_scenario_and_an_ended_job_stays_
 
 
 def test_a_client_reads_a_single_training_job_of_its_scenario(tmp_path: Path) -> None:
-    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
     dispatcher.coordination.work_queue.append(queued_job("job-1", "s"))
     dispatcher.coordination.work_queue.append(queued_job("job-t", "t"))
 

@@ -16,8 +16,17 @@ from urllib.parse import quote
 
 import httpx
 
-from reef.core.http.data import CLAIM_FIELDS, log_line, parse_log_line, task_incarnation, utc_time, work_item
+from reef.core.http.data import (
+    CLAIM_FIELDS,
+    log_line,
+    object_value,
+    parse_log_line,
+    task_incarnation,
+    utc_time,
+    work_item,
+)
 from reef.core.http.resources import RESOURCES, Resource, data_path
+from reef.core.messages import read_int, read_optional_number
 from reef.core.work.queue import NewWork, WorkItem, WorkLogLine
 from reef.core.work.training import JOBS_QUEUE
 from reef.data.http_client import DataClient, RemoteQueueSizeError
@@ -25,11 +34,13 @@ from reef.data.wire import RevisionConflictError, check_path_identifier
 from reef.protocol.base import JsonValue, require_integer
 from reef.storage.coordination.work_queue import (
     FairGroup,
+    WorkBacklog,
     WorkLeaseLostError,
     WorkLogs,
     WorkMaintenance,
     WorkQueue,
     check_id_prefix,
+    check_kinds,
     check_log_page,
     check_page,
     check_prefix_state_counts,
@@ -335,6 +346,21 @@ class RemoteWorkQueue(WorkQueue):
             counts[state] = count
         return counts
 
+    def backlog(self, queue: str, *, kinds: Sequence[str] | None = None, now: float | None = None) -> WorkBacklog:
+        check_kinds(kinds)
+        resource = self.resource(queue)
+        body: dict[str, JsonValue] = {}
+        if kinds is not None:
+            body["operations"] = [resource.operation(kind) for kind in kinds]
+        value = self.http.request_json("POST", self.collection_path(queue, "backlog"), body)
+        fields = object_value(value, "backlog response")
+        return WorkBacklog(
+            ready=read_int(fields, "ready"),
+            waiting=read_int(fields, "waiting"),
+            held=read_int(fields, "held"),
+            oldest_ready_age_seconds=read_optional_number(fields, "oldest_ready_age_seconds"),
+        )
+
     def held_claim(
         self,
         queue: str,
@@ -417,6 +443,7 @@ class RemoteWorkQueue(WorkQueue):
         now: float | None = None,
         run_scope: str | None = None,
         fair_group: FairGroup | None = None,
+        item_ids: Collection[str] | None = None,
     ) -> WorkItem | None:
         resource = self.resource(queue)
         body: dict[str, object] = {
@@ -429,6 +456,8 @@ class RemoteWorkQueue(WorkQueue):
         }
         if fair_group is not None:
             body["fair_group"] = fair_group
+        if item_ids is not None:
+            body[resource.ids_field] = sorted(item_ids)
         value = self.http.request_json("POST", self.collection_path(queue, "claims"), body)
         items = self.response_items(value, "assignments")
         return items[0] if items else None

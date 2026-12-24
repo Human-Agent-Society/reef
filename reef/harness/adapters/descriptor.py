@@ -18,7 +18,8 @@ declares four things and, optionally, the checks of the agent's config files:
   model endpoint (``model_binding``).
 - ``run``: ``task``, the headless invocation (``{task}`` substituted
   per run), the variables beside the relocation ones, and optionally
-  ``container_env``, the variables that a run in a task's container adds,
+  ``container_argv``, the invocation in a task's container in place of
+  ``argv``, ``container_env``, the variables that a run there adds,
   ``stdin``, true when the agent reads the task from stdin once its
   ``{task}`` arguments are left out (``task_on_stdin``), ``skills``, the directory under the root where the agent reads the skills
   that a Harbor task gives it, and ``mcp``, how the agent reads the MCP
@@ -410,6 +411,9 @@ class AdapterDescriptor:
     #: The arguments of a headless run that continues the agent's last session in the same run root, with the same
     #: slots as ``argv``; empty when the agent cannot continue a session.
     resume_argv: tuple[str, ...] = ()
+    #: The arguments of a headless run in a Harbor task's container, with the same slots as ``argv``; empty when the
+    #: run there takes ``argv``. For an agent that sets its own sandbox by an argument (see ``container_env``).
+    container_argv: tuple[str, ...] = ()
     #: The directory under the run root where the agent reads the skills that a Harbor task gives it
     #: (``environment.skills_dir``), each as ``<name>/SKILL.md``; ``None`` when the agent reads no such directory.
     task_skills_path: str | None = None
@@ -442,6 +446,18 @@ class AdapterDescriptor:
     layer: AdapterLayer | None = None
     #: Commands the agent needs on its PATH in a Harbor trial, regardless of how the agent installs.
     deps: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        # The instruction goes on stdin or in the arguments, never in both.
+        if self.task_on_stdin and self.takes_task_directory:
+            raise DescriptorError(f"adapter {self.name!r} run task 'stdin' needs an instruction, not a task directory")
+        commands = {"argv": self.argv, "resume_argv": self.resume_argv, "container_argv": self.container_argv}
+        for name, arguments in commands.items():
+            if self.task_on_stdin and any("{task}" in token and token != "{task}" for token in arguments):
+                raise DescriptorError(
+                    f"adapter {self.name!r} run task 'stdin' needs an instruction in {name} tokens that are "
+                    "'{task}' alone"
+                )
 
     def tree_facts(self) -> dict[str, Any]:
         """What code that edits a tree of the adapter needs to know, as JSON: ``adapter``, the adapter's name;

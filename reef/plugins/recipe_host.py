@@ -33,10 +33,8 @@ from reef.control.recipe.interface.algorithm import (
     SampleSummary,
 )
 from reef.control.recipe.interface.decisions import (
-    Activate,
     CallModel,
     GenerateTasks,
-    KeepInactive,
     LogMetrics,
     MakeNamedSample,
     MakeSamples,
@@ -66,6 +64,7 @@ from reef.control.recipe.sources import (
     source_digest,
 )
 from reef.control.recipe.stages import NamedStage, PipelineSettings, PipelineSpec
+from reef.core.activation import Activate, KeepInactive
 from reef.core.config import Settings
 from reef.core.plugins import Plugin, PluginConfigError, PluginReference, PluginSettings
 from reef.core.trajectory.index import RecordLink

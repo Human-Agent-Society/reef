@@ -7,7 +7,6 @@ import asyncio
 import pytest
 from aiohttp import web
 from tests.support.coordination import memory_coordination
-from tests.support.fixed_recipe import FixedRecipe
 from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent
 
 from reef.artifact.git_lfs import GitLFSArtifactBackend
@@ -16,7 +15,6 @@ from reef.config.parsing import service_config_from_mapping
 from reef.config.settings import ServiceSettings
 from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
-from reef.control.recipe.base import Recipe
 from reef.control.scenario.live_objects import LiveObjects
 from reef.deploy.server import startup as assembly
 from reef.deploy.server.startup_recipes import deployment_objects
@@ -50,7 +48,7 @@ def owned_pair(events: list[str]) -> tuple[OwnedComponent, OwnedRuntime]:
     return OwnedComponent(events), OwnedRuntime(events)
 
 
-def dispatcher_for(recipe: Recipe, live: LiveObjects, tmp_path) -> Dispatcher:
+def dispatcher_for(live: LiveObjects, tmp_path) -> Dispatcher:
     """Exercise dispatcher ownership without the inference worker's separate runtime lifecycle."""
     initial = tmp_path / "initial"
     initial.mkdir()
@@ -60,18 +58,13 @@ def dispatcher_for(recipe: Recipe, live: LiveObjects, tmp_path) -> Dispatcher:
         scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
         coordination=memory_coordination(),
         components=frozenset({"control", "training"}),
-        recipes=FixedRecipe(recipe),
     ).start()
 
 
 def test_dispatcher_closes_the_component_and_runtime_after_all_scenarios_but_not_on_reload(tmp_path):
     events: list[str] = []
     component, runtime = owned_pair(events)
-    dispatcher = dispatcher_for(
-        Recipe(),
-        LiveObjects(runtime=runtime, training=component),
-        tmp_path,
-    )
+    dispatcher = dispatcher_for(LiveObjects(runtime=runtime, training=component), tmp_path)
     dispatcher.lifecycle.registry.get_or_create("math")
     dispatcher.lifecycle.registry.get_or_create("code")
     dispatcher.lifecycle.registry.reload("math")
@@ -99,11 +92,7 @@ def test_dispatcher_closes_the_component_and_runtime_after_all_scenarios_but_not
 def test_dispatcher_releases_the_runtime_when_scenario_teardown_fails(tmp_path):
     events: list[str] = []
     component, runtime = owned_pair(events)
-    dispatcher = dispatcher_for(
-        Recipe(),
-        LiveObjects(runtime=runtime, training=component),
-        tmp_path,
-    )
+    dispatcher = dispatcher_for(LiveObjects(runtime=runtime, training=component), tmp_path)
     scenario = dispatcher.lifecycle.registry.get_or_create("math")
     original_close = scenario.close
 

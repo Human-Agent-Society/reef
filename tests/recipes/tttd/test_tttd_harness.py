@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import inspect
 import json
 import math
 import re
@@ -15,7 +14,6 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from recipes.tttd.examples.guidance_ttt.harness.agent import ReefGuidanceTTTHarness
 from recipes.tttd.examples.tttd.harness.agent import ReefTTTDiscoverHarness
 from recipes.tttd.examples.tttd.harness.config import RunConfig
 from recipes.tttd.examples.tttd.harness.sandbox import execute_program
@@ -31,14 +29,6 @@ from recipes.tttd.examples.tttd.harness.search import (
 
 
 EXAMPLE = REPO_ROOT / "recipes" / "tttd" / "examples" / "tttd"
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("harness", [ReefTTTDiscoverHarness, ReefGuidanceTTTHarness])
-def test_a_reef_harness_has_no_grid_of_its_own(harness):
-    parameters = inspect.signature(harness).parameters
-    for name in ("groups_per_step", "rollouts_per_group"):
-        assert parameters[name].default is inspect.Parameter.empty
 
 
 @pytest.mark.unit

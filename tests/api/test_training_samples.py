@@ -8,6 +8,7 @@ from dataclasses import replace
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
+from tests.support.runtime_stubs import RecordedJob
 from tests.support.samples_service import without_samples_worker
 from tests.support.trajectory_uploads import (
     DATA,
@@ -17,6 +18,7 @@ from tests.support.trajectory_uploads import (
     UploadRecipe,
     dispatcher_for,
     served,
+    upload_live,
     upload_trajectories,
 )
 
@@ -72,8 +74,8 @@ def train_body(record_id: str, *samples: str) -> dict:
 
 
 def test_a_client_lists_the_samples_and_a_request_trains_the_ones_that_it_names(tmp_path):
-    recipe = UploadRecipe()
-    dispatcher = dispatcher_for(tmp_path, recipe)
+    recorded: list[RecordedJob] = []
+    dispatcher = dispatcher_for(tmp_path, live=upload_live(recorded))
     train = {"x-reef-scenario": "s", **AUTH}
 
     async def check(client: TestClient) -> None:
@@ -86,11 +88,8 @@ def test_a_client_lists_the_samples_and_a_request_trains_the_ones_that_it_names(
         ]
         assert listing["next"] is None
         next_job = await (await client.get("/reef/scenarios/s/next-job", headers=AUTH)).json()
-        assert (next_job["training_mode"], ids(next_job)) == ("auto", ["t1"])
+        assert (next_job["training_mode"], ids(next_job)) == ("manual", [])
 
-        # The pipeline's own switch, as a mount of the recipe in manual gives the new instance.
-        with dispatcher.lifecycle.registry.lock_for("s"):
-            dispatcher.lifecycle.registry.get("s").trainer.set_training_mode("manual")
         await upload_trajectories(client, HEADERS, "t2", "t3")
         for body in (
             train_body("r0", "t1"),
@@ -113,9 +112,9 @@ def test_a_client_lists_the_samples_and_a_request_trains_the_ones_that_it_names(
         trained = await client.post("/reef/train", headers=train, json={**train_body("r1"), "sets": [{"name": "one"}]})
         assert trained.status == 200, await trained.text()
         async with asyncio.timeout(20):
-            while not recipe.batches:
+            while not recorded:
                 await asyncio.sleep(0.01)
-        assert [sample.trajectory["session_id"] for sample in recipe.batches[0].samples] == ["t1", "t3"]
+        assert [sample.trajectory["session_id"] for sample in recorded[0].samples] == ["t1", "t3"]
         async with asyncio.timeout(20):
             while True:
                 listing = await (await client.get("/reef/scenarios/s/samples", headers=AUTH)).json()
@@ -128,16 +127,16 @@ def test_a_client_lists_the_samples_and_a_request_trains_the_ones_that_it_names(
         again = await client.post("/reef/train", headers=train, json={**train_body("r2"), "sets": [{"name": "again"}]})
         assert again.status == 200, await again.text()
         async with asyncio.timeout(20):
-            while len(recipe.batches) < 2:
+            while len(recorded) < 2:
                 await asyncio.sleep(0.01)
-        assert [sample.trajectory["session_id"] for sample in recipe.batches[1].samples] == ["t1"]
+        assert [sample.trajectory["session_id"] for sample in recorded[1].samples] == ["t1"]
 
     served(dispatcher, check)
 
 
 def test_a_request_trains_the_trajectories_of_the_sets_that_it_names(tmp_path):
-    recipe = UploadRecipe(training_mode="manual")
-    dispatcher = dispatcher_for(tmp_path, recipe)
+    recorded: list[RecordedJob] = []
+    dispatcher = dispatcher_for(tmp_path, live=upload_live(recorded))
     train = {"x-reef-scenario": "s", **AUTH}
 
     async def check(client: TestClient) -> None:
@@ -167,9 +166,9 @@ def test_a_request_trains_the_trajectories_of_the_sets_that_it_names(tmp_path):
         other = {**body, "sets": [{"name": "day-2"}]}
         assert (await client.post("/reef/train", headers=train, json=other)).status == 409
         async with asyncio.timeout(20):
-            while not recipe.batches:
+            while not recorded:
                 await asyncio.sleep(0.01)
-        assert [sample.trajectory["session_id"] for sample in recipe.batches[0].samples] == ["t1", "t3", "t4"]
+        assert [sample.trajectory["session_id"] for sample in recorded[0].samples] == ["t1", "t3", "t4"]
 
         # The request listing shows each request with its state; a cancelled one keeps its error.
         waiting = await client.post(
@@ -199,8 +198,8 @@ def test_a_repeated_set_trains_several_times_in_one_job(tmp_path, monkeypatch, b
     monkeypatch.setattr(Jobs, "builds_job_data_in_batches", batches)
     # One entry for each batch, so the copies of the set span several batches.
     monkeypatch.setattr(pipeline_job_data, "REQUEST_BATCH_SAMPLES", 1)
-    recipe = UploadRecipe(training_mode="manual")
-    dispatcher = dispatcher_for(tmp_path, recipe)
+    recorded: list[RecordedJob] = []
+    dispatcher = dispatcher_for(tmp_path, live=upload_live(recorded))
     train = {"x-reef-scenario": "s", **AUTH}
 
     async def check(client: TestClient) -> None:
@@ -213,17 +212,17 @@ def test_a_repeated_set_trains_several_times_in_one_job(tmp_path, monkeypatch, b
         trained = await client.post("/reef/train", headers=train, json=body)
         assert trained.status == 200, await trained.text()
         async with asyncio.timeout(20):
-            while not recipe.batches:
+            while not recorded:
                 await asyncio.sleep(0.01)
-        names = [sample.trajectory["session_id"] for sample in recipe.batches[0].samples]
+        names = [sample.trajectory["session_id"] for sample in recorded[0].samples]
         assert names == ["t1", "t2", "t3", "t1", "t2", "t1", "t2"]
         # A fraction above 1 trains a share of the set one time more.
         half = {**train_body("r2"), "sets": [{"name": "short", "repeat": 1.5}]}
         assert (await client.post("/reef/train", headers=train, json=half)).status == 200
         async with asyncio.timeout(20):
-            while len(recipe.batches) < 2:
+            while len(recorded) < 2:
                 await asyncio.sleep(0.01)
-        names = [sample.trajectory["session_id"] for sample in recipe.batches[1].samples]
+        names = [sample.trajectory["session_id"] for sample in recorded[1].samples]
         assert names[:2] == ["t1", "t2"]
         assert len(names) == 3
         async with asyncio.timeout(20):
@@ -267,7 +266,7 @@ def test_the_copies_of_a_repeated_set_count_toward_the_limit_of_a_job(tmp_path):
 
 
 def test_a_listing_pages_through_the_store(tmp_path):
-    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
 
     async def check(client: TestClient) -> None:
         await client.post("/reef/scenarios", headers=HEADERS, json={"name": "s"})
@@ -283,7 +282,7 @@ def test_a_listing_pages_through_the_store(tmp_path):
 
 
 def test_sample_processing_reads_retained_tasks_and_rejects_cross_scenario_details(dispatcher_stack, tmp_path):
-    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, UploadRecipe()))
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=upload_live()))
 
     async def run():
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
@@ -334,7 +333,7 @@ def test_sample_processing_reads_retained_tasks_and_rejects_cross_scenario_detai
 
 
 def test_sample_processing_folds_tasks_that_changed_nothing_and_shows_triggers_and_progress(tmp_path):
-    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
     queue = dispatcher.coordination.work_queue
 
     def task(name: str, changed: bool | None) -> None:
@@ -387,7 +386,7 @@ def test_sample_processing_folds_tasks_that_changed_nothing_and_shows_triggers_a
 def test_sample_processing_reads_the_log_of_each_attempt_of_a_task(tmp_path):
     from reef.core.work.queue import WorkLogLine
 
-    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
     queue = dispatcher.coordination.work_queue
 
     async def check(client: TestClient) -> None:

@@ -31,8 +31,9 @@ from threading import Event
 
 import pytest
 from tests.support.fixed_recipe import FixedRecipe
-from tests.support.harness_jobs import changed_rules, harness_recipe
-from tests.support.harness_service import report_records
+from tests.support.harness_jobs import changed_rules, harness_jobs
+from tests.support.harness_recipes import harness_recipe
+from tests.support.harness_service import create_harness_scenario, train_request
 from tests.support.policy_recipe import TestPolicyRecipe
 from tests.support.polling import became_true, wait_until
 from tests.support.records import report, token_inference
@@ -469,8 +470,8 @@ def test_a_deleted_scenario_leaves_nothing_in_any_service_after_the_sweep(tmp_pa
     own disk."""
     for service in ("control", "training"):
         (tmp_path / service).mkdir()
-    recipe, control_live = harness_recipe(tmp_path / "control", changing_rules)
-    _, training_live = harness_recipe(tmp_path / "training", changing_rules)
+    jobs, control_live = harness_jobs(tmp_path / "control", changing_rules)
+    _, training_live = harness_jobs(tmp_path / "training", changing_rules)
     component = training_live.harness_component
     assert component is not None
     control_state, training_state = (tmp_path / service / "harness" for service in ("control", "training"))
@@ -478,7 +479,7 @@ def test_a_deleted_scenario_leaves_nothing_in_any_service_after_the_sweep(tmp_pa
     services: dict[str, Dispatcher] = {}
     with split(
         tmp_path,
-        recipe,
+        Recipe(),
         control_live,
         (component,),
         data_apart=True,
@@ -487,9 +488,8 @@ def test_a_deleted_scenario_leaves_nothing_in_any_service_after_the_sweep(tmp_pa
         samples_apart=True,
         services=services,
     ) as control:
-        scenario = control.lifecycle.registry.get_or_create("demo")
-        for record in report_records("demo", "1"):
-            control.records.accept_record(record)
+        scenario = create_harness_scenario(control, "demo")
+        control.records.accept_request("demo", train_request("add a rule", jobs))
         wait_until(
             lambda: scenario.trainer.state["finished_jobs"] == 1,
             timeout_seconds=WAIT_SECONDS,

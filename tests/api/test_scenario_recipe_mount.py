@@ -16,7 +16,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 from tests.support.activation_rule_plugin import AcceptsOnlyRule
 from tests.support.artifact_evaluations import ArtifactRuntime
-from tests.support.harness_jobs import evolution_config
+from tests.support.harness_recipes import evolution_config
 from tests.support.polling import async_wait_until
 from tests.support.recipe_files import SFT_MOUNT, WEIGHT_TRAINING_RECIPE
 from tests.support.recipe_sources import tar_gz
@@ -32,6 +32,8 @@ from reef.core.http.auth import evaluation_token_for
 from reef.core.values import deep_merge
 from reef.deploy.orchestrator import resolve_deployment_config
 from reef.deploy.server import startup as assembly
+from reef.evaluation.activation import AlwaysActivate
+from reef.harness.adapters import get_adapter
 from reef.train.jobs.sft import SFTJobData
 from reef.train.tinker_backend.objectives import TinkerAlgorithm
 
@@ -151,7 +153,8 @@ def test_a_scenario_mounts_replaces_and_unmounts_its_recipe(tmp_path: Path) -> N
             # The scenario runs the record-only recipe again.
             assert settings["recipe"] is None
             assert settings["job_parameters"] == {"trajectory": {}, "task": {}}
-            assert settings["effective_activation"] == {"module": "always", "config": {}}
+            # It keeps the rule of the recipe as its own.
+            assert settings["activation"] == settings["effective_activation"] == {"module": "never", "config": {}}
 
             # Only the service token mounts a recipe: an evaluation token does not open the route.
             evaluation = {"Authorization": f"Bearer {evaluation_token_for((TOKEN,))}"}
@@ -312,6 +315,25 @@ def test_a_harness_deployment_mounts_a_harness_recipe_of_its_own(
             assert refused.status == 400, await refused.text()
 
     asyncio.run(run())
+
+
+@pytest.mark.unit
+def test_a_scenario_without_its_harness_recipe_still_holds_the_parts_that_the_recipe_held(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A harness recipe adds the reviewed parts of its adapter to ``always``: the stored rule names them."""
+    reviewed = [name for name, part in get_adapter("native").layout.parts.items() if part.review]
+    settings = replace(
+        harness_deployment(tmp_path, monkeypatch),
+        harness_settings={"adapter": "native", "state_dir": str(tmp_path / "state")},
+    )
+    with closing(assembly.build_dispatcher(settings, environ={})) as dispatcher:
+        recipe = {"implementation": HARNESS, "config": evolution_config()}
+        held = dispatcher.lifecycle.create_scenario("agents", recipe=recipe)[0].activation_rule
+        assert isinstance(held, AlwaysActivate) and reviewed and held.review_kinds == frozenset(reviewed)
+        dispatcher.settings.set_recipe("agents", None)
+        kept = dispatcher.lifecycle.registry.require("agents").activation_rule
+        assert isinstance(kept, AlwaysActivate) and kept.review_kinds == held.review_kinds
 
 
 @pytest.mark.unit

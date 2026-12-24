@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from typing import Any, ClassVar
 
 from reef.control.recipe.interface.plan import JobPlan
+from reef.core.activation import Activate, KeepInactive
 from reef.core.work.samples import SetToMake
 from reef.protocol.base import JsonValue
 from reef.protocol.samples import Sample, sample_from_dict, sample_to_dict
@@ -180,34 +181,6 @@ class StartJob(RecipeDecision):
 
     def fields_json(self) -> dict[str, Any]:
         return {"plan": self.plan.to_json(), "parameters": dict(self.parameters), "request_id": self.request_id}
-
-
-@dataclass(frozen=True)
-class Activate(RecipeDecision):
-    """The artifact ``artifact_id`` serves."""
-
-    kind: ClassVar[str] = "activate"
-    artifact_id: str
-
-    def __post_init__(self) -> None:
-        check_name(self.artifact_id, "artifact_id")
-
-    def fields_json(self) -> dict[str, Any]:
-        return {"artifact_id": self.artifact_id}
-
-
-@dataclass(frozen=True)
-class KeepInactive(RecipeDecision):
-    """The artifact ``artifact_id`` does not serve."""
-
-    kind: ClassVar[str] = "keep_inactive"
-    artifact_id: str
-
-    def __post_init__(self) -> None:
-        check_name(self.artifact_id, "artifact_id")
-
-    def fields_json(self) -> dict[str, Any]:
-        return {"artifact_id": self.artifact_id}
 
 
 @dataclass(frozen=True)
@@ -502,8 +475,13 @@ class LogMetrics(RecipeDecision):
         return {"namespace": self.namespace, "values": dict(self.values)}
 
 
-def decision_from_json(value: Mapping[str, Any]) -> RecipeDecision:
-    """The decision that ``RecipeDecision.to_json`` wrote as ``value``.
+#: What a recipe answers an event with: a decision of this module, or an answer to an event of an artifact
+#: (``reef.core.activation``).
+type RecipeAnswer = RecipeDecision | Activate | KeepInactive
+
+
+def decision_from_json(value: Mapping[str, Any]) -> RecipeAnswer:
+    """The decision that ``to_json`` of a ``RecipeAnswer`` wrote as ``value``.
 
     Raise ``ValueError`` for an unknown ``kind``, and ``KeyError``, ``TypeError`` or ``ValueError`` for malformed fields.
     """
