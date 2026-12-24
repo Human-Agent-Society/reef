@@ -131,6 +131,7 @@ def test_a_later_answer_clears_a_rate_limit_that_reached_the_agent(tmp_path, mon
     else:
         assert (item.state, item.attempt_count, item.result) == ("failed", 1, None)
         assert RATE_LIMITED_ERROR.fullmatch(item.error) is not None
+        assert item.metadata[FAILURE_CAUSE_METADATA] == {"attempt": 1, "cause": "provider_throttled"}
 
 
 @pytest.mark.unit

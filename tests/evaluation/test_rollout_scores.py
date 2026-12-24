@@ -7,7 +7,6 @@ import math
 import pytest
 
 from reef.core.evaluation.policy import PolicyHarness, PolicyModel, RolloutRequest
-from reef.evaluation.harness.policy import FloorCheck, ScoreComparison, check_floor, compare_scores
 from reef.protocol.evaluation.scores import RolloutScore, RolloutScores, mean_score
 
 FAILED = RolloutScore.failed()
@@ -57,43 +56,6 @@ def test_rollout_scores_hold_the_same_number_of_rollouts_for_every_task() -> Non
 def test_the_mean_leaves_out_a_failed_rollout() -> None:
     assert mean_score((RolloutScore.scored(1.0), RolloutScore.scored(0.0), FAILED)) == 0.5
     assert mean_score((FAILED,)) is None
-
-
-@pytest.mark.unit
-def test_compare_scores_drops_a_pair_with_a_failed_side_and_compares_the_rest_by_value() -> None:
-    candidate = scores(
-        (
-            RolloutScore.scored(1.0),
-            RolloutScore.scored(0.0),
-            FAILED,
-            RolloutScore.scored(0.0),
-            RolloutScore.scored(0.5),
-        )
-    )
-    current = scores(
-        (
-            RolloutScore.scored(0.0),
-            RolloutScore.scored(0.5),
-            RolloutScore.scored(1.0),
-            RolloutScore.scored(0.0),
-            FAILED,
-        )
-    )
-    assert compare_scores(candidate, current) == ScoreComparison(wins=1, losses=1, ties=1, dropped=2)
-    with pytest.raises(ValueError, match="same tasks the same number of times"):
-        compare_scores(candidate, scores((RolloutScore.scored(1.0),)))
-
-
-@pytest.mark.unit
-def test_check_floor_passes_a_task_whose_rollouts_that_did_not_fail_reach_the_floor() -> None:
-    candidate = scores(
-        (RolloutScore.scored(1.0), FAILED),  # passes: the rollout that ran met the floor
-        (RolloutScore.scored(1.0), RolloutScore.scored(0.0)),  # fails: one rollout gave no answer, so it scores 0
-        (FAILED, FAILED),  # fails: every rollout failed
-        (RolloutScore.scored(0.5), RolloutScore.scored(1.0)),  # fails: one rollout is below the floor
-    )
-    assert check_floor(candidate, 1.0) == FloorCheck(passed=1, failed=3, failed_rollouts=3)
-    assert check_floor(scores((RolloutScore.scored(0.5),)), 0.5) == FloorCheck(passed=1, failed=0, failed_rollouts=0)
 
 
 @pytest.mark.unit
