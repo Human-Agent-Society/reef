@@ -333,7 +333,8 @@ class RemoteInferenceWeights:
                 backend = group.running_backend()
                 pins = group.pins
                 if pins.enabled:
-                    if pins.uncertain or pins.accepting or pins.active:
+                    # A new adapter name changes nothing that an admitted request uses, so its load needs no pause.
+                    if pins.uncertain or (adapter_name is None and (pins.accepting or pins.active)):
                         raise web.HTTPConflict(
                             text="pause and drain before loading weights; recover uncertain engines"
                         )
@@ -363,9 +364,13 @@ class RemoteInferenceWeights:
                         else:
                             pins.adapters.add(adapter_name)
                     loaded = True
-                except BaseException:
+                except BaseException as exc:
                     if pins.enabled:
                         pins.quarantine()
+                        if isinstance(exc, Exception) and not isinstance(exc, web.HTTPException):
+                            # Recovery replaces the engines, so let the requests of other adapters end first. An
+                            # HTTP refusal, such as that of a superseded owner, must not delay the new owner.
+                            await pins.finish_active()
                     raise
         finally:
             if backend_loaded and not pins.enabled and adapter_name is not None:
@@ -383,7 +388,7 @@ class RemoteInferenceWeights:
         pins = group.pins
         async with self.control.lock(request, group):
             backend = group.running_backend()
-            resume = pins.enabled and pins.accepting
+            serving = pins.enabled and pins.accepting
             mutated = False
             backend_unloaded = False
 
@@ -394,27 +399,22 @@ class RemoteInferenceWeights:
 
             try:
                 if pins.enabled:
-                    await pins.drain()
+                    if not serving:
+                        await pins.drain()
+                    await pins.drain_adapter(name)
                     self.control.check_owner(request, group)
+                    # A request of another adapter can fail during the wait and leave the engines uncertain.
                     if pins.uncertain:
                         raise web.HTTPServiceUnavailable(text="recover uncertain engines before unloading adapters")
-                    pins.adapters.discard(name)
-                    mutated = True
-                    await control_call(group, backend.pause)
                 self.control.check_owner(request, group)
                 mutated = True
+                if pins.enabled and not serving:
+                    await control_call(group, backend.pause)
                 await control_call(group, run_unload)
                 self.control.check_owner(request, group)
-                if resume:
-                    await control_call(group, backend.resume)
-                    self.control.check_owner(request, group)
-                    pins.accepting = True
             except BaseException:
-                if pins.enabled:
-                    if mutated:
-                        pins.quarantine()
-                    elif resume and not pins.uncertain:
-                        pins.accepting = True
+                if pins.enabled and mutated:
+                    pins.quarantine()
                 raise
             finally:
                 if backend_unloaded:

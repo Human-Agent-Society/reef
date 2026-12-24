@@ -7,6 +7,7 @@ import codecs
 import json
 import re
 from collections.abc import Mapping
+from contextlib import suppress
 from typing import Any
 
 from aiohttp import web
@@ -237,7 +238,9 @@ class RequestPins:
     ``loaded`` records whether any load succeeded since reset, even when every adapter was later removed.
     ``uncertain`` latches an ambiguous operation until engine retirement and recovery. Admission requires
     ``accepting`` and not ``uncertain``; a concurrent quarantine can invalidate a resume's admission flag.
-    ``active`` holds this event loop's forwarding tasks; ``idle`` is set exactly when it is empty.
+    ``active`` maps each forwarding task of this event loop to the served-model name that its request selected;
+    ``idle`` is set exactly when it is empty. ``released`` is set each time a task leaves ``active``, for
+    ``drain_adapter``, which clears it.
 
     Purpose: each ``EngineGroup`` of a ``RemoteInferenceServer`` owns one, for the group's engines. The server's
     control routes record the configuration and each binding that the group's engines acknowledged, and its
@@ -258,9 +261,10 @@ class RequestPins:
         self.adapters: set[str] = set()
         self.base_load_id: str | None = None
         self.loaded = False
-        self.active: set[asyncio.Task[Any]] = set()
+        self.active: dict[asyncio.Task[Any], str] = {}
         self.idle = asyncio.Event()
         self.idle.set()
+        self.released = asyncio.Event()
 
     def reset(self) -> None:
         """Forget bindings after confirmed engine retirement; admission stays closed."""
@@ -317,23 +321,21 @@ class RequestPins:
         task = asyncio.current_task()
         if task is None:
             raise RuntimeError("request admission needs an asyncio task")
-        self.active.add(task)
+        self.active[task] = name
         self.idle.clear()
         return task
 
     def release(self, task: asyncio.Task[Any]) -> None:
         """Release a relay after completion or quarantine, never as proof that a detached engine stopped."""
-        if task not in self.active:
+        if self.active.pop(task, None) is None:
             return
-        self.active.discard(task)
+        self.released.set()
         if not self.active:
             self.idle.set()
 
     def transfer(self, old: asyncio.Task[Any], new: asyncio.Task[Any]) -> asyncio.Task[Any]:
         """Move an active pin from ``old`` to ``new`` so explicit interrupts cancel ``new`` directly."""
-        self.active.discard(old)
-        self.active.add(new)
-        self.idle.clear()
+        self.active[new] = self.active.pop(old)
         return new
 
     async def interrupt(self) -> None:
@@ -357,3 +359,33 @@ class RequestPins:
             self.quarantine()
             await self.interrupt()
             raise web.HTTPServiceUnavailable(text="inference drain timed out; engine recovery is required") from exc
+
+    async def drain_adapter(self, name: str) -> None:
+        """Stop admitting the adapter ``name`` and wait for its requests; other names stay admitted.
+
+        A request that outlasts the drain bound quarantines the engines, as in ``drain``. A wait that ends in another
+        way, such as a cancelled one, admits the name again when it was admitted before.
+        """
+        admitted = name in self.adapters
+        self.adapters.discard(name)
+
+        async def _released() -> None:
+            while name in self.active.values():
+                self.released.clear()
+                await self.released.wait()
+
+        try:
+            await asyncio.wait_for(_released(), self.drain_timeout_s)
+        except TimeoutError as exc:
+            self.quarantine()
+            await self.interrupt()
+            raise web.HTTPServiceUnavailable(text="adapter drain timed out; engine recovery is required") from exc
+        except BaseException:
+            if admitted and not self.uncertain:
+                self.adapters.add(name)
+            raise
+
+    async def finish_active(self) -> None:
+        """Wait at most the drain bound until no request runs, and leave the requests that outlast it alone."""
+        with suppress(TimeoutError):
+            await asyncio.wait_for(self.idle.wait(), self.drain_timeout_s)

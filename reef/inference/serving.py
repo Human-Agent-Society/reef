@@ -400,8 +400,8 @@ class AdapterServingRuntime(SavedWeightServingRuntime):
     that restarts the engines, sets it to ``residency.current_adapters()`` of that moment: one adapter for each
     scenario that has one, in activation order, possibly none. ``restart_engines`` loads exactly these adapters into
     new engines and keeps the value after a partial restore, so a retry restores every scenario and not only those
-    that loaded. The value is None again when generation resumes (``resume_restored``). ``recovery_pending`` is true
-    whenever the value is set.
+    that loaded. The value is None again once every binding is known (``finish_restoration``). ``recovery_pending``
+    is true whenever the value is set.
     """
 
     def __init__(
@@ -508,14 +508,18 @@ class AdapterServingRuntime(SavedWeightServingRuntime):
         artifact. Any other artifact loads its adapter under a new version; a root snapshot of an older Reef, which
         holds an untrained adapter, loads in the same way. Raise ``ReefError`` without ``scenario``.
 
+        Generation goes on during the load when the engines allow it (``loads_adapters_while_serving``) and one more
+        adapter fits beside every scenario's current one. Otherwise the load pauses generation, and the scenario's own
+        adapter can make room for its new one.
+
         A capacity refusal that changed no adapter resumes generation as before. Any other failure leaves generation
-        paused and ``recovery_pending`` true, so no scenario runs on an adapter that the runtime cannot name.
+        refused and ``recovery_pending`` true, so no scenario runs on an adapter that the runtime cannot name.
         ``recover_engines``, which the next activation calls first, then restores the adapters that were current
         before the failed activation.
 
-        When the recovery before a load replaced the engines, the replacements hold no adapter. The runtime then
-        loads each scenario's current adapter again (``restart_engines``). A scenario keeps its base root through a
-        failed load and a recovery, since no adapter load changes the base model.
+        When the recovery before a paused load replaced the engines, the replacements hold no adapter. The runtime
+        then loads each scenario's current adapter again (``restart_engines``). A scenario keeps its base root through
+        a failed load and a recovery, since no adapter load changes the base model.
         """
         if scenario is None:
             raise ReefError("per-scenario adapters are served for a named scenario")
@@ -547,14 +551,19 @@ class AdapterServingRuntime(SavedWeightServingRuntime):
             version = self.next_version()
             self.restore_adapters = self.residency.current_adapters()
             self.recovery_pending = True
-            self.backend.pause()
+            serving = self.backend.loads_adapters_while_serving and self.residency.has_room()
+            if not serving:
+                self.backend.pause()
             try:
-                if self.backend.recover():
+                if not serving and self.backend.recover():
                     self.restart_engines(engines_replaced=True)
-                # Generation is paused, so the scenario's own adapter may make room for its new one.
-                self.residency.activate(scenario, version, self.adapter_engine, files=files, supersede=True)
+                # Only while generation is paused may the scenario's own adapter make room for its new one.
+                self.residency.activate(scenario, version, self.adapter_engine, files=files, supersede=not serving)
                 self.loaded_artifact_ids[version] = artifact_id
-                self.resume_restored()
+                if serving:
+                    self.finish_restoration()
+                else:
+                    self.resume_restored()
                 # The base root stays bound until the adapter serves. After a failed resume, recovery restores no
                 # adapter for the scenario, which then serves its base root again.
                 self.base_artifact_ids.pop(scenario, None)
@@ -569,8 +578,12 @@ class AdapterServingRuntime(SavedWeightServingRuntime):
             return version
 
     def resume_restored(self) -> None:
-        """Resume generation once every binding is known, and forget the artifacts of adapters that are gone."""
+        """Resume generation once every binding is known (``finish_restoration``)."""
         self.backend.resume()
+        self.finish_restoration()
+
+    def finish_restoration(self) -> None:
+        """Record that every binding is known, and forget the artifacts of adapters that are gone."""
         self.recovery_pending = False
         self.restore_adapters = None
         resident = {adapter.runtime_load_id for adapter in self.residency.current_adapters()}

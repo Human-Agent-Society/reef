@@ -299,6 +299,15 @@ class AdapterResidencyManager:
             self.counters["evictions"] += 1
             self.note("evicted", victim.name, victim.scenario, f"for scenario {scenario!r}")
 
+    def has_room(self) -> bool:
+        """Whether one more adapter fits while every scenario keeps its current revision."""
+        with self.lock:
+            return (
+                self.capacity is None
+                or len(self.adapters) < self.capacity
+                or self.eviction_candidate(None) is not None
+            )
+
     def capacity_exhausted(self, scenario: str) -> AdapterCapacityExhaustedError:
         """The error for a load that no eviction can make room for; it names the slots needed."""
         sharing = {adapter.scenario for adapter in self.adapters.values()} | {scenario}

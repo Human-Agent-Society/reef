@@ -230,7 +230,17 @@ class RemoteInferenceServer:
             except BaseException:
                 group.settle_reserved_gpus()
                 raise
-        return web.json_response({"ok": True, "instance": self.instance_id, "request_pinning": pinning})
+        return web.json_response(
+            {
+                "ok": True,
+                "instance": self.instance_id,
+                "request_pinning": pinning,
+                # SGLang keys its prefix cache by adapter, and its load and unload leave the other adapters alone.
+                "adapter_loads_while_serving": (
+                    pinning and start.weight_layout == "adapter" and backend_name == "sglang"
+                ),
+            }
+        )
 
     async def stop_engines(self, request: web.Request) -> web.StreamResponse:
         group = self.control.authorized_group(request)

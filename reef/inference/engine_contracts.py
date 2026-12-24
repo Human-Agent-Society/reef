@@ -96,6 +96,17 @@ class InferenceBackend(ABC):
         """
         return UnstagedWeightLoad(self, files, runtime_load_id)
 
+    @property
+    def loads_adapters_while_serving(self) -> bool:
+        """Whether ``load_weight_files`` can load an adapter under a new name, and ``unload_adapter`` can remove one,
+        while the engines generate.
+
+        Such a load changes no other adapter and not the base model, and no request can name the adapter before every
+        engine holds it. An unload waits only for the requests that use its adapter. The default is False: the caller
+        then pauses the engines before a load.
+        """
+        return False
+
     @abstractmethod
     def initialize_version(self, runtime_load_id: str) -> None:
         """Make every engine report ``runtime_load_id`` for the weights it serves now; generation stays paused."""
