@@ -106,7 +106,7 @@ def unpack_archive(archive: Path | StreamQueueReader, directory: Path) -> None:
         with tarfile.open(archive) as tar:
             tar.extractall(directory, filter="data")
     else:
-        with tarfile.open(fileobj=archive, mode="r|") as tar:
+        with tarfile.open(fileobj=archive, mode="r|*") as tar:
             tar.extractall(directory, filter="data")
 
 

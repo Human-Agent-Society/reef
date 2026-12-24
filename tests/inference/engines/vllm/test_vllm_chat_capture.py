@@ -1120,6 +1120,13 @@ def test_incremental_token_decoder_bounds_window_on_long_whitespace_runs() -> No
     assert byte_out == (" " * 200) + "ok"
     assert byte_tokenizer.max_len <= 1 + MAX_DECODE_WINDOW_TOKENS
 
+    utf8_tokenizer = TrackingByteTokenizer()
+    utf8_decoder = IncrementalTokenDecoder(utf8_tokenizer, threading.Lock())
+    utf8_text = "\u0800" * 1000
+    utf8_out = "".join(utf8_decoder.push([byte]) for byte in utf8_text.encode("utf-8"))
+    assert utf8_out == utf8_text
+    assert utf8_tokenizer.max_len <= 2 + MAX_DECODE_WINDOW_TOKENS
+
 
 @pytest.mark.unit
 def test_vllm_inference_stream_runs_tokenizer_and_chat_call_off_event_loop(

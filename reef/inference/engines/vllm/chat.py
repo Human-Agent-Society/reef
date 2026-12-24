@@ -282,25 +282,30 @@ class IncrementalTokenDecoder:
                     return delta
             self.prefix_text = window
             if len(self.token_ids) - self.tail_offset > MAX_DECODE_WINDOW_TOKENS:
-                new_tail = len(self.token_ids) - (MAX_DECODE_WINDOW_TOKENS // 2)
-                if self.anchor_id is None:
-                    candidate = self.tokenizer.decode(self.token_ids[new_tail:], skip_special_tokens=True)
-                    if candidate and "\ufffd" not in candidate and window.endswith(candidate):
-                        self.prefix_offset = new_tail
-                        self.tail_offset = new_tail
-                        self.prefix_text = candidate
-                else:
-                    candidate = self.tokenizer.decode(
-                        [self.anchor_id, *self.token_ids[new_tail:]], skip_special_tokens=True
-                    )
-                    tail_text = candidate[len(self.anchor_text) :]
-                    if (
-                        "\ufffd" not in candidate
-                        and candidate.startswith(self.anchor_text)
-                        and window.endswith(tail_text)
-                    ):
-                        self.tail_offset = new_tail
-                        self.prefix_text = candidate
+                base = len(self.token_ids) - (MAX_DECODE_WINDOW_TOKENS // 2)
+                for new_tail in range(max(self.tail_offset + 1, base), min(len(self.token_ids), base + 8)):
+                    if self.anchor_id is None:
+                        if new_tail <= self.prefix_offset:
+                            continue
+                        candidate = self.tokenizer.decode(self.token_ids[new_tail:], skip_special_tokens=True)
+                        if candidate and "\ufffd" not in candidate and window.endswith(candidate):
+                            self.prefix_offset = new_tail
+                            self.tail_offset = new_tail
+                            self.prefix_text = candidate
+                            break
+                    else:
+                        candidate = self.tokenizer.decode(
+                            [self.anchor_id, *self.token_ids[new_tail:]], skip_special_tokens=True
+                        )
+                        tail_text = candidate[len(self.anchor_text) :]
+                        if (
+                            "\ufffd" not in candidate
+                            and candidate.startswith(self.anchor_text)
+                            and window.endswith(tail_text)
+                        ):
+                            self.tail_offset = new_tail
+                            self.prefix_text = candidate
+                            break
         return delta
 
 

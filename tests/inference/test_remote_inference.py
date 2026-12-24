@@ -2203,6 +2203,31 @@ def test_cancelled_non_pinned_adapter_load_records_adapter_and_keeps_files(compo
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("tar_mode", ["w", "w:gz"])
+def test_streaming_unpack_archive_accepts_plain_and_gzip_tar(tmp_path: Path, tar_mode: str) -> None:
+    import io
+    import tarfile
+
+    buffer = io.BytesIO()
+    payload = b"weights-data"
+    with tarfile.open(fileobj=buffer, mode=tar_mode) as tar:
+        info = tarfile.TarInfo("model.bin")
+        info.size = len(payload)
+        tar.addfile(info, io.BytesIO(payload))
+
+    async def run() -> None:
+        reader = server_weights.StreamQueueReader(asyncio.get_running_loop(), asyncio.Event())
+        data = buffer.getvalue()
+        reader.chunks.put(data[: len(data) // 2])
+        reader.chunks.put(data[len(data) // 2 :])
+        reader.chunks.put(None)
+        target = tmp_path / f"unpacked-{tar_mode.replace(':', '-')}"
+        await asyncio.to_thread(server_weights.unpack_archive, reader, target)
+        assert (target / "model.bin").read_bytes() == payload
+
+    asyncio.run(run())
+
+
 def test_cancelled_upload_extraction_waits_for_thread_before_cleanup(server, monkeypatch):
     entered, release, finished = threading.Event(), threading.Event(), threading.Event()
     created_dirs: list[Path] = []
