@@ -20,7 +20,14 @@ from aiohttp.test_utils import TestClient, TestServer
 from tests.support.coordination import memory_coordination
 from tests.support.runtime_stubs import StubFacts
 from tests.support.task_service_stubs import task_for
-from tests.support.trajectory_uploads import TOKEN, dispatcher_for, served, upload_live, upload_trajectories
+from tests.support.trajectory_uploads import (
+    TOKEN,
+    dispatcher_for,
+    served,
+    trajectory_lines,
+    upload_live,
+    upload_trajectories,
+)
 
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.config.settings import ServiceSettings
@@ -985,7 +992,7 @@ def test_a_stored_set_is_made_found_by_its_source_and_updated(tmp_path: Path) ->
         stored_instance, stored_rev = stored_etag.strip('"').split(":")
         assert stored_etag == f'"{stored_instance}:1"' and stored_rev == "1"
         stored = await made.json()
-        assert "instance_id" not in stored
+        assert stored["instance_id"] == stored_instance
         assert stored["owner"] == "acme" and stored["kind"] == "trajectory_set" and len(stored["name"]) == 36
         assert stored["source_key"] == "evaluation:e1" and stored["attributes"] == body["attributes"]
         assert stored["revision"] == 1
@@ -1175,6 +1182,85 @@ def test_a_stored_set_is_made_found_by_its_source_and_updated(tmp_path: Path) ->
         unconditional = await client.delete(f"{benchmarks}/b1", headers=AUTH)
         assert unconditional.status == 200
         assert await unconditional.json() == {"owner": "acme", "kind": "benchmark", "name": "b1", "deleted": True}
+
+    served(dispatcher, check)
+
+
+def test_an_item_write_and_a_hold_answer_412_for_a_set_instance_that_is_not_current(tmp_path: Path) -> None:
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:gz") as tar:
+        tar.add(write_harbor_task(task_for("task-a", "record-1", 9000), tmp_path / "tasks"), arcname="task-a")
+
+    async def check(client: TestClient) -> None:
+        base = "/reef/namespaces/acme/data"
+        await client.post("/reef/scenarios", headers=AUTH, json={"name": "math", "owner": "acme"})
+        made = await client.post(f"{base}/sets/trajectory_set", headers=AUTH, json={"name": "day-1"})
+        day = (await made.json())["instance_id"]
+        assert made.headers["ETag"] == f'"{day}:1"'
+        listed = await (await client.get(f"{base}/sets/trajectory_set", headers=AUTH)).json()
+        assert [each["instance_id"] for each in listed["sets"]] == [day]
+
+        async def upload(item_id: str, sets: list[str], set_instances: object) -> web.Response:
+            metadata = {"kind": "trajectory", "trajectory_sets": sets}
+            return await client.post(
+                f"{base}/trajectories",
+                headers={**AUTH, "Content-Type": "application/x-ndjson"},
+                params={"metadata": json.dumps(metadata), "set_instances": json.dumps(set_instances)},
+                data=trajectory_lines(item_id),
+            )
+
+        stored = await upload("t1", ["day-1"], {"trajectory_set": {"day-1": day}})
+        assert stored.status == 201, await stored.text()
+        for sets, set_instances in (
+            (["day-1"], {"trajectory_set": {"day-1": "other"}}),
+            (["day-2"], {"trajectory_set": {"day-2": day}}),
+        ):
+            refused = await upload("t2", sets, set_instances)
+            assert refused.status == 412, await refused.text()
+            error = (await refused.json())["error"]
+            assert error["code"] == "precondition_failed" and error["retryable"] is False
+        for sets, set_instances in ((["day-1"], {"trajectory_set": {"day-2": day}}), (["day-1"], {"group": {}})):
+            assert (await upload("t2", sets, set_instances)).status == 400
+        listing = await (await client.get(base, params={"kind": "trajectory"}, headers=AUTH)).json()
+        assert [item["id"] for item in listing["items"]] == ["t1"]
+        # A record or an artifact is in no set, so a create of them names no set instance.
+        record = {**record_item_body("r1", "q", {}), "set_instances": {"trajectory_set": {"day-1": day}}}
+        refused = await client.post(base, headers=AUTH, json=record)
+        assert refused.status == 400 and "no item of the write is in" in await refused.text()
+
+        lite = (await (await client.post(f"{base}/sets/benchmark", headers=AUTH, json={"name": "lite"})).json())[
+            "instance_id"
+        ]
+        for instance_id, status in (("other", 412), (lite, 201)):
+            uploaded = await client.post(
+                f"{base}/tasks",
+                headers={**AUTH, "Content-Type": "application/gzip"},
+                params={
+                    "metadata": json.dumps({"kind": "task", "benchmarks": ["lite"]}),
+                    "set_instances": json.dumps({"benchmark": {"lite": instance_id}}),
+                },
+                data=buffer.getvalue(),
+            )
+            assert uploaded.status == status, await uploaded.text()
+        holds = "/reef/namespaces/acme/scenarios/math"
+        held = await client.put(
+            f"{holds}/benchmarks/lite", headers=AUTH, json={"split": "eval", "set_instance_id": lite}
+        )
+        assert held.status == 200, await held.text()
+        for path, body, status in (
+            ("benchmarks/lite", {"split": "train", "set_instance_id": "other"}, 412),
+            ("benchmarks/full", {"split": "eval", "set_instance_id": lite}, 412),
+            ("trajectory-sets/day-1", {"set_instance_id": "other"}, 412),
+            ("benchmarks/lite", {"split": "train", "set_instance_id": "a b"}, 400),
+            ("collections/all", {"split": "eval", "set_instance_id": lite}, 400),
+        ):
+            answer = await client.put(f"{holds}/{path}", headers=AUTH, json=body)
+            assert answer.status == status, (path, body, await answer.text())
+        found = await (await client.get(f"{holds}/benchmarks", headers=AUTH)).json()
+        assert [(hold["name"], hold["split"], hold["item_count"]) for hold in found["holds"]] == [("lite", "eval", 1)]
+        held = await client.put(f"{holds}/trajectory-sets/day-1", headers=AUTH, json={"set_instance_id": day})
+        assert held.status == 200, await held.text()
 
     served(dispatcher, check)
 

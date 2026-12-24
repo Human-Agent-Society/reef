@@ -40,6 +40,7 @@ from reef.control.operations.data import (
     group_items,
     jsonl_trajectories,
     parsed_metadata,
+    parsed_set_instances,
     query_items,
     read_item,
     read_items,
@@ -69,8 +70,7 @@ from reef.core.http.auth import signed_download_url
 from reef.core.http.payload import read_object
 from reef.core.http.public import HOLD_ROUTES
 from reef.core.http.web import add_public_route
-from reef.core.work.data import MAX_QUERY_LIMIT
-from reef.storage.data.sets import INSTANCE_ID_PATTERN
+from reef.core.work.data import INSTANCE_ID_PATTERN, MAX_QUERY_LIMIT
 
 #: The content types of a task archive.
 TASK_ARCHIVE_TYPES = frozenset({"application/gzip", "application/x-gzip"})
@@ -252,6 +252,7 @@ def register_item_routes(app: web.Application, data: DataAccess, max_task_archiv
                 text="trajectory items come as JSON Lines with Content-Type application/x-ndjson"
             )
         metadata = parsed_metadata(request.query.get("metadata"))
+        set_instances = parsed_set_instances(request.query.get("set_instances"))
         body = await request.clone(client_max_size=MAX_CREATE_BYTES).read()
         try:
             text = body.decode("utf-8")
@@ -264,7 +265,7 @@ def register_item_routes(app: web.Application, data: DataAccess, max_task_archiv
                 (item_id, document)
                 for item_id, document, characters in jsonl_trajectories([("the body", text.splitlines())])
             ]
-            return create_trajectory_items(data, owner, documents, metadata)
+            return create_trajectory_items(data, owner, documents, metadata, set_instances=set_instances)
 
         return web.json_response(await asyncio.to_thread(create), status=201)
 
@@ -280,11 +281,12 @@ def register_item_routes(app: web.Application, data: DataAccess, max_task_archiv
                 " Content-Type application/json"
             )
         metadata = parsed_metadata(request.query.get("metadata"))
+        set_instances = parsed_set_instances(request.query.get("set_instances"))
         receipt = await run_on_body_archive(
             request,
             "tasks.tar.gz",
             max_task_archive_bytes,
-            lambda archive: create_task_items(data, owner, archive, metadata),
+            lambda archive: create_task_items(data, owner, archive, metadata, set_instances=set_instances),
         )
         return web.json_response(receipt, status=201)
 

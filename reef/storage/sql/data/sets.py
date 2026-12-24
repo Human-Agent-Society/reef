@@ -11,7 +11,16 @@ from sqlalchemy.engine import Connection
 
 from reef.core.work.data import check_owner
 from reef.storage.data.items import ItemGroup
-from reef.storage.data.sets import HOLD_ITEM_KINDS, ScenarioHold, ScenarioHolds, check_held, check_hold, held_sets
+from reef.storage.data.sets import (
+    HOLD_ITEM_KINDS,
+    ScenarioHold,
+    ScenarioHolds,
+    SetRevisionConflictError,
+    check_expected_instance_id,
+    check_held,
+    check_hold,
+    held_sets,
+)
 from reef.storage.data.task_collections import CollectionNotFoundError, TaskCollection, collection_benchmarks
 from reef.storage.sql.data.database import SQLDataDatabase
 from reef.storage.sql.tables import IN_LIST_SIZE, batches
@@ -130,6 +139,28 @@ class ItemSets(ScenarioHolds):
                 for benchmark in benchmarks.intersection(collection_benchmarks(collections, row.name)):
                     found.setdefault(("benchmark", benchmark), set()).add((row.scenario, row.split))
         return found
+
+    def check_instances(
+        self, connection: Connection, owner: str, expected_instance_ids: Mapping[str, Mapping[str, str]]
+    ) -> None:
+        """Raise ``SetRevisionConflictError`` unless ``owner`` has, for each set kind and set name of
+        ``expected_instance_ids``, a stored set whose ``instance_id`` is the one that it maps the name to (RFC #2953).
+        The caller holds ``HOLDS_LOCK``, so no stored set is made or deleted until its write commits."""
+        table = self.database.stored_sets_table
+        for kind, expected in sorted(expected_instance_ids.items()):
+            found: dict[str, str] = {}
+            for chunk in batches(sorted(expected)):
+                statement = select(table.c.name, table.c.instance_id).where(
+                    table.c.owner == owner, table.c.kind == kind, table.c.name.in_(chunk)
+                )
+                found.update((str(row.name), str(row.instance_id)) for row in connection.execute(statement))
+            for name, instance_id in sorted(expected.items()):
+                actual = found.get(name)
+                if actual != instance_id:
+                    state = "absent" if actual is None else f"instance {actual!r}"
+                    raise SetRevisionConflictError(
+                        f"{kind} {name!r} of {owner!r} is {state}, not instance {instance_id!r}"
+                    )
 
     def collections_of(self, connection: Connection, owner: str) -> dict[str, TaskCollection]:
         """The collections of ``owner`` by name, in name order, read in the caller's transaction."""
@@ -281,14 +312,19 @@ class ItemSets(ScenarioHolds):
             seen.update(connection.execute(id_statement).scalars())
         return len(seen)
 
-    def hold(self, owner: str, scenario: str, kind: str, name: str, split: str) -> ScenarioHold:
+    def hold(
+        self, owner: str, scenario: str, kind: str, name: str, split: str, *, expected_instance_id: str | None = None
+    ) -> ScenarioHold:
         check_owner(owner)
         check_hold(scenario, kind, name, split)
+        check_expected_instance_id(kind, expected_instance_id)
         holds = self.database.holds_table
         with self.database.transaction() as connection:
-            # No item joins or leaves the set, and no collection changes, until this commits, and each new use gets
-            # its sequence under the scenario's lock (RFC #1219).
+            # No item joins or leaves the set, no stored set is made or deleted, and no collection changes, until
+            # this commits, and each new use gets its sequence under the scenario's lock (RFC #1219).
             self.database.lock_scenarios(connection, owner, [HOLDS_LOCK])
+            if expected_instance_id is not None:
+                self.check_instances(connection, owner, {kind: {name: expected_instance_id}})
             self.database.lock_scenarios(connection, owner, [scenario])
             collections = self.collections_of(connection, owner)
             if kind == "collection" and name not in collections:

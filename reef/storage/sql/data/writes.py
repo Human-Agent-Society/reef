@@ -36,7 +36,7 @@ from reef.storage.data.metadata import (
     record_link_scope,
 )
 from reef.storage.data.segments import SegmentLine
-from reef.storage.data.sets import SET_KEYS, check_set_key, held_sets
+from reef.storage.data.sets import SET_KEYS, check_expected_instances, check_set_key, held_sets
 from reef.storage.sql.data.call_totals import CallTotals
 from reef.storage.sql.data.database import SQLDataDatabase
 from reef.storage.sql.data.deletes import ItemDeletes
@@ -70,13 +70,15 @@ def trajectory_batches[T](values: Iterable[tuple[T, int]]) -> Iterator[list[T]]:
 class PendingCreate:
     """A ``create`` call whose rows are ready, and that waits for a transaction that writes them. ``parents`` holds
     the stored nodes that can be the parent of a node in ``calls`` (``TrajectoryNodes.candidates``), read before the
-    lock."""
+    lock. ``expected_instance_ids`` is None, or the instance of each stored set that the transaction checks before it
+    writes the rows (``check_expected_instances``)."""
 
     prepared: list[tuple[NewItem, dict[str, Any], str]]
     values: dict[str, dict[str, Any]]
     calls: dict[str, NewNode]
     generation: tuple[str, str] | None
     parents: dict[tuple[str, str], list[ParentCandidate]] = field(default_factory=dict)
+    expected_instance_ids: dict[str, dict[str, str]] | None = None
     done: Event = field(default_factory=Event)
     lead: bool = False
     outcome: tuple[StoredItem, ...] | Exception | None = None
@@ -112,9 +114,20 @@ class ItemWrites:
         self.group_lock = Lock()
         self.waiting: dict[tuple[str, frozenset[str]], list[PendingCreate]] = {}
 
-    def prepare_create(self, owner: str, items: Sequence[NewItem], generation: str | None) -> PendingCreate:
+    def prepare_create(
+        self,
+        owner: str,
+        items: Sequence[NewItem],
+        generation: str | None,
+        expected_instance_ids: Mapping[str, Mapping[str, str]] | None = None,
+    ) -> PendingCreate:
         """Validate a create and prepare its rows and segments before taking the transaction's write locks."""
         prepared = prepared_items(owner, items, self.database.task_files)
+        expected = (
+            None
+            if expected_instance_ids is None
+            else check_expected_instances(expected_instance_ids, [metadata for _, metadata, _ in prepared])
+        )
         if not prepared:
             return PendingCreate(prepared, {}, {}, None)
         origin = generation_origin(prepared, generation)
@@ -181,11 +194,23 @@ class ItemWrites:
             with self.database.transaction(read_only=True) as connection:
                 parents = self.database.trajectory_nodes(owner).candidates(connection, list(calls.values()))
         return PendingCreate(
-            prepared, values, calls, None if origin is None else (origin, str(generation)), parents=parents
+            prepared,
+            values,
+            calls,
+            None if origin is None else (origin, str(generation)),
+            parents=parents,
+            expected_instance_ids=expected,
         )
 
-    def create(self, owner: str, items: Sequence[NewItem], *, generation: str | None = None) -> tuple[StoredItem, ...]:
-        pending = self.prepare_create(owner, items, generation)
+    def create(
+        self,
+        owner: str,
+        items: Sequence[NewItem],
+        *,
+        generation: str | None = None,
+        expected_instance_ids: Mapping[str, Mapping[str, str]] | None = None,
+    ) -> tuple[StoredItem, ...]:
+        pending = self.prepare_create(owner, items, generation, expected_instance_ids)
         if not pending.prepared:
             return ()
         group = (owner, frozenset(scenarios_of(metadata for _, metadata, _ in pending.prepared)))
@@ -308,6 +333,10 @@ class ItemWrites:
                 parents.setdefault(key, {}).update((candidate.sequence, candidate) for candidate in found)
         with transaction as connection:
             holds = self.item_uses.lock_uses(connection, owner, [metadata for _, metadata, _ in prepared])
+            # The items of each checked set name it, so lock_uses took HOLDS_LOCK, and no stored set changes here.
+            for pending in batch:
+                if pending.expected_instance_ids is not None:
+                    self.item_sets.check_instances(connection, owner, pending.expected_instance_ids)
             # The archive ends a generation under the same lock, so no write of an ended generation commits.
             checked = {pending.generation for pending in batch if pending.generation is not None}
             current = {origin: self.current_generation(connection, owner, origin) for origin, _ in checked}

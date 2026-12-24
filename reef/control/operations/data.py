@@ -23,7 +23,7 @@ from reef.protocol.training.images import check_training_image, has_image_conten
 from reef.storage.data.items import ItemNotFoundError, NewItem, StoredItem
 from reef.storage.data.metadata import ListChange, changed_lists, check_item_id, created_metadata, patched_metadata
 from reef.storage.data.queries import ItemFilter
-from reef.storage.data.sets import SET_KEYS, held_sets
+from reef.storage.data.sets import SET_KEYS, check_expected_instances, held_sets
 from reef.storage.data.store import DataStore
 from reef.storage.data.sync import request_data_sync
 from reef.storage.data.tasks import SPLIT_NAMES, SplitName
@@ -137,16 +137,20 @@ def check_uses(data: DataAccess, owner: str, uses: Mapping[str, list[Use]]) -> N
 
 
 def create_items(data: DataAccess, owner: str, body: Mapping[str, Any]) -> dict[str, Any]:
-    """Create record and artifact items from ``{"items": [{"id", "content", "metadata"}]}``; return them.
+    """Create record and artifact items from ``{"items": [{"id", "content", "metadata"}], "set_instances"?}``;
+    return them.
 
     1 to ``MAX_ITEMS_PER_CREATE`` items, whose content follows the rules of their kind
     (``reef.storage.data.item_kinds``). A trajectory comes as JSON Lines (``create_trajectory_items``), and a task needs its files
-    (``create_task_items``), so this call refuses both. The response is ``{owner, items, synced}``, without content.
+    (``create_task_items``), so this call refuses both. ``set_instances`` is as in ``store_items``. The response is
+    ``{owner, items, synced}``, without content.
     """
     check_owner(owner)
     entries = body.get("items")
-    if body.keys() != {"items"} or not isinstance(entries, list):
-        raise ValueError("the body holds only 'items', an array of {id, content, metadata} objects")
+    if body.keys() - {"set_instances"} != {"items"} or not isinstance(entries, list):
+        raise ValueError(
+            "the body holds 'items', an array of {id, content, metadata} objects, and optionally 'set_instances'"
+        )
     items: list[NewItem] = []
     for entry in entries:
         if not isinstance(entry, Mapping) or entry.keys() != {"id", "content", "metadata"}:
@@ -160,7 +164,7 @@ def create_items(data: DataAccess, owner: str, body: Mapping[str, Any]) -> dict[
         if kind == "task":
             raise ValueError("a task item needs its files: create it with POST .../data/tasks")
         items.append(NewItem(item_id, content, metadata))
-    return store_items(data, owner, items)
+    return store_items(data, owner, items, set_instances=body.get("set_instances"))
 
 
 def jsonl_trajectories(texts: Iterable[tuple[str, Iterable[str]]]) -> Iterator[tuple[str, Mapping[str, Any], int]]:
@@ -198,28 +202,36 @@ def create_trajectory_items(
     documents: Sequence[tuple[str, Mapping[str, Any]]],
     metadata: Mapping[str, Any],
     *,
+    set_instances: object = None,
     wait: bool = True,
 ) -> dict[str, Any]:
     """Create a trajectory item for each ATIF document of ``documents`` (``jsonl_trajectories``), each with
-    ``metadata``, whose ``kind`` is ``trajectory``; return ``{owner, items, synced}`` as ``store_items`` does."""
+    ``metadata``, whose ``kind`` is ``trajectory``; return ``{owner, items, synced}`` as ``store_items`` does.
+    ``set_instances`` is as in ``store_items``."""
     check_owner(owner)
     if not isinstance(metadata, Mapping) or metadata.get("kind", "trajectory") != "trajectory":
         raise ValueError("the metadata of trajectory items is an object whose kind is trajectory")
     items = [NewItem(item_id, document, {**metadata, "kind": "trajectory"}) for item_id, document in documents]
-    return store_items(data, owner, items, wait=wait)
+    return store_items(data, owner, items, set_instances=set_instances, wait=wait)
 
 
-def store_items(data: DataAccess, owner: str, items: Sequence[NewItem], *, wait: bool = True) -> dict[str, Any]:
+def store_items(
+    data: DataAccess, owner: str, items: Sequence[NewItem], *, set_instances: object = None, wait: bool = True
+) -> dict[str, Any]:
     """Check and store 1 to ``MAX_ITEMS_PER_CREATE`` trajectory, record and artifact items of ``owner`` in one
     transaction, then sync the scenarios that they name; return ``{owner, items, synced}``, without content.
 
     Each item's metadata passes ``created_metadata``, and its content follows the rules of its kind
-    (``reef.storage.data.item_kinds``), which the store checks. ``wait`` is as in ``sync_touched``.
+    (``reef.storage.data.item_kinds``), which the store checks. ``set_instances`` is None, or the instance ID that the
+    client read for each of some stored sets of the items (``check_expected_instances``, RFC #2953): the store then
+    stores the items only while each set has that instance, else ``SetRevisionConflictError``. ``wait`` is as in
+    ``sync_touched``.
     """
     if not 1 <= len(items) <= MAX_ITEMS_PER_CREATE:
         raise ValueError(f"a create call holds 1 to {MAX_ITEMS_PER_CREATE} items")
     uses: dict[str, list[Use]] = {}
     created = [created_metadata(owner, item.metadata) for item in items]
+    expected = None if set_instances is None else check_expected_instances(set_instances, created)
     if data.trained_modalities is not None:
         for item, checked in zip(items, created, strict=True):
             # A record item holds the record's payload; the store checks the shape of its content.
@@ -249,7 +261,11 @@ def store_items(data: DataAccess, owner: str, items: Sequence[NewItem], *, wait:
             uses.setdefault(scenario, []).append(new_use(checked["kind"], split))
     check_uses(data, owner, uses)
     store = data.require_store()
-    stored = store.create(owner, list(items))
+    # A store plugin whose create lacks the keyword still serves a create without set_instances.
+    if expected is None:
+        stored = store.create(owner, list(items))
+    else:
+        stored = store.create(owner, list(items), expected_instance_ids=expected)
     # A scenario that holds the trajectory set of a new trajectory uses it too.
     synced = sync_touched(data, owner, using_scenarios(store, owner, created), wait=wait)
     return {"owner": owner, "items": [item_json(item, content=False) for item in stored], "synced": synced}
@@ -616,6 +632,17 @@ def parsed_metadata(text: str | None) -> Mapping[str, Any]:
     return value
 
 
+def parsed_set_instances(text: str | None) -> object:
+    """The JSON value of the ``set_instances`` query parameter of a trajectory or task upload, or None when it is not
+    given. ``store_items`` and ``store_task_items`` check its form (``check_expected_instances``)."""
+    if text is None:
+        return None
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"set_instances is not JSON: {exc}") from exc
+
+
 __all__ = [
     "FILTER_FIELDS",
     "MAX_ITEMS_PER_CREATE",
@@ -628,6 +655,7 @@ __all__ = [
     "item_json",
     "jsonl_trajectories",
     "parsed_metadata",
+    "parsed_set_instances",
     "query_items",
     "read_item",
     "read_items",

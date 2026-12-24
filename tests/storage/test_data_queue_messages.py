@@ -30,7 +30,7 @@ URI = "s3://bucket/prefix"
 
 
 URI_ERROR = "a transfer names a uri such as s3://bucket/prefix or file:///path"
-IMPORT_ERROR = "an import holds only 'uri' and 'metadata', an object"
+IMPORT_ERROR = "an import holds 'uri', 'metadata', an object, and optionally 'set_instances', an object"
 IMPORT_KIND_ERROR = "an import's metadata.kind is one of task, trajectory"
 EXPORT_ERROR = "an export holds 'uri', and 'ids', 'set', or the query fields 'kind' and 'scenario'"
 IDS_ERROR = f"an export's ids are 1 to {MAX_QUERY_LIMIT} item IDs, without query fields or 'set'"
@@ -46,6 +46,19 @@ IMPORT_BODIES: list[tuple[dict[str, Any], str | None]] = [
     ({"uri": URI, "metadata": ["task"]}, IMPORT_ERROR),
     ({"uri": URI, "metadata": {"kind": "record"}}, IMPORT_KIND_ERROR),
     ({"uri": URI, "metadata": {}}, IMPORT_KIND_ERROR),
+    ({"uri": URI, "metadata": {"kind": "task"}, "set_instances": {"benchmark": {"math": "a1_b-2"}}}, None),
+    (
+        {"uri": URI, "metadata": {"kind": "task"}, "set_instances": {}},
+        "set_instances is an object that names at least one set kind",
+    ),
+    (
+        {"uri": URI, "metadata": {"kind": "task"}, "set_instances": {"group": {"math": "a1"}}},
+        "a set kind of set_instances is one of benchmark, trajectory_set",
+    ),
+    (
+        {"uri": URI, "metadata": {"kind": "task"}, "set_instances": {"benchmark": {"math": "a:1"}}},
+        "set_instances.benchmark.math is an instance ID that matches ^[A-Za-z0-9_-]+$",
+    ),
 ]
 EXPORT_BODIES: list[tuple[dict[str, Any], str | None]] = [
     ({"uri": URI}, None),

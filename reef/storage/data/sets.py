@@ -8,14 +8,13 @@ RFC #2658): it then holds each benchmark that the collection has, now and after 
 
 from __future__ import annotations
 
-import re
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
 from reef.core.errors import MissingResourceError, RequestStatusError, ResourceConflictError
-from reef.core.work.data import ItemKind
+from reef.core.work.data import INSTANCE_ID_PATTERN, ItemKind, check_set_instances
 from reef.protocol.base import canonical_json
 from reef.storage.data.tasks import SPLIT_NAMES
 
@@ -69,10 +68,6 @@ SET_KEYS: Mapping[str, str] = {"benchmark": "benchmarks", "trajectory_set": "tra
 
 #: The most bytes of the canonical JSON of the attributes of a stored set.
 MAX_SET_ATTRIBUTES_BYTES = 16384
-
-
-#: Allowed characters for a stored set's incarnation identifier (``StoredSet.instance_id``).
-INSTANCE_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]+$")
 
 
 #: Source key prefix for stored sets that record a completed recipe round action.
@@ -190,6 +185,7 @@ class StoredSet:
         return f'"{self.instance_id}:{self.revision}"'
 
     def to_json(self) -> dict[str, Any]:
+        """``{kind, name, source_key, attributes, created_at, revision, instance_id}``."""
         return {
             "kind": self.kind,
             "name": self.name,
@@ -197,6 +193,7 @@ class StoredSet:
             "attributes": dict(self.attributes),
             "created_at": self.created_at,
             "revision": self.revision,
+            "instance_id": self.instance_id,
         }
 
 
@@ -247,7 +244,7 @@ class ListedSet:
 
     def to_json(self) -> dict[str, Any]:
         """``{kind, name, item_count, first_sequence, last_sequence, metadata, source_key, attributes, created_at,
-        revision}``. The last four are those of ``stored``, or null without it."""
+        revision, instance_id}``. The last five are those of ``stored``, or null without it."""
         stored = self.stored
         return {
             "kind": self.kind,
@@ -260,6 +257,7 @@ class ListedSet:
             "attributes": None if stored is None else dict(stored.attributes),
             "created_at": None if stored is None else stored.created_at,
             "revision": None if stored is None else stored.revision,
+            "instance_id": None if stored is None else stored.instance_id,
         }
 
 
@@ -269,6 +267,33 @@ def existing_set(named: StoredSet | None, keyed: StoredSet | None) -> StoredSet 
     if named is not None and keyed is not None and named.name != keyed.name:
         raise ValueError(f"the set {named.name!r} and the set of this source_key, {keyed.name!r}, are two sets")
     return named or keyed
+
+
+def check_expected_instances(
+    expected_instance_ids: object, metadata: Sequence[Mapping[str, Any]]
+) -> dict[str, dict[str, str]]:
+    """Return ``expected_instance_ids`` as a dict if it can be the expected instances of a write of items with
+    ``metadata`` (RFC #2953): a value that ``check_set_instances`` takes, in which each set of each kind is a set of
+    at least one of the items (``held_sets``). Raise ``ValueError`` otherwise. Each item's metadata has a ``kind``."""
+    checked = check_set_instances(expected_instance_ids)
+    named = {(found[0], name) for value in metadata if (found := held_sets(value)) is not None for name in found[1]}
+    for kind, names in sorted(checked.items()):
+        for name in sorted(names):
+            if (kind, name) not in named:
+                raise ValueError(f"set_instances names the {kind} {name!r}, which no item of the write is in")
+    return checked
+
+
+def check_expected_instance_id(kind: str, expected_instance_id: object) -> None:
+    """Raise ``ValueError`` unless ``expected_instance_id`` is None, or ``kind`` is a key of ``HOLD_ITEM_KINDS`` and
+    ``expected_instance_id`` is a string that matches ``INSTANCE_ID_PATTERN``: the expected instance of a held set
+    (``ScenarioHolds.hold``). A collection is not a stored set, so it has no instance."""
+    if expected_instance_id is None:
+        return
+    if kind not in HOLD_ITEM_KINDS:
+        raise ValueError(f"only a hold of a {' or a '.join(HOLD_ITEM_KINDS)} has an expected set instance")
+    if not isinstance(expected_instance_id, str) or not INSTANCE_ID_PATTERN.fullmatch(expected_instance_id):
+        raise ValueError(f"a set_instance_id matches {INSTANCE_ID_PATTERN.pattern}")
 
 
 def held_sets(metadata: Mapping[str, Any]) -> tuple[str, tuple[str, ...]] | None:
@@ -370,10 +395,18 @@ class ScenarioHolds(ABC):
     """
 
     @abstractmethod
-    def hold(self, owner: str, scenario: str, kind: str, name: str, split: str) -> ScenarioHold:
+    def hold(
+        self, owner: str, scenario: str, kind: str, name: str, split: str, *, expected_instance_id: str | None = None
+    ) -> ScenarioHold:
         """Make ``scenario`` hold the set or collection ``name`` of ``kind`` in ``split``, and return the hold. A
         scenario can hold one benchmark or collection in both splits: the two holds are apart, and a hold that
-        exists stays as it is. ``CollectionNotFoundError`` for a collection that the owner does not store."""
+        exists stays as it is. ``CollectionNotFoundError`` for a collection that the owner does not store.
+
+        ``expected_instance_id`` is None, or the ``instance_id`` of the stored set ``name`` that the caller read
+        (RFC #2953), checked with ``check_expected_instance_id``. With it, the store checks the stored set in the
+        transaction of the hold, under the lock of the owner's holds: a set that is absent or has another
+        ``instance_id`` is a ``SetRevisionConflictError``, and nothing changes. None checks nothing. Control passes
+        the keyword only when the caller sent a value, so a store whose ``hold`` lacks it serves the other calls."""
 
     @abstractmethod
     def release(self, owner: str, scenario: str, kind: str, name: str, split: str) -> bool:
@@ -478,7 +511,6 @@ class StoredSets(ABC):
 __all__ = [
     "HOLD_ITEM_KINDS",
     "HOLD_KINDS",
-    "INSTANCE_ID_PATTERN",
     "MAX_SET_ATTRIBUTES_BYTES",
     "PROTECTED_SOURCE_KEY_PREFIXES",
     "RECIPE_ROUND_SOURCE_KEY_PREFIX",
@@ -492,6 +524,8 @@ __all__ = [
     "SetRevisionConflictError",
     "StoredSet",
     "StoredSets",
+    "check_expected_instance_id",
+    "check_expected_instances",
     "check_expected_version",
     "check_held",
     "check_hold",

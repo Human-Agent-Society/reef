@@ -30,7 +30,7 @@ from reef.core.evaluation.calls import (
 from reef.core.model_calls import CallSummary
 from reef.core.records_types import RecordLoss
 from reef.core.trajectory.index import RecordLink, TrajectoryIndex, call_key, trajectory_calls
-from reef.core.work.data import MAX_QUERY_LIMIT
+from reef.core.work.data import INSTANCE_ID_PATTERN, MAX_QUERY_LIMIT
 from reef.deploy.server.startup import build_dispatcher
 from reef.protocol.base import ReefError, canonical_json
 from reef.protocol.records import AgentRecord, RequestType
@@ -50,7 +50,6 @@ from reef.storage.data.local_tasks import LocalTaskFileStore, files_digest
 from reef.storage.data.metadata import ListChange
 from reef.storage.data.queries import ItemFilter
 from reef.storage.data.sets import (
-    INSTANCE_ID_PATTERN,
     MAX_SET_ATTRIBUTES_BYTES,
     ScenarioHold,
     SetInUseError,
@@ -2802,7 +2801,7 @@ def test_an_update_replaces_the_attributes_of_a_stored_set(store):
     assert made.revision == 1
     assert INSTANCE_ID_PATTERN.fullmatch(made.instance_id)
     assert made.etag == f'"{made.instance_id}:1"'
-    assert "instance_id" not in made.to_json()
+    assert made.to_json()["instance_id"] == made.instance_id
     changed = store.stored_sets.update("acme", "trajectory_set", made.name, {"title": "Final"})
     assert changed == replace(made, attributes={"title": "Final"}, revision=2)
     assert store.stored_sets.read("acme", "trajectory_set") == (changed,)
@@ -3002,6 +3001,119 @@ def test_a_stored_set_refuses_what_is_no_set(store):
         with pytest.raises(ValueError, match=message):
             store.stored_sets.create("acme", kind, **arguments)
     assert store.stored_sets.read("acme", "trajectory_set") == ()
+
+
+def test_an_item_create_stores_only_while_each_expected_set_instance_is_current(store, tmp_path):
+    day, _ = store.stored_sets.create("acme", "trajectory_set", name="day-1")
+    math, _ = store.stored_sets.create("acme", "benchmark", name="math")
+    current = {"trajectory_set": {"day-1": day.instance_id}}
+
+    # Match: the items are stored.
+    stored = store.create("acme", [trajectory("t1", trajectory_sets=["day-1"])], expected_instance_ids=current)
+    assert [item.item_id for item in stored] == ["t1"] and stored[0].inserted
+    task = benchmark_task(tmp_path, "add", "math")
+    store.create("acme", [task], expected_instance_ids={"benchmark": {"math": math.instance_id}})
+    assert store.read("acme", "add") is not None
+
+    # Mismatch, an absent set, and a set that was deleted and made again: nothing is stored.
+    gone, _ = store.stored_sets.create("acme", "trajectory_set", name="day-2")
+    assert store.stored_sets.delete("acme", "trajectory_set", "day-2")
+    again, _ = store.stored_sets.create("acme", "trajectory_set", name="day-2")
+    assert again.instance_id != gone.instance_id
+    for name, instance_id, state in (
+        ("day-1", "other", f"instance {day.instance_id!r}"),
+        ("day-3", day.instance_id, "absent"),
+        ("day-2", gone.instance_id, f"instance {again.instance_id!r}"),
+    ):
+        expected = {"trajectory_set": {name: instance_id}}
+        with pytest.raises(SetRevisionConflictError, match=state) as refused:
+            store.create(
+                "acme", [trajectory("t2", trajectory_sets=sorted({name, "day-1"}))], expected_instance_ids=expected
+            )
+        assert refused.value.status == 412 and refused.value.code == "precondition_failed"
+        assert not refused.value.retryable and store.read("acme", "t2") is None
+    # An item that is stored already is checked too: a retry to a replaced set is refused.
+    with pytest.raises(SetRevisionConflictError):
+        store.create(
+            "acme",
+            [trajectory("t1", trajectory_sets=["day-1"])],
+            expected_instance_ids={"trajectory_set": {"day-1": "other"}},
+        )
+
+    # No expected instance checks nothing, also for a set that only the metadata of its items names.
+    store.create("acme", [trajectory("t3", trajectory_sets=["day-3"])])
+    assert store.read("acme", "t3") is not None
+
+    # A set that no item of the create is in, and a value of another form, are refused before the write.
+    for expected, message in (
+        ({"trajectory_set": {"day-9": day.instance_id}}, "no item of the write is in"),
+        ({"benchmark": {"day-1": day.instance_id}}, "no item of the write is in"),
+        ({}, "at least one set kind"),
+        ({"group": {"day-1": day.instance_id}}, "set kind"),
+        ({"trajectory_set": {}}, "at least one set"),
+        ({"trajectory_set": {"day-1": "a b"}}, "instance ID"),
+        ({"trajectory_set": {"": day.instance_id}}, "non-empty string"),
+    ):
+        with pytest.raises(ValueError, match=message):
+            store.create("acme", [trajectory("t4", trajectory_sets=["day-1"])], expected_instance_ids=expected)
+    assert store.read("acme", "t4") is None
+
+
+def test_a_hold_is_made_only_while_its_expected_set_instance_is_current(store, tmp_path):
+    store.create("acme", [benchmark_task(tmp_path, "add", "math"), benchmark_task(tmp_path, "sub", "plain")])
+    math, _ = store.stored_sets.create("acme", "benchmark", name="math")
+
+    held = store.holds.hold("acme", "coding", "benchmark", "math", "train", expected_instance_id=math.instance_id)
+    assert held == ScenarioHold("coding", "benchmark", "math", "train", 1)
+
+    # Mismatch, or an absent set: no hold and no use begins.
+    for name, instance_id, state in (
+        ("math", "other", f"instance {math.instance_id!r}"),
+        ("plain", math.instance_id, "absent"),
+    ):
+        with pytest.raises(SetRevisionConflictError, match=state) as refused:
+            store.holds.hold("acme", "coding", "benchmark", name, "eval", expected_instance_id=instance_id)
+        assert refused.value.status == 412 and not refused.value.retryable
+    assert store.holds.of_scenario("acme", "coding") == (held,)
+    assert uses_of(store, "coding") == [("add", "train", "math")]
+
+    # A trajectory set has an instance too; a collection does not.
+    day, _ = store.stored_sets.create("acme", "trajectory_set", name="day-1")
+    hold = store.holds.hold("acme", "review", "trajectory_set", "day-1", "train", expected_instance_id=day.instance_id)
+    assert hold.kind == "trajectory_set"
+    store.task_collections.write("acme", TaskCollection("all", ("math",)))
+    for kind, name, instance_id, message in (
+        ("collection", "all", math.instance_id, "only a hold of a benchmark or a trajectory_set"),
+        ("benchmark", "math", "a b", "set_instance_id matches"),
+    ):
+        with pytest.raises(ValueError, match=message):
+            store.holds.hold("acme", "other", kind, name, "train", expected_instance_id=instance_id)
+    assert store.holds.of_scenario("acme", "other") == ()
+
+    # No expected instance checks nothing, also for a set that only the metadata of its items names.
+    assert store.holds.hold("acme", "coding", "benchmark", "plain", "eval").item_count == 1
+
+
+def test_concurrent_creates_keep_the_set_instance_check_of_each_create(open_durable_store):
+    with closing(open_durable_store()) as store, ThreadPoolExecutor(max_workers=8) as pool:
+        day, _ = store.stored_sets.create("acme", "trajectory_set", name="day-1")
+
+        def create(index: int) -> str:
+            # Creates of one group can share a transaction: a refused one must not refuse the others.
+            instance_id = day.instance_id if index % 2 == 0 else "other"
+            try:
+                store.create(
+                    "acme",
+                    [trajectory(f"t{index}", trajectory_sets=["day-1"])],
+                    expected_instance_ids={"trajectory_set": {"day-1": instance_id}},
+                )
+            except SetRevisionConflictError:
+                return "refused"
+            return "stored"
+
+        assert list(pool.map(create, range(16))) == ["stored", "refused"] * 8
+        stored = {item.item_id for item in store.query("acme", ItemFilter(kind="trajectory"))}
+    assert stored == {f"t{index}" for index in range(0, 16, 2)}
 
 
 def test_concurrent_creates_of_one_source_make_one_set(open_durable_store):

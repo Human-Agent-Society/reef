@@ -464,6 +464,7 @@ components:
           owner: {$ref: ../messages.schema.json#/$defs/DataImportRequest/properties/owner}
           uri: {$ref: ../messages.schema.json#/$defs/DataImportRequest/properties/uri}
           metadata: {$ref: ../messages.schema.json#/$defs/DataImportRequest/properties/metadata}
+          set_instances: {$ref: ../messages.schema.json#/$defs/DataImportRequest/properties/set_instances}
           transfer_id: {$ref: common.yaml#/components/schemas/Identifier}
           ordering_key: {$ref: common.yaml#/components/schemas/Identifier}
           available_at: {$ref: common.yaml#/components/schemas/UtcTime}

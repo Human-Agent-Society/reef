@@ -12,6 +12,7 @@ Each queue has one service that takes its items, so a worker of one service neve
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Literal, Self, get_args
@@ -50,7 +51,7 @@ IMPORT_ITEM_KINDS = ("task", "trajectory")
 EXPORT_OPTIONAL_KEYS = ("ids", "kind", "scenario")
 
 URI_ERROR = "a transfer names a uri such as s3://bucket/prefix or file:///path"
-IMPORT_KEYS_ERROR = "an import holds only 'uri' and 'metadata', an object"
+IMPORT_KEYS_ERROR = "an import holds 'uri', 'metadata', an object, and optionally 'set_instances', an object"
 IMPORT_KIND_ERROR = f"an import's metadata.kind is one of {', '.join(IMPORT_ITEM_KINDS)}"
 EXPORT_KEYS_ERROR = "an export holds 'uri', and 'ids', 'set', or the query fields 'kind' and 'scenario'"
 EXPORT_IDS_ERROR = f"an export's ids are 1 to {MAX_QUERY_LIMIT} item IDs, without query fields or 'set'"
@@ -60,6 +61,41 @@ EXPORT_SET_ERROR = (
     f"an export's set is an object with 'kind' in {', '.join(EXPORT_SET_KINDS)} and a non-empty string 'name'"
 )
 EXPORT_SET_CONFLICT_ERROR = "an export's set cannot be combined with 'ids', 'kind', or 'scenario'"
+
+#: The form of the instance ID of a stored set (``StoredSet.instance_id``): letters, digits, ``_`` and ``-``.
+INSTANCE_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
+def check_set_instances(value: object) -> dict[str, dict[str, str]]:
+    """Return ``value`` as a dict if it gives the expected instance of each of some stored sets (RFC #2953).
+
+    The value is a JSON object with at least one key. Each key is a set kind of ``EXPORT_SET_KINDS``. Each value is a
+    JSON object with at least one key: a non-empty set name, mapped to the instance ID that the caller read for that
+    set, a string that matches ``INSTANCE_ID_PATTERN``. An item write or an import sends it as ``set_instances``.
+
+    Raises:
+        MessageError: ``value`` is not of this form. The message names the first part that is wrong.
+    """
+    if not isinstance(value, Mapping) or not value:
+        raise MessageError("set_instances is an object that names at least one set kind", key="set_instances")
+    checked: dict[str, dict[str, str]] = {}
+    for kind, names in value.items():
+        if kind not in EXPORT_SET_KINDS:
+            raise MessageError(
+                f"a set kind of set_instances is one of {', '.join(EXPORT_SET_KINDS)}", key="set_instances"
+            )
+        if not isinstance(names, Mapping) or not names:
+            raise MessageError(f"set_instances.{kind} is an object that names at least one set", key="set_instances")
+        for name, instance_id in names.items():
+            if not isinstance(name, str) or not name:
+                raise MessageError(f"a set name of set_instances.{kind} is a non-empty string", key="set_instances")
+            if not isinstance(instance_id, str) or not INSTANCE_ID_PATTERN.fullmatch(instance_id):
+                raise MessageError(
+                    f"set_instances.{kind}.{name} is an instance ID that matches {INSTANCE_ID_PATTERN.pattern}",
+                    key="set_instances",
+                )
+        checked[kind] = dict(names)
+    return checked
 
 
 def transfer_uri(body: Mapping[str, JsonValue]) -> str:
@@ -110,6 +146,10 @@ class DataImportRequest(Message):
     - ``metadata`` (object): the metadata of each item that the import stores. Its ``kind`` is ``"task"`` (each Harbor
       task directory becomes a task item) or ``"trajectory"`` (each line of a JSON Lines file becomes a trajectory
       item).
+    - ``set_instances`` (object, optional): the instance ID that the client read for each of some stored sets of
+      the items, by set kind and set name (``check_set_instances``, RFC #2953). Each named set is in ``metadata``.
+      Each transaction of the import stores its items only when each named set exists with this instance ID. The
+      key is absent when the client sent none.
 
     Purpose: the data service's routes make it in ``start_transfer`` (``of_body``); the data service's ``DataImport``
     runs it, and the transfer status route (``transfer_json``) shows its body.
@@ -118,6 +158,7 @@ class DataImportRequest(Message):
     owner: str
     uri: str
     metadata: dict[str, JsonValue]
+    set_instances: dict[str, dict[str, str]] | None = None
 
     def __post_init__(self) -> None:
         read_text({"owner": self.owner}, "owner")
@@ -125,6 +166,8 @@ class DataImportRequest(Message):
             raise MessageError(URI_ERROR)
         if not isinstance(self.metadata, Mapping) or self.metadata.get("kind") not in IMPORT_ITEM_KINDS:
             raise MessageError(IMPORT_KIND_ERROR)
+        if self.set_instances is not None:
+            check_set_instances(self.set_instances)
 
     @property
     def kind(self) -> str:
@@ -132,7 +175,10 @@ class DataImportRequest(Message):
         return str(self.metadata["kind"])
 
     def to_json(self) -> dict[str, JsonValue]:
-        return {"owner": self.owner, "uri": self.uri, "metadata": dict(self.metadata)}
+        value: dict[str, JsonValue] = {"owner": self.owner, "uri": self.uri, "metadata": dict(self.metadata)}
+        if self.set_instances is not None:
+            value["set_instances"] = {kind: dict(names) for kind, names in self.set_instances.items()}
+        return value
 
     def body(self) -> dict[str, JsonValue]:
         """The request body: ``to_json()`` without ``owner``."""
@@ -147,14 +193,16 @@ class DataImportRequest(Message):
         """The import of ``owner`` that the request ``body`` asks for.
 
         Raises:
-            MessageError: ``body`` is not ``{uri, metadata}`` as the class docstring defines them. The message
-                names the first check that fails: the ``uri``, the keys, then ``metadata.kind``.
+            MessageError: ``body`` is not ``{uri, metadata, set_instances?}`` as the class docstring defines them.
+                The message names the first check that fails: the ``uri``, the keys, ``metadata.kind``, then
+                ``set_instances``.
         """
         uri = transfer_uri(body)
         metadata = body.get("metadata")
-        if body.keys() != {"uri", "metadata"} or not isinstance(metadata, Mapping):
+        if body.keys() - {"set_instances"} != {"uri", "metadata"} or not isinstance(metadata, Mapping):
             raise MessageError(IMPORT_KEYS_ERROR)
-        return cls(owner, uri, dict(metadata))
+        set_instances = body.get("set_instances")
+        return cls(owner, uri, dict(metadata), None if set_instances is None else check_set_instances(set_instances))
 
 
 @dataclass(frozen=True)
@@ -516,6 +564,7 @@ __all__ = [
     "DATA_SYNC_QUEUE",
     "EXPORT_SET_KINDS",
     "IMPORT_ITEM_KINDS",
+    "INSTANCE_ID_PATTERN",
     "ITEM_KINDS",
     "MAX_QUERY_LIMIT",
     "OWNER_SCOPED_KINDS",
@@ -529,4 +578,5 @@ __all__ = [
     "ItemCount",
     "ItemKind",
     "check_owner",
+    "check_set_instances",
 ]
