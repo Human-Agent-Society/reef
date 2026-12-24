@@ -51,7 +51,9 @@ from reef.control.scenario.scenario import Scenario
 from reef.control.scenario.snapshot_files import ScenarioArtifactFiles
 from reef.control.scenario.training_starts import resume_training_starts
 from reef.control.trainers.builder import ComponentTrainerSpecs, TrainerSpec, build_trainers, trainer_component
+from reef.control.trainers.job_loop import JobLoopState
 from reef.control.trainers.trainer import ComponentTrainer
+from reef.control.trainers.trainer_types import record_component
 from reef.control.trainers.training_slot import TrainingSlot
 from reef.control.training_requests import TrainingRequestQueue
 from reef.core.activation import ActivationRule
@@ -399,6 +401,45 @@ class ScenarioFactory:
         if settings.activation is not None:
             return settings.activation
         return activation_setting(recipe.activation)
+
+    def trained_components(self, scenario: str, settings: ScenarioSettings) -> set[str]:
+        """The components that ``scenario`` trains with ``settings``, without a load: those of its trainers that have a
+        job component. Raise ``PluginConfigError`` or ``RecipeConfigError`` for a recipe that is refused."""
+        recipe = self.scenario_recipe(scenario, settings)
+        components = scenario_components(self.live)
+        requested = request_components(recipe, self.live, settings)
+        if requested:
+            return {trainer_component(component, components) for component in requested}
+        specs = read_trainer_specs(recipe, self.live)
+        if isinstance(specs, ComponentTrainerSpecs):
+            return {name for name, spec in specs.specs.items() if spec.job_component is not None}
+        return set() if specs.job_component is None else {trainer_component(specs.component, components)}
+
+    def running_components(self, scenario: str) -> set[str]:
+        """The components whose newest training commit in the log of ``scenario`` names a running job. A commit whose
+        component is unknown (``record_component``) counts for none. It reads the store, so no instance must be loaded:
+        a loaded one can be about to commit a job."""
+        components = scenario_components(self.live)
+        store = self.storage.open(scenario)
+        try:
+            records = store.history()
+        finally:
+            store.close()
+        stores = self.storage.read_trainer_stores(scenario) or TrainerStores(told_owner(records))
+        newest: dict[str, CommitRecord] = {}
+        for record in records:
+            if record.operation != "training" or record.algorithm_state is None:
+                continue
+            component = components.names[0] if components.single else record_component(record, stores)
+            if component is not None:
+                newest[component] = record
+        return {
+            component
+            for component, record in newest.items()
+            if record.algorithm_state is not None
+            and {"job", "jobs"} & set(record.algorithm_state)
+            and JobLoopState.from_dict(record.algorithm_state).jobs
+        }
 
     def mounted_recipe(self, scenario: str, recipe: Mapping[str, Any]) -> Recipe:
         """The recipe that ``scenario`` mounts as ``recipe`` (``ScenarioSettings.recipe``), checked.

@@ -21,6 +21,7 @@ from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.artifact.sources import DirectorySource
 from reef.control.dispatcher import Dispatcher
 from reef.control.recipe.base import Recipe
+from reef.control.recipe.errors import RecipeConfigError
 from reef.control.recipe.rounds.store import scenario_recipe_rounds
 from reef.control.recipe.sources import DirectorySources, source_digest
 from reef.control.recipe.stages import PipelineSpec
@@ -798,51 +799,144 @@ class OneRecipe(RecipeLoader):
         return self.recipe
 
 
+class HeldHarness:
+    """The harness jobs of ``deployment``, which run until ``finish``. While ``submitting`` is clear, a submission waits
+    before the backend has the job."""
+
+    def __init__(self, deployment: Deployment, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.component = deployment.harness
+        self.entered = threading.Event()
+        self.submitting = threading.Event()
+        self.submitting.set()
+        self.running: list[TrainingJob] = []
+        monkeypatch.setattr(self.component, "submit", self.submit)
+
+    def submit(self, job: TrainingJob) -> None:
+        self.entered.set()
+        assert self.submitting.wait(20)
+        if job.job_id not in self.component.statuses:
+            self.component.statuses[job.job_id] = JobStatus(job.job_id, "running")
+            self.running.append(job)
+
+    def finish(self) -> None:
+        (job,) = self.running
+        self.component.statuses[job.job_id] = JobStatus(job.job_id, "finished", self.component.train(job))
+
+
+async def mount_weights(client: TestClient, dispatcher: Dispatcher) -> tuple[int, str]:
+    """The answer to the mount of a recipe that trains the weights alone on ``s``."""
+    stages = job_sized_stages(PipelineSpec(NoSamples, SFTJobData))
+    dispatcher.lifecycle.registry.factory.recipes = OneRecipe(
+        WeightsRecipe(pipeline_stages=stages, training_mode="manual")
+    )
+    body = {"recipe": {"implementation": "tests.support.component_trainers:WeightsRecipe"}}
+    answer = await client.post("/reef/scenarios/s/update", headers=AUTH, json=body)
+    return answer.status, await answer.text()
+
+
 @pytest.mark.integration
-@pytest.mark.parametrize("loaded", [True, False])
-def test_a_recipe_that_would_leave_a_running_job_alone_waits_for_its_end(
-    tmp_path: Path, monkeypatch, loaded: bool
+@pytest.mark.parametrize("state", ["submitting", "running", "unloaded"])
+def test_a_recipe_that_would_leave_a_harness_job_alone_waits_for_its_end(
+    tmp_path: Path, monkeypatch, state: str
 ) -> None:
     deployment = Deployment(tmp_path)
-    running: list[TrainingJob] = []
-
-    def start(job: TrainingJob) -> None:
-        deployment.harness.statuses.setdefault(job.job_id, JobStatus(job.job_id, "running"))
-        running.append(job)
-
-    monkeypatch.setattr(deployment.harness, "submit", start)
-    weights = WeightsRecipe(
-        pipeline_stages=job_sized_stages(PipelineSpec(NoSamples, SFTJobData)), training_mode="manual"
-    )
+    held = HeldHarness(deployment, monkeypatch)
+    if state == "submitting":
+        held.submitting.clear()
 
     async def check(client: TestClient, dispatcher: Dispatcher) -> None:
         registry = dispatcher.lifecycle.registry
-        registry.factory.recipes = OneRecipe(weights)
         await train(client, **HARNESS_REQUEST)
-        job = await first_job(running, deployment.weights.jobs)
-
-        async def mount() -> tuple[int, str]:
-            body = {"recipe": {"implementation": "tests.support.component_trainers:WeightsRecipe"}}
-            answer = await client.post("/reef/scenarios/s/update", headers=AUTH, json=body)
-            return answer.status, await answer.text()
-
-        async with asyncio.timeout(20):
-            while not job_state(registry.require("s"), "harness").jobs:
-                await asyncio.sleep(0.02)
-        if not loaded:
+        # A second request waits behind the job: a refused recipe must not fail it.
+        waiting = await train(client, **{**HARNESS_REQUEST, "text": "second"})
+        assert await asyncio.to_thread(held.entered.wait, 20)
+        if state != "submitting":
+            async with asyncio.timeout(20):
+                while not job_state(registry.require("s"), "harness").jobs:
+                    await asyncio.sleep(0.02)
+        if state == "unloaded":
             with registry.lock_for("s"):
                 registry.unload("s").close()
-        status, text = await mount()
-        assert status == 409 and "training_job_running" in text and job.job_id in text
-        # The refused recipe is not stored, and the scenario still finishes the job.
-        assert dispatcher.storage.read_settings("s").recipe is None
-        trained = deployment.harness.train(job)
-        deployment.harness.statuses[job.job_id] = JobStatus(job.job_id, "finished", trained)
-        await settled(dispatcher, 1)
-        assert (await mount())[0] == 200
+        writes: list[object] = []
+        write_settings = dispatcher.storage.write_settings
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                dispatcher.storage,
+                "write_settings",
+                lambda name, settings: (writes.append(settings), write_settings(name, settings)),
+            )
+            status, text = await mount_weights(client, dispatcher)
+        assert status == 409 and "training_job_running" in text and "harness" in text
+        # Reef checks before it stores anything, so a stop of control cannot leave the refused recipe.
+        assert writes == [] and dispatcher.storage.read_settings("s").recipe is None
+        requests = registry.get_or_create("s").training_requests
+        assert request_failure(requests.get(waiting["request_id"])) is None
+        held.submitting.set()
+        async with asyncio.timeout(20):
+            while not held.running:
+                await asyncio.sleep(0.02)
+        held.finish()
+        async with asyncio.timeout(20):
+            while len(held.running) < 2:
+                await asyncio.sleep(0.02)
+        held.running.pop(0)
+        held.finish()
+        await settled(dispatcher, 2)
+        status, text = await mount_weights(client, dispatcher)
+        assert status == 200, text
         assert [entry.component for entry in registry.require("s").trainers] == ["weights"]
 
     deployment.run(check)
+
+
+@pytest.mark.integration
+def test_a_refused_recipe_leaves_the_trainers_of_the_scenario_at_work(tmp_path: Path, monkeypatch) -> None:
+    deployment = Deployment(tmp_path)
+
+    async def check(client: TestClient, dispatcher: Dispatcher) -> None:
+        registry = dispatcher.lifecycle.registry
+        registry.get_or_create("s")
+
+        def fail(*args: object, **values: object) -> Scenario:
+            raise RecipeConfigError("the load fails")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(registry.factory, "recover_scenario", fail)
+            assert (await mount_weights(client, dispatcher))[0] == 400
+        await train(client, **HARNESS_REQUEST)
+        await settled(dispatcher, 1)
+        assert len(deployment.harness.jobs) == 1
+
+    deployment.run(check)
+
+
+@pytest.mark.integration
+def test_a_running_job_of_the_only_component_refuses_a_recipe_that_trains_nothing(tmp_path: Path, monkeypatch) -> None:
+    deployment = Deployment(tmp_path)
+    held = HeldHarness(deployment, monkeypatch)
+
+    async def check(client: TestClient, dispatcher: Dispatcher) -> None:
+        registry = dispatcher.lifecycle.registry
+        await train(client, parameters={"objective": "reefine"})
+        async with asyncio.timeout(20):
+            while not registry.require("s").trainers[0].trainer.job_running:
+                await asyncio.sleep(0.02)
+        registry.factory.recipes = OneRecipe(Recipe())
+        body = {"recipe": {"implementation": "reef.control.recipe.base:Recipe"}}
+        for loaded in (True, False):
+            if not loaded:
+                with registry.lock_for("s"):
+                    registry.unload("s").close()
+            refused = await client.post("/reef/scenarios/s/update", headers=AUTH, json=body)
+            assert refused.status == 409, await refused.text()
+        registry.require("s")
+        async with asyncio.timeout(20):
+            while not held.running:
+                await asyncio.sleep(0.02)
+        held.finish()
+        await settled(dispatcher, 1)
+
+    deployment.run(check, "harness")
 
 
 @pytest.mark.integration

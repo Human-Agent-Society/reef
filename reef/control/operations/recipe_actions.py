@@ -146,9 +146,6 @@ def train(dispatcher: Dispatcher, credential: RoundCredential, body: Mapping[str
         if parameters.get("objective", objective) != objective:
             raise ValueError("objective and parameters.objective name two objectives")
         parameters = {**parameters, "objective": require_text(objective, "objective")}
-    named = require_text(parameters.get("objective"), "objective")
-    if "harness" in parameters:
-        raise ValueError("a train action takes no parameters.harness: objective names the method")
     request: dict[str, JsonValue] = {
         "session": "",
         "artifact_id": "",
@@ -164,8 +161,6 @@ def train(dispatcher: Dispatcher, credential: RoundCredential, body: Mapping[str
     fingerprint = fingerprint_of({"key": key, **request})
     with dispatcher.lifecycle.access.locked(credential.scenario) as current:
         run = permitted_run(dispatcher, credential, "train")
-        if named not in run.objectives:
-            raise RoundPermissionError(f"the recipe's permissions.objectives do not list {named!r}")
         rounds = scenario_recipe_rounds(current, credential.run_id)
         filed = rounds.filed_request(key)
         if filed is not None:
@@ -173,6 +168,12 @@ def train(dispatcher: Dispatcher, credential: RoundCredential, body: Mapping[str
                 raise ActionConflictError(f"the run used the key {key!r} for another train request")
             # Filed before: the queue may have dropped the request since, and filing it again would queue it again.
             return {"request_id": request_id}
+        # After the filed requests: an older Reef filed some without an objective, and a script repeats its calls.
+        named = require_text(parameters.get("objective"), "objective")
+        if "harness" in parameters:
+            raise ValueError("a train action takes no parameters.harness: objective names the method")
+        if named not in run.objectives:
+            raise RoundPermissionError(f"the recipe's permissions.objectives do not list {named!r}")
         try:
             # The fingerprint leaves the component out: the run has one target.
             targeted = {**request, "component": run.target}

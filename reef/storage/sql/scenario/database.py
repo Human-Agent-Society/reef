@@ -66,6 +66,7 @@ class SQLScenarioDatabase(Closeable):
             owner_change_step=values.get("owner_change_step"),
             artifact_evaluation=values.get("artifact_evaluation"),
             activation=values.get("activation"),
+            activation_from_recipe=values.get("activation_from_recipe", False),
             owner=values.get("owner"),
             serving_config=ServingConfig.from_json(values.get("serving_config", {})),
             serves=values.get("serves", True),
@@ -111,8 +112,9 @@ class SQLScenarioDatabase(Closeable):
         return changed
 
     def write_settings(self, settings: ScenarioSettings) -> None:
-        """Replace the stored settings in one transaction; a ``None`` setting, a true ``serves`` and an empty
-        ``samples_config`` are not stored. The scenario's ``TrainerStores`` stay."""
+        """Replace the stored settings in one transaction; a ``None`` setting, a true ``serves``, a false
+        ``activation_from_recipe`` and an empty ``samples_config`` are not stored. The scenario's ``TrainerStores``
+        stay."""
         table = self._settings.table
         values = {
             "owner_change_step": settings.owner_change_step,
@@ -120,6 +122,7 @@ class SQLScenarioDatabase(Closeable):
                 None if settings.artifact_evaluation is None else dict(settings.artifact_evaluation)
             ),
             "activation": None if settings.activation is None else dict(settings.activation),
+            "activation_from_recipe": settings.activation_from_recipe or None,
             "owner": settings.owner,
             "serving_config": settings.serving_config.to_json() or None,
             "serves": None if settings.serves else False,

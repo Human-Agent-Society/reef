@@ -95,7 +95,9 @@ class ScenarioSettings:
     artifact with (``None`` evaluates none). ``activation`` is the scenario's
     own activation rule as JSON: ``{"module": <built-in rule>, "config": {...}}``.
     ``None`` follows the deployment's ``activation`` section. The scenario
-    registry checks the rule before it stores it. ``owner`` is the data store
+    registry checks the rule before it stores it. ``activation_from_recipe`` is true when ``activation`` is the
+    rule that the scenario kept from a recipe that it no longer mounts: a recipe that it mounts later applies its own
+    rule in its place. It is false for a rule that a client gave. ``owner`` is the data store
     owner whose items the scenario uses (RFC #1028), a name that passes
     ``check_owner``. It is ``None`` only for a scenario that the data sync has
     not opened yet; the first open sets it. ``serving_config`` is the serving fields that the scenario sets over
@@ -118,6 +120,7 @@ class ScenarioSettings:
 
     artifact_evaluation: Mapping[str, object] | None = None
     activation: Mapping[str, object] | None = None
+    activation_from_recipe: bool = False
     owner: str | None = None
     owner_change_step: Literal["reload", "copy"] | None = None
     serving_config: ServingConfig = field(default_factory=ServingConfig)
@@ -143,6 +146,10 @@ class ScenarioSettings:
             raise ValueError("scenario settings artifact_evaluation must be an object or null")
         if self.activation is not None and not isinstance(self.activation, Mapping):
             raise ValueError("scenario settings activation must be an object or null")
+        if not isinstance(self.activation_from_recipe, bool):
+            raise ValueError("scenario settings activation_from_recipe must be a boolean")
+        if self.activation_from_recipe and (self.activation is None or self.recipe is not None):
+            raise ValueError("scenario settings activation_from_recipe requires an activation and no recipe")
         if self.owner is not None:
             check_owner(self.owner)
         if not isinstance(self.serving_config, ServingConfig):

@@ -7,7 +7,10 @@
 # person's machine installs it with codex plugin add. CODEX_HOME relocates the
 # configuration and the session runs into the run root. The CLI keeps
 # model-generated commands in a workspace-write sandbox and never waits for an
-# approval during a benchmark run.
+# approval during a benchmark run. In a task's container that sandbox refuses
+# every command when another user owns the working directory, and it cuts the
+# commands off from the task's own services: there the container is the
+# boundary (container_argv).
 name: codex
 binary: codex
 install:
@@ -64,6 +67,20 @@ run:
       - workspace-write
       - --skip-git-repo-check
       # "--" ends the options: an instruction that starts with "-" is the prompt, not an option.
+      - --
+      - "{task}"
+    # argv with Codex's own sandbox off.
+    container_argv:
+      - exec
+      - --json
+      - --strict-config
+      - --config
+      - approval_policy="never"
+      - --config
+      - web_search="disabled"
+      - --sandbox
+      - danger-full-access
+      - --skip-git-repo-check
       - --
       - "{task}"
     # Where the skills of a Harbor task go (environment.skills_dir): the agent's own skills directory.

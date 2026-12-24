@@ -29,11 +29,12 @@ from reef.control.scenario.factory import ScenarioFactory
 from reef.control.scenario.live_objects import check_method_configs, check_source_recipes, harness_adapter
 from reef.control.scenario.registration import ItemStart, ModelStart
 from reef.control.scenario.scenario import Scenario
+from reef.control.trainers.trainer import Trainer
 from reef.core.activation import ActivationRule
 from reef.core.errors import ScenarioCapacityFullError, ScenarioNotFoundError, TrainingJobRunningError
 from reef.core.plugins import PluginConfigError
 from reef.core.work.data import check_owner
-from reef.evaluation.activation import check_rule_can_activate
+from reef.evaluation.activation import built_in_setting, check_rule_can_activate
 from reef.protocol.base import ReefError
 from reef.protocol.samples import SAMPLE_KINDS
 from reef.storage.scenario.store import ScenarioSettings, checked_recipe, recipe_sha256
@@ -267,6 +268,7 @@ class ScenarioRegistry:
         serves: bool = True,
         recipe: Mapping[str, Any] | None = None,
         owner: str | None = None,
+        activation: Mapping[str, object] | None = None,
     ) -> Scenario | None:
         """Resolve a scenario, creating it when allowed.
 
@@ -282,14 +284,18 @@ class ScenarioRegistry:
         scenario keeps no recipe. An existing scenario ignores ``recipe``, which ``set_recipe`` mounts. The caller
         checks ``recipe`` first (``check_recipe``). A created scenario has the owner ``owner``, or its own name when it
         is None, from its first load on; an existing scenario ignores ``owner``. ``check_owner_change`` checks
-        ``owner`` here, and raises ``ValueError`` for one that the new scenario cannot have.
+        ``owner`` here, and raises ``ValueError`` for one that the new scenario cannot have. A created scenario stores
+        ``activation`` as its ``ScenarioSettings.activation``, with the other settings and before it is registered, so no
+        reader sees it with another rule; an existing scenario ignores ``activation``. The caller checks it first
+        (``DispatcherSettings.creation_activation``).
 
         The settings of a name count only once the name is registered. A creation stores its settings, then registers
         the scenario, so a process that stops between the two leaves settings of no scenario. The next creation of the
         name replaces them.
 
         A creation that is refused before the registration stores nothing. When the first load fails after it, the
-        scenario exists, with its start, ``serves`` and ``owner`` and without ``recipe``: the next call loads it. The
+        scenario exists, with its start, ``serves``, ``owner`` and ``activation`` and without ``recipe``: the next call
+        loads it. The
         registration is not undone, because another process that follows the registrations may already use it.
         """
         if allow_implicit_creation is None:
@@ -299,7 +305,7 @@ class ScenarioRegistry:
                 if not self.directory.has(scenario):
                     return None
                 return self._resolve(scenario, start, serves, recipe, owner, known_existing=True)
-            return self._resolve(scenario, start, serves, recipe, owner)
+            return self._resolve(scenario, start, serves, recipe, owner, activation)
 
     def get_loaded(self, scenario: str) -> Scenario | None:
         """The loaded instance, or None: nothing is created or recovered, and the scenario's lock is not taken.
@@ -356,18 +362,7 @@ class ScenarioRegistry:
                 self._procedure_locks[scenario] = lock
             return lock
 
-    def check_running_jobs(self, instance: Scenario) -> None:
-        """Raise ``TrainingJobRunningError`` when ``instance``, which runs another recipe than before, leaves a running
-        job without a trainer (``Scenario.unattended_jobs``)."""
-        jobs = instance.unattended_jobs()
-        if jobs:
-            names = ", ".join(f"{job_id} ({component})" for job_id, component in jobs.items())
-            raise TrainingJobRunningError(
-                f"scenario {instance.name!r} runs the training job {names}, whose component the recipe does not train: "
-                "wait for its end, or cancel it"
-            )
-
-    def reload(self, scenario: str, *, new_recipe: bool = False) -> Scenario:
+    def reload(self, scenario: str) -> Scenario:
         """Rebuild a scenario from durable state after a training failure, or after ``set_recipe`` stored a new
         recipe.
 
@@ -375,17 +370,12 @@ class ScenarioRegistry:
         instance goes to the lifecycle's ``close_replaced``. The new instance
         goes to ``scenario_reloaded``, so its trainers queue a record selection
         for the records after their recovered progress.
-
-        With ``new_recipe``, the recipe changed: raise ``TrainingJobRunningError``, and keep the instance that serves,
-        when a running job would have no trainer (``check_running_jobs``).
         """
         with self.lock_for(scenario):
             recovered = self.factory.load_or_create(scenario)
             with self.procedure_lock(scenario):
                 self.apply_stored_settings(recovered)
                 try:
-                    if new_recipe:
-                        self.check_running_jobs(recovered)
                     # The same rule as a first load: a refused binding keeps the instance that serves.
                     self.bind_loaded_training(recovered)
                 except BaseException:
@@ -601,10 +591,10 @@ class ScenarioRegistry:
         except (PluginConfigError, RecipeConfigError) as exc:
             raise ValueError(f"scenario {scenario!r} refused the recipe: {exc}") from exc
 
-    def set_recipe(self, scenario: str, recipe: Mapping[str, Any] | None) -> Scenario:
+    def set_recipe(self, scenario: str, recipe: Mapping[str, Any]) -> Scenario:
         """Store ``recipe`` as the ``ScenarioSettings.recipe`` of an existing scenario, and load the scenario again,
-        so that it runs that recipe; None unmounts the scenario's recipe, and the scenario runs the recipe of a
-        scenario that mounts none (``RecipeLoader.unmounted``).
+        so that it runs that recipe. ``DispatcherSettings.remove_recipe`` unmounts it. The activation rule of the
+        recipe applies unless a client gave the scenario its own (``ScenarioSettings.activation_from_recipe``).
 
         The recipe is checked first (``check_recipe``). The new instance recovers as a restart does: a running job
         goes on, and each trainer reads the records after its committed progress again, so the new recipe makes the
@@ -623,28 +613,77 @@ class ScenarioRegistry:
         with self.lock_for(scenario):
             if not self.directory.has(scenario):
                 raise ScenarioNotFoundError(f"unknown scenario {scenario!r}")
-            if recipe is not None:
-                self.check_recipe(scenario, recipe)
+            self.check_recipe(scenario, recipe)
             settings = self.storage.read_settings(scenario)
-            changed = replace(settings, recipe=recipe)
-            current = self.get_optional(scenario)
-            if current is not None and recipe_sha256(changed.recipe) == current.recipe_sha256:
-                return current
+            # The rule of the recipe that the scenario mounted before gives way to the rule of this one.
+            activation = None if settings.activation_from_recipe else settings.activation
+            changed = replace(settings, recipe=recipe, activation=activation, activation_from_recipe=False)
+            return self.replace_recipe(scenario, settings, changed)
+
+    def replace_recipe(self, scenario: str, settings: ScenarioSettings, changed: ScenarioSettings) -> Scenario:
+        """Store ``changed`` in place of ``settings``, the stored settings of an existing scenario, in one write, and
+        load the scenario with it. Nothing happens when they are equal and the loaded scenario runs their ``recipe``.
+
+        Raise ``ValueError`` when the scenario refuses to load with ``changed``; then, as after any other failure,
+        ``settings`` are stored again, and the loaded instance stays as it was. Raise ``TrainingJobRunningError``
+        before anything changes while a job runs, or is being submitted, whose component the scenario would not train
+        any more. The caller holds the scenario's lock.
+        """
+        current = self.get_optional(scenario)
+        # Python finds recipes equal that differ in 1 and true, so the digests decide too.
+        if changed == settings and current is not None and recipe_sha256(changed.recipe) == current.recipe_sha256:
+            return current
+        stopped = self.stop_dropped_trainers(scenario, changed, current)
+        try:
             self.storage.write_settings(scenario, changed)
-            try:
-                if current is None:
-                    loaded = self._resolve(scenario, None, True)
-                    self.check_running_jobs(loaded)
-                    return loaded
-                return self.reload(scenario, new_recipe=True)
-            except BaseException as exc:
-                # Keep the previous instance if reload failed before publishing; otherwise unload the new one so
-                # storage and the registry stay consistent.
-                self.rollback_settings(scenario, settings, previous=current)
-                if isinstance(exc, PluginConfigError | RecipeConfigError | NotImplementedError):
-                    # NotImplementedError: the recipe's stages do not implement its training_mode.
-                    raise ValueError(f"scenario {scenario!r} refused the recipe: {exc}") from exc
-                raise
+            if current is None:
+                return self._resolve(scenario, None, True)
+            return self.reload(scenario)
+        except BaseException as exc:
+            for trainer in stopped:
+                trainer.take_jobs()
+            # Keep the previous instance if reload failed before publishing; otherwise unload the new one so
+            # storage and the registry stay consistent.
+            self.rollback_settings(scenario, settings, previous=current)
+            if isinstance(exc, PluginConfigError | RecipeConfigError | NotImplementedError):
+                # NotImplementedError: the recipe's stages do not implement its training_mode.
+                raise ValueError(f"scenario {scenario!r} refused the recipe: {exc}") from exc
+            raise
+
+    def stop_dropped_trainers(
+        self, scenario: str, changed: ScenarioSettings, current: Scenario | None
+    ) -> tuple[Trainer, ...]:
+        """Stop the trainers of ``current``, the loaded instance or None, whose component the scenario does not train with
+        ``changed``: they submit no job any more (``Trainer.stop_jobs``). Return them.
+
+        Raise ``TrainingJobRunningError`` when one of them has a job that runs or is being submitted, or when the log of
+        a scenario that is not loaded names a running job of such a component; then every trainer takes jobs as before.
+        Raise ``ValueError`` when the recipe of ``changed`` is refused.
+        """
+        try:
+            trained = self.factory.trained_components(scenario, changed)
+        except (PluginConfigError, RecipeConfigError) as exc:
+            raise ValueError(f"scenario {scenario!r} refused the recipe: {exc}") from exc
+        stopped: list[Trainer] = []
+        running: set[str] = set()
+        if current is None:
+            running = self.factory.running_components(scenario) - trained
+        else:
+            for entry in current.trainers:
+                if not entry.trainer.trains or entry.component in trained:
+                    continue
+                if entry.trainer.stop_jobs():
+                    stopped.append(entry.trainer)
+                else:
+                    running.add(entry.component)
+        if running:
+            for trainer in stopped:
+                trainer.take_jobs()
+            raise TrainingJobRunningError(
+                f"scenario {scenario!r} runs a training job of {', '.join(sorted(running))}, which the scenario would not "
+                "train any more: wait for the end of the job, or cancel it"
+            )
+        return tuple(stopped)
 
     def check_owner_change(self, scenario: str, present: str, owner: str) -> None:
         """Check that ``scenario``, whose owner is ``present``, can have the owner ``owner``: the same one, or another
@@ -668,6 +707,20 @@ class ScenarioRegistry:
         """The rule that applies to ``scenario`` with ``settings``: its own rule, else the rule of the recipe that it
         mounts, else the default rule (``ScenarioFactory.activation_rule``)."""
         return self.factory.activation_rule(self.factory.scenario_recipe(scenario, settings), settings)
+
+    def activation_without_recipe(self, scenario: str, settings: ScenarioSettings) -> Mapping[str, object]:
+        """The ``ScenarioSettings.activation`` with which ``scenario`` keeps the rule of ``settings`` once it mounts no
+        recipe: its own rule, else the rule of the recipe that it mounts (``built_in_setting``). Raise ``ValueError``,
+        which names the rule, when a scenario cannot store it, and when the recipe does not load."""
+        if settings.activation is not None:
+            return settings.activation
+        try:
+            return built_in_setting(self.activation_rule(scenario, settings))
+        except (PluginConfigError, RecipeConfigError) as exc:
+            raise ValueError(
+                f"scenario {scenario!r} cannot keep the activation rule of its recipe: {exc}. To remove the recipe, "
+                f"send activation with it (POST /reef/scenarios/{scenario}/update)"
+            ) from exc
 
     def effective_activation(self, scenario: str, settings: ScenarioSettings) -> Mapping[str, object]:
         """The JSON form of the rule that applies to ``scenario`` with ``settings``: its own ``activation``, else the
@@ -728,6 +781,7 @@ class ScenarioRegistry:
         serves: bool,
         recipe: Mapping[str, Any] | None = None,
         owner: str | None = None,
+        activation: Mapping[str, object] | None = None,
         *,
         known_existing: bool = False,
     ) -> Scenario:
@@ -745,7 +799,11 @@ class ScenarioRegistry:
         try:
             stored = self.storage.read_settings(scenario)
             # Without a registration, ``stored`` is of a creation that did not finish.
-            initial = ScenarioSettings(recipe=recipe, serves=serves, owner=owner) if created else stored
+            initial = (
+                ScenarioSettings(recipe=recipe, serves=serves, owner=owner, activation=activation)
+                if created
+                else stored
+            )
             # Python finds recipes equal that differ in 1 and true, so a given recipe is always written, here and below.
             if initial != stored or (created and recipe is not None):
                 # Stored before the root, so that the root holds the recipe's default start, and the first load reads

@@ -18,9 +18,8 @@ from reef.control.scenario.live_objects import root_model
 from reef.control.scenario.scenario_artifacts import ScenarioArtifactCatalog
 from reef.control.scenario.training_commits import TrainingCommits
 from reef.control.scenario.training_starts import training_start
-from reef.control.trainers.job_loop import JobLoopState
 from reef.control.trainers.trainer import ComponentTrainer, Trainer
-from reef.control.trainers.trainer_types import committed_jobs, record_component
+from reef.control.trainers.trainer_types import committed_jobs
 from reef.control.training_requests import ScenarioTrainingRequests
 from reef.core.activation import ActivationRule
 from reef.core.artifact_selection import ArtifactSelection
@@ -491,29 +490,6 @@ class Scenario:
             return None
         # With an unknown owner: an older Reef trained weights on requests alone.
         return stores.owner or WEIGHTS_COMPONENT
-
-    def unattended_jobs(self) -> dict[str, str]:
-        """The running jobs that no trainer of this instance finishes: the component of each, by the job's ID. A job
-        is one after another recipe made the scenario train other components than before."""
-        stores = self.commit_artifacts.stores
-        if stores is None:
-            return {}
-        newest: dict[str, CommitRecord] = {}
-        for record in self.store.history():
-            if record.operation != "training" or not isinstance(record.algorithm_state, Mapping):
-                continue
-            component = record_component(record, stores)
-            if component is not None:
-                newest[component] = record
-        for entry in self.trainers:
-            if entry.trainer.trains:
-                newest.pop(entry.component, None)
-        return {
-            job.job_id: component
-            for component, record in newest.items()
-            if record.algorithm_state is not None and {"job", "jobs"} & set(record.algorithm_state)
-            for job in JobLoopState.from_dict(record.algorithm_state).jobs
-        }
 
     def refresh_requests(self) -> None:
         """Give each trainer its queued requests that none of the trainers consumed, and finish the items of those

@@ -201,6 +201,12 @@ def test_the_run_keeps_the_identity_of_a_train_request_after_its_queue_item_is_g
         assert (await same.json())["request_id"] == round_request_id(run_id, "t")
         # Nothing is filed again.
         assert dispatcher.coordination.work_queue.read(TRAINING_REQUESTS_QUEUE, round_request_id(run_id, "t")) is None
+        # An older Reef filed a request without an objective: the script gets its answer again.
+        with dispatcher.lifecycle.access.locked("s") as current:
+            older = {**request, "parameters": {}, "text": f"recipe run {run_id}: old"}
+            scenario_recipe_rounds(current, run_id).write_filed_request("old", fingerprint_of({"key": "old", **older}))
+        repeated = await client.post(f"{ROUND}/train", headers=src, json={"key": "old", "sets": [{"name": "picked"}]})
+        assert repeated.status == 200, await repeated.text()
 
     in_round(dispatcher, check, actions=("train",), objectives=("sft",))
 

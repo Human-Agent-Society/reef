@@ -282,6 +282,8 @@ class Trainer(TrainerJobsBase, TrainerDataHost):
         #: Whether the last job that the trainer tried to submit waits for the training component's check
         #: (``JobCheckPendingError``): the worker then polls, and the next poll submits the job again.
         self.job_check_waits = False
+        #: False once the scenario gets a recipe that does not train this trainer's component (``stop_jobs``).
+        self.takes_jobs = True
         # The result of the last pending commit that went on record: committing it again is a second commit.
         self.recorded_result: TrainingCommit | None = None
         self._lock = Lock()
@@ -388,13 +390,29 @@ class Trainer(TrainerJobsBase, TrainerDataHost):
         """Whether the trainer takes its next job data now. The next job continues the training start unless it is the
         job of a request that names ``train_from`` (``JobLoop.accepts_job``). A failed request submits no job
         (``TrainerJobs.skip_failed_request``): it needs no start and waits for no job. The caller holds the lock."""
-        if self._job_loop is None:
+        if self._job_loop is None or not self.takes_jobs:
             return False
         request = self._pipeline.sample_reads.next_request()
         if request is not None and self._pipeline.requests.failure(request.id) is not None:
             return True
         continues = request is None or request.train_from is None
         return self._job_loop.accepts_job(JobLoopState.from_dict(self._state), continues=continues)
+
+    def stop_jobs(self) -> bool:
+        """Take no job any more, and return True; return False and change nothing while a job runs or a commit is in
+        preparation, such as that of a job that is being submitted."""
+        with self._lock:
+            if self.pending_commit is not None or (
+                self._job_loop is not None and JobLoopState.from_dict(self._state).jobs
+            ):
+                return False
+            self.takes_jobs = False
+            return True
+
+    def take_jobs(self) -> None:
+        """Take jobs again after ``stop_jobs``."""
+        with self._lock:
+            self.takes_jobs = True
 
     def job_slot_free(self) -> bool:
         """Whether ``reserve_job`` can give job data now: data is reserved, or the trainer accepts a job."""
