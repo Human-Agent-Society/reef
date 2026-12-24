@@ -1060,9 +1060,10 @@ def test_a_mount_that_cannot_write_its_files_fails_and_keeps_the_tree(
         assert server.mount("missing")["mounted"] is False
 
 
+@pytest.mark.parametrize("manual_lands_later", [True, False])
 @pytest.mark.parametrize("manual_fails_first", [True, False])
-def test_a_head_that_a_failed_manual_mount_replaced_is_announced_again(
-    tmp_path: Path, reef: FakeReef, manual_fails_first: bool
+def test_a_head_that_a_failed_manual_mount_replaced_is_announced_again_unless_a_later_mount_lands(
+    tmp_path: Path, reef: FakeReef, manual_fails_first: bool, manual_lands_later: bool
 ) -> None:
     reef.publish("r1", {**RULES, **tool_files("shout")})
     with running(pulled_tree(tmp_path, reef, "r1"), follow="head", poll_interval_s=3600.0) as server:
@@ -1093,6 +1094,16 @@ def test_a_head_that_a_failed_manual_mount_replaced_is_announced_again(
             server._drain_if_idle()
             assert manual.wait(5.0)["mounted"] is False
         assert server.artifact_id == "r1"
+
+        if manual_lands_later:
+            # The operator chose r1 after the failure, so the next poll does not replace it. A new head still mounts.
+            assert server.mount("r1")["mounted"] is True
+            server._watch._consider("r2", "poll")
+            assert server.artifact_id == "r1"
+            reef.publish("r3", {**RULES, **tool_files("shout")})
+            server._watch._consider("r3", "poll")
+            assert server.artifact_id == "r3"
+            return
 
         # The next poll names the same head: it mounts now, and a later poll does not mount it again.
         server._watch._consider("r2", "poll")

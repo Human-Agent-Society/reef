@@ -346,7 +346,9 @@ def test_fail_stopped_skips_idle_scenarios_without_loading_and_clear_wait_marks_
         dispatcher_for(tmp_path, live=served_weights_live(StubInferenceRuntime()))
     )
     dispatcher.lifecycle.create_scenario("idle")
-    dispatcher.lifecycle.registry.unload("idle")
+    unloaded = dispatcher.lifecycle.registry.unload("idle")
+    assert unloaded is not None
+    unloaded.close()
     loaded_calls: list[str] = []
     real_require = dispatcher.lifecycle.registry.require
 

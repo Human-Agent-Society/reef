@@ -129,6 +129,8 @@ class HeadWatch:
         self._interval_s = interval_s
         self._mounted = mounted
         self._announced: str | None = None
+        # The head that ``forget`` took from ``_announced``, until a poll names a head or a mount lands.
+        self._forgotten: str | None = None
         self._failure = ""
         self._failure_timed_out = False
         self._lock = threading.Lock()
@@ -136,14 +138,19 @@ class HeadWatch:
         self._thread: threading.Thread | None = None
 
     def mounted(self, artifact_id: str | None) -> None:
+        """``artifact_id`` runs here now. This mount is newer than the lost mount of a forgotten head, so that head
+        counts as announced again: a poll must not undo the mount."""
         with self._lock:
             self._mounted = artifact_id
+            if self._forgotten is not None:
+                self._announced, self._forgotten = self._forgotten, None
 
     def forget(self, artifact_id: str) -> None:
-        """A head whose mount could not even fetch its manifest: the next poll that names it announces it again."""
+        """A head whose mount was lost: its manifest could not be fetched, or a mount that failed replaced it. The next
+        poll that names it announces it again, unless another mount lands first (``mounted``)."""
         with self._lock:
             if self._announced == artifact_id:
-                self._announced = None
+                self._announced, self._forgotten = None, artifact_id
 
     def _consider(self, artifact_id: str | None, source: str) -> None:
         with self._lock:
@@ -153,7 +160,7 @@ class HeadWatch:
             # poll; a head that runs here is announced too, so moving off it later is not news either.
             if artifact_id == self._announced:
                 return
-            self._announced = artifact_id
+            self._announced, self._forgotten = artifact_id, None
             if artifact_id == self._mounted:
                 return
         try:
