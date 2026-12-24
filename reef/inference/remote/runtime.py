@@ -459,6 +459,10 @@ class RemoteEngineGroupLauncher(EngineGroupLauncher):
             raise
         return group
 
+    @property
+    def unstarted_group_count(self) -> int:
+        return len(self.unstarted)
+
     def stop_unstarted(self) -> None:
         """Stop each group of ``unstarted``, and forget the ones that stopped; log the error of each other one. Raise
         ``InferenceOwnerLostError`` when another owner took the engines."""

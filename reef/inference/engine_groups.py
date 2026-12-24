@@ -99,6 +99,12 @@ class EngineGroupLauncher(ABC):
     def capacity(self) -> int: ...
 
     @property
+    def unstarted_group_count(self) -> int:
+        """The number of groups whose start failed and whose engines may still hold GPUs, because their stop failed
+        too. No caller of ``start_group`` got them, so the launcher stops them itself."""
+        return 0
+
+    @property
     @abstractmethod
     def model_path(self) -> str: ...
 
@@ -352,10 +358,14 @@ class EngineGroupsRuntime(LaunchedGroupsRuntime[FullWeightServingRuntime]):
     def named_groups(self) -> tuple[tuple[str, SavedWeightServingRuntime], ...]:
         return (*self.groups.items(), *self.idle.items(), *self.retiring.items())
 
+    def held_group_count(self) -> int:
+        """The number of groups whose engines hold GPUs or may still hold them."""
+        return len(self.named_groups()) + self.launcher.unstarted_group_count
+
     def take_group(self, model: str, refusal: str) -> tuple[str, FullWeightServingRuntime]:
         """An idle group of ``model``, the latest one released, else a new one (``start_group``), with its name.
 
-        When the GPUs hold no further group, the groups of ``retiring`` stop first, then the idle ones, the earliest
+        When the GPUs hold no further group, with the launcher's ``unstarted_group_count`` included, the groups of ``retiring`` stop first, then the idle ones, the earliest
         release first, until one stopped. The result is in none of the collections. Raise as ``start_group`` does, and
         ``ReefError`` when the GPUs hold no further group because a group of ``retiring`` did not stop.
         """
@@ -363,10 +373,10 @@ class EngineGroupsRuntime(LaunchedGroupsRuntime[FullWeightServingRuntime]):
             if self.idle[name].model_path == model:
                 return name, self.idle.pop(name)
         for name in (*self.retiring, *self.idle):
-            if len(self.named_groups()) < self.launcher.capacity:
+            if self.held_group_count() < self.launcher.capacity:
                 break
             self.retire(name, self.retiring.pop(name) if name in self.retiring else self.idle.pop(name))
-        if self.retiring and len(self.named_groups()) >= self.launcher.capacity:
+        if self.retiring and self.held_group_count() >= self.launcher.capacity:
             raise ReefError(f"no GPUs are free: the engine groups {', '.join(self.retiring)} did not stop")
         return self.start_group(model, refusal)
 
@@ -489,7 +499,8 @@ class EngineGroupsRuntime(LaunchedGroupsRuntime[FullWeightServingRuntime]):
     def release(self, name: str) -> None:
         """Forget the binding of the group ``name`` and make the group idle, with its engines paused.
 
-        A group whose engines do not pause stops instead (``retire``).
+        A group whose engines do not pause stops instead (``retire``). ``InferenceOwnerLostError`` when another owner
+        took the engines: the group then goes to ``retiring``, and this process must serve no more.
         """
         group = self.groups.pop(name)
         binding = self.bindings.pop(name, None)
@@ -497,6 +508,9 @@ class EngineGroupsRuntime(LaunchedGroupsRuntime[FullWeightServingRuntime]):
             self.active.pop(binding.scenario)
         try:
             group.release_checkpoint()
+        except InferenceOwnerLostError:
+            self.retiring[name] = group
+            raise
         except Exception:
             logger.exception("the engine group %s did not pause after its release, so it stops", name)
             self.retire(name, group)

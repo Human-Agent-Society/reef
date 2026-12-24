@@ -2244,6 +2244,7 @@ def test_a_group_whose_start_and_stop_fail_is_stopped_before_the_next_start(comp
         with pytest.raises(ReefError, match="hold all run"):
             runtime.activate_checkpoint(artifact, scenario="math")
     assert server.control.groups[full(1)].backend is not None
+    assert runtime.launcher.unstarted_group_count == 1
     runtime.activate_checkpoint(artifact, scenario="math")
     assert server.control.groups[full(1)].backend is None
     assert list(runtime.groups) == [full(3)]
