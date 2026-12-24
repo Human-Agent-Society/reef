@@ -8,8 +8,8 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from tests.support.harbor_tasks import task_for
 from tests.support.samples import sample_store
-from tests.support.task_service_stubs import task_for
 from tests.support.task_split import write_split_manifest
 
 from reef.core.tasks.harbor import write_harbor_task

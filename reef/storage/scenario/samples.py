@@ -307,6 +307,18 @@ class SampleStore(SampleListing):
         counts = self.state.train_counts([use.item.item_id for use in uses])
         return tuple(self.listed_sample(use, counts.get(use.item.item_id, {})) for use in uses)
 
+    def holds_unnamed(self) -> bool:
+        """Whether a trainer with the key ``""`` consumed records of the scenario, or made samples that the scenario
+        still uses. Without consumed records, it reads the listing of every sample of the scenario."""
+        if self.state.consumed_record_ids(""):
+            return True
+        after_sequence = 0
+        while listed := self.listing(after_sequence=after_sequence, limit=MAX_QUERY_LIMIT):
+            if any(sample.component == "" for sample in listed):
+                return True
+            after_sequence = listed[-1].sequence
+        return False
+
     def listed_sample(self, use: ItemUse, train_counts: Mapping[str, int]) -> ListedSample:
         item = use.item
         own = self.own_origin(item)

@@ -28,7 +28,8 @@ from reef.protocol.samples import Sample, SampleKind
 from reef.protocol.training.job_data import JobData
 from reef.samples.base import NoSamples
 from reef.samples.context import PipelineContext
-from reef.samples.reports import GroupDecision, ReportContext, ReportGrouping, ReportSamples, SkippedReport
+from reef.samples.report_context import ReportContext
+from reef.samples.reports import GroupDecision, ReportGrouping, ReportSamples, SkippedReport
 from reef.testing import OfflinePipeline
 from reef.train.jobs.base import Jobs, JobsSettings, NoJobData
 from reef.train.jobs.distill import DistillJobData

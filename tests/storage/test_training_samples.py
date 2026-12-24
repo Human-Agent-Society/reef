@@ -7,8 +7,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
+from tests.support.harbor_tasks import task_for
 from tests.support.samples import made_task
-from tests.support.task_service_stubs import task_for
 
 from reef.core.snapshot import SnapshotRef
 from reef.core.tasks.harbor import write_harbor_task

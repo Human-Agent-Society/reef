@@ -497,7 +497,8 @@ These are the main keys. The loader refuses a key that it does not know:
    * - ``run.task``
      - How to run one task headless. ``{task}`` is the text of the task, and ``{root}`` the directory of the run. The
        optional ``resume_argv`` gives the arguments of a run that continues the agent's last session in the same
-       directory
+       directory. The optional ``container_argv`` and ``container_env`` give the arguments and the added variables of a
+       run in a task's container, for an agent whose own sandbox does not work there
    * - ``model``
      - For each provider API, how to point the agent at the model, with ``{base_url}``, ``{api_key}`` and ``{model}``
    * - ``sessions``

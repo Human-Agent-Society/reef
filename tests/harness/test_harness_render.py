@@ -1174,6 +1174,11 @@ def test_descriptor_host_env_and_root_placement_are_validated(tmp_path, field: s
     [
         ({"stdin": "yes"}, "run task 'stdin' must be a boolean"),
         ({"stdin": True, "argv": ["-p", "task: {task}"]}, "'stdin' needs an instruction in argv tokens that are"),
+        (
+            {"stdin": True, "container_argv": ["-p", "task: {task}"]},
+            "'stdin' needs an instruction in container_argv tokens that are",
+        ),
+        ({"container_argv": "-p {task}"}, "run task 'container_argv'"),
     ],
 )
 def test_an_agent_that_reads_its_task_from_stdin_has_the_task_in_tokens_of_its_own(tmp_path, task, message) -> None:
@@ -1181,6 +1186,21 @@ def test_an_agent_that_reads_its_task_from_stdin_has_the_task_in_tokens_of_its_o
     data["run"]["task"] = {**data["run"]["task"], **task}
     with pytest.raises(DescriptorError, match=message):
         load_descriptor(write_descriptor(tmp_path, data))
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"argv": ("task: {task}",)},
+        {"resume_argv": ("task: {task}",)},
+        {"container_argv": ("task: {task}",)},
+        {"takes_task_directory": True},
+    ],
+)
+def test_a_descriptor_made_in_code_sends_the_instruction_on_stdin_alone(fields) -> None:
+    # An adapter of another distribution can make its descriptor without a file.
+    with pytest.raises(DescriptorError, match="'stdin' needs an instruction"):
+        replace(get_adapter("pi"), **{"task_on_stdin": True, **fields})
 
 
 @pytest.mark.parametrize(

@@ -319,32 +319,19 @@ def test_a_category_from_the_vocabulary_lands_in_the_metadata_with_tags() -> Non
 # ----------------------------------------------------------------------------------------------- the oracle check
 
 
-def test_partial_credit_for_doing_nothing_is_accepted_as_long_as_it_is_below_one(tmp_path: Path) -> None:
-    root = write_harbor_task(harbor_task(generated()), tmp_path / "tasks")
-    result = oracle_check(root, harbor=fake_harbor(tmp_path, {"oracle": 1.0, "nop": 0.3}))
-    assert result.is_solvable and result.nop_reward == 0.3
-
-
-def test_a_task_the_oracle_solves_and_the_nop_agent_does_not_is_solvable(tmp_path: Path) -> None:
-    root = write_harbor_task(harbor_task(generated()), tmp_path / "tasks")
-    result = oracle_check(root, harbor=fake_harbor(tmp_path, {"oracle": 1.0, "nop": 0.0}))
-    assert result.is_solvable and (result.oracle_reward, result.nop_reward) == (1.0, 0.0)
-    assert sorted(p.name for p in (tmp_path / "tasks" / ".harbor-jobs" / root.name).iterdir()) == ["nop", "oracle"]
-
-
 def harbor_runs(record_path: Path) -> list[dict[str, object]]:
     """What each fake harbor run saw: its arguments and its E2B key, in run order."""
     return [json.loads(line) for line in record_path.read_text().splitlines()]
 
 
-def test_a_check_runs_both_agents_in_docker_by_default_with_the_same_command_as_before(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_a_check_runs_both_agents_in_docker_by_default(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("E2B_API_KEY", raising=False)
     root = write_harbor_task(harbor_task(generated()), tmp_path / "tasks")
     record_path = tmp_path / "runs.jsonl"
-    harbor = fake_harbor(tmp_path, {"oracle": 1.0, "nop": 0.0}, record_path=str(record_path))
-    assert oracle_check(root, harbor=harbor).is_solvable
+    # Partial credit for doing nothing is accepted as long as it is below one.
+    harbor = fake_harbor(tmp_path, {"oracle": 1.0, "nop": 0.3}, record_path=str(record_path))
+    result = oracle_check(root, harbor=harbor)
+    assert result.is_solvable and (result.oracle_reward, result.nop_reward) == (1.0, 0.3)
     jobs = tmp_path / "tasks" / ".harbor-jobs" / root.name
     assert harbor_runs(record_path) == [
         {

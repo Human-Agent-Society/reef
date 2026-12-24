@@ -443,6 +443,7 @@ class EvaluationAdmission:
         recipe_call: EvaluationRecipeCall | None = None,
         start: tuple[str, str] | None = None,
         override: Mapping[str, JsonValue] | None = None,
+        labels: Mapping[str, str] | None = None,
     ) -> StoredEvaluation:
         """Check and store the evaluation of ``artifact_id`` with ``settings``, started by ``recipe_call`` or not
         (None), and add its rollouts to the queue. When ``artifact_id`` is None, the evaluation runs the harness of
@@ -451,7 +452,8 @@ class EvaluationAdmission:
 
         An evaluation on the model that the scenario serves raises ``ModelNotReadyError`` while that model is about to
         be replaced (``check_model_stays``). A client's evaluation is stored ``running``; an automatic one ``queued``, until a worker takes one of its
-        rollouts. On e2b, the template worker gets the owner that the scenario's record stores.
+        rollouts. On e2b, the template worker gets the owner that the scenario's record stores. ``labels`` go to the
+        store as they are (``EvaluationStore.create``).
         """
         # The tasks that the evaluation can run: those of the named benchmark, else those of the eval split.
         held = {} if settings.benchmark is None else self.benchmark_digests(scenario, settings.benchmark)
@@ -560,6 +562,7 @@ class EvaluationAdmission:
                 state=state,
                 recipe_call=recipe_call,
                 served_artifact_id=served_artifact_id,
+                labels=labels,
                 start=start,
                 dedicated=dedicated,
             )
@@ -571,6 +574,7 @@ class EvaluationAdmission:
             state=state,
             recipe_call=recipe_call,
             served_artifact_id=served_artifact_id,
+            labels=labels,
         )
 
     def evaluated_tasks(
@@ -631,6 +635,7 @@ class EvaluationAdmission:
         state: Literal["queued", "running"],
         recipe_call: EvaluationRecipeCall | None,
         served_artifact_id: str | None,
+        labels: Mapping[str, str] | None,
         start: tuple[str, str] | None,
         dedicated: bool,
     ) -> StoredEvaluation:
@@ -662,6 +667,7 @@ class EvaluationAdmission:
                     state=state,
                     recipe_call=recipe_call,
                     served_artifact_id=served_artifact_id,
+                    labels=labels,
                 )
                 try:
                     self.queue.append(first_work)
@@ -681,6 +687,7 @@ class EvaluationAdmission:
                     state=state,
                     recipe_call=recipe_call,
                     served_artifact_id=served_artifact_id,
+                    labels=labels,
                     start=EvaluationStart(*start, json.dumps(asdict(first_work), ensure_ascii=True)),
                 )
                 self.queue.append(first_work)
@@ -699,6 +706,7 @@ class EvaluationAdmission:
         state: Literal["queued", "running"],
         recipe_call: EvaluationRecipeCall | None,
         served_artifact_id: str | None,
+        labels: Mapping[str, str] | None,
     ) -> StoredEvaluation:
         """Queue the initial work of the planned ``rollouts`` of ``request``, then store the evaluation
         ``evaluation_id`` and return it.
@@ -731,6 +739,7 @@ class EvaluationAdmission:
                     state=state,
                     recipe_call=recipe_call,
                     served_artifact_id=served_artifact_id,
+                    labels=labels,
                 )
         except BaseException as exc:
             error = f"the evaluation was not stored: {type(exc).__name__}: {exc}"

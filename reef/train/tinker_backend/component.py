@@ -37,6 +37,7 @@ from reef.protocol.base import JsonValue
 from reef.protocol.evaluation.scores import RolloutScores
 from reef.protocol.samples import TaskSample
 from reef.protocol.training.job_data import JobData, trajectories
+from reef.storage.data.job_data import job_task_samples
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.durable_files import read_json, write_json
 from reef.train.learning_rate import learning_rate_metrics, resolve_learning_rate_schedule_state
@@ -262,9 +263,9 @@ class TinkerJobComponent(LocalJobComponent, ABC):
         parameters = self.job_parameters(job.parameters)
         self.job_start(job)
         if job.data.kind == "task":
-            tasks = [item for item in job.data.read().samples if isinstance(item, TaskSample)]
             self.check_task_jobs(job.parameters)
-            names = [task_name(task) for task in tasks]
+            # The lines hold the names. ``job.data.read`` would copy every task directory from a remote store.
+            names = [task_name(task) for task in job_task_samples(job.data.path)]
             if len(set(names)) != len(names):
                 raise ValueError("the tasks of one job need distinct names: each name groups its task's samples")
         elif parameters.rollout is not None:
@@ -357,15 +358,16 @@ class TinkerJobComponent(LocalJobComponent, ABC):
         parameters = self.job_parameters(job.parameters)
         start = self.training_start(self.job_start(job))
         client = self.clients.client(start.base_model)
-        data = job.data.read()
         rollout_metrics: dict[str, Any] = {}
-        if parameters.rollout is not None:
+        if parameters.rollout is None:
+            data = job.data.read()
+        else:
             rollouts = self.task_rollouts(job, directory, start, parameters.rollout)
             rollout_metrics = rollouts.metrics()
             if not rollouts.samples:
                 # No task has a group of two samples to compare, so the job trains nothing.
                 return rollout_metrics
-            data = JobData(data.data_id, rollouts.samples)
+            data = JobData(job.data.data_id, rollouts.samples)
         # A trajectory that serving recorded carries no tokens: the component renders it with the base model's chat
         # template, and the client computes its log probabilities with the weights of the job's start.
         left_out = 0

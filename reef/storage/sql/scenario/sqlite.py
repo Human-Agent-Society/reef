@@ -23,6 +23,7 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.pool import NullPool
 
 from reef.core.errors import ScenarioDeletedError
+from reef.core.trainer_stores import TrainerStores
 from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.data.store import DataStore
 from reef.storage.data.tasks import TaskFileStore
@@ -38,6 +39,7 @@ from reef.storage.sql.scenario.database import SQLScenarioDatabase
 from reef.storage.sql.scenario.evaluations import (
     SQLEvaluationStore,
     evaluation_digest_table,
+    evaluation_labels_table,
     evaluation_model_table,
     evaluation_pending_activation_table,
     evaluation_progress_table,
@@ -72,6 +74,7 @@ EVALUATION_START_TABLE = ScopedTable(evaluation_start_table(_METADATA))
 EVALUATION_DIGEST_TABLE = evaluation_digest_table(_METADATA)
 EVALUATION_PROGRESS_TABLE = evaluation_progress_table(_METADATA)
 EVALUATION_MODEL_TABLE = evaluation_model_table(_METADATA)
+EVALUATION_LABELS_TABLE = evaluation_labels_table(_METADATA)
 EVALUATION_RECIPE_CALL_TABLE = evaluation_recipe_call_table(_METADATA)
 EVALUATION_STOP_REASON_TABLE = evaluation_stop_reason_table(_METADATA)
 EVALUATION_PENDING_ACTIVATION_TABLE = evaluation_pending_activation_table(_METADATA)
@@ -248,6 +251,7 @@ class SQLiteScenarioDatabase(SQLScenarioDatabase):
             EVALUATION_STOP_REASON_TABLE,
             EVALUATION_PENDING_ACTIVATION_TABLE,
             EVALUATION_MODEL_TABLE,
+            EVALUATION_LABELS_TABLE,
         )
 
     def commit_history(self) -> SQLCommitHistory:
@@ -307,6 +311,7 @@ class SQLiteScenarioStorage(ItemScenarioStorage):
         self._lock = RLock()
         self._closed = False
         self._memory_settings: dict[str, ScenarioSettings] = {}
+        self._memory_trainer_stores: dict[str, TrainerStores] = {}
         #: Without a directory: per scenario, the name of its memory database and one open database that keeps it
         #: alive between sessions. An archive drops both, so the next session starts a new database.
         self._memory_anchors: dict[str, tuple[str, SQLiteScenarioDatabase]] = {}
@@ -365,6 +370,26 @@ class SQLiteScenarioStorage(ItemScenarioStorage):
                 self._memory_settings[scenario] = settings
                 return
             self._write_database_settings(key, self._directory / f"{key}.sqlite3", settings)
+
+    def read_trainer_stores(self, scenario: str) -> TrainerStores | None:
+        with self._lock:
+            self._ensure_open()
+            key = self._scenario_key(scenario)
+            if self._directory is None:
+                return self._memory_trainer_stores.get(scenario)
+            opened = self.cached_settings_database(key, self._directory / f"{key}.sqlite3")
+            return None if opened is None else opened.read_trainer_stores()
+
+    def keep_trainer_stores(self, scenario: str, stores: TrainerStores) -> TrainerStores:
+        with self._lock:
+            self._ensure_open()
+            key = self._scenario_key(scenario)
+            self.refuse_archived(scenario, key)
+            if self._directory is None:
+                return self._memory_trainer_stores.setdefault(scenario, stores)
+            opened = self.cached_settings_database(key, self._directory / f"{key}.sqlite3")
+            # Control opens the scenario's session first, which makes the database.
+            return stores if opened is None else opened.keep_trainer_stores(stores)
 
     def advance_owner_change(self, scenario: str, expected: ScenarioSettings) -> ScenarioSettings | None:
         with self._lock:
@@ -491,6 +516,7 @@ class SQLiteScenarioStorage(ItemScenarioStorage):
             archived_files = self.task_files.archive(scenario)
             if self._directory is None:
                 self._memory_settings.pop(scenario, None)
+                self._memory_trainer_stores.pop(scenario, None)
                 self._memory_archived.add(self._scenario_key(scenario))
                 anchor = self._memory_anchors.pop(self._scenario_key(scenario), None)
                 if anchor is not None:

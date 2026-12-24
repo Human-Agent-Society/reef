@@ -335,7 +335,7 @@ def queue_request(
     # recovery of one oversized item commits without it.
     while True:
         if action == "claims":
-            _, claim_kinds, _, _, _ = parse_claim_request(queue, CONTRACTS[name], body)
+            _, claim_kinds, *_ = parse_claim_request(queue, CONTRACTS[name], body)
             # Look for work first and for a receipt after it: a request of the same key that commits between the two
             # looks has its receipt seen, so this one replays it instead of answering that nothing came.
             if not queue.has_claimable(

@@ -17,11 +17,9 @@ from tests.api.inference.served_artifacts import (
 )
 from tests.support.artifact_versions import ImportingComponent, dispatcher, train
 from tests.support.coordination import memory_coordination
-from tests.support.fixed_recipe import FixedRecipe
 from tests.support.harness_jobs import COMPONENT, MODEL, harness_jobs
 from tests.support.harness_service import create_harness_scenario
 from tests.support.inference_app import build_inference_app
-from tests.support.policy_recipe import TestPolicyRecipe
 from tests.support.runtime_stubs import live_objects
 from tests.support.serving import wait_for_serving
 
@@ -301,7 +299,6 @@ def restarted_dispatcher(tmp_path, backend_factory, component: ImportingComponen
             local_artifact_dir=tmp_path / "restarted-staged",
             scenario_storage=SQLiteScenarioStorage(tmp_path / "agent-record"),
             coordination=memory_coordination(),
-            recipes=FixedRecipe(TestPolicyRecipe()),
         ).start()
     )
 

@@ -16,7 +16,6 @@ from typing import Any
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from tests.support.coordination import memory_coordination
-from tests.support.fixed_recipe import FixedRecipe
 from tests.support.polling import wait_until
 from tests.support.runtime_stubs import DeclaredFacts, StubInferenceRuntime, StubTrainingComponent
 from tests.support.serving import wait_for_serving
@@ -32,7 +31,6 @@ from reef.control.api.app import create_app
 from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.harness import harness_manifest
-from reef.control.recipe.base import Recipe
 from reef.control.scenario.live_objects import LiveObjects, ServedEndpoint, check_root_start, harness_served_model
 from reef.core.snapshot import RootSource
 from reef.core.training_jobs import SavedCheckpoint
@@ -106,13 +104,12 @@ def file_jobs_live(tmp_path: Path) -> LiveObjects:
 
 
 def serve(
-    recipe: Recipe,
     tmp_path: Path,
     *,
     live: LiveObjects,
     hold_local_cycles: bool = False,
 ) -> Dispatcher:
-    """A dispatcher over ``recipe`` and the objects of ``live``, with a data store of its own."""
+    """A dispatcher over the objects of ``live``, with a data store of its own."""
     storage = SQLiteScenarioStorage(tmp_path / "records")
     return assemble_dispatcher(
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
@@ -121,7 +118,6 @@ def serve(
         scenario_storage=storage,
         coordination=memory_coordination(),
         hold_local_cycles=hold_local_cycles,
-        recipes=FixedRecipe(recipe),
     ).start()
 
 
@@ -232,7 +228,7 @@ def test_a_flat_scenario_without_a_durable_log_still_serves_its_head(tmp_path: P
 
 @pytest.mark.unit
 def test_the_evaluation_route_serves_a_loaded_scenario_and_records_nothing(tmp_path: Path) -> None:
-    with closing(serve(Recipe(), tmp_path, live=composite_live({"AGENTS.md": "seed"}))) as dispatcher:
+    with closing(serve(tmp_path, live=composite_live({"AGENTS.md": "seed"}))) as dispatcher:
         scenario = dispatcher.lifecycle.registry.get_or_create("agent")
         assert scenario is not None
         wait_for_serving(dispatcher, "agent")
@@ -347,7 +343,7 @@ def test_an_evaluation_call_during_a_delete_neither_holds_it_up_nor_brings_the_s
     call must not wait for the scenario the delete holds, and must not create the scenario again once the delete
     ends."""
     closing, rollout_done = threading.Event(), threading.Event()
-    dispatcher = serve(Recipe(), tmp_path, live=composite_live({"AGENTS.md": "seed"}))
+    dispatcher = serve(tmp_path, live=composite_live({"AGENTS.md": "seed"}))
     path = "/reef/scenarios/agent/evaluation/v1/chat/completions"
 
     async def run() -> None:
@@ -395,7 +391,7 @@ def test_a_request_trains_the_weights_and_carries_the_harness_tree(tmp_path: Pat
     a weights artifact, and the snapshot that publishes it carries the tree."""
     weights = WeightJobs("weights", tmp_path / "steps")
     live = composite_live({"AGENTS.md": "seed"}, training=weights)
-    with closing(serve(Recipe(), tmp_path, live=live)) as dispatcher:
+    with closing(serve(tmp_path, live=live)) as dispatcher:
         scenario = dispatcher.lifecycle.registry.get_or_create("agent")
         wait_for_serving(dispatcher, "agent")
         assert ("weights", True) in [(each.component, each.trainer.trains) for each in scenario.trainers]
@@ -417,3 +413,62 @@ def test_a_request_trains_the_weights_and_carries_the_harness_tree(tmp_path: Pat
         assert manifest["files"] == {"AGENTS.md": "seed"}
         assert set(manifest["components"]) == {"harness", "weights"}
         assert manifest["components"]["harness"] == after["harness"]["active"]
+
+
+class CountedChecks(ArtifactValidator):
+    """Refuse a tree of which one file says unvetted, and count the trees that it judged."""
+
+    def __init__(self) -> None:
+        self.count = 0
+
+    def validate(self, artifact: Artifact) -> None:
+        self.count += 1
+        root = artifact.materialize().local_path
+        assert root is not None
+        if any("unvetted" in path.read_text(encoding="utf-8") for path in Path(root).rglob("*.txt")):
+            raise ValueError("validator refused the artifact")
+
+
+@pytest.mark.unit
+def test_the_check_of_a_component_judges_each_tree_of_a_commit_once_and_no_carried_component(tmp_path: Path) -> None:
+    """The facts of the harness backend declare the check of the harness component. It admits each commit of that
+    component before the commit is stored, and a tree that it refuses is not published. An activation runs no check,
+    of an earlier version or of a held one: the commit of the version admitted each component."""
+    checks = CountedChecks()
+    live = composite_live(training=config_facts(DefaultStart()), harness=tree_facts({}, validator=checks))
+
+    def tree(name: str, text: str) -> Artifact:
+        directory = tmp_path / name
+        directory.mkdir()
+        (directory / "notes.txt").write_text(text, encoding="utf-8")
+        return Artifact.local(directory)
+
+    with closing(serve(tmp_path / "service", live=live)) as dispatcher:
+        # A commit that changes the "held" kind waits for a person to activate it.
+        rule = {"module": "always", "config": {"review_kinds": ["held"]}}
+        scenario, _ = dispatcher.lifecycle.create_scenario("agent", activation=rule)
+        current = scenario.repository.require_current_artifact
+
+        def commit(artifact: Artifact, **fields: Any) -> None:
+            scenario.training_commits.commit(
+                TrainingCommit(state={}, artifact=artifact, **fields), component="harness"
+            )
+
+        seed = current()
+        with pytest.raises(ValueError, match="validator refused the artifact"):
+            commit(tree("refused", "unvetted"))
+        assert current() == seed
+        commit(tree("first", "one"))
+        first = scenario.repository.materialize(current()).component("harness").artifact_id
+        commit(tree("second", "two"))
+        checks.count = 0
+        dispatcher.serving.activate("agent", first, "harness")
+        assert scenario.repository.materialize(current()).component("harness").artifact_id == first
+        assert checks.count == 0
+        head = current()
+        commit(tree("third", "three"), changed_kinds=frozenset({"held"}))
+        assert current() == head
+        assert checks.count == 1
+        held = scenario.repository.materialize(scenario.store.history()[-1].snapshot).component("harness").artifact_id
+        assert dispatcher.serving.activate("agent", held, "harness").artifact_id == held
+        assert checks.count == 1
