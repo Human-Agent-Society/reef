@@ -25,6 +25,7 @@ import unicodedata
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from functools import cached_property
 from pathlib import Path, PurePosixPath
 
 import tomli_w
@@ -94,38 +95,13 @@ class HarborTask:
     source_agent_record_ids: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
-        if not isinstance(self.name, str) or not TASK_NAME_PATTERN.fullmatch(self.name) or ".." in self.name:
-            raise HarborTaskError(
-                f"task name {self.name!r} must match {TASK_NAME_PATTERN.pattern} and never contain '..'"
-            )
-        object.__setattr__(self, "files", checked_files(self.files))
-        object.__setattr__(self, "config", checked_table("config", self.config))
-        reserved = sorted(key for key in self.config if key in RESERVED_CONFIG_KEYS)
-        if reserved:
-            raise HarborTaskError(f"config must not set {', '.join(reserved)}: reef writes them")
-        object.__setattr__(self, "metadata", checked_table("metadata", self.metadata))
-        if "reef" in self.metadata:
-            raise HarborTaskError("metadata.reef is written by reef; put your own keys elsewhere")
-        record_ids = self.source_agent_record_ids
-        if (
-            not isinstance(record_ids, tuple)
-            or any(not isinstance(record_id, str) or not record_id for record_id in record_ids)
-            or len(set(record_ids)) != len(record_ids)
-        ):
-            raise HarborTaskError("source_agent_record_ids must be a tuple of distinct non-empty strings")
-        try:
-            self.task_toml().encode("utf-8")
-        except UnicodeEncodeError as exc:
-            raise HarborTaskError(f"task.toml is not valid Unicode text: {exc.reason}") from exc
+        validate_harbor_task_fields(self)
         # Harbor decides what a task is: its own loader reads the directory this value lays out.
         with tempfile.TemporaryDirectory() as scratch:
             directory = Path(scratch) / self.name
             directory.mkdir()
             write_task_files(self, directory)
-            try:
-                HarborTaskLoader(directory)
-            except (OSError, ValueError, RuntimeError) as exc:
-                raise HarborTaskError(f"Harbor cannot load the task {self.name!r}: {exc}") from exc
+            validate_harbor_directory(self.name, directory)
 
     def document(self) -> dict[str, object]:
         """Return the fields of the task as JSON values.
@@ -134,9 +110,13 @@ class HarborTask:
         """
         return task_document(self.name, self.files, self.config, self.metadata, self.source_agent_record_ids)
 
-    @property
+    @cached_property
     def digest(self) -> str:
-        """sha256 over the task's content and its source record ids, the same for the same task however it was built."""
+        """sha256 over the task's content and its source record ids, the same for the same task however it was built.
+
+        Computed once and cached on this frozen instance; ``dataclasses.replace`` returns a new instance that
+        recomputes its digest.
+        """
         canonical = json.dumps(self.document(), sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
@@ -233,18 +213,56 @@ def read_harbor_task(path: Path) -> HarborTask:
     empty = sorted(directory for directory in directories if directory not in parents_of_files)
     if empty:
         raise HarborTaskError(f"{path} holds entries reef did not write: {', '.join(empty)}")
-    task = HarborTask(
-        name=name,
-        files={relative: content for relative, content in files.items() if relative != "task.toml"},
-        config={key: value for key, value in document.items() if key not in ("version", "metadata")},
-        metadata={key: value for key, value in metadata.items() if key != "reef"},
-        source_agent_record_ids=tuple(record_ids),
+    task = HarborTask.__new__(HarborTask)
+    object.__setattr__(task, "name", name)
+    object.__setattr__(
+        task, "files", {relative: content for relative, content in files.items() if relative != "task.toml"}
     )
+    object.__setattr__(
+        task, "config", {key: value for key, value in document.items() if key not in ("version", "metadata")}
+    )
+    object.__setattr__(task, "metadata", {key: value for key, value in metadata.items() if key != "reef"})
+    object.__setattr__(task, "source_agent_record_ids", tuple(record_ids))
+    validate_harbor_task_fields(task)
+    validate_harbor_directory(name, path)
     if reef_table["digest"] != task.digest:
         raise HarborTaskError(
             f"{path} does not match its digest: it was edited, renamed or read through another name after it was written"
         )
     return task
+
+
+def validate_harbor_task_fields(task: HarborTask) -> None:
+    """Validate and normalize ``task``'s fields before Harbor loads its directory."""
+    if not isinstance(task.name, str) or not TASK_NAME_PATTERN.fullmatch(task.name) or ".." in task.name:
+        raise HarborTaskError(f"task name {task.name!r} must match {TASK_NAME_PATTERN.pattern} and never contain '..'")
+    object.__setattr__(task, "files", checked_files(task.files))
+    object.__setattr__(task, "config", checked_table("config", task.config))
+    reserved = sorted(key for key in task.config if key in RESERVED_CONFIG_KEYS)
+    if reserved:
+        raise HarborTaskError(f"config must not set {', '.join(reserved)}: reef writes them")
+    object.__setattr__(task, "metadata", checked_table("metadata", task.metadata))
+    if "reef" in task.metadata:
+        raise HarborTaskError("metadata.reef is written by reef; put your own keys elsewhere")
+    record_ids = task.source_agent_record_ids
+    if (
+        not isinstance(record_ids, tuple)
+        or any(not isinstance(record_id, str) or not record_id for record_id in record_ids)
+        or len(set(record_ids)) != len(record_ids)
+    ):
+        raise HarborTaskError("source_agent_record_ids must be a tuple of distinct non-empty strings")
+    try:
+        task.task_toml().encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise HarborTaskError(f"task.toml is not valid Unicode text: {exc.reason}") from exc
+
+
+def validate_harbor_directory(name: str, directory: Path) -> None:
+    """Check that Harbor's own task loader reads ``directory`` as task ``name``."""
+    try:
+        HarborTaskLoader(directory)
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise HarborTaskError(f"Harbor cannot load the task {name!r}: {exc}") from exc
 
 
 def read_all_entries(root: Path) -> tuple[dict[str, str | bytes], set[str]]:

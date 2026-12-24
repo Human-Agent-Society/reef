@@ -303,7 +303,7 @@ def test_format_two_task_directory_keeps_the_original_digest(tmp_path):
     assert (directory / "job.json").read_bytes() == (
         '{"format": 2, "key": "' + key + '", "sample_count": 1, "kind": "task"}'
     ).encode()
-    line = '{"kind":"task","source_agent_record_ids":[],"metadata":{},"files":{"partition":"store","digest":"digest","name":"task"}}\n'
+    line = '{"files":{"digest":"digest","name":"task","partition":"store"},"kind":"task","metadata":{},"source_agent_record_ids":[]}\n'
     assert (directory / "samples.jsonl").read_text() == line
     assert job_data_key(data) == key
     assert list(job_data_samples(directory, [sample.task_path])) == [sample]
@@ -538,3 +538,40 @@ def test_the_reference_of_a_job_names_the_modalities_of_its_data(tmp_path):
         replace(images, kind="task")
     with pytest.raises(ValueError, match="that holds text"):
         replace(text, modalities=frozenset({"image"}))
+
+
+def test_write_job_data_rows_encodes_each_sample_once_with_sorted_keys(tmp_path, monkeypatch):
+    import reef.storage.data.job_data as module
+
+    samples = (
+        policy_trajectory("t1", (1, 2), (1,), (-0.1,), 1.0),
+        policy_trajectory("t2", (2, 3), (2,), (-0.2,), 0.5),
+    )
+    serial_dir = tmp_path / "serial"
+    batch_dir = tmp_path / "batch"
+    serial = write_job_data_rows(samples, serial_dir)
+    batched = write_job_data_batches(FixedBatches((samples,)), batch_dir, workers=1)
+    assert serial == batched
+    assert (serial_dir / JOB_FILE).read_bytes() == (batch_dir / JOB_FILE).read_bytes()
+    assert (serial_dir / SAMPLES_FILE).read_bytes() == (batch_dir / SAMPLES_FILE).read_bytes()
+    assert verify_job_data(serial_dir) == serial
+
+    calls: list[dict[str, object]] = []
+    real_dumps = module.json.dumps
+
+    def counting_dumps(value: object, *args: object, **kwargs: object) -> str:
+        calls.append(dict(kwargs))
+        return real_dumps(value, *args, **kwargs)
+
+    monkeypatch.setattr(module.json, "dumps", counting_dumps)
+    counted_dir = tmp_path / "counted"
+    write_job_data_rows(samples, counted_dir)
+    sample_calls = [call for call in calls if "sort_keys" in call]
+    assert len(sample_calls) == len(samples)
+    assert all(call == {"sort_keys": True, "allow_nan": False, "separators": (",", ":")} for call in sample_calls)
+    assert len(calls) == len(samples) + 1
+
+    bad = TaskSample(tmp_path / "task", metadata={"score": float("nan")}, files=TaskFiles("store", "digest"))
+    with pytest.raises(ValueError, match="Out of range float values"):
+        write_job_data_rows((bad,), tmp_path / "nan")
+    assert not (tmp_path / "nan").exists()

@@ -710,3 +710,92 @@ def test_a_renamed_task_directory_is_refused_with_the_reason(tmp_path: Path) -> 
     moved = root.rename(tmp_path / "sum-392")
     with pytest.raises(HarborTaskError, match="edited, renamed or read through another name"):
         read_harbor_task(moved)
+
+
+def test_digest_is_cached_and_recomputed_after_replace(monkeypatch: pytest.MonkeyPatch) -> None:
+    import dataclasses
+
+    import reef.core.tasks.harbor as module
+
+    document_calls = 0
+    real_document = HarborTask.document
+
+    def counting_document(self: HarborTask) -> dict[str, object]:
+        nonlocal document_calls
+        document_calls += 1
+        return real_document(self)
+
+    monkeypatch.setattr(module.HarborTask, "document", counting_document)
+
+    spec = task()
+    assert document_calls == 1
+    first = spec.digest
+    second = spec.digest
+    assert second == first
+    assert document_calls == 1
+
+    same = task()
+    assert same == spec
+    assert same.digest == first
+    assert document_calls == 2
+
+    replaced = dataclasses.replace(spec, name="sum-392")
+    assert replaced.digest != first
+    assert spec.digest == first
+    assert document_calls == 3
+
+    with pytest.raises(TypeError, match="unhashable type: 'dict'"):
+        hash(spec)
+
+
+def test_read_harbor_task_validates_directory_directly_without_tempdir_copy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import reef.core.tasks.harbor as module
+
+    spec = task()
+    root = write_harbor_task(spec, tmp_path)
+    verifier = root / "tests" / "test.sh"
+    verifier.chmod(0o755)
+    before = {
+        path.relative_to(root).as_posix(): (path.read_bytes(), path.stat().st_mtime_ns, path.stat().st_mode & 0o777)
+        for path in sorted(root.rglob("*"))
+        if path.is_file()
+    }
+
+    def forbid_tempdir(*args: object, **kwargs: object) -> None:
+        raise AssertionError("read_harbor_task must not copy into a TemporaryDirectory")
+
+    def forbid_write(*args: object, **kwargs: object) -> None:
+        raise AssertionError("read_harbor_task must not rewrite task files")
+
+    monkeypatch.setattr(module.tempfile, "TemporaryDirectory", forbid_tempdir)
+    monkeypatch.setattr(module, "write_task_files", forbid_write)
+
+    restored = read_harbor_task(root)
+    assert restored == spec
+    assert restored.digest == spec.digest
+    after = {
+        path.relative_to(root).as_posix(): (path.read_bytes(), path.stat().st_mtime_ns, path.stat().st_mode & 0o777)
+        for path in sorted(root.rglob("*"))
+        if path.is_file()
+    }
+    assert after == before
+    assert after["tests/test.sh"][2] == 0o755
+
+    link = root / "tests" / "alias.sh"
+    link.symlink_to(verifier)
+    try:
+        with pytest.raises(HarborTaskError, match="not a regular file or directory"):
+            read_harbor_task(root)
+    finally:
+        link.unlink()
+
+    instruction = root / "instruction.md"
+    saved = instruction.read_bytes()
+    instruction.unlink()
+    try:
+        with pytest.raises(HarborTaskError, match="Harbor cannot load the task"):
+            read_harbor_task(root)
+    finally:
+        instruction.write_bytes(saved)

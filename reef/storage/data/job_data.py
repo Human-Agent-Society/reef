@@ -333,9 +333,9 @@ def parse_job_header(text: str, directory: Path) -> WrittenJobData:
     return written
 
 
-def sample_text(entry: Mapping[str, object], *, sort_keys: bool) -> str:
-    """Encode a row in insertion order for serial writes or digest order for batches."""
-    return json.dumps(entry, sort_keys=sort_keys, allow_nan=False, separators=(",", ":"))
+def sample_text(entry: Mapping[str, object]) -> str:
+    """Encode a row as canonical JSON with sorted keys for both ``samples.jsonl`` and its digest."""
+    return json.dumps(entry, sort_keys=True, allow_nan=False, separators=(",", ":"))
 
 
 def line_repeat(entry: Mapping[str, object], directory: Path) -> int:
@@ -378,8 +378,9 @@ def write_job_data_rows(rows: Iterable[Sample], directory: Path) -> WrittenJobDa
     """Write ``rows``, in job order, as a job data directory at ``directory``, which must not exist.
 
     The function holds one row at a time, so its memory does not grow with the number of rows. It reads ``rows``
-    once, and writes the lines and the key of the directory in that one pass. A caller that selects a job's samples
-    in batches gives an iterator of them and holds one batch (``reef.control.trainers.pipeline``).
+    once, and writes the lines and the key of the directory in that one pass. Each row is encoded once with sorted
+    keys, so a line without its newline is its ``key_encoding``. A caller that selects a job's samples in batches
+    gives an iterator of them and holds one batch (``reef.control.trainers.pipeline``).
 
     The function writes a sibling temporary directory and renames it, so a reader never sees part of a directory.
     ``ValueError`` for rows of both kinds of samples, or for a task whose directory the task file store does not
@@ -393,16 +394,16 @@ def write_job_data_rows(rows: Iterable[Sample], directory: Path) -> WrittenJobDa
         modalities = TEXT_ONLY
         kind: SampleKind | None = None
         # One line at a time: the lines of a job of many trajectories are gigabytes.
-        with (staged / SAMPLES_FILE).open("w", encoding="utf-8") as lines:
+        with (staged / SAMPLES_FILE).open("wb") as lines:
             for sample in rows:
                 row_kind: SampleKind = "task" if isinstance(sample, TaskSample) else "trajectory"
                 if kind is not None and row_kind != kind:
                     raise ValueError(f"job data at {directory} holds both trajectories and tasks")
                 kind = row_kind
                 modalities |= sample_modalities(sample)
-                entry = sample_line(sample)
-                digest.update(key_encoding(entry))
-                lines.write(sample_text(entry, sort_keys=False) + "\n")
+                encoded = sample_text(sample_line(sample)).encode("utf-8")
+                digest.update(encoded)
+                lines.write(encoded + b"\n")
                 sample_count += 1
         written = WrittenJobData(digest.hexdigest(), sample_count, kind, modalities=modalities)
         (staged / JOB_FILE).write_bytes(job_file(written))
@@ -479,7 +480,7 @@ def write_job_data_batches(batches: SampleBatches, directory: Path, workers: int
                 entry = sample_line(row.sample)
                 if row.repeat > 1:
                     entry[REPEAT_KEY] = row.repeat
-                lines.append(sample_text(entry, sort_keys=True).encode())
+                lines.append(sample_text(entry).encode())
             with turn:
                 turn.wait_for(lambda: failed or next_index == index)
                 if failed:
