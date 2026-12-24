@@ -194,6 +194,16 @@ class Gateway:
                     self.end_headers()
                     self.wfile.write(b"b\r\ndata: one\n\n\r\n")
                     self.wfile.flush()
+                    # The pump reads the first piece before the connection ends.
+                    gateway.release.wait(10)
+                    self.close_connection = True
+                elif self.path == "/broken-before-body":
+                    # A success head, then the connection ends before any body byte.
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Transfer-Encoding", "chunked")
+                    self.end_headers()
+                    self.wfile.flush()
                     self.close_connection = True
 
             def log_message(self, *args) -> None:
@@ -369,12 +379,24 @@ def test_the_tunnel_answers_no_one_without_the_secret(tunnel) -> None:
 
 @pytest.mark.unit
 def test_an_interrupted_upstream_stream_is_not_reported_as_complete(tunnel) -> None:
-    _, local_port, _ = tunnel
+    gateway, local_port, _ = tunnel
     with (
         urllib.request.urlopen(post(f"http://127.0.0.1:{local_port}/broken", {}), timeout=10) as response,
         pytest.raises(http.client.IncompleteRead),
     ):
+        assert response.status == 200
+        gateway.release.set()
         response.read()
+
+
+@pytest.mark.unit
+def test_an_upstream_that_fails_before_its_first_body_byte_reaches_the_caller_as_a_502(tunnel) -> None:
+    """The pump sends the upstream's status only with the first body byte, so a body that fails before it starts
+    does not reach the caller as a success."""
+    _, local_port, _ = tunnel
+    with pytest.raises(urllib.error.HTTPError) as failed:
+        urllib.request.urlopen(post(f"http://127.0.0.1:{local_port}/broken-before-body", {}), timeout=10)
+    assert failed.value.code == 502
 
 
 @pytest.mark.unit
@@ -439,12 +461,15 @@ def test_a_lost_reply_acknowledgement_does_not_duplicate_stream_content() -> Non
     relay = Relay("test-secret")
     handler = relay.tunnel_handler()
     lost: list[int] = []
-    reply_posts: list[str] = []
+    reply_statuses: list[int] = []
+    answered_again = threading.Event()
 
     class LoseAcknowledgement(handler):
         def answer(self, status: int, body: bytes = b"") -> None:
             if self.path.startswith("/reply/"):
-                reply_posts.append(self.path)
+                reply_statuses.append(status)
+                if len(reply_statuses) == 2:
+                    answered_again.set()
                 if status == 200 and not lost:
                     lost.append(status)
                     self.close_connection = True
@@ -456,9 +481,11 @@ def test_a_lost_reply_acknowledgement_does_not_duplicate_stream_content() -> Non
         gateway.release.set()
         with urllib.request.urlopen(post(f"{local_url}/stream", {}), timeout=10) as response:
             assert response.read() == b"data: one\n\ndata: two\n\n"
-        # The whole reply goes in one POST, so the pump never sends a piece again after a lost acknowledgement.
+        # The whole reply goes in one POST, so the pump never sends a piece again after a lost acknowledgement. Its
+        # buffered 502 gets a 410, because the relay already took the head.
+        assert answered_again.wait(10)
         assert len(lost) == 1
-        assert len(reply_posts) == 1
+        assert reply_statuses == [200, 410]
 
 
 @pytest.mark.unit

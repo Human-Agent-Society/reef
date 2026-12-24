@@ -720,15 +720,17 @@ class TunnelPump:
 
                 async def body_chunks() -> AsyncIterator[bytes]:
                     nonlocal upstream_failed, body_started, stream_finished
-                    # The POST asks for the next piece only once it has written the last one.
-                    handing(True)
-                    yield head_line
-                    handing(False)
+                    # The head goes out with the first body byte, or when the upstream ends with no body. A body
+                    # that fails before its first byte then reaches the caller as a 502, not as the upstream's
+                    # status. The POST asks for the next piece only once it has written the last one.
                     try:
                         async for chunk in response.content.iter_any():
                             if not chunk:
                                 continue
-                            body_started = True
+                            if not body_started:
+                                body_started = True
+                                handing(True)
+                                yield head_line
                             handing(True)
                             yield chunk
                             handing(False)
@@ -738,6 +740,8 @@ class TunnelPump:
                     # The upstream ended. aiohttp still writes the last chunk and waits for it to drain, so the
                     # deadline stays armed until the POST ends.
                     handing(True)
+                    if not body_started:
+                        yield head_line
                     stream_finished = True
 
                 for attempt in range(3):
@@ -778,9 +782,11 @@ class TunnelPump:
                         if write_deadline is not None and write_deadline.expired():
                             raise
                         if stream_finished:
-                            # The full stream was handed to the transport before the trailing 200 ACK failed.
-                            logger.debug("the sandbox tunnel lost the trailing reply acknowledgement: %s", exc)
-                            return False
+                            # The whole stream reached the transport before the POST failed. Either the relay took
+                            # it and its 200 was lost, or the relay refused the head and closed the connection. The
+                            # buffered 502 below tells the two apart: a relay that took the head answers it with 410.
+                            logger.debug("the sandbox tunnel lost the end of a reply: %s", exc)
+                            raise
                         if body_started or attempt == 2:
                             raise
                     await asyncio.sleep(0.25 * (attempt + 1))
@@ -791,7 +797,9 @@ class TunnelPump:
             # Even after body bytes went out, the relay may have passed none on: it refuses an oversized head and
             # closes the connection, and a reply POST that stalled never had its head read. The 502 below then
             # reaches the caller; a relay that did take the head answers it with 410.
-            if upstream_failed:
+            # An upstream that failed after its head went out leaves the relay's answer cut short. One that failed
+            # before it sent no head, so the 502 below answers the caller.
+            if upstream_failed and body_started:
                 return False
             if isinstance(exc, ClientResponseError) and exc.status == 410:
                 return True
