@@ -240,7 +240,7 @@ raise SystemExit(0 if mode in ('ready', 'workload-error') and Path('work/service
 
 @pytest.mark.parametrize(
     "example",
-    ["recipes/sao/examples/imo_answerbench", "recipes/sao/examples/ceobench", "recipes/sdft/examples/skill_stream"],
+    ["recipes/sao/examples/imo_answerbench", "recipes/sao/examples/ceobench"],
 )
 def test_only_the_owner_reads_the_token_that_a_launcher_makes(tmp_path: Path, example: str) -> None:
     [command] = [line for line in (ROOT / example / "run.sh").read_text().splitlines() if "openssl rand" in line]
@@ -254,3 +254,47 @@ def test_only_the_owner_reads_the_token_that_a_launcher_makes(tmp_path: Path, ex
     token = tmp_path / "work" / "token"
     assert token.read_text().strip()
     assert token.stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.parametrize("reuse", [False, True])
+def test_skill_stream_keeps_its_service_token_private(tmp_path: Path, reuse: bool) -> None:
+    example = Path("recipes/sdft/examples/skill_stream")
+    script = tmp_path / example / "run.sh"
+    script.parent.mkdir(parents=True)
+    shutil.copyfile(ROOT / example / "run.sh", script)
+    commands = tmp_path / "bin"
+    commands.mkdir()
+    _write_command(commands, "docker", "raise SystemExit(0)\n")
+    _write_command(
+        commands,
+        "uv",
+        "import os\nfrom pathlib import Path\n"
+        "token = Path(os.environ['RUN_DIR'], 'token').read_text().strip()\n"
+        "raise SystemExit(0 if token and os.environ['REEF_TOKEN'] == token else 1)\n",
+    )
+    models = tmp_path / "models"
+    (models / "Qwen2.5-7B-Instruct").mkdir(parents=True)
+    run_dir = tmp_path / "work"
+    token = run_dir / "token"
+    if reuse:
+        run_dir.mkdir()
+        run_dir.chmod(0o755)
+        token.write_text("existing-test-token\n")
+        token.chmod(0o644)
+
+    subprocess.run(
+        ["bash", "-c", 'umask 022; exec bash "$1"', "bash", str(script)],
+        env={
+            **os.environ,
+            "PATH": f"{commands}{os.pathsep}{os.environ['PATH']}",
+            "MODEL_DIR": str(models),
+            "RUN_DIR": str(run_dir),
+        },
+        check=True,
+        timeout=10,
+    )
+
+    assert run_dir.stat().st_mode & 0o777 == 0o700
+    assert token.stat().st_mode & 0o777 == 0o600
+    if reuse:
+        assert token.read_text() == "existing-test-token\n"
