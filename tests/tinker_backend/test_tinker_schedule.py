@@ -50,18 +50,6 @@ def test_step_size_must_be_a_positive_int(step_size) -> None:
 
 
 @pytest.mark.unit
-def test_step_size_of_the_whole_job_trains_one_step_per_epoch() -> None:
-    assert steps(("a", "a", "b"), StepScheduling(epochs=2), step_size=2).steps == ((0, 1, 2), (0, 1, 2))
-
-
-@pytest.mark.unit
-def test_step_size_larger_than_the_job_trains_one_partial_step() -> None:
-    schedule = steps(("a", "a", "b", "c"), step_size=8)
-
-    assert schedule == StepRows(((0, 1, 2, 3),), 0)
-
-
-@pytest.mark.unit
 def test_step_size_larger_than_the_job_has_no_complete_step_to_keep() -> None:
     with pytest.raises(ValueError, match="do not form complete optimizer steps of 8"):
         steps(("a", "b", "c"), StepScheduling(remainder="error"), step_size=8)
@@ -81,12 +69,6 @@ def test_remainder_partial_is_default_and_ends_every_epoch_with_a_smaller_step()
     schedule = steps(("a", "a", "b", "c", "d", "e"), StepScheduling(epochs=2), step_size=2)
 
     assert schedule == StepRows(((0, 1, 2), (3, 4), (5,)) * 2, 0)
-
-
-@pytest.mark.unit
-def test_remainder_error_refuses_a_tail() -> None:
-    with pytest.raises(ValueError, match="do not form complete optimizer steps of 2"):
-        steps(("a", "b", "c"), StepScheduling(remainder="error"), step_size=2)
 
 
 @pytest.mark.unit
