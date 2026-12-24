@@ -53,7 +53,7 @@ class TextFileTree(FileTree):
         for path in sorted(Path(local_path).rglob("*")):
             if not path.is_file():
                 continue
-            relative = str(path.relative_to(local_path))
+            relative = str(path.relative_to(local_path).as_posix())
             if relative in REPOSITORY_FILES or relative == ENTRIES_FILE:
                 continue
             try:
