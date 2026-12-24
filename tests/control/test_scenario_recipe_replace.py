@@ -167,7 +167,12 @@ def test_a_stored_recipe_that_no_longer_loads_is_replaced_by_the_next_mount(tmp_
     with closing(restart(RefusingRecipes())) as dispatcher:
         with pytest.raises(RecipeConfigError, match="no longer loads"):
             dispatcher.lifecycle.registry.require("math")
-        assert dispatcher.settings.set_recipe("math", None) == {"recipe": None}
+        # Reef cannot read the rule of the recipe, so the removal names the rule of the scenario.
+        with pytest.raises(ValueError, match="send activation"):
+            dispatcher.settings.set_recipe("math", None)
+        always = {"module": "always", "config": {}}
+        removed = dispatcher.settings.remove_recipe("math", {"activation": always})
+        assert removed == {"recipe": None, "activation": always}
         assert dispatcher.lifecycle.registry.require("math").recipe_setting is None
 
 

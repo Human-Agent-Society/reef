@@ -332,6 +332,28 @@ def activation_setting(reference: PluginReference | None) -> dict[str, object]:
     return {"module": module, "config": config}
 
 
+def built_in_setting(rule: ActivationRule) -> dict[str, object]:
+    """The ``activation`` setting (``scenario_activation_reference``) that gives a scenario the rule ``rule``.
+
+    It holds what the built rule does: ``review_kinds`` also names the parts that a harness recipe added to
+    ``always``. Raise ``PluginConfigError``, which names the class, for a rule that is none of ``BUILT_IN_RULES``,
+    because a scenario cannot store it.
+    """
+    config: dict[str, object] = {}
+    if type(rule) is AlwaysActivate:
+        if rule.review_kinds:
+            config["review_kinds"] = sorted(rule.review_kinds)
+    elif type(rule) is EvaluatedActivation:
+        config.update(min_mean_score=rule.min_mean_score, min_scored_share=rule.min_scored_share)
+    elif type(rule) is not NeverActivate:
+        decides = rule.evaluation if isinstance(rule, EvaluationActivation) else rule
+        raise PluginConfigError(
+            f"the activation rule {class_reference(type(decides))} is none of {', '.join(BUILT_IN_RULES)}, so a "
+            "scenario cannot store it"
+        )
+    return activation_setting(PluginReference(type(rule), config))
+
+
 def build_activation_rule(reference: PluginReference | None) -> ActivationRule:
     """The rule that ``reference`` names, built from its config; ``AlwaysActivate`` when it is None."""
     if reference is None:
@@ -365,6 +387,7 @@ __all__ = [
     "activation_reference",
     "activation_setting",
     "build_activation_rule",
+    "built_in_setting",
     "check_rule_can_activate",
     "scenario_activation_reference",
 ]
