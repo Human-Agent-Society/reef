@@ -148,6 +148,55 @@ If you manage an ``AppRunner``, call ``await runner.cleanup()`` in a ``finally``
 even if ``await runner.setup()`` fails. You own any inference handler you pass
 to the combined app.
 
+Authorize requests with your own users
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+By default a request needs a token of ``reef.tokens``. To let your own users in, pass a ``RequestAuthorizer`` to
+``build_app``. Reef calls ``authorize`` with the request, its route and the scenario or owner that it acts on. Return
+a ``Caller`` to accept the request. Raise ``RequestStatusError`` with status 401, 403 or 503 to refuse it.
+
+.. code-block:: python
+
+   from aiohttp import web
+   from reef.assembly import (
+       BearerTokenAuthorizer,
+       Caller,
+       PublicRoute,
+       RequestAuthorizer,
+       RouteTarget,
+       ServiceSettings,
+       build_app,
+   )
+
+
+   class UserAuthorizer(RequestAuthorizer):
+       def __init__(self, user_scenarios: dict[str, str], service_tokens: tuple[str, ...]) -> None:
+           self.user_scenarios = user_scenarios  # The scenario that each user key may read.
+           self.services = BearerTokenAuthorizer(service_tokens)
+
+       async def authorize(self, request: web.Request, route: PublicRoute | None, target: RouteTarget) -> Caller:
+           scenario = self.user_scenarios.get(request.headers.get("x-user-key", ""))
+           if scenario is not None and route is not None and route.access == "read" and target.scenario == scenario:
+               return Caller(principal=f"user:{scenario}")
+           return await self.services.authorize(request, route, target)
+
+
+   def data_service(settings: ServiceSettings, user_scenarios: dict[str, str]) -> web.Application:
+       authorizer = UserAuthorizer(user_scenarios, settings.tokens)
+       return build_app(settings, service="data", authorizer=authorizer)
+
+Your authorizer also decides about the tokens of ``reef.tokens``. The example accepts them with
+``BearerTokenAuthorizer``. This matters in a split deployment that sets ``data.url``: the other services read the data
+service with the first token of ``reef.tokens``, or with the credential that ``data.credentials`` gives. If the data
+service refuses that credential, those reads fail with ``TaskStoreError``. Before you send traffic to the new data
+service, check it with the same credential, for a scenario that exists:
+
+.. code:: bash
+
+   curl -f -H "Authorization: Bearer $REEF_TOKEN" http://<host>:<port>/reef/scenarios/<scenario>/samples
+
+Keep ``reef.tokens`` set. Without it, page links carry no key and Reef signs no download URLs.
+
 Route the requests
 ~~~~~~~~~~~~~~~~~~
 

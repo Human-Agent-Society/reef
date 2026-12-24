@@ -19,7 +19,8 @@ own builds them the same way. A plugin does not need this module: it needs the m
   ``own_dispatcher`` makes an application close a dispatcher when the application cleans up, also after a start
   that failed.
 - Request authorization: ``RequestAuthorizer`` authorizes incoming HTTP requests and returns a ``Caller``;
-  ``BearerTokenAuthorizer`` is the default token-based authorizer. Handlers read the authorized caller with
+  ``BearerTokenAuthorizer`` is the default token-based authorizer. An authorizer raises ``RequestStatusError`` to
+  refuse a request. Handlers read the authorized caller with
   ``authorized_caller``. ``PublicRoute``, ``Route``, and ``RouteTarget`` describe the route and target passed to
   ``RequestAuthorizer.authorize``.
 - The services and their workers: ``SERVICE_NAMES``, ``ServiceSet`` and ``ServiceWorkers`` say which services a
@@ -38,6 +39,7 @@ from reef.control.assembly import assemble_dispatcher
 from reef.control.recipe.host import recipe_host
 from reef.control.recipe.sources import recipe_sources
 from reef.core.config import config_metadata, config_option
+from reef.core.errors import RequestStatusError
 from reef.core.http.auth import (
     EVALUATION_ROUTES,
     PAGE_ROUTES,
@@ -73,6 +75,7 @@ __all__ = [
     "PluginSettings",
     "PublicRoute",
     "RequestAuthorizer",
+    "RequestStatusError",
     "Route",
     "RouteTarget",
     "RuntimeRegistry",
