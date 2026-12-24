@@ -37,6 +37,12 @@ class RepositoryCommitSnapshots(CommitSnapshots):
     - a training step that made none: the snapshot that was active then;
     - any other record of one component, or a new training start: the binding of its artifact;
     - any other record of several components: the local view of its selection.
+
+    The prefix fields describe the result of the last ``locate`` that succeeded: ``prefix_len`` is its number of
+    records, ``prefix_tail`` its last record, ``prefix_seen`` the artifact IDs that its records name, and
+    ``prefix_active`` the snapshot that is active after them. Without records they are 0, None, the empty set and
+    ``start``. ``locate`` continues after these records when its argument holds ``prefix_tail`` itself, the same object,
+    at the place ``prefix_len - 1``. Otherwise it starts at the first record.
     """
 
     def __init__(self, backend: RepositoryBackend, start: SnapshotRef) -> None:
