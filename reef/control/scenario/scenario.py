@@ -403,8 +403,13 @@ class Scenario:
             return None
         component = component_trainer.component
         request = data.request
+        failure = None if request is None else trainer.pipeline.requests.failure(request.id)
+        if request is not None and failure is not None and self.training_requests is not None:
+            # A submission can add the job and lose the answer, so the job of a failed request may be in the queue.
+            recorded = {job.job_id for each in self.trainers for job in each.trainer.running_jobs}
+            self.training_requests.cancel_unrecorded_jobs(request.id, failure, recorded)
         # A failed request submits no job, so it takes no start: an import that failed must not fail again.
-        if request is None or request.train_from is None or trainer.pipeline.requests.failure(request.id) is not None:
+        if request is None or request.train_from is None or failure is not None:
             # The job listing names the artifact of the training start, which the commit history holds.
             return trainer.jobs.submit_job(
                 data, train_from_artifact_id=self.artifact_status()[component]["training_start"]
@@ -455,12 +460,15 @@ class Scenario:
 
     def fail_pending_request(self, error: str, component: str | None = None) -> bool:
         """Store that ``component``'s reserved request failed with ``error``, so that its next job data is a skip row,
-        also after a reload or a restart; return whether a request was reserved."""
-        request_id = self.trainer_for(component).fail_pending_request(error)
+        also after a reload or a restart; return whether a request was reserved. When the store cannot keep the
+        failure, this raises and the request stays queued."""
+        trainer = self.trainer_for(component)
+        request_id = trainer.reserved_request_id
         if request_id is None:
             return False
         if self.training_requests is not None:
             self.training_requests.mark_failed(request_id, error)
+        trainer.fail_pending_request(error)
         return True
 
     def pending_requests(self) -> int:

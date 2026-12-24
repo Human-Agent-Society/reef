@@ -9,6 +9,10 @@ from reef.protocol.base import ReefError
 from reef.train.component import TrainingComponent
 
 
+class TrainingBoundError(ReefError):
+    """Another scenario holds the process's training for its lifetime, so the scenario cannot train here."""
+
+
 class TrainingSlot:
     """The scenarios that train weights in one process, in the order that they bound the training.
 
@@ -88,7 +92,7 @@ class TrainingSlot:
         )
         holder = self._scenarios[0] if self._scenarios else None
         if not shared and holder not in (None, scenario):
-            raise ReefError(
+            raise TrainingBoundError(
                 f"training is already bound to scenario {holder!r}: a reef process trains one scenario for its "
                 f"lifetime, so {scenario!r} needs its own stack (restart this one, or run a second stack on other "
                 "ports)"
