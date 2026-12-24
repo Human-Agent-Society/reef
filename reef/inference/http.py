@@ -27,7 +27,12 @@ from reef.core.config import config_option
 from reef.core.errors import UpstreamLimit, UpstreamStatusError
 from reef.core.http.wire import ARTIFACT_HEADER, SERVED_MODEL_HEADER
 from reef.core.serving import ServedArtifact
-from reef.inference.connections import REQUEST_PROVIDER_CONNECTIONS, ConnectionUse, ProviderConnections
+from reef.inference.connections import (
+    REQUEST_PROVIDER_CONNECTIONS,
+    REQUEST_SENDS_ONCE,
+    ConnectionUse,
+    ProviderConnections,
+)
 from reef.inference.contracts import InferenceHandler, InferenceRuntime
 from reef.inference.registry import RuntimeFactory, RuntimeRegistry, config_secret, config_string
 from reef.inference.residency import ADAPTER_NAME_PREFIX
@@ -217,7 +222,7 @@ class HttpInferenceHandler(InferenceHandler):
     ``REQUEST_PROVIDER_CONNECTIONS`` when that one is, else through a session that the call makes and closes. Each
     call keeps its own timeout of ``timeout_s`` seconds. A call on an idle connection of the shared pool that fails
     with ``ServerDisconnectedError`` or ``ClientOSError`` before its response headers arrive is sent once more
-    (``send``); no call is sent again after its headers arrived.
+    (``send``), unless ``REQUEST_SENDS_ONCE`` is True; no call is sent again after its headers arrived.
     ``inference_stream`` owns its provider response, and a session of its own, until it returns: on any failure or
     cancellation before then it releases them and re-raises. The returned ``InferenceStream`` then owns them, and its
     ``close`` releases the response, which gives a completely read connection back to the shared session, and closes
@@ -299,8 +304,9 @@ class HttpInferenceHandler(InferenceHandler):
         and fails with ``ServerDisconnectedError`` or ``ClientOSError`` before its response headers arrive is sent
         once more, on another connection, within the time left. A server that closes an idle kept-alive connection as
         a call starts has not read the call. A call on a new connection, a call that followed a redirect, and a call
-        through a session without that pool are not sent again: a provider may have read it. Any other failure, and
-        a failure of the second send, propagates.
+        through a session without that pool are not sent again: a provider may have read it. A call while
+        ``REQUEST_SENDS_ONCE`` is True is not sent again either: the server may have read it before it closed, and
+        the call must not run twice. Any other failure, and a failure of the second send, propagates.
         """
         deadline = time.monotonic() + self._timeout_s
         use = ConnectionUse()
@@ -310,7 +316,7 @@ class HttpInferenceHandler(InferenceHandler):
             )
         except (aiohttp.ServerDisconnectedError, aiohttp.ClientOSError):
             remaining_seconds = deadline - time.monotonic()
-            if not use.reused or use.redirected or remaining_seconds <= 0:
+            if not use.reused or use.redirected or remaining_seconds <= 0 or REQUEST_SENDS_ONCE.get():
                 raise
         return await session.post(**arguments, timeout=aiohttp.ClientTimeout(total=remaining_seconds))
 

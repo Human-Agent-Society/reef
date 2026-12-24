@@ -514,6 +514,30 @@ def test_a_call_on_a_pooled_connection_that_the_provider_closed_is_sent_once_mor
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("given", [True, False], ids=["given-connections", "connections-of-the-call"])
+def test_a_call_that_sends_once_is_not_sent_again_after_a_lost_idle_connection(given: bool) -> None:
+    """The provider read the call before it closed, so a second send could run it twice."""
+
+    async def run() -> ClosingProvider:
+        provider_server = ClosingProvider(answers_per_connection=1)
+        async with provider_server as url:
+            connections = ProviderConnections()
+            await connections.open()
+            try:
+                handler = HttpInferenceHandler(url, timeout_s=5)
+                if given:
+                    handler.use_connections(connections)
+                with connections.while_call_runs(sends_once=True):
+                    assert await handler.inference(ARTIFACT, CHAT_PATH, {}) == {"choices": []}
+                    with pytest.raises(aiohttp.ServerDisconnectedError):
+                        await handler.inference(ARTIFACT, CHAT_PATH, {})
+            finally:
+                await connections.close()
+        return provider_server
+
+    assert asyncio.run(run()).requests == 2
+
+
 @pytest.mark.parametrize(
     ("provider_server", "pooled", "calls", "failure", "requests"),
     [

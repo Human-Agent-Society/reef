@@ -22,11 +22,13 @@ from reef.core.serving import ServedArtifact
 from reef.core.snapshot import SnapshotRef
 from reef.core.work.inference import ACTIVE, SERVING_KIND, SERVING_QUEUE, WITHDRAWAL, ScenarioModel
 from reef.inference.api.service import KnownScenarios
+from reef.inference.connections import REQUEST_SENDS_ONCE
 from reef.inference.contracts import InferenceHandler
 from reef.inference.engine_contracts import EngineClients, FixedEngineClients
 from reef.inference.engines.sglang.chat import SGLangGenerateClient, SGLangInferenceHandler
 from reef.inference.http import HttpInferenceHandler
 from reef.inference.replicas import EngineReplica, EngineReplicaLoad, EngineReplicas, StartupStep, StartupSteps
+from reef.inference.types import InferenceArtifact
 from reef.protocol.records import RequestType
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
@@ -1054,6 +1056,53 @@ def test_bound_chat_does_not_retry_engine_execution(tmp_path: Path, failure: str
                 assert response.status == (503 if failure == "mismatch" else 409), await response.text()
                 assert len(calls) == 1
         coordination.close()
+
+    asyncio.run(check())
+
+
+@pytest.mark.unit
+def test_a_bound_attempt_asks_every_handler_of_its_call_to_send_it_once(tmp_path: Path) -> None:
+    """A wrapped HTTP handler shares the service's connections, so it must also keep the attempt's at-most-once rule
+    after a lost idle connection (``REQUEST_SENDS_ONCE``)."""
+
+    class SendsOnceRecorder(DelegatingHandler):
+        sends_once: list[bool] = []
+
+        async def inference(self, artifact: InferenceArtifact, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+            self.sends_once.append(REQUEST_SENDS_ONCE.get())
+            return await super().inference(artifact, path, payload)
+
+    async def check() -> None:
+        async def complete(request: web.Request) -> web.Response:
+            return web.json_response({"choices": [{"message": {"role": "assistant", "content": "4"}}]})
+
+        engine = web.Application()
+        engine.router.add_post("/v1/chat/completions", complete)
+        coordination = memory_coordination()
+        lease = coordination.control_lease.acquire("control").number
+        async with TestServer(engine) as upstream:
+            url = str(upstream.make_url("/"))
+            coordination.served_models.write(
+                ScenarioModel("math", "artifact-1"),
+                ServedArtifact("artifact-1", url, "load-1"),
+                control_lease_number=lease,
+            )
+            handler = SendsOnceRecorder(HttpInferenceHandler(url))
+            app = build_inference_app(
+                coordination, SQLiteScenarioStorage(tmp_path / "records"), FixedEngineClients(handler), tokens=TOKEN
+            )
+            async with TestClient(TestServer(app)) as client:
+                target = await (
+                    await client.get("/reef/scenarios/math/inference/target?model=artifact-1", headers=HEADERS)
+                ).json()
+                path = "/reef/scenarios/math/artifacts/artifact-1/v1/chat/completions"
+                body = {"messages": [{"role": "user", "content": "2+2"}]}
+                assert (await client.post(path, headers=HEADERS, json=body)).status == 200
+                bound = {**HEADERS, BINDING_HEADER: target["binding_id"], ATTEMPT_HEADER: "attempt-1"}
+                response = await client.post(f"{path}/attempt", headers=bound, json=body)
+                assert response.status == 200, await response.text()
+        coordination.close()
+        assert SendsOnceRecorder.sends_once == [False, True]
 
     asyncio.run(check())
 

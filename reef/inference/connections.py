@@ -19,6 +19,9 @@ import aiohttp
 REQUEST_PROVIDER_CONNECTIONS: ContextVar[ProviderConnections | None] = ContextVar(
     "REQUEST_PROVIDER_CONNECTIONS", default=None
 )
+#: True while a call runs that must reach the provider at most once (``ProviderConnections.while_call_runs``): an HTTP
+#: handler then does not send it again after a lost idle connection (``HttpInferenceHandler.send``).
+REQUEST_SENDS_ONCE: ContextVar[bool] = ContextVar("REQUEST_SENDS_ONCE", default=False)
 
 
 #: How long an idle provider connection stays open for reuse. Many HTTP servers close an idle connection after 5
@@ -89,11 +92,12 @@ class ProviderConnections:
     ``close`` closes the session and its connections and sets both values to None; it does nothing when the session is
     not open. ``while_app_runs`` is an aiohttp cleanup context (``app.cleanup_ctx``): it opens the session when the app
     starts and closes it after the app's requests end. ``while_call_runs`` is a context manager for one call and the
-    read of its stream: inside it ``REQUEST_PROVIDER_CONNECTIONS`` is this value, and after it, also after an error or
-    a cancellation, the earlier value. A task that starts inside it keeps this value, so its later calls also use the
-    session until ``close``. ``close`` does not wait for such a task: it ends a call of the task that still uses the
-    session, and a later call of the task makes a session of its own. ``session_on_running_loop`` is the session when
-    it is open and the running loop is ``loop``, else None.
+    read of its stream: inside it ``REQUEST_PROVIDER_CONNECTIONS`` is this value and ``REQUEST_SENDS_ONCE`` is
+    ``sends_once``, and after it, also after an error or a cancellation, both have their earlier values. With
+    ``sends_once`` True, each HTTP handler of the call sends it at most once. A task that starts inside it keeps both
+    values, so its later calls also use the session until ``close``. ``close`` does not wait for such a task: it ends
+    a call of the task that still uses the session, and a later call of the task makes a session of its own.
+    ``session_on_running_loop`` is the session when it is open and the running loop is ``loop``, else None.
     """
 
     def __init__(self, connection_limit: int | None = None) -> None:
@@ -134,11 +138,13 @@ class ProviderConnections:
             await self.close()
 
     @contextmanager
-    def while_call_runs(self) -> Iterator[None]:
+    def while_call_runs(self, *, sends_once: bool = False) -> Iterator[None]:
         token = REQUEST_PROVIDER_CONNECTIONS.set(self)
+        sends_once_token = REQUEST_SENDS_ONCE.set(sends_once)
         try:
             yield
         finally:
+            REQUEST_SENDS_ONCE.reset(sends_once_token)
             REQUEST_PROVIDER_CONNECTIONS.reset(token)
 
     def session_on_running_loop(self) -> aiohttp.ClientSession | None:

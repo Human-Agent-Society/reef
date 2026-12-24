@@ -660,7 +660,8 @@ class InferenceReplica:
             for attempt in range(attempts):
                 call = self.model_call(served, path, payload, serving_config)
                 try:
-                    with self.connections.while_call_runs():
+                    # A bound attempt runs at most once, so no handler sends it again after a lost connection.
+                    with self.connections.while_call_runs(sends_once=strict):
                         if streaming:
                             return await self.relay_stream(
                                 request,
