@@ -223,8 +223,11 @@ driver before restarting. It can outlive the service and start workers later.
 #. On the old host, look for ``python -m reef.train.slime_backend.driver <save root>/reef-jobs/<job ID>``.
    Match the deployment's save root and the driver's first job. If that driver is still running, send SIGTERM
    to that process only and wait for it to exit.
-#. In Ray, verify that the old training workers stopped and the driver's placement group, if any, is
-   ``REMOVED``. Leave the serving and rollout placement groups intact.
+#. In Ray, verify that the old training workers stopped. If the driver owned a placement group, wait for
+   ``REMOVED``. If removal stalls, match the group's ``creator_job_id`` to the driver's Ray job ID. Ask the
+   cluster operator to
+   `remove the group <https://docs.ray.io/en/latest/ray-core/api/doc/ray.util.remove_placement_group.html>`__
+   only if it belonged exclusively to that driver. Leave serving and rollout groups intact.
 
 Keep the state
 --------------
