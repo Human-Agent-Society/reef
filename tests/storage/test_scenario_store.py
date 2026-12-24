@@ -454,34 +454,38 @@ def test_an_archive_skips_a_wal_file_that_sqlite_removed_while_it_moved_the_file
     factory.close()
 
 
-def test_an_archive_that_stopped_after_the_database_puts_the_wal_files_beside_it(tmp_path, monkeypatch):
-    """An archive that stops after it moved the database leaves the WAL files, which a reader of another service can
-    hold open with committed frames. The next archive moves them beside that database, so the archive keeps every
-    commit."""
+@pytest.mark.parametrize("moved_count", [1, 2], ids=["after-the-database", "after-the-wal-file"])
+def test_an_archive_that_stopped_after_the_database_puts_the_wal_files_beside_it(tmp_path, monkeypatch, moved_count):
+    """An archive that stops after it moved the database leaves one or both WAL files, which a reader of another
+    service can hold open with committed frames. The next archive moves them beside that database, so the archive
+    keeps every commit."""
     import reef.storage.sql.scenario.sqlite as sqlite_module
 
     factory = SQLiteScenarioStorage(tmp_path)
     reader = factory.open("math")
     reader.append_commit(expected_commit_number=0, commit=commit())
-    database, wal, shm = factory.state_paths("math")
-    assert wal.exists()
+    paths = factory.state_paths("math")
+    database, wal, shm = paths
+    assert wal.exists() and shm.exists()
     move = sqlite_module.shutil.move
 
-    def stop_after_the_database(source: str, target: str) -> str:
-        if source != str(database):
+    def stop_after_some_files(source: str, target: str) -> str:
+        if source not in {str(path) for path in paths[:moved_count]}:
             raise OSError("control stopped")
         return move(source, target)
 
-    monkeypatch.setattr(sqlite_module.shutil, "move", stop_after_the_database)
+    monkeypatch.setattr(sqlite_module.shutil, "move", stop_after_some_files)
     with pytest.raises(OSError, match="control stopped"):
         factory.archive("math")
     monkeypatch.undo()
-    assert not database.exists() and wal.exists()
+    assert [path.exists() for path in paths] == [False] * moved_count + [True] * (3 - moved_count)
 
     archived = [Path(location) for location in factory.archive("math")]
-    assert [location.name for location in archived] == [wal.name, shm.name]
+    assert [location.name for location in archived] == [path.name for path in paths[moved_count:]]
     # One archive directory holds the database and its WAL files.
-    assert list((tmp_path / "archived").iterdir()) == [archived[0].parent] and not wal.exists()
+    folder = archived[0].parent
+    assert list((tmp_path / "archived").iterdir()) == [folder]
+    assert sorted(path.name for path in folder.iterdir()) == sorted(path.name for path in paths)
     reader.close()
     with closing(SQLiteScenarioDatabase(archived[0].parent / database.name)) as stored:
         assert len(stored.commit_history().records()) == 1

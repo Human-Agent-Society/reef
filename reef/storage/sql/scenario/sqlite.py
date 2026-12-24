@@ -606,12 +606,14 @@ class SQLiteScenarioStorage(ItemScenarioStorage):
             moved: list[str] = []
             database = paths[0]
             if not database.exists():
-                # An archive that stopped after it moved the database left the WAL files, which another service can
-                # hold open with committed frames. They go beside that database, the newest that has none of them.
+                # An archive that stopped after it moved the database left one or both WAL files, which another
+                # service can hold open with committed frames. They go beside that database: the newest archive that
+                # has the database and none of the files left here.
+                left = [path.name for path in paths[1:] if path.exists()]
                 earlier = sorted(
                     path
                     for path in (self._directory / "archived").glob(f"{key}-*")
-                    if (path / database.name).exists() and not any((path / other.name).exists() for other in paths[1:])
+                    if (path / database.name).exists() and not any((path / name).exists() for name in left)
                 )
                 if earlier:
                     destination = earlier[-1]
