@@ -15,6 +15,7 @@ import os
 import re
 import shutil
 import stat
+import threading
 import unicodedata
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping, Sequence
@@ -119,7 +120,7 @@ class S3PrefixFiles(SourceFiles):
     If the only key below ``model/`` is ``model/./weights``, callers use ``weights`` to read that raw key.
     ``version`` is the SHA-256 of sorted path and ETag pairs. ``sha256(path)`` streams the object body in chunks.
     ``copy_into(directory)`` downloads each mapped key to its normalized path under the directory, small objects in
-    ``S3_DOWNLOAD_THREADS`` threads of the one ``client``. A download that fails stops those that did not start, and
+    ``S3_DOWNLOAD_THREADS`` threads of the one ``client``. Once a download fails, no other download starts, and
     ``copy_into`` raises ``ArtifactSourceError`` with its key. No thread writes after ``copy_into`` returns or raises,
     except when a ``KeyboardInterrupt`` ends its wait for the running downloads. Python raises that error only on the
     main thread, and a Reef service imports on other threads.
@@ -211,12 +212,22 @@ class S3PrefixFiles(SourceFiles):
     def copy_into(self, directory: Path) -> None:
         from boto3.s3.transfer import TransferConfig
 
+        # Set by the first download that fails. A free thread can take a queued download before ``wait`` returns and
+        # the pool cancels the rest, so each download looks at it first, and the import downloads nothing more.
+        failed = threading.Event()
+
         def _download(path: str, config: TransferConfig) -> None:
+            if failed.is_set():
+                return
             key = self.keys[path]
             try:
                 self.client.download_file(self.bucket, key, str(directory / path), Config=config)
             except self.client_errors as exc:
+                failed.set()
                 raise ArtifactSourceError(f"failed to read {key} of {self.uri}: {exc}") from exc
+            except BaseException:
+                failed.set()
+                raise
 
         for path in self.listed:
             (directory / path).parent.mkdir(parents=True, exist_ok=True)

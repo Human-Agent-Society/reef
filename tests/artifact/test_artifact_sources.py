@@ -11,6 +11,7 @@ import threading
 import time
 import types
 from collections.abc import Iterator, Mapping
+from concurrent.futures import Future, wait
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -260,6 +261,32 @@ def test_a_failed_s3_download_stops_the_others_before_it_raises(tmp_path: Path, 
         copied(files, tmp_path / "copy")
     assert running == set()
     assert 1 <= len(client.downloads) < 999
+
+
+@pytest.mark.unit
+def test_no_s3_download_starts_after_one_failed(tmp_path: Path, s3, monkeypatch) -> None:
+    client, _ = s3
+    client.objects = {f"set/{number:03d}": b"x" for number in range(100)}
+    download_file = client.download_file
+    started: list[str] = []
+
+    def download(bucket: str, key: str, filename: str, **options: TransferConfig) -> None:
+        started.append(key)
+        if key == "set/000":
+            client.refuse("GetObject")
+        download_file(bucket, key, filename, **options)
+
+    def slow_wait(downloads: list[Future[None]], return_when: str) -> None:
+        wait(downloads, return_when=return_when)
+        # The free thread can take queued downloads until the pool cancels them.
+        time.sleep(0.2)
+
+    monkeypatch.setattr(client, "download_file", download)
+    monkeypatch.setattr("reef.artifact.sources.S3_DOWNLOAD_THREADS", 1)
+    monkeypatch.setattr("reef.artifact.sources.wait", slow_wait)
+    with pytest.raises(ArtifactSourceError, match="failed to read set/000"):
+        copied(S3Reader.from_config({}).open("s3://bucket/set"), tmp_path / "copy")
+    assert started == ["set/000"]
 
 
 @pytest.mark.unit
