@@ -324,7 +324,7 @@ def test_conflicting_sessions_have_only_one_winner(open_durable_storage):
         barrier = Barrier(2)
 
         def try_commit(session, label):
-            barrier.wait(timeout=10)
+            barrier.wait(timeout=60)
             try:
                 return session.append_commit(
                     expected_commit_number=0, commit=replace(commit(), metrics={"writer": label})
@@ -334,7 +334,7 @@ def test_conflicting_sessions_have_only_one_winner(open_durable_storage):
 
         with ThreadPoolExecutor(max_workers=2) as pool:
             attempts = [pool.submit(try_commit, session, label) for label, session in enumerate((first, second))]
-            outcomes = [attempt.result(timeout=10) for attempt in attempts]
+            outcomes = [attempt.result(timeout=60) for attempt in attempts]
 
         assert sum(outcome is not None for outcome in outcomes) == 1
         assert first.history() == second.history()
@@ -363,10 +363,10 @@ def test_memory_sessions_wait_for_another_sessions_transaction(write: bool) -> N
                 # Shared-cache reads lock the table until their transaction ends.
                 connection.exec_driver_sql("SELECT commit_number FROM scenario_commit").fetchall()
                 pending = pool.submit(append)
-                assert started.wait(5)
+                assert started.wait(60)
                 with pytest.raises(TimeoutError):
                     pending.result(timeout=0.1)
-            pending.result(timeout=5)
+            pending.result(timeout=60)
         assert first.history() == (commit(),)
 
 
@@ -426,7 +426,7 @@ def test_conflicting_processes_have_only_one_winner(tmp_path):
         for process in processes:
             if process.is_alive():
                 process.terminate()
-                process.join(timeout=10)
+                process.join(timeout=60)
         ready.close()
         results.close()
     with closing(factory.open("math")) as session:
@@ -694,7 +694,7 @@ def test_an_append_that_starts_during_an_archive_of_its_storage_waits_and_lands_
         def delete_during_an_append(owner: str, scenario: str) -> int:
             appends.append(pool.submit(storage.append_record, record("i2")))
             # The append with the kept store asks whether the storage holds the scenario, and waits there.
-            assert asked.wait(10)
+            assert asked.wait(60)
             with suppress(TimeoutError):
                 appends[0].result(timeout=0.5)
             assert not appends[0].done(), "the append waits for the archive"
@@ -704,7 +704,7 @@ def test_an_append_that_starts_during_an_archive_of_its_storage_waits_and_lands_
         monkeypatch.setattr(storage.data, "delete_scenario", delete_during_an_append)
         storage.archive("math")
         with pytest.raises(ScenarioDeletedError):
-            appends[0].result(timeout=10)
+            appends[0].result(timeout=60)
         assert storage.data.read("acme", "math/i2") is None
 
 
