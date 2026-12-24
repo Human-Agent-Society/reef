@@ -7,7 +7,6 @@ from tests.support.stub_engine import bare_worker
 
 from reef.execution.executor.delegating import DelegatingExecutor
 from reef.execution.executor.uniproc import UniProcExecutor
-from reef.inference.engines.sglang import worker as sglang_worker
 from reef.inference.engines.sglang.config import SGLangSettings
 
 torch = pytest.importorskip("torch")
@@ -16,6 +15,7 @@ pytest.importorskip("slime")
 
 from slime.utils import dp_schedule, misc
 
+from reef.inference.engines.sglang import worker as sglang_worker
 from reef.train.slime_backend.reef_adapters import batches
 
 
