@@ -3,8 +3,7 @@
 ReasoningBank builds a memory of strategies and lessons that the agent distills from its own runs, without ground
 truth. Each memory item is an Agent Skill, and the agent opens the skills whose description fits its task. The method
 follows [ReasoningBank](https://arxiv.org/abs/2509.25140) (Ouyang et al.). It is a recipe directory, `recipe/`, whose
-script runs the method in rounds. Reef's earlier built-in method `reasoning_bank` is gone
-([Move from the built-in method](#move-from-the-built-in-method)).
+script runs the method in rounds.
 
 - **You will:** serve pi clients whose published harness gains a `skills/rb-*` skill for each lesson that Reef learns
   from their runs.
@@ -31,7 +30,7 @@ The two flags are for Linux ([Run the example](../minimal/README.md#run-the-exam
 Desktop, leave them out. With them, other machines may reach Reef, so the first lines make a random token, in a file
 that only you can read.
 
-In another terminal, start the recipe directory on the scenario of the clients, which mounts no recipe file:
+In another terminal, start the recipe directory on the scenario of the clients:
 
 ```bash
 export REEF_TOKEN=$(cat ~/.reef-token)
@@ -95,7 +94,8 @@ To keep the lessons in one file that every session reads, with helpful and harmf
 
 ## Configuration
 
-Recipe directory (`recipe/recipe.yml`, `config`; `--config` of `reef recipe run` merges into it):
+Recipe directory (`config` of [`recipe.yml`](recipe/recipe.yml), which `--config` of `reef recipe run` changes key by
+key):
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
@@ -175,43 +175,6 @@ No measured results.
 - A model that Reef does not know by its name, or a key that is refused, fails the round, with the reason.
 - Each round takes as long as its calls, up to `model_timeout_s` (600 seconds) for each. A job that takes longer than
   half an hour goes on in the next round.
-- When a change of a skill waits for a person's review (`review_kinds: [skill]`), Reef refuses each proposal, since a
-  round cannot ask for a review.
-
-## Move from the built-in method
-
-Reef's built-in harness method `reasoning_bank` is gone. A scenario whose recipe file names it does not load after
-the upgrade: each request to the scenario returns 400 with `unknown evolution.method 'reasoning_bank'`. The other
-scenarios of the deployment are not affected. A training request with the objective `reasoning_bank`, and a job of the
-method that waited for the upgrade, fail with the same error.
-
-1. Unmount the recipe from each such scenario, before or after the upgrade. The scenario keeps its records and its
-   artifacts, and serves the same harness:
-
-   ```bash
-   export REEF_URL=http://127.0.0.1:8900    # the address of the deployment
-   export REEF_TOKEN=reef-local             # its token
-   curl -sS -f -X POST -H "Authorization: Bearer $REEF_TOKEN" -H "Content-Type: application/json" \
-     -d '{"recipe": null}' "$REEF_URL/reef/scenarios/SCENARIO/update"
-   ```
-
-2. Give the deployment file a token, `reef.recipe-sources` and `reef.recipe-api-url`, as in
-   [`serve.yaml`](examples/serve.yaml), and Docker on the host of Reef. Keep its `harness` section.
-3. Move the settings to `config` of the recipe directory, and start it on the same scenario:
-
-   | Recipe file and deployment file | Recipe directory |
-   |---|---|
-   | `evolution.method.config.success_score`, `max_items_per_trace`, `max_items`, `max_traces_per_step` | the same names, with the same defaults |
-   | `evolution.method.config.judge_model`, `extract_model`, and their `harness.models` entries | `judge_model`, `extract_model`, the same entries under `inference.models` of the deployment file, with names that are valid there, and `model_timeout_s` |
-   | `recipe.jobs.job-samples` | `job_samples` |
-   | `pipeline.samples.module: reef.plugins.samples:FinishedRunSamples` | `runs: finished`, the default |
-   | the default samples class, `ReportSamples` | `runs: reported` |
-   | `evolution.evaluation` with the policy `compare` or `floor` | no setting: each new bank serves |
-   | `evolution.max_model_calls_per_step` | no setting: a round makes at most two calls for each run |
-
-The first round takes the `skills/rb-*` skills of the served harness as its bank, in the order of their names. An item
-that the built-in method kept in its state, but did not serve, is lost. The run reads the records that the scenario still
-keeps, so it learns again from the runs that the built-in method learned from.
 
 ## Files
 

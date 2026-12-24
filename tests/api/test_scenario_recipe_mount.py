@@ -48,7 +48,7 @@ MOUNTED = deep_merge(
         "activation": {"module": "never"},
     },
 )
-SAO_EXAMPLE = Path(__file__).parents[2] / "recipes" / "sao" / "examples" / "imo_answerbench" / "recipe.yaml"
+SAO_RECIPE = Path(__file__).parents[1] / "control" / "recipe" / "data" / "sao.recipe.yaml"
 
 
 class TinkerOnlyAlgorithm(TinkerAlgorithm):
@@ -409,12 +409,7 @@ def test_a_composite_deployment_mounts_a_composite_of_its_own(tmp_path: Path, mo
     "section",
     [
         pytest.param({**MOUNTED, "report": "reef.plugins.samples:TeacherContextReport"}, id="sft"),
-        # The cookbook's SAO recipe file, with a job size in place of its reference to the training config.
-        pytest.param(
-            {**yaml.safe_load(SAO_EXAMPLE.read_text())["recipe"], "jobs": {"job-samples": 1}},
-            id="sao-cookbook",
-            marks=pytest.mark.skipif(not SAO_EXAMPLE.exists(), reason="the cookbook does not ship with the package"),
-        ),
+        pytest.param(yaml.safe_load(SAO_RECIPE.read_text())["recipe"], id="sao"),
     ],
 )
 def test_a_mounted_recipe_loads_the_same_in_each_deployment_of_its_backend(

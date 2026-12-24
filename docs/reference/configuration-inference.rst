@@ -162,7 +162,7 @@ Share the GPUs among scenarios
 ------------------------------
 
 An engine group is the engines that serve one set of weights on GPUs of their own. Each group runs the model of
-its scenario (`The model <../user-guide/recipes/recipe-file.rst#the-model>`__).
+its scenario (`The model of a scenario <http-api-scenarios.rst#the-model-of-a-scenario>`__).
 
 - With full-weight snapshots, Reef starts a group for each version that a scenario serves: its active version, and
   each version that it serves beside that one. A group starts when its version first serves, and stops when no

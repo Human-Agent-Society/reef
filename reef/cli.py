@@ -35,9 +35,8 @@ usage: reef <command> [options]
 Examples:
   reef serve --provider openai
   reef serve --inference.upstream-url http://localhost:8000
-  reef serve -c path/to/local-sglang.yaml
-  reef serve -c path/to/external-provider.yaml
-  reef scenario mount demo path/to/recipe.yaml
+  reef serve -c path/to/serve-sglang.yaml
+  reef serve -c path/to/serve.yaml
   reef recipe run demo recipes/minimal/recipe --model Qwen/Qwen3-8B
   reef token create demo --expires-in 30d
 """

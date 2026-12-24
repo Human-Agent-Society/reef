@@ -243,8 +243,8 @@ def e2b_sdk(monkeypatch):
         clock.sleeps.append(seconds)
         clock.now += seconds
 
-    monkeypatch.setattr(e2b_executor.time, "monotonic", lambda: clock.now)
-    monkeypatch.setattr(e2b_executor.time, "sleep", sleep)
+    # Only the executor's own ``time``: a patch of the module itself would record the sleeps of other threads.
+    monkeypatch.setattr(e2b_executor, "time", SimpleNamespace(monotonic=lambda: clock.now, sleep=sleep))
     monkeypatch.setattr(e2b_executor.random, "uniform", lambda low, high: 1.0)
     return SimpleNamespace(module=e2b, clock=clock)
 

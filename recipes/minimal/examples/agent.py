@@ -38,6 +38,12 @@ def run(question: str) -> tuple[str, str]:
     return call(messages)
 
 
+def serving_artifact() -> str:
+    """The artifact that the scenario serves now."""
+    return client.get(f"/reef/scenarios/{SCENARIO}/inference/status")["artifact_id"]
+
+
+first = serving_artifact()
 passed, left = 0, 0
 while passed < 4:
     answer, receipt = run(f"What is {left} + 2?")
@@ -47,9 +53,7 @@ while passed < 4:
     print(f"{left} + 2 -> {answer!r}: score {score}")
     passed, left = passed + int(score), left + 1
 
-while not any(
-    commit["operation"] == "training" and commit["activated"]
-    for commit in client.get(f"/reef/scenarios/{SCENARIO}/commits")["commits"]
-):
+# A round of the recipe trains the four runs, and the next round serves the new version.
+while serving_artifact() == first:
     time.sleep(10)
 print("a new version serves")

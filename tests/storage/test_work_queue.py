@@ -2405,6 +2405,102 @@ def test_a_failed_requeue_scan_lets_a_sibling_worker_scan_again(open_coordinatio
 
 
 @pytest.mark.unit
+def test_requeue_schedules_follow_the_identity_of_an_unhashable_maintenance() -> None:
+    import gc
+
+    from reef.execution.workers import REQUEUE_SCHEDULES, requeue_schedule_for
+    from reef.storage.coordination.work_queue import WorkMaintenance
+
+    class EqualMaintenance(WorkMaintenance):
+        # Equal objects with no hash, as a plugin can define them.
+        __hash__ = None  # type: ignore[assignment]
+
+        def __eq__(self, other: object) -> bool:
+            return isinstance(other, EqualMaintenance)
+
+        def requeue_expired(self, *, now=None):
+            return ()
+
+        def delete_final(self, *, finished_before, keep=None):
+            return 0
+
+    first = EqualMaintenance()
+    second = EqualMaintenance()
+    assert requeue_schedule_for(first) is requeue_schedule_for(first)
+    assert requeue_schedule_for(first) is not requeue_schedule_for(second)
+    key = id(first)
+    del first
+    gc.collect()
+    assert key not in REQUEUE_SCHEDULES
+
+
+@pytest.mark.unit
+def test_a_slow_polling_worker_does_not_delay_the_requeue_scan_of_a_fast_sibling(
+    open_coordination, monkeypatch
+) -> None:
+    from reef.execution.workers import QueueWorker
+
+    class RecordingWorker(QueueWorker):
+        def __init__(self, queue, worker_id: str, *, poll_seconds: float) -> None:
+            super().__init__(queue, "jobs", ("job",), worker_id=worker_id, poll_seconds=poll_seconds)
+            self.requeue_calls = 0
+
+        def requeue_expired(self) -> None:
+            self.requeue_calls += 1
+
+        def run_item(self, item, lease_lost):
+            return {"ok": True}
+
+    queue = open_coordination().queue
+    monkeypatch.setattr(queue, "lease_seconds", 0.4)
+    slow = RecordingWorker(queue, "w-slow", poll_seconds=60.0)
+    fast = RecordingWorker(queue, "w-fast", poll_seconds=0.05)
+    assert slow.run_once() is False
+    time.sleep(0.15)
+    assert fast.run_once() is False
+    assert (slow.requeue_calls, fast.requeue_calls) == (1, 1)
+    slow.stop()
+    fast.stop()
+
+
+@pytest.mark.unit
+def test_lease_pool_close_is_false_when_an_extend_starts_a_new_scheduler(open_coordination) -> None:
+    from contextlib import ExitStack
+
+    from reef.storage.coordination.work_queue import LeasePool
+
+    queue = open_coordination().queue
+    (item,) = queue.append_many([NewWork("jobs", "close-race", "s", "job", {})])
+    claim = queue.take("jobs", "w1", ["job"])
+    assert claim is not None and claim.id == item.id
+    pool = LeasePool(queue, "w1")
+    later_contexts = ExitStack()
+
+    class ExitingScheduler(threading.Thread):
+        """A scheduler that exits while ``close()`` joins it, and an ``extend()`` then starts a new one."""
+
+        joined = False
+
+        def is_alive(self) -> bool:
+            return not self.joined
+
+        def join(self, timeout: float | None = None) -> None:
+            self.joined = True
+            with pool.wakeup:
+                pool.thread = None
+            later_contexts.enter_context(pool.extend(claim))
+
+    pool.thread = ExitingScheduler()
+    try:
+        assert pool.close(timeout=2.0) is False
+        assert pool.thread is not None and pool.thread.is_alive()
+    finally:
+        later_contexts.close()
+    assert pool.close(timeout=2.0) is True
+    assert pool.thread is None
+
+
+@pytest.mark.unit
 def test_five_slot_worker_renews_fifth_slot_while_four_stalled(open_coordination, monkeypatch) -> None:
     from reef.execution.workers import QueueWorker
 

@@ -23,7 +23,8 @@ Reef reads these keys. Other keys are the caller's.
        ``trajectory``, ``task``, ``record`` or ``artifact``, and the owner. Neither can change.
 
    ``scenarios`` : object
-       Scenario name to ``train`` or ``eval``. An assignment must fit the recipe of the scenario. Trajectories and
+       Scenario name to ``train`` or ``eval``. A scenario takes trajectories only when the
+       deployment trains weights. Trajectories and
        records take only ``train``. An artifact takes none.
 
    ``benchmarks`` : list
@@ -351,7 +352,7 @@ Changes the metadata of items with a JSON merge patch (RFC 7386), for all items 
 
    400
        A change of ``kind``, ``owner``, ``origin``, ``evaluation_id`` or a set ``artifact_id``, removal of the origin
-       scenario, or an assignment that the recipe refuses.
+       scenario, or an assignment that the scenario cannot train on.
    404
        An unknown ID.
 
@@ -868,7 +869,7 @@ List a scenario's tasks
 
    **Served by:** `control <services.rst#control>`__, `data <services.rst#data>`__
 
-Lists the task items that a scenario uses, in the order of use. Generated tasks are not in it.
+Lists the task items that a scenario uses, in the order of use.
 
 **Request:** no body.
 
@@ -964,8 +965,8 @@ Read a scenario's task store
 
    **Served by:** `control <services.rst#control>`__, `data <services.rst#data>`__
 
-Reads one task store of a scenario: the generations and the published tasks that a generated-task trainer saved. The
-route does not load the scenario.
+Reads one task store of a scenario: the groups of tasks that a trainer saved, each a **generation**, and the tasks that
+it published from them. The route does not load the scenario.
 
 **Request:** no body. Query parameter:
 
@@ -1068,7 +1069,7 @@ Read a task store's state documents
 
    **Served by:** `control <services.rst#control>`__, `data <services.rst#data>`__
 
-Reads the documents of a task store that can change, such as the state of the task generator.
+Reads the documents of a task store that can change.
 
 **Request:** no body; the query parameters of `Read a task store's documents`_.
 
@@ -1482,7 +1483,7 @@ changes what the scenario uses.
 An item that is held and assigned directly counts once. A task in both splits is in both. A benchmark that the
 scenario holds directly and through a collection is held once; when one hold ends, the other hold stays.
 
-Each of these routes returns 400 for a scenario of another owner, and for a hold that the recipe cannot train on.
+Each of these routes returns 400 for a scenario of another owner, and for a hold that the scenario cannot train on.
 
 List held benchmarks
 ~~~~~~~~~~~~~~~~~~~~
@@ -1571,8 +1572,8 @@ Makes a scenario use the tasks of a benchmark in one split.
       {"owner": "my-agent", "scenario": "my-agent", "kind": "benchmark", "name": "math-hard", "split": "train",
        "item_count": 1, "via": null, "synced": true}
 
-When the scenario mounts a recipe file, a ``train`` hold needs a recipe that trains on imported tasks. A scenario that
-mounts none can hold any benchmark in ``train``, for the ``src`` script of a `recipe run <http-api-recipe-runs.rst>`__.
+A scenario can hold any benchmark in ``train`` or ``eval``. The ``src`` script of a `recipe run
+<http-api-recipe-runs.rst>`__ trains on the ``train`` tasks.
 
 End a benchmark hold
 ~~~~~~~~~~~~~~~~~~~~
@@ -1666,7 +1667,7 @@ Hold a trajectory set
 
    **Served by:** `data <services.rst#data>`__
 
-Makes a scenario train on the trajectories of a set. It needs a recipe that trains on uploaded trajectories.
+Makes a scenario train on the trajectories of a set. The deployment must train weights.
 
 **Request:** JSON body, ``{}`` or:
 
@@ -1806,8 +1807,7 @@ Hold a collection
    **Served by:** `data <services.rst#data>`__
 
 Holds a collection in one split. The scenario then holds each benchmark of the collection, also after a later change
-to the collection or to a collection that it contains. A ``train`` hold needs a recipe that trains on imported tasks,
-as for a benchmark.
+to the collection or to a collection that it contains.
 
 **Request:** JSON body:
 

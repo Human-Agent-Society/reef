@@ -21,5 +21,5 @@ it uses no shared store and no work queue.
   ``reef.deploy.generator``, and ``reef.deploy.generator_process`` runs the process.
 
 What is method policy, the prompt's experience section, the measurement arms a task asks for and the score a
-proposal earns, stays with the method's task generator (``recipes/beta/spade`` is the first).
+proposal earns, stays with the method's task generator.
 """

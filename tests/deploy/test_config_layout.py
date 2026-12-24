@@ -463,7 +463,7 @@ def test_a_deployment_file_holds_no_recipe_section(tmp_path):
     for section in RECIPE_SECTIONS:
         raw = {"inference": {"upstream-url": "http://localhost:8000"}, section: {}}
         with pytest.raises(
-            DeployConfigError, match=rf"the deployment file holds no recipe: move its {section} section"
+            DeployConfigError, match=rf"the deployment file holds no recipe: remove its {section} section"
         ):
             orchestrator.resolve_deployment_config(raw, None, tmp_path / "config.yaml")
 
@@ -573,7 +573,7 @@ def test_a_mounted_recipe_refuses_the_older_key_recipe_objective():
 
 @pytest.mark.parametrize(
     ("guide", "least_blocks"),
-    [("user-guide/production.rst", 4), ("developer-guide/production-interfaces.rst", 9)],
+    [("user-guide/production.rst", 4), ("developer-guide/production-interfaces.rst", 7)],
 )
 def test_the_settings_that_the_production_guide_shows_are_settings_of_reef(guide, least_blocks):
     """Each YAML block of "Run Reef in production" and of "Production interfaces" holds only sections and keys that

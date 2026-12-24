@@ -73,3 +73,16 @@ def test_a_table_that_names_a_missing_field_is_refused(reference: ModuleType) ->
 def test_a_setting_without_help_is_refused(reference: ModuleType) -> None:
     with pytest.raises(reference.SettingsReferenceError, match=r"example\.workers has no help text"):
         reference.row("example.workers", "integer", 2, "")
+
+
+@pytest.mark.unit
+def test_the_page_leaves_out_the_omitted_keys(reference: ModuleType) -> None:
+    page = reference.render()
+    assert not [key for key in reference.OMITTED_KEYS if f"``{key}`` : " in page]
+
+
+@pytest.mark.unit
+def test_an_omitted_key_of_no_setting_is_refused(reference: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(reference.OMITTED_KEYS, "reef.gone", "removed")
+    with pytest.raises(reference.SettingsReferenceError, match=r"OMITTED_KEYS names .*reef\.gone"):
+        reference.render()

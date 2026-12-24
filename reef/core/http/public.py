@@ -209,7 +209,9 @@ ROUTES = MappingProxyType(
         "scenarios.get_commit_list": PublicRoute(
             "GET", "/reef/scenarios/{scenario}/commits", access="read", credentials=CLIENT_ROUTE
         ),
-        "scenarios.get_operation_list": PublicRoute("GET", "/reef/scenarios/{scenario}/operations", access="read"),
+        "scenarios.get_operation_list": PublicRoute(
+            "GET", "/reef/scenarios/{scenario}/operations", access="read", credentials=CLIENT_ROUTE
+        ),
         "scenarios.get_record_detail": PublicRoute(
             "GET", "/reef/scenarios/{scenario}/records/{record_id}", access="read", credentials=CLIENT_ROUTE
         ),

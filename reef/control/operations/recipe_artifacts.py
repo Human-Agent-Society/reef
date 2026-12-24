@@ -36,6 +36,7 @@ from reef.control.scenario.snapshot_files import component_files
 from reef.core.errors import RequestStatusError
 from reef.core.http.auth import RoundCredential
 from reef.core.http.records import ROUND_SOURCE_PREFIX
+from reef.core.recipe_rounds.manifest import NO_TARGET
 from reef.harness.tree.tree import HarnessTree
 from reef.harness.tree.tree import require_text as require_file_text
 from reef.harness.tree.validate import validate_tree
@@ -172,6 +173,8 @@ def propose(dispatcher: Dispatcher, credential: RoundCredential, artifact_id: st
             if row is None:
                 raise ArtifactNotFoundError(f"scenario {credential.scenario!r} has no artifact {artifact_id!r}")
             run = scenario_recipe_runs(current).running()
+            if run is not None and run.target == NO_TARGET:
+                raise ValueError("the recipe has target none: its rounds propose no artifact")
             if run is not None and row["component"] not in (None, run.target):
                 raise ValueError(
                     f"artifact {artifact_id} is a {row['component']} artifact; the recipe trains {run.target}"

@@ -52,8 +52,7 @@ class MadeArtifact:
 
 
 class ActivationRule(ConfiguredPlugin, Evaluation, ABC):
-    """Decides whether Reef activates an artifact that training made. It is the ``Evaluation`` that Reef asks for a
-    weight recipe, and the rule that a deployment names in its ``activation`` section.
+    """Decides whether Reef activates an artifact that training made.
 
     Operations: ``activates(made)`` is true when Reef activates ``made`` as soon as a training step publishes it.
     ``activates_evaluated(artifact_id, evaluation)`` is true when Reef activates the artifact ``artifact_id``

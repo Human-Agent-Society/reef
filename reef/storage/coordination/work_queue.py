@@ -703,6 +703,9 @@ class LeasePool:
         with self.wakeup:
             if self.thread is thread:
                 self.thread = None
+            elif self.thread is not None and self.thread is not threading.current_thread():
+                # A concurrent ``extend()`` started a new scheduler: it owns the executor, so leave both.
+                return False
             while self.in_flight_count > 0:
                 if deadline is None:
                     self.wakeup.wait()

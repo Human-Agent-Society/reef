@@ -607,8 +607,7 @@ def default_start(recipe: Recipe, live: LiveObjects, model: str | None = None) -
         if model is None and live.runtime is not None and not live.runtime.model_path:
             # The provider would get the scenario's requests under no model name.
             raise ReefError(
-                "each scenario names its model: set model in the recipe file, pass --model to reef scenario mount, "
-                "or give model in POST /reef/scenarios"
+                "each scenario names its model: pass --model to reef recipe run, or give model in POST /reef/scenarios"
             )
         start = component_default_start(recipe, live)
         return start if model is None else DefaultStart(files=start.files, inputs={**start.inputs, MODEL_INPUT: model})

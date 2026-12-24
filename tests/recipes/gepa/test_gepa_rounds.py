@@ -1,10 +1,9 @@
 """The round script of the GEPA recipe directory, run as Reef runs it: by the real round loop, against a Reef app whose
 evaluations run on a rollout worker, with a pi harness and a model whose answers follow from the texts alone.
 
-The first test compares every draw, score and decision of a search with ``data/built_in_search.json``. That file holds
-the same search of Reef's earlier built-in harness method ``gepa``, whose draws reproduced upstream GEPA, before its
-removal. The other tests cover what only a round has: an attempt that runs again, an evaluation that fails or goes
-away, a child that Reef refuses, and a version that does not serve.
+The first test compares every draw, score and decision of a search with ``data/expected_search.json``. The
+other tests cover an attempt that runs again, an evaluation that fails or goes away, a child that Reef refuses, and a
+version that does not serve.
 """
 
 from __future__ import annotations
@@ -67,12 +66,12 @@ from reef.inference.http import InferenceProxyRuntime
 
 GEPA_DIRECTORY = Path(__file__).resolve().parents[3] / "recipes" / "gepa"
 RECIPE = GEPA_DIRECTORY / "recipe"
-AIME_ROUNDS = GEPA_DIRECTORY / "examples" / "aime" / "rounds"
+AIME = GEPA_DIRECTORY / "examples" / "aime"
 TOKEN = "service-token"
-#: What the built-in method ``gepa`` did: the search of ``test_the_rounds_walk_the_search_of_the_built_in_method``, and
-#: the draws of ``test_the_archive_draws_as_that_of_the_built_in_method``.
-BUILT_IN_SEARCH = Path(__file__).with_name("data") / "built_in_search.json"
-BUILT_IN_DRAWS = Path(__file__).with_name("data") / "built_in_draws.json"
+#: The search of ``test_the_rounds_walk_the_expected_search``, and the draws of
+#: ``test_the_archive_makes_the_expected_draws``, which are those of upstream GEPA.
+EXPECTED_SEARCH = Path(__file__).with_name("data") / "expected_search.json"
+EXPECTED_DRAWS = Path(__file__).with_name("data") / "expected_draws.json"
 #: The problems of the search, and the rules that it starts from.
 TRAIN = [{"input": f"train problem {i}", "answer": "### 1"} for i in range(45)]
 VAL = [{"input": f"validation problem {i}", "answer": "### 1"} for i in range(45)]
@@ -371,9 +370,9 @@ class GepaRounds:
             raise AssertionError(f"{method} {path}: {exc.code} {exc.read().decode()}") from exc
 
     def write_tasks(self, splits: Mapping[str, list], held_out: tuple[str, ...]) -> None:
-        """Upload each split as ``rounds/tasks.py`` of the AIME example writes it, and hold its benchmark in train, or
+        """Upload each split as ``tasks.py`` of the AIME example writes it, and hold its benchmark in train, or
         in eval for a split of ``held_out``."""
-        write_split = loaded("aime_tasks", AIME_ROUNDS / "tasks.py").write_split
+        write_split = loaded("aime_tasks", AIME / "tasks.py").write_split
         for split, examples in splits.items():
             archive = write_split(split, examples, self.tmp_path / "tasks")
             query = urlencode({"metadata": json.dumps({"benchmarks": [f"aime-{split}"]})})
@@ -523,9 +522,9 @@ def rounds(tmp_path: Path, model: SearchModel) -> Iterator[Callable[..., GepaRou
             each.close()
 
 
-def test_the_rounds_walk_the_search_of_the_built_in_method(rounds) -> None:
-    expected = json.loads(BUILT_IN_SEARCH.read_text())
-    # The run ends when it spent as much as the method did in its iterations, so after the same iterations. With this
+def test_the_rounds_walk_the_expected_search(rounds) -> None:
+    expected = json.loads(EXPECTED_SEARCH.read_text())
+    # The run ends when it spent as many metric calls as the expected search, so after the same iterations. With this
     # few validation tasks, they have every outcome below.
     run = rounds(
         train=len(TRAIN),
@@ -1353,10 +1352,10 @@ def test_a_candidate_whose_validation_gave_no_score_is_validated_again_when_a_pe
     assert run.state()["archive"]["metric_calls"] == 3 * (3 + 3 + 4) + 4 + 4
 
 
-def test_the_archive_draws_as_that_of_the_built_in_method() -> None:
+def test_the_archive_makes_the_expected_draws() -> None:
     archive_of = loaded("gepa_recipe_archive", RECIPE / "src" / "archive.py").Archive
     keys = ["commands/a.md", "rules.md", "skills/b/SKILL.md"]
-    for seed, expected in enumerate(json.loads(BUILT_IN_DRAWS.read_text())):
+    for seed, expected in enumerate(json.loads(EXPECTED_DRAWS.read_text())):
         script = random.Random(f"script {seed}")
         train, validation, minibatch = script.randint(1, 7), script.randint(1, 5), script.randint(1, 4)
         archive = archive_of(seed=seed)

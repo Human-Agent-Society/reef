@@ -12,10 +12,10 @@ import logging
 import math
 import threading
 import time
+import weakref
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from weakref import WeakKeyDictionary
 
 from reef.core.errors import ConfigError, InternalError
 from reef.core.plugins import PluginConfigError
@@ -40,17 +40,30 @@ class RequeueSchedule:
 
 
 REQUEUE_SCHEDULES_LOCK = threading.Lock()
-REQUEUE_SCHEDULES: WeakKeyDictionary[WorkMaintenance, RequeueSchedule] = WeakKeyDictionary()
+#: ``id(maintenance)`` to a weak reference to that object and its schedule. The key is the identity, not the hash:
+#: a ``WorkMaintenance`` plugin can define ``__eq__`` without ``__hash__``, and two equal objects keep two schedules.
+REQUEUE_SCHEDULES: dict[int, tuple[weakref.ref[WorkMaintenance], RequeueSchedule]] = {}
 
 
 def requeue_schedule_for(maintenance: WorkMaintenance) -> RequeueSchedule:
-    """Return the shared ``RequeueSchedule`` for ``maintenance``."""
+    """Return the shared ``RequeueSchedule`` for the object ``maintenance``. The entry goes when the object goes."""
+    key = id(maintenance)
     with REQUEUE_SCHEDULES_LOCK:
-        schedule = REQUEUE_SCHEDULES.get(maintenance)
-        if schedule is None:
-            schedule = RequeueSchedule()
-            REQUEUE_SCHEDULES[maintenance] = schedule
-        return schedule
+        entry = REQUEUE_SCHEDULES.get(key)
+        if entry is not None and entry[0]() is maintenance:
+            return entry[1]
+        schedule = RequeueSchedule()
+        REQUEUE_SCHEDULES[key] = (weakref.ref(maintenance), schedule)
+    weakref.finalize(maintenance, forget_requeue_schedule, key, schedule)
+    return schedule
+
+
+def forget_requeue_schedule(key: int, schedule: RequeueSchedule) -> None:
+    """Remove the entry ``key`` of ``REQUEUE_SCHEDULES`` if it still holds ``schedule``."""
+    with REQUEUE_SCHEDULES_LOCK:
+        entry = REQUEUE_SCHEDULES.get(key)
+        if entry is not None and entry[1] is schedule:
+            REQUEUE_SCHEDULES.pop(key)
 
 
 #: The services of a deployment. ``reef serve --service NAME`` runs one in a process; the one-process layout runs
@@ -493,7 +506,9 @@ class QueueWorker(ServiceWorker):
         now = time.monotonic()
         self.last_poll_at = now
         try:
-            interval = max(self.poll_seconds, min(self.queue.lease_seconds / 4.0, 5.0))
+            # The schedule is shared, so its interval does not depend on the poll interval of one worker: a slow
+            # worker must not delay the scans of a fast sibling.
+            interval = min(self.queue.lease_seconds / 4.0, 5.0)
             schedule = requeue_schedule_for(self.queue.maintenance)
             with schedule.lock:
                 if now >= schedule.next_at:

@@ -9,7 +9,6 @@ from dataclasses import replace
 import pytest
 from tests.support.trajectories import policy_trajectory
 
-from recipes.beta.autoenvscaling.tinker import AutoEnvScalingAlgorithm
 from reef.core.plugins import PluginConfigError
 from reef.protocol.training.job_data import JobData
 from reef.train.entropic_advantages import adaptive_entropic_advantages
@@ -58,9 +57,6 @@ def test_a_class_reference_resolves_without_any_table():
     # A reference makes no name: the objective's own name stays unknown to the next resolution.
     with pytest.raises(ValueError, match="unknown Tinker objective"):
         resolve_objective(ExampleObjective.name)
-    # The name that deployment files and stored jobs give for autoenvscaling.
-    stored = resolve_objective("recipes.beta.autoenvscaling.tinker:AutoEnvScalingTinkerObjective")
-    assert type(stored) is AutoEnvScalingAlgorithm and stored.loss_family == "importance_sampling"
     # A built-in algorithm with its own loss resolves by reference too: the algorithm is its loss.
     assert (
         type(resolve_objective("reef.train.tinker_backend.objectives.tttd:TttdTinkerAlgorithm")) is TttdTinkerAlgorithm
@@ -148,8 +144,6 @@ def test_the_group_mean_baseline_is_the_reward_minus_the_group_mean(groups, adva
     signal = algorithm.prepare_job(data, {"steps": 2})
     assert (signal.action, signal.next_algorithm_state) == ("train", {"steps": 3})
     assert signal.advantages == pytest.approx(advantages)
-    # AutoEnvScaling's algorithm is the same method under its own name.
-    assert AutoEnvScalingAlgorithm().prepare_job(data, {"steps": 2}) == signal
 
 
 def test_a_job_of_constant_groups_trains_nothing_with_the_group_mean_baseline():

@@ -233,8 +233,8 @@ def test_a_recipe_file_names_the_record_only_recipe_by_default() -> None:
 @pytest.mark.parametrize(
     "config_name",
     [
-        "recipes/basic/local-sglang.yaml",
-        "recipes/basic/external-provider.yaml",
+        "recipes/basic/examples/arithmetic/serve-sglang.yaml",
+        "recipes/basic/examples/arithmetic/serve.yaml",
         "recipes/openclawrl/examples/openclawrl/serve.yaml",
     ],
 )

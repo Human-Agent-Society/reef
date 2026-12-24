@@ -2114,7 +2114,9 @@ def test_bind_artifact_ids_batches_ls_remote_and_uploads_lfs_once_and_stored_tre
     backend.bind_artifact_ids(stored, uploads_lfs=True)
     assert ls_remote_calls == []
     assert len(ls_remote_many_calls) == 1
-    assert len(ls_remote_many_calls[0]) == 2
+    assert sorted(ls_remote_many_calls[0]) == sorted(
+        backend.artifact_ref_name(f"{name}-new-1") for name in ("weights", "harness")
+    )
     assert push_uploads == [True, False]
 
     # Bind the real IDs committed in root's manifest and verify stored_tree skips raw git fetch.
@@ -2127,9 +2129,18 @@ def test_bind_artifact_ids_batches_ls_remote_and_uploads_lfs_once_and_stored_tre
         git_calls.append(args)
         return original_git(self, *args)
 
+    fetched_versions: list[str] = []
+    original_fetch_version = GitWorkspace.fetch_version
+
+    def tracked_fetch_version(self, version: str) -> str:
+        fetched_versions.append(version)
+        return original_fetch_version(self, version)
+
     monkeypatch.setattr(GitClient, "git", tracked_git)
+    monkeypatch.setattr(GitWorkspace, "fetch_version", tracked_fetch_version)
     tree, flat = backend.stored_tree(StoredFiles(artifact_id=real_id))
     assert tree is not None and not flat
+    assert fetched_versions == [root.revision]
     assert not any(call and call[0] == "fetch" for call in git_calls)
 
 
