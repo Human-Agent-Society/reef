@@ -75,13 +75,21 @@ class Trainer:
 
 
 class TrackedFuture(Future):
-    """A future that appends ``wait:<label>`` to ``order`` when its result is read; ``failing`` raises instead."""
+    """The future of one tracked request.
 
-    def __init__(self, order, label, value, *, failing=False):
+    ``order`` is the list of events that the trainer shares with all its futures. ``label`` names the request, as
+    ``TrackedTrainer.track`` makes it. ``value`` is the result. ``failing`` is true for the one request whose result
+    is an error.
+
+    Each read of ``result`` appends ``wait:<label>`` to ``order``, and then returns ``value``, or raises
+    ``TimeoutError`` when ``failing`` is true. A future that is never read adds nothing.
+    """
+
+    def __init__(self, order: list[str], label: str, value: object, *, failing: bool = False) -> None:
         super().__init__(value)
         self.order, self.label, self.failing = order, label, failing
 
-    def result(self, timeout=None):
+    def result(self, timeout: float | None = None) -> object:
         self.order.append(f"wait:{self.label}")
         if self.failing:
             raise TimeoutError(f"{self.label} did not end in {timeout} s")
@@ -89,17 +97,22 @@ class TrackedFuture(Future):
 
 
 class TrackedTrainer(Trainer):
-    """A trainer whose ``order`` lists each request, as ``submit:<label>``, and each wait for its result.
+    """A trainer that records the order of its requests and of the waits for their results.
 
-    A label is the request's name and its number among the requests of that name. ``failing`` is the label of the
-    request whose result is an error.
+    ``events`` is the list of ``Trainer``: each request appends its event there as before. ``order`` starts empty.
+    Each request appends ``submit:<label>``, and each read of its result appends ``wait:<label>``, so ``order`` holds
+    the events in the order in which they happened, with no entry removed. A label is the name of the request, one
+    space, and the number of that request among the requests of that name, from 1. So no two requests have the same
+    label. ``failing`` is ``None``, or the label of the one request whose result raises ``TimeoutError``.
+    ``forward_backward_custom`` counts as a request named ``forward_backward``.
     """
 
-    def __init__(self, events, order, *, failing=None):
+    def __init__(self, events: list[tuple[object, ...]], order: list[str], *, failing: str | None = None) -> None:
         super().__init__(events)
         self.order, self.failing = order, failing
 
-    def track(self, name, future):
+    def track(self, name: str, future: Future) -> TrackedFuture:
+        """Append ``submit:<label>`` for the next request of ``name`` and return its future with ``future``'s value."""
         label = f"{name} {sum(entry.startswith(f'submit:{name} ') for entry in self.order) + 1}"
         self.order.append(f"submit:{label}")
         return TrackedFuture(self.order, label, future.value, failing=label == self.failing)
