@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import random
 import sqlite3
 import threading
 import time
@@ -10,6 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from contextlib import closing
 from dataclasses import asdict, replace
+from itertools import batched
 from pathlib import Path
 
 import pytest
@@ -30,14 +32,21 @@ from reef.core.evaluation.calls import (
 )
 from reef.core.model_calls import CallSummary
 from reef.core.records_types import RecordLoss
-from reef.core.trajectory.index import RecordLink, TrajectoryIndex, call_key, trajectory_calls
+from reef.core.trajectory.index import (
+    RecentRequestValues,
+    RecordLink,
+    TrajectoryIndex,
+    call_key,
+    declared_parent,
+    trajectory_calls,
+)
 from reef.core.work.data import INSTANCE_ID_PATTERN, MAX_QUERY_LIMIT
 from reef.deploy.server.startup import build_dispatcher
 from reef.protocol.base import ReefError, canonical_json
 from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.training.job_data import JobData
 from reef.storage.data import store as data_module
-from reef.storage.data.item_kinds import TaskFilesReference, json_digest, run_call_id, task_partition
+from reef.storage.data.item_kinds import TaskFilesReference, json_digest, record_digest, run_call_id, task_partition
 from reef.storage.data.items import (
     DeletedItem,
     ItemConflictError,
@@ -72,7 +81,7 @@ from reef.storage.scenario.record_items import (
 from reef.storage.sql.data import store as sql_data
 from reef.storage.sql.data.schema import USES_TABLE
 from reef.storage.sql.data.store import ITEM_INSERT_ROWS, READ_CONNECTIONS, PostgresDataStore, SQLiteDataStore
-from reef.storage.sql.data.trajectory_nodes import TrajectoryNodes
+from reef.storage.sql.data.trajectory_nodes import PROBED_PREFIXES, TrajectoryNodes
 from reef.storage.sql.setup import prefix_upper_bound
 from reef.storage.sql.tables import IN_LIST_SIZE
 
@@ -1109,6 +1118,152 @@ def test_a_call_that_names_the_call_it_follows_is_linked_to_it_when_its_content_
     assert store.record_links("acme", ["coding/second-2"])["coding/second-2"].parent == linked
 
 
+def long_conversation(record_id: str, message_count: int, parent: str | None = None) -> AgentRecord:
+    """A call of ``coding`` whose request is the first ``message_count`` messages of one long conversation."""
+    messages = [
+        {"role": "assistant" if index % 2 else "user", "content": f"message {index}"} for index in range(message_count)
+    ]
+    record = AgentRecord.create(
+        scenario="coding",
+        request_type=RequestType.INFERENCE,
+        payload={"model": "m", "messages": messages, "response": {}},
+        agent_record_id=record_id,
+    )
+    return record if parent is None else following(record, parent)
+
+
+def test_a_call_finds_its_parent_however_many_messages_it_adds(store):
+    """The longest prefixes are looked up first. A parent that is further back is found too, by content and by name."""
+    far = PROBED_PREFIXES + 5
+    store.create("acme", [record_item(long_conversation(f"call-{count}", count)) for count in (2, 10)])
+    store.create("acme", [record_item(long_conversation("far", 10 + far))])
+    store.create("acme", [record_item(long_conversation("next", 12 + far))])
+    store.create("acme", [record_item(long_conversation("named", 12 + far, parent="call-2"))])
+    links = store.record_links("acme", ["coding/far", "coding/next", "coding/named"])
+    assert {item_id: link.parent for item_id, link in links.items()} == {
+        "coding/far": "coding/call-10",
+        "coding/next": "coding/far",
+        "coding/named": "coding/call-2",
+    }
+
+
+def test_the_lookup_of_a_parent_does_not_grow_with_the_conversation(store):
+    """A create at two lengths of a conversation runs the same statements with the same number of parameters."""
+    statements: list[tuple[str, int]] = []
+
+    def keep(connection, cursor, statement, parameters, context, executemany):
+        statements.append((statement, len(parameters)))
+
+    ran = []
+    for message_count in (40, 400):
+        store.create("acme", [record_item(long_conversation(f"before-{message_count}", message_count))])
+        item = record_item(long_conversation(f"after-{message_count}", message_count + 2))
+        statements.clear()
+        sqlalchemy.event.listen(store.engine, "after_cursor_execute", keep)
+        try:
+            store.create("acme", [item])
+        finally:
+            sqlalchemy.event.remove(store.engine, "after_cursor_execute", keep)
+        ran.append(list(statements))
+    assert ran[0] == ran[1]
+
+
+def repeated_conversations(seed: int) -> list[AgentRecord]:
+    """Calls of ``coding`` that repeat a few requests: each continues, retries or branches off an earlier call, some
+    with a reply of two messages, a resent reply that is not the newest, or the name of the call that they follow."""
+    chosen = random.Random(seed)
+    records: list[AgentRecord] = []
+    for number in range(60):
+        messages: list[dict[str, object]] = [{"role": "user", "content": f"task {chosen.randrange(2)}"}]
+        payload: dict[str, object] = {"model": "m"}
+        if records and chosen.random() < 0.7:
+            earlier = chosen.choice(records)
+            messages = [*earlier.payload["input"]]
+            if chosen.random() < 0.8:
+                resent = earlier.payload["response"]["output"]
+                messages += resent if chosen.random() < 0.8 else [{"role": "assistant", "content": "rewritten"}]
+                messages += [{"role": "user", "content": "go on"}] * chosen.randrange(3)
+            if chosen.random() < 0.3:
+                payload["metadata"] = {"parent": chosen.choice(records).agent_record_id}
+        output = [
+            {"type": "message", "role": "assistant", "content": f"answer {chosen.randrange(3)}"}
+            for _ in range(chosen.randrange(1, 3))
+        ]
+        records.append(
+            AgentRecord.create(
+                scenario="coding",
+                request_type=RequestType.INFERENCE,
+                payload={**payload, "input": messages, "response": {"output": output}},
+                agent_record_id=f"r{number}",
+            )
+        )
+    return records
+
+
+@pytest.mark.parametrize("batch_size", [1, 7])
+@pytest.mark.parametrize("seed", range(6))
+def test_repeated_requests_link_as_the_content_of_the_calls_does(store, seed, batch_size):
+    """A store reads only the candidates that can win. The parent is the one that ``best_parent`` takes among all."""
+    records = repeated_conversations(seed)
+    index = TrajectoryIndex()
+    for record in records:
+        index.add(record, named_parent=declared_parent(record.payload))
+    for batch in batched(records, batch_size):
+        store.create("acme", [record_item(record) for record in batch])
+    links = store.record_links("acme", [f"coding/{record.agent_record_id}" for record in records])
+    parents = {item_id.removeprefix("coding/"): link.parent for item_id, link in links.items()}
+    assert parents == {
+        record_id: None if call.parent is None else f"coding/{call.parent}" for record_id, call in index.calls.items()
+    }
+    assert [store.read("acme", f"coding/{record.agent_record_id}").content for record in records] == [
+        record_item(record).content for record in records
+    ]
+
+
+def test_a_request_that_was_sent_often_reads_as_few_candidates_as_one_that_was_sent_once(store, monkeypatch):
+    read: list[int] = []
+    candidates = TrajectoryNodes.candidates
+
+    def counted(self, connection, new_nodes):
+        found = candidates(self, connection, new_nodes)
+        read.append(sum(map(len, found.values())))
+        return found
+
+    monkeypatch.setattr(TrajectoryNodes, "candidates", counted)
+    for repeats in (1, 40):
+        store.create("acme", [record_item(long_conversation(f"first-{repeats}-{n}", 3)) for n in range(repeats)])
+        store.create("acme", [record_item(long_conversation(f"next-{repeats}", 5))])
+    # The last call also finds the call that sent its request before.
+    assert (read[1], read[3]) == (1, 2)
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"messages": []},
+        {
+            "messages": [{"role": "user", "content": 'é \n " \u2028 \x00 😀'}],
+            "é": 1e16,
+            "a": [1e-7, None, True, 2**70],
+        },
+        {"messages": [{"role": "user", "content": "x"}, "no message", 3], "metadata": {"b": 1, "a": 2}},
+        {
+            "messages": [{"content": [{"type": "text", "text": "x", "cache_control": {}}], "role": "user"}],
+            "system": "s",
+        },
+        {"input": [{"role": "user", "content": "x"}], "instructions": "i", "tools": [{"name": "t"}]},
+        {"input": "no list"},
+        {"messages": [{"role": "user", "content": {1: "x"}}]},
+    ],
+)
+def test_the_digest_of_a_record_is_the_digest_of_its_json(payload):
+    """The kept encodings of the messages change the work of a digest, not the digest."""
+    content = {"agent_record_id": "r", "request_type": "inference", "payload": payload, "created_at": 1.0}
+    values = RecentRequestValues()
+    digests = {record_digest(content, values) for _ in range(2)}
+    assert digests == {json_digest({key: value for key, value in content.items() if key != "created_at"})}
+
+
 def test_writes_of_one_scenario_wait_and_writes_of_another_do_not(postgres_config, tmp_path):
     url, schema = postgres_config
     task_files = LocalTaskFileStore(tmp_path / "task-files")
@@ -1596,6 +1751,33 @@ def test_a_parent_released_after_the_read_is_no_parent(postgres_config, tmp_path
         monkeypatch.undo()
         assert store.read("acme", "coding/call-2").content == calls(2)[0].content
         assert node_counts(store) == (1, 1), "call-2 is a root: it keeps all of its messages"
+
+
+def test_a_call_whose_parent_was_released_after_the_read_gets_the_next_one(postgres_config, tmp_path, monkeypatch):
+    url, schema = postgres_config
+    task_files = LocalTaskFileStore(tmp_path / "task-files")
+    far = PROBED_PREFIXES + 10
+    with (
+        closing(task_files),
+        closing(PostgresDataStore(url, task_files, schema=schema)) as store,
+        closing(PostgresDataStore(url, task_files, schema=schema)) as other,
+    ):
+        store.create("acme", [record_item(long_conversation(f"call-{count}", count)) for count in (2, far)])
+        candidates = TrajectoryNodes.candidates
+        released: list[str] = []
+
+        def read_then_release(self, connection, new_nodes):
+            found = candidates(self, connection, new_nodes)
+            if not released:
+                released.append(f"coding/call-{far}")
+                other.delete("acme", released[0])
+                other.deleted_items.purge("acme", released[0])
+            return found
+
+        monkeypatch.setattr(TrajectoryNodes, "candidates", read_then_release)
+        store.create("acme", [record_item(long_conversation("last", far + 2))])
+        monkeypatch.undo()
+        assert store.record_links("acme", ["coding/last"])["coding/last"].parent == "coding/call-2"
 
 
 def test_a_record_link_is_checked_at_construction():

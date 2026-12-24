@@ -16,15 +16,18 @@ This module imports no store, so that each store and each kind's own module can 
 from __future__ import annotations
 
 import hashlib
+import pickle
 import re
 from abc import ABC, abstractmethod
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from reef.core.evaluation.policy import ARTIFACT_KINDS
 from reef.core.records_types import stored_record_artifact_id
+from reef.core.trajectory.atif_calls import call_shape
+from reef.core.trajectory.index import RequestValues
 from reef.protocol.base import canonical_json
 from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.samples import FILES_DIGEST_PATTERN, TrajectorySample
@@ -195,7 +198,8 @@ class ItemKindRules(ABC):
     Values: ``kind`` is the kind, one of ``ITEM_KINDS``. ``stored_digest(owner, item_id, content, metadata,
     task_files)`` checks ``content``, the content of the new item ``item_id`` of ``owner`` with the created
     ``metadata``, against the kind's rules, and returns the digest of the content that the store keeps. It raises
-    ``ValueError`` for content that breaks the rules.
+    ``ValueError`` for content that breaks the rules. ``request_values`` is None, or the values that the store keeps
+    of the calls that it wrote last; it changes the work of a record's digest, not the digest.
 
     Purpose: ``ITEM_KIND_RULES`` holds one per kind; ``prepared_items`` calls it for each item of a create.
     """
@@ -206,7 +210,13 @@ class ItemKindRules(ABC):
 
     @abstractmethod
     def stored_digest(
-        self, owner: str, item_id: str, content: object, metadata: Mapping[str, Any], task_files: TaskFileStore
+        self,
+        owner: str,
+        item_id: str,
+        content: object,
+        metadata: Mapping[str, Any],
+        task_files: TaskFileStore,
+        request_values: RequestValues | None = None,
     ) -> str: ...
 
 
@@ -214,7 +224,13 @@ class JsonItemRules(ItemKindRules):
     """The rules of a kind whose content is a JSON object: its digest is ``json_digest``, after ``check_json``."""
 
     def stored_digest(
-        self, owner: str, item_id: str, content: object, metadata: Mapping[str, Any], task_files: TaskFileStore
+        self,
+        owner: str,
+        item_id: str,
+        content: object,
+        metadata: Mapping[str, Any],
+        task_files: TaskFileStore,
+        request_values: RequestValues | None = None,
     ) -> str:
         if not isinstance(content, Mapping):
             raise ValueError(f"{self.kind} item {item_id!r} needs a JSON object as its content")
@@ -247,12 +263,18 @@ class RecordRules(JsonItemRules):
     kind = "record"
 
     def stored_digest(
-        self, owner: str, item_id: str, content: object, metadata: Mapping[str, Any], task_files: TaskFileStore
+        self,
+        owner: str,
+        item_id: str,
+        content: object,
+        metadata: Mapping[str, Any],
+        task_files: TaskFileStore,
+        request_values: RequestValues | None = None,
     ) -> str:
         if not isinstance(content, Mapping):
             raise ValueError(f"record item {item_id!r} needs a JSON object as its content")
         self.check_json(item_id, content, metadata)
-        return record_digest(content)
+        return record_digest(content, request_values)
 
     def check_json(self, item_id: str, content: Mapping[str, Any], metadata: Mapping[str, Any]) -> None:
         origin = metadata["origin"]["scenario"]
@@ -284,9 +306,50 @@ class RecordRules(JsonItemRules):
                 )
 
 
-def record_digest(content: Mapping[str, Any]) -> str:
-    """The digest of a record item's ``content``: ``json_digest`` without ``created_at``."""
-    return json_digest({key: value for key, value in content.items() if key != "created_at"})
+def record_digest(content: Mapping[str, Any], request_values: RequestValues | None = None) -> str:
+    """The digest of a record item's ``content``: ``json_digest`` without ``created_at``.
+
+    An agent sends its whole conversation again in each call. With ``request_values``, only the messages that they do
+    not hold are encoded; the digest is the same either way."""
+    digested = {key: value for key, value in content.items() if key != "created_at"}
+    encoded = None if request_values is None else record_json(digested, request_values)
+    return json_digest(digested) if encoded is None else hashlib.sha256(b"".join(encoded)).hexdigest()
+
+
+def object_json(members: Mapping[str, Any], encoded: Mapping[str, Sequence[bytes]]) -> list[bytes]:
+    """The parts, in order, of the UTF-8 ``canonical_json`` of ``members``, an object with string keys. ``encoded``
+    holds the parts of some of its values by key; the others are encoded here."""
+    parts = [b"{"]
+    for position, key in enumerate(sorted(members)):
+        parts.append(f"{',' if position else ''}{canonical_json(key)}:".encode())
+        parts.extend(encoded[key] if key in encoded else (canonical_json(members[key]).encode("utf-8"),))
+    parts.append(b"}")
+    return parts
+
+
+def record_json(content: Mapping[str, Any], request_values: RequestValues) -> list[bytes] | None:
+    """The parts of the UTF-8 ``canonical_json`` of the record content ``content``, with each request message encoded
+    by ``request_values``. None when the payload has no message list, or holds something that ``canonical_json`` must
+    judge itself: a key that is no string, or a message that is no JSON or is too deep for pickle."""
+    payload = content.get("payload")
+    if not isinstance(payload, Mapping) or not all(isinstance(key, str) for key in payload):
+        return None
+    shape = call_shape(payload)
+    if shape is None:
+        return None
+    try:
+        values = [request_values.value(message, shape.provider) for message in payload[shape.message_field]]
+    except (TypeError, ValueError, pickle.PicklingError):
+        return None
+    message_list = [b"["]
+    for value in values:
+        if value.provider_json is None:
+            return None
+        message_list += (value.provider_json, b",")
+    if values:
+        message_list.pop()
+    message_list.append(b"]")
+    return object_json(content, {"payload": object_json(payload, {shape.message_field: message_list})})
 
 
 class ArtifactRules(JsonItemRules):
@@ -311,7 +374,13 @@ class TaskRules(ItemKindRules):
     kind = "task"
 
     def stored_digest(
-        self, owner: str, item_id: str, content: object, metadata: Mapping[str, Any], task_files: TaskFileStore
+        self,
+        owner: str,
+        item_id: str,
+        content: object,
+        metadata: Mapping[str, Any],
+        task_files: TaskFileStore,
+        request_values: RequestValues | None = None,
     ) -> str:
         if isinstance(content, TaskFilesReference):
             if not task_files.contains(task_partition(owner), content.digest, item_id):

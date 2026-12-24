@@ -16,7 +16,7 @@ from sqlalchemy import bindparam, delete, insert, select, update
 from sqlalchemy.engine import Connection
 
 from reef.core.trajectory.atif_calls import call_shape
-from reef.core.trajectory.index import ParentCandidate, RecentRequestValues, call_key
+from reef.core.trajectory.index import CreateValues, ParentCandidate, RecentRequestValues, call_key
 from reef.core.work.data import check_owner
 from reef.protocol.base import ReefError, canonical_json
 from reef.storage.data.item_kinds import TaskFilesReference
@@ -91,8 +91,8 @@ class ItemWrites:
     ``item_deletes`` are the uses, sets, call totals and deletes that a write changes in its transaction. ``waiting``
     maps each group of concurrent creates, an owner and the set of the scenarios of its items, to its creates that wait
     for a transaction, in the order they came; ``group_lock`` guards it. A group has a key only while a create of it
-    waits or writes. ``request_values`` keeps the request values of the record items written last, so a create hashes
-    only the messages that a model call adds to its conversation (``RecentRequestValues``).
+    waits or writes. ``request_values`` keeps the request values of the record items written last, so a create encodes
+    and hashes only the messages that a model call adds to its conversation (``RecentRequestValues``).
 
     Purpose: ``SQLDataStore`` delegates ``create``, ``replace_trajectories``, ``update``, ``replace_task``,
     ``replace_trajectory`` and ``scenario_generation`` of ``DataStore`` to it. Concurrent creates of one group share
@@ -124,7 +124,8 @@ class ItemWrites:
         expected_instance_ids: Mapping[str, Mapping[str, str]] | None = None,
     ) -> PendingCreate:
         """Validate a create and prepare its rows and segments before taking the transaction's write locks."""
-        prepared = prepared_items(owner, items, self.database.task_files)
+        request_values = CreateValues(recent=self.request_values)
+        prepared = prepared_items(owner, items, self.database.task_files, request_values)
         expected = (
             None
             if expected_instance_ids is None
@@ -160,8 +161,8 @@ class ItemWrites:
             content = dict(item.content) if isinstance(item.content, Mapping) else None
             place = places.get(item.item_id)
             payload = content["payload"] if content is not None and metadata["kind"] == "record" else None
-            key = None if payload is None else call_key(payload, self.request_values)
             shape = None if payload is None else call_shape(payload)
+            key = None if payload is None or shape is None else call_key(payload, request_values, shape)
             if content is not None and shape is not None:
                 content["payload"] = {}
             if payload is not None and key is not None and shape is not None:

@@ -10,14 +10,15 @@ import json
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from itertools import product
 from typing import Any, NamedTuple
 
-from sqlalchemy import BigInteger, Column, Index, MetaData, String, Table, Text, select, update
+from sqlalchemy import BigInteger, Column, Index, MetaData, String, Table, Text, func, select, update
 from sqlalchemy.engine import Connection, RowMapping
 from sqlalchemy.sql.elements import ColumnElement
 
 from reef.core.trajectory.atif_calls import AtifCall, CallShape, atif_entries, atif_reply, call_shape
-from reef.core.trajectory.index import CallKey, ParentCandidate, best_parent
+from reef.core.trajectory.index import CallKey, ParentCandidate, best_parent, reply_sha256
 from reef.core.trajectory.payloads import atif_agent
 from reef.protocol.base import ReefError, canonical_json
 from reef.storage.data.segments import SegmentLine, SegmentPartition
@@ -25,6 +26,9 @@ from reef.storage.sql.tables import ScopedTable, batches
 
 #: The columns that place a row's content in a segment, NULL for content in the row itself.
 SEGMENT_COLUMNS = ("segment_id", "segment_offset", "segment_length")
+#: The longest prefixes of a new call that ``TrajectoryNodes.candidates`` looks up first. A turn of an agent adds one
+#: message for each tool result and one for the reply, so the call before it is nearly always among them.
+PROBED_PREFIXES = 16
 
 
 def row_line(row: RowMapping) -> SegmentLine | None:
@@ -133,6 +137,11 @@ class NewNode:
     declared_parent: str | None = None
 
 
+def hashes_of(wanted: Iterable[tuple[NewNode, Sequence[str]]]) -> list[str]:
+    """The distinct hashes that ``wanted`` names for its nodes, sorted."""
+    return sorted({value for _, values in wanted for value in values})
+
+
 def node_call_json(payload: Mapping[str, Any], shape: CallShape) -> str:
     """The ``call_json`` of the node of ``payload``: its reply entries and call fields."""
     reply, call = atif_reply(payload, shape)
@@ -202,38 +211,129 @@ class TrajectoryNodes:
     def candidates(
         self, connection: Connection, new_nodes: Sequence[NewNode]
     ) -> dict[tuple[str, str], list[ParentCandidate]]:
-        """The stored nodes that can be the parent of one of ``new_nodes``, by ``(scenario, list_sha256)``: each node
-        of a new node's scenario whose ``list_sha256`` is one of its prefix hashes, with a number of statements that
-        grows only with the number of distinct prefix hashes.
+        """The stored nodes among which ``best_parent`` finds the parent of each of ``new_nodes``, by ``(scenario,
+        list_sha256)``. Of the nodes of a new node's scenario with its longest stored prefix, these are the newest and
+        the newest whose reply the request resends; and, when the request of the node that it declares as its parent is
+        a prefix of its own, that node.
+
+        A call mostly extends the call before it by a few messages, so the ``PROBED_PREFIXES`` longest prefixes of
+        each new node are looked up first, and the others only for a new node without a match. An agent that runs the
+        same task again and again stores many nodes with one request, and the database leaves out all but the ones
+        above. The number of statements grows only with the number of distinct hashes that are looked up.
 
         A store reads them before it takes the lock of the scope, and gives them to ``append_many``.
         """
-        table = self.nodes.table
+        nodes = self.nodes.table.c
         candidates: dict[tuple[str, str], list[ParentCandidate]] = {}
-        hashes = sorted({prefix for node in new_nodes for prefix in node.key.prefix_sha256})
-        scenarios = sorted({node.scenario for node in new_nodes})
-        for scenario_batch in batches(scenarios):
-            for batch in batches(hashes):
-                rows = connection.execute(
-                    select(
-                        table.c.scenario,
-                        table.c.list_sha256,
-                        table.c.node_sequence,
-                        table.c.entry_count,
-                        table.c.reply_count,
-                        table.c.reply_sha256,
-                        table.c.agent_record_id,
-                    ).where(
-                        self.nodes.condition(),
-                        table.c.scenario.in_(scenario_batch),
-                        table.c.list_sha256.in_(batch),
-                    )
-                )
-                for scenario, list_sha256, sequence, count, reply_count, reply, record_id in rows:
-                    candidates.setdefault((scenario, list_sha256), []).append(
-                        ParentCandidate(int(sequence), int(count), int(reply_count), reply, record_id)
-                    )
+        probed = [(node, node.key.prefix_sha256[-PROBED_PREFIXES:]) for node in new_nodes]
+        by_prefix = (nodes.scenario, nodes.list_sha256)
+        self.add_newest(connection, candidates, by_prefix, {nodes.list_sha256: hashes_of(probed)}, new_nodes)
+        unmatched = [
+            (node, node.key.prefix_sha256[:-PROBED_PREFIXES])
+            for node, prefixes in probed
+            if not any((node.scenario, prefix) in candidates for prefix in prefixes)
+        ]
+        self.add_newest(connection, candidates, by_prefix, {nodes.list_sha256: hashes_of(unmatched)}, new_nodes)
+        self.add_resent(connection, candidates, new_nodes)
+        read_ids = {found.record_id for found_list in candidates.values() for found in found_list}
+        declared = {node.declared_parent for node in new_nodes if node.declared_parent is not None} - read_ids
+        self.add_newest(
+            connection, candidates, (nodes.node_sequence,), {nodes.agent_record_id: sorted(declared)}, new_nodes
+        )
         return candidates
+
+    def add_newest(
+        self,
+        connection: Connection,
+        candidates: dict[tuple[str, str], list[ParentCandidate]],
+        group: Sequence[ColumnElement[Any]],
+        wanted: Mapping[ColumnElement[str], Sequence[str]],
+        new_nodes: Sequence[NewNode],
+    ) -> None:
+        """Add to ``candidates`` the newest of the stored nodes with the same values of ``group``, among those of the
+        scenarios of ``new_nodes`` that have one of the values of ``wanted`` in each of its columns."""
+        table = self.nodes.table
+        scenarios = sorted({node.scenario for node in new_nodes})
+        for scenario_batch, *value_batches in product(batches(scenarios), *map(batches, wanted.values())):
+            newest = (
+                select(func.max(table.c.node_sequence))
+                .where(
+                    self.nodes.condition(),
+                    table.c.scenario.in_(scenario_batch),
+                    *(column.in_(batch) for column, batch in zip(wanted, value_batches, strict=True)),
+                )
+                .group_by(*group)
+            )
+            rows = connection.execute(
+                select(
+                    table.c.scenario,
+                    table.c.list_sha256,
+                    table.c.node_sequence,
+                    table.c.entry_count,
+                    table.c.reply_count,
+                    table.c.reply_sha256,
+                    table.c.agent_record_id,
+                ).where(self.nodes.condition(), table.c.node_sequence.in_(newest))
+            )
+            for scenario, list_sha256, sequence, count, reply_count, reply, record_id in rows:
+                found = ParentCandidate(int(sequence), int(count), int(reply_count), reply, record_id)
+                same_request = candidates.setdefault((scenario, list_sha256), [])
+                if found not in same_request:
+                    same_request.append(found)
+
+    def add_resent(
+        self,
+        connection: Connection,
+        candidates: dict[tuple[str, str], list[ParentCandidate]],
+        new_nodes: Sequence[NewNode],
+    ) -> None:
+        """Add to ``candidates``, for each of ``new_nodes`` whose request goes on after its longest stored prefix, the
+        newest node with that prefix whose reply is what follows. It looks only when the newest node with the prefix
+        has another reply."""
+        nodes = self.nodes.table.c
+        following: list[tuple[NewNode, str, int]] = []
+        for node in new_nodes:
+            stored = (
+                (entry_count, prefix, candidates[node.scenario, prefix][0])
+                for entry_count, prefix in reversed(list(enumerate(node.key.prefix_sha256, 1)))
+                if (node.scenario, prefix) in candidates
+            )
+            entry_count, prefix, newest = next(stored, (node.key.entry_count, "", None))
+            if (
+                newest is not None
+                and entry_count < node.key.entry_count
+                and not node.key.continues(entry_count, newest.reply_count, newest.reply_sha256)
+            ):
+                following.append((node, prefix, entry_count))
+        if not following:
+            return
+        prefixes = sorted({prefix for _, prefix, _ in following})
+        reply_counts: dict[str, set[int]] = {}
+        for batch in batches(prefixes):
+            for prefix, reply_count in connection.execute(
+                select(nodes.list_sha256, nodes.reply_count)
+                .where(
+                    self.nodes.condition(),
+                    nodes.scenario.in_(sorted({node.scenario for node, _, _ in following})),
+                    nodes.list_sha256.in_(batch),
+                    nodes.reply_count > 0,
+                )
+                .distinct()
+            ):
+                reply_counts.setdefault(prefix, set()).add(int(reply_count))
+        replies = {
+            reply_sha256([value.form for value in node.key.request[entry_count : entry_count + reply_count]])
+            for node, prefix, entry_count in following
+            for reply_count in reply_counts.get(prefix, ())
+            if entry_count + reply_count <= node.key.entry_count
+        }
+        self.add_newest(
+            connection,
+            candidates,
+            (nodes.scenario, nodes.list_sha256, nodes.reply_sha256),
+            {nodes.list_sha256: prefixes, nodes.reply_sha256: sorted(replies)},
+            [node for node, _, _ in following],
+        )
 
     def append_many(
         self,
@@ -244,8 +344,8 @@ class TrajectoryNodes:
         """Add ``new_nodes``, in sequence order, with a number of statements that does not grow with their count.
 
         The parent of each is as ``append`` gives, also among the earlier ones of ``new_nodes``. ``read`` is None, or
-        the ``candidates`` of ``new_nodes`` that the caller read before it took the lock of the scope. Then only the
-        ones still stored count: a node can be released in between, and a child must not refer to it. A node stored
+        the ``candidates`` of ``new_nodes`` that the caller read before it took the lock of the scope. When one of
+        them was released in between, a child must not refer to it, and the candidates are read again. A node stored
         in between is not a candidate, so a new node can get a shorter parent. Its entries are still complete.
         """
         if not new_nodes:
@@ -254,17 +354,19 @@ class TrajectoryNodes:
         if read is None:
             candidates = self.candidates(connection, new_nodes)
         else:
+            read_sequences = {found.sequence for found_list in read.values() for found in found_list}
             stored: set[int] = set()
-            for batch in batches(sorted({found.sequence for found_list in read.values() for found in found_list})):
+            for batch in batches(sorted(read_sequences)):
                 stored.update(
                     int(sequence)
                     for (sequence,) in connection.execute(
                         select(table.c.node_sequence).where(self.nodes.condition(), table.c.node_sequence.in_(batch))
                     )
                 )
-            candidates = {
-                key: [found for found in found_list if found.sequence in stored] for key, found_list in read.items()
-            }
+            if stored == read_sequences:
+                candidates = {key: list(found_list) for key, found_list in read.items()}
+            else:
+                candidates = self.candidates(connection, new_nodes)
         values: list[dict[str, Any]] = []
         children: dict[int, int] = {}
         for node in new_nodes:
@@ -384,7 +486,9 @@ class TrajectoryNodes:
                 paths[sequence] = ((entries_json,), shape_json)
             else:
                 above, root_shape_json = paths[int(parent)]
-                paths[sequence] = ((*above, entries_json), root_shape_json)
+                # A call that repeats a request adds no entry. Agents repeat a task thousands of times, and each
+                # call then links to the one before.
+                paths[sequence] = (above if entries_json == "[]" else (*above, entries_json), root_shape_json)
             if sequence in wanted:
                 contents[sequence] = NodeContent(*paths[sequence], call_json)
         return contents
