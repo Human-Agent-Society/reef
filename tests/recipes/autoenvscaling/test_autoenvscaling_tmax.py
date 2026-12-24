@@ -196,6 +196,8 @@ def test_a_v11_task_the_audit_did_not_clear_or_with_a_binary_file_is_refused(tmp
     harbor_task(tasks, "task_000003_cccccccc", label="ANSWER-LEAK", rebuilt=False)
     harbor_task(tasks, "task_000004_dddddddd", truth=b"\xff\xfe binary oracle")
     harbor_task(tasks, "task_000005_eeeeeeee", label="ANSWER-LEAK")
+    compose = harbor_task(tasks, "task_000006_ffffffff") / "environment" / "docker-compose.yaml"
+    compose.write_text("services:\n  main:\n    environment:\n      IMPORTED: ${REEF_TEST_RUNNER_VAR}\n")
     assert tmax.main(["--harbor", "--tasks", str(tasks), "--out", str(tmp_path / "seeds")]) == 1
 
     result = json.loads((tmp_path / "seeds" / "conversion.json").read_text())
@@ -204,6 +206,7 @@ def test_a_v11_task_the_audit_did_not_clear_or_with_a_binary_file_is_refused(tmp
     assert reasons["task_000002_bbbbbbbb"] == "the v1.1 audit found a defect in its verifier"
     assert reasons["task_000003_cccccccc"] == "the task leaks its answer, and v1.1 kept its original image"
     assert "binary file" in reasons["task_000004_dddddddd"]
+    assert "docker-compose.yaml refers to variables" in reasons["task_000006_ffffffff"]
     # A leak that v1.1 repaired with a rebuilt image is a seed.
     assert [entry["task_id"] for entry in result["converted"]] == ["task_000005_eeeeeeee"]
 

@@ -22,11 +22,12 @@ extracted directory and downloads nothing. Each task directory with a ``task.jso
 
 TMax v1.1 (``TMaxxx/tmax-13k-v1.1-harbor``) ships Harbor tasks already. With ``--harbor``, ``--tasks`` names its
 extracted ``tasks.zip``, and each task directory with a ``task.toml`` becomes one seed (:func:`harbor_task_seed`): its
-instruction, environment and verifier as they are, its own timeouts and environment settings with runner variable
-references removed, the tool steps added to its Dockerfile, and the same do-nothing ``solution/solve.sh``.
-Its verifier is binary: 1 when every test
-passes. A task that the v1.1 audit did not validate, one with a known verifier defect, one whose answer leak kept its
-original image, or one with a binary file is refused.
+instruction, environment and verifier as they are, its own timeouts and environment settings, the tool steps added
+to its Dockerfile, and the same do-nothing ``solution/solve.sh``. Its verifier is binary: 1 when every test
+passes. The seed drops each setting that Harbor fills in from a variable of the machine that runs the trial
+(:func:`without_runner_variables`). A task that the v1.1 audit did not validate, one with a known verifier defect,
+one whose answer leak kept its original image, one with a binary file, or one whose ``docker-compose.yaml`` refers to
+a variable is refused.
 
 A task with a binary fixture (a reef task holds text files only), a fixture that no file or several files of the
 task directory match, two fixtures with the same name under ``fixtures/``, no ``From:`` image, no description or no
@@ -43,7 +44,7 @@ import json
 import re
 import sys
 import tomllib
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
@@ -281,13 +282,40 @@ def converted_task(task_dir: Path, verifier: str) -> tuple[HarborTask, Container
     return task, definition
 
 
-def strip_host_references(table: dict[str, object], key: str, is_reference: Callable[[str], object]) -> None:
-    """Drop assignments that Harbor would resolve using the runner's environment."""
-    values = table.get(key)
-    if isinstance(values, dict):
-        table[key] = {
-            name: value for name, value in values.items() if not (isinstance(value, str) and is_reference(value))
+def without_runner_variables(table: dict[str, object]) -> dict[str, object]:
+    """``table``, the ``[environment]`` or the ``[verifier]`` table of a task.toml, without the values that Harbor
+    fills in from the variables of the process that runs the trial, such as Reef's token.
+
+    These are an ``env`` value that is one ``${NAME}`` or ``${NAME:-default}`` reference, and an MCP server header
+    that holds such a reference. The ``environment`` table of a ``[verifier]`` loses the same values.
+    """
+    cleaned = dict(table)
+    env = cleaned.get("env")
+    if isinstance(env, dict):
+        cleaned["env"] = {
+            name: value for name, value in env.items() if not (isinstance(value, str) and is_env_template(value))
         }
+    servers = cleaned.get("mcp_servers")
+    if isinstance(servers, list):
+        cleaned["mcp_servers"] = [
+            (
+                {
+                    **server,
+                    "headers": {
+                        name: value
+                        for name, value in server["headers"].items()
+                        if not (isinstance(value, str) and embedded_env_var_templates(value))
+                    },
+                }
+                if isinstance(server, dict) and isinstance(server.get("headers"), dict)
+                else server
+            )
+            for server in servers
+        ]
+    environment = cleaned.get("environment")
+    if isinstance(environment, dict):
+        cleaned["environment"] = without_runner_variables(environment)
+    return cleaned
 
 
 def harbor_task_seed(task_dir: Path) -> HarborTask:
@@ -313,6 +341,9 @@ def harbor_task_seed(task_dir: Path) -> HarborTask:
         for path in sorted((task_dir / "environment").rglob("*"))
         if path.is_file()
     }
+    # Docker Compose fills a variable of its file from the environment of the process that runs the trial.
+    if "$" in environment.get("docker-compose.yaml", ""):
+        raise ValueError("its environment/docker-compose.yaml refers to variables of the machine that runs it")
     environment["Dockerfile"] = environment["Dockerfile"].rstrip("\n") + "\n" + "\n".join(HARBOR_TOOL_STEPS) + "\n"
     tests = {
         path.relative_to(task_dir / "tests").as_posix(): text_file(path)
@@ -321,25 +352,13 @@ def harbor_task_seed(task_dir: Path) -> HarborTask:
     }
     metadata: dict[str, object] = {"tmax_task": task_dir.name, "tmax_release": "v1.1"}
     metadata.update({key: audit[key] for key in HARBOR_METADATA_KEYS if isinstance(audit.get(key), str)})
-    environment_config = dict(config.get("environment", {}))
-    verifier_config = dict(config.get("verifier", {}))
-    strip_host_references(environment_config, "env", is_env_template)
-    strip_host_references(verifier_config, "env", is_env_template)
-    verifier_environment = verifier_config.get("environment")
-    if isinstance(verifier_environment, dict):
-        strip_host_references(verifier_environment, "env", is_env_template)
-    # Harbor also resolves embedded references in the agent's task-supplied MCP headers.
-    mcp_servers = environment_config.get("mcp_servers")
-    if isinstance(mcp_servers, list):
-        for server in mcp_servers:
-            if isinstance(server, dict):
-                strip_host_references(server, "headers", embedded_env_var_templates)
+    environment_config = without_runner_variables(config.get("environment", {}))
     # Normalize the older allow_internet setting to network_mode.
     if "allow_internet" in environment_config:
         environment_config["network_mode"] = "public" if environment_config.pop("allow_internet") else "no-network"
     task_config = {
         "agent": dict(config.get("agent", {})),
-        "verifier": verifier_config,
+        "verifier": without_runner_variables(config.get("verifier", {})),
         "environment": {**environment_config, "build_timeout_sec": HARBOR_BUILD_TIMEOUT_SEC},
     }
     try:
