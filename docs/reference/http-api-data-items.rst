@@ -1414,6 +1414,10 @@ Makes a scenario hold the collection in one split, as
 `Hold a collection <#put-reef-namespaces-owner-scenarios-scenario-collections-name>`__ does. A second call changes
 nothing.
 
+An earlier Reef made a direct hold of each benchmark of the collection here instead. Those holds stay direct holds
+after the upgrade, and a call here does not end them. `List held benchmarks`_ shows them, and
+`End a benchmark hold`_ ends each one that the collection gives now.
+
 **Request:** JSON body:
 
 .. container:: config
