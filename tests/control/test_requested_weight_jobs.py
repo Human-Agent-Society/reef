@@ -1112,14 +1112,23 @@ def test_a_scenario_that_is_deleted_during_the_write_leaves_no_job(
     queue_request(scenario, "t1", request_id="r1")
     wait_for_job_check(scenario)
     workers = manual_cycles(dispatcher, monkeypatch)
-    write, deletes = RequestJobData.write, []
+    write, deletes, marked = RequestJobData.write, [], threading.Event()
+    registry = dispatcher.lifecycle.registry
+    archive = registry.archive_registration
+
+    def archive_and_tell(name: str) -> object:
+        archived = archive(name)
+        marked.set()
+        return archived
 
     with ThreadPoolExecutor(1) as threads:
 
         def delete_meanwhile(self: RequestJobData, request: TrainingRequest) -> WrittenRequest:
             deletes.append(threads.submit(dispatcher.lifecycle.delete_scenario, "math"))
+            assert marked.wait(10)
             return write(self, request)
 
+        monkeypatch.setattr(registry, "archive_registration", archive_and_tell)
         monkeypatch.setattr(RequestJobData, "write", delete_meanwhile)
         workers.process_step("math")
         [deleted] = deletes

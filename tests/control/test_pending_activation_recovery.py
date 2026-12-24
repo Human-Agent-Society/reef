@@ -374,8 +374,12 @@ def test_fail_stopped_skips_idle_scenarios_without_loading_and_clear_wait_marks_
     loaded_calls: list[str] = []
     real_require = dispatcher.lifecycle.registry.require
 
+    caller = threading.current_thread()
+
     def tracked_require(name: str):
-        loaded_calls.append(name)
+        # The data service's worker loads the new scenario in its own thread to copy its artifacts.
+        if threading.current_thread() is caller:
+            loaded_calls.append(name)
         return real_require(name)
 
     monkeypatch.setattr(dispatcher.lifecycle.registry, "require", tracked_require)
