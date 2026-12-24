@@ -8,21 +8,15 @@ import threading
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
-from tests.support.runtime_stubs import DeclaredFacts, RecordedJob, StubInferenceRuntime, live_objects
+from tests.support.runtime_stubs import RecordedJob, StubInferenceRuntime, live_objects
 from tests.support.trajectory_uploads import TOKEN, UploadComponent, dispatcher_for, served, upload_trajectories
 
 from reef.artifact.backend import DefaultStart
-from reef.artifact.components import ScenarioComponents
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.api.app import create_app
-from reef.control.recipe.base import Recipe
-from reef.control.scenario.factory import request_component, with_samples_configs
 from reef.control.trainers.training_slot import TrainingSlot
 from reef.core.work.training_requests import request_failure
-from reef.harness.adapters import get_adapter
 from reef.protocol.base import ReefError
-from reef.storage.scenario.store import ScenarioSettings
-from reef.train.harness_backend.facts import HarnessFacts
 
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
 
@@ -144,34 +138,6 @@ def test_a_first_job_binds_the_deployments_one_training_also_after_a_restart(dis
         asyncio.run(other_after_restart(second))
     finally:
         second.close()
-
-
-@pytest.mark.unit
-def test_a_samples_overlay_keeps_a_scenario_that_trains_on_requests_alone() -> None:
-    live = live_objects(UploadComponent([], DefaultStart()), StubInferenceRuntime())
-    assert request_component(Recipe(), live, ScenarioSettings()) == "weights"
-    assert (
-        request_component(Recipe().with_samples_config({"max_artifact_lag": 3}), live, ScenarioSettings()) == "weights"
-    )
-
-
-@pytest.mark.unit
-def test_the_samples_overlay_of_a_weights_trainer_is_the_one_under_weights() -> None:
-    components = ScenarioComponents(
-        {"weights": DeclaredFacts().component_spec(), "harness": HarnessFacts(get_adapter("pi")).component_spec()}
-    )
-    configs = {"weights": {"max_artifact_lag": 3}}
-    # The record-only recipe trains no component: its keys would be those of the records component.
-    assert with_samples_configs(Recipe(), components, configs).stages().max_artifact_lag is None
-    # A scenario that trains on requests alone trains weights, and takes the keys under weights.
-    assert with_samples_configs(Recipe(), components, configs, "weights").stages().max_artifact_lag == 3
-
-
-@pytest.mark.unit
-def test_an_explicitly_mounted_record_only_recipe_keeps_its_own_trainer() -> None:
-    live = live_objects(UploadComponent([], DefaultStart()), StubInferenceRuntime())
-    explicit = ScenarioSettings(recipe={"implementation": "recipe", "pipeline": {}})
-    assert request_component(Recipe(), live, explicit) is None
 
 
 @pytest.mark.unit

@@ -48,13 +48,10 @@ The tests also see its metrics and reason. The next round also gets the files th
 ``recipe.yml``). They travel as a gzip tar of at most 768 KiB (1 MiB as base64 text). The states of the two scripts
 stay for the whole run. A new run starts from empty states.
 
-**When the active artifact stays.** In two cases the round ends as ``kept``, its reason says why, and the next round
-starts from the active artifact:
-
-- Another artifact became active during the attempt, for example because a person activated it. When the
-  person went back to the first artifact before the decision, the choice serves. A choice that is active already
-  counts as served.
-- The choice waits for a person's review (`Propose a candidate`_).
+**When the active artifact stays.** Another artifact can become active during the attempt, for example because a person
+activated it. The round then ends as ``kept``, its reason says why, and the next round starts from the active artifact.
+When the person went back to the first artifact before the decision, the choice serves. A choice that is active already
+counts as served.
 
 **How a trained or imported artifact serves.** An artifact that a round trained (`Train`_) or imported (`Import an
 artifact`_) serves only when a round is decided for it, or when a person activates it. The scenario's `activation
@@ -754,7 +751,7 @@ proposes. A repeated proposal changes nothing. Python: `propose <recipe-script-a
 .. container:: errors
 
    400
-       An artifact of another component, a 65th candidate, or a harness change that waits for a person's review.
+       An artifact of another component, or a 65th candidate.
    404
        An artifact that the scenario does not list.
 
@@ -772,18 +769,6 @@ proposes. A repeated proposal changes nothing. Python: `propose <recipe-script-a
 
       {"round": 0, "attempt": 1, "stage": "src", "start_artifact": "artifact-1", "serving_artifact": "artifact-1",
        "candidates": ["artifact-2"], "resume": null, "finish_reason": null}
-
-**Changes that wait for a review.** A round cannot ask a person for a review yet. So Reef refuses a harness artifact
-that adds, changes or removes a file of these parts, and the message names them:
-
-- a part with ``review: true`` (`Read the files of an artifact`_);
-- a part that ``review_kinds`` of the scenario's ``always`` `activation rule
-  <http-api-scenarios.rst#activation-rules>`__ names.
-
-Reef compares the artifact with the active harness artifact, or with an empty harness when none is active. How the
-artifact was made, by an import or by a training, does not matter. Reef compares again when it decides the round, since
-another artifact can be active by then. If the chosen artifact then changes such a part, it does not serve, and the
-round's reason names the parts.
 
 List the scenario's records
 ---------------------------
@@ -1286,7 +1271,8 @@ Train
 
    **Served by:** `control <services.rst#control>`__
 
-Files a training request of the scenario and returns at once. The job runs while the round goes on. Only ``src`` trains.
+Files a training request of the scenario and returns at once. The job trains the component that the recipe's ``target``
+names, and runs while the round goes on. Only ``src`` trains.
 The action is ``train``. Python: `train <recipe-script-api.rst#train>`__.
 
 **Request:** JSON body:
@@ -1302,12 +1288,12 @@ The action is ``train``. Python: `train <recipe-script-api.rst#train>`__.
        Weight training requires it. Leave the key out when the text is the job's input, as for the harness method
        ``reefine``; an empty list is refused.
 
-   ``objective`` : string : the recipe's
+   ``objective`` : string : required
        A built-in objective of the training backend, such as ``sft``. It must be in ``permissions.objectives``. Reef
-       stores it as ``parameters.objective``.
+       stores it as ``parameters.objective``, and you can give it there instead.
 
    ``parameters`` : object : {}
-       The other job parameters, as in ``POST /reef/train``.
+       The other job parameters, as in ``POST /reef/train``. ``harness`` is refused.
 
    ``train_from`` : string : the training start
        The artifact that the job starts from.
@@ -1323,8 +1309,9 @@ The action is ``train``. Python: `train <recipe-script-api.rst#train>`__.
 .. container:: errors
 
    400
-       A request that ``POST /reef/train`` refuses, such as an empty set. Or two different objectives in ``objective``
-       and ``parameters.objective``.
+       A request that ``POST /reef/train`` refuses, such as an empty set, or a ``target`` that the scenario does not
+       train. Or no objective, two different objectives in ``objective`` and ``parameters.objective``, or
+       ``parameters.harness``.
    403
        ``round_forbidden``: an objective that ``permissions.objectives`` does not list.
    409
@@ -1665,8 +1652,9 @@ that called a model:
        The agent's last reply with text. The call with which a harness titles its session does not count.
 
    ``verifier_calls`` : list
-       The first 16 model calls that the task's verifier wrote to ``/logs/verifier/judge/calls.jsonl``, each ``{"label":
-       string or null, "reply": string or null}``.
+       The first 16 `model calls that the task's verifier wrote
+       <http-api-evaluation.rst#calls-that-a-verifier-writes>`__, each ``{"label": string or null, "reply": string or
+       null}``.
 
    ``messages`` : list or null
        Only with ``messages=true``: the conversation of the agent's last answered call, oldest message first, then its
@@ -1709,7 +1697,7 @@ that called a model:
 - A harness that starts a new conversation, such as after it compacted a long one, shows the last one alone.
 - When retention or a person removed the last call, ``messages`` has the newest one that Reef still keeps.
 - Reef does not keep the output that a verifier prints. A verifier that explains its reward writes a line to
-  ``calls.jsonl``.
+  `calls.jsonl <http-api-evaluation.rst#calls-that-a-verifier-writes>`__.
 
 Read the files of an artifact
 -----------------------------
@@ -1760,9 +1748,6 @@ Each part has:
    ``holds`` : string
        What a file holds.
 
-   ``review`` : boolean
-       True when a change waits for a person's review (`Propose a candidate`_).
-
 **Errors:**
 
 .. container:: errors
@@ -1782,8 +1767,7 @@ Each part has:
 
       {"artifact_id": "artifact-1", "files": {"rules.md": "Run the tests before you answer.\n"}, "adapter": "pi",
        "parts": {"rules": {"path": "rules.md", "format": "text", "renders": "plugin/rules.md",
-                           "holds": "the instructions that Reef's extension adds to pi's system prompt in every session",
-                           "review": false},
+                           "holds": "the instructions that Reef's extension adds to pi's system prompt in every session"},
                  (the parts skill, command, extension and config)},
        "config_targets": ["agent", "mcp", "models", "primary"]}
 
@@ -1853,9 +1837,6 @@ Stores edited harness files as a new harness artifact. Only ``src`` imports, and
 An import changes neither what serves nor the training start. `Propose a candidate`_ so that a round can serve it. The
 artifacts of the other components stay. An imported artifact stays in the artifact list when the round keeps another
 one, when its attempt fails and when the run ends.
-
-An import may change a part that waits for a review, which ``src`` cannot propose. A person then reads the artifact and
-activates it with ``served`` of `Update settings <http-api-scenarios.rst#update-settings>`__.
 
 Set when the next round opens
 -----------------------------

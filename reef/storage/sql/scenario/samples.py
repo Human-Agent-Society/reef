@@ -17,6 +17,7 @@ from sqlalchemy import BigInteger, Column, ForeignKey, Index, Integer, MetaData,
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.samples import CONSUMED_SAMPLE_PREFIX, TrainingState
 from reef.storage.sql.scenario.database import SQLScenarioDatabase
+from reef.storage.sql.setup import prefix_range
 from reef.storage.sql.tables import ScopedTable
 
 
@@ -93,23 +94,37 @@ class SQLTrainingState(TrainingState):
                     .order_by(table.c.commit_number)
                 ).all()
             for commit_number, commit_json in rows:
-                record = CommitRecord.from_dict(json.loads(commit_json))
-                trainer = record.component or ""
-                for consumed in record.consumed_ids:
-                    if consumed.startswith(CONSUMED_SAMPLE_PREFIX):
+                raw = json.loads(commit_json)
+                if (
+                    isinstance(raw, dict)
+                    and isinstance(raw.get("record_progress"), dict)
+                    and isinstance(raw["record_progress"].get("consumed_ids"), list)
+                    and all(isinstance(item, str) for item in raw["record_progress"]["consumed_ids"])
+                    and (raw.get("component") is None or isinstance(raw.get("component"), str))
+                ):
+                    trainer = raw.get("component") or ""
+                    consumed_ids = raw["record_progress"]["consumed_ids"]
+                else:
+                    record = CommitRecord.from_dict(raw)
+                    trainer = record.component or ""
+                    consumed_ids = record.consumed_ids
+                for consumed in consumed_ids:
+                    if isinstance(consumed, str) and consumed.startswith(CONSUMED_SAMPLE_PREFIX):
                         by_trainer = self.counts.setdefault(consumed.removeprefix(CONSUMED_SAMPLE_PREFIX), {})
                         by_trainer[trainer] = by_trainer.get(trainer, 0) + 1
                 self.read_commit_number = commit_number
             return {sample_id: dict(self.counts[sample_id]) for sample_id in sample_ids if sample_id in self.counts}
 
-    def consumed_record_ids(self, trainer: str) -> frozenset[str]:
+    def consumed_record_ids(self, trainer: str, *, prefix: str | None = None) -> frozenset[str]:
         table = self.consumed.table
+        conditions = [self.consumed.condition(), table.c.trainer == trainer]
         with self.database._transaction(write=False) as connection:
-            return frozenset(
-                connection.execute(
-                    select(table.c.agent_record_id).where(self.consumed.condition(), table.c.trainer == trainer)
-                ).scalars()
-            )
+            if prefix is not None:
+                if connection.dialect.name == "sqlite":
+                    conditions.append(prefix_range(table.c.agent_record_id, prefix))
+                else:
+                    conditions.append(table.c.agent_record_id.startswith(prefix, autoescape=True))
+            return frozenset(connection.execute(select(table.c.agent_record_id).where(*conditions)).scalars())
 
     def consumed_record_ids_after(self, trainer: str, *, after_sequence: int = 0) -> tuple[frozenset[str], int]:
         log_table = self.consumed_log.table

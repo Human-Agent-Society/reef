@@ -170,14 +170,6 @@ const preservedModelPrompts = new Map([
 ]);
 
 function terminologySource(path, source) {
-  // The naming policy must list the words it restricts; keep the rest of the
-  // instructions checked, including wording outside this explicit example list.
-  if (path === "AGENTS.md" || path === "CLAUDE.md") {
-    source = source.replace(
-      /(^In particular, avoid terms such as:\n\n)((?:- [^\n]+\n)+)/gm,
-      (_, prefix, examples) => prefix + examples.replace(/[^\n]/g, " "),
-    );
-  }
   // Harbor calls this exact ACP method. Check all other names and prose in the adapter.
   if (path === "reef/harness/harbor/release_agent.py") {
     source = source.replace(/^(    def )_source_provenance(?=\(self\))/m, "$1_source_metadata");

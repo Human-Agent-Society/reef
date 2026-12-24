@@ -894,7 +894,7 @@ def test_deployment_needs_no_local_model_and_discovers_without_sdk(tmp_path, mon
             sys.executable,
             "-c",
             (
-                "import sys; import reef.train.tinker_backend.launch; import tests.support.step_recipe; "
+                "import sys; import reef.train.tinker_backend.launch; "
                 "assert 'tinker' not in sys.modules; assert 'torch' not in sys.modules"
             ),
         ],

@@ -255,7 +255,6 @@ def test_a_queued_job_runs_on_the_worker_and_reports_its_checkpoints_through_the
     state = JobLoopState("steps:base", (RunningJob("j1", "steps:base"),))
     publication = JobLoop(view, scenario="s").poll(state).result
     assert (publication.artifact.content, publication.artifact.local_path) == (first.content, None)
-    assert publication.changed_kinds == {"step-1"}
     with pytest.raises(KeyError):
         view.status("unknown")
 

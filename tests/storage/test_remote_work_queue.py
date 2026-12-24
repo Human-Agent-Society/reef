@@ -221,28 +221,30 @@ def test_items_sends_states_when_filtered_and_rejects_invalid_states():
     assert len(requests) == 1
 
 
-def test_a_backlog_counts_the_open_items_of_every_page_without_their_payloads():
-    stored = tuple(replace(queued_item(sequence), available_at=float(sequence)) for sequence in range(1, 252))
+def test_a_backlog_reads_the_counts_of_the_data_service_and_refuses_an_invalid_answer():
+    answers = [
+        {"ready": 2, "waiting": 1, "held": 3, "oldest_ready_age_seconds": 4.5},
+        {"ready": 0, "waiting": 0, "held": 0, "oldest_ready_age_seconds": None},
+        {"ready": 1, "waiting": 0, "held": 0, "oldest_ready_age_seconds": None},
+        {"ready": 1, "waiting": 0, "held": 0},
+        {},
+    ]
     requests = []
 
     def respond(request):
-        assert request.url.path == "/internal/v1/training/jobs/search"
-        body = json.loads(request.content)
-        requests.append(body)
-        remaining = [item for item in stored if item.created_sequence > body["after_sequence"]]
-        return httpx.Response(
-            200,
-            json={
-                "items": [task_response(item) for item in remaining[: body["limit"]]],
-                "has_more": len(remaining) > body["limit"],
-            },
-        )
+        assert request.url.path == "/internal/v1/training/jobs/backlog"
+        requests.append(json.loads(request.content))
+        return httpx.Response(200, json=answers[len(requests) - 1])
 
     with remote_queue(respond) as queue:
-        assert queue.backlog("jobs", now=250.0) == WorkBacklog(250, 1, 0, 249.0)
-    assert [body["after_sequence"] for body in requests] == [0, 200]
-    assert all(set(body["states"]) == {"queued", "assigned", "running"} for body in requests)
-    assert all(body["payload"] is False for body in requests)
+        assert queue.backlog("jobs") == WorkBacklog(2, 1, 3, 4.5)
+        assert queue.backlog("jobs", kinds=["training_job:tinker"]) == WorkBacklog(0, 0, 0, None)
+        for _ in answers[2:]:
+            with pytest.raises(ValueError):
+                queue.backlog("jobs")
+        with pytest.raises(ValueError, match="not a string"):
+            queue.backlog("jobs", kinds="training_job:tinker")
+    assert requests == [{}, {"operations": ["tinker"]}, {}, {}, {}]
 
 
 def test_changes_uses_change_order_and_never_exceeds_the_total_requested_limit():
@@ -322,6 +324,51 @@ def test_oversized_pages_shrink_without_skipping_items(action):
     assert [body["limit"] for body in requests] == [200, 100, 50, 50]
     start = 0 if action == "search" else 1000
     assert [body["after_sequence"] for body in requests] == [start, start, start, start + 50]
+
+
+def test_a_page_size_that_keeps_failing_is_tried_less_often():
+    stored = tuple(queued_item(sequence) for sequence in range(1, 1001))
+    limits = []
+
+    def respond(request):
+        body = json.loads(request.content)
+        limits.append(body["limit"])
+        if body["limit"] > 50:
+            return httpx.Response(413, content=b"response too large")
+        start = body["after_sequence"]
+        return httpx.Response(
+            200,
+            json={
+                "items": [task_response(item) for item in stored[start : start + body["limit"]]],
+                "has_more": start + body["limit"] < len(stored),
+            },
+        )
+
+    with remote_queue(respond) as queue:
+        assert queue.items("jobs") == stored
+    # Two failures find the size 50. The size 100 is tried again after 2, 4 and 8 more pages.
+    assert limits == [200, 100, *[50] * 2, 100, *[50] * 4, 100, *[50] * 8, 100, *[50] * 6]
+
+
+def test_the_page_size_recovers_after_one_oversized_item():
+    stored = tuple(queued_item(sequence) for sequence in range(1, 1001))
+    limits = []
+
+    def respond(request):
+        body = json.loads(request.content)
+        limits.append(body["limit"])
+        start = body["after_sequence"]
+        page = stored[start : start + body["limit"]]
+        if len(page) > 25 and page[0].created_sequence <= 10:
+            return httpx.Response(413, content=b"response too large")
+        return httpx.Response(
+            200,
+            json={"items": [task_response(item) for item in page], "has_more": start + len(page) < len(stored)},
+        )
+
+    with remote_queue(respond) as queue:
+        assert queue.items("jobs") == stored
+    assert limits == [200, 100, 50, 25, 25, 50, 50, 100, 100, 200, 200, 200, 200]
 
 
 def test_batch_reads_split_oversized_batches_and_keep_repeated_ids_in_input_order():
@@ -721,3 +768,137 @@ def test_domain_credentials_require_tls_outside_loopback(host):
 def test_local_data_service_allows_plaintext_for_loopback(host):
     with closing(RemoteWorkQueue(f"http://{host}:8901", token="example")) as queue:
         assert queue.http.base_url.startswith("http://")
+
+
+def test_search_sends_the_requested_cursor_and_limit():
+    stored = (queued_item(1), queued_item(2))
+    requests = []
+
+    def respond(request):
+        body = json.loads(request.content)
+        requests.append((request.url.path, body))
+        return httpx.Response(
+            200,
+            json={"items": [task_response(item) for item in stored], "has_more": False},
+        )
+
+    with remote_queue(respond) as queue:
+        found = queue.read_pages("jobs", "search", {"scenario": "scenario"}, after_sequence=0, limit=10)
+    assert found == stored
+    assert requests == [
+        ("/internal/v1/training/jobs/search", {"scenario": "scenario", "after_sequence": 0, "limit": 10})
+    ]
+
+
+def test_read_pages_recovers_page_size_and_read_changes_forwards_payload_flag():
+    limits: list[int] = []
+    change_bodies: list[dict[str, object]] = []
+    retried = False
+
+    def respond(request):
+        nonlocal retried
+        body = json.loads(request.content)
+        if request.url.path.endswith("/changes"):
+            change_bodies.append(body)
+            return httpx.Response(200, json={"items": [], "has_more": False})
+        limits.append(body["limit"])
+        if not retried:
+            retried = True
+            raise RemoteQueueSizeError("too large")
+        after = body["after_sequence"]
+        if after == 0:
+            return httpx.Response(200, json={"items": [task_response(queued_item(1))], "has_more": True})
+        if after == 1:
+            return httpx.Response(200, json={"items": [task_response(queued_item(2))], "has_more": True})
+        return httpx.Response(200, json={"items": [task_response(queued_item(3))], "has_more": False})
+
+    with remote_queue(respond) as queue:
+        found = queue.read_pages("jobs", "search", {"scenario": "scenario"}, after_sequence=0)
+        queue.read_changes("jobs", 0, payload=True)
+        queue.read_changes("jobs", 0, payload=False)
+
+    assert [item.id for item in found] == ["job-1", "job-2", "job-3"]
+    assert limits == [200, 100, 100, 200]
+    assert change_bodies == [
+        {"after_sequence": 0, "limit": 200},
+        {"payload": False, "after_sequence": 0, "limit": 200},
+    ]
+
+
+def test_remote_work_logs_and_leased_write_metadata_skip_get_and_cancel_in_one_request():
+    from reef.core.work.queue import WorkLogLine
+
+    requests: list[tuple[str, str]] = []
+    leased = replace(
+        queued_item(1),
+        state="assigned",
+        worker_id="worker-1",
+        attempt_count=1,
+        lease_expires_at=time.time() + 60.0,
+    )
+    leased_response = {
+        **task_response(leased),
+        "lease": {"incarnation": task_incarnation(leased), "attempt": 1, "worker_id": "worker-1", "token": "tok-1"},
+    }
+
+    def respond(request):
+        requests.append((request.method, request.url.path))
+        if request.url.path.endswith("/claim"):
+            return httpx.Response(200, json={"item": leased_response})
+        if request.url.path.endswith("/logs"):
+            return httpx.Response(200, json={"ok": True})
+        if request.url.path.endswith("/metadata"):
+            return httpx.Response(200, json=leased_response)
+        if request.url.path.endswith("/cancel-batch"):
+            return httpx.Response(200, json={"count": len(json.loads(request.content)["ids"])})
+        raise AssertionError(f"unexpected {request.method} {request.url.path}")
+
+    with remote_queue(respond) as queue:
+        claimed = queue.response_item(leased_response)
+        queue.logs.append(
+            claimed.queue,
+            claimed.id,
+            claimed.attempt_count,
+            [WorkLogLine(0, 1.0, "INFO", "test", "hello")],
+            created_sequence=claimed.created_sequence,
+        )
+        queue.write_metadata(claimed.queue, claimed.id, "k", "v", lease=claimed)
+        cancelled = queue.cancel_items("jobs", [f"job-{index}" for index in range(205)], "stop")
+
+    assert cancelled == 205
+    assert ("GET", "/internal/v1/training/jobs/job-1") not in requests
+    assert requests == [
+        ("POST", "/internal/v1/training/jobs/job-1/logs"),
+        ("POST", "/internal/v1/training/jobs/job-1/metadata"),
+        ("POST", "/internal/v1/training/jobs/cancel-batch"),
+    ]
+
+
+def test_read_changes_falls_back_when_server_rejects_payload_field():
+    bodies: list[dict[str, object]] = []
+    empty_item = queued_item(1)
+    nonempty_item = replace(queued_item(2), payload={"prompt": "hello"})
+
+    def respond(request):
+        body = json.loads(request.content)
+        bodies.append(body)
+        if "payload" in body:
+            return httpx.Response(400, json={"error": {"code": "bad_request", "message": "unexpected field: payload"}})
+        return httpx.Response(
+            200, json={"items": [task_response(empty_item), task_response(nonempty_item)], "has_more": False}
+        )
+
+    with remote_queue(respond) as queue:
+        first = queue.read_changes("jobs", 0, payload=False)
+        second = queue.read_changes("jobs", 0, payload=False)
+        with_payload = queue.read_changes("jobs", 0, payload=True)
+
+    assert [(item.id, item.payload) for item in first] == [("job-1", {}), ("job-2", {})]
+    assert [(item.id, item.payload) for item in second] == [("job-1", {}), ("job-2", {})]
+    assert [(item.id, item.payload) for item in with_payload] == [("job-1", {}), ("job-2", {"prompt": "hello"})]
+    assert bodies == [
+        {"payload": False, "after_sequence": 0, "limit": 200},
+        {"after_sequence": 0, "limit": 200},
+        {"after_sequence": 0, "limit": 200},
+        {"after_sequence": 0, "limit": 200},
+    ]

@@ -12,7 +12,7 @@ import time
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import InitVar, dataclass, field, replace
 from typing import Any, Literal, get_args
 
 from reef.core.artifact_selection import ArtifactSelection
@@ -118,7 +118,8 @@ class CommitRecord:
       high-water values, ``consumed_ids``, ``metrics`` and
       ``training_job_id`` are the
       trainer's state and the step's outcome. ``component`` names the
-      trainer in a scenario of several components. ``train_from`` is
+      trainer in a scenario of several components; ``None`` is the trainer of
+      the scenario's ``TrainerStores.owner``. ``train_from`` is
       ``None``, or the ID of the artifact that the step's job named as its
       start, on a step that made an artifact: that artifact then does not
       become the trainer's training start (RFC #1324). ``isolated`` is true only for candidate checkpoints.
@@ -133,8 +134,7 @@ class CommitRecord:
       lists its artifact ids. The operation creates no artifact.
     - ``"train_from"``: ``snapshot`` is the snapshot that holds the new
       training start, as the row that made it records it. ``component``
-      names the trainer as its training rows do (``None`` for a lone
-      trainer), and ``components`` is ``None``.
+      names the trainer as its training rows do, and ``components`` is ``None``.
     - ``"import"``: ``snapshot`` is a snapshot that the import published
       beside the chain: it binds the imported artifact and the active
       selection's other components. ``checkpoint`` is true. ``component`` and
@@ -202,15 +202,28 @@ class CommitRecord:
     train_from: str | None = None
     isolated: bool = False
     #: The component of the trainer that committed this step or takes this training start, or the activated
-    #: component; ``None`` in a scenario of one component.
+    #: component; ``None`` in a scenario of one component, and for the trainer whose stores have no component name
+    #: (``TrainerStores``).
     component: str | None = None
     #: The artifact id of every component the published snapshot or local view binds, by
     #: name; ``None`` for a flat snapshot and for a step that published none.
     components: Mapping[str, str] | None = None
     #: Complete component selection for a locally materialized view. These IDs survive cache loss.
     selection: ArtifactSelection | None = None
+    #: A record whose fields, other than ``snapshot``, are the same objects as the ones of this record. The checks
+    #: below ran for them then, and only the ones of ``snapshot`` run again (``with_snapshot``).
+    checked_record: InitVar[CommitRecord | None] = None
 
-    def __post_init__(self) -> None:
+    def __post_init__(self, checked_record: CommitRecord | None) -> None:
+        if checked_record is not None:
+            if not isinstance(self.snapshot, SnapshotRef):
+                raise CommitHistoryError("commit record snapshot must be a SnapshotRef")
+            if self.snapshot.selection_view and self.selection is None:
+                raise CommitHistoryError("a materialized selection requires its component artifact IDs")
+            checked = vars(checked_record)
+            if any(value is not checked[name] for name, value in vars(self).items() if name != "snapshot"):
+                raise CommitHistoryError("a copy of a checked commit record changes only its snapshot")
+            return
         if self.selection is not None:
             if not isinstance(self.selection, ArtifactSelection):
                 raise CommitHistoryError("commit record selection must be an ArtifactSelection")
@@ -455,10 +468,44 @@ class CommitRecord:
             selection=selection,
         )
 
+    def with_snapshot(self, snapshot: SnapshotRef) -> CommitRecord:
+        """Return a copy of this normalized record with ``snapshot`` replaced, without re-serializing JSON fields."""
+        return replace(self, snapshot=snapshot, checked_record=self)
+
+    def same_fields(self, other: CommitRecord, *, include_recorded_at: bool) -> bool:
+        """Compare canonical fields directly without sorting ``consumed_ids`` or copying ``metrics``.
+
+        Matches ``to_dict()`` semantics: ``snapshot`` is compared only when ``selection`` is None.
+        """
+        if include_recorded_at and self.recorded_at != other.recorded_at:
+            return False
+        if self.selection != other.selection:
+            return False
+        if self.selection is None and self.snapshot != other.snapshot:
+            return False
+        return (
+            self.scenario == other.scenario
+            and self.commit_number == other.commit_number
+            and self.checkpoint == other.checkpoint
+            and self.operation == other.operation
+            and self.operation_verified == other.operation_verified
+            and self.activated == other.activated
+            and self.high_water_sequence == other.high_water_sequence
+            and self.high_water_offset == other.high_water_offset
+            and self.consumed_ids == other.consumed_ids
+            and self.training_job_id == other.training_job_id
+            and self.train_from == other.train_from
+            and self.isolated == other.isolated
+            and self.component == other.component
+            and self.components == other.components
+            and self.algorithm_state == other.algorithm_state
+            and self.metrics == other.metrics
+        )
+
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, CommitRecord):
             return NotImplemented
-        return self.to_dict() == other.to_dict()
+        return self.same_fields(other, include_recorded_at=True)
 
     __hash__ = None  # type: ignore[assignment]
 

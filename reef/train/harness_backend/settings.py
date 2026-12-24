@@ -128,8 +128,7 @@ class EvolutionSettings(Settings):
     (``reef.train.harness_backend.methods.method_reference``), ``None`` when the recipe class names none and the
     section sets none. ``seed`` is the directory of the first tree, ``None`` for the empty tree. Every
     count is ≥ 0, where 0 turns its limit off (``JobLimits``). The section refuses the keys of the deployment's
-    ``harness`` section (``DEPLOYMENT_KEYS``), and the retired ``publish`` and ``review_kinds``: the top-level
-    ``activation`` section decides whether a kept tree serves.
+    ``harness`` section (``DEPLOYMENT_KEYS``). The top-level ``activation`` section decides whether a kept tree serves.
     Purpose: ``HarnessEvolutionRecipe`` parses it from the recipe's config, and puts the method and the limits in
     each job's parameters (``HarnessJobSettings``).
     """
