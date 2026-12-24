@@ -103,6 +103,30 @@ def test_artifact_identity_survives_publication_and_a_fresh_git_cache(tmp_path: 
     assert recovered.materialize(recovered.resolve_snapshot(initial.revision)).artifact_id == root.artifact_id
 
 
+@pytest.mark.integration
+@pytest.mark.parametrize("revision", ["--no-tags", "git+lfs://--no-tags"])
+def test_snapshot_resolution_rejects_option_shaped_revisions_before_fetch(
+    tmp_path: Path, fake_git_lfs: None, monkeypatch: pytest.MonkeyPatch, revision: str
+) -> None:
+    backend = GitLFSRepositoryBackend(
+        "math", tmp_path / "artifacts.git", work_dir=tmp_path / "work", cache_dir=tmp_path / "cache"
+    )
+    root = backend.register(root_tree(tmp_path / "root"), metadata={})
+    assert backend.resolve_snapshot(backend.ref_name) == root
+    git = backend._workspace.client.git
+
+    def git_without_fetch(*args: str) -> str:
+        assert args[0] != "fetch"
+        return git(*args)
+
+    monkeypatch.setattr(backend._workspace.client, "git", git_without_fetch)
+    with pytest.raises(ArtifactNotFoundError):
+        backend.resolve_snapshot(revision)
+    with pytest.raises(ArtifactNotFoundError):
+        backend.commit_snapshot(SnapshotRef(revision, root.revision), expected_parent=root)
+    assert backend.current() == root
+
+
 def test_the_default_batch_lookup_leaves_out_an_id_without_a_binding(tmp_path: Path) -> None:
     backend = InMemoryRepositoryBackend("math", directory=tmp_path / "stored")
     root = root_tree(tmp_path / "root", {"rules.md": "initial"})
