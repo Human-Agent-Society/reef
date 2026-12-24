@@ -179,15 +179,20 @@ def test_publishing_serving_requests_is_not_a_use_of_the_scenario(tmp_path) -> N
 
 
 @pytest.mark.unit
-def test_scenario_with_a_queued_request_stays_loaded(tmp_path) -> None:
+def test_scenario_with_a_queued_request_stays_loaded(tmp_path, monkeypatch) -> None:
     dispatcher = make_dispatcher(tmp_path, backend=StepJobs(tmp_path / "candidates"))
     try:
+        # The load wakes a worker. None of its cycles trains, so the request stays queued.
+        monkeypatch.setattr(dispatcher.lifecycle.local_workers, "cycles_run", lambda: False)
         current = dispatcher.lifecycle.registry.get_or_create("math")
-        assert current is not None
-        # The request goes around the dispatcher. No worker reads it, so it stays queued.
-        assert current.training_requests is not None
+        assert current is not None and current.training_requests is not None
+        assert not current.trainer.holds_untrained_records()
         current.training_requests.file(TrainingRequest.from_json(train_body(), request_id="request-1"))
+        current.refresh_requests()
 
+        # The trainer holds the request, so the refusal does not come from a lock that a cycle holds.
+        assert current.trainer.holds_untrained_records()
+        assert not dispatcher.lifecycle.scenario_is_idle(current)
         assert not dispatcher.lifecycle.unload_if_idle("math")
         assert loaded_names(dispatcher) == ["math"]
     finally:
