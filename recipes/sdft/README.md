@@ -116,7 +116,8 @@ its reports do not train again: the next round reads the reports after them.
 
 Use another algorithm for other feedback:
 
-- To train directly on the demonstration tokens: [SFT](../../docs/user-guide/recipes/sft.rst).
+- To train directly on the demonstration tokens: the built-in `sft` algorithm, with the
+  [minimal](../minimal/README.md#when-to-use-it) recipe.
 - To learn from scored attempts without demonstrations: [SDPO](../sdpo/README.md).
 
 ## Configuration
@@ -182,8 +183,8 @@ The [settings reference](../../docs/reference/configuration-settings.rst) lists 
 Q&A, and scores both skills every ten steps. Its recorded run is compared with an SFT control. It needs eight GPUs, four
 to train and four to serve, and `uv` on the host.
 
-It does not use the recipe directory yet. Its `run.py` mounts a recipe file of the same built-in classes, its own
-`recipe.yaml`, on the scenario of each stage, as `reef scenario mount` does.
+Its `run.py` starts a Reef stack for each stage, and trains the same `sdft` algorithm on it with the settings of the
+experiment.
 
 ```bash
 hf download Qwen/Qwen2.5-7B-Instruct --local-dir ~/models/Qwen2.5-7B-Instruct
@@ -193,7 +194,7 @@ cd recipes/sdft/examples/skill_stream
 
 ## Results
 
-- [Skill stream](examples/skill_stream/README.md#results): one run each on Qwen2.5-7B-Instruct, with the recipe file
+- [Skill stream](examples/skill_stream/README.md#results): one run each on Qwen2.5-7B-Instruct, with the settings
   of the example. After both stages, Tool Use falls from 67% to 61% with SDFT and from 70% to 56% with an SFT control
   on the same demonstrations. The skill stream sets `teacher-update-rate` to 0: its runs with a moving teacher
   collapsed.
@@ -213,7 +214,7 @@ sdft/
       serve.yaml         a deployment on two GPUs
       config.json        the Slime job parameters, for --config of reef recipe run
       client.py          calls the model, reports each answer with a demonstration, waits for the new version
-    skill_stream/        Tool Use, then Science Q&A, with a recipe file
+    skill_stream/        Tool Use, then Science Q&A
 ```
 
 The algorithm ships with Reef, one file for each service that runs a part:
@@ -226,4 +227,4 @@ The algorithm ships with Reef, one file for each service that runs a part:
 The tests are in [`tests/slime_backend/test_sdft_pipeline.py`](../../tests/slime_backend/test_sdft_pipeline.py),
 [`tests/slime_backend/test_sdft_worker.py`](../../tests/slime_backend/test_sdft_worker.py) and
 [`tests/recipes/sdft/`](../../tests/recipes/sdft/). `test_sdft_quickstart.py` checks the recipe directory and the
-quickstart, and that a round makes the same samples and job as a recipe file of the same built-in classes.
+quickstart, and `test_sdft_round_script.py` what each round trains.

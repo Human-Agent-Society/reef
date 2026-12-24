@@ -7,16 +7,17 @@ The terms of the Reef docs, in alphabetical order. Each term links to the page t
 Activation rule
 ---------------
 
-The rule that decides when a new version serves: at once, after an evaluation, or when you choose it. It does not
-apply to a version that a recipe directory trained or imported: its `round <#round>`__ decides. See
-`The activation section <../user-guide/recipes/recipe-file.rst#the-activation-section>`__.
+The scenario setting that decides when the artifact of a training request serves: at once, never, or after an
+evaluation. It does not apply to an artifact that a recipe run trained or imported: its `round <#round>`__ decides. See
+`Activation rules <http-api-scenarios.rst#activation-rules>`__.
 
 Active artifact
 ---------------
 
 The artifact of a component that answers a request that names no artifact, unless a traffic split sends the request to
 another one. It has the largest weight of the `served artifacts <#served-artifact>`__. A round of a recipe run has it
-as ``serving_artifact``. An artifact stays the active one while its runtime is stopped. See `Served artifacts <http-api-scenarios.rst#served-artifacts>`__.
+as ``serving_artifact``. An artifact stays the active one while its runtime is stopped. See `Served artifacts
+<http-api-scenarios.rst#served-artifacts>`__.
 
 Agent
 -----
@@ -28,10 +29,9 @@ Algorithm
 ---------
 
 The training algorithm that the training service runs for each job: a weight algorithm gives the loss of each
-optimizer step, and a harness evolution method (a ``HarnessAlgorithm``) edits the harness tree. Each algorithm that
-Reef has is a built-in of its training backend, with a short name, such as ``sft`` or ``reefine``. The script of a
-recipe directory names it as the ``objective`` of a training. A recipe file names it in ``job-parameters.objective`` or
-``evolution.method``, and a recipe class can name it. See `Recipes
+optimizer step, and a harness method (a ``HarnessAlgorithm``) edits the harness tree. Each algorithm that Reef has is a
+built-in of its training backend, with a short name, such as ``sft`` or ``reefine``. A training names it as its
+``objective``. A recipe lists the objectives that it can name in ``permissions.objectives``. See `Recipes
 <../user-guide/recipes.rst>`__ and `Write an algorithm <../developer-guide/write-an-algorithm.rst>`__.
 
 Artifact
@@ -57,8 +57,9 @@ artifact serves. See `GET /reef/scenarios/{scenario}/operations
 Component
 ---------
 
-A part of a scenario that Reef trains and versions, ``weights`` or ``harness``, with its own artifact selection. See
-`The trained component <../user-guide/recipes/recipe-file.rst#the-trained-component>`__.
+A part of a scenario that Reef trains and versions, ``weights`` or ``harness``, with its own artifact selection. A
+recipe names the one that it changes in ``target`` of ``recipe.yml``. See `What the deployment declares
+<configuration.rst#what-the-deployment-declares>`__.
 
 Deployment
 ----------
@@ -69,7 +70,7 @@ works <../getting-started/concepts.rst>`__.
 Deployment file
 ---------------
 
-The YAML file, such as ``serve.yaml``, that ``reef serve`` reads once at startup. It holds no recipe. See `The
+The YAML file, such as ``serve.yaml``, that ``reef serve`` reads once at startup. See `The
 deployment file <configuration.rst>`__.
 
 Feedback
@@ -89,12 +90,6 @@ Job
 
 One training run, with starting weights or harness files, job data and job parameters. See `Write a recipe
 <../developer-guide/write-a-recipe.rst>`__.
-
-Mount
------
-
-To attach a recipe file to a scenario while Reef runs, with ``reef scenario mount`` or the ``recipe`` key of a
-scenario request. A recipe directory is not mounted: ``reef recipe run`` starts it. See `Mount a recipe on a scenario <../user-guide/recipes/recipe-file.rst#mount-a-recipe-on-a-scenario>`__.
 
 OpenClaw-RL
 -----------
@@ -117,34 +112,14 @@ Recipe
 ------
 
 How a scenario learns: which feedback to use, how to turn it into training data, which algorithm trains, and when a
-new version serves. A scenario without a recipe keeps its records and trains nothing. A recipe is a `recipe directory
-<#recipe-directory>`__ or, in the older form, a `recipe file <#recipe-file>`__. See `Recipes
-<../user-guide/recipes.rst>`__.
-
-Recipe class
-------------
-
-A Python class that a recipe file names in ``recipe.implementation``. Reef loads it when a scenario mounts the file.
-See `Recipe classes <../user-guide/recipes/recipe-classes.rst>`__.
+new version serves. A recipe is a `recipe directory <#recipe-directory>`__. A scenario that runs none keeps its records,
+and trains only when a person asks. See `Recipes <../user-guide/recipes.rst>`__.
 
 Recipe directory
 ----------------
 
 A recipe as a directory: a manifest, ``recipe.yml``, an image and the scripts of its rounds. ``reef recipe run`` starts
-it on a scenario. See `The recipe directory <../user-guide/recipes/recipe-directory.rst>`__.
-
-Recipe file
------------
-
-The YAML file, such as ``recipe.yaml``, with a ``recipe`` section, optional ``activation`` and ``pipeline``
-sections, and the ``model`` of the scenario. A scenario mounts it. See `The recipe file
-<../user-guide/recipes/recipe-file.rst>`__.
-
-Recipe reference
-----------------
-
-The value of ``recipe.implementation``, such as ``reef.plugins.samples:WeightTrainingRecipe``. See `Choose the implementation
-<../user-guide/recipes/recipe-file.rst#choose-the-implementation>`__.
+it on a scenario. See `The recipe format <../user-guide/recipes/recipe-directory.rst>`__.
 
 Recipe run
 ----------
@@ -155,9 +130,8 @@ sequence of rounds, and a scenario has at most one running run. See `HTTP API: r
 Recipe source
 -------------
 
-An uploaded ``tar.gz`` that Reef keeps by the SHA-256 of its bytes. It holds one of two things: a `recipe directory
-<#recipe-directory>`__, which a recipe run names in ``source``, or a Python package with the classes of a recipe file,
-which ``pipeline.source`` names. See `Keep a recipe source <http-api-scenarios.rst#keep-a-recipe-source>`__.
+An uploaded ``tar.gz`` of a `recipe directory <#recipe-directory>`__, which Reef keeps by the SHA-256 of its bytes. A
+recipe run names it in ``source``. See `Keep a recipe source <http-api-scenarios.rst#keep-a-recipe-source>`__.
 
 Record
 ------
@@ -192,8 +166,7 @@ serving <configuration-inference.rst>`__.
 Sample
 ------
 
-One training input: a recorded trajectory or a task to run. In a recipe directory, the script decides how many make one
-job. In a recipe file, ``recipe.jobs.job-samples`` does.
+One training input: a trajectory or a task to run. The script of a recipe decides which samples make one job.
 
 SAO
 ---
@@ -246,7 +219,6 @@ The text ``metadata.teacher_context`` of a report. Its meaning depends on the re
 - ``sdft``: a demonstration of the answer, which only the teacher reads.
 - ``sdpo``: the feedback of the environment, which the teacher reads with ``include_environment_feedback``.
 - ``opd``: empty. A report with a text there trains nothing.
-- The samples class ``SFTSamples``: the reply to train, with ``target: demonstration``.
 
 Training start
 --------------

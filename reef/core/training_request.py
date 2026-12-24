@@ -142,7 +142,7 @@ class TrainingRequest(LearningRequest, Message):
     - ``client`` (object): the requesting client's report of its machine (``parse_client``): ``platform``, ``arch``
       and ``release`` (strings) and ``commands`` (an object of booleans). Left out when empty. A reader keeps only the
       entries that fit this shape.
-    - ``parameters`` (object): the parameters of the request's training job, merged into the recipe's; at most
+    - ``parameters`` (object): the parameters of the request's training job, merged into the scenario's defaults; at most
       ``MAX_PARAMETERS_BYTES`` bytes of JSON. Left out when empty; missing reads as ``{}``.
     - ``samples`` (list of string): the distinct non-empty IDs of the samples that the request's job trains; not empty
       when present. Left out when empty; missing reads as none.
@@ -154,7 +154,7 @@ class TrainingRequest(LearningRequest, Message):
       more than the integer part of their source's ``repeat``. Left out when empty.
     - ``train_from`` (string): the non-empty ID of the artifact that the request's job starts from. Left out when
       null; when it is missing, the job starts from the scenario's training start.
-    - ``isolated`` (boolean): true for a recipe's candidate job. Requires ``train_from``. Its checkpoints
+    - ``isolated`` (boolean): true for a job that leaves the training start as it is. Requires ``train_from``. Its checkpoints
       never activate automatically. Left out when false, the default.
 
     Purpose: control makes it in ``POST /reef/train`` (``reef.control.ingest.file_request``) and in the training

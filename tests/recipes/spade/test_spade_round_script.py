@@ -55,6 +55,8 @@ from reef.samples.generator.wire import task_from_document
 from reef.storage.data.queries import ItemFilter
 
 EXAMPLE = RECIPE.parent / "examples" / "tinker"
+#: The recipe file of the recipe classes, whose settings the config of the example holds too.
+RECIPE_FILE = Path(__file__).resolve().parent / "fixtures" / "recipe.yaml"
 DESCRIPTION = "shell tasks with hidden state under /var and /etc"
 #: One generation of two tasks, in one job.
 SMALL = {"description": DESCRIPTION, "generations": 1, "count": 2, "job_tasks": 2, "hint_plays": 1}
@@ -1176,9 +1178,9 @@ def test_a_run_without_a_required_key_ends_in_its_first_round_with_the_reason(
 
 
 @pytest.mark.unit
-def test_the_config_of_the_example_holds_what_its_recipe_file_sets() -> None:
+def test_the_config_of_the_example_holds_what_the_recipe_file_sets() -> None:
     config = json.loads((EXAMPLE / "config.json").read_text())
-    file = yaml.safe_load((EXAMPLE / "recipe.yaml").read_text())["recipe"]
+    file = yaml.safe_load(RECIPE_FILE.read_text())["recipe"]
     samples, generator = file["samples"], file["samples"]["generator"]["config"]
     parameters = dict(file["config"]["job_parameters"])
     parameters.pop("objective")

@@ -133,8 +133,7 @@ archive committed only after Reef's durable training transaction advances the sc
 - A missing or mismatched step fails: PUCT does not restart silently against a later model checkpoint.
 - Reef's scenario step is the check. When a correctly restored step serves another artifact (for example, after an
   operator activated one), the controller records that artifact.
-- The controller refuses a state file of an older format. Start a fresh scenario. A state directory of an earlier
-  version of this example, which mounted a recipe file, does not go on either.
+- The controller refuses a state file of another format. Start a fresh scenario then.
 
 **Start with fresh state.** `run.sh` always uses `work/<task>/`, also when you set `TTTD_STATE_DIR`. To start a problem
 again from the base model, stop `run.sh` and move its directory aside:

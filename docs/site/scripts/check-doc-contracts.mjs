@@ -236,7 +236,6 @@ const glossaryTerms = [
   "Report",
   "Feedback",
   "Recipe",
-  "Recipe reference",
   "Algorithm",
   "Snapshot chain",
   "Artifact",

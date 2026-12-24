@@ -1,5 +1,5 @@
 """An evaluation class of one's own, tested without a server: build the scores that Reef gives the class, and call
-``accepts``. The page "Write a recipe" (``docs/developer-guide/write-a-recipe.rst``) shows this module."""
+``accepts``."""
 
 from dataclasses import dataclass
 

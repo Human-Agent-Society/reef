@@ -1,8 +1,8 @@
 Reef CLI
 ========
 
-The ``reef`` command starts a Reef server, mounts a recipe on a scenario, runs recipe directories, and makes client
-tokens. This page gives the usage, the arguments, the output and the errors of each command.
+The ``reef`` command starts a Reef server, runs recipe directories on scenarios, and makes client tokens. This
+page gives the usage, the arguments, the output and the errors of each command.
 
 .. code:: text
 
@@ -22,8 +22,6 @@ tokens. This page gives the usage, the arguments, the output and the errors of e
      - Prints the recipe runs of a scenario, or one run.
    * - `reef recipe stop <#reef-recipe-stop>`__
      - Stops a recipe run.
-   * - `reef scenario mount <#reef-scenario-mount>`__
-     - Mounts a recipe file on a scenario of a running Reef.
    * - `reef token create <#reef-token-create>`__
      - Makes a token for a client of one scenario.
 
@@ -34,7 +32,7 @@ takes ``--help``.
 Common options
 --------------
 
-``reef recipe`` and ``reef scenario mount`` call a running Reef over HTTP. They take these options:
+The ``reef recipe`` commands call a running Reef over HTTP. They take these options:
 
 .. list-table::
    :header-rows: 1
@@ -97,8 +95,7 @@ deployment file <configuration.rst>`__).
    * - ``--<section>.<key> VALUE``
      - The file's value
      - Sets one deployment key, such as ``--inference.backend`` or ``--reef.port``. ``--no-<section>.<key>`` sets a
-       boolean key to false. Recipe keys are refused (`How Reef reads values
-       <configuration.rst#how-reef-reads-values>`__).
+       boolean key to false (`How Reef reads values <configuration.rst#how-reef-reads-values>`__).
    * - ``--provider {ollama,openai}``
      - None
      - Proxies to a known provider: ``ollama`` is ``http://127.0.0.1:11434``, and ``openai`` is
@@ -188,8 +185,8 @@ Output (shortened):
        ``[reef] ERROR:`` and the reason.
      - Correct the file or the flag, and check it with ``--print-config``.
 
-``reef serve`` has no ``--model``: each scenario names its model when it is created (`The model
-<../user-guide/recipes/recipe-file.rst#the-model>`__).
+``reef serve`` has no ``--model``: each scenario names its model when it is created (`The model of a scenario
+<http-api-scenarios.rst#the-model-of-a-scenario>`__).
 
 ``reef recipe``
 ---------------
@@ -305,8 +302,6 @@ For a recipe that you can run as it is, see the `minimal recipe <../../recipes/m
      - What to do
    * - ``my-recipe holds no recipe.yml: it is no recipe directory``
      - Give the directory that holds ``recipe.yml``.
-   * - ``... To mount a recipe file, run: reef scenario mount SCENARIO recipe.yaml``
-     - Run that command: ``recipe.yaml`` is a recipe file, the other form of a recipe.
    * - ``my-recipe/recipe.yml: ...``
      - Correct the key or value that the message names.
    * - ``--config is a JSON object or @PATH of a JSON file: ...``
@@ -442,91 +437,6 @@ Output (shortened):
      - Check the scenario and the run with ``reef recipe status``.
    * - ``(409): run_conflict: recipe run <run_id> does not run``
      - Nothing: the run ended already.
-
-``reef scenario mount``
------------------------
-
-Mounts a recipe file on a scenario, and creates the scenario when it does not exist. Use it for a recipe that names
-Python classes (`Mount a recipe on a scenario
-<../user-guide/recipes/recipe-file.rst#mount-a-recipe-on-a-scenario>`__). For a recipe directory, use `reef recipe run
-<#reef-recipe-run>`__.
-
-.. code:: text
-
-   reef scenario mount SCENARIO RECIPE_FILE [--model MODEL] [--url URL] [--token TOKEN]
-
-.. list-table::
-   :header-rows: 1
-   :widths: 20 20 60
-
-   * - Argument or option
-     - Default
-     - Meaning
-   * - ``SCENARIO``
-     - Required
-     - The scenario's name.
-   * - ``RECIPE_FILE``
-     - Required
-     - A YAML file with a ``recipe`` section and, optionally, ``activation`` and ``pipeline`` sections and a
-       ``model`` key (`The recipe file <../user-guide/recipes/recipe-file.rst>`__). The command expands its
-       ``${VAR}`` references from the environment.
-   * - ``--model MODEL``
-     - The file's ``model``
-     - The model that a new scenario serves, such as a provider's model name (`The model
-       <../user-guide/recipes/recipe-file.rst#the-model>`__). Without a model, Reef refuses a new scenario unless the
-       deployment names its own model. An existing scenario must serve the model already. A deployment that trains
-       only its own model, such as Spindle, refuses another model.
-   * - ``--url URL``, ``--token TOKEN``
-     - `Common options`_
-     - The Reef server and the service token.
-
-The command sends the recipe to ``POST /reef/scenarios`` (`Create a scenario
-<http-api-scenarios.rst#post-reef-scenarios>`__).
-
-**Result.** The scenario, and ``recipe``, the recipe object as Reef stores it.
-
-**Example.** Mount the recipe file of `SFT <../user-guide/recipes/sft.rst>`__:
-
-.. code:: bash
-
-   reef scenario mount my-scenario recipe.yaml
-
-Output (shortened):
-
-.. code:: json
-
-   {
-     "scenario": "my-scenario",
-     "recipe": {
-       "implementation": "reef.plugins.samples:WeightTrainingRecipe",
-       "report": "reef.plugins.samples:TeacherContextReport",
-       "config": {"job-parameter-kinds": ["trajectory"], "job-parameters": {"objective": "sft"}},
-       "jobs": {"job-samples": 64},
-       "pipeline": {"jobs": {"module": "reef.plugins.samples:SFTJobData"}}
-     }
-   }
-
-**Errors** (exit status 2), beside those of `Common options`_:
-
-.. list-table::
-   :header-rows: 1
-   :widths: 60 40
-
-   * - Message
-     - What to do
-   * - ``recipe file serve.yaml holds inference, reef, storage: a recipe file holds recipe, activation, pipeline
-       and model``
-     - Give the recipe file, not the deployment file.
-   * - ``recipe file recipe.yaml needs a recipe section``
-     - Add the ``recipe`` section.
-   * - ``... To run a recipe directory, run: reef recipe run SCENARIO my-recipe``
-     - Run that command: the path is a recipe directory or its ``recipe.yml``, the other form of a recipe.
-   * - ``Reef refused ... (400): ...: scenario 'demo' refused the recipe: cannot import recipe reference
-       'recipes.missing.recipe:MissingRecipe': No module named 'recipes.missing'``
-     - Correct what the message names. Reef checked the recipe and mounted nothing.
-   * - ``Reef refused ... (409): conflict: scenario 'demo' serves the model ...; a scenario's model is set when it is
-       created: ...``
-     - Leave out ``--model``, or use another scenario.
 
 ``reef token create``
 ---------------------

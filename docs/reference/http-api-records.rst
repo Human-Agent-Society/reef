@@ -45,10 +45,9 @@ the response names them.
    ``metadata`` : object : none
        Data for the recipe, such as ``task`` or ``harbor.task_name`` of a Harbor task.
 
-A recipe can require some of these keys: its `report type <../user-guide/recipes/recipe-classes.rst#report>`__ checks
-``score`` and its ``metadata`` fields. A running `recipe directory
-<../user-guide/recipes/recipe-directory.rst#the-reports-that-a-recipe-takes>`__ checks the body against its JSON
-Schema, without ``agent_record_id`` and before Reef drops a key. ``report_schema`` of `GET .../contract
+A recipe can require some of these keys. While it runs, Reef checks the body against its `JSON Schema
+<../user-guide/recipes/recipe-manifest.rst#the-reports-that-a-recipe-takes>`__, without ``agent_record_id`` and before
+Reef drops a key. ``report_schema`` of `GET .../contract
 <http-api-scenarios.rst#get-reef-scenarios-scenario-contract>`__ is the JSON Schema of the bodies that the scenario
 takes now. An identical retry of a stored report passes, whatever the schema says now.
 
@@ -88,7 +87,7 @@ takes now. An identical retry of a stored report passes, whatever the schema say
 .. container:: errors
 
    400
-       A field that this table, the recipe's report schema or its report type refuses, such as ``score is required``.
+       A field that this table or the recipe's report schema refuses, such as ``score is required``.
        Also ``metadata.training.eligible``, a repeated reference, a reference that is not a stored inference of this
        scenario, or a reference to a call inside another referenced trajectory. Correct the body: the text names the
        field.
@@ -127,8 +126,8 @@ Stores an inference exchange or a report without a model call. Use it to import 
 
    ``payload`` : object : required
        For ``inference``: the provider request with its ``response``. ``payload.artifact_id`` becomes the record's
-       ``artifact_id``, else null. For ``report``: the body of ``POST /reef/report``. A report type checks it; the
-       report schema of a running recipe directory does not.
+       ``artifact_id``, else null. For ``report``: the body of ``POST /reef/report``. The report
+       schema of a running recipe does not check it.
 
 Import an inference before a report on it. Training renders an imported exchange with the model's chat template. ATIF
 trajectories are `trajectory items <http-api-data-upload.rst#post-reef-namespaces-owner-data-trajectories>`__.

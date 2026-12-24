@@ -142,8 +142,8 @@ budget, prompt and scorer. The teacher control below was measured that way.
 
 ![AIME'24 avg@16 against optimizer steps](results/2026-10-13-aime24-qwen3-8b-32b/learning_curve.png)
 
-One run of 55 updates with seed 0 on eight H100s. This run used an earlier form of the recipe, a recipe file, with
-the same settings. The recipe directory did not run this example yet. The actor, the rollout
+One recorded run of 55 updates with seed 0 on eight H100s. The recipe directory has the same settings, but did not make
+this run. The actor, the rollout
 engines and the teacher engine ran on separate GPUs.
 
 AIME'24 accuracy goes from 41.0% at the SFT checkpoint to 49.4% at update 15

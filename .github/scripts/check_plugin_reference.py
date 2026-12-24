@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Keep ``docs/reference/plugins.rst`` equal to the plugin kinds that ``reef/plugins`` lists.
 
-The page is the catalog of what a deployment or a recipe can write to extend Reef. For each kind it shows the text of
+The page is the catalog of what a deployment can write to extend Reef. For each kind it shows the text of
 the module's docstring, the base classes with their abstract methods, the classes that their signatures name, the
 errors, and the built-in classes.
 
@@ -12,6 +12,7 @@ the docstring of a class that it lists. Without ``--write`` the script checks th
 from __future__ import annotations
 
 import argparse
+import ast
 import dataclasses
 import importlib
 import inspect
@@ -28,11 +29,33 @@ PAGE = ROOT / "docs" / "reference" / "plugins.rst"
 COMMAND = "python .github/scripts/check_plugin_reference.py --write"
 #: The last paragraph of the docstring of a kind names its base classes in this form.
 BASES_LINE = "The base classes of this kind: "
+#: The kinds that only recipe classes use. The page leaves them out, and they go with the recipe classes (RFC #2370).
+UNDOCUMENTED_KINDS = frozenset({"samples", "task_generator", "training_manager"})
+#: The modules whose names only recipe classes use. The page leaves out the names that a kind takes from them.
+UNDOCUMENTED_SOURCES = {
+    "control_policies": frozenset({"reef.control.operations.trajectory_processor"}),
+    "recipe_host": frozenset(
+        {
+            "reef.control.recipe.channel",
+            "reef.control.recipe.composite",
+            "reef.control.recipe.harness",
+            "reef.control.recipe.host",
+            "reef.control.recipe.interface",
+            "reef.control.recipe.stages",
+            "reef.core.config",
+            "reef.core.trajectory",
+            "reef.observability",
+            "reef.samples",
+            "reef.storage",
+            "reef.train",
+        }
+    ),
+}
 
 
 def kinds() -> list[ModuleType]:
-    """The modules of ``reef.plugins``, one for each kind, by name."""
-    names = sorted(module.name for module in pkgutil.iter_modules(reef.plugins.__path__))
+    """The modules of ``reef.plugins`` that the page documents, one for each kind, by name."""
+    names = sorted({module.name for module in pkgutil.iter_modules(reef.plugins.__path__)} - UNDOCUMENTED_KINDS)
     return [importlib.import_module(f"reef.plugins.{name}") for name in names]
 
 
@@ -63,10 +86,22 @@ def base_names(module: ModuleType) -> list[str]:
     return names
 
 
+def documented_names(module: ModuleType) -> list[str]:
+    """The names of the kind that the page shows: all but those that the kind imports from ``UNDOCUMENTED_SOURCES``."""
+    sources = UNDOCUMENTED_SOURCES.get(module.__name__.rsplit(".", 1)[1], frozenset())
+    left_out = {
+        alias.name
+        for node in ast.parse(inspect.getsource(module)).body
+        if isinstance(node, ast.ImportFrom) and any(f"{node.module}.".startswith(f"{source}.") for source in sources)
+        for alias in node.names
+    }
+    return [name for name in module.__all__ if name not in left_out]
+
+
 def roles(module: ModuleType) -> dict[str, list[str]]:
-    """The names of the kind by role: its base classes, built-in classes, errors, and the other values."""
-    values = {name: getattr(module, name) for name in module.__all__}
-    bases = base_names(module)
+    """The documented names of the kind by role: its base classes, built-in classes, errors, and the other values."""
+    values = {name: getattr(module, name) for name in documented_names(module)}
+    bases = [name for name in base_names(module) if name in values]
     errors = [name for name, value in values.items() if is_error(value)]
     base_classes = tuple(values[name] for name in bases)
     builtins = [
@@ -97,9 +132,9 @@ def render() -> str:
     lines = title("Plugin kinds", "=")
     lines += [
         (
-            "A plugin is a class that a deployment or a recipe writes and that Reef calls. Each kind below is one module of "
+            "A plugin is a class that a deployment writes and that Reef calls. Each kind below is one module of "
             "``reef.plugins``: import everything for a plugin of that kind from its module. A setting of the deployment "
-            "file or of a recipe file names the class "
+            "file names the class "
             "(`Name a class in a setting <../developer-guide/production-interfaces.rst#name-a-class-in-a-setting>`__)."
         ),
         "",

@@ -1,0 +1,45 @@
+# SPADE on Tinker: the served model writes tasks as the Designer and trains on them as the Reasoning Agent.
+# The generated-task method hands the tasks to Tinker, which rolls them out and trains; SPADE is the task generator.
+# Supply TINKER_API_KEY through the shell, never here; REEF_SPADE_STATE_DIR is where this deployment keeps its state.
+# The generator runs under the same interpreter as Reef. Start it, then mount the recipe file beside it:
+#   reef serve -c tests/recipes/spade/fixtures/serve.yaml
+#   reef scenario mount spade tests/recipes/spade/fixtures/recipe.yaml
+reef:
+  host: 127.0.0.1
+  port: 8900
+  tokens: ["${REEF_TOKEN}"]
+  run-dir: ${REEF_SPADE_STATE_DIR}/stack
+  # The Tinker runtime downloads tokenizer files and saves the initial checkpoint before /healthz answers.
+  ready-timeout: 600
+inference:
+  # An agent's rollout is many turns; a Designer call is one long reply.
+  timeout-s: 1800
+# The generator: writes and checks the Designer's tasks and plays their hint arms, on the host that has Docker and harbor.
+generator:
+  tasks-root: ${REEF_SPADE_STATE_DIR}/tasks
+  # The agent of the generator's own rollouts, thinking off.
+  agent:
+    name: terminus-2
+    model_name: openai/{model}
+    kwargs:
+      api_base: "{base_url}/v1"
+      llm_kwargs:
+        api_key: "{api_key}"
+        extra_body:
+          chat_template_kwargs:
+            enable_thinking: false
+training:
+  backend: tinker
+  ready-timeout: 1800
+  timeout-s: 1800
+  options:
+    state-dir: ${REEF_SPADE_STATE_DIR}/tinker
+    # Rollouts in one optimizer step: two complete task groups of rollouts_per_task rollouts.
+    batch-size: 8
+    lora-rank: 32
+    learning-rate: 0.00004
+storage:
+  artifact-repository: ${REEF_SPADE_STATE_DIR}/artifacts.git
+  artifact-work-dir: ${REEF_SPADE_STATE_DIR}/artifact-work
+  artifact-cache-dir: ${REEF_SPADE_STATE_DIR}/artifact-cache
+  agent-record-dir: ${REEF_SPADE_STATE_DIR}/agent-record

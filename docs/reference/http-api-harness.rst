@@ -2,7 +2,7 @@ HTTP API: harness
 =================
 
 A harness client reads the scenario's **harness tree** (the files of its harness), runs it, and sends back the files
-that a person changed. Reef's two HTML pages show a step of harness evolution or a training request in a browser.
+that a person changed. Reef's two HTML pages show a harness training step or a training request in a browser.
 
 Every route needs the scenario in ``x-reef-scenario``, except `GET /reef/harness/adapters
 <#get-reef-harness-adapters>`__. The two pages also take it in the query. No read creates a scenario.

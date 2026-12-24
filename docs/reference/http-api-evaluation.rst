@@ -2,8 +2,8 @@ HTTP API: evaluation
 ====================
 
 An evaluation runs Harbor tasks and scores the results. A **rollout** is one run of one task in a sandbox. What the
-scenario serves does not change while an evaluation runs. When it ends, the activation rule of the scenario can activate
-the evaluated artifact.
+scenario serves does not change while an evaluation runs. When it ends, the `activation rule
+<http-api-scenarios.rst#activation-rules>`__ of the scenario can activate the evaluated artifact.
 
 The headers, the form of an error and the common errors are in `HTTP API <http-api.rst>`__. Reads send ``Cache-Control:
 no-store``.
@@ -169,10 +169,8 @@ or ``nop``, it takes no ``log_probs`` either.
        Why it failed.
 
    ``recipe_call`` : object or null
-       ``{trainer, call_id}`` when a recipe started it; null for a client and for an automatic evaluation. ``trainer``
-       is the key of the trainer whose recipe asked for it (``StartEvaluation``), empty for the only trainer of a
-       scenario, and ``call_id`` the ID of that decision. For a script of a recipe round, ``trainer`` is
-       ``round/<component>``. A client cannot set it.
+       ``{trainer, call_id}`` when a script of a recipe round started it; null for a client and for an automatic
+       evaluation. ``trainer`` is ``round/<component>``, and ``call_id`` the ID of the call. A client cannot set it.
 
 **Errors:**
 

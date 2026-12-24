@@ -269,31 +269,6 @@ See the [settings reference](../../../docs/reference/configuration-settings.rst)
 
 No measured results. The tests check the wiring, not learning.
 
-## Move from `CoralRecipe`
-
-The recipe class `recipes.beta.coral.recipe:CoralRecipe` is gone. A scenario that still mounts it does not load.
-
-1. Before you upgrade Reef, unmount the recipe from each such scenario. The scenario keeps its records and versions:
-
-   ```bash
-   export REEF_URL=http://127.0.0.1:8900    # the address of the deployment
-   export REEF_TOKEN=reef-local             # its token
-   curl -sS -f -X POST -H "Authorization: Bearer $REEF_TOKEN" -H "Content-Type: application/json" \
-     -d '{"recipe": null}' "$REEF_URL/reef/scenarios/SCENARIO/update"
-   ```
-
-2. Move the settings of the recipe file to `config` of the recipe directory (`--config`):
-
-   | Recipe file | Recipe directory |
-   |---|---|
-   | `recipe.samples.group-size` (4) | `group_size` (4), at least 3 |
-   | `recipe.jobs.job-samples` | `job_samples` (4) |
-   | `recipe.config.job-parameters` | `job_parameters` |
-
-3. After the upgrade, start the recipe directory on a new scenario, and name that scenario in `run_coral.py`. On the
-   old scenario, the first round would start at the oldest report that Reef keeps, and could train again what
-   `CoralRecipe` already trained. The new scenario starts from the model of `--model`.
-
 ## Files
 
 ```text

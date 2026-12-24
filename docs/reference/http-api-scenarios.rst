@@ -2,9 +2,9 @@ HTTP API: scenarios
 ===================
 
 A **scenario** is one workload: its records, trainers, artifacts and settings. Every scenario uses the deployment's
-components and runtime, and its settings survive restarts. A scenario runs the recipe that it
-`mounts <../user-guide/recipes/recipe-file.rst#mount-a-recipe-on-a-scenario>`__. Without a recipe, it keeps its records
-and trains nothing.
+components and runtime, and its settings survive restarts. A scenario learns while a `recipe run
+<http-api-recipe-runs.rst>`__ runs on it. Without one, it keeps its records, and trains only for a `training request
+<http-api-training.rst#post-reef-train>`__.
 
 Create a scenario before inference. A report or a record import can also create it, when
 ``reef.allow-implicit-scenario-creation`` is true. ``reef.max-scenarios`` and ``reef.max-loaded-scenarios`` limit the
@@ -46,17 +46,13 @@ Creates a scenario, or returns the existing one of that name.
    ``serves`` : boolean : true
        ``false``: the scenario trains but serves nothing until an update sets ``served``.
 
-   ``recipe`` : object or null : none
-       The recipe that the scenario mounts, as for an `update <#post-reef-scenarios-scenario-update>`__. Only the
-       service token sets it.
-
    ``recipe_run`` : object : none
        A `recipe run <http-api-recipe-runs.rst#start-a-recipe-run>`__ to start on the scenario, ``{source, config}``:
        the body of that route. Reef checks it first, so a refused run creates no scenario. Only the service token
        starts one.
 
-An existing scenario ignores ``artifact_id``, ``component`` and ``serves``, and applies ``owner``, ``recipe`` and
-``recipe_run``. A ``model`` must be its own model.
+An existing scenario ignores ``artifact_id``, ``component`` and ``serves``, and applies ``owner`` and ``recipe_run``.
+A ``model`` must be its own model.
 
 **Response:** 201 for a new scenario, 200 for an existing one, with:
 
@@ -73,9 +69,6 @@ An existing scenario ignores ``artifact_id``, ``component`` and ``serves``, and 
 
    ``artifact_id`` : string
        The active artifact. Only when there is one component.
-
-   ``recipe`` : object or null
-       The stored recipe. Only when the request holds ``recipe``.
 
    ``recipe_run`` : object
        The started run. Only when the request holds ``recipe_run``.
@@ -99,30 +92,26 @@ The first artifacts are also the training starts. The `artifact list
        "artifact_id": "artifact:a1"}
 
 **Errors:** A refused request creates no scenario. When the new scenario is registered but its first load fails, the
-scenario exists, with its start, ``owner`` and ``serves``, and mounts no recipe. Correct the cause and send the request
-again: Reef loads the scenario, applies ``recipe`` and ``recipe_run``, and answers 200. You can also delete the
-scenario, but its name is then not free again.
+scenario exists, with its start, ``owner`` and ``serves``. Correct the cause and send the request again: Reef loads the
+scenario, starts ``recipe_run``, and answers 200. You can also delete the scenario, but its name is then not free again.
 
-A refused ``recipe_run`` changes nothing of an existing scenario either. Reef applies ``owner`` before ``recipe``: when
-an existing scenario does not load with the new recipe, it keeps its old recipe and has the new owner.
+A refused ``recipe_run`` changes nothing of an existing scenario either.
 
 .. container:: errors
 
    400
        An unknown key or a wrong type; ``model`` with ``artifact_id``; an item that is not an artifact or has no
-       ``source_uri``; an invalid layout; an owner that cannot change; a refused ``recipe`` or ``recipe_run``; no
-       ``model`` when a provider proxy needs one; a ``model`` that the deployment cannot train or serve; or a scenario
-       whose recipe trains in ``auto`` mode, when the backend trains one scenario and another scenario holds it.
+       ``source_uri``; an invalid layout; an owner that cannot change; a refused ``recipe_run``; no ``model``
+       when a provider proxy needs one; or a ``model`` that the deployment cannot train or serve.
    403
-       ``recipe`` or ``recipe_run`` without the service token.
+       ``recipe_run`` without the service token.
    404
        An unknown item.
    409
        ``reef.max-scenarios`` reached, a deleted scenario's name, a ``model`` other than the existing scenario's, or a
        ``recipe_run`` on a scenario that runs a recipe.
    501
-       ``recipe_run``, when the deployment sets no ``reef.recipe-api-url``, or neither ``reef.recipe-sources`` nor
-       ``reef.recipe-host.config.sources``.
+       ``recipe_run``, when the deployment sets no ``reef.recipe-api-url`` or no ``reef.recipe-sources``.
    503
        ``reef.max-loaded-scenarios`` reached with no idle scenario to unload. Try again after ``Retry-After`` seconds.
 
@@ -229,25 +218,20 @@ Reads the settings of a scenario: the values that an update stored, and the valu
    ``scenario`` : string
        The scenario name.
 
-   ``recipe`` : object or null
-       The mounted recipe; null when the scenario mounts none.
-
    ``model`` : string or null
        The model that the scenario named when it was created; null for the deployment's.
 
    ``training_mode`` : string
-       ``auto`` or ``manual``: the mode of the recipe that the scenario runs, as in `GET /reef/status
-       <http-api-status.rst#get-reef-status>`__.
+       ``manual``: each job starts for a training of a recipe run or for a training request.
 
    ``artifact_evaluation`` : object or null
-       The stored evaluation of each published checkpoint.
+       The stored settings of the automatic evaluations; null when there are none.
 
    ``activation`` : object or null
-       The stored activation rule; null when the scenario uses the rule of its recipe.
+       The stored `activation rule <#activation-rules>`__; null when the scenario uses the default rule.
 
    ``effective_activation`` : object
-       The rule that applies: ``activation``, else the rule of the recipe. A scenario without a recipe has
-       ``{"module": "always", "config": {}}``.
+       The rule that applies: ``activation``, else the default, ``{"module": "always", "config": {}}``.
 
    ``serving_config`` : object
        The stored serving fields of each component.
@@ -255,15 +239,12 @@ Reads the settings of a scenario: the values that an update stored, and the valu
    ``effective_serving_config`` : object
        The serving fields that apply, with the deployment's values filled in.
 
-   ``samples_config`` : object
-       The stored values over ``recipe.samples``.
-
    ``served`` : object
        The served artifacts of each component, each with its weight.
 
    ``job_parameters`` : object
-       The parameters of a training job by sample kind: the recipe's over the training backend's defaults. The
-       ``parameters`` of a training request merge into them.
+       The training backend's default parameters of a job, by sample kind. The ``parameters`` of a training merge into
+       them.
 
 **Example:**
 
@@ -278,7 +259,7 @@ Reads the settings of a scenario: the values that an update stored, and the valu
       {"scenario": "hello-reef", "training_mode": "manual", "artifact_evaluation": null, "activation": null,
        "effective_activation": {"module": "always", "config": {}},
        "serving_config": {}, "effective_serving_config": {"weights": {}},
-       "served": {"weights": {"artifact:a1": 100}}, "samples_config": {}, "recipe": null, "model": null,
+       "served": {"weights": {"artifact:a1": 100}}, "model": null,
        "job_parameters": {"trajectory": {}, "task": {}}}
 
 **Errors:**
@@ -297,7 +278,7 @@ Read the client contract
 
    **Served by:** `control <services.rst#control>`__, `data <services.rst#data>`__
 
-Reads what the scenario's recipe needs from clients. Read it before you write the code that sends reports or training
+Reads what the scenario needs from clients. Read it before you write the code that sends reports or training
 requests.
 
 **Request:** no body.
@@ -310,24 +291,20 @@ requests.
        The scenario name.
 
    ``required_request_types`` : list of strings
-       The records that the recipe reads: ``inference``, ``report``.
+       The records that the scenario reads: ``inference``, ``report``.
 
    ``report_schema`` : object or null
-       The JSON Schema of the `report <http-api-records.rst#post-reef-report>`__ that the recipe takes: that of
-       its report type, or that of the running `recipe directory
-       <../user-guide/recipes/recipe-directory.rst#the-reports-that-a-recipe-takes>`__, or ``allOf`` both; null when
-       there is none. It changes when a recipe run starts or ends, so read the contract again then. With
-       ``ReefClient.report(check=True)``, call ``contract`` for that: the client keeps the last one. It does not
-       check ``allOf``; Reef does. Reef can still refuse a valid body, for a rule between fields or for a reference.
+       The JSON Schema of the `report <http-api-records.rst#post-reef-report>`__ that the `running recipe
+       <../user-guide/recipes/recipe-manifest.rst#the-reports-that-a-recipe-takes>`__ takes; null when no recipe
+       runs, or when the recipe has no schema. It changes when a recipe run starts or ends, so read the contract
+       again then. With ``ReefClient.report(check=True)``, call ``contract`` for that: the client keeps the last one.
+       Reef can still refuse a valid body, for example for a reference.
 
    ``parameters_schema`` : object
        The JSON Schema of the job parameters, by sample kind.
 
    ``training_mode`` : string
-       ``auto`` or ``manual``.
-
-   ``jobs`` : string
-       The name of the recipe's jobs class.
+       ``manual``, as in `Read settings`_.
 
    ``status`` : object
        The state of sample processing, as ``pipeline`` of `GET /reef/status <http-api-status.rst#get-reef-status>`__.
@@ -342,7 +319,7 @@ requests.
 
    .. code:: json
 
-      {"scenario": "hello-reef", "jobs": "SFTJobData", "training_mode": "manual",
+      {"scenario": "hello-reef", "training_mode": "manual",
        "status": {"ready_samples": 0, "buffer_size": null, "job_samples": null},
        "required_request_types": ["inference", "report"], "parameters_schema": {}, "report_schema": null}
 
@@ -362,36 +339,29 @@ Update settings
 
    **Served by:** `control <services.rst#control>`__
 
-Changes one or more settings of a scenario: its recipe, its activation rule or the artifacts that it serves.
+Changes one or more settings of a scenario: which new artifacts become active, how Reef evaluates
+them, and what the scenario serves.
 
 **Request:** a JSON object with one or more of these keys. A left-out key changes nothing.
 
 .. container:: config
 
-   ``recipe`` : object or null
-       The recipe that the scenario runs: ``implementation`` and the other keys of a recipe file's ``recipe`` section,
-       plus ``pipeline`` and ``activation``. null unmounts the recipe. Only the service token sets it. See `Mount or
-       unmount a recipe <#mount-or-unmount-a-recipe>`__.
-
    ``artifact_evaluation`` : object or null
-       Evaluate each published checkpoint. The object has the fields of `POST .../evaluations
-       <http-api-evaluation.rst#post-reef-scenarios-scenario-evaluations>`__ but ``artifact_id`` and ``benchmark``.
-       It also takes ``supersede_older`` (boolean, false): a new checkpoint then cancels the older automatic
-       evaluations of the same component that still wait or run. Reef checks the fields against the active artifact;
-       eval tasks may come later. null turns it off.
+       Evaluate each artifact that a training job makes, on the ``eval`` tasks of the scenario. The object has the
+       fields of `POST .../evaluations <http-api-evaluation.rst#post-reef-scenarios-scenario-evaluations>`__ but
+       ``artifact_id`` and ``benchmark``; ``harness`` names a Harbor agent, not an artifact item. It also takes
+       ``supersede_older`` (boolean, false): a new checkpoint then cancels the older automatic evaluations of the same
+       component that still wait or run. Reef checks the fields against the active artifact; eval tasks may come later.
+       null turns it off.
 
    ``activation`` : object or null
-       Which new artifacts become active. See `Activation rules <#activation-rules>`__. null restores the rule of the
-       scenario's recipe.
+       Which new artifacts become active. See `Activation rules <#activation-rules>`__. null restores the default,
+       ``always``.
 
    ``serving_config`` : object
        ``{<component>: {<field>: <value>}}`` of runtime fields, such as ``{"weights": {"temperature": 0.6}}``. Fields
        merge into the stored values; a null field restores the deployment's value. See `Serving fields
        <#serving-fields>`__.
-
-   ``samples_config`` : object
-       ``{<component>: {...}}`` over ``recipe.samples`` of the scenario's recipe. It replaces the stored mapping;
-       ``{}`` restores the recipe's own values. Reef processes again the records after the committed progress.
 
    ``served`` : object
        ``{<artifact_id>: <weight>}`` of one component: integers from 0 to 100 that sum to 100. ``{}`` serves nothing
@@ -400,8 +370,8 @@ Changes one or more settings of a scenario: its recipe, its activation rule or t
    ``component`` : string
        The component of ``served``. Needed when the scenario has several, not allowed with ``{}``.
 
-Reef applies ``recipe`` first, then ``artifact_evaluation`` and ``activation``, ``serving_config``, ``samples_config``
-and ``served``. When a key fails, the keys before it stay changed.
+Reef applies ``artifact_evaluation`` and ``activation`` first, both or neither, then ``serving_config`` and ``served``.
+When a key fails, the keys before it stay changed.
 
 **Response:** 200 with ``scenario`` and each changed setting under its own key:
 
@@ -410,7 +380,7 @@ and ``served``. When a key fails, the keys before it stay changed.
    ``scenario`` : string
        The scenario name.
 
-   ``recipe``, ``artifact_evaluation``, ``activation``, ``serving_config``, ``samples_config`` : object or null
+   ``artifact_evaluation``, ``activation``, ``serving_config`` : object or null
        The stored value.
 
    ``effective_serving_config`` : object
@@ -438,45 +408,59 @@ and ``served``. When a key fails, the keys before it stay changed.
 .. container:: errors
 
    400
-       An empty body, an unknown key or an invalid value; ``training_mode``, which the recipe sets; a refused
-       ``recipe``, also one whose stages do not implement its training mode, or a training recipe with named calls and
-       ``training_mode: auto``; a component without a trainer; a field that the runtime refuses; ``served`` that the
+       An empty body, an unknown key or an invalid value; the rule ``evaluated`` without ``artifact_evaluation``; an
+       ``artifact_evaluation`` that the runtime cannot run; a field that the runtime refuses; ``served`` that the
        runtime cannot hold at once, or whose bytes are missing; or a service without control.
    404
        An unknown scenario, or an unknown artifact in ``served``.
    409
        ``served`` while a training commit waits. Try again after the commit.
 
-Mount or unmount a recipe
-~~~~~~~~~~~~~~~~~~~~~~~~~
-
-When ``recipe`` changes, the trainers load again and read the records that no job consumed. The training start stays.
-Running and reserved jobs go on. With null, the scenario keeps its records and trains nothing.
-
-The scenario runs the recipe's training mode, ``recipe.config.training-mode``. To change the mode, mount the recipe
-with the other mode. In ``manual``, no job starts from the samples that wait
-(`Mount a recipe on a scenario <../user-guide/recipes/recipe-file.rst#mount-a-recipe-on-a-scenario>`__).
-
 Activation rules
 ~~~~~~~~~~~~~~~~
 
+An activation rule decides whether the artifact of a `training request <http-api-training.rst#post-reef-train>`__
+becomes active. ``activation`` is ``{"module": <rule>, "config": {...}}``, with one of these rules:
+
 .. list-table::
    :header-rows: 1
-   :widths: 18 82
+   :widths: 14 40 46
 
    * - ``module``
      - A new artifact becomes active
+     - ``config``
    * - ``always``
-     - At once. With ``config.review_kinds``, a list, changes of these kinds stay inactive.
+     - At once. This is the default.
+     - ``review_kinds``: a list of parts of the harness, such as ``["skill"]``. A harness that changes one of them
+       stays inactive until a person selects it.
    * - ``never``
      - Never. A person selects it with ``served``.
+     - None
    * - ``evaluated``
-     - After its automatic evaluation reaches the mean score ``config.min_mean_score``. The optional
-       ``config.min_scored_share``, from 0 to 1, is the least share of its rollouts that have a score. This rule needs
-       ``artifact_evaluation``.
+     - When an evaluation of it ends with a high enough score.
+     - ``min_mean_score`` (required): the least mean score. ``min_scored_share``, from 0 to 1 (default 0): the least
+       share of the rollouts that have a score.
 
-A change applies to later artifacts and evaluations (`The activation section
-<../user-guide/recipes/recipe-file.rst#the-activation-section>`__).
+``evaluated`` needs ``artifact_evaluation``, which starts the evaluation of each new artifact. For weights, it works
+only on a runtime that serves any artifact on request, such as Tinker (`What an evaluation runs
+<http-api-evaluation.rst#what-an-evaluation-runs>`__). This request sets both:
+
+.. container:: example
+
+   .. code:: bash
+
+      curl -sS -X POST http://127.0.0.1:8900/reef/scenarios/hello-reef/update \
+        -H "Authorization: Bearer $REEF_TOKEN" -H "Content-Type: application/json" \
+        -d '{"activation": {"module": "evaluated", "config": {"min_mean_score": 0.8}},
+             "artifact_evaluation": {"harness": {"name": "terminus-2"}, "rollouts_per_task": 2}}'
+
+A change applies to later artifacts and evaluations.
+
+**In a recipe run.** The rule does not activate an artifact that a round trained or imported: the decision of the round
+does (`How a run runs <http-api-recipe-runs.rst#how-a-run-runs>`__). ``review_kinds`` of ``always`` still has an effect:
+a round cannot propose a harness that changes one of these parts, compared with the active harness (`Propose a candidate
+<http-api-recipe-runs.rst#propose-a-candidate>`__). Reef also evaluates an artifact that a round trained when
+``artifact_evaluation`` is set.
 
 Serving fields
 ~~~~~~~~~~~~~~
@@ -569,10 +553,8 @@ Keep a recipe source
 
    **Served by:** `control <services.rst#control>`__
 
-Uploads a recipe source: the ``tar.gz`` of a recipe directory, or of a Python package. A `recipe run
-<http-api-recipe-runs.rst#start-a-recipe-run>`__ names a recipe directory in ``source``, with ``recipe.yml`` at its top.
-A mounted recipe names a package in ``pipeline.source`` (`Classes from uploaded code
-<../user-guide/recipes/recipe-file.rst#classes-from-uploaded-code>`__).
+Uploads a recipe source: the ``tar.gz`` of a recipe directory, with ``recipe.yml`` at its top. A `recipe run
+<http-api-recipe-runs.rst#start-a-recipe-run>`__ names it in ``source``.
 
 **Request:** the bytes of the archive. Only the service token opens this route.
 

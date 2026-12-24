@@ -42,6 +42,8 @@ from reef.storage.data.local_tasks import task_directory_digest
 from reef.storage.data.queries import ItemFilter
 
 EXAMPLE = RECIPE.parent / "examples" / "terminalworld"
+#: The recipe file of the recipe classes, whose settings the config of the example holds too.
+RECIPE_FILE = Path(__file__).resolve().parent / "fixtures" / "recipe.yaml"
 #: A pool without reviews, whose jobs train two tasks, and windows of two sessions.
 SMALL = {"window_sessions": 2, "job_tasks": 2, "pool_capacity": 8, "review_interval": 0}
 
@@ -860,9 +862,9 @@ def test_the_digests_of_a_download_are_those_of_reef(tmp_path: Path) -> None:
 
 
 @pytest.mark.unit
-def test_the_config_of_the_example_holds_what_its_recipe_file_sets() -> None:
+def test_the_config_of_the_example_holds_what_the_recipe_file_sets() -> None:
     config = json.loads((EXAMPLE / "config.json").read_text())
-    file = yaml.safe_load((EXAMPLE / "recipe.yaml").read_text())["recipe"]
+    file = yaml.safe_load(RECIPE_FILE.read_text())["recipe"]
     samples, generator = file["samples"], file["samples"]["generator"]["config"]
     parameters = dict(file["config"]["job_parameters"])
     assert parameters.pop("objective") == "slime_dataset"

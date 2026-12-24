@@ -99,8 +99,8 @@ took 100 steps.
 
 ![Test avg@8 against optimizer steps](results/2026-09-28-chemistry-qwen3-8b/learning_curve.png)
 
-One run of 100 steps with seed 42. This run used an earlier form of the recipe, a recipe file, with the same
-settings. The recipe directory did not run this example yet. The actor and the serving engines ran on
+One recorded run of 100 steps with seed 42. The recipe directory has the same settings, but did not make this run. The
+actor and the serving engines ran on
 separate GPUs.
 
 Test accuracy goes from 41.2% to 66.2% in 15 steps and to 74.4% at step 75.

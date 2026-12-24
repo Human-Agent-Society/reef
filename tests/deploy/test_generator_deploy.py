@@ -131,13 +131,13 @@ def test_the_generator_carries_the_designer_model_when_the_section_names_one(
     assert built.designer_model is None
 
 
-def test_the_spade_example_selects_the_generated_task_recipe_and_the_spade_generator(
+def test_the_spade_fixture_selects_the_generated_task_recipe_and_the_spade_generator(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("REEF_TOKEN", "t")
     monkeypatch.setenv("TINKER_API_KEY", "tinker-test")
     monkeypatch.setenv("REEF_SPADE_STATE_DIR", str(tmp_path))
-    example = Path(__file__).parents[2] / "recipes/beta/spade/examples/tinker/serve.yaml"
+    example = Path(__file__).parents[1] / "recipes/spade/fixtures/serve.yaml"
     resolved, _ = resolve_deployment_config(yaml.safe_load(example.read_text()), None, example)
     assert [service["name"] for service in resolved["processes"]] == ["generator", "reef"]
     # The scenario that trains mounts the recipe file beside the deployment file.
