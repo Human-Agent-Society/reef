@@ -41,7 +41,9 @@ DRIVER_FILE = "driver.json"
 ROLE_CONFIG_FILE = "role-config.json"
 #: The metrics of a job that its driver finished, in the job's directory.
 DRIVER_RESULT_FILE = "driver-result.json"
-#: The ``error_type`` of a ``DRIVER_RESULT_FILE`` whose driver refused the job (``TooManyRolloutsFailedError``).
+#: The error and metrics of a job whose driver failed, in the job's directory.
+DRIVER_ERROR_FILE = "driver-error.json"
+#: The ``error_type`` of a ``DRIVER_ERROR_FILE`` whose driver refused the job (``TooManyRolloutsFailedError``).
 TOO_MANY_ROLLOUTS_FAILED = "too_many_rollouts_failed"
 #: The output of a job's drivers, in the job's directory.
 DRIVER_LOG = "driver.log"

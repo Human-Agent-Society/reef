@@ -289,7 +289,10 @@ def training_rollout_failure_cause(rollout: TaskRollout) -> str:
         return "provider_unavailable"
     if statuses and statuses[-1] == 200 and not rollout.model_calls_answered[-1]:
         return "provider_unavailable"
-    exception_type = trial_exception_type(rollout.trial_uri)
+    try:
+        exception_type = trial_exception_type(rollout.trial_uri)
+    except (OSError, ValueError, KeyError):
+        exception_type = None
     if exception_type in SANDBOX_CAPACITY_ERRORS:
         return "sandbox_capacity"
     if exception_type in SANDBOX_REQUEST_ERRORS:

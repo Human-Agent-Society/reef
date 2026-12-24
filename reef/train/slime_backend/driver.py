@@ -13,7 +13,8 @@ of the job's objective and trains the job with ``SlimeJobRunner``
 
 The component can send another job ID as a JSON string on one line of standard input. The driver switches to
 that job's directory and log and trains on the same workers. On EOF or SIGTERM it releases its workers and
-placement or detaches from the serving session. A failed job exits with a non-zero status and logs the error.
+placement or detaches from the serving session. A failed job exits with a non-zero status, writes its failure
+details to ``driver-error.json`` when available, and logs the error.
 
 ``--dispose SAVE_ROOT RAY_ADDRESS NAMESPACE`` disposes the session that the
 save root records: the component runs it when it closes.
@@ -35,7 +36,13 @@ from reef.storage.durable_files import read_json, write_json
 from reef.train.component import JobFailedWithMetricsError
 from reef.train.local_jobs import JOB_FILE, submitted_job
 from reef.train.slime_backend.arguments import NO_ROLLOUT_ENGINES
-from reef.train.slime_backend.jobs import DRIVER_FILE, DRIVER_LOG, DRIVER_RESULT_FILE, TOO_MANY_ROLLOUTS_FAILED
+from reef.train.slime_backend.jobs import (
+    DRIVER_ERROR_FILE,
+    DRIVER_FILE,
+    DRIVER_LOG,
+    DRIVER_RESULT_FILE,
+    TOO_MANY_ROLLOUTS_FAILED,
+)
 from reef.train.slime_backend.rollout_group import SERVING_FILE
 from reef.train.slime_backend.runner import dispose_component_serving, start_slime_runner
 from reef.train.slime_backend.settings import settings_from_json
@@ -89,9 +96,9 @@ def main(argv: Sequence[str] | None = None) -> None:
                 error_payload = {"error": str(exc), "metrics": dict(exc.metrics)}
                 if isinstance(exc, TooManyRolloutsFailedError):
                     error_payload["error_type"] = TOO_MANY_ROLLOUTS_FAILED
-                # The result tells the component that the job failed, so the job's log is complete before it.
+                # The error file tells the component why the job failed, so the job's log is complete before it.
                 sys.stdout.flush()
-                write_json(directory / DRIVER_RESULT_FILE, error_payload)
+                write_json(directory / DRIVER_ERROR_FILE, error_payload)
                 raise
             metrics = {**run_metrics, "driver_uptime_s": time.monotonic() - started_at}
             # The result tells the component that the job ended, so the job's log is complete before it.
@@ -111,7 +118,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             # The component reports a recorded error in place of the end of the log, so the error names the failure.
             if error_payload is not None:
                 error_payload["error"] = f"{error_payload['error']}; then closing the Slime runner failed: {cleanup}"
-                write_json(directory / DRIVER_RESULT_FILE, error_payload)
+                write_json(directory / DRIVER_ERROR_FILE, error_payload)
             raise
 
 

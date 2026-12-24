@@ -27,6 +27,7 @@ from reef.storage.durable_files import read_json
 from reef.train.component import JobFailedWithMetricsError
 from reef.train.slime_backend import rollout_group as rollout_group_module
 from reef.train.slime_backend.dataset import DATASET_FILE
+from reef.train.slime_backend.jobs import DRIVER_ERROR_FILE
 from reef.train.slime_backend.objectives.base import SlimeAlgorithm
 from reef.train.slime_backend.objectives.importance_sampling import ImportanceSamplingAlgorithm
 from reef.train.slime_backend.reef_adapters.training_job.storage import RetentionSettings
@@ -343,6 +344,26 @@ def test_a_later_rollout_with_no_group_to_train_reports_the_steps_trained_before
         stack.component.run(job, directory)
     assert [checkpoint.step for checkpoint in stack.component.saved(directory)] == [1]
     assert caught.value.metrics == {"trained_steps": 1}
+
+
+@pytest.mark.unit
+def test_an_ordinary_loop_failure_after_a_step_records_trained_steps(tmp_path, task_stack, monkeypatch) -> None:
+    stack, _, group = task_stack
+    original_generate = group.generate
+
+    def fail_on_second(rollout_id: int) -> str:
+        if rollout_id == 1:
+            raise RuntimeError("generate exploded")
+        return original_generate(rollout_id)
+
+    monkeypatch.setattr(group, "generate", fail_on_second)
+    job = task_job(stack, tmp_path, count=4, save_interval=1)
+    directory = stack.component.job_directory(job.job_id)
+    directory.mkdir(parents=True)
+    with pytest.raises(RuntimeError, match="generate exploded"):
+        stack.component.run(job, directory)
+    assert [checkpoint.step for checkpoint in stack.component.saved(directory)] == [1]
+    assert read_json(directory / DRIVER_ERROR_FILE) == {"metrics": {"trained_steps": 1}}
 
 
 @pytest.mark.unit

@@ -27,6 +27,7 @@ from reef.core.evaluation.scores import OTHER_FAILURE_CAUSE
 from reef.execution.sandbox.process import SandboxCapacityError
 from reef.harness.harbor.rollouts import RolloutRow, TaskLab
 from reef.harness.harbor.terminus import ContextEndedTerminus2
+from reef.protocol.samples.generator import TaskRollout
 from reef.storage.durable_files import write_json
 from reef.train.slime_backend import rollouts as slime_rollouts
 from reef.train.slime_backend.dataset import DATASET_FILE
@@ -52,8 +53,9 @@ from reef.train.slime_backend.rollouts import (
     check_task_job_options,
     generate_task_rollout,
     rollout_context_tokens,
+    training_rollout_failure_cause,
 )
-from reef.train.task_rollouts import HarborSettings, TooManyRolloutsFailedError
+from reef.train.task_rollouts import NO_VERIFIER_REWARD_ERROR, HarborSettings, TooManyRolloutsFailedError
 
 DISTRIBUTION = {"temperature": 1.0, "top_p": 1.0, "top_k": -1}
 
@@ -946,6 +948,42 @@ def test_session_records_failure_cause_for_verifier_and_sandbox_failures(tmp_pat
         (Path(scored_unreadable_source.job_directory) / TASK_ROLLOUTS_FILE).read_text().splitlines()[0]
     )
     assert "cause" not in scored_line
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("failure", ["malformed_json", "missing_key", "os_error"])
+def test_training_rollout_failure_cause_ignores_unreadable_or_malformed_result_json(
+    tmp_path: Path, monkeypatch, failure: str
+) -> None:
+    trial = tmp_path / "trial"
+    trial.mkdir()
+    if failure == "malformed_json":
+        (trial / "result.json").write_text("{not json", encoding="utf-8")
+    elif failure == "missing_key":
+        (trial / "result.json").write_text("{}", encoding="utf-8")
+    else:
+
+        def raise_os_error(trial_uri: str | None) -> str | None:
+            raise PermissionError(f"{trial_uri} unreadable")
+
+        monkeypatch.setattr(slime_rollouts, "trial_exception_type", raise_os_error)
+
+    def rollout(error: str) -> TaskRollout:
+        return TaskRollout(
+            task_path=tmp_path / "task",
+            name="add",
+            rollout_id="r0",
+            reward=None,
+            rewards={},
+            error=error,
+            receipts=(),
+            failed_calls=0,
+            report_agent_record_ids=(),
+            trial_uri=trial.as_uri(),
+        )
+
+    assert training_rollout_failure_cause(rollout(NO_VERIFIER_REWARD_ERROR)) == "verifier_failed"
+    assert training_rollout_failure_cause(rollout("trial crashed")) == OTHER_FAILURE_CAUSE
 
 
 @pytest.mark.unit

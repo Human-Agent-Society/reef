@@ -58,7 +58,7 @@ from reef.train.slime_backend.checkpoints import (
     published_start,
     write_published_start,
 )
-from reef.train.slime_backend.jobs import ROLLOUT_FILE, continued_rollout_id
+from reef.train.slime_backend.jobs import DRIVER_ERROR_FILE, ROLLOUT_FILE, continued_rollout_id
 from reef.train.slime_backend.objectives.base import SlimeAlgorithm, TrainResult
 from reef.train.slime_backend.objectives.distill import algorithm as distill_algorithm
 from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
@@ -267,6 +267,33 @@ def test_a_save_interval_trains_each_run_of_steps_as_its_own_rollout_and_checkpo
     assert SlimeStart.read(starts / "rollout_0") == SlimeStart(0, None, {}, None)
     assert SlimeStart.read(starts / "rollout_1") == SlimeStart(1, "sft", {"steps": 1}, None)
     assert stack.component.loaded_rollout_id == 1
+
+
+@pytest.mark.unit
+def test_an_ordinary_trajectory_failure_after_a_step_records_trained_steps(tmp_path, stacks, monkeypatch) -> None:
+    stack = stacks(tmp_path)
+    original_train_and_save = stack.component.train_and_save
+
+    def fail_on_second(job, directory, rollout, payload):
+        if rollout.step == 2:
+            raise RuntimeError("workers crashed")
+        return original_train_and_save(job, directory, rollout, payload)
+
+    monkeypatch.setattr(stack.component, "train_and_save", fail_on_second)
+    job = TrainingJob(
+        "job-0",
+        "slime",
+        stack.component.base_start,
+        job_data_ref(batch_for(0)),
+        {**parameters("sft"), "save_interval": 1},
+        scenario="s",
+    )
+    directory = stack.component.job_directory(job.job_id)
+    directory.mkdir(parents=True)
+    with pytest.raises(RuntimeError, match="workers crashed"):
+        stack.component.run(job, directory)
+    assert [checkpoint.step for checkpoint in stack.component.saved(directory)] == [1]
+    assert read_json(directory / DRIVER_ERROR_FILE) == {"metrics": {"trained_steps": 1}}
 
 
 @pytest.mark.unit

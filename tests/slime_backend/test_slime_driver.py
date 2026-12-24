@@ -44,7 +44,7 @@ from reef.train.slime_backend.component import (
     SlimeTrainingComponent,
     scenario_save_root,
 )
-from reef.train.slime_backend.jobs import DRIVER_FILE, DRIVER_RESULT_FILE, TOO_MANY_ROLLOUTS_FAILED
+from reef.train.slime_backend.jobs import DRIVER_ERROR_FILE, DRIVER_FILE, DRIVER_RESULT_FILE, TOO_MANY_ROLLOUTS_FAILED
 from reef.train.slime_backend.rollout_group import SERVING_FILE
 from reef.train.slime_backend.settings import SlimeSettings, settings_to_json
 from reef.train.task_rollouts import TooManyRolloutsFailedError
@@ -539,7 +539,11 @@ def test_a_failed_job_still_closes_the_driver(tmp_path, monkeypatch):
     directory = job_directory(tmp_path, batch_for(0), False)
     with pytest.raises(RuntimeError, match="the workers died"):
         driver.main([str(directory)])
-    assert calls["closed"] and not (directory / DRIVER_RESULT_FILE).exists()
+    assert (
+        calls["closed"]
+        and not (directory / DRIVER_RESULT_FILE).exists()
+        and not (directory / DRIVER_ERROR_FILE).exists()
+    )
 
 
 @pytest.mark.unit
@@ -565,7 +569,8 @@ def test_a_metrics_failure_is_written_by_the_driver_and_restored_by_the_componen
     with pytest.raises(TooManyRolloutsFailedError, match="1 of 2"):
         driver.main([str(directory)])
     assert calls["closed"]
-    assert read_json(directory / DRIVER_RESULT_FILE) == {
+    assert not (directory / DRIVER_RESULT_FILE).exists()
+    assert read_json(directory / DRIVER_ERROR_FILE) == {
         "error": "too many rollouts failed: 1 of 2 (50%), over the limit of 25%",
         "error_type": "too_many_rollouts_failed",
         "metrics": metrics,
@@ -575,12 +580,12 @@ def test_a_metrics_failure_is_written_by_the_driver_and_restored_by_the_componen
     component.script = (
         "import json, sys\n"
         "from pathlib import Path\n"
-        f"payload = {read_json(directory / DRIVER_RESULT_FILE)!r}\n"
-        "(Path(sys.argv[1]) / 'driver-result.json').write_text(json.dumps(payload))\n"
+        f"payload = {read_json(directory / DRIVER_ERROR_FILE)!r}\n"
+        f"(Path(sys.argv[1]) / {DRIVER_ERROR_FILE!r}).write_text(json.dumps(payload))\n"
         "raise SystemExit(1)\n"
     )
-    # The component reads the result of this driver, not one that an earlier driver left.
-    (directory / DRIVER_RESULT_FILE).unlink()
+    # The component reads the error file of this driver, not one that an earlier driver left.
+    (directory / DRIVER_ERROR_FILE).unlink()
     component.start_jobs()
     try:
         component.submit(sft_job(component))
@@ -591,6 +596,54 @@ def test_a_metrics_failure_is_written_by_the_driver_and_restored_by_the_componen
         )
         assert status.metrics == metrics
         assert (component.job_directory("job-0") / DRIVER_LOG).exists()
+        assert not (component.job_directory("job-0") / DRIVER_RESULT_FILE).exists()
+    finally:
+        component.close()
+
+
+@pytest.mark.unit
+def test_ordinary_driver_failure_preserves_metrics_and_driver_log_tail(tmp_path, parsed, monkeypatch) -> None:
+    calls: dict[str, Any] = {}
+
+    class CrashingAfterStepRunner(Runner):
+        def run(self, job, directory):
+            write_json(directory / DRIVER_ERROR_FILE, {"metrics": {"trained_steps": 1}})
+            raise RuntimeError("boom after step 1")
+
+        def close(self) -> None:
+            calls["closed"] = True
+            raise RuntimeError("cleanup failed")
+
+    monkeypatch.setattr(
+        driver,
+        "start_slime_runner",
+        lambda settings, job, directory, *, serving: CrashingAfterStepRunner(settings, calls),
+    )
+    directory = job_directory(tmp_path, batch_for(0), False)
+    with pytest.raises(RuntimeError, match="cleanup failed"):
+        driver.main([str(directory)])
+    assert calls["closed"]
+    assert not (directory / DRIVER_RESULT_FILE).exists()
+    assert read_json(directory / DRIVER_ERROR_FILE) == {"metrics": {"trained_steps": 1}}
+
+    component = Component(SETTINGS)
+    component.script = (
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        f"(Path(sys.argv[1]) / {DRIVER_ERROR_FILE!r}).write_text(json.dumps({{'metrics': {{'trained_steps': 1}}}}))\n"
+        "print('boom after step 1')\n"
+        "raise SystemExit(2)\n"
+    )
+    (directory / DRIVER_ERROR_FILE).unlink()
+    component.start_jobs()
+    try:
+        component.submit(sft_job(component))
+        status = finished(component, "job-0")
+        assert status.state == "failed"
+        assert status.error.startswith("JobFailedWithMetricsError: the Slime driver exited with 2")
+        assert "boom after step 1" in status.error
+        assert status.metrics == {"trained_steps": 1}
+        assert not (component.job_directory("job-0") / DRIVER_RESULT_FILE).exists()
     finally:
         component.close()
 
@@ -614,7 +667,8 @@ def test_a_close_that_fails_after_a_recorded_error_joins_that_error(tmp_path, mo
     with pytest.raises(RuntimeError, match="the GPUs stayed held"):
         driver.main([str(directory)])
     # The component reports the recorded error, so the cleanup failure is part of it.
-    assert read_json(directory / DRIVER_RESULT_FILE) == {
+    assert not (directory / DRIVER_RESULT_FILE).exists()
+    assert read_json(directory / DRIVER_ERROR_FILE) == {
         "error": "too many rollouts failed; then closing the Slime runner failed: the GPUs stayed held",
         "error_type": "too_many_rollouts_failed",
         "metrics": metrics,
@@ -634,7 +688,7 @@ def test_a_restart_keeps_the_refusal_that_the_driver_wrote_and_runs_no_driver(tm
     monkeypatch.setattr(slime_component, "model_directory", unavailable)
     # The driver refused the job, and the component stopped before it recorded the job's result.
     write_json(
-        component.job_directory("job-0") / DRIVER_RESULT_FILE,
+        component.job_directory("job-0") / DRIVER_ERROR_FILE,
         {
             "error": "too many rollouts failed: 3 of 4 (75%), over the limit of 50%",
             "error_type": TOO_MANY_ROLLOUTS_FAILED,
@@ -695,8 +749,8 @@ def test_a_warm_driver_error_result_waits_for_exit_without_parking(tmp_path, par
 
     def read_and_signal(path: Path) -> dict[str, Any] | None:
         value = real_read_json(path)
-        if path.name == DRIVER_RESULT_FILE and value is not None and "error" in value:
-            (path.parent / "polled-error").touch()
+        if path.name == DRIVER_RESULT_FILE and (path.parent / DRIVER_ERROR_FILE).exists():
+            (path.parent / "polled-after-error").touch()
         return value
 
     monkeypatch.setattr(slime_component, "read_json", read_and_signal)
@@ -722,13 +776,13 @@ def test_a_warm_driver_error_result_waits_for_exit_without_parking(tmp_path, par
         "line = sys.stdin.readline()\n"
         "directory = directory.with_name(json.loads(line))\n"
         f"payload = {{'error': 'too many rollouts failed', 'error_type': {TOO_MANY_ROLLOUTS_FAILED!r}, 'metrics': {metrics!r}}}\n"
-        'write_json(directory / "driver-result.json", payload)\n'
+        f"write_json(directory / {DRIVER_ERROR_FILE!r}, payload)\n"
         "for _ in range(100):\n"
-        '    if (directory / "polled-error").exists():\n'
+        '    if (directory / "polled-after-error").exists():\n'
         "        break\n"
         "    time.sleep(0.05)\n"
         'payload["error"] += "; then closing the Slime runner failed: cleanup boom"\n'
-        'write_json(directory / "driver-result.json", payload)\n'
+        f"write_json(directory / {DRIVER_ERROR_FILE!r}, payload)\n"
         "raise SystemExit(1)\n"
     )
     component.start_jobs()
@@ -746,7 +800,8 @@ def test_a_warm_driver_error_result_waits_for_exit_without_parking(tmp_path, par
             "TooManyRolloutsFailedError: too many rollouts failed; then closing the Slime runner failed: cleanup boom"
         )
         assert status1.metrics == metrics
-        assert (component.job_directory("job-1") / "polled-error").exists()
+        assert (component.job_directory("job-1") / "polled-after-error").exists()
+        assert not (component.job_directory("job-1") / DRIVER_RESULT_FILE).exists()
         assert component.idle_driver is None
         with pytest.raises(ProcessLookupError):
             os.kill(pid0, 0)
