@@ -47,7 +47,6 @@ def checkpoint() -> dict[str, JsonValue]:
             "path": "/worker/checkpoint-1",
             "content": "checkpoint-content-1",
             "metrics": {"loss": 0.5},
-            "changed_parts": ["weights"],
         }
     ).to_json()
 

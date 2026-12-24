@@ -37,7 +37,7 @@ from reef.artifact.files import ArtifactFiles
 from reef.core.config import ConfiguredFactory
 from reef.core.errors import InternalError, RuntimeConfigError
 from reef.core.snapshot import RootSource
-from reef.core.training_jobs import JobStatus, SavedCheckpoint
+from reef.core.training_jobs import JobStatus
 from reef.core.weight_layout import ADAPTER_DIR, ArtifactFormat
 from reef.protocol.base import JsonValue, ReefError
 from reef.protocol.samples import SampleKind
@@ -231,7 +231,7 @@ class TrainingBackendFacts(ABC):
     read no file of a start but those that ``start_files`` names, so control fetches only those. No member writes
     a file, calls the backend's service or needs a running component. What needs one stays on
     ``TrainingComponent`` and runs in the training service: the start of a job (``root_start``, ``import_start``),
-    ``check_remote_artifact``, ``check_task_jobs``, ``check_job``, ``changed_parts`` and the jobs themselves.
+    ``check_remote_artifact``, ``check_task_jobs``, ``check_job`` and the jobs themselves.
 
     Purpose: control builds no training component. The scenario factory writes the root snapshot of a new scenario
     from ``default_start`` and checks an item root with ``check_root_start`` (``reef.control.scenario.live_objects``).
@@ -532,11 +532,6 @@ class TrainingComponent(ABC):
         facts return None for every artifact is never asked, so the default raises ``InternalError``.
         """
         raise InternalError(f"the {self.facts.name} training component checks no artifact on a service")
-
-    def changed_parts(self, start: str, checkpoint: SavedCheckpoint) -> frozenset[str]:
-        """The parts of the scenario component that ``checkpoint`` changed from ``start``, which the scenario's
-        activation rule reads (``TrainingCommit.changed_kinds``). The default is none."""
-        return frozenset()
 
     @abstractmethod
     def import_start(self, artifact_dir: Path) -> str:

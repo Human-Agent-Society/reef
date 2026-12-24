@@ -280,7 +280,7 @@ def scripted_model() -> Iterator[ScriptedModel]:
 
 @pytest.fixture
 def start(tmp_path: Path, model: ScriptedModel) -> Iterator[Any]:
-    """Starts the recipe directory on a scenario: ``start(config, seed=..., review_kinds=...)``. With the seed None,
+    """Starts the recipe directory on a scenario: ``start(config, seed=...)``. With the seed None,
     the harness of the scenario starts empty."""
     opened: list[Rounds] = []
 
@@ -288,16 +288,14 @@ def start(tmp_path: Path, model: ScriptedModel) -> Iterator[Any]:
         config: Mapping[str, Any] | None = None,
         *,
         seed: HarnessTree | None = SEED,
-        review_kinds: tuple[str, ...] = (),
         extra: Mapping[str, str] | None = None,
     ) -> Rounds:
-        activation = {"module": "always", "config": {"review_kinds": list(review_kinds)}} if review_kinds else None
         _, live = harness_jobs(tmp_path, IdleMethod())
         runtime = InferenceProxyRuntime(model_path="served-model", base_url=model.url, api_key="provider-key")
         # No trainer of the scenario runs: only the rounds change the harness.
         dispatcher = harness_dispatcher(tmp_path, replace(live, runtime=runtime), hold_local_cycles=True)
         dispatcher.lifecycle.round_loop.stop()
-        create_harness_scenario(dispatcher, "s", seed or HarnessTree({}), activation=activation)
+        create_harness_scenario(dispatcher, "s", seed or HarnessTree({}))
         wait_for_serving(dispatcher, "s")
         data = pack_recipe_directory(RECIPE)
         sources = DirectorySources(tmp_path / "sources")
@@ -722,17 +720,6 @@ def test_a_record_whose_id_the_state_cannot_hold_is_left_out(start: Any) -> None
     finished = rounds.step(judged("success"), extracted("Two"))
     assert "its ID is too long" in finished.stdout
     assert [item["slug"] for item in rounds.bank()] == ["two"]
-
-
-@pytest.mark.integration
-def test_a_refused_harness_leaves_the_bank_with_the_harness_that_serves(start: Any) -> None:
-    rounds = start(review_kinds=("skill",))
-    rounds.accept(recorded_call("i1", "one"))
-    notes = rounds.notes(judged("success"), extracted("One"))
-    assert "waits for a person's review" in notes["refused"]
-    assert rounds.files() == dict(SEED.files) and rounds.banks() == []
-    # The run is spent, as one of a job whose harness Reef refuses.
-    assert not rounds.is_due()
 
 
 @pytest.mark.integration

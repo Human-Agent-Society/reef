@@ -99,7 +99,7 @@ EVENTS = [
     JobEnded(
         "job-3", JobOutcome("job-3", "slime", "finished"), request_id="recipe:0::step:1", recipe_call_id="step:1"
     ),
-    ArtifactMade("artifact-2", MadeArtifact("harness", frozenset({"skill"}))),
+    ArtifactMade("artifact-2", MadeArtifact("harness")),
     ArtifactEvaluated("artifact-2", EVALUATION),
     ArtifactEvaluated("artifact-3", EVALUATION, 0.5),
     ArtifactMade("artifact-4", MadeArtifact("weights"), "request-1"),

@@ -17,7 +17,7 @@ from reef.core.errors import ScenarioNotFoundError
 from reef.core.recipe_rounds.report_schema import request_body_schema
 from reef.core.serving_config import ServingConfig
 from reef.core.values import deep_merge
-from reef.evaluation.activation import activation_setting, scenario_activation_reference
+from reef.evaluation.activation import activation_setting, check_rule_can_activate, scenario_activation_reference
 from reef.protocol.samples import SAMPLE_KINDS
 from reef.storage.data.sync import ScenarioUses
 
@@ -149,48 +149,43 @@ class DispatcherSettings(ItemSync, ScenarioUses, EvaluationSource):
                 self.work.consume_new_records(current, "data")
 
     def set_evaluation_and_activation(
-        self,
-        scenario: str,
-        *,
-        artifact_evaluation: Mapping[str, object] | None,
-        activation: object,
-        from_recipe: bool = False,
-    ) -> Mapping[str, object] | None:
+        self, scenario: str, changes: Mapping[str, Any]
+    ) -> tuple[Mapping[str, object] | None, Mapping[str, object] | None]:
         """Store how Reef evaluates and activates each new artifact of an existing scenario, together.
 
-        ``artifact_evaluation`` is the checked ``ArtifactEvaluationSettings`` as JSON, or None to evaluate none.
-        ``activation`` is the scenario's own rule, a built-in rule in the mapping form, or None to follow the
-        deployment's rule. ``from_recipe`` is ``ScenarioSettings.activation_from_recipe``: true only when a caller
-        repeats a stored rule that has it. Return the rule as stored. Raise ``PluginConfigError`` for an ``activation`` that names
-        no built-in rule, and for a changed ``activation`` that ``ScenarioRegistry.check_new_rule`` refuses, such as a
-        ``review_kinds`` name that is no part of the harness. Raise ``ValueError`` when the rule that would apply is
-        ``evaluated`` and ``artifact_evaluation`` is None, because then no new artifact activates. A refused pair stores nothing.
+        ``changes`` holds one or both of these keys. The key that it leaves out keeps its stored value, also a stored
+        ``activation`` that Reef refuses now.
+
+        - ``artifact_evaluation``: the checked ``ArtifactEvaluationSettings`` as JSON, or None to evaluate none.
+        - ``activation``: the scenario's own rule, a built-in rule in the mapping form, or None to follow the
+          deployment's rule.
+
+        Return the stored ``artifact_evaluation`` and ``activation``. Raise ``PluginConfigError`` for an ``activation``
+        that names no built-in rule, and for a changed ``activation`` that ``check_rule_can_activate`` refuses, such as
+        None over such a rule of the recipe. Raise ``ValueError`` when the rule that would apply is ``evaluated`` and
+        ``artifact_evaluation`` is None, because then no new artifact activates. A refused pair stores nothing.
         The loaded instance applies the rule to the artifacts that training makes from now on.
         """
-        stored_activation = checked_activation(activation)
+        checked = dict(changes)
+        if "activation" in checked:
+            checked.update(activation=checked_activation(checked["activation"]), activation_from_recipe=False)
         registry = self.work.access.registry
         with registry.lock_for(scenario):
             current = registry.require(scenario)
             stored = registry.storage.read_settings(scenario)
-            settings = replace(
-                stored,
-                artifact_evaluation=artifact_evaluation,
-                activation=stored_activation,
-                activation_from_recipe=from_recipe,
-            )
+            settings = replace(stored, **checked)
             rule = self.changed_rule(scenario, stored, settings)
             registry.storage.write_settings(scenario, settings)
             current.set_activation_rule(rule)
-        return stored_activation
+        return settings.artifact_evaluation, settings.activation
 
     def changed_rule(self, scenario: str, stored: ScenarioSettings, settings: ScenarioSettings) -> ActivationRule:
         """The activation rule that applies to ``scenario`` with ``settings``, which a client gave in place of
-        ``stored``, checked. Raise ``PluginConfigError`` for a changed ``activation`` that
-        ``ScenarioRegistry.check_new_rule`` refuses, and ``ValueError`` for a rule that reads scores without
-        ``artifact_evaluation``."""
+        ``stored``, checked. Raise ``PluginConfigError`` for a changed ``activation`` that ``check_rule_can_activate``
+        refuses, and ``ValueError`` for a rule that reads scores without ``artifact_evaluation``."""
         rule = self.work.access.registry.activation_rule(scenario, settings)
         if settings.activation != stored.activation:
-            self.work.access.registry.check_new_rule(scenario, settings, rule)
+            check_rule_can_activate(rule)
         if settings.artifact_evaluation is None and rule.reads_scores():
             raise ValueError(
                 "the evaluated activation activates an artifact only after its evaluation: "
@@ -278,12 +273,7 @@ class DispatcherSettings(ItemSync, ScenarioUses, EvaluationSource):
             if stored.recipe is None:
                 registry.replace_recipe(scenario, stored, stored)
                 if changes:
-                    self.set_evaluation_and_activation(
-                        scenario,
-                        artifact_evaluation=changes.get("artifact_evaluation", stored.artifact_evaluation),
-                        activation=changes.get("activation", stored.activation),
-                        from_recipe=stored.activation_from_recipe and "activation" not in changes,
-                    )
+                    self.set_evaluation_and_activation(scenario, changes)
             else:
                 settings = replace(
                     stored,
@@ -319,7 +309,8 @@ class DispatcherSettings(ItemSync, ScenarioUses, EvaluationSource):
         ``training_mode`` is the mode of the recipe that the scenario runs (``Scenario.training_mode``), the mode
         that ``/reef/status`` gives. ``artifact_evaluation`` and
         ``activation`` are the stored settings, or None. ``effective_activation`` is the rule that applies: the
-        scenario's ``activation``, else the deployment's. ``serving_config`` is the stored serving config, and
+        scenario's ``activation``, or ``never`` when Reef refuses the stored one, else the deployment's.
+        ``serving_config`` is the stored serving config, and
         ``effective_serving_config`` the serving fields of each component with the values that the scenario serves
         with (``Scenario.effective_serving_config``): those of the stored config, which control may have changed
         after this process loaded the scenario, or the deployment's when the runtime refuses the stored config, as

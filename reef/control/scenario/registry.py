@@ -34,7 +34,7 @@ from reef.core.activation import ActivationRule
 from reef.core.errors import ScenarioCapacityFullError, ScenarioNotFoundError, TrainingJobRunningError
 from reef.core.plugins import PluginConfigError
 from reef.core.work.data import check_owner
-from reef.evaluation.activation import built_in_setting, check_review_kinds, check_rule_can_activate
+from reef.evaluation.activation import built_in_setting, check_rule_can_activate, scenario_activation_reference
 from reef.protocol.base import ReefError
 from reef.protocol.samples import SAMPLE_KINDS
 from reef.storage.scenario.store import ScenarioSettings, checked_recipe, recipe_sha256
@@ -723,15 +723,6 @@ class ScenarioRegistry:
         mounts, else the default rule (``ScenarioFactory.activation_rule``)."""
         return self.factory.activation_rule(self.factory.scenario_recipe(scenario, settings), settings)
 
-    def check_new_rule(self, scenario: str, settings: ScenarioSettings, rule: ActivationRule) -> None:
-        """Raise ``PluginConfigError`` when a client must not give ``scenario`` the rule ``rule``, the rule of
-        ``settings``: one that ``check_rule_can_activate`` refuses, or one that ``check_review_kinds`` refuses for the
-        harness that the scenario trains (``ScenarioFactory.trained_harness``)."""
-        check_rule_can_activate(rule)
-        descriptor = self.factory.trained_harness(self.factory.scenario_recipe(scenario, settings), settings)
-        if descriptor is not None:
-            check_review_kinds(rule, descriptor)
-
     def activation_without_recipe(self, scenario: str, settings: ScenarioSettings) -> Mapping[str, object]:
         """The ``ScenarioSettings.activation`` with which ``scenario`` keeps the rule of ``settings`` once it mounts no
         recipe: its own rule, else the rule of the recipe that it mounts (``built_in_setting``). Raise ``ValueError``,
@@ -747,7 +738,9 @@ class ScenarioRegistry:
             ) from exc
 
     def effective_activation(self, scenario: str, settings: ScenarioSettings) -> Mapping[str, object]:
-        """The JSON form of the rule that applies to ``scenario`` with ``settings`` (``activation_rule``)."""
+        """The JSON form of the rule that applies to ``scenario`` with ``settings``: its own ``activation``, else the
+        ``activation`` section of the recipe that it mounts, else the default (``ScenarioFactory.effective_activation``).
+        """
         return self.factory.effective_activation(self.factory.scenario_recipe(scenario, settings), settings)
 
     def apply_stored_settings_in_place(self, instance: Scenario, settings: ScenarioSettings) -> None:
@@ -764,12 +757,10 @@ class ScenarioRegistry:
                 exc,
             )
         try:
-            self.check_new_rule(instance.name, settings, rule)
+            check_rule_can_activate(rule)
         except PluginConfigError as exc:
             logger.warning(
-                "Scenario %r keeps serving, but its activation rule is refused as a new setting: %s",
-                instance.name,
-                exc,
+                "Scenario %r keeps serving, but its activation rule is refused at a new mount: %s", instance.name, exc
             )
             return
         if settings.artifact_evaluation is None and rule.reads_scores():
@@ -788,12 +779,25 @@ class ScenarioRegistry:
         warning: it activates no new artifact. So does a scenario whose rule a new mount
         refuses (``check_rule_can_activate``): the scenario keeps serving. A serving config
         that the runtime now refuses loads with a warning: the scenario serves with the
-        deployment's values, and the stored config stays for a person to change.
+        deployment's values, and the stored config stays for a person to change. A stored ``activation`` that Reef
+        now refuses loads with an error in the log: the rule is ``never`` (``ScenarioFactory.own_activation``) until a
+        person sets another one, and the stored value stays.
         Any other failure closes the instance.
         """
         try:
             settings = self.storage.read_settings(instance.name)
             self.apply_stored_settings_in_place(instance, settings)
+            if settings.activation is not None:
+                try:
+                    scenario_activation_reference(settings.activation)
+                except PluginConfigError as exc:
+                    logger.error(
+                        "scenario %r activates no new artifact: Reef refuses its stored activation (%s). Set another "
+                        "one with POST /reef/scenarios/%s/update",
+                        instance.name,
+                        exc,
+                        instance.name,
+                    )
         except BaseException:
             instance.close()
             raise

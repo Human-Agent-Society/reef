@@ -108,7 +108,7 @@ class TrainingCommits:
             activated = self.activates(
                 ArtifactMade(
                     f"{self.commits.name}:commit:{next_commit_number}",
-                    MadeArtifact(component, result.changed_kinds),
+                    MadeArtifact(component),
                     None if job is None else job.request_id,
                 )
             )

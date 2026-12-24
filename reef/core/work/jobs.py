@@ -27,7 +27,6 @@ from reef.core.messages import (
     read_optional_text,
     read_string,
     read_text,
-    read_texts,
 )
 from reef.core.training_jobs import SavedCheckpoint
 from reef.core.training_request import SourceCounts, source_fields
@@ -262,8 +261,6 @@ class StoredCheckpoint(Message):
     - ``content`` (string): the non-empty name of the stored content that holds the checkpoint's files in the artifact
       store of the job's scenario.
     - ``metrics`` (object): the training metrics that the component reported for the checkpoint.
-    - ``changed_parts`` (list of string): the parts of the artifact that the checkpoint changed
-      (``TrainingComponent.changed_parts``), sorted, each non-empty.
 
     Purpose: the training service's ``TrainingJobWorker`` appends one for each checkpoint that it stored;
     ``JobQueueComponent.status`` in control reads the job's checkpoints of them, and the job listing (``job_json``)
@@ -282,21 +279,19 @@ class StoredCheckpoint(Message):
             "path": self.checkpoint.path,
             "content": self.checkpoint.content,
             "metrics": dict(self.checkpoint.metrics),
-            "changed_parts": list[JsonValue](sorted(self.checkpoint.changed_parts)),
         }
 
     @classmethod
     def from_json(cls, value: Mapping[str, JsonValue]) -> Self:
         try:
             step = read_int(value, "step")
-            parts = read_texts(value, "changed_parts")
             path = read_text(value, "path")
             metrics = read_object(value, "metrics")
             content = read_text(value, "content")
         except MessageError as exc:
             # Keep the prefix of the error that a job of another release fails with (``JobQueueComponent.status``).
             raise MessageError(f"a checkpoint's {exc}") from exc
-        return cls(SavedCheckpoint(step, path, None, metrics, frozenset(parts), content))
+        return cls(SavedCheckpoint(step, path, None, metrics, content))
 
 
 @dataclass(frozen=True)

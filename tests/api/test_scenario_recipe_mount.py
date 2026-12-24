@@ -32,8 +32,6 @@ from reef.core.http.auth import evaluation_token_for
 from reef.core.values import deep_merge
 from reef.deploy.orchestrator import resolve_deployment_config
 from reef.deploy.server import startup as assembly
-from reef.evaluation.activation import AlwaysActivate
-from reef.harness.adapters import get_adapter
 from reef.train.jobs.sft import SFTJobData
 from reef.train.tinker_backend.objectives import TinkerAlgorithm
 
@@ -315,60 +313,6 @@ def test_a_harness_deployment_mounts_a_harness_recipe_of_its_own(
             assert refused.status == 400, await refused.text()
 
     asyncio.run(run())
-
-
-@pytest.mark.unit
-def test_the_reviewed_parts_join_the_rule_of_each_scenario_that_trains_the_harness(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """In a deployment that trains weights and a harness, a scenario without a recipe trains both on request."""
-    settings = replace(
-        harness_deployment(tmp_path, monkeypatch, weights=True),
-        harness_settings={"adapter": "native", "state_dir": str(tmp_path / "state")},
-    )
-    always = {"module": "always", "config": {}}
-    unknown = {"module": "always", "config": {"review_kinds": ["plugin"]}}
-
-    async def run() -> None:
-        async with TestClient(TestServer(assembly.build_app(settings, environ={}))) as client:
-
-            async def create(name: str, **fields: Any) -> tuple[int, str]:
-                response = await client.post("/reef/scenarios", headers=AUTH, json={"name": name, **fields})
-                return response.status, await response.text()
-
-            assert (await create("plain"))[0] == 201
-            assert (await create("weights", recipe={**MOUNTED, "activation": always}))[0] == 201
-            reviewed = {"module": "always", "config": {"review_kinds": ["native_loop"]}}
-            assert (await settings_of(client, "plain"))["effective_activation"] == reviewed
-            assert (await settings_of(client, "weights"))["effective_activation"] == always
-
-            status, answer = await create("other", activation=unknown)
-            assert status == 400 and "names plugin, not a part of the native tree: " in answer
-            update = await client.post("/reef/scenarios/plain/update", headers=AUTH, json={"activation": unknown})
-            answer = await update.text()
-            assert update.status == 400 and "names plugin, not a part of the native tree: " in answer
-            assert (await settings_of(client, "plain"))["activation"] is None
-
-    asyncio.run(run())
-
-
-@pytest.mark.unit
-def test_a_scenario_without_its_harness_recipe_still_holds_the_parts_that_the_recipe_held(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A harness recipe adds the reviewed parts of its adapter to ``always``: the stored rule names them."""
-    reviewed = [name for name, part in get_adapter("native").layout.parts.items() if part.review]
-    settings = replace(
-        harness_deployment(tmp_path, monkeypatch),
-        harness_settings={"adapter": "native", "state_dir": str(tmp_path / "state")},
-    )
-    with closing(assembly.build_dispatcher(settings, environ={})) as dispatcher:
-        recipe = {"implementation": HARNESS, "config": evolution_config()}
-        held = dispatcher.lifecycle.create_scenario("agents", recipe=recipe)[0].activation_rule
-        assert isinstance(held, AlwaysActivate) and reviewed and held.review_kinds == frozenset(reviewed)
-        dispatcher.settings.set_recipe("agents", None)
-        kept = dispatcher.lifecycle.registry.require("agents").activation_rule
-        assert isinstance(kept, AlwaysActivate) and kept.review_kinds == held.review_kinds
 
 
 @pytest.mark.unit

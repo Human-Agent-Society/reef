@@ -359,10 +359,7 @@ and the metrics measured at that step. The request contains ``progress`` directl
        "content": "checkpoint-content-1",
        "metrics": {
          "loss": 0.5
-       },
-       "changed_parts": [
-         "weights"
-       ]
+       }
      }
    }
 
@@ -417,9 +414,6 @@ Response: ``HTTP/1.1 200 OK``.
      "metadata": {},
      "progress": [
        {
-         "changed_parts": [
-           "weights"
-         ],
          "content": "checkpoint-content-1",
          "metrics": {
            "loss": 0.5
@@ -527,9 +521,6 @@ Response: ``HTTP/1.1 200 OK``.
      "metadata": {},
      "progress": [
        {
-         "changed_parts": [
-           "weights"
-         ],
          "content": "checkpoint-content-1",
          "metrics": {
            "loss": 0.5
@@ -619,9 +610,6 @@ Response: ``HTTP/1.1 200 OK``.
      "metadata": {},
      "progress": [
        {
-         "changed_parts": [
-           "weights"
-         ],
          "content": "checkpoint-content-1",
          "metrics": {
            "loss": 0.5

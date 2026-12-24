@@ -140,9 +140,7 @@ class ReefineRounds:
     """A run of the recipe directory on the scenario ``s``, which has an empty pi harness. The round loop opens and
     decides each round; ``attempt`` runs its two scripts, and the worker of the app the evaluations."""
 
-    def __init__(
-        self, tmp_path: Path, method: ScriptedMethod, *, review_kinds: list[str] | None = None, **config: Any
-    ) -> None:
+    def __init__(self, tmp_path: Path, method: ScriptedMethod, **config: Any) -> None:
         tmp_path.mkdir()
         self.tmp_path, self.method, self.lab = tmp_path, method, HealthLab()
         _, live = harness_jobs(tmp_path, IdleMethod())
@@ -168,9 +166,6 @@ class ReefineRounds:
             create_app(self.dispatcher, tokens=TOKEN, evaluations=assemble_evaluations(self.dispatcher))
         )
         self.call("POST", "/reef/scenarios", {"name": "s"})
-        if review_kinds is not None:
-            rule = {"module": "always", "config": {"review_kinds": review_kinds}}
-            self.dispatcher.settings.set_evaluation_and_activation("s", artifact_evaluation=None, activation=rule)
         self.current = self.dispatcher.lifecycle.registry.require("s")
         wait_for_serving(self.dispatcher, "s")
         self.recipe = tmp_path / "recipe"
@@ -453,16 +448,11 @@ def test_the_recipe_refuses_review_parts_that_are_no_list(rounds) -> None:
     assert script.returncode == 1 and "review_parts is all, or a list" in script.stderr
 
 
-def test_the_config_and_the_rule_of_the_scenario_name_more_parts_that_wait(rounds) -> None:
+def test_the_config_names_other_parts_that_wait(rounds) -> None:
     run = rounds(review_parts=["rules"])
     run.ask("rules", answer={"rules.md": "Rules.\n"})
     assert "waits for a person, since it changes rules.md" in run.finished()
     assert run.files() == {}
-
-    ruled = rounds(review_kinds=["rules"])
-    ruled.ask("rules", answer={"rules.md": "Rules.\n"})
-    assert ", and waits for a person: " in ruled.finished()
-    assert ruled.files() == {}
 
 
 @pytest.mark.parametrize(
@@ -573,20 +563,6 @@ def test_a_request_that_reef_did_not_serve_starts_again_from_the_harness_of_the_
     assert end_of(run.rounds(), report)["result"] == "served"
     assert run.finished() == "no request waits"
     assert [text for text, _, _ in run.method.jobs] == ["speak", "rules", "rules"]
-
-
-def test_a_proposal_that_the_harness_of_a_person_refuses_starts_the_request_again(rounds) -> None:
-    """The scenario's own rule reviews extensions. A person serves one while the round that proposes runs. The harness
-    of the request does not have it, so Reef refuses to remove it."""
-    run = rounds(review_kinds=["extension"])
-    other = run.waiting()
-    report = run.ask("rules", answer={"rules.md": "Rules.\n"})
-    item = run.last_of_request()
-    run.serve(other)
-    decision = run.attempt(item)["decision"]
-    assert decision["reason"].endswith("is under way") and decision["feedback"] == {}
-    assert f":again-2-request-{report}: " in run.finished()
-    assert run.files() == {EXTENSION: EXTENSION_TEXT, "rules.md": "Rules.\n"}
 
 
 def test_a_filed_job_goes_on_when_its_report_is_gone(rounds) -> None:

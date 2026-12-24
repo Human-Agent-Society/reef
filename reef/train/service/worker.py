@@ -39,8 +39,7 @@ A jobs-queue item:
 - ``payload`` is the job (``JobPayload``): its backend, start, parameters, component and previous job, the
   reference of its job data directory (``JobDataRef.to_dict``), and the summary of its training request for the job
   listing;
-- each ``progress`` entry is one ``StoredCheckpoint``, in step order, with the name of its stored content and the
-  parts that it changed (``TrainingComponent.changed_parts``);
+- each ``progress`` entry is one ``StoredCheckpoint``, in step order, with the name of its stored content;
 - ``result`` is a ``JobResult``, ``{"state": "finished", "metrics": {...}}``;
 - ``metadata["progress"]`` is what the component reports about the running job
   (``TrainingComponent.job_progress``), or None; the training worker writes it whenever it changes;
@@ -322,12 +321,7 @@ class TrainingJobWorker(QueueWorker):
                     )
                     backend = self.backends(job.scenario)
                     self.store_content(item, content, Path(checkpoint.artifact_path))
-                    stored = replace(
-                        checkpoint,
-                        artifact_path=None,
-                        content=content,
-                        changed_parts=self.component.changed_parts(job.start, checkpoint),
-                    )
+                    stored = replace(checkpoint, artifact_path=None, content=content)
                     try:
                         self.queue.append_progress(
                             JOBS_QUEUE,

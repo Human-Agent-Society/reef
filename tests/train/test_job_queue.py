@@ -105,9 +105,6 @@ class StepComponent(LocalJobComponent):
         if names != {"path": "known"}:
             raise ValueError(f"the service holds no {names['path']}")
 
-    def changed_parts(self, start: str, checkpoint: SavedCheckpoint) -> frozenset[str]:
-        return frozenset({f"step-{checkpoint.step}"})
-
     def status(self, job_id: str) -> JobStatus:
         status = super().status(job_id)
         if status.state != "failed" or status.error == "cancelled":
@@ -240,14 +237,11 @@ def test_a_queued_job_runs_on_the_worker_and_reports_its_checkpoints_through_the
     status = wait_for(lambda: view.status("j1"), "finished")
     assert [checkpoint.step for checkpoint in status.checkpoints] == [1, 2]
     assert status.checkpoints[0].metrics == {"loss": 1.0}
-    # The worker recorded the parts that each checkpoint changed, so control reads them without the component.
-    assert view.changed_parts("steps:base", status.checkpoints[1]) == {"step-2"}
     listed = job_json(queue.read(JOBS_QUEUE, "j1"))["checkpoints"][0]
-    assert listed["changed_parts"] == ["step-1"]
     # The worker stored the files of each checkpoint, and the queue names the stored content and no directory.
     first, second = status.checkpoints
     assert first.artifact_path is None and second.artifact_path is None
-    assert sorted(listed) == ["changed_parts", "content", "metrics", "path", "step"]
+    assert sorted(listed) == ["content", "metrics", "path", "step"]
     assert listed["content"] == first.content
     assert (worker.backends("s").contents.materialize(second.content) / "weights.txt").read_text() == "step 2"
     # Control commits by that name, so it needs no directory of the training service.
@@ -255,7 +249,6 @@ def test_a_queued_job_runs_on_the_worker_and_reports_its_checkpoints_through_the
     state = JobLoopState("steps:base", (RunningJob("j1", "steps:base"),))
     publication = JobLoop(view, scenario="s").poll(state).result
     assert (publication.artifact.content, publication.artifact.local_path) == (first.content, None)
-    assert publication.changed_kinds == {"step-1"}
     with pytest.raises(KeyError):
         view.status("unknown")
 
@@ -343,7 +336,7 @@ def test_a_job_item_of_another_release_is_one_failed_job_and_the_next_job_runs(w
     # A worker of an older release reported a checkpoint by its directory, and still holds the job.
     queue.append(NewWork(JOBS_QUEUE, "old", "s", job_kind("old-release"), JobPayload.of(job("old")).to_json()))
     queue.take(JOBS_QUEUE, "training-0", [job_kind("old-release")])
-    entry = {"step": 1, "path": "/old/step-1", "artifact_path": "/old/step-1", "metrics": {}, "changed_parts": []}
+    entry = {"step": 1, "path": "/old/step-1", "artifact_path": "/old/step-1", "metrics": {}}
     queue.append_progress(JOBS_QUEUE, "old", "training-0", entry, number=0)
     current = StoredCheckpoint(SavedCheckpoint(2, "/old/step-2", None, content="old:2")).to_json()
     queue.append_progress(JOBS_QUEUE, "old", "training-0", current, number=1)
@@ -444,9 +437,6 @@ def test_resolved_job_materializes_only_start_files_without_backend_current(tmp_
 
         def check_remote_artifact(self, names: Mapping[str, Any]) -> None:
             return
-
-        def changed_parts(self, start: str, checkpoint: SavedCheckpoint) -> frozenset[str]:
-            return frozenset()
 
         def run(self, job: TrainingJob, directory: Path) -> Mapping[str, Any]:
             return {}

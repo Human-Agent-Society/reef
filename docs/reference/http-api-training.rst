@@ -314,7 +314,7 @@ UTC. A job has:
        The artifact that the job started from.
 
    ``checkpoints`` : list
-       The saved checkpoints by step, each ``{step, path, content, metrics, changed_parts}``.
+       The saved checkpoints by step, each ``{step, path, content, metrics}``.
 
    ``result`` : object or null
        ``{state, metrics}`` once the job finished.

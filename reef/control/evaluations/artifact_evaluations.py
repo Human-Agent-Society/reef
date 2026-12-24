@@ -425,16 +425,10 @@ class ArtifactEvaluations:
         ``ReefError`` for settings that the scenario cannot run.
         """
         with self.access.locked(scenario) as current:
-            stored = self.access.registry.storage.read_settings(scenario)
-            artifact_evaluation = stored.artifact_evaluation
+            checked = dict(changes)
             if "artifact_evaluation" in changes:
-                artifact_evaluation = self.checked_automatic(current, changes["artifact_evaluation"])
-            activation = self.settings.set_evaluation_and_activation(
-                scenario,
-                artifact_evaluation=artifact_evaluation,
-                activation=changes.get("activation", stored.activation),
-                from_recipe=stored.activation_from_recipe and "activation" not in changes,
-            )
+                checked["artifact_evaluation"] = self.checked_automatic(current, changes["artifact_evaluation"])
+            artifact_evaluation, activation = self.settings.set_evaluation_and_activation(scenario, checked)
         changed = {"artifact_evaluation": artifact_evaluation, "activation": activation}
         return {key: changed[key] for key in changed if key in changes}
 

@@ -237,8 +237,8 @@ Reads the settings of a scenario: the values that an update stored, and the valu
        The stored `activation rule <#activation-rules>`__; null when the scenario uses the default rule.
 
    ``effective_activation`` : object
-       The rule that applies: ``activation``, else the default, ``{"module": "always", "config": {}}``. For a scenario
-       that trains a harness, ``review_kinds`` of ``always`` also names each part with ``review: true``.
+       The rule that applies: ``activation``, or ``never`` when Reef refuses the stored rule; else the default,
+       ``{"module": "always", "config": {}}``.
 
    ``serving_config`` : object
        The stored serving fields of each component.
@@ -430,7 +430,8 @@ Activation rules
 ~~~~~~~~~~~~~~~~
 
 An activation rule decides whether the artifact of a `training request <http-api-training.rst#post-reef-train>`__
-becomes active. ``activation`` is ``{"module": <rule>, "config": {...}}``, with one of these rules:
+becomes active. The rule alone decides, for a harness as for weights: what the artifact changes plays no role.
+``activation`` is ``{"module": <rule>, "config": {...}}``, with one of these rules:
 
 .. list-table::
    :header-rows: 1
@@ -441,9 +442,7 @@ becomes active. ``activation`` is ``{"module": <rule>, "config": {...}}``, with 
      - ``config``
    * - ``always``
      - At once. This is the default.
-     - ``review_kinds``: a list of parts of the harness, such as ``["skill"]``. A harness that changes one of them
-       stays inactive until a person selects it. A part with ``review: true`` in the harness adapter always counts as
-       listed. A name that is no part of the harness is refused with 400.
+     - None
    * - ``never``
      - Never. A person selects it with ``served``.
      - None
@@ -465,13 +464,13 @@ only on a runtime that serves any artifact on request, such as Tinker (`What an 
         -d '{"activation": {"module": "evaluated", "config": {"min_mean_score": 0.8}},
              "artifact_evaluation": {"harness": {"name": "terminus-2"}, "rollouts_per_task": 2}}'
 
-A change applies to later artifacts and evaluations.
+A change applies to later artifacts and evaluations. When Reef refuses the stored rule of a scenario at its load, for
+example after an update removed a key of ``config``, the rule is ``never`` until you set another one: the scenario goes
+on serving its active artifact, ``activation`` of its settings keeps the stored value, and the log has the error.
 
 **In a recipe run.** The rule does not activate an artifact that a round trained or imported: the decision of the round
-does (`How a run runs <http-api-recipe-runs.rst#how-a-run-runs>`__). ``review_kinds`` of ``always`` still has an effect:
-a round cannot propose a harness that changes one of these parts, compared with the active harness (`Propose a candidate
-<http-api-recipe-runs.rst#propose-a-candidate>`__). Reef also evaluates an artifact that a round trained when
-``artifact_evaluation`` is set.
+does (`How a run runs <http-api-recipe-runs.rst#how-a-run-runs>`__). Reef also evaluates an artifact that a round
+trained when ``artifact_evaluation`` is set.
 
 Serving fields
 ~~~~~~~~~~~~~~

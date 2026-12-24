@@ -546,8 +546,7 @@ imports it as a new artifact, and proposes it:
        return refused(exc)
 
 - The key follows from the files, so an attempt with the same files finds the same artifact.
-- Reef answers 400 to files that the agent cannot use, and to a proposal that a person must review first. ACE then
-  notes the reason, and the harness that serves stays.
+- Reef answers 400 to files that the agent cannot use. ACE then notes the reason, and the harness that serves stays.
 
 ACE has no tests, so each new harness serves. `GEPA <../user-guide/evolve-your-harness.rst>`__ evaluates each new
 harness on tasks first; its page explains the script.

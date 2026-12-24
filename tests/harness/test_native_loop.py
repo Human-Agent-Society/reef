@@ -1,4 +1,4 @@
-"""The native_loop kind end to end: validation, render, host, backend review, the context API and the serve form."""
+"""The native_loop kind end to end: validation, render, host, backend, the context API and the serve form."""
 
 from __future__ import annotations
 
@@ -9,7 +9,6 @@ from typing import Any
 
 import pytest
 from tests.support.harness_jobs import MODEL, harness_backend
-from tests.support.harness_recipes import harness_recipe
 from tests.support.harness_render import NATIVE_SEED_FILES, NATIVE_SEED_TOOLS, native_loop, native_tool, write_rendered
 from tests.support.harness_service import backend_step
 from tests.support.native_harness import CHECKER, FakeModel
@@ -33,9 +32,6 @@ from tests.support.polling import wait_until
 from tests.support.strategies import resolve_task_scorer
 from tests.support.trajectories import recorded_trajectory
 
-from reef.core.activation import MadeArtifact
-from reef.core.plugins import PluginReference
-from reef.evaluation.activation import AlwaysActivate
 from reef.evaluation.harness.runner import TaskEvaluationWorker
 from reef.execution.sandbox.process import LocalExecutor
 from reef.harness.adapters import get_adapter
@@ -340,21 +336,19 @@ def batch() -> JobData:
 
 
 def test_a_win_names_the_parts_that_it_changes(tmp_path: Path) -> None:
-    """A kept tree names the part of a loop or a skill that the step adds, changes or removes. An always rule that
-    reviews the part holds the tree."""
+    """A kept tree names the part of a loop or a skill that the step adds, changes or removes."""
 
-    def changed_parts(result: TrainingCommit) -> frozenset[str]:
+    def parts_of(result: TrainingCommit) -> frozenset[str]:
         assert result.metrics["selected"] is True
         return frozenset(result.metrics["patch_parts"].values())
 
-    reviewed = AlwaysActivate(frozenset({"native_loop"}))
     held = loop_backend(tmp_path, "held", lambda workspace, services: TreePatch(LOOP_FILE))
-    with_loop = changed_parts(backend_step(held, batch(), HarnessState().to_json()))
-    assert with_loop == {"native_loop"} and not reviewed.activates(MadeArtifact(None, with_loop))
+    with_loop = parts_of(backend_step(held, batch(), HarnessState().to_json()))
+    assert with_loop == {"native_loop"}
     skill = TreePatch({"skills/marker/SKILL.md": "# marker"})
     free = loop_backend(tmp_path, "free", lambda workspace, services: skill)
-    with_skill = changed_parts(backend_step(free, batch(), HarnessState().to_json()))
-    assert with_skill == {"skill"} and reviewed.activates(MadeArtifact(None, with_skill))
+    with_skill = parts_of(backend_step(free, batch(), HarnessState().to_json()))
+    assert with_skill == {"skill"}
     # The step that takes the loop out changes it too.
     without = loop_backend(
         tmp_path,
@@ -364,19 +358,7 @@ def test_a_win_names_the_parts_that_it_changes(tmp_path: Path) -> None:
         seed={**NATIVE_SEED_FILES, **LOOP_FILE},
     )
     removed = backend_step(without, batch(), HarnessState().to_json())
-    assert changed_parts(removed) == {"native_loop"} and removed.metrics["patch"] == {"native/loops/main.py": None}
-
-
-def test_a_recipes_always_rule_holds_a_loop_change_whatever_review_kinds_lists(tmp_path: Path) -> None:
-    """The always rule of a harness recipe also holds each part of the adapter with ``review: true``."""
-    recipe, _ = harness_recipe(
-        tmp_path, lambda workspace, services: None, adapter="native", seed=HarnessTree(NATIVE_SEED_FILES)
-    )
-    default = recipe.activation_rule()
-    skill_reviewed = recipe.activation_rule(PluginReference(AlwaysActivate, {"review_kinds": ["skill"]}))
-    loop, skill = (MadeArtifact(None, frozenset({part})) for part in ("native_loop", "skill"))
-    assert not default.activates(loop) and not skill_reviewed.activates(loop)
-    assert default.activates(skill) and not skill_reviewed.activates(skill)
+    assert parts_of(removed) == {"native_loop"} and removed.metrics["patch"] == {"native/loops/main.py": None}
 
 
 # -- the context API and the serve form (the interpreter half) --------------------------------------------
@@ -806,7 +788,7 @@ def test_harness_try_refuses_a_native_loop_patch_on_a_served_loop(tmp_path: Path
     results = typed(streamed, "tool/result")
     rejected, accepted = results[:-1], results[-1]
     assert [r.get("error", {}).get("code") for r in rejected] == ["TOOL_FAILED"] * 3
-    assert all("is reviewed code: a person activates it" in r["content"] for r in rejected)
+    assert all("is a native loop: a trial does not change" in r["content"] for r in rejected)
     assert accepted["is_error"] is False, accepted["content"]
     trial = json.loads(accepted["content"])
     assert trial["mounted"] is True

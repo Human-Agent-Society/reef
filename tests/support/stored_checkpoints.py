@@ -20,8 +20,7 @@ from reef.train.service.job_queue import checkpoint_content
 
 def store_checkpoints(component: TrainingComponent, scenario: str, root: ScenarioRoot | None) -> TrainingComponent:
     """Return ``component`` after its ``status`` was made to report every checkpoint as the training worker
-    records it: named by ``checkpoint_content``, with the parts that the checkpoint changed, and with its files
-    stored in the artifact store of the job's scenario.
+    records it: named by ``checkpoint_content``, and with its files stored in the artifact store of the job's scenario.
 
     ``root`` is the root of ``scenario``, whose repository is that store. A root with no repository, or None,
     stores nothing: the trainer of such a test commits to no scenario. Calling this again for another scenario adds
@@ -35,7 +34,7 @@ def store_checkpoints(component: TrainingComponent, scenario: str, root: Scenari
         return component
     jobs: dict[str, TrainingJob] = {}
     stored: dict[tuple[str, int], SavedCheckpoint] = {}
-    submit, status, changed_parts = component.submit, component.status, component.changed_parts
+    submit, status = component.submit, component.status
 
     def submit_and_remember(job: TrainingJob) -> None:
         jobs[job.job_id] = job
@@ -54,19 +53,10 @@ def store_checkpoints(component: TrainingComponent, scenario: str, root: Scenari
                 store = stores[job.scenario]
                 if store is not None:
                     store.contents.store(content, Path(checkpoint.artifact_path))
-                stored[key] = replace(
-                    checkpoint,
-                    artifact_path=None,
-                    content=content,
-                    changed_parts=changed_parts(job.start, checkpoint),
-                )
+                stored[key] = replace(checkpoint, artifact_path=None, content=content)
             checkpoints.append(stored.get(key, checkpoint))
         return replace(reported, checkpoints=tuple(checkpoints))
 
-    def recorded_changed_parts(start: str, checkpoint: SavedCheckpoint) -> frozenset[str]:
-        return checkpoint.changed_parts
-
     component.submit = submit_and_remember  # type: ignore[method-assign]
     component.status = stored_status  # type: ignore[method-assign]
-    component.changed_parts = recorded_changed_parts  # type: ignore[method-assign]
     return component

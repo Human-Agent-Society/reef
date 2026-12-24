@@ -159,9 +159,7 @@ class AceRounds:
     """A run of the ACE recipe directory on the scenario ``s`` of a deployment with a ``pi`` harness, whose new
     scenarios have an empty one. The real round loop opens and decides each round; ``round`` runs its script."""
 
-    def __init__(
-        self, tmp_path: Path, endpoint: ScriptedModel, *, review_kinds: list[str] | None = None, **config: Any
-    ) -> None:
+    def __init__(self, tmp_path: Path, endpoint: ScriptedModel, **config: Any) -> None:
         tmp_path.mkdir()
         self.tmp_path, self.endpoint = tmp_path, endpoint
         _, live = harness_jobs(tmp_path, IdleMethod())
@@ -171,9 +169,6 @@ class AceRounds:
         self.dispatcher = harness_dispatcher(tmp_path, live)
         self.dispatcher.lifecycle.round_loop.stop()
         self.current = self.dispatcher.lifecycle.registry.get_or_create("s")
-        if review_kinds is not None:
-            rule = {"module": "always", "config": {"review_kinds": review_kinds}}
-            self.dispatcher.settings.set_evaluation_and_activation("s", artifact_evaluation=None, activation=rule)
         self.served = Served(create_app(self.dispatcher, tokens=TOKEN))
         #: The recipe directory whose script the rounds run.
         self.recipe = RECIPE
@@ -688,16 +683,6 @@ def test_the_base_rules_come_again_after_a_version_that_was_not_put_in_service(
 
 
 @pytest.mark.integration
-def test_the_base_rules_come_with_each_version_that_waits_for_a_review(rounds: Callable[..., AceRounds]) -> None:
-    ace = rounds(base_rules=BASE_RULES, review_kinds=["rules"])
-    assert ace.passed().candidates == () and "the base rules do not serve" in ace.output.stdout
-    ace.accept(*session("a", "First."))
-    ace.passed(reflection(), curation("From a."))
-    held = ace.current.artifact_catalog.artifacts()[0]["artifact_id"]
-    assert ace.tree(held)["rules.md"].startswith(BASE_RULES) and "From a." in ace.tree(held)["rules.md"]
-
-
-@pytest.mark.integration
 def test_a_run_whose_model_never_answers_is_left_out_after_12_rounds(
     rounds: Callable[..., AceRounds], tmp_path: Path
 ) -> None:
@@ -778,29 +763,6 @@ def test_a_long_job_goes_on_in_the_next_round(rounds: Callable[..., AceRounds], 
     assert "1 of 3 runs are done" in ace.output.stdout
     ace.passed(reflection(), curation("From b."), reflection(), curation("From c."))
     assert (ace.notes()["runs"], ace.notes()["added"], ace.notes()["bullets"]) == (3, 3, 3)
-
-
-@pytest.mark.integration
-def test_a_version_that_does_not_serve_leaves_no_lesson_behind(rounds: Callable[..., AceRounds]) -> None:
-    ace = rounds(review_kinds=["rules"])
-    root = ace.serving()
-    ace.accept(*session("a", "First."))
-    refused = ace.passed(reflection(), curation("From a."))
-    assert refused.candidates == () and "waits for a person's review" in ace.notes()["refusal"]
-    assert ace.serving() == root and ace.tree() == {}
-    held = ace.current.artifact_catalog.artifacts()[0]["artifact_id"]
-    # The next batch starts from the served harness, with a new number.
-    ace.accept(*session("b", "Second."))
-    ace.passed(reflection(), curation("From b."))
-    # A person activates the first version: the batch after it goes on from its playbook.
-    ace.dispatcher.serving.activate("s", held, None)
-    ace.accept(*session("c", "Third."))
-    ace.passed(reflection(("ace-00001", "helpful")), curation("From c."))
-    newest = ace.current.artifact_catalog.artifacts()[0]
-    rules = ace.tree(newest["artifact_id"])["rules.md"]
-    assert newest["parent_artifact_id"] == held
-    assert "[ace-00001] helpful=1 harmful=0 :: From a." in rules and "[ace-00003]" in rules
-    assert "From b." not in rules
 
 
 @pytest.mark.integration

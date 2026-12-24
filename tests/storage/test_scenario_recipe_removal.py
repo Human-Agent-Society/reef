@@ -138,8 +138,8 @@ def test_a_new_scenario_has_its_activation_rule_from_the_first_write(start: Star
         ({"module": []}, "one of always, never, evaluated"),
         (OWN_RULE, "one of always, never, evaluated"),
         ("never", "must be an object"),
-        ({"module": "always", "config": {"kinds": []}}, "takes only review_kinds"),
-        ({"module": "always", "config": {"review_kinds": [[]]}}, "must be a list of node kind names"),
+        ({"module": "always", "config": {"kinds": []}}, "takes no config, got kinds"),
+        ({"module": "always", "config": {"review_kinds": ["skill"]}}, "takes no config, got review_kinds"),
         (EVALUATED, "set artifact_evaluation"),
     ],
 )
@@ -170,7 +170,6 @@ def test_a_creation_whose_first_load_fails_keeps_the_rule(start: Start, monkeypa
         ({"module": "never"}, NEVER),
         (EVALUATED, EVALUATED),
         (None, ALWAYS),
-        ({"module": "always", "config": {"review_kinds": ["skill"]}}, None),
         ({"module": "evaluated", "config": {"min_mean_score": 1, "min_scored_share": 0.5}}, None),
     ],
 )

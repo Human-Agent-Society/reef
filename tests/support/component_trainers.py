@@ -31,7 +31,6 @@ from reef.control.trainers.trainer_jobs import TrainerJobs
 from reef.core.snapshot import SnapshotRef
 from reef.core.training_jobs import JobStatus, SavedCheckpoint
 from reef.core.work.training import CHECKS_QUEUE
-from reef.evaluation.activation import activation_reference
 from reef.evaluation.harness.settings import EvaluationSettings
 from reef.execution.jobs import SupportsReceipt
 from reef.observability.base import ExperimentTracker, NullExperimentLogger
@@ -58,8 +57,7 @@ class ComponentJobs(StubTrainingComponent):
     Each job runs ``step``, which saves one checkpoint holding ``<component>.txt`` = ``<component> step <n>`` for the
     ``n``-th job, with the metrics ``{prepared}``. ``prepared`` counts the steps that started, a step that raised
     included; a step that raises fails the job. ``reject_next`` ends the next job without a checkpoint, with
-    ``selected: False``. ``hold_next`` adds the next checkpoint's snapshot path to ``held_paths``: such a checkpoint
-    changes the ``HELD`` part (``changed_parts``), which the test recipe's activation rule does not activate.
+    ``selected: False``.
     ``started`` is the text of the last start that ``import_start`` took. Its facts declare ``spec``; by default
     the ``HARNESS`` component is a tree of text files, and another component declares no part. A new scenario starts from
     ``<component>.txt`` = ``<component> seed``, or from no file when ``seeded`` is False. A subclass blocks or
@@ -77,12 +75,7 @@ class ComponentJobs(StubTrainingComponent):
         self.seeded = seeded
         self.prepared = 0
         self.reject_next = False
-        self.hold_next = False
-        self.held_paths: set[str] = set()
         self.started: str | None = None
-
-    def changed_parts(self, start: str, checkpoint: SavedCheckpoint) -> frozenset[str]:
-        return frozenset({HELD}) if checkpoint.artifact_path in self.held_paths else frozenset()
 
     def unblock(self) -> None:
         """Let go of any step the test holds, so the dispatcher can close."""
@@ -105,9 +98,6 @@ class ComponentJobs(StubTrainingComponent):
         path.mkdir(parents=True)
         (path / f"{self.component}.txt").write_text(f"{self.component} step {number}", encoding="utf-8")
         checkpoint = SavedCheckpoint(0, str(path), str(path), {"prepared": self.prepared})
-        if self.hold_next:
-            self.held_paths.add(str(path))
-        self.hold_next = False
         return JobStatus(job.job_id, "finished", (checkpoint,))
 
     def submit(self, job: TrainingJob) -> None:
@@ -220,9 +210,6 @@ class AutoOnlyThresholdJobData(ThresholdJobData):
     supported_training_modes = frozenset({"auto"})
 
 
-#: The node kind of a held artifact: the test recipe's activation rule does not activate it.
-HELD = "held"
-
 #: How many artifacts behind the served one a row may be and still train. A test appends rows before the jobs that
 #: it waits for move the served artifact, so its rows stay trainable until it ends.
 MAX_ARTIFACT_LAG = 100
@@ -304,7 +291,7 @@ def two_trainer_recipe(
     """A composite recipe of a scenario that serves weights and a harness tree, each evolved by its own trainer:
     ``weights`` (a ``WeightsRecipe`` by default) on the deployment's training component, and ``harness`` (a
     ``harness_recipe()`` by default) on its harness component. The trainer of each of ``auto_only_components``
-    takes no training request. The activation rule does not activate a checkpoint that changes the ``HELD`` part."""
+    takes no training request."""
     auto_only = component_stages(jobs=AutoOnlyThresholdJobData)
     if weights is None:
         weights = WeightsRecipe(
@@ -314,7 +301,6 @@ def two_trainer_recipe(
         harness = harness_recipe(auto_only if HARNESS in auto_only_components else None, training_mode=training_mode)
     return CompositeRecipe(
         components={WEIGHTS: weights, HARNESS: harness},
-        activation=activation_reference({"module": "always", "config": {"review_kinds": [HELD]}}),
         training_mode=training_mode,
     )
 

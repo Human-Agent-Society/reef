@@ -49,13 +49,11 @@ from reef.control.recipe.base import Recipe
 from reef.control.recipe.config_fields import ConfigReader, reader_field, section_field
 from reef.control.recipe.errors import RecipeConfigError
 from reef.control.recipe.stages import PipelineSettings
-from reef.core.activation import ActivationRule
 from reef.core.config import Settings
 from reef.core.errors import ConfigError
 from reef.core.plugins import PluginConfigError, PluginReference, class_reference
 from reef.core.reports.scored_rollout import ScoredRolloutReport
 from reef.core.values import deep_merge
-from reef.evaluation.activation import check_review_kinds, with_reviewed_parts
 from reef.evaluation.harness.policy import PublicationPolicy, policy_name_of
 from reef.evaluation.harness.settings import EvaluationSettings
 from reef.harness.adapters import get_adapter
@@ -217,11 +215,6 @@ class HarnessEvolutionRecipe(Recipe):
             HarnessAlgorithm.referenced_class(method).check_recipe(method.config, descriptor, self.evaluation_settings)
         except (PluginConfigError, ValueError) as exc:
             raise RecipeConfigError(str(exc)) from exc
-        # The activation section's review_kinds name parts of this tree; a name the tree lacks is refused here.
-        try:
-            check_review_kinds(self.activation_rule(), descriptor)
-        except PluginConfigError as exc:
-            raise RecipeConfigError(str(exc)) from exc
         seed_problems = validate_tree(self.seed, descriptor).problems
         if seed_problems:
             raise RecipeConfigError(f"evolution.seed fails validation: {'; '.join(seed_problems)}")
@@ -366,11 +359,6 @@ class HarnessEvolutionRecipe(Recipe):
             }
             config["job_samples"] = job_samples
         return replace(stages, jobs=replace(jobs, config=config))
-
-    def activation_rule(self, reference: PluginReference | None = None) -> ActivationRule:
-        """The rule that ``Recipe.activation_rule`` names, which also reviews the parts that the recipe's adapter
-        always reviews (``with_reviewed_parts``)."""
-        return with_reviewed_parts(super().activation_rule(reference), get_adapter(self.adapter))
 
     def default_start(self) -> DefaultStart:
         """The seed tree, which a new scenario's root snapshot holds unless an artifact item starts it.

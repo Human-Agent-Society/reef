@@ -281,7 +281,7 @@ class Workspace:
 
     def host(self) -> Mapping[str, Any]:
         """The host facts: ``adapter``, ``parts`` (each part of the adapter's tree, with its ``path``, ``format``,
-        ``renders``, ``holds`` and ``review``), ``config_targets`` and ``tasks_are_directories``. The adapter's
+        ``renders`` and ``holds``), ``config_targets`` and ``tasks_are_directories``. The adapter's
         ``TreeLayout`` is ``reef.harness.adapters.get_adapter(host()["adapter"]).layout``."""
         return json.loads((self.material / HOST_FILE).read_text(encoding="utf-8"))
 
