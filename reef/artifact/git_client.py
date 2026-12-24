@@ -69,7 +69,7 @@ class GitClient:
         error = ArtifactSourceError if source_error else ArtifactPublicationError
         try:
             if timeout_s is not None:
-                return self.run_within(command, timeout_s, cwd=cwd, environment=git_environment)
+                return self.run_within(command, timeout_s, cwd=cwd, environment=git_environment, input_text=input_text)
             return subprocess.run(
                 list(command),
                 cwd=cwd,
@@ -88,23 +88,28 @@ class GitClient:
 
     @staticmethod
     def run_within(
-        command: Sequence[str], timeout_s: float, *, cwd: Path | None, environment: Mapping[str, str]
+        command: Sequence[str],
+        timeout_s: float,
+        *,
+        cwd: Path | None,
+        environment: Mapping[str, str],
+        input_text: str | None,
     ) -> str:
-        """The stripped standard output of ``command``, which reads no input. Raise ``TimeoutExpired`` after
+        """The stripped standard output of ``command``, which reads ``input_text``. Raise ``TimeoutExpired`` after
         ``timeout_s`` seconds, and ``CalledProcessError`` for another status than 0. The command gets a process group of
         its own, so a timeout also ends the process that Git started for the remote."""
         with subprocess.Popen(
             list(command),
             cwd=cwd,
             env=dict(environment),
-            stdin=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL if input_text is None else subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
             start_new_session=True,
         ) as process:
             try:
-                output, errors = process.communicate(timeout=timeout_s)
+                output, errors = process.communicate(input_text, timeout=timeout_s)
             except BaseException:
                 # macOS answers PermissionError for a group whose leader ended just now.
                 with suppress(ProcessLookupError, PermissionError):

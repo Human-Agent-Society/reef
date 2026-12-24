@@ -10,7 +10,6 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-import time
 from collections.abc import AsyncIterator, Mapping
 from dataclasses import replace
 
@@ -42,8 +41,6 @@ logger = logging.getLogger(__name__)
 
 #: How often a replica reads its router's health and runtime hash.
 ROUTER_CHECK_INTERVAL_SECONDS = 5.0
-#: How long a replica keeps the answer that a Scenario is registered. The read can call a remote Git server.
-REGISTRATION_CACHE_SECONDS = 10.0
 
 
 class ReplicaRecords(RoutedRecords):
@@ -61,26 +58,18 @@ class ReplicaRecords(RoutedRecords):
         self.cache = cache
         self.storage = storage
         self.scenarios = scenarios
-        # When the registration of each Scenario is read again. It holds names of the manifest only.
-        self.registered_until: dict[str, float] = {}
         self.operations = OperationMetrics(("serve/request",))
 
     def open_scenario(self, name: str, model: str, *, create: bool) -> RoutedScenario:
         return RoutedScenario(self.operations, self.cache.serving_config(name))
 
     def has_scenario(self, name: str) -> bool:
-        if self.registered_until.get(name, 0.0) > time.monotonic():
-            return True
+        # Read for each call: a kept answer would let calls reach a provider after the Scenario's deletion.
         try:
-            registered = self.scenarios.has(name)
+            return self.scenarios.has(name)
         except (ReefError, OSError) as exc:
             logger.warning("Could not check scenario registration for %s: %s", name, type(exc).__name__)
             raise ServiceUnavailableError("The registration of the scenario could not be read.") from exc
-        if registered:
-            self.registered_until[name] = time.monotonic() + REGISTRATION_CACHE_SECONDS
-        else:
-            self.registered_until.pop(name, None)
-        return registered
 
     def accept_record(self, item: AgentRecord) -> AgentRecord:
         store = self.storage.open(item.scenario)

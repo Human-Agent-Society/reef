@@ -2081,5 +2081,6 @@ def test_a_git_command_over_its_time_ends_with_the_processes_that_it_started(tmp
     time.sleep(2.2)
     assert not marker.exists()
     assert client.run(("echo", "ref"), timeout_s=5) == "ref"
+    assert client.run(("cat",), input_text="ref\n", timeout_s=5) == "ref"
     with pytest.raises(ArtifactSourceError, match="broken"):
         client.run(("sh", "-c", "echo broken >&2; exit 3"), source_error=True, timeout_s=5)

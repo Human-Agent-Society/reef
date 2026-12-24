@@ -100,12 +100,16 @@ A client token names one scenario and the time at which it expires. It opens the
 
 - **Scenario.** ``/v1/*`` and ``/reef/report`` need one ``x-reef-scenario`` header with the token's scenario. A missing,
   repeated or other scenario returns 403.
-- **Records.** Reef records each call. A call with ``x-reef-rollout`` or ``x-reef-client-records-cut`` returns 403. The
-  token reads every record of its scenario, also those of other clients. Clients that must not read each other's calls
+- **Records.** The token cannot turn recording off: a call with ``x-reef-rollout`` or ``x-reef-client-records-cut``
+  returns 403. As with a service token, a call that is not streamed has no record when the client disconnects before the
+  answer, though the engine may have done work.
+- **Reads.** The token reads every record of its scenario, also those of other clients. Clients that must not read each other's calls
   need separate scenarios.
 - **Bound calls.** The call with a binding, ``.../v1/chat/completions/attempt``, needs a service token, as the read of
   the binding does.
-- **Creation.** The token never creates a scenario: a report to a scenario that does not exist returns 404.
+- **Creation.** The token never creates a scenario: a report to a scenario that does not exist returns 404. An
+  inference replica beside an external router reads the scenario's registration in the artifact store before each call
+  with a client token. It returns 503 when it cannot read it. ``/readyz`` does not check that read.
 - **End.** An expired token returns 401 ``the client token expired``. To end a token earlier, remove the service token
   that signed it from ``reef.tokens`` (`Give a client a token
   <../user-guide/production.rst#give-a-client-a-token>`__).
