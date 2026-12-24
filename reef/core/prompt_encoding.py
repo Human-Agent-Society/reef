@@ -147,7 +147,8 @@ class PromptEncoder:
     entries, at most ``CACHE_BYTES`` between two calls. ``lock`` guards both.
 
     ``encode(text)`` equals ``backend.encode(text, add_special_tokens=False).ids``.
-    Purpose: ``TokenNativeChatHandler`` keeps one for its tokenizer, and encodes each rendered prompt with it.
+    Purpose: ``TokenNativeChatHandler`` and a task job's ``EngineChat`` each keep one for their tokenizer, and encode
+    each rendered prompt with it.
     """
 
     def __init__(self, backend: Tokenizer) -> None:
