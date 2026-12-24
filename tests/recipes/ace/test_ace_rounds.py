@@ -85,16 +85,21 @@ def curation(*contents: str, section: str = "Others") -> str:
 TRICKLING_HEADERS, TRICKLING_BODY = "trickling headers", "trickling body"
 
 
+#: Reef's answer for a name that ``inference.models`` does not have.
+UNKNOWN_MODEL = (404, {"error": {"code": "not_found", "message": "no model 'big'; known: strong", "retryable": False}})
+Reply = str | int | bytes | tuple[int, dict[str, Any]]
+
+
 class ScriptedModel(ThreadingHTTPServer):
     """A model endpoint that answers ``replies`` in order: a text as the assistant's reply, a number as that status,
-    ``TRICKLING_HEADERS`` and ``TRICKLING_BODY`` as a reply that never ends, and bytes as the whole body. ``requests`` holds the path and the body of each request.
+    a pair as that status with that JSON body, ``TRICKLING_HEADERS`` and ``TRICKLING_BODY`` as a reply that never ends,
+    and bytes as the whole body. ``requests`` holds the path and the body of each request, and ``keys`` its key.
     """
 
     def __init__(self) -> None:
         super().__init__(("127.0.0.1", 0), ScriptedHandler)
-        self.replies: list[str | int | bytes] = []
-        #: The address that an answer with a redirect status names.
-        self.redirects_to = ""
+        self.replies: list[Reply] = []
+        self.keys: list[str | None] = []
         self.requests: list[tuple[str, dict[str, Any]]] = []
 
 
@@ -125,25 +130,21 @@ class ScriptedHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.server.requests.append((self.path, body))
+        self.server.keys.append(self.headers["Authorization"])
         reply = self.server.replies.pop(0) if self.server.replies else 500
         if reply in (TRICKLING_HEADERS, TRICKLING_BODY):
             self.trickle(reply.split()[-1])
             return
         if isinstance(reply, int):
             answer, status = b"refused", reply
+        elif isinstance(reply, tuple):
+            answer, status = json.dumps(reply[1]).encode(), reply[0]
         elif isinstance(reply, bytes):
             answer, status = reply, 200
         else:
             content: dict[str, Any] = {"choices": [{"message": {"role": "assistant", "content": reply}}]}
-            if self.path == "/v1/messages":
-                content = {"type": "message", "content": [{"type": "text", "text": reply}]}
-            elif self.path == "/v1/responses":
-                message = {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": reply}]}
-                content = {"output": [{"type": "reasoning"}, message]}
             answer, status = json.dumps(content).encode(), 200
         self.send_response(status)
-        if 300 <= status < 400:
-            self.send_header("Location", self.server.redirects_to)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(answer)))
         self.end_headers()
@@ -236,7 +237,7 @@ class AceRounds:
 
     def round(
         self,
-        *replies: str | int | bytes,
+        *replies: Reply,
         environ: Mapping[str, str] | None = None,
         meanwhile: Callable[[], object] = lambda: None,
     ) -> RoundRecord | None:
@@ -261,6 +262,7 @@ class AceRounds:
                 "REEF_RECIPE_TOKEN": round_token_for(TOKEN, credential),
                 "REEF_ROUND_FILE": str(round_file),
                 "REEF_MODEL_GATEWAY_URL": f"http://127.0.0.1:{self.endpoint.server_port}",
+                "REEF_MODELS_URL": f"http://127.0.0.1:{self.endpoint.server_port}/models",
                 **(environ or {}),
             },
             timeout=120,
@@ -274,7 +276,7 @@ class AceRounds:
         with self.dispatcher.lifecycle.access.locked("s") as current:
             return scenario_recipe_rounds(current, self.run.run_id).current()
 
-    def passed(self, *replies: str | int | bytes) -> RoundRecord:
+    def passed(self, *replies: Reply) -> RoundRecord:
         """``round``, whose script must end without an error."""
         record = self.round(*replies)
         assert record is not None and self.output.returncode == 0, self.output.stderr
@@ -719,7 +721,7 @@ def test_a_run_whose_model_never_answers_is_left_out_after_12_rounds(
     ace.passed(503, 503)
     open_next_round_now(ace)
     ace.passed(reflection(), curation("From b."), reflection(), curation("From c."))
-    reason = "no answer in 12 rounds: the model active answered HTTP 503"
+    reason = "no answer in 12 rounds: the model active answered HTTP 503: refused"
     assert ace.notes()["skipped"] == [{"trace": "i-a", "reason": reason}]
     assert (ace.notes()["runs"], ace.notes()["added"]) == (3, 2)
 
@@ -771,10 +773,11 @@ socket.getaddrinfo, socket.socket = getaddrinfo, Socket
 
 @pytest.mark.integration
 def test_the_time_of_a_call_covers_every_address_of_the_host(rounds: Callable[..., AceRounds], tmp_path: Path) -> None:
-    ace = rounds(model="big-model", model_url="http://two.test", model_timeout_s=2)
+    ace = rounds(model="big", model_timeout_s=2)
     ace.accept(*session("a", "First."))
     # A proxy of the developer would take the call.
-    waits = ace.round(environ=stopping(tmp_path, TWO_ADDRESSES, no_proxy="*", NO_PROXY="*"))
+    environ = stopping(tmp_path, TWO_ADDRESSES, no_proxy="*", NO_PROXY="*", REEF_MODELS_URL="http://two.test")
+    waits = ace.round(environ=environ)
     # A call that went on to the second address would say that there is no route.
     assert ace.output.returncode == 0 and "no whole reply in 2 seconds" in ace.output.stdout, ace.output.stderr
     assert waits is not None and waits.resume is not None and waits.resume.at is not None
@@ -912,49 +915,37 @@ def test_the_script_calls_the_model_that_the_scenario_serves(
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize(("api", "route"), [("anthropic", "/v1/messages"), ("responses", "/v1/responses")])
-def test_the_config_can_name_a_model_outside_reef(
-    rounds: Callable[..., AceRounds], model: ScriptedModel, api: str, route: str
-) -> None:
-    url = f"http://127.0.0.1:{model.server_port}/"
-    ace = rounds(model="big-model", model_url=url, model_api=api, model_api_key_env="ACE_API_KEY")
+def test_the_config_can_name_a_model_of_the_deployment(rounds: Callable[..., AceRounds], model: ScriptedModel) -> None:
+    ace = rounds(model="big")
     ace.accept(*session("a", "First."))
-    record = ace.round(reflection(), curation("From a."), environ={"ACE_API_KEY": "k", "REEF_MODEL_GATEWAY_URL": ""})
+    record = ace.round(reflection(), curation("From a."), environ={"REEF_MODEL_GATEWAY_URL": ""})
     assert record is not None and record.candidates == (ace.serving(),), ace.output.stderr
-    path, body = model.requests[0]
-    assert (path, body["model"]) == (route, "big-model")
-    if api == "anthropic":
-        assert body["max_tokens"] == 4096 and body["system"].startswith("You review one session")
-        assert [message["role"] for message in body["messages"]] == ["user"]
-    else:
-        assert [message["role"] for message in body["input"]] == ["system", "user"]
+    assert [(path, body["model"]) for path, body in model.requests] == [("/models/big/v1/chat/completions", "big")] * 2
+    assert [message["role"] for message in model.requests[0][1]["messages"]] == ["system", "user"]
+    # The key is the token of the round.
+    assert all(str(key).startswith("Bearer reef-round.") for key in model.keys)
 
 
 @pytest.mark.integration
-# urllib's own handler follows the first one of a POST, and refuses the second one.
-@pytest.mark.parametrize("status", [302, 308])
-def test_a_model_call_follows_no_redirect(rounds: Callable[..., AceRounds], model: ScriptedModel, status: int) -> None:
-    other = ScriptedModel()
-    thread = threading.Thread(target=other.serve_forever, daemon=True)
-    thread.start()
-    asked: list[str] = []
-    other.RequestHandlerClass = type(
-        "OtherHandler",
-        (ScriptedHandler,),
-        {name: lambda handler: asked.append(handler.command) for name in ("do_GET", "do_POST")},
-    )
-    model.redirects_to = f"http://localhost:{other.server_port}/v1/chat/completions"
-    try:
-        ace = rounds()
-        ace.accept(*session("a", "First."))
-        ace.round(status)
-        # The round fails: a wait does not correct a setting.
-        assert ace.output.returncode != 0 and f"answered with a redirect (HTTP {status})" in ace.output.stderr
-        assert asked == [] and len(model.requests) == 1
-    finally:
-        other.shutdown()
-        other.server_close()
-        thread.join()
+@pytest.mark.parametrize(
+    ("answer", "reason"),
+    [
+        (
+            UNKNOWN_MODEL,
+            "HTTP 404: no model 'big'; known: strong. Check the entry of the model in inference.models",
+        ),
+        (401, "the model big answered HTTP 401: refused"),
+        (403, "the model big answered HTTP 403: refused"),
+    ],
+)
+def test_an_answer_that_only_a_person_can_correct_fails_the_round(
+    rounds: Callable[..., AceRounds], model: ScriptedModel, answer: Reply, reason: str
+) -> None:
+    ace = rounds(model="big")
+    ace.accept(*session("a", "First."))
+    ace.round(answer)
+    assert ace.output.returncode != 0 and reason in ace.output.stderr
+    assert len(model.requests) == 1
 
 
 @pytest.mark.integration
@@ -1022,21 +1013,9 @@ def test_a_lesson_with_a_credential_across_two_lines_keeps_the_others(rounds: Ca
         ({"sections": ["Others", "others "]}, {}, "sections must be one or more names"),
         ({"max_bullets": 0}, {}, "must be at least 1"),
         ({"job_samples": 1001}, {}, "job_samples is from 1 to 1000"),
-        ({"model_api": "other"}, {}, "model_api is one of"),
         ({}, {"REEF_MODEL_GATEWAY_URL": ""}, "the scenario serves no model"),
-        ({"model": "served"}, {}, "model is active without a model_url"),
-        ({"model_url": "http://x"}, {}, "set model to the name of the model at http://x"),
-        (
-            {"model": "m", "model_url": "http://x", "model_api_key_env": "ACE_API_KEY"},
-            # Empty, not absent: the developer may have exported the variable.
-            {"ACE_API_KEY": ""},
-            "list it in src.secrets",
-        ),
-        (
-            {"model": "m", "model_url": "http://x", "model_api_key_env": "REEF_RECIPE_TOKEN"},
-            {},
-            "a name that starts with REEF_ is Reef's",
-        ),
+        # Empty, not absent: the developer may have exported the variable.
+        ({"model": "big"}, {"REEF_MODELS_URL": ""}, "'big' names a model of inference.models"),
         # The limit also holds for the model that the scenario serves.
         ({"model_timeout_s": 751}, {}, "model_timeout_s is at most 750"),
     ],

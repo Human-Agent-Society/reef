@@ -25,6 +25,7 @@ from Reef, so a caller runs it by path, ``SCRIPT``, also where Reef cannot be im
 from __future__ import annotations
 
 import argparse
+import contextlib
 import os
 import selectors
 import signal
@@ -76,21 +77,44 @@ def main(arguments: list[str]) -> int:
         nonlocal stopping
         stopping = True
 
+    def child_exited(signum: int, frame: object) -> None:
+        return
+
     if options.stop_on_signal:
         signal.signal(signal.SIGTERM, request_stop)
         signal.signal(signal.SIGINT, request_stop)
-    command = subprocess.Popen(command_arguments, close_fds=True)
-    deadline = None if options.timeout_seconds is None else time.monotonic() + options.timeout_seconds
-    with selectors.DefaultSelector() as selector:
-        selector.register(options.owner_fd, selectors.EVENT_READ)
-        while command.poll() is None and not stopping:
-            wait_seconds = CHECK_SECONDS
-            if deadline is not None:
-                wait_seconds = min(wait_seconds, deadline - time.monotonic())
-                if wait_seconds <= 0:
+    wake_read, wake_write = os.pipe()
+    os.set_blocking(wake_read, False)
+    os.set_blocking(wake_write, False)
+    previous_chld = signal.signal(signal.SIGCHLD, child_exited)
+    previous_wakeup = signal.set_wakeup_fd(wake_write, warn_on_full_buffer=False)
+    try:
+        command = subprocess.Popen(command_arguments, close_fds=True)
+        deadline = None if options.timeout_seconds is None else time.monotonic() + options.timeout_seconds
+        with selectors.DefaultSelector() as selector:
+            selector.register(options.owner_fd, selectors.EVENT_READ)
+            selector.register(wake_read, selectors.EVENT_READ)
+            while command.poll() is None and not stopping:
+                wait_seconds = CHECK_SECONDS
+                if deadline is not None:
+                    wait_seconds = min(wait_seconds, deadline - time.monotonic())
+                    if wait_seconds <= 0:
+                        break
+                events = selector.select(wait_seconds)
+                owner_closed = False
+                for key, _ in events:
+                    if key.fd == wake_read:
+                        with contextlib.suppress(BlockingIOError):
+                            os.read(wake_read, 64)
+                    elif key.fd == options.owner_fd and not os.read(options.owner_fd, 1):
+                        owner_closed = True
+                if owner_closed:
                     break
-            if selector.select(wait_seconds) and not os.read(options.owner_fd, 1):
-                break
+    finally:
+        signal.set_wakeup_fd(previous_wakeup)
+        signal.signal(signal.SIGCHLD, previous_chld)
+        os.close(wake_read)
+        os.close(wake_write)
     os.close(options.owner_fd)
     if command.returncode is None or options.retire_group_after_exit:
         retire_group(command, options.grace_seconds)

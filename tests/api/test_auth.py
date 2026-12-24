@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import time
 
+import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
@@ -51,6 +52,9 @@ def _make_client(tokens, evaluation_tokens=None) -> TestClient:
     app.router.add_post("/reef/scenarios/{scenario}/artifacts/{artifact_id}/evaluation/v1/{route:.+}", _ok)
     app.router.add_post("/reef/scenarios/{scenario}/artifacts/{artifact_id}/v1/{route:.+}", _ok)
     app.router.add_get("/reef/scenarios/{scenario}/evaluation/v1/{route:.+}", _ok)
+    app.router.add_post("/reef/scenarios/{scenario}/models/{model}/v1/service-token", _service_token)
+    app.router.add_post("/reef/scenarios/{scenario}/models/{model}/v1/{route:.+}", _ok)
+    app.router.add_get("/reef/scenarios/{scenario}/models/{model}/v1/{route:.+}", _ok)
 
     async def _round(request: web.Request) -> web.Response:
         credential = round_credential(request)
@@ -63,13 +67,28 @@ def _make_client(tokens, evaluation_tokens=None) -> TestClient:
     return TestClient(TestServer(app))
 
 
-def test_scheme_is_case_insensitive() -> None:
+def test_bearer_tokens_check_the_credential_and_leave_health_public() -> None:
     async def run() -> None:
-        client = _make_client("secret")
-        async with client:
-            for scheme in ("Bearer", "bearer", "BEARER", "BeArEr"):
-                resp = await client.get("/protected", headers={"Authorization": f"{scheme} secret"})
-                assert resp.status == 200, scheme
+        async with _make_client(["secret", "older-token"]) as client:
+            for authorization, status in (
+                ("Bearer secret", 200),
+                ("bearer secret", 200),
+                ("BEARER secret", 200),
+                ("BeArEr secret", 200),
+                ("BEARER older-token", 200),
+                ("Bearer SECRET", 401),
+                ("Bearer nope", 401),
+                ("Basic secret", 401),
+                ("BearerSecret secret", 401),
+                ("Bearer", 401),
+                ("Bearer ", 401),
+                ("", 401),
+                (None, 401),
+            ):
+                headers = {} if authorization is None else {"Authorization": authorization}
+                response = await client.get("/protected", headers=headers)
+                assert response.status == status, authorization
+            assert (await client.get("/healthz")).status == 200
 
     asyncio.run(run())
 
@@ -121,61 +140,6 @@ def test_an_evaluation_token_opens_the_evaluation_routes_alone() -> None:
             ):
                 resp = await client.request(method, path, headers={"Authorization": "Bearer rollout"})
                 assert resp.status == 401, (method, path)
-
-    asyncio.run(run())
-
-
-def test_credential_stays_case_sensitive() -> None:
-    async def run() -> None:
-        client = _make_client("secret")
-        async with client:
-            resp = await client.get("/protected", headers={"Authorization": "Bearer SECRET"})
-            assert resp.status == 401
-
-    asyncio.run(run())
-
-
-def test_malformed_or_wrong_scheme_is_rejected() -> None:
-    async def run() -> None:
-        client = _make_client("secret")
-        async with client:
-            for header in ("", "Bearer", "Bearer ", "Basic secret", "BearerSecret secret"):
-                resp = await client.get("/protected", headers={"Authorization": header})
-                assert resp.status == 401, header
-            resp = await client.get("/protected")
-            assert resp.status == 401
-
-    asyncio.run(run())
-
-
-def test_wrong_token_is_rejected() -> None:
-    async def run() -> None:
-        client = _make_client("secret")
-        async with client:
-            resp = await client.get("/protected", headers={"Authorization": "Bearer nope"})
-            assert resp.status == 401
-
-    asyncio.run(run())
-
-
-def test_multiple_accepted_tokens_all_match_any_case() -> None:
-    async def run() -> None:
-        client = _make_client(["one", "two"])
-        async with client:
-            first = await client.get("/protected", headers={"Authorization": "bearer one"})
-            second = await client.get("/protected", headers={"Authorization": "BEARER two"})
-            assert first.status == 200
-            assert second.status == 200
-
-    asyncio.run(run())
-
-
-def test_healthz_reachable_without_credentials() -> None:
-    async def run() -> None:
-        client = _make_client("secret")
-        async with client:
-            resp = await client.get("/healthz")
-            assert resp.status == 200
 
     asyncio.run(run())
 
@@ -321,15 +285,17 @@ def test_a_round_token_opens_the_round_routes_of_its_scenario_alone() -> None:
     asyncio.run(run())
 
 
-def test_a_src_token_opens_the_unrecorded_calls_to_its_scenarios_model_alone() -> None:
+@pytest.mark.parametrize("model", ["evaluation", "models/judge"], ids=["served model", "named model"])
+def test_a_src_token_opens_the_unrecorded_model_calls_of_its_scenario_alone(model: str) -> None:
+    call = f"/reef/scenarios/mine/{model}/v1/chat/completions"
+
     async def run() -> None:
-        call = "/reef/scenarios/mine/evaluation/v1/chat/completions"
         async with _make_client("secret") as client:
             # An OpenAI client sends the token as a Bearer credential, an Anthropic one in x-api-key.
             for headers in ({"Authorization": f"Bearer {round_token()}"}, {"x-api-key": round_token()}):
                 response = await client.post(call, headers=headers)
                 assert response.status == 200
-            service_token = "/reef/scenarios/mine/evaluation/v1/service-token"
+            service_token = f"/reef/scenarios/mine/{model}/v1/service-token"
             response = await client.post(service_token, headers={"x-api-key": round_token()})
             assert (response.status, await response.text()) == (200, "False")
 
@@ -338,6 +304,8 @@ def test_a_src_token_opens_the_unrecorded_calls_to_its_scenarios_model_alone() -
                 ("POST", call, round_token("other")),
                 ("POST", call, round_token(expires_at=int(time.time()) - 1)),
                 ("GET", call, round_token()),
+                ("POST", "/reef/scenarios/mine/models/v1/chat/completions", round_token()),
+                ("POST", "/reef/scenarios/mine/models/a/b/v1/chat/completions", round_token()),
                 # Calls that make a record, and evaluation calls that name an artifact or a component.
                 ("POST", "/v1/chat/completions", round_token()),
                 ("POST", "/reef/scenarios/mine/v1/chat/completions", round_token()),

@@ -181,13 +181,16 @@ def test_slime_args_accept_a_run_the_training_component_can_run(overrides) -> No
         ({"save_hf": "/tmp/hf/checkpoint"}, "{rollout_id}"),
         # The workers keep running through a job, so nothing releases and recreates them.
         ({"release_train": True}, "remove --release-train"),
+        # The loss family of these arguments computes no advantages.
+        ({"compute_advantages_and_returns": True}, "set disable-compute-advantages-and-returns"),
     ],
 )
 def test_slime_args_refuse_what_the_training_component_cannot_run(overrides, refusal) -> None:
+    from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
     from reef.train.slime_backend.reef_adapters.preflight import validate_slime_args
 
     with pytest.raises(ValueError, match=re.escape(refusal)):
-        validate_slime_args(component_args(**overrides), None)
+        validate_slime_args(component_args(**overrides), resolve_loss_family("sft"))
 
 
 @pytest.mark.unit

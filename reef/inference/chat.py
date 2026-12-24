@@ -216,6 +216,8 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         # {"enable_thinking": false}. A request's own chat_template_kwargs win key by key.
         self._chat_template_kwargs = template_kwargs_of(chat_template_kwargs, "chat_template_kwargs")
         self.closing_tag_warning = ClosingTagWarning()
+        self._token_text_cache_owner: object | None = None
+        self._token_text_cache: dict[int, tuple[str, list[int]]] = {}
 
     @property
     def client(self) -> NativeGenerateClient:
@@ -625,15 +627,33 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         message["tool_calls"] = tool_calls
         return message, True
 
+    def _token_logprob_cache_ready(self, token_ids: list[int]) -> bool:
+        tokenizer = self._tokenizer
+        if tokenizer is None or tokenizer is not self._token_text_cache_owner:
+            return False
+        return all(token_id in self._token_text_cache for token_id in token_ids)
+
     def _openai_logprobs(self, token_ids: list[int], log_probs: list[float]) -> list[dict[str, Any]]:
         tokenizer = self._require_tokenizer()
-        with self.tokenizer_lock:
-            decoded_tokens = [tokenizer.decode([token_id], skip_special_tokens=False) for token_id in token_ids]
+        if tokenizer is not self._token_text_cache_owner:
+            with self.tokenizer_lock:
+                if tokenizer is not self._token_text_cache_owner:
+                    self._token_text_cache = {}
+                    self._token_text_cache_owner = tokenizer
+        cache = self._token_text_cache
+        missing = [token_id for token_id in dict.fromkeys(token_ids) if token_id not in cache]
+        if missing:
+            with self.tokenizer_lock:
+                for token_id in missing:
+                    if token_id not in cache:
+                        token = tokenizer.decode([token_id], skip_special_tokens=False)
+                        cache[token_id] = (token, list(token.encode("utf-8")))
         values = []
-        for token, log_prob in zip(decoded_tokens, log_probs, strict=True):
+        for token_id, log_prob in zip(token_ids, log_probs, strict=True):
+            token, token_bytes = cache[token_id]
             selected = {
                 "token": token,
-                "bytes": list(token.encode("utf-8")),
+                "bytes": list(token_bytes),
                 "logprob": log_prob,
             }
             values.append(

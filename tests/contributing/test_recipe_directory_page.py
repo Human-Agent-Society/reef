@@ -102,7 +102,9 @@ def test_the_page_names_what_a_script_finds(tmp_path: Path) -> None:
     manifest = example_manifest(tmp_path, code_blocks(page(), "yaml")[1])
     summary = RoundSummary(0, "kept")
     context = RoundContext(manifest.name, manifest.version, 1, 1, None, None, {}, RecipeBudget(), history=(summary,))
-    network = RoundNetwork("https://reef.example/rounds/v1", "https://reef.example/evaluation")
+    network = RoundNetwork(
+        "https://reef.example/rounds/v1", "https://reef.example/models", "https://reef.example/evaluation"
+    )
     task = task_config(manifest, context, network)
     variables = {*task["solution"]["env"], *task["verifier"]["env"]} - set(manifest.src.secrets)
     document = context.document(for_tests=True)

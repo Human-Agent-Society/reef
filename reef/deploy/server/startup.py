@@ -57,6 +57,7 @@ from reef.evaluation.service.worker import EvaluationRolloutWorker
 from reef.execution.workers import SERVICE_NAMES, ServiceSet
 from reef.inference.api.routed_inference import InferenceRetryPolicy
 from reef.inference.contracts import InferenceHandler
+from reef.inference.named_models import NamedModels
 from reef.observability.factory import build_experiment_tracker, build_record_observer
 from reef.routing.adapter import RoutingAdapter
 from reef.routing.lifecycle import LifecycleSettings
@@ -593,6 +594,10 @@ def build_app(
             max_s=settings.inference_retry_max_s,
             timeout_s=settings.inference_retry_timeout_s,
         )
+    named_models = None
+    if "inference" in components:
+        # The process that serves inference reads the keys, so a missing one stops it here and no other process.
+        named_models = NamedModels.from_config(settings.inference_models, os.environ if environ is None else environ)
     record_retention = RecordRetention(max_bytes=settings.agent_record_retention_max_bytes)
     # A composite's model calls come back to this service, which answers only once the app listens: its local
     # cycles wait for that, so a harness job started by the preload never fails its calls into a skip.
@@ -648,6 +653,7 @@ def build_app(
             upstream_api_key=settings.upstream_api_key,
             inference_timeout_s=settings.inference_timeout_s,
             inference_connection_limit=settings.inference_connection_limit,
+            named_models=named_models,
         )
         app.cleanup_ctx.append(EndOnLeaseLoss(dispatcher).run)
         return app

@@ -28,6 +28,7 @@ from reef.core.config import ConfigArgument, interpolate_config, parse_config_va
 from reef.core.http.origins import console_origins
 from reef.core.model_metadata import ModelMetadata
 from reef.harness.runs.model_binding import ModelBinding
+from reef.inference.named_models import check_named_models
 from reef.observability.tracing import TracingSettings
 from reef.observability.wandb import WandbSettings
 from reef.routing.managed.settings import routing_deployment_settings
@@ -131,8 +132,9 @@ def service_config_from_mapping(config: Mapping[str, Any]) -> ServiceSettings:
 
 
 def check_component_sections(settings: ServiceSettings) -> None:
-    """Read the ``observability`` sections, and the models and the agent of the ``harness`` section, as the services
-    read them when they build their components. Raise ``ValueError`` for a section that its reader refuses.
+    """Read the ``observability`` sections, ``inference.models``, and the models and the agent of the ``harness``
+    section, as the services read them when they build their components. Raise ``ValueError`` for a section that its
+    reader refuses.
 
     Only a start of the whole deployment calls it, so that a wrong key stops ``reef serve`` before any process starts.
     One service, or a tool that reads the file for another section, does not: the reader of a section checks it. The
@@ -140,6 +142,7 @@ def check_component_sections(settings: ServiceSettings) -> None:
     """
     WandbSettings.from_mapping(settings.wandb_config)
     TracingSettings.from_mapping(settings.tracing_config)
+    check_named_models(settings.inference_models)
     if settings.harness_settings is None:
         return
     harness = HarnessDeploymentSettings.from_config(settings.harness_settings, setting="harness")

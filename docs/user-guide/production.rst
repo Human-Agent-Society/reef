@@ -217,9 +217,14 @@ A service that stops loses no work: its work waits in the queues until a process
      - With ``evaluation.on-stop: finish``, set ``evaluation.finish-timeout-s`` below the kill deadline of your
        process manager. A forced kill uses up an attempt, and the retry waits until the lease expires
 
-If the Slime training service stops unexpectedly or cannot confirm that its workers stopped, check Ray before
-starting a replacement. Verify that the old training workers have stopped and that the driver's placement group,
-if it had one, is ``REMOVED``. Leave the serving and rollout placement groups intact.
+If the Slime training service stops unexpectedly or cannot confirm that its workers stopped, check the old
+driver before restarting. It can outlive the service and start workers later.
+
+#. On the old host, look for ``python -m reef.train.slime_backend.driver <save root>/reef-jobs/<job ID>``.
+   Match the deployment's save root and the driver's first job. If that driver is still running, send SIGTERM
+   to that process only and wait for it to exit.
+#. In Ray, verify that the old training workers stopped and the driver's placement group, if any, is
+   ``REMOVED``. Leave the serving and rollout placement groups intact.
 
 Keep the state
 --------------
@@ -306,7 +311,9 @@ Back up first. The data store and each scenario database upgrade in one transact
 The upgrade rewrites old names in stored settings and evaluations to the current names. An older Reef then refuses
 the data store and a PostgreSQL record schema, so upgrade all services of the deployment together. A data store,
 record schema or SQLite scenario database that is newer than this version fails, and Reef changes nothing. To roll
-back, restore the backup.
+back, restore the backup. For the ``opsd`` algorithm, restore the Megatron checkpoints and the ``opsd-self-teacher/``
+directory beside them from the same backup. Otherwise an older Reef can start the self-teacher again from the
+student's weights.
 
 This version reads only ``reef-commit/9`` commits and ``reef-scenario/8`` scenario metadata, with no migration. For
 older formats, use a new deployment directory or schema, and create the scenarios again. Reef leaves the old data.

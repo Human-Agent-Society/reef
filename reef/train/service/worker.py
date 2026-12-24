@@ -87,7 +87,7 @@ from reef.artifact.backend import ArtifactBackend
 from reef.artifact.components import ComponentChecks
 from reef.core.errors import InternalError
 from reef.core.work.jobs import ArchiveCheckPayload, CheckResult, JobCheckPayload, JobResult, StoredCheckpoint
-from reef.core.work.queue import WorkItem
+from reef.core.work.queue import FINAL_STATES, WorkItem
 from reef.core.work.training import (
     CHECK_KIND_CONTRACT,
     CHECKS_QUEUE,
@@ -554,7 +554,7 @@ def discard_ended_content(
     and the log names the content that stays in the artifact store.
     """
     kept: list[str] = []
-    for item in queue.items(JOBS_QUEUE):
+    for item in queue.items(JOBS_QUEUE, states=FINAL_STATES, payload=False):
         if not item.final or item.ended_at is None or item.ended_at >= ended_before:
             continue
         names: tuple[str, ...] = ()

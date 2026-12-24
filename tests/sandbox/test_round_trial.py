@@ -93,7 +93,9 @@ def round_task(tmp_path: Path, *, tests: bool = True) -> tuple[RoundTask, Recipe
     (recipe / "recipe.yml").write_text(manifest_text)
     manifest = read_recipe_manifest(recipe)
     context = RoundContext("demo", "1", 0, 1, None, None, {}, manifest.budget)
-    task = write_round_task(recipe, manifest, context, RoundNetwork("http://api.test"), tmp_path / "round")
+    task = write_round_task(
+        recipe, manifest, context, RoundNetwork("http://api.test", "http://api.test/models"), tmp_path / "round"
+    )
     return task, manifest
 
 
