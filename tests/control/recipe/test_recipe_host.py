@@ -12,6 +12,7 @@ import socket
 import struct
 import subprocess
 import sys
+import time
 from dataclasses import replace
 
 import pytest
@@ -19,6 +20,7 @@ from tests.support.interface_control import MemoryControl
 from tests.support.recipe_host import EnvironSamples, PrintingSamples, ReadBackSamples
 
 from reef.config.settings import ServiceSettings
+from reef.control.recipe import channel
 from reef.control.recipe.channel import (
     ProcessConnection,
     RecipeChannel,
@@ -63,6 +65,19 @@ def test_a_frame_reads_back_and_a_broken_frame_is_refused() -> None:
     ):
         with pytest.raises(RecipeHostError, match=message):
             read_frame(io.BytesIO(data))
+
+
+def test_a_frame_wait_accepts_a_timeout_that_one_poll_refuses(monkeypatch: pytest.MonkeyPatch) -> None:
+    reader_descriptor, writer_descriptor = os.pipe()
+    with open(reader_descriptor, "rb", buffering=0) as reader, open(writer_descriptor, "wb", buffering=0) as writer:
+        write_frame(writer, {"answer": 1})
+        assert read_frame(reader, 30 * 24 * 3600) == {"answer": 1}
+        # A wait of several polls ends at its own timeout, not after the first poll.
+        monkeypatch.setattr(channel, "MAX_POLL_SECONDS", 0.01)
+        started_at = time.monotonic()
+        with pytest.raises(RecipeHostError, match=r"sent no frame in 0\.05 s"):
+            read_frame(reader, 0.05)
+        assert time.monotonic() - started_at >= 0.05
 
 
 def test_a_frame_wait_accepts_a_file_descriptor_above_1023() -> None:

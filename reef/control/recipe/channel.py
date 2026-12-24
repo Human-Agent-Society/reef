@@ -46,6 +46,10 @@ FrameStream = IO[bytes] | io.RawIOBase
 FRAME_TIMEOUT_SECONDS = 60.0
 
 
+#: The longest wait of one poll. ``poll`` counts milliseconds in a C int, so it refuses a wait above 24 days.
+MAX_POLL_SECONDS = 24 * 3600.0
+
+
 #: The seconds between two attempts to connect to a recipe that listens on a port, while it starts.
 CONNECT_RETRY_SECONDS = 0.2
 
@@ -76,8 +80,10 @@ def read_frame(stream: FrameStream, timeout_seconds: float | None = None) -> dic
         # Not select.select: it refuses a file descriptor above 1023, and control can have more files open.
         with selectors.PollSelector() as selector:
             selector.register(stream, selectors.EVENT_READ)
-            if not selector.select(timeout_seconds):
-                raise RecipeHostError(f"the recipe sent no frame in {timeout_seconds:g} s")
+            deadline = time.monotonic() + timeout_seconds
+            while not selector.select(min(deadline - time.monotonic(), MAX_POLL_SECONDS)):
+                if time.monotonic() >= deadline:
+                    raise RecipeHostError(f"the recipe sent no frame in {timeout_seconds:g} s")
     (length,) = struct.unpack(">I", read_exactly(stream, 4))
     if length > MAX_FRAME_BYTES:
         raise RecipeHostError(f"a frame of {length} bytes is longer than {MAX_FRAME_BYTES}")
