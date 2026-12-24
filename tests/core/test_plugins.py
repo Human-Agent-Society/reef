@@ -2,13 +2,22 @@
 
 from __future__ import annotations
 
+import logging
 from types import SimpleNamespace
 
 import pytest
 
 from reef.core import plugins
-from reef.core.plugins import ConfiguredPlugin, PluginConfigError, PluginReference, resolve_plugin_class
+from reef.core.plugins import (
+    ConfiguredPlugin,
+    PluginConfigError,
+    PluginReference,
+    import_plugin_class,
+    resolve_plugin_class,
+    warn_older_plugin_class,
+)
 from reef.evaluation.harness.scoring import TaskScorer, VerifierRewardScorer
+from reef.samples.base import NoSamples, Samples
 
 MODULE = "tests.core.test_plugins"
 
@@ -131,3 +140,34 @@ def test_a_name_that_selects_no_class_is_refused(monkeypatch, name, match) -> No
             base=TaskScorer,
             setting="scorer",
         )
+
+
+@pytest.mark.unit
+def test_older_plugin_reference_warns_once_and_resolves_current_class(caplog: pytest.LogCaptureFixture) -> None:
+    older_scorer = "reef.evaluation.harness:VerifierRewardScorer"
+    current_scorer = "reef.evaluation.harness.scoring:VerifierRewardScorer"
+    older_samples = "reef.samples:NoSamples"
+    current_samples = "reef.samples.base:NoSamples"
+    warn_older_plugin_class.cache_clear()
+    try:
+        with caplog.at_level(logging.WARNING, logger="reef.core.plugins"):
+            assert import_plugin_class(older_scorer, TaskScorer, setting="scorer") is VerifierRewardScorer
+            assert import_plugin_class(older_scorer, TaskScorer, setting="scorer") is VerifierRewardScorer
+            assert len(caplog.records) == 1
+            first = caplog.records[0]
+            assert first.levelno == logging.WARNING
+            assert older_scorer in first.getMessage()
+            assert current_scorer in first.getMessage()
+
+            assert import_plugin_class(older_samples, Samples, setting="samples") is NoSamples
+            assert len(caplog.records) == 2
+            second = caplog.records[1]
+            assert second.levelno == logging.WARNING
+            assert older_samples in second.getMessage()
+            assert current_samples in second.getMessage()
+
+            caplog.clear()
+            assert import_plugin_class(current_scorer, TaskScorer, setting="scorer") is VerifierRewardScorer
+            assert caplog.records == []
+    finally:
+        warn_older_plugin_class.cache_clear()

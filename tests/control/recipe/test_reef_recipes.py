@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import subprocess
 import sys
 from dataclasses import dataclass, replace
@@ -28,7 +29,7 @@ from reef.control.recipe.base import Recipe, WeightTrainingRecipe
 from reef.control.recipe.config import recipe_config_from_mapping
 from reef.control.recipe.errors import RecipeConfigError
 from reef.control.recipe.loading import build_recipe, load_recipe
-from reef.control.recipe.registry import recipe_class_for
+from reef.control.recipe.registry import recipe_class_for, warn_older_recipe_class
 from reef.control.recipe.stages import PipelineSettings, PipelineSpec
 from reef.control.scenario.live_objects import LiveObjects, check_recipe_objects
 from reef.control.trainers.pipeline import TrainingPipeline
@@ -148,6 +149,37 @@ def test_recipe_class_resolver_has_no_method_short_names() -> None:
 def test_dotted_reference_resolves_an_external_recipe_class() -> None:
     assert recipe_class_for("reef.control.recipe.base:Recipe") is Recipe
     assert recipe_class_for(SLIME_BUILTIN_RECIPE) is SlimeBuiltinRecipe
+
+
+@pytest.mark.unit
+def test_older_recipe_reference_warns_once_and_resolves_current_class(caplog: pytest.LogCaptureFixture) -> None:
+    older_recipe = "reef.control.recipe:Recipe"
+    current_recipe = "reef.control.recipe.base:Recipe"
+    older_weight_recipe = "reef.control.recipe:WeightTrainingRecipe"
+    current_weight_recipe = "reef.control.recipe.base:WeightTrainingRecipe"
+    warn_older_recipe_class.cache_clear()
+    try:
+        with caplog.at_level(logging.WARNING, logger="reef.control.recipe.registry"):
+            assert recipe_class_for(older_recipe) is Recipe
+            assert recipe_class_for(older_recipe) is Recipe
+            assert len(caplog.records) == 1
+            first = caplog.records[0]
+            assert first.levelno == logging.WARNING
+            assert older_recipe in first.getMessage()
+            assert current_recipe in first.getMessage()
+
+            assert recipe_class_for(older_weight_recipe) is WeightTrainingRecipe
+            assert len(caplog.records) == 2
+            second = caplog.records[1]
+            assert second.levelno == logging.WARNING
+            assert older_weight_recipe in second.getMessage()
+            assert current_weight_recipe in second.getMessage()
+
+            caplog.clear()
+            assert recipe_class_for(current_recipe) is Recipe
+            assert caplog.records == []
+    finally:
+        warn_older_recipe_class.cache_clear()
 
 
 @pytest.mark.parametrize(

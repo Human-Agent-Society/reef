@@ -707,8 +707,9 @@ training job of Reef. A recipe directory, such as `GEPA <../evolve-your-harness.
      - The directories of the job, new for each job
    * - ``services``
      - ``Services``
-     - The models (``models``), the coding agent (``run_agent``), the check of a tree (``check``) and the evaluation
-       (``evaluate``). Take a model or an agent only from here
+     - The models (``models``), the coding agent (``run_agent``), the gateway for images, embeddings, speech and
+       decisions (``multimodal``), the check of a tree (``check``) and the evaluation (``evaluate``). Take a model, an
+       agent or a gateway only from here
 
 .. list-table::
    :header-rows: 1

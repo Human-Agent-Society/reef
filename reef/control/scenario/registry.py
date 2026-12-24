@@ -26,7 +26,7 @@ from typing import Any
 from reef.control.recipe.errors import RecipeConfigError
 from reef.control.scenario.admission import LoadedScenario, ScenarioAdmission, ScenarioLimits
 from reef.control.scenario.factory import ScenarioFactory
-from reef.control.scenario.live_objects import check_source_recipes, harness_adapter
+from reef.control.scenario.live_objects import check_method_configs, check_source_recipes, harness_adapter
 from reef.control.scenario.registration import ItemStart, ModelStart
 from reef.control.scenario.scenario import Scenario
 from reef.core.activation import ActivationRule
@@ -566,12 +566,13 @@ class ScenarioRegistry:
     def check_recipe(self, scenario: str, recipe: Mapping[str, Any]) -> None:
         """Check that ``scenario`` can mount ``recipe`` as its ``ScenarioSettings.recipe``
         (``ScenarioFactory.mounted_recipe``), and a recipe of a recipe source starts once in a recipe process
-        (``check_source_recipes``), and that its activation rule can activate an artifact
-        (``check_rule_can_activate``); the scenario need not exist. Raise ``ValueError`` for a recipe of another
-        shape, or one that the checks refuse."""
+        (``check_source_recipes``), that a harness recipe's method takes its config (``check_method_configs``), and
+        that its activation rule can activate an artifact (``check_rule_can_activate``); the scenario need not exist.
+        Raise ``ValueError`` for a recipe of another shape, or one that the checks refuse."""
         try:
             mounted = self.factory.mounted_recipe(scenario, checked_recipe(recipe))
             check_source_recipes(mounted, self.factory.live, scenario)
+            check_method_configs(mounted)
             check_rule_can_activate(mounted.activation_rule())
         except (PluginConfigError, RecipeConfigError) as exc:
             raise ValueError(f"scenario {scenario!r} refused the recipe: {exc}") from exc

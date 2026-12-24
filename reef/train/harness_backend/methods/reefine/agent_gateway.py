@@ -5,7 +5,7 @@ relays the model routes to the served model on the job's budget and serves
 the agent's tools, with what a candidate harness reaches in its trials too:
 
 - the multimodal routes (images, embeddings, speech, decisions) go to the
-  recipe's multimodal provider, and the job record keeps their status only;
+  deployment's multimodal provider, and the job record keeps their status only;
 - ``GET /models?modality=`` lists the provider's models, fetched with its key.
 
 The agent and every candidate harness it tries hold its one URL and nothing
@@ -27,7 +27,7 @@ from reef_client.serve import Exchange
 
 from reef.harness.gateway import AgentGateway, AgentTool, ModelCalls, refuse
 from reef.harness.runs.model_binding import ModelBinding
-from reef.train.harness_backend.methods.reefine.multimodal import MULTIMODAL_ROUTES, MultimodalProvider
+from reef.train.harness_backend.multimodal import MULTIMODAL_ROUTES, MultimodalProvider
 
 #: How much of a provider's refusal a trial reports back to the agent.
 MAX_ERROR_CHARS = 600

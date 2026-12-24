@@ -208,6 +208,30 @@ def test_a_page_key_opens_the_two_pages_of_its_scenario_and_nothing_else() -> No
     asyncio.run(run())
 
 
+def test_a_page_key_matches_the_raw_path_for_encoded_braces() -> None:
+    from aiohttp.test_utils import make_mocked_request
+    from multidict import CIMultiDict
+
+    from reef.core.http.auth import page_key_opens
+
+    digest = hashlib.sha256(b"secret").digest()
+    key = page_key_for_digest(digest, "mine")
+    request = make_mocked_request("GET", f"/reef/harness/requests/req%7B1%7D/page?scenario=mine&key={key}")
+    assert page_key_opens(request, (digest,)) is True
+    # Repeated scenario headers must all name the key's scenario.
+    mixed = CIMultiDict([("x-reef-scenario", "mine"), ("X-Reef-Scenario", "mine"), ("x-reef-scenario", "other")])
+    forged = make_mocked_request("GET", f"/reef/harness/requests/r1/page?scenario=mine&key={key}", headers=mixed)
+    assert page_key_opens(forged, (digest,)) is False
+    same = CIMultiDict([("x-reef-scenario", "mine"), ("X-Reef-Scenario", "mine")])
+    allowed = make_mocked_request("GET", f"/reef/harness/requests/r1/page?scenario=mine&key={key}", headers=same)
+    assert page_key_opens(allowed, (digest,)) is True
+    # An encoded slash stays inside one segment; a literal slash does not match a nested path.
+    encoded_slash = make_mocked_request("GET", f"/reef/harness/requests/a%2Fb/page?scenario=mine&key={key}")
+    assert page_key_opens(encoded_slash, (digest,)) is True
+    slash = make_mocked_request("GET", f"/reef/harness/requests/a/b/page?scenario=mine&key={key}")
+    assert page_key_opens(slash, (digest,)) is False
+
+
 def test_a_page_query_carries_the_key_of_the_service_token_the_request_presented() -> None:
     """A route hands out page links whose query carries the page key of the token that opened it, by the Bearer
     header or x-api-key; an evaluation token, which opens no page, gets none, and with authentication off the query
@@ -258,13 +282,15 @@ def test_a_round_token_opens_the_round_routes_of_its_scenario_alone() -> None:
     async def run() -> None:
         async with _make_client("secret") as client:
             headers = {"Authorization": f"Bearer {round_token()}"}
-            response = await client.get("/reef/scenarios/mine/rounds/v1/context", headers=headers)
+            response = await client.get("/reef/scenarios/mine/rounds/v1/round", headers=headers)
             assert (response.status, await response.text()) == (200, "src 3")
-            response = await client.post("/reef/scenarios/mine/rounds/v1/state", headers=headers)
+            response = await client.post("/reef/scenarios/mine/rounds/v1/propose", headers=headers)
             assert response.status == 200
             # Another scenario and a route that is no round route stay closed.
             for method, path in (
-                ("GET", "/reef/scenarios/other/rounds/v1/context"),
+                ("GET", "/reef/scenarios/other/rounds/v1/round"),
+                # A path below the round routes that names no round route.
+                ("GET", "/reef/scenarios/mine/rounds/v1/context"),
                 ("GET", "/protected"),
                 ("POST", "/reef/scenarios/mine/update"),
             ):
@@ -272,14 +298,14 @@ def test_a_round_token_opens_the_round_routes_of_its_scenario_alone() -> None:
                 assert response.status == 401, path
             # A scenario name with an escaped character is one path segment, and the token of that name opens it.
             escaped = {"Authorization": f"Bearer {round_token('a/b')}"}
-            response = await client.get("/reef/scenarios/a%2Fb/rounds/v1/context", headers=escaped)
+            response = await client.get("/reef/scenarios/a%2Fb/rounds/v1/round", headers=escaped)
             assert response.status == 200
             # The router keeps an invalid escape as it is; the token of a name that decodes it otherwise stays out.
             invalid = {"Authorization": f"Bearer {round_token('a\ufffdb')}"}
-            response = await client.get("/reef/scenarios/a%FFb/rounds/v1/context", headers=invalid)
+            response = await client.get("/reef/scenarios/a%FFb/rounds/v1/round", headers=invalid)
             assert response.status == 401
             literal = {"Authorization": f"Bearer {round_token('a%FFb')}"}
-            response = await client.get("/reef/scenarios/a%25FFb/rounds/v1/context", headers=literal)
+            response = await client.get("/reef/scenarios/a%25FFb/rounds/v1/round", headers=literal)
             assert response.status == 200
 
     asyncio.run(run())
@@ -330,12 +356,12 @@ def test_an_expired_or_altered_round_token_or_one_of_another_service_is_refused(
         async with _make_client("secret") as client:
             for token in (expired, f"{prefix}.{other_claims}.{signature}", f"{prefix}.{claims}.{'0' * 64}", foreign):
                 response = await client.get(
-                    "/reef/scenarios/mine/rounds/v1/context", headers={"Authorization": f"Bearer {token}"}
+                    "/reef/scenarios/mine/rounds/v1/round", headers={"Authorization": f"Bearer {token}"}
                 )
                 assert response.status == 401, token
             # The service token still opens a round route, with no round credential.
             response = await client.get(
-                "/reef/scenarios/mine/rounds/v1/context", headers={"Authorization": "Bearer secret"}
+                "/reef/scenarios/mine/rounds/v1/round", headers={"Authorization": "Bearer secret"}
             )
             assert (response.status, await response.text()) == (200, "none")
 

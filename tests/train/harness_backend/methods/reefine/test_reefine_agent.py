@@ -40,8 +40,8 @@ from reef.train.harness_backend.methods.reefine.agent import (
 )
 from reef.train.harness_backend.methods.reefine.agent_gateway import ReefineGateway
 from reef.train.harness_backend.methods.reefine.algorithm import ReefineMethod
-from reef.train.harness_backend.methods.reefine.multimodal import PRESETS, MultimodalProvider, MultimodalSettings
 from reef.train.harness_backend.methods.reefine.trial import trial_script
+from reef.train.harness_backend.multimodal import PRESETS, MultimodalProvider, MultimodalSettings
 from reef.train.harness_backend.workspace import Workspace
 
 REVIEW = {"result": "complete", "covered": ["reads answers aloud"], "uncovered": [], "delivers": True}
@@ -223,10 +223,11 @@ def agent_step(tmp_path: Path, models: ModelBindings) -> tuple[Workspace, Servic
 
 @pytest.mark.unit
 def test_the_agent_changes_the_steps_tree_tries_it_and_the_step_publishes_it_reviewed(tmp_path, upstream) -> None:
-    # The method takes the agent from its job's services, and its gateway from its own config.
-    method = ReefineMethod(30.0, MultimodalSettings(PRESETS["openrouter"], f"{upstream.url}/api", "sk-or-test"))
+    # The method takes the agent and the multimodal gateway from its job's services.
     agent = AgentSettings("pi", LocalExecutor(), 60.0, str(fake_pi(tmp_path)))
-    result, activity = reefine_step(tmp_path, method, JobData("demo:1", (), request=ASK), served_of(upstream), agent)
+    gateway = MultimodalSettings(PRESETS["openrouter"], f"{upstream.url}/api", "sk-or-test")
+    data = JobData("demo:1", (), request=ASK)
+    result, activity = reefine_step(tmp_path, ReefineMethod(30.0), data, served_of(upstream), agent, gateway)
     metrics = result.metrics
     assert metrics["selected"] is True and metrics["patch"] == {"extensions/speak.ts": SPEAK}
     notes = metrics["method_notes"]
@@ -245,6 +246,9 @@ def test_the_agent_changes_the_steps_tree_tries_it_and_the_step_publishes_it_rev
     # The trial's speech call reached the provider, and its refusal is in the step's call record for the agent.
     speech = [r for r in upstream.requests if r["path"] == "/api/v1/audio/speech"]
     assert speech and speech[0]["body"]["model"] == "not/real"
+    # The gateway adds the operator's key; no file of the job holds it.
+    assert speech[0]["auth"] == "Bearer sk-or-test"
+    assert not any(b"sk-or-test" in path.read_bytes() for path in job_dir.rglob("*") if path.is_file())
     calls = json.loads((job_dir / "calls.json").read_text())
     assert any(entry.get("path") == "/v1/audio/speech" and entry.get("status") == 400 for entry in calls)
     # The live activity tells the run as it went: the agent's start, its check and trial, the refused speech call,
@@ -257,6 +261,16 @@ def test_the_agent_changes_the_steps_tree_tries_it_and_the_step_publishes_it_rev
     assert refused and refused[0]["failed"] and refused[0]["text"].startswith("/v1/audio/speech not/real → 400")
     assert any(line["kind"] == "agent" and "exited 0" in line["text"] for line in activity)
     assert kinds[-2:] == ["model", "model"] and activity[-1]["text"].startswith("served-model answered in")
+
+
+@pytest.mark.unit
+def test_without_a_gateway_the_trials_speech_call_answers_501(tmp_path, upstream) -> None:
+    agent = AgentSettings("pi", LocalExecutor(), 60.0, str(fake_pi(tmp_path)))
+    data = JobData("demo:1", (), request=ASK)
+    result, _ = reefine_step(tmp_path, ReefineMethod(30.0), data, served_of(upstream), agent)
+    checks = (Path(result.metrics["step_record"]) / "output" / "agent-checks.jsonl").read_text()
+    assert "spoke with status 501" in checks
+    assert [request["path"] for request in upstream.requests if "audio" in request["path"]] == []
 
 
 @pytest.mark.unit
