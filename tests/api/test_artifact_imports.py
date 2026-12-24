@@ -446,6 +446,26 @@ def test_an_import_whose_store_fails_after_it_made_the_content_leaves_no_content
 
 
 @pytest.mark.unit
+def test_an_import_whose_cleanup_fails_on_the_file_system_returns_its_artifact(tmp_path, monkeypatch, caplog) -> None:
+    value, _, _ = dispatcher(tmp_path)
+    value.lifecycle.registry.get_or_create("math")
+    files = weights(tmp_path / "files")
+
+    def _no_marker(contents: InMemoryContents, name: str) -> None:
+        raise PermissionError("the cache directory is read-only")
+
+    monkeypatch.setattr(InMemoryContents, "discard", _no_marker)
+    try:
+        imported = value.artifacts.import_artifact(
+            "math", opened(files), None, source=source(files), directory=store(tmp_path)
+        )
+        assert value.artifacts.list_artifacts("math")[0]["artifact_id"] == imported.artifact_id
+        assert "could not discard the stored content" in caplog.text
+    finally:
+        value.close()
+
+
+@pytest.mark.unit
 def test_an_import_into_a_scenario_that_is_deleted_meanwhile_leaves_no_content(tmp_path, monkeypatch) -> None:
     value, _, _ = dispatcher(tmp_path)
     scenario = value.lifecycle.registry.get_or_create("math")

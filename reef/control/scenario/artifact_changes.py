@@ -289,7 +289,7 @@ class ArtifactChanges:
         """Discard the content of ``store_import``; a snapshot made of it keeps its files. A failure is logged."""
         try:
             self.commits.repository.backend.contents.discard(str(stored.content))
-        except ArtifactError:
+        except (ArtifactError, OSError):
             logger.warning("scenario %s: could not discard the stored content %s", self.commits.name, stored.content)
 
     def commit_import(

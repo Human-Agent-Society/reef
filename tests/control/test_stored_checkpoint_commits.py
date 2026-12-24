@@ -281,8 +281,12 @@ def test_a_delete_during_the_upload_of_an_import_leaves_no_content_and_no_clone(
                 source={"uri": "file:///given/", "version": "v1"},
                 directory=tmp_path / "import-work",
             )
+        # A GIT_DIR of the environment would name another repository than the remote.
         refs = subprocess.run(
-            ["git", "for-each-ref", "--format=%(refname)"], cwd=remote, check=True, capture_output=True, text=True
+            ["git", "--git-dir", str(remote), "for-each-ref", "--format=%(refname)"],
+            check=True,
+            capture_output=True,
+            text=True,
         ).stdout
         assert stored[0].startswith("refs/reef/contents/") and "refs/reef/contents/" not in refs
         assert not [path for path in (tmp_path / "control" / "work").iterdir() if not path.name.startswith(".")]

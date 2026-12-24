@@ -194,14 +194,17 @@ class GitLFSContents(StoredContents):
             self.mark_discarded((commit,))
             try:
                 self.workspace.push(RefUpdate(ref_name, None, commit))
-                self.workspace.forget_commits((commit,))
-                return
             except ArtifactPublicationError:
-                # Another process can remove the ref or store other content meanwhile.
+                # The answer of the push can be lost, and another process can remove the ref or store other content
+                # meanwhile.
                 current = self.workspace.ls_remote(ref_name).get(ref_name)
                 if current == commit:
                     raise
-                commit = current
+            else:
+                current = None
+            # The ref no longer holds the commit.
+            self.workspace.forget_commits((commit,))
+            commit = current
 
     def discard_all(self) -> None:
         """Delete every content ref of the scenario, in groups that fit on a command line, and mark their cache

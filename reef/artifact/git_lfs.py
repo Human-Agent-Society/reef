@@ -423,7 +423,8 @@ class GitLFSRepositoryBackend(RepositoryBackend):
         advance_head: bool,
     ) -> SnapshotRef:
         """Store the files of the local ``directory`` as the child of the head ``parent``, or as a root for None, and
-        publish the snapshot (``push_snapshot``). Then fill its cache entry from the files."""
+        publish the snapshot (``push_snapshot``). Then fill its cache entry from the files, unless ``directory`` holds
+        a symbolic link: the files behind a link can change later, and the entry must keep the committed bytes."""
         files = own_files(parent, metadata)
         with self._workspace.lock, self._workspace.source_files(directory) as (source, listed):
             paths = tuple(path for path in listed if path not in files)
@@ -439,7 +440,8 @@ class GitLFSRepositoryBackend(RepositoryBackend):
                 commit = self.commit_snapshot_files(changes, files, parent)
                 self._workspace.upload_objects(object_ids)
                 published = self.push_snapshot(commit, refs, self.publication_target(commit, parent, advance_head))
-            self.cache_snapshot(commit, source, paths, files)
+            if source == directory:
+                self.cache_snapshot(commit, source, paths, files)
         return published
 
     def commit_snapshot_files(self, changes: str, files: Mapping[str, str], parent: str | None) -> str:
