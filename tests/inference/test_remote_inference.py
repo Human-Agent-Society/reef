@@ -2722,6 +2722,24 @@ def test_a_compressed_weight_stream_unpacks_when_its_first_chunk_is_short(tmp_pa
     assert (tmp_path / "out" / "config.json").read_bytes() == b"{}"
 
 
+def test_an_empty_weight_stream_is_refused_without_waiting(tmp_path):
+    from reef.inference.remote.server_weights import StreamQueueReader, unpack_archive
+
+    loop = asyncio.new_event_loop()
+    try:
+        reader = StreamQueueReader(loop, asyncio.Event())
+        reader.chunks.put_nowait(None)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            unpacking = pool.submit(unpack_archive, reader, tmp_path / "out")
+            try:
+                with pytest.raises(tarfile.ReadError):
+                    unpacking.result(timeout=10)
+            finally:
+                reader.abort()
+    finally:
+        loop.close()
+
+
 def test_streaming_weight_upload_accepts_trailing_tar_padding_across_chunks(component, tmp_path):
     url, events, work_dir, _ = component
     started_service(url)

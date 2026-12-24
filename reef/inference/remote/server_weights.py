@@ -31,6 +31,7 @@ class StreamQueueReader(io.RawIOBase):
     ``loop`` and ``space_event`` signal the async producer when the reader frees queue capacity or exits.
     ``closed_event`` unblocks ``read()`` on abort or cancellation. ``stream_error`` stores an upload failure
     reported by the producer under ``lock``. ``remainder`` holds unread bytes from the last popped chunk.
+    ``ended`` becomes True when ``read()`` takes the EOF marker; each later read then returns ``b""`` at once.
     Purpose: ``RemoteInferenceWeights.load_weights`` passes incoming bytes straight to
     ``tarfile.open(..., mode="r|*")`` without writing a temporary ``.tar`` file on disk.
     """
@@ -43,6 +44,7 @@ class StreamQueueReader(io.RawIOBase):
         self.lock = threading.Lock()
         self.stream_error: BaseException | None = None
         self.remainder = b""
+        self.ended = False
 
     def readable(self) -> bool:
         return True
@@ -67,6 +69,8 @@ class StreamQueueReader(io.RawIOBase):
                 error = self.stream_error
             if error is not None:
                 raise error
+            if self.ended:
+                return b""
             try:
                 item = self.chunks.get(timeout=0.05)
             except queue.Empty:
@@ -79,6 +83,7 @@ class StreamQueueReader(io.RawIOBase):
                 continue
             self.notify_space()
             if item is None:
+                self.ended = True
                 return b""
             if size is None or size < 0 or len(item) <= size:
                 return item
