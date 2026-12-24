@@ -610,7 +610,8 @@ class GroupLauncher(EngineGroupLauncher):
 
     ``engines`` maps the name of each group that started to its engines, and ``stopped`` lists the names of the
     groups that stopped, in order. ``stops_of_all`` counts the calls of ``stop_all``. ``refuse_start`` makes a start
-    raise before it reaches an engine, and ``fail_loads`` makes every load of a group that starts later fail.
+    raise before it reaches an engine, and ``fail_loads`` makes every load of a group that starts later fail. ``fail_stops``
+    makes a stop raise before it reaches the engines.
     """
 
     def __init__(self, capacity: int = 2) -> None:
@@ -621,6 +622,7 @@ class GroupLauncher(EngineGroupLauncher):
         self.owner_sequence: int | None = None
         self.refuse_start = False
         self.fail_loads = False
+        self.fail_stops = False
         self.handlers: dict[str, Handler] = {}
 
     @property
@@ -665,6 +667,8 @@ class GroupLauncher(EngineGroupLauncher):
         return group
 
     def stop_group(self, name: str, group: FullWeightServingRuntime) -> None:
+        if self.fail_stops:
+            raise OSError("the component does not answer")
         self.stopped.append(name)
         group.shutdown()
 
@@ -799,6 +803,26 @@ def test_an_idle_group_stops_only_when_a_group_of_another_model_needs_its_gpus(t
     assert launcher.stopped == [full(1)] and serving.idle == {} and serving.active["math"] == full(2)
     with pytest.raises(ReefError, match="each of the 3 engine groups"):
         serving.serve_artifact(a, scenario="math", serving_config={})
+
+
+def test_a_group_that_did_not_stop_keeps_its_gpus_until_a_later_stop_succeeds(tmp_path):
+    launcher = GroupLauncher(capacity=1)
+    serving = opened(EngineGroupsRuntime(launcher))
+    a, b, _ = checkpoints(tmp_path)
+    serving.set_scenario_model("code", "org/coder")
+    serving.stop_serving(group_route(full(1), "a", serving.activate_checkpoint(a, scenario="math")))
+    launcher.fail_stops = True
+    for _ in range(2):
+        with pytest.raises(ReefError, match="did not stop"):
+            serving.activate_checkpoint(b, scenario="code")
+    # The group serves no checkpoint again, also not one of its own model.
+    with pytest.raises(ReefError, match="did not stop"):
+        serving.activate_checkpoint(a, scenario="math")
+    assert list(serving.retiring) == [full(1)] and serving.idle == {} and list(launcher.engines) == [full(1)]
+    launcher.fail_stops = False
+    serving.activate_checkpoint(b, scenario="code")
+    assert launcher.stopped == [full(1)] and serving.retiring == {}
+    assert list(serving.groups) == [engine_group_name("full", 2, "org/coder")]
 
 
 def test_a_group_that_fails_its_release_or_its_next_load_stops(tmp_path, monkeypatch):

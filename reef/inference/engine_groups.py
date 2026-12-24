@@ -139,7 +139,8 @@ class EngineGroupLauncher(ABC):
     def stop_group(self, name: str, group: SavedWeightServingRuntime) -> None:
         """Shut ``group``, which ``start_group(name)`` returned, down and stop its engines, which frees its GPUs.
 
-        The engines stop also when the shutdown raises; then the call raises that error after the stop.
+        The engines stop also when the shutdown raises; then the call raises that error after the stop. After a call
+        that raised, the caller can call it again, and the group's GPUs count as taken until a stop succeeds.
         """
 
 
@@ -313,15 +314,17 @@ class EngineGroupsRuntime(LaunchedGroupsRuntime[FullWeightServingRuntime]):
     Values: as in ``LaunchedGroupsRuntime``, and: ``groups`` maps the name of each running group to its
     ``FullWeightServingRuntime``, and ``bindings`` maps the name of each group that holds a verified checkpoint to its
     ``GroupBinding``; no two bindings name the same checkpoint of one scenario. ``idle`` maps the name of each
-    released group to its runtime, the earliest release first: its engines run paused and serve no checkpoint. No
-    name is in both ``groups`` and ``idle``, and together they are at most ``launcher.capacity``. ``active`` maps
-    each scenario that has an active checkpoint to the name of its group, which ``bindings`` holds with that scenario.
+    released group to its runtime, the earliest release first: its engines run paused and serve no checkpoint.
+    ``retiring`` maps the name of each group whose stop failed to its runtime: its engines may still hold their GPUs,
+    and it serves no checkpoint again. A name is in at most one of these three, and together they are at most
+    ``launcher.capacity``. ``active`` maps each scenario that has an active checkpoint to the name of its group,
+    which ``bindings`` holds with that scenario.
 
     Each served checkpoint has its own group of its scenario's model, on GPUs that no other group holds. A scenario's
     first activation takes a group (``take_group``): an idle one of the model, else a new one. A later activation of
     another checkpoint of the scenario loads into the group of its active checkpoint, in place, as one full-weight
-    runtime does; the other groups keep their checkpoints. A checkpoint that the scenario serves beside the active one (``serve_artifact``) gets a group of its own. A group becomes idle
-    when ``stop_serving`` releases its checkpoint. Its GPUs stay taken until a group of another model needs them, so
+    runtime does; the other groups keep their checkpoints. A checkpoint that the scenario serves beside the active one
+    (``serve_artifact``) gets a group of its own. A group becomes idle when ``stop_serving`` releases its checkpoint. Its GPUs stay taken until a group of another model needs them, so
     the next checkpoint of the same model needs no engine start. When every group that the GPUs hold serves a
     checkpoint, a load that needs one more raises ``ReefError`` and changes no binding.
 
@@ -342,25 +345,39 @@ class EngineGroupsRuntime(LaunchedGroupsRuntime[FullWeightServingRuntime]):
         super().__init__(launcher)
         self.groups: dict[str, FullWeightServingRuntime] = {}
         self.idle: dict[str, FullWeightServingRuntime] = {}
+        self.retiring: dict[str, FullWeightServingRuntime] = {}
         self.bindings: dict[str, GroupBinding] = {}
         self.active: dict[str, str] = {}
 
     def named_groups(self) -> tuple[tuple[str, SavedWeightServingRuntime], ...]:
-        return (*self.groups.items(), *self.idle.items())
+        return (*self.groups.items(), *self.idle.items(), *self.retiring.items())
 
     def take_group(self, model: str, refusal: str) -> tuple[str, FullWeightServingRuntime]:
         """An idle group of ``model``, the latest one released, else a new one (``start_group``), with its name.
 
-        When the GPUs hold no further group, the group that is idle for the longest time stops first. The result is
-        in neither ``groups`` nor ``idle``. Raise as ``start_group`` does, and when that stop raises.
+        When the GPUs hold no further group, the groups of ``retiring`` stop first, then the idle ones, the earliest
+        release first, until one stopped. The result is in none of the collections. Raise as ``start_group`` does, and
+        ``ReefError`` when the GPUs hold no further group because a group of ``retiring`` did not stop.
         """
         for name in reversed(self.idle):
             if self.idle[name].model_path == model:
                 return name, self.idle.pop(name)
-        if self.idle and len(self.named_groups()) >= self.launcher.capacity:
-            name = next(iter(self.idle))
-            self.launcher.stop_group(name, self.idle.pop(name))
+        for name in (*self.retiring, *self.idle):
+            if len(self.named_groups()) < self.launcher.capacity:
+                break
+            self.retire(name, self.retiring.pop(name) if name in self.retiring else self.idle.pop(name))
+        if self.retiring and len(self.named_groups()) >= self.launcher.capacity:
+            raise ReefError(f"no GPUs are free: the engine groups {', '.join(self.retiring)} did not stop")
         return self.start_group(model, refusal)
+
+    def retire(self, name: str, group: FullWeightServingRuntime) -> None:
+        """Stop ``group``, which no collection holds. When the stop raises, log the error and keep the group in
+        ``retiring``, because its engines may still hold their GPUs; ``take_group`` stops it again."""
+        try:
+            self.launcher.stop_group(name, group)
+        except Exception:
+            logger.exception("the engine group %s did not stop; its GPUs stay reserved until a stop succeeds", name)
+            self.retiring[name] = group
 
     @property
     def served_artifact_capacity(self) -> int:
@@ -406,7 +423,7 @@ class EngineGroupsRuntime(LaunchedGroupsRuntime[FullWeightServingRuntime]):
         except BaseException:
             if taken:
                 # Its engines may be the cause of the failure, so a retry gets new engines.
-                self.launcher.stop_group(name, self.groups.pop(name))
+                self.retire(name, self.groups.pop(name))
             raise
         self.bindings[name] = GroupBinding(
             scenario,
@@ -468,7 +485,7 @@ class EngineGroupsRuntime(LaunchedGroupsRuntime[FullWeightServingRuntime]):
     def release(self, name: str) -> None:
         """Forget the binding of the group ``name`` and make the group idle, with its engines paused.
 
-        A group whose engines do not pause stops instead; an error of that stop raises after the group is forgotten.
+        A group whose engines do not pause stops instead (``retire``).
         """
         group = self.groups.pop(name)
         binding = self.bindings.pop(name, None)
@@ -478,7 +495,7 @@ class EngineGroupsRuntime(LaunchedGroupsRuntime[FullWeightServingRuntime]):
             group.release_checkpoint()
         except Exception:
             logger.exception("the engine group %s did not pause after its release, so it stops", name)
-            self.launcher.stop_group(name, group)
+            self.retire(name, group)
         else:
             self.idle[name] = group
 
@@ -498,8 +515,7 @@ class EngineGroupsRuntime(LaunchedGroupsRuntime[FullWeightServingRuntime]):
     def release_unreferenced_artifacts(self, retained: Collection[ServedArtifact]) -> None:
         """Release each group whose route has a URL and model name that no route of ``retained`` has (``release``).
 
-        A group that a route of ``retained`` uses stays, also one that waits for its scheduled stop. A release that
-        raises ends the call after the group is forgotten; the next call releases the groups after it.
+        A group that a route of ``retained`` uses stays, also one that waits for its scheduled stop.
         """
         used = {(route.url, route.model_name) for route in retained}
         with self.lock:

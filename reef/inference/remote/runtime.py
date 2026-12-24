@@ -444,12 +444,15 @@ class RemoteEngineGroupLauncher(EngineGroupLauncher):
         try:
             group.open()
         except BaseException:
-            self.stop_group(name, group)
+            try:
+                self.stop_group(name, group)
+            finally:
+                # No caller knows this group, so nothing stops it again.
+                self.placements.pop(name, None)
             raise
         return group
 
     def stop_group(self, name: str, group: SavedWeightServingRuntime) -> None:
-        self.placements.pop(name, None)
         try:
             group.shutdown()
         finally:
@@ -459,6 +462,8 @@ class RemoteEngineGroupLauncher(EngineGroupLauncher):
             # A group's engines hold its GPUs until they stop; the component then frees them for the next group.
             with closing(self.control(engines.base_url)) as control:
                 control.call(*remote.STOP)
+            # Only after the stop: until then the component's GPUs are not free for another group.
+            self.placements.pop(name, None)
 
 
 class RemoteServingRuntimeFactory(RuntimeFactory):
