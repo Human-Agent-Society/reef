@@ -27,7 +27,10 @@ def test_changes_outside_the_package_and_its_inputs_skip_the_contracts(selection
 
 
 def test_a_module_edit_with_known_imports_skips_the_contracts(selection: ModuleType) -> None:
-    head = BASE_MODULE.replace("json.loads(text)", "json.loads(text.open('rb').read())") + "import os\n"
+    head = (
+        BASE_MODULE.replace("json.loads(text)", "json.loads(open(text, 'rb').read() or text.open('rb').read())")
+        + "import os\n"
+    )
     result = selection.wheel_suite(
         [modified(selection, "reef/core/example.py")], {"reef/core/example.py": (BASE_MODULE, head)}, frozenset()
     )
@@ -90,6 +93,7 @@ def test_a_new_moved_or_removed_module_runs_the_contracts_only_for_what_it_adds(
         "STREAM = open(\n    'README.md',\n    encoding='utf-8',\n)\n",
         "STREAM = open(file=f'{read}.md')\n",
         "STREAM = open(b'README.md')\n",
+        "TEXT = pathlib.Path(read.__name__, 'README.md').read_text()\n",
         "STREAM = open('templates/' + read.__name__)\n",
     ],
 )

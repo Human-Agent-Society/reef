@@ -100,16 +100,21 @@ def top_level_imports(source: str) -> set[str]:
 
 
 def literal_paths(source: str) -> set[str]:
-    """The text of each first argument or ``file`` of ``open`` or ``Path`` in ``source`` that has a string or bytes
-    literal in it.
+    """The text of each argument in ``source`` that gives ``open`` or ``Path`` a path, or a part of one, and has a
+    string or bytes literal in it.
 
     A relative path starts at the working directory, which is the checkout in the source suite only. Raises
     ``SyntaxError`` if ``source`` does not parse."""
     paths = set()
     for node in ast.walk(ast.parse(source)):
-        # ``path.open("rb")`` is no match: its string is a mode.
-        if isinstance(node, ast.Call) and ast.unparse(node.func) in {"open", "io.open", "Path", "pathlib.Path"}:
-            arguments = node.args[:1] + [keyword.value for keyword in node.keywords if keyword.arg == "file"]
+        if not isinstance(node, ast.Call):
+            continue
+        called = ast.unparse(node.func)
+        # Every argument of ``Path`` is a part of the path. The second argument of ``open``, and the first of
+        # ``path.open``, is a mode.
+        if called in {"open", "io.open", "Path", "pathlib.Path"}:
+            positional = node.args if called.endswith("Path") else node.args[:1]
+            arguments = positional + [keyword.value for keyword in node.keywords if keyword.arg == "file"]
             paths.update(
                 ast.unparse(argument)
                 for argument in arguments
