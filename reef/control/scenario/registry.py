@@ -675,7 +675,7 @@ class ScenarioRegistry:
         stopped: list[Trainer] = []
         busy: set[str] = set()
         if current is None:
-            busy = self.factory.running_components(scenario) - trained
+            busy = self.factory.running_jobs(scenario).keys() - trained
         else:
             for entry in current.trainers:
                 if not entry.trainer.trains:

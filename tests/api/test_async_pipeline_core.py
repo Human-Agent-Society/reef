@@ -285,7 +285,7 @@ def _fail_commits(monkeypatch: pytest.MonkeyPatch, count: int | None = None) -> 
 
 
 @pytest.mark.unit
-def test_a_lost_submission_commit_resubmits_the_same_job(start_dispatcher, monkeypatch) -> None:
+def test_a_lost_submission_commit_records_the_job_that_the_queue_took(start_dispatcher, monkeypatch) -> None:
     component, dispatcher = start_dispatcher()
     submit = JobQueueComponent.submit
     submissions: list[str] = []
@@ -301,10 +301,11 @@ def test_a_lost_submission_commit_resubmits_the_same_job(start_dispatcher, monke
     file_request(dispatcher, "math", "t1")
     _wait_for_jobs(dispatcher, 1)
 
-    # The retry names the same job, so the component trains it once.
+    # The retry finds the job in the queue and records it, so the component trains it once.
     assert len(failures) == dispatcher.lifecycle.errors.failure_count("math") == 1
-    assert len(submissions) == 2 and submissions[0] == submissions[1]
-    assert len(component.calls) == 1
+    assert [job.job_id for job in component.calls] == submissions
+    history = dispatcher.lifecycle.registry.get_or_create("math").store.history()
+    assert {row.training_job_id for row in history} == set(submissions)
 
 
 @pytest.mark.unit

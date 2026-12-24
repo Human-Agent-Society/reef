@@ -110,9 +110,12 @@ def test_a_round_with_tests_serves_their_choice_and_the_next_round_reads_its_sum
             dispatcher, RoundTrialResult(None, check, pack_carry({PurePosixPath("/work/notes"): notes}))
         )
         assert first.round == 0 and first.config == {"lr": 1e-5} and first.history == ()
+        assert not loop.woken.is_set()
         loop.step_scenario("s")
         assert activation.served == [("s", candidate, None)]
         assert rounds.current().stage == "decided"
+        # The loop's thread opens the next round now, not after its interval.
+        assert loop.woken.is_set()
 
         # The next round opens with the decided round's summary and its carried files.
         loop.step_scenario("s")
