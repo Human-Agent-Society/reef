@@ -284,11 +284,7 @@ class InferenceReplica:
             },
             artifact_id=artifact_id,
         )
-        store = self.storage.open(parsed.scenario)
-        try:
-            store.records.append(item)
-        finally:
-            store.close()
+        self.storage.append_record(item)
         return item.agent_record_id
 
     def record_stream(

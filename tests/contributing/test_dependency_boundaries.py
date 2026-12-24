@@ -450,6 +450,7 @@ def test_scenario_storage_contract_and_state_have_only_domain_dependencies() -> 
         "reef.storage.scenario.store": (
             "reef.core",
             "reef.protocol.base",
+            "reef.protocol.records",
             "reef.storage.data.store",
             "reef.storage.data.tasks",
             "reef.storage.scenario.commits",

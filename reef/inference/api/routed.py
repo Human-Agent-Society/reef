@@ -72,11 +72,7 @@ class ReplicaRecords(RoutedRecords):
             raise ServiceUnavailableError("The registration of the scenario could not be read.") from exc
 
     def accept_record(self, item: AgentRecord) -> AgentRecord:
-        store = self.storage.open(item.scenario)
-        try:
-            return store.records.append_result(item).item
-        finally:
-            store.close()
+        return self.storage.append_record(item).item
 
 
 class ReplicaRouter:

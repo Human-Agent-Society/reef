@@ -466,7 +466,7 @@ class ItemRecordStore(RecordStore):
     """The records of one scenario as its record items in the data store (RFC #1219).
 
     Values: ``data`` is the data store, ``owner`` the scenario's owner, ``scenario`` the scenario and ``generation``
-    its generation (``DataStore.scenario_generation``) when the session opened. A record of the scenario is its
+    its generation (``DataStore.scenario_generation``) when the store was made. A record of the scenario is its
     record item ``record_item(r)``. The store reads the record items that the scenario made and still uses, as the
     records that it stored. An append sequence is the item's sequence. A
     read of another scenario gives nothing.
@@ -474,7 +474,8 @@ class ItemRecordStore(RecordStore):
     A retry of a record that ``RecordRetentionStore.prune`` deleted stores it again. ``observers`` is a tuple of
     record observers: each append gives them the records that it inserted for the first time (``notify_accepted``).
 
-    Purpose: ``SQLiteScenarioStorage`` and ``PostgresScenarioStorage`` give one to each session.
+    Purpose: ``ItemScenarioStorage`` makes one for each session, and keeps some for the appends that need no session
+    (``ItemScenarioStorage.append_record``). It holds no connection.
     """
 
     def __init__(

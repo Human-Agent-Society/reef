@@ -9,9 +9,9 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from reef.inference import prompt_encoding
+from reef.core import prompt_encoding
+from reef.core.prompt_encoding import DICTIONARY_ENTRY_BYTES, PromptEncoder, pipeline_encoder
 from reef.inference.engines.sglang.chat import SGLangInferenceHandler
-from reef.inference.prompt_encoding import DICTIONARY_ENTRY_BYTES, PromptEncoder, pipeline_encoder
 
 tokenizers = pytest.importorskip("tokenizers")
 
