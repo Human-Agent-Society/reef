@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 
 import pytest
 from aiohttp import web
@@ -347,3 +348,40 @@ def test_a_captured_stream_ends_at_a_terminal_event_with_an_escaped_letter() -> 
     relay = SSERelay("/v1/messages", sink, for_codex=False, captured_stream=True)
     assert asyncio.run(relay.feed(terminal)) is True
     assert relay.terminal == terminal and sink.written == []
+
+
+@pytest.mark.parametrize(
+    ("path", "frame"),
+    [
+        ("/v1/chat/completions", chat_chunk(index=0, delta={}, finish_reason="abort")),
+        ("/v1/chat/completions", chat_chunk(index=0, delta={}, meta_info={"finish_reason": {"type": "abort"}})),
+        ("/v1/chat/completions", b'data: {"error":{"message":"engine failed"}}\n\n'),
+        ("/v1/chat/completions", b"data: [DONE]\n\n"),
+        ("/v1/messages", b'event: error\ndata: {"type":"ping"}\n\n'),
+        ("/v1/messages", b'data: {"type":"error","error":{"type":"api_error"}}\n\n'),
+        ("/v1/messages", b'data: {"type":"message_stop"}\n\n'),
+        ("/v1/responses", b'data: {"type":"response.failed"}\n\n'),
+        ("/v1/responses", b'data: {"type":"response.created","response":{"error":{"code":"x"}}}\n\n'),
+        ("/v1/responses", b'data: {"type":"response.created","response":{"status":"failed"}}\n\n'),
+        ("/v1/responses", b'data: {"type":"response.completed"}\n\n'),
+        ("/v1/responses", b'data: {"type":"response.incomplete"}\n\n'),
+    ],
+)
+def test_the_checked_bytes_cover_each_failure_and_terminal_check_of_the_relay(
+    monkeypatch: pytest.MonkeyPatch, path: str, frame: bytes
+) -> None:
+    """A captured relay gives the values of a relay that reads every frame. A check that the relay gets later needs
+    its bytes in ``CHECKED_FRAME_BYTES``: add its frame here."""
+    plain = chat_chunk(index=0, delta={"content": "partial"})
+
+    def relayed() -> tuple[str | None, str | None, bytes | None, list[bytes]]:
+        sink = WrittenFrames()
+        relay = SSERelay(path, sink, for_codex=False, captured_stream=True)
+        asyncio.run(relay.feed(plain + plain + frame))
+        return relay.error, relay.stream_error, relay.terminal, sink.written
+
+    with_shortcut = relayed()
+    # A pattern that matches every frame: the relay reads each one.
+    monkeypatch.setattr(streaming, "CHECKED_FRAME_BYTES", re.compile(b""))
+    assert with_shortcut == relayed()
+    assert with_shortcut[0] is not None or with_shortcut[2] is not None
