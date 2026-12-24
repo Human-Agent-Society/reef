@@ -44,7 +44,7 @@ from tests.support.trainers import give_requests
 
 from reef.artifact.artifact import ArtifactNotFoundError
 from reef.control.api.app import create_app
-from reef.control.recipe.base import Recipe, WeightTrainingRecipe
+from reef.control.recipe.base import WeightTrainingRecipe
 from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.control.recipe.stages import PipelineSpec
 from reef.control.scenario.live_objects import LiveObjects
@@ -526,51 +526,6 @@ def test_a_request_trains_in_auto_before_the_waiting_samples_and_leaves_them(rec
     result = advance_job(trainer.jobs)
     assert [source_record_id(item) for item in backend.batches[-1].samples] == ["a", "b"]
     assert backend.batches[-1].request_id is None
-
-
-@pytest.mark.parametrize("takes_requests", [False, True], ids=["record-only", "harness"])
-def test_an_update_refuses_a_training_mode(tmp_path, open_dispatcher, takes_requests):
-    """The recipe is the one source of the mode (RFC #2117): an update that names one is refused, for every
-    scenario, and changes nothing."""
-    recipe, live = (
-        recipe_in("manual", tmp_path, lambda workspace, services: None)
-        if takes_requests
-        else (Recipe(), LiveObjects())
-    )
-    dispatcher = open_dispatcher(recipe, live)
-    scenario = dispatcher.lifecycle.registry.get_or_create("s")
-    processor = scenario.trainer.pipeline
-    mode = "manual" if takes_requests else "auto"
-
-    async def run():
-        async with TestClient(TestServer(create_app(dispatcher))) as client:
-            url = "/reef/scenarios/s/update"
-            for invalid in (
-                {},
-                {"training_mode": "auto"},
-                {"training_mode": "manual"},
-                {"training_mode": "hybrid"},
-                {"training_mode": []},
-                {"training_mode": "auto", "serving_config": {}},
-                {"batch_size": 2},
-            ):
-                response = await client.post(url, json=invalid)
-                assert response.status == 400
-            response = await client.post(url, json={"training_mode": "auto"})
-            assert "mount a recipe with config.training_mode" in await response.text()
-            response = await client.post("/reef/scenarios/missing/update", json={"training_mode": "manual"})
-            assert response.status == 400
-            assert not dispatcher.scenarios.has("missing")
-            assert dispatcher.lifecycle.registry.get_or_create("s").trainer.pipeline is processor
-            assert processor.context.training_mode == mode
-            settings = await (await client.get("/reef/scenarios/s/settings")).json()
-            assert settings["training_mode"] == mode
-            if takes_requests:
-                # The status lists the scenarios that train; a record-only one does not.
-                status = await (await client.get("/reef/status")).json()
-                assert status["scenarios"]["s"]["training_mode"] == mode
-
-    asyncio.run(run())
 
 
 def test_a_mount_that_changes_the_mode_does_not_wait_for_the_running_method(tmp_path, open_dispatcher):

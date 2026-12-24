@@ -177,6 +177,16 @@ class CommitPendingError(ResourceConflictError):
     retryable = True
 
 
+class TrainingJobRunningError(ResourceConflictError):
+    """A running training job forbids a change of its scenario: after it, nothing would finish the job.
+
+    Its code is ``training_job_running``. It is retryable: the same request passes once the job ended.
+    """
+
+    code = "training_job_running"
+    retryable = True
+
+
 class TrainingStartRefusedError(ReefError):
     """A trainer cannot start training from the artifact it was given; nothing changed. Its code is
     ``training_start_refused``."""

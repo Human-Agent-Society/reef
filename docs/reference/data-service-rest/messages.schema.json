@@ -1425,6 +1425,10 @@
           "type": "string",
           "minLength": 1
         },
+        "component": {
+          "type": "string",
+          "minLength": 1
+        },
         "isolated": {
           "const": true
         }
