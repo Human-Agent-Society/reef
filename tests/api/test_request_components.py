@@ -4,6 +4,7 @@ training requests, and each request reaches one of them (RFC #2370)."""
 from __future__ import annotations
 
 import asyncio
+import threading
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from pathlib import Path
@@ -33,6 +34,7 @@ from reef.core.training_jobs import SavedCheckpoint
 from reef.core.training_request import TrainingRequest
 from reef.harness.adapters import get_adapter
 from reef.harness.tree.tree import HarnessTree
+from reef.protocol.samples import TrajectorySample
 from reef.samples.base import NoSamples
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
@@ -671,5 +673,90 @@ def test_an_older_control_refuses_the_job_state_of_a_trainer_beside_the_owner(tm
         assert set(weights.algorithm_state) == {"start", "jobs", "finished_jobs", "last_job"}
         assert set(harness.algorithm_state) == {"start", "jobs", "finished_jobs", "last_job", "component"}
         assert harness.algorithm_state["component"] == "harness"
+
+    deployment.run(check)
+
+
+@pytest.mark.integration
+def test_a_waiting_request_does_not_keep_a_consumed_one_of_the_other_component(tmp_path: Path, monkeypatch) -> None:
+    deployment = Deployment(tmp_path)
+    may_end = threading.Event()
+    run_job = deployment.weights.train
+
+    def held_job(job: TrainingJob) -> tuple[SavedCheckpoint, ...]:
+        assert may_end.wait(30)
+        return run_job(job)
+
+    monkeypatch.setattr(deployment.weights, "train", held_job)
+
+    async def check(client: TestClient, dispatcher: Dispatcher) -> None:
+        requests = dispatcher.lifecycle.registry.get_or_create("s").training_requests
+        try:
+            # The job of the first request runs, so the second weights request waits for it.
+            running = await train(client)
+            waiting = await train(client)
+            filed = [await train(client, **HARNESS_REQUEST) for _ in range(2)]
+            async with asyncio.timeout(20):
+                while not all(requests.get(each["request_id"]).final for each in (running, *filed)):
+                    await asyncio.sleep(0.02)
+            assert [request.id for request in requests.queued()] == [waiting["request_id"]]
+        finally:
+            may_end.set()
+        await settled(dispatcher, 4)
+        assert requests.get(waiting["request_id"]).final
+        assert [job.request_id for job in deployment.weights.jobs] == [running["request_id"], waiting["request_id"]]
+
+    deployment.run(check)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("mounted", ["harness", "weights"])
+def test_samples_of_an_unknown_trainer_go_to_no_trainer(tmp_path: Path, monkeypatch, mounted: str) -> None:
+    deployment = Deployment(tmp_path)
+
+    async def leave_samples(client: TestClient, dispatcher: Dispatcher) -> None:
+        # The stages of a recipe that an older release ran made a sample, and no job trained it yet.
+        store = dispatcher.lifecycle.registry.get_or_create("s").store
+        samples = dispatcher.storage.sample_store("s", store).for_trainer("")
+        steps = [{"step_id": 1, "source": "agent", "message": "left"}]
+        trajectory = {"schema_version": "ATIF-v1.4", "agent": {"name": "fixture"}, "steps": steps}
+        samples.write_record_samples("group", ["r1"], [("left", TrajectorySample(trajectory))])
+
+    with monkeypatch.context() as patch:
+        lone_trainer(patch, "weights")
+        deployment.run(leave_samples)
+    harness = harness_recipe(job_sized_stages(PipelineSpec(NoSamples, TraceJobData)), training_mode="manual")
+    weights = WeightsRecipe(
+        pipeline_stages=job_sized_stages(PipelineSpec(NoSamples, SFTJobData)), training_mode="manual"
+    )
+    deployment.recipe = {"harness": harness, "weights": weights}[mounted]
+
+    async def check(client: TestClient, dispatcher: Dispatcher) -> None:
+        current = dispatcher.lifecycle.registry.get_or_create("s")
+        assert dispatcher.storage.read_trainer_stores("s") is None
+        for entry in current.trainers:
+            assert entry.key == entry.component
+            samples = dispatcher.storage.sample_store("s", current.store).for_trainer(entry.key)
+            assert [sample.sample_id for sample in samples.page()] == ["t1"]
+            assert samples.consumed_record_ids() == frozenset()
+        jobs = len(committed_jobs(current.store.history()))
+        await train(client, **(HARNESS_REQUEST if mounted == "harness" else {"component": "weights"}))
+        assert trained_counts(await settled(dispatcher, jobs + 1)) == {mounted: jobs + 1}
+
+    deployment.run(check)
+    deployment.recipe = Recipe()
+    deployment.run(check)
+
+
+@pytest.mark.integration
+def test_a_deployment_that_serves_weights_always_has_their_trainer(tmp_path: Path, monkeypatch) -> None:
+    deployment = Deployment(tmp_path)
+    live = deployment.live("weights", "harness")
+    # Control holds the facts of the weights backend, and no component: another process runs the jobs.
+    monkeypatch.setattr(deployment, "live", lambda *components: replace(live, training=deployment.weights.facts))
+
+    async def check(client: TestClient, dispatcher: Dispatcher) -> None:
+        trainers = dispatcher.lifecycle.registry.get_or_create("s").trainers
+        assert [(entry.component, entry.key) for entry in trainers] == [("weights", ""), ("harness", "harness")]
 
     deployment.run(check)

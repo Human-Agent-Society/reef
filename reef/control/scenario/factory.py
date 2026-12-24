@@ -9,6 +9,7 @@ failure closes the trainer and opened storage session owned by this attempt.
 from __future__ import annotations
 
 import json
+import logging
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from dataclasses import replace
@@ -33,6 +34,7 @@ from reef.control.scenario.factory_recovery import (
     decided_trainer_stores,
     recovered_repository,
     recovered_trainer_states,
+    told_owner,
 )
 from reef.control.scenario.live_objects import (
     LiveObjects,
@@ -74,6 +76,8 @@ from reef.train.harness_backend.facts import HARNESS_COMPONENT
 from reef.train.jobs.base import Jobs, NoJobData
 from reef.train.jobs.sft import SFTJobData
 from reef.train.jobs.traces import TraceJobData
+
+logger = logging.getLogger(__name__)
 
 
 def runs_recipe(recipe: Recipe, settings: ScenarioSettings) -> bool:
@@ -239,17 +243,19 @@ def request_trainer_specs(
     A harness beside a weights component needs no start from the scenario's root: the adapter can refuse the
     deployment's default root, the empty tree, and the scenario then still trains weights.
     """
+    # With an unknown owner: an older Reef trained weights on requests alone.
+    owner = None if stores is None else stores.owner or WEIGHTS_COMPONENT
     specs = {
         component: replace(
             request_trainer_spec(recipe, live, component),
-            state_component=None if stores is None or component == stores.owner else component,
+            state_component=component if owner is not None and component != owner else None,
         )
         for component, recipe in recipes.items()
     }
     if len(specs) == 1:
         return next(iter(specs.values()))
     specs[HARNESS_COMPONENT] = replace(specs[HARNESS_COMPONENT], needs_root_start=False)
-    first = next(iter(recipes)) if stores is None or stores.owner not in recipes else stores.owner
+    first = owner if owner in recipes and owner is not None else next(iter(recipes))
     return ComponentTrainerSpecs(specs, scenario_report_type(recipes[first]))
 
 
@@ -536,6 +542,7 @@ class ScenarioFactory:
             if not components.single:
                 stores = self.trainer_stores(
                     name,
+                    store,
                     records,
                     tuple(component for component in names if component in components.names),
                     named=isinstance(recipe, CompositeRecipe),
@@ -635,14 +642,31 @@ class ScenarioFactory:
             raise
 
     def trainer_stores(
-        self, name: str, records: tuple[CommitRecord, ...], trained: tuple[str, ...], *, named: bool
+        self,
+        name: str,
+        store: ScenarioStore,
+        records: tuple[CommitRecord, ...],
+        trained: tuple[str, ...],
+        *,
+        named: bool,
     ) -> TrainerStores:
         """The ``TrainerStores`` of the scenario ``name``, which serves several components: the stored ones, else the
         ones that this load decides (``decided_trainer_stores``). Control stores them when they are certain."""
         stored = self.storage.read_trainer_stores(name)
         if stored is not None:
             return stored
-        decided, certain = decided_trainer_stores(records, trained, named=named)
+        samples = None
+        if told_owner(records) is None:
+            # Only a history that does not tell the owner needs the look at every sample.
+            samples = self.storage.sample_store(name, store)
+        unnamed_data = samples is not None and samples.holds_unnamed()
+        decided, certain = decided_trainer_stores(records, trained, named=named, unnamed_data=unnamed_data)
+        if decided.owner is None:
+            logger.warning(
+                "scenario %r: an older Reef left training data without a component, and no commit tells whose it is; "
+                "no trainer reads it",
+                name,
+            )
         return self.storage.keep_trainer_stores(name, decided) if certain and self.runs_control else decided
 
     def recovered_trainers(

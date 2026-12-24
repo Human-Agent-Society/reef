@@ -191,7 +191,7 @@ class ScenarioArtifactCatalog:
                     continue
                 if not row["checkpoint"] and row.get("component") not in (None, component):
                     continue
-                if owners.get(row["commit_number"], component) != component:
+                if owners.get(row["commit_number"]) not in (None, component):
                     continue
                 artifact = artifact_of(row["snapshot"].revision)
                 if artifact is None:

@@ -264,7 +264,8 @@ class ScenarioSnapshots:
             )
             changed = components if record.component is None else (record.component,)
             if self.stores is not None and record.operation in ("training", "train_from"):
-                changed = (record_component(record, self.stores),)
+                owner = record_component(record, self.stores)
+                changed = components if owner is None else (owner,)
             if record.made_artifact:
                 for name in changed:
                     artifact_id = bound.get(name)

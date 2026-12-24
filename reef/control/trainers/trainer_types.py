@@ -145,9 +145,10 @@ def job_component(record: CommitRecord) -> str | None:
     return HARNESS_COMPONENT if backend == HARNESS_COMPONENT else WEIGHTS_COMPONENT
 
 
-def record_component(record: CommitRecord, stores: TrainerStores) -> str:
+def record_component(record: CommitRecord, stores: TrainerStores) -> str | None:
     """The component whose trainer ``record`` belongs to, in a scenario of several components: the one that it names,
-    else the one of its job (``job_component``), else the owner of the unnamed commits."""
+    else the one of its job (``job_component``), else the owner of the unnamed commits, which is None while it is unknown.
+    """
     return record.component or job_component(record) or stores.owner
 
 

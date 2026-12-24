@@ -171,35 +171,47 @@ class RecoveredTrainerState:
 
 
 def decided_trainer_stores(
-    records: Sequence[CommitRecord], trained: tuple[str, ...], *, named: bool
+    records: Sequence[CommitRecord], trained: tuple[str, ...], *, named: bool, unnamed_data: bool
 ) -> tuple[TrainerStores, bool]:
     """The ``TrainerStores`` of a scenario of several components that stored none, and whether they are certain.
 
     ``records`` is its commit history, ``trained`` the components that its trainers train now, and ``named`` whether
-    a composite recipe gives each trainer its name. A scenario that an older Reef stored has the first of these as the
-    owner:
+    a composite recipe gives each trainer its name. ``unnamed_data`` is whether a trainer with the key ``""`` left
+    samples or consumed records (``SampleStore.holds_unnamed``). It counts only without a history that tells the owner
+    (``told_owner``).
 
-    1. The component of the newest unnamed commit that tells one: the backend of its job (``job_component``), or for a
-       training start the component of the record that made the artifact.
-    2. The component of its one trainer.
-    3. ``weights``, which is the one that an older Reef trained on requests alone.
-
-    The owner keeps the key that its newest training commit used. Without such a commit, the key is ``""``, or the
-    owner's name with ``named``. The value is certain when the history tells the owner or a trainer trains: a process
-    without the training backends stores nothing.
+    - When the history tells the owner, it is that one. It keeps the key that its newest training commit used, or
+      ``""`` without such a commit.
+    - Otherwise, when a commit or ``unnamed_data`` has no component, the owner is unknown: the trainers of now do not
+      tell which trainer of an earlier recipe left it. The value is not certain, so control does not store it.
+    - Otherwise nothing is unnamed, so no trainer can get the data of another one: the owner is the one component that
+      the scenario trains, or ``weights``. Its key is ``""``, or the name with ``named`` or when its commits name it.
+      The value is certain when a trainer trains: a process without the training backends stores nothing.
     """
-    owner = next(
-        (found for index in reversed(range(len(records))) if (found := unnamed_owner(records, index)) is not None),
-        None,
-    )
-    certain = owner is not None or bool(trained)
+    owner = told_owner(records)
+    certain = True
     if owner is None:
+        if unnamed_data or any(
+            record.component is None and record.operation in ("training", "train_from") for record in records
+        ):
+            return TrainerStores(None), False
+        certain = bool(trained)
         owner = trained[0] if trained and WEIGHTS_COMPONENT not in trained else WEIGHTS_COMPONENT
     stores = TrainerStores(owner)
     for record in reversed(records):
         if record.operation == "training" and record_component(record, stores) == owner:
             return TrainerStores(owner, record.component or ""), certain
     return TrainerStores(owner, owner if named else ""), certain
+
+
+def told_owner(records: Sequence[CommitRecord]) -> str | None:
+    """The component of the newest unnamed commit of the history ``records`` that tells one, or None without such a
+    commit: the backend of its job (``job_component``), or for a training start the component of the record that made
+    the artifact."""
+    for index in reversed(range(len(records))):
+        if (component := unnamed_owner(records, index)) is not None:
+            return component
+    return None
 
 
 def unnamed_owner(records: Sequence[CommitRecord], index: int) -> str | None:

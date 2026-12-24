@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 from tests.support.component_trainers import advance_job
 from tests.support.coordination import memory_coordination
@@ -76,6 +78,26 @@ def test_settling_finishes_the_consumed_requests_oldest_first_and_leaves_other_s
     training_requests.settle({"two", "three"})
     assert training_requests.queued() == ()
     assert [request.id for request in other.queued()] == ["elsewhere"]
+
+
+def test_a_waiting_request_keeps_only_the_later_ones_of_its_component() -> None:
+    queue = memory_coordination().work_queue
+    training_requests = TrainingRequestQueue(queue).of("s")
+    components = {"w1": "weights", "h1": "harness", "none1": None, "h2": "harness", "w2": "weights", "h3": "harness"}
+    for name, component in components.items():
+        training_requests.file(replace(request(name), component=component))
+    assert {training_requests.get(name).serial_key for name in components} == {"s", "s/weights", "s/harness"}
+    training_requests.settle({"h1", "h2", "w2"})
+    # The requests that wait stay queued in their order, and no worker holds them.
+    assert [item.id for item in training_requests.queued()] == ["w1", "none1", "w2", "h3"]
+    assert {training_requests.get(name).state for name in ("w1", "none1", "w2", "h3")} == {"queued"}
+    # Nothing can finish, so a settle changes no item: it would wake control again.
+    changed = queue.read_changes(TRAINING_REQUESTS_QUEUE, 0)
+    training_requests.settle({"w2"})
+    assert queue.read_changes(TRAINING_REQUESTS_QUEUE, 0) == changed
+    # A new control on the same queue goes on.
+    TrainingRequestQueue(queue).of("s").settle({"w1", "w2", "none1", "h3"})
+    assert training_requests.queued() == ()
 
 
 def test_a_trainer_gets_the_queued_requests_and_a_commit_settles_the_one_it_consumed() -> None:

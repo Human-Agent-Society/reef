@@ -407,7 +407,7 @@ Metadata keys:
 ``training_requests``
 ~~~~~~~~~~~~~~~~~~~~~
 
-The training requests that wait for a commit, in the order they came, one serial key per scenario.
+The training requests that wait for a commit, in the order they came. The serial key is the scenario, with ``/<component>`` for a request that names its component.
 
 - **Added by:** `control`_
 - **Run by:** `control`_

@@ -52,7 +52,8 @@ class ComponentTrainer:
 
     Values: ``component`` is a non-empty component name, and ``trainer`` is a ``Trainer``; the constructor checks both.
     ``key`` is the trainer's key in the scenario's stores (``TrainerStores.key_of``), and the component that its
-    training commits name: the component's name, or ``""`` for a trainer whose commits name none.
+    training commits name: the component's name, or ``""`` for a trainer whose commits name none. The constructor
+    refuses any other key.
 
     Purpose: ``reef.control.trainers.builder.build_trainers`` makes them, and the scenario's committer reads the
     trainer of each component.
@@ -67,6 +68,8 @@ class ComponentTrainer:
             raise ValueError("component must be a non-empty string")
         if not isinstance(self.trainer, Trainer):
             raise TypeError("trainer must be a Trainer")
+        if self.key not in ("", self.component):
+            raise ValueError(f"the key of the trainer of {self.component!r} must be empty or that name")
 
 
 class Trainer(TrainerJobsBase, TrainerDataHost):

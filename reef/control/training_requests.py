@@ -4,7 +4,8 @@ A training request (``POST /reef/train``) is control's work, not an observed rec
 of the ``training_requests`` work queue (``reef.storage.coordination.work_queue``):
 
 - ``id`` is the request ID: the client's ``agent_record_id``, or a new one;
-- ``scenario`` and ``serial_key`` are its scenario, so the requests of one scenario settle in the order they came;
+- ``scenario`` is its scenario, and ``serial_key`` its scenario and component, so the requests of one component settle
+  in the order they came;
 - ``kind`` is ``training_request_kind(scenario)``, so control takes only the items of the scenario that it settles;
 - ``payload`` is the request without its ID (``TrainingRequest.to_json``);
 - ``result`` is ``{"consumed": true}`` once a commit consumed the request (``RequestConsumed``).
@@ -88,8 +89,12 @@ class ScenarioTrainingRequests:
 
     def queued(self) -> tuple[TrainingRequest, ...]:
         """The requests that no commit consumed yet, oldest first."""
+        return tuple(request_of(item) for item in self.queued_items())
+
+    def queued_items(self) -> tuple[WorkItem, ...]:
+        """The items of the requests that no commit consumed yet, oldest first."""
         return tuple(
-            request_of(item)
+            item
             for item in self.queue.items(
                 TRAINING_REQUESTS_QUEUE, scenario=self.scenario, kind=training_request_kind(self.scenario)
             )
@@ -113,34 +118,63 @@ class ScenarioTrainingRequests:
 
     def failures(self) -> dict[str, str]:
         """What the failed step of each queued request said, by ID; a request whose step did not fail has none."""
-        return {
-            item.id: failure
-            for item in self.queue.items(
-                TRAINING_REQUESTS_QUEUE, scenario=self.scenario, kind=training_request_kind(self.scenario)
-            )
-            if not item.final and (failure := request_failure(item)) is not None
-        }
+        return {item.id: failure for item in self.queued_items() if (failure := request_failure(item)) is not None}
 
     def settle(self, consumed: Iterable[str]) -> None:
         """Finish the items of the queued requests whose IDs are in ``consumed``, oldest first.
 
-        Requests train in the order they came, so the consumed ones are the oldest queued; settling stops at
-        the first queued request that is not consumed.
+        The requests of one serial key (``request_work``) train in the order they came, so the consumed ones are its
+        oldest queued: a queued request that is not consumed keeps the later ones of its serial key, and no other.
+
+        A take gives the oldest item that waits for no earlier one of its serial key, whatever its component. The
+        request of another component that comes first is held until the consumed ones are finished, and then given
+        back as it was. Without a consumed request that can finish, nothing is taken.
         """
         consumed_ids = set(consumed)
-        for request in self.queued():
-            if request.id not in consumed_ids:
-                return
-            item = self.queue.take(TRAINING_REQUESTS_QUEUE, self.worker_id, (training_request_kind(self.scenario),))
-            if item is None or item.id != request.id:
-                # Another control holds it; its lease returns it, and the next settle finishes it.
-                logger.warning(
-                    "scenario %r: request %s is held elsewhere; it settles later", self.scenario, request.id
+        waiting_keys: set[str | None] = set()
+        finishing: set[str] = set()
+        for queued_item in self.queued_items():
+            if queued_item.id not in consumed_ids:
+                waiting_keys.add(queued_item.serial_key)
+            elif queued_item.serial_key not in waiting_keys:
+                finishing.add(queued_item.id)
+        held: list[WorkItem] = []
+        try:
+            while finishing:
+                item = self.queue.take(
+                    TRAINING_REQUESTS_QUEUE, self.worker_id, (training_request_kind(self.scenario),)
                 )
-                return
-            self.queue.finish(
-                TRAINING_REQUESTS_QUEUE, item.id, self.worker_id, RequestConsumed().to_json(), claim=item
+                if item is None:
+                    # Another control holds them; their leases return them, and the next settle finishes them.
+                    logger.warning(
+                        "scenario %r: requests %s are held elsewhere; they settle later",
+                        self.scenario,
+                        sorted(finishing),
+                    )
+                    return
+                if item.id not in finishing:
+                    held.append(item)
+                    continue
+                self.queue.finish(
+                    TRAINING_REQUESTS_QUEUE, item.id, self.worker_id, RequestConsumed().to_json(), claim=item
+                )
+                finishing.remove(item.id)
+        finally:
+            for item in held:
+                self.give_back(item)
+
+    def give_back(self, item: WorkItem) -> None:
+        """Queue ``item`` again, which ``settle`` held and no commit consumed. When that fails, its lease returns it."""
+        try:
+            self.queue.give_back(
+                TRAINING_REQUESTS_QUEUE,
+                item.id,
+                self.worker_id,
+                error="a request of another component settled first",
+                claim=item,
             )
+        except Exception:
+            logger.exception("scenario %r: request %s returns when its lease ends", self.scenario, item.id)
 
 
 __all__ = ["ScenarioTrainingRequests", "TrainingRequestQueue"]

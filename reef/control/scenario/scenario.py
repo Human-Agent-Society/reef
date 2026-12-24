@@ -23,7 +23,7 @@ from reef.control.trainers.trainer_types import committed_jobs
 from reef.control.training_requests import ScenarioTrainingRequests
 from reef.core.activation import ActivationRule
 from reef.core.artifact_selection import ArtifactSelection
-from reef.core.components import RECORDS_COMPONENT
+from reef.core.components import RECORDS_COMPONENT, WEIGHTS_COMPONENT
 from reef.core.serving_config import ServingConfig
 from reef.core.snapshot import RootSource, SnapshotRef
 from reef.core.trainer_stores import TrainerStores
@@ -503,7 +503,10 @@ class Scenario:
         pending = tuple(request for request in queued if request.id not in consumed)
         failures = self.training_requests.failures()
         stores = self.commit_artifacts.stores
-        unnamed = stores.owner if stores is not None and len(self.request_objectives) > 1 else None
+        unnamed = None
+        if stores is not None and len(self.request_objectives) > 1:
+            # With an unknown owner: an older Reef trained weights on requests alone.
+            unnamed = stores.owner or WEIGHTS_COMPONENT
         trained = [entry.component for entry in self.trainers if entry.trainer.trains]
         components = {request.id: request.component or unnamed for request in pending}
         for request_id, component in components.items():
