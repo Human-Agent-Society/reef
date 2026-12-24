@@ -221,7 +221,6 @@ def test_a_page_with_a_missing_layer_or_a_malformed_line_is_refused(structure: M
 #: Protocol modules that declare all queues consumed by the corresponding service.
 QUEUE_CONTRACT_MODULES = {
     "inference": "reef/core/work/inference.py",
-    "samples": "reef/core/work/samples.py",
     "training": "reef/core/work/training.py",
     "evaluation": "reef/core/work/evaluation.py",
 }

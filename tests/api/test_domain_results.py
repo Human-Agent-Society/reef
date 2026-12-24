@@ -1,4 +1,4 @@
-"""Read sample and grouped evaluation results through their business resource URLs."""
+"""Read single and grouped evaluation results through their business resource URLs."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from aiohttp.test_utils import TestServer
 from tests.support.queue_transport import headers, queue_server
 
 from reef.core.work.evaluation import EvaluationRollout, RolloutResult
-from reef.core.work.samples import GeneratedTasks, TaskWork
+from reef.core.work.jobs import CheckResult
 from reef.protocol.base import JsonValue
 
 
@@ -59,82 +59,61 @@ def rollout(scenario: str, evaluation_id: str, task_index: int, repeat: int) -> 
     ).to_json()
 
 
-def test_sample_generation_result_is_readable_before_and_after_completion(tmp_path: Path) -> None:
+def test_a_result_is_readable_before_and_after_completion(tmp_path: Path) -> None:
     async def run() -> None:
         async with queue_server(tmp_path / "coordination") as (server, queue), ClientSession() as client:
-            generation_id = "generation-1"
-            work = TaskWork("weights", "", "reef.samples.generated_tasks.samples:GeneratedTaskSamples", {}, None, 7)
+            check_id = "check-1"
             submitted = await post_resource(
                 client,
                 server,
-                "/samples/generations",
+                "/training/checks",
                 "control",
-                "submit-generation",
-                {
-                    "generation_id": generation_id,
-                    "scenario": "demo",
-                    "operation": "generate_tasks",
-                    **work.to_json(),
-                },
+                "submit-check",
+                {"check_id": check_id, "scenario": "demo", "backend": "tinker", "check": "archive"},
                 202,
             )
-            result_path = server.make_url(f"/internal/v1/samples/generations/{generation_id}/results")
+            result_path = server.make_url(f"/internal/v1/training/checks/{check_id}/results")
             pending = await client.get(result_path, headers=headers("control"))
             assert pending.status == 200, await pending.text()
             assert await pending.json() == {
-                "generation_id": generation_id,
+                "check_id": check_id,
                 "scenario": "demo",
                 "status": "queued",
                 "result": None,
                 "error": None,
                 "revision": submitted["revision"],
             }
-            control = await post_resource(
-                client, server, "/samples/generations/claim", "control", "claim-selection", {"worker_id": "control"}
-            )
-            assert control["assignments"] == []
             claimed = await post_resource(
                 client,
                 server,
-                "/samples/generations/claim",
-                "samples",
-                "claim-generation",
-                {"worker_id": "sample-worker"},
+                "/training/checks/claim",
+                "training",
+                "claim-check",
+                {"worker_id": "training-worker", "backends": ["tinker"]},
             )
             assignments = claimed["assignments"]
             assert isinstance(assignments, list) and len(assignments) == 1
             assignment = assignments[0]
             assert isinstance(assignment, dict)
             claim = assignment_claim(assignment)
-            await post_resource(
-                client,
-                server,
-                f"/samples/generations/{generation_id}/complete",
-                "samples",
-                "wrong-generation",
-                {"claim": claim, "result": GeneratedTasks(8, True, "").to_json()},
-                422,
-            )
-            result = GeneratedTasks(7, True, "").to_json()
+            path = f"/training/checks/{check_id}/complete"
+            wrong = {"claim": claim, "result": {"refusal": None, "other": 1}}
+            await post_resource(client, server, path, "training", "wrong-result", wrong, 422)
+            result = CheckResult(None).to_json()
             completed = await post_resource(
-                client,
-                server,
-                f"/samples/generations/{generation_id}/complete",
-                "samples",
-                "complete-generation",
-                {"claim": claim, "result": result},
+                client, server, path, "training", "complete-check", {"claim": claim, "result": result}
             )
             response = await client.get(result_path, headers=headers("control"))
             assert response.status == 200, await response.text()
             assert await response.json() == {
-                "generation_id": generation_id,
+                "check_id": check_id,
                 "scenario": "demo",
                 "status": "finished",
                 "result": result,
                 "error": None,
                 "revision": completed["revision"],
             }
-            assert queue.read("samples", generation_id).result == result
+            assert queue.read("training_checks", check_id).result == result
 
     asyncio.run(run())
 

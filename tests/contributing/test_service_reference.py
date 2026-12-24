@@ -23,7 +23,7 @@ from reef.core.work.catalog import QUEUES
 from reef.core.work.inference import SERVING_KIND
 from reef.data.routes import register_internal_routes
 from reef.deploy.server.service_contracts import SERVICES
-from reef.execution.workers import QUEUE_ROLES, SERVICE_NAMES
+from reef.execution.workers import SERVICE_NAMES
 from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 
@@ -102,8 +102,8 @@ def test_queue_names_are_unique_and_each_queue_names_real_roles() -> None:
     names = [queue.name for queue in QUEUES]
     assert len(names) == len(set(names))
     for queue in QUEUES:
-        assert set(queue.producers) <= set(QUEUE_ROLES), queue.name
-        assert set(queue.consumers) <= set(QUEUE_ROLES), queue.name
+        assert set(queue.producers) <= set(SERVICE_NAMES), queue.name
+        assert set(queue.consumers) <= set(SERVICE_NAMES), queue.name
 
 
 @pytest.mark.unit

@@ -49,13 +49,6 @@ from reef.core.work.inference import (
 )
 from reef.core.work.jobs import CheckPayload, JobCheckPayload, JobPayload
 from reef.core.work.queue import DEFERRED_ATTEMPTS, AnyWorkKind, WorkItem
-from reef.core.work.samples import (
-    RECORD_SELECTION_KIND,
-    SAMPLES_QUEUE,
-    TRIGGER_METADATA_KEYS,
-    RecordSelection,
-    selection_key,
-)
 from reef.core.work.scenario import DELETE_KIND, cleanup_key
 from reef.core.work.training import (
     CHECKS_QUEUE,
@@ -102,7 +95,7 @@ def submitted_payload(
         control_fields.add("backend")
     if len(resource.operations) > 1:
         control_fields.add("operation")
-    if kind in (RECORD_SELECTION_KIND, DATA_EXPORT_KIND) or name == EVALUATIONS_QUEUE:
+    if kind == DATA_EXPORT_KIND or name == EVALUATIONS_QUEUE:
         control_fields.remove("scenario")
     payload = {field: value for field, value in body.items() if field not in control_fields}
     parsed = contract.payload.from_json(payload)
@@ -160,13 +153,11 @@ def shared_request_key(kind: str, scenario: str, parsed: Message) -> str | None:
     """The ordering key that a repeat of the same request shares, or None for a request without one.
 
     Input: the item ``kind``, the ``scenario`` and the parsed payload. Output: the key of a scenario delete, of the
-    inference ownership, of an artifact copy, of a record selection or of a data sync. A repeat of such a request
-    wakes the existing pending work, even with a new HTTP key. It raises nothing.
+    inference ownership, of an artifact copy or of a data sync. A repeat of such a request wakes the existing pending
+    work, even with a new HTTP key. It raises nothing.
     """
     if isinstance(parsed, ArtifactCopyRequest):
         return artifact_copy_key(scenario, parsed.artifact_ids)
-    if isinstance(parsed, RecordSelection):
-        return selection_key(scenario, parsed.component)
     if isinstance(parsed, DataSyncRequest):
         return data_sync_key(scenario, parsed.owner)
     return {DELETE_KIND: cleanup_key(scenario), INFERENCE_OWNER_QUEUE: INFERENCE_OWNER_QUEUE}.get(kind)
@@ -234,8 +225,6 @@ def submit_task(
         ("control", SERVE_ARTIFACT_KIND),
     }:
         raise PermissionError("serving requests require their publication operation")
-    if name == SAMPLES_QUEUE and role == "samples" and kind != RECORD_SELECTION_KIND:
-        raise PermissionError("the samples service may only request a record selection")
     contract = CONTRACTS[name].work_kind(kind)
     parsed, canonical = submitted_payload(name, kind, scenario, contract, body)
     attempts = queue.attempts_allowed(name)
@@ -414,8 +403,6 @@ def producer_operation(
         item.kind != SERVE_ARTIFACT_KIND or (role == "control") != item.id.startswith(PREPARATION_PREFIX)
     ):
         raise PermissionError("only the producer of a candidate can cancel or retry it")
-    if role == "samples" and item.kind != RECORD_SELECTION_KIND:
-        raise PermissionError("samples can request only record selection")
     if read_text(body, "incarnation") != task_incarnation(item):
         raise WorkConflictError("task incarnation changed")
     expected_revision = read_int(body, "expected_revision", minimum=1)
@@ -438,8 +425,6 @@ def producer_operation(
             FAILED_METRICS_KEY,
             "progress",
         }
-        if name == SAMPLES_QUEUE:
-            allowed.update(TRIGGER_METADATA_KEYS)
         if name == EVALUATIONS_QUEUE:
             if role == "evaluation":
                 allowed = {AGENT_CALLS_METADATA}

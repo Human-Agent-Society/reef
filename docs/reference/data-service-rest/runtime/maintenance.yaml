@@ -81,7 +81,6 @@ components:
             - {$ref: training-checks.yaml#/components/schemas/Resource}
             - {$ref: training-requests.yaml#/components/schemas/Resource}
             - {$ref: evaluations.yaml#/components/schemas/Resource}
-            - {$ref: samples.yaml#/components/schemas/Resource}
             - {$ref: serving.yaml#/components/schemas/Resource}
             - {$ref: serving-owners.yaml#/components/schemas/Resource}
             - {$ref: data-transfers.yaml#/components/schemas/Resource}
@@ -102,7 +101,7 @@ components:
           additionalProperties:
             type: array
             items: {$ref: common.yaml#/components/schemas/Identifier}
-          propertyNames: {enum: [/training/jobs, /training/checks, /training/requests, /evaluations, /samples/generations,
+          propertyNames: {enum: [/training/jobs, /training/checks, /training/requests, /evaluations,
               /serving/requests, /serving/owners, /data/transfers, /data/syncs, /harness/imports, /scenarios/deletions]}
       required: [finished_before]
       additionalProperties: false

@@ -25,6 +25,7 @@ from reef.core.work.training import FAILED_METRICS_KEY, JOB_KIND_CONTRACT, Exper
 from reef.execution.workers import QueueWorker
 from reef.protocol.base import JsonValue
 from reef.storage.coordination.work_queue import WorkBacklog, WorkConflictError, WorkLeaseLostError, WorkQueue
+from reef.storage.data.sync import data_sync_key
 
 KIND = "training_job:tinker"
 
@@ -350,21 +351,20 @@ def test_a_log_append_that_a_concurrent_append_overtakes_reports_the_conflict_an
     asyncio.run(run())
 
 
-def test_control_cannot_coalesce_two_trainers_or_write_untyped_annotations(tmp_path):
+def test_a_request_with_the_key_of_another_resource_and_untyped_annotations_are_refused(tmp_path):
     async def run():
         async with queue_server(tmp_path / "coordination") as (server, local):
-            with closing(remote(server, "control")) as control:
-                payload = {"scenario": "demo", "component": "weights"}
+            with closing(remote(server, "control")) as control, closing(remote(server, "data")) as data:
                 with pytest.raises(ValueError):
                     await asyncio.to_thread(
-                        control.request,
-                        "samples",
+                        data.request,
+                        "data_sync",
                         "demo",
-                        "record_selection",
-                        "record_selection:demo:harness",
-                        payload,
+                        "data_sync",
+                        data_sync_key("demo", "other"),
+                        {"owner": "acme"},
                     )
-                assert not local.items("samples")
+                assert not local.items("data_sync")
                 queued = await asyncio.to_thread(control.append, job())
                 with pytest.raises(ValueError):
                     await asyncio.to_thread(control.write_metadata, "jobs", queued.id, "experiment", 0)
@@ -458,7 +458,7 @@ def test_service_roles_and_deployment_are_required_before_any_queue_mutation(tmp
             for changes, status in (
                 ({"Authorization": "Bearer public-secret"}, 401),
                 ({"Authorization": "Bearer wrong-secret"}, 401),
-                ({"Authorization": "Bearer samples-secret"}, 403),
+                ({"Authorization": "Bearer harness-secret"}, 403),
                 ({"X-Reef-Deployment": "different-deployment"}, 403),
             ):
                 response = await client.post("/internal/v1/training/jobs", headers={**headers(), **changes}, json=body)
@@ -467,8 +467,8 @@ def test_service_roles_and_deployment_are_required_before_any_queue_mutation(tmp
                 assert local.items("jobs") == ()
             response = await client.post(
                 "/internal/v1/training/jobs/claim",
-                headers=headers("samples"),
-                json={"worker_id": "samples-1", "backends": ["tinker"]},
+                headers=headers("harness"),
+                json={"worker_id": "harness-1", "backends": ["tinker"]},
             )
             assert response.status == 403
             assert local.items("jobs") == ()
@@ -744,7 +744,7 @@ def test_a_backlog_over_http_counts_the_open_items_at_the_time_of_the_data_servi
             path = "/internal/v1/training/jobs/backlog"
             for role, body, status in (
                 ("control", {"operations": ["slime"]}, 200),
-                ("samples", {}, 403),
+                ("harness", {}, 403),
                 ("control", {"scenario": "demo"}, 422),
                 ("control", {"operations": "tinker"}, 422),
                 ("control", {"operations": None}, 422),

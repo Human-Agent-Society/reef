@@ -39,12 +39,6 @@ from reef.core.training_request import TrainingRequest
 from reef.core.weight_layout import ArtifactFormat
 from reef.core.work.jobs import CheckPayload, JobCheckPayload, JobPayload, JobRequestSummary, StoredCheckpoint
 from reef.core.work.queue import NewWork
-from reef.core.work.samples import (
-    RECORD_SELECTION_KIND,
-    RECORD_SELECTION_KIND_CONTRACT,
-    SAMPLES_QUEUE,
-    RecordSelection,
-)
 from reef.core.work.training import CHECKS_QUEUE, JOBS_QUEUE, STORED_CONTENT_KEY, ExperimentRun, job_kind
 from reef.core.work.training_requests import REQUEST_CANCELLED_ERROR, TRAINING_REQUESTS_QUEUE, request_work
 from reef.observability.base import ExperimentTracker, TrainingExperimentContext, TrainingExperimentEvent
@@ -1203,30 +1197,17 @@ def test_a_job_item_stays_until_its_content_is_discarded_and_does_not_stop_the_s
 
 
 @pytest.mark.unit
-def test_the_sweep_ends_a_samples_item_that_no_service_took_for_the_retention(tmp_path, monkeypatch):
+def test_the_sweep_deletes_the_ended_items_of_a_queue_that_this_reef_does_not_have():
+    """An earlier Reef left them. An item that has not ended stays, and nothing reads it."""
     queue = memory_coordination(lease_seconds=600).work_queue
-    for item_id, added_at in (("runs", 100.0), ("waits", 100.0), ("fresh", 900.0)):
-        work = RECORD_SELECTION_KIND_CONTRACT.new_work(
-            SAMPLES_QUEUE, item_id, "math", RECORD_SELECTION_KIND, RecordSelection("math", "weights")
-        )
-        queue.append(work, now=added_at)
-    now = 150.0
-    monkeypatch.setattr(queue.database, "current_time", lambda: now)
-    # The samples service of an earlier Reef still holds the lease of this item.
-    taken = queue.take(SAMPLES_QUEUE, "earlier", (RECORD_SELECTION_KIND,))
-    assert taken is not None and taken.id == "runs"
-    sweeper = EndedWorkSweeper(queue, InMemoryRepositoryBackend.factory(), retention_seconds=500.0)
-
-    def states(at: float) -> dict[str, str]:
-        nonlocal now
-        now = at
-        sweeper.sweep()
-        return {item.id: item.state for item in queue.items(SAMPLES_QUEUE)}
-
-    assert states(650.0) == {"runs": "assigned", "waits": "failed", "fresh": "queued"}
-    # The worker is gone, and nothing took the item again; the cancelled item goes with the retention.
-    assert states(1300.0) == {"runs": "failed", "fresh": "queued"}
-    assert states(1500.0) == {"runs": "failed", "fresh": "failed"}
+    for item_id in ("ended", "waits"):
+        queue.append(NewWork("samples", item_id, "math", "record_selection", {}), now=0)
+    queue.cancel("samples", "ended", "cancelled")
+    ended_at = queue.read("samples", "ended").ended_at
+    queue.database.current_time = lambda: ended_at + 101
+    sweeper = EndedWorkSweeper(queue, InMemoryRepositoryBackend.factory(), retention_seconds=100.0)
+    assert sweeper.sweep() == 1
+    assert [item.id for item in queue.items("samples")] == ["waits"]
 
 
 @pytest.mark.unit

@@ -4,14 +4,13 @@ Reef keeps the items of each owner (trajectories, tasks, records and artifacts o
 ``DataStore``, in SQLite or PostgreSQL (``storage.data_store``). A plugin and a deployment's own service read and
 write items through it. ``TaskFileStore`` keeps the directories of tasks, ``SegmentStore`` the content that items
 keep outside their rows, and the ``DirectoryStore`` of a segment store the data directories of training jobs:
-implement them for another object store. ``DataServiceCredentials`` gives the tokens of the
-data service's reads.
+implement them for another object store.
 
 A store whose ``DataStore.create`` or ``ScenarioHolds.hold`` takes an expected set instance (RFC #2953) checks the
 argument with ``check_expected_instances`` or ``check_expected_instance_id``. Reef passes the argument only when a
 client sends one, so a store without the keyword serves the other writes.
 
-The base classes of this kind: ``SegmentStore``, ``DirectoryStore``, ``TaskFileStore``, ``DataServiceCredentials``.
+The base classes of this kind: ``SegmentStore``, ``DirectoryStore``, ``TaskFileStore``.
 """
 
 from reef.control.dispatcher import Dispatcher
@@ -87,7 +86,6 @@ from reef.storage.data.tasks import (
     TaskStoreError,
 )
 from reef.storage.data.training_job import TrainingJob
-from reef.storage.scenario.data_service import DataServiceCredentials
 from reef.storage.scenario.record_items import (
     RunCallStore,
     evaluation_call_item,
@@ -105,7 +103,6 @@ __all__ = [
     "MAX_TASK_FILE_BYTES",
     "TASK_PARTITION_PREFIX",
     "CollectionNotFoundError",
-    "DataServiceCredentials",
     "DataStore",
     "DeletedItem",
     "DeletedItems",

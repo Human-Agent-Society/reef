@@ -8,6 +8,7 @@ from dataclasses import replace
 
 import httpx
 import pytest
+from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 from tests.support.coordination import memory_coordination
 from tests.support.queue_transport import DEPLOYMENT, TOKENS, headers
@@ -122,7 +123,7 @@ def test_record_resources_validate_roles_and_retry_atomically(record_dispatchers
         async with TestClient(TestServer(record_app(data))) as client:
             item = record("first")
             denied = await client.post(
-                "/internal/v1/records", headers=headers("samples"), json={"record": item.to_json()}
+                "/internal/v1/records", headers=headers("harness"), json={"record": item.to_json()}
             )
             assert denied.status == 403
             no_auth = await client.get("/internal/v1/records", params={"scenario": "s"})
@@ -166,6 +167,33 @@ def test_record_resources_validate_roles_and_retry_atomically(record_dispatchers
 
 def control_client(server: TestServer) -> DataClient:
     return DataClient(str(server.make_url("")), token=TOKENS["control"], deployment=DEPLOYMENT)
+
+
+def test_the_data_client_sends_its_token_to_the_data_service_and_not_to_a_proxy_of_the_environment(
+    record_dispatchers, monkeypatch
+):
+    control, data = record_dispatchers
+    control.lifecycle.registry.get_or_create("s")
+    proxied = []
+
+    async def proxy_request(request):
+        proxied.append(request.path)
+        return web.json_response({"error": "the proxy answered"}, status=502)
+
+    async def run():
+        proxy_app = web.Application()
+        proxy_app.router.add_route("*", "/{path:.*}", proxy_request)
+        async with TestServer(record_app(data)) as server, TestServer(proxy_app) as proxy:
+            for name in ("NO_PROXY", "no_proxy"):
+                monkeypatch.delenv(name, raising=False)
+            for name in ("HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"):
+                monkeypatch.setenv(name, str(proxy.make_url("")))
+            with closing(control_client(server)) as client:
+                page = await asyncio.to_thread(client.request_json, "GET", "/records", params={"scenario": "s"})
+        assert page["records"] == []
+        assert proxied == []
+
+    asyncio.run(run())
 
 
 def test_record_pages_resume_filter_and_isolate_scenarios(record_dispatchers):

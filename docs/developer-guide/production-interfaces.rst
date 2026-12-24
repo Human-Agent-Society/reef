@@ -126,9 +126,6 @@ after ``*`` by name:
    * - ``from_config(config, *, directory)``
      - ``SegmentStore``, ``TaskFileStore``
      - Also ``directory``, a local directory for the files or for a cache
-   * - ``from_config(config, *, environ)``
-     - ``DataServiceCredentials``
-     - Also ``environ``, the environment variables of the deployment
    * - ``from_config(section, environ)``
      - ``RemoteExecutor``
      - ``section``, the options beside ``provider``, and ``environ``
@@ -2051,11 +2048,6 @@ These settings also take a class of your own. Each has a base class, and the lin
      - ``RecipeSources``. Built in: ``DirectorySources``, a directory.
      - Control, when a client uploads a recipe directory
      - `sources.py <../../reef/control/recipe/sources.py>`__
-   * - Data service credentials
-     - ``data.credentials``
-     - ``DataServiceCredentials``
-     - A service that reads scenarios at ``data.url``, for the token of each read
-     - `data_service.py <../../reef/storage/scenario/data_service.py>`__
 
 Next steps
 ----------

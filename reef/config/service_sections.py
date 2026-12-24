@@ -19,7 +19,6 @@ from reef.artifact.sources import ArtifactSourceReader
 from reef.control.operations.tasks import DEFAULT_MAX_TASK_ARCHIVE_BYTES
 from reef.control.recipe.sources import RECIPE_SOURCES, RecipeSources
 from reef.control.scenario.admission import ScenarioAdmission, ScenarioLimits
-from reef.core.http.origins import plain_http_hosts
 from reef.evaluation.service.task_templates import TaskTemplateBuilder
 from reef.evaluation.service.trials import TrialObserver
 from reef.evaluation.service.worker import ON_STOP_CHOICES, check_finish_timeout
@@ -28,7 +27,6 @@ from reef.routing.managed.settings import RoutedServiceSettings, RoutingDeployme
 from reef.storage.data.job_directories import JOB_DATA_WRITERS, JOB_DIRECTORY_TTL_SECONDS
 from reef.storage.data.segments import SegmentStore
 from reef.storage.data.tasks import TaskFileStore
-from reef.storage.scenario.data_service import DataServiceCredentials
 from reef.storage.sql.setup import postgres_url, validate_postgres_schema
 
 
@@ -311,29 +309,18 @@ class StorageSection:
 class DataSection:
     """Data-service and Harbor task-import fields of ``ServiceSettings``.
 
-    Values: matches the 4 ``data.*`` fields and 2 ``task_import.*`` fields of
+    Values: matches the ``data.*`` field and the 2 ``task_import.*`` fields of
     ``ServiceSettings``. ``max_task_archive_bytes`` is a positive integer (not
-    bool). ``data_plain_http_hosts`` holds distinct exact hosts (``plain_http_hosts``). ``task_import_manifest`` and ``task_import_tasks_root`` are either
+    bool). ``task_import_manifest`` and ``task_import_tasks_root`` are either
     both None or both non-empty strings. Purpose: ``ServiceSettings.data``
     constructs and validates this view, and ``ServiceSettings.from_sections`` reads it.
     """
 
     max_task_archive_bytes: int = DEFAULT_MAX_TASK_ARCHIVE_BYTES
-    data_url: str | None = None
-    data_plain_http_hosts: tuple[str, ...] = ()
-    data_credentials: str | Mapping[str, Any] | None = None
     task_import_manifest: str | None = None
     task_import_tasks_root: str | None = None
 
     def __post_init__(self) -> None:
-        if self.data_credentials is not None:
-            if isinstance(self.data_credentials, str) and ":" not in self.data_credentials:
-                raise ValueError("data.credentials must be 'package.module:ClassName' or a module with its config")
-            DataServiceCredentials.reference(self.data_credentials, setting="data.credentials")
-        if self.data_url is not None and (not isinstance(self.data_url, str) or not self.data_url.strip()):
-            raise ValueError("data.url must be a non-empty URL")
-        hosts = plain_http_hosts(self.data_plain_http_hosts, "data.plain-http-hosts")
-        object.__setattr__(self, "data_plain_http_hosts", hosts)
         archive_bytes = self.max_task_archive_bytes
         if isinstance(archive_bytes, bool) or not isinstance(archive_bytes, int) or archive_bytes < 1:
             raise ValueError("data.max-task-archive-bytes must be a positive integer")

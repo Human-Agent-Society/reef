@@ -195,15 +195,6 @@ Deployment storage. Select a built-in backend name or a plugin with ``module`` a
    ``data.max-task-archive-bytes`` : integer : 536870912
        The most bytes of the body of a task archive upload (POST and PUT .../data/tasks). Default: 512 MiB.
 
-   ``data.url`` : string : unset
-       Base URL of the data service, for the reads of a stage that makes samples. A training request names its samples and needs no such read. Unset makes the reads in the control process. The reads send the first token of reef.tokens, so the URL must use HTTPS unless its host is loopback or in data.plain-http-hosts.
-
-   ``data.plain-http-hosts`` : list : []
-       Exact hosts that data.url may name with plain HTTP, as a JSON/YAML list, with no scheme, port or wildcard. The reads then send their token and get their answers over the network in plain text, so name only a host inside a private network that you trust. Empty allows loopback only.
-
-   ``data.credentials`` : plugin : unset
-       Where the reads of data.url take their bearer token: a DataServiceCredentials plugin reference, which gives a credential for each read's scenario. Unset sends the first token of reef.tokens.
-
 **storage.artifact-backend.config.** With ``module: git_lfs``.
 
 .. container:: config

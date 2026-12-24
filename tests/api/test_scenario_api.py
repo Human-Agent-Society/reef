@@ -30,12 +30,6 @@ from reef.control.workers.scenario_deletes import request_cleanup
 from reef.control.workers.work_retention import EndedWorkSweeper
 from reef.core.errors import ScenarioDeletedError, ScenarioNotFoundError
 from reef.core.work.queue import NewWork
-from reef.core.work.samples import (
-    RECORD_SELECTION_KIND,
-    RECORD_SELECTION_KIND_CONTRACT,
-    SAMPLES_QUEUE,
-    RecordSelection,
-)
 from reef.core.work.scenario import DELETES_QUEUE
 from reef.core.work.training import CHECKS_QUEUE, JOBS_QUEUE
 from reef.inference.http import InferenceProxyRuntime
@@ -383,13 +377,9 @@ def test_delete_scenario_over_http(dispatcher_stack) -> None:
         try:
             created = await client.post("/reef/scenarios", json={"name": "delivery"})
             assert created.status == 201
-            # An earlier Reef left work of the samples queue, which no worker of this one takes.
+            # An earlier Reef left work of a queue that this one does not have. The deletion does not wait for it.
             queue = dispatcher.coordination.work_queue
-            work = RecordSelection("delivery", "weights")
-            left = RECORD_SELECTION_KIND_CONTRACT.new_work(
-                SAMPLES_QUEUE, "left", "delivery", RECORD_SELECTION_KIND, work
-            )
-            queue.append(left)
+            queue.append(NewWork("samples", "left", "delivery", "record_selection", {}))
             deleted = await client.delete("/reef/scenarios/delivery")
             assert deleted.status == 200
             assert (await deleted.json())["scenario"] == "delivery"
@@ -398,8 +388,10 @@ def test_delete_scenario_over_http(dispatcher_stack) -> None:
             assert (await client.get("/reef/scenarios/delivery/artifacts")).status == 404
             again = await client.post("/reef/scenarios", json={"name": "delivery"})
             assert again.status == 409 and "was deleted" in await again.text()
-            await async_wait_until(lambda: queue.read(SAMPLES_QUEUE, "left").final)
-            assert queue.read(SAMPLES_QUEUE, "left").error == SCENARIO_DELETED_ERROR
+            await async_wait_until(
+                lambda: [item.state for item in queue.items(DELETES_QUEUE, scenario="delivery")] == ["finished"]
+            )
+            assert queue.read("samples", "left").state == "queued"
         finally:
             await client.close()
 
@@ -655,10 +647,6 @@ def test_the_cleanup_ends_only_after_the_training_service_archived_and_a_failed_
     # It archives on the next attempt, and the next sweep ends the cleanup.
     taken = value.coordination.work_queue.take(CHECKS_QUEUE, "training", [archive.kind])
     value.coordination.work_queue.finish(CHECKS_QUEUE, taken.id, "training", {"refusal": None})
-    # The short wait made the two sweeps above fail fast. This sweep must also wait for the delete selection
-    # of the samples service, which a busy machine can start later than 0.2 s: wait as a deployment does.
-    # The sweep returns as soon as the selection ends.
-    value.lifecycle.sweeper.deletions.answer_seconds = 30.0
     value.lifecycle.sweeper.sweep()
     assert cleanup_items(value, "math")[-1][0] == "finished"
     value.close()

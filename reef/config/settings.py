@@ -591,34 +591,6 @@ class ServiceSettings:
         public_path=("data", "max_task_archive_bytes"),
         help="The most bytes of the body of a task archive upload (POST and PUT .../data/tasks). Default: 512 MiB.",
     )
-    data_url: str | None = config_option(
-        None,
-        public_path=("data", "url"),
-        help=(
-            "Base URL of the data service, for the reads of a stage that makes samples. A training request names its "
-            "samples and needs no such read. Unset makes the reads in the control process. "
-            "The reads send the first token of reef.tokens, so the URL must use HTTPS unless its host is "
-            "loopback or in data.plain-http-hosts."
-        ),
-    )
-    data_plain_http_hosts: tuple[str, ...] = config_option(
-        (),
-        public_path=("data", "plain_http_hosts"),
-        help=(
-            "Exact hosts that data.url may name with plain HTTP, as a JSON/YAML list, with no scheme, port or "
-            "wildcard. The reads then send their token and get their answers over the network in plain text, so name "
-            "only a host inside a private network that you trust. Empty allows loopback only."
-        ),
-    )
-    #: Unset, or a ``DataServiceCredentials`` plugin: ``package.module:ClassName`` or module and config.
-    data_credentials: str | Mapping[str, Any] | None = config_option(
-        None,
-        public_path=("data", "credentials"),
-        help=(
-            "Where the reads of data.url take their bearer token: a DataServiceCredentials plugin reference, which "
-            "gives a credential for each read's scenario. Unset sends the first token of reef.tokens."
-        ),
-    )
     #: Unset, or a ``RecipeSources`` plugin reference: ``package.module:ClassName``, or module and config.
     recipe_sources: str | Mapping[str, Any] | None = config_option(
         None,
@@ -883,9 +855,6 @@ class ServiceSettings:
         """The data-service and task-import settings."""
         return DataSection(
             max_task_archive_bytes=self.max_task_archive_bytes,
-            data_url=self.data_url,
-            data_plain_http_hosts=self.data_plain_http_hosts,
-            data_credentials=self.data_credentials,
             task_import_manifest=self.task_import_manifest,
             task_import_tasks_root=self.task_import_tasks_root,
         )
@@ -1014,9 +983,6 @@ class ServiceSettings:
             segment_backend=stg.segment_backend,
             task_file_dir=stg.task_file_dir,
             max_task_archive_bytes=dat.max_task_archive_bytes,
-            data_url=dat.data_url,
-            data_plain_http_hosts=dat.data_plain_http_hosts,
-            data_credentials=dat.data_credentials,
             recipe_sources=srv.recipe_sources,
             recipe_api_url=srv.recipe_api_url,
             recipe_harbor=srv.recipe_harbor,
@@ -1045,13 +1011,12 @@ class ServiceSettings:
             self.evaluation,
             self.server,
             self.storage,
+            self.data,
             self.training,
             self.inference,
             self.teacher,
             self.observability,
         )
-        # The data section also keeps its plain-HTTP hosts without repeats.
-        object.__setattr__(self, "data_plain_http_hosts", self.data.data_plain_http_hosts)
 
     def routed_service(self) -> RoutedServiceSettings:
         """The settings that the controller of a routing deployment reads."""

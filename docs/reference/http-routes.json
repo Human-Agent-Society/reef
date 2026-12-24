@@ -892,34 +892,6 @@
     "credentials": []
   },
   {
-    "operation": "tasks.get_record_reads",
-    "method": "GET",
-    "path": "/reef/scenarios/{scenario}/record-reads",
-    "access": "read",
-    "credentials": []
-  },
-  {
-    "operation": "tasks.get_task_store",
-    "method": "GET",
-    "path": "/reef/scenarios/{scenario}/task-store",
-    "access": "read",
-    "credentials": []
-  },
-  {
-    "operation": "tasks.get_store_documents",
-    "method": "GET",
-    "path": "/reef/scenarios/{scenario}/task-store/documents",
-    "access": "read",
-    "credentials": []
-  },
-  {
-    "operation": "tasks.get_state_documents",
-    "method": "GET",
-    "path": "/reef/scenarios/{scenario}/task-store/state-documents",
-    "access": "read",
-    "credentials": []
-  },
-  {
     "operation": "inference.post_chat_completions",
     "method": "POST",
     "path": "/v1/chat/completions",

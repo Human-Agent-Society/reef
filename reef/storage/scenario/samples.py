@@ -134,9 +134,8 @@ class SampleListing(ABC):
     """The listing of a scenario's stored samples, without their content.
 
     Operations: ``listing`` returns the samples whose use sequence is above ``after_sequence``, in use order, at most
-    ``limit``, only ``kind``'s if given; it changes nothing. Purpose: ``SampleStore`` is one; recipe code in control
-    lists a scenario's samples through one that the data service answers (``GET /reef/scenarios/{scenario}/samples``,
-    ``reef.storage.scenario.data_service.ServiceSampleListing``) instead of opening the store.
+    ``limit``, only ``kind``'s if given; it changes nothing. Purpose: ``SampleStore`` is one; code that only
+    lists a scenario's samples takes this type.
     """
 
     @abstractmethod

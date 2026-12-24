@@ -17,7 +17,7 @@ from pathlib import Path
 from render_architecture import arrow, cap, font_files, text
 
 ROOT = Path(__file__).resolve().parent
-WIDTH, HEIGHT = 1240, 916
+WIDTH, HEIGHT = 1240, 854
 
 THEMES = {
     "light": {
@@ -57,7 +57,7 @@ LABEL_SIZE = 13
 # Three columns: control and inference, the shared store, the services that take work from the queues.
 LEFT_X, STORE_X, RIGHT_X = 40, 440, 900
 COLUMN_WIDTH, STORE_WIDTH = 300, 360
-TOP, BOTTOM = 110, 876
+TOP, BOTTOM = 110, 814
 
 # A service box: (kind, title, subtitle, lines, height). A line that starts with a backquote is muted.
 CLIENTS = ("store", "Clients", "agents · apps · scripts", [], 64)
@@ -119,7 +119,6 @@ STORE_ROWS = [
     ("commit history · control lease", "control writes"),
     ("artifact repository", "Git LFS · S3 · Hugging Face"),
     ("serving · inference-owner", "control, evaluation, inference → inference"),
-    ("samples", "control → control"),
     ("jobs · training_checks", "control → training"),
     ("evaluations · recipe_rounds", "control → evaluation"),
     ("data · data_sync · harness_sync", "control, data, harness → data, control"),

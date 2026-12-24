@@ -13,7 +13,6 @@ from datetime import UTC, datetime
 from types import MappingProxyType
 
 from reef.core.http.routes import Route, check_routes
-from reef.core.messages import read_texts
 from reef.core.work.catalog import CONTRACTS
 from reef.core.work.data import (
     ARTIFACT_COPY_KIND,
@@ -34,7 +33,6 @@ from reef.core.work.inference import (
     STOP_SERVING_KIND,
 )
 from reef.core.work.recipe_rounds import RECIPE_ROUND_KIND, RECIPE_ROUNDS_QUEUE
-from reef.core.work.samples import GENERATE_TASKS_KIND, MAKE_SAMPLES_KIND, RECORD_SELECTION_KIND, SAMPLES_QUEUE
 from reef.core.work.scenario import DELETE_KIND, DELETES_QUEUE
 from reef.core.work.training import CHECK_PREFIX, CHECKS_QUEUE, JOB_PREFIX, JOBS_QUEUE
 from reef.core.work.training_requests import REQUEST_KIND_PREFIX, TRAINING_REQUESTS_QUEUE
@@ -134,12 +132,6 @@ RESOURCES = {
         "rollout_id",
         "rollout",
         {"rollout": EVALUATION_ROLLOUT_KIND, "template": TASK_TEMPLATE_KIND},
-    ),
-    SAMPLES_QUEUE: Resource(
-        "/samples/generations",
-        "generation_id",
-        "generation",
-        {kind: kind for kind in (RECORD_SELECTION_KIND, MAKE_SAMPLES_KIND, GENERATE_TASKS_KIND)},
     ),
     SERVING_QUEUE: Resource(
         "/serving/requests",
@@ -261,18 +253,11 @@ def data_access(role: str, name: str, action: str, body: Mapping[str, JsonValue]
     if action in (*READS, *RESOURCE_READS):
         return role in ("control", *contract.producers, *contract.consumers) or name == DELETES_QUEUE
     if action in WORKER_ACTIONS or (action == "metadata" and "claim" in body):
-        if role not in contract.consumers:
-            return False
-        if name == SAMPLES_QUEUE and action == "claims":
-            return all(
-                (kind == RECORD_SELECTION_KIND) == (role == "control") for kind in read_texts(body, "operations")
-            )
-        return True
+        return role in contract.consumers
     return (
         (action == "submit" and role in contract.producers)
         or (action == "metadata" and role == "evaluation" and name == EVALUATIONS_QUEUE)
         or (action == "cancel" and role == "evaluation" and name == SERVING_QUEUE)
         or (action in ("cancel", "retry") and role == "control" and name == SERVING_QUEUE)
         or (role == "control" and role in contract.producers and name != SERVING_QUEUE)
-        or (role == "samples" and action == "metadata" and name == SAMPLES_QUEUE)
     )
