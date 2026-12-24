@@ -46,7 +46,7 @@ from reef.harness.harbor.agent import (
     task_mcp_overlays,
 )
 from reef.harness.harbor.agent_bundle import AgentBundleError, agent_bundle, git_agent_bundle
-from reef.harness.harbor.deps import DEP_DIR, DEP_PATH, dependency_binary, install_deps
+from reef.harness.harbor.deps import DEP_DIR, DEP_PATH, PRIVATE_DEP_DIR, dependency_binary, install_deps
 from reef.harness.harbor.node_runtime import (
     NODE_BUILDS,
     NODE_VERSION,
@@ -557,6 +557,75 @@ def test_dependency_upload_uses_the_sandbox_cpu_and_checks_the_cache(
         asyncio.run(install_deps(RecordingEnvironment(platform="unknown"), ["rg"]))
     with pytest.raises(ValueError, match="supported commands"):
         asyncio.run(install_deps(sandbox, ["rg; exit"]))
+
+
+@pytest.fixture
+def python_builds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, bool]]:
+    """The machine and C library of each Python that the dependencies asked for. No build is a download."""
+    builds: list[tuple[str, bool]] = []
+
+    def archive(name: str, machine: str, musl: bool) -> Path:
+        assert name == "python3"
+        builds.append((machine, musl))
+        (tmp_path / "cpython.tar.gz").write_text("standalone Python")
+        return tmp_path / "cpython.tar.gz"
+
+    monkeypatch.setattr("reef.harness.harbor.deps.runtime_archive", archive)
+    return builds
+
+
+def test_a_runtime_dependency_is_uploaded_only_to_a_sandbox_without_one(python_builds: list[tuple[str, bool]]) -> None:
+    own = RecordingEnvironment()
+    asyncio.run(install_deps(own, ["python3"], ["python3"]))
+    assert not python_builds and not own.uploads and not any("ln -sf" in command for command in own.commands)
+    assert 'exec python3 "$@"' in own.commands[-1] and f">{PRIVATE_DEP_DIR}/python3" in own.commands[-1]
+
+    # One upload serves the agent's PATH and Reef's own launcher.
+    bare = RecordingEnvironment(missing=("python3",), musl=True, platform="aarch64")
+    asyncio.run(install_deps(bare, ["python3"], ["python3"]))
+    python = "/opt/reef/deps/python3/python/bin/python3"
+    assert python_builds == [("aarch64", True)] and list(bare.uploads.values()) == ["standalone Python"]
+    assert f"ln -sf {python} {DEP_DIR}/python3" in bare.commands
+    assert f'PATH="$PATH:{PRIVATE_DEP_DIR}" exec {python} "$@"' in bare.commands[-1]
+
+    # The runtime of Reef's own configuration stays off the agent's PATH.
+    private = RecordingEnvironment(missing=("python3",))
+    asyncio.run(install_deps(private, [], ["python3"]))
+    assert not any(f"{DEP_DIR}/python3" in command for command in private.commands)
+
+
+def test_a_runtime_that_does_not_start_fails_the_setup(python_builds: list[tuple[str, bool]]) -> None:
+    class BrokenEnvironment(RecordingEnvironment):
+        async def exec(self, command, user=None, env=None, cwd=None, timeout_sec=None):
+            if command.endswith("python3 --version"):
+                return SimpleNamespace(return_code=126, stdout="", stderr="cannot execute")
+            return await super().exec(command, user=user)
+
+    with pytest.raises(RuntimeError, match="cannot install harness dependency python3: cannot execute"):
+        asyncio.run(install_deps(BrokenEnvironment(missing=("python3",)), [], ["python3"]))
+
+
+def test_a_python_mcp_server_starts_with_the_launcher_of_the_setup(
+    tmp_path: Path, python_builds: list[tuple[str, bool]]
+) -> None:
+    (tmp_path / "tree").mkdir()
+    servers = [
+        MCPServerConfig(name="kit", transport="stdio", command="python3", args=["-c", "serve()"]),
+        MCPServerConfig(name="files", transport="stdio", command="files-server", args=[]),
+    ]
+    spec = tree_agent(
+        get_adapter("pi"), api="openai", tree_dir=tmp_path / "tree", files_dir=tmp_path / "files", timeout=60.0
+    )
+    binding = {"model": "m", "base_url": "http://127.0.0.1:8901", "api_key": "reef"}
+    agent = TreeAgent(tmp_path / "logs", **{**spec["kwargs"], **binding}, mcp_servers=servers)
+    written = json.loads((tmp_path / "files" / "pi-agent" / "mcp.json").read_text())["mcpServers"]
+    assert written["kit"]["command"] == f"{PRIVATE_DEP_DIR}/python3" and written["kit"]["args"] == ["-c", "serve()"]
+    assert written["files"]["command"] == "files-server"
+    assert agent.deps == () and agent.private_deps == ("python3",)
+    # The bridge's relay uses the Python of the setup, so the sandbox gets one copy.
+    bare = RecordingEnvironment(missing=("python3",))
+    assert asyncio.run(agent.relay_python(bare)) == "/opt/reef/deps/python3/python/bin/python3 -I"
+    assert not bare.uploads
 
 
 def test_the_agent_bundle_keeps_pis_mcp_sdk_and_leaves_rg_to_harbor_setup(

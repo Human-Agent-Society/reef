@@ -140,6 +140,28 @@ def mcp_server_name(name: str) -> str:
     return f"{re.sub(r'[^A-Za-z0-9_-]', '_', name)[:23]}-{digest}"
 
 
+def skill_name(name: str) -> str:
+    """``name`` as dsh lists a skill: a name it refuses is written in its alphabet and gets a digest that keeps two
+    names apart."""
+    if SKILL_NAME.fullmatch(name):
+        return name
+    digest = hashlib.sha256(name.encode("utf-8")).hexdigest()[:8]
+    words = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
+    return f"{words or 'skill'}-{digest}"
+
+
+def refused_skill_name(text: str) -> bool:
+    """Whether the frontmatter that opens ``text`` holds a name of a skill that dsh would not list."""
+    lines = text.split("\n")
+    close = next((index for index in range(1, len(lines)) if lines[index].removesuffix("\r") == "---"), 0)
+    try:
+        header = yaml.load("\n".join(lines[1:close]), Loader=FrontmatterLoader)
+    except (yaml.YAMLError, RecursionError, ValueError):
+        return False
+    name = header.get("name") if isinstance(header, dict) else None
+    return isinstance(name, str) and not SKILL_NAME.fullmatch(name)
+
+
 def patch_layer(entries: dict[str, Any], extensions: list[str], directory: str) -> str:
     # A task's servers are literal values: a command that starts with !!js is no js expression.
     servers = entries.pop(TASK_MCP_KEY, {})
@@ -160,7 +182,7 @@ def with_dsh_frontmatter(path: str, text: str, user_only: bool) -> str:
     # dsh reads frontmatter from a first line that is ---, less one trailing carriage return, to the next such line.
     lines = text.split("\n")
     opened = len(lines) > 1 and lines[0].removesuffix("\r") == "---"
-    if opened and not user_only:
+    if opened and not user_only and not refused_skill_name(text):
         return text
     header: dict[str, Any]
     if opened:
@@ -184,9 +206,12 @@ def with_dsh_frontmatter(path: str, text: str, user_only: bool) -> str:
     else:
         header, body = {}, text
     synthesized = skill_frontmatter(path, body)
+    synthesized["name"] = skill_name(synthesized["name"])
     header = {**synthesized, **header}
     # dsh ignores a skill whose name is not a skill name or whose description is empty or not a string, so either is
     # written the way a missing one is.
+    if not user_only and isinstance(header["name"], str):
+        header["name"] = skill_name(header["name"])
     if not isinstance(header["name"], str) or not SKILL_NAME.fullmatch(header["name"]):
         header["name"] = synthesized["name"]
     if not isinstance(header["description"], str) or not header["description"]:
