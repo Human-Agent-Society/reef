@@ -30,7 +30,7 @@ from reef.control.scenario.live_objects import check_method_configs, check_sourc
 from reef.control.scenario.registration import ItemStart, ModelStart
 from reef.control.scenario.scenario import Scenario
 from reef.core.activation import ActivationRule
-from reef.core.errors import ScenarioCapacityFullError, ScenarioNotFoundError
+from reef.core.errors import ScenarioCapacityFullError, ScenarioNotFoundError, TrainingJobRunningError
 from reef.core.plugins import PluginConfigError
 from reef.core.work.data import check_owner
 from reef.evaluation.activation import check_rule_can_activate
@@ -356,7 +356,18 @@ class ScenarioRegistry:
                 self._procedure_locks[scenario] = lock
             return lock
 
-    def reload(self, scenario: str) -> Scenario:
+    def check_running_jobs(self, instance: Scenario) -> None:
+        """Raise ``TrainingJobRunningError`` when ``instance``, which runs another recipe than before, leaves a running
+        job without a trainer (``Scenario.unattended_jobs``)."""
+        jobs = instance.unattended_jobs()
+        if jobs:
+            names = ", ".join(f"{job_id} ({component})" for job_id, component in jobs.items())
+            raise TrainingJobRunningError(
+                f"scenario {instance.name!r} runs the training job {names}, whose component the recipe does not train: "
+                "wait for its end, or cancel it"
+            )
+
+    def reload(self, scenario: str, *, new_recipe: bool = False) -> Scenario:
         """Rebuild a scenario from durable state after a training failure, or after ``set_recipe`` stored a new
         recipe.
 
@@ -364,12 +375,17 @@ class ScenarioRegistry:
         instance goes to the lifecycle's ``close_replaced``. The new instance
         goes to ``scenario_reloaded``, so its trainers queue a record selection
         for the records after their recovered progress.
+
+        With ``new_recipe``, the recipe changed: raise ``TrainingJobRunningError``, and keep the instance that serves,
+        when a running job would have no trainer (``check_running_jobs``).
         """
         with self.lock_for(scenario):
             recovered = self.factory.load_or_create(scenario)
             with self.procedure_lock(scenario):
                 self.apply_stored_settings(recovered)
                 try:
+                    if new_recipe:
+                        self.check_running_jobs(recovered)
                     # The same rule as a first load: a refused binding keeps the instance that serves.
                     self.bind_loaded_training(recovered)
                 except BaseException:
@@ -595,7 +611,7 @@ class ScenarioRegistry:
         samples of the records that no job consumed. The training start stays. Raise ``ScenarioNotFoundError`` for an
         unknown scenario, and ``ValueError`` for a recipe that the checks or the load refuse, such as a recipe whose
         stages do not implement its training mode; then the stored setting and the loaded instance stay as they
-        were.
+        were. ``TrainingJobRunningError`` does the same: a job runs whose component ``recipe`` does not train.
 
         A scenario whose stored recipe no longer loads, such as after a change of the deployment, is not loaded: it
         loads with ``recipe`` in its place, so this call repairs it.
@@ -617,8 +633,10 @@ class ScenarioRegistry:
             self.storage.write_settings(scenario, changed)
             try:
                 if current is None:
-                    return self._resolve(scenario, None, True)
-                return self.reload(scenario)
+                    loaded = self._resolve(scenario, None, True)
+                    self.check_running_jobs(loaded)
+                    return loaded
+                return self.reload(scenario, new_recipe=True)
             except BaseException as exc:
                 # Keep the previous instance if reload failed before publishing; otherwise unload the new one so
                 # storage and the registry stay consistent.

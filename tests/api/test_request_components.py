@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import replace
 from pathlib import Path
 
@@ -25,12 +25,13 @@ from reef.control.recipe.rounds.store import scenario_recipe_rounds
 from reef.control.recipe.sources import DirectorySources, source_digest
 from reef.control.recipe.stages import PipelineSpec
 from reef.control.scenario import factory
+from reef.control.scenario.factory import RecipeLoader
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.scenario.scenario import Scenario
 from reef.control.scenario.snapshot_files import ScenarioArtifactFiles
 from reef.control.trainers.job_loop import JobLoopState
 from reef.control.trainers.trainer_types import committed_jobs
-from reef.core.training_jobs import SavedCheckpoint
+from reef.core.training_jobs import JobStatus, SavedCheckpoint
 from reef.core.training_request import TrainingRequest
 from reef.core.work.training_requests import request_failure, request_of
 from reef.harness.adapters import get_adapter
@@ -783,5 +784,75 @@ def test_a_deployment_that_serves_weights_always_has_their_trainer(tmp_path: Pat
     async def check(client: TestClient, dispatcher: Dispatcher) -> None:
         trainers = dispatcher.lifecycle.registry.get_or_create("s").trainers
         assert [(entry.component, entry.key) for entry in trainers] == [("weights", ""), ("harness", "harness")]
+
+    deployment.run(check)
+
+
+class OneRecipe(RecipeLoader):
+    """Loads ``recipe`` for every mounted recipe."""
+
+    def __init__(self, recipe: Recipe) -> None:
+        self.recipe = recipe
+
+    def load(self, recipe: Mapping[str, object]) -> Recipe:
+        return self.recipe
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("loaded", [True, False])
+def test_a_recipe_that_would_leave_a_running_job_alone_waits_for_its_end(
+    tmp_path: Path, monkeypatch, loaded: bool
+) -> None:
+    deployment = Deployment(tmp_path)
+    running: list[TrainingJob] = []
+
+    def start(job: TrainingJob) -> None:
+        deployment.harness.statuses.setdefault(job.job_id, JobStatus(job.job_id, "running"))
+        running.append(job)
+
+    monkeypatch.setattr(deployment.harness, "submit", start)
+    weights = WeightsRecipe(
+        pipeline_stages=job_sized_stages(PipelineSpec(NoSamples, SFTJobData)), training_mode="manual"
+    )
+
+    async def check(client: TestClient, dispatcher: Dispatcher) -> None:
+        registry = dispatcher.lifecycle.registry
+        registry.factory.recipes = OneRecipe(weights)
+        await train(client, **HARNESS_REQUEST)
+        job = await first_job(running, deployment.weights.jobs)
+
+        async def mount() -> tuple[int, str]:
+            body = {"recipe": {"implementation": "tests.support.component_trainers:WeightsRecipe"}}
+            answer = await client.post("/reef/scenarios/s/update", headers=AUTH, json=body)
+            return answer.status, await answer.text()
+
+        async with asyncio.timeout(20):
+            while not job_state(registry.require("s"), "harness").jobs:
+                await asyncio.sleep(0.02)
+        if not loaded:
+            with registry.lock_for("s"):
+                registry.unload("s").close()
+        status, text = await mount()
+        assert status == 409 and "training_job_running" in text and job.job_id in text
+        # The refused recipe is not stored, and the scenario still finishes the job.
+        assert dispatcher.storage.read_settings("s").recipe is None
+        trained = deployment.harness.train(job)
+        deployment.harness.statuses[job.job_id] = JobStatus(job.job_id, "finished", trained)
+        await settled(dispatcher, 1)
+        assert (await mount())[0] == 200
+        assert [entry.component for entry in registry.require("s").trainers] == ["weights"]
+
+    deployment.run(check)
+
+
+@pytest.mark.integration
+def test_a_training_request_chooses_no_nested_harness_settings(tmp_path: Path) -> None:
+    deployment = Deployment(tmp_path)
+
+    async def check(client: TestClient, dispatcher: Dispatcher) -> None:
+        parameters = {"objective": "reefine", "harness": {"method": "reefine"}}
+        refused = await train(client, 400, component="harness", parameters=parameters)
+        assert "takes no parameters.harness" in str(refused)
+        assert deployment.harness.jobs == []
 
     deployment.run(check)

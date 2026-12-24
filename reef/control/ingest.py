@@ -83,6 +83,9 @@ def file_request(
         if not retry and not trainers:
             raise ValueError("explicit training requests require a training backend")
         request, sets = TrainingRequest.from_command(payload, request_id=request_id)
+        if len(current.request_objectives) > 1 and not retry and "harness" in request.parameters:
+            # It names an evaluation and classes to import. A client that trains the weights must not choose those too.
+            raise ValueError("a training request takes no parameters.harness: parameters.objective names the method")
         if request.isolated and not retry:
             # A harness continues its previous job's method state even when given a different starting tree.
             if len(trainers) != 1 or current.training_component is None:

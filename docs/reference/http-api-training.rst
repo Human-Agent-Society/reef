@@ -259,7 +259,8 @@ checks the keys. `SlimeJobParameters <../../reef/train/slime_backend/parameters.
    ``algorithm_options`` : object
        The config of the method.
 
-The job runs no evaluation of its own, so ``evaluation`` is refused, and so is a method that needs one. The `activation
+The job runs no evaluation of its own, so ``evaluation`` is refused, and so is a method that needs one. On a
+deployment that trains both the weights and the harness, a scenario without an older recipe also refuses ``harness``. The `activation
 rule <http-api-scenarios.rst#activation-rules>`__ of the scenario decides whether the new tree serves.
 
 List jobs
