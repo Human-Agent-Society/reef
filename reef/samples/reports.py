@@ -590,7 +590,8 @@ class ReportStage(SampleStage):
 
     def releasable_record_ids(self) -> frozenset[str]:
         """Every record that ``is_releasable``. A subclass changes which records are releasable in ``is_releasable``,
-        which ``take_releasable_record_ids`` also reads."""
+        which ``take_releasable_record_ids`` also reads. Its answer for a record may change only when the record
+        joins ``changed_record_ids``, because ``take_releasable_record_ids`` asks about those records alone."""
         return frozenset(filter(self.is_releasable, {*self.reports, *self.owned_sources, *self.stored_sources}))
 
     def take_releasable_record_ids(self) -> frozenset[str]:
