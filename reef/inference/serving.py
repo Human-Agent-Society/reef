@@ -270,8 +270,10 @@ class SavedWeightServingRuntime(InferenceRuntime):
                 backend.initialize_version(self.loaded_version)
             self.prepare_generation(opened)
             self._opened = backend
-            self._watcher = threading.Thread(target=self.watch_engines, name="reef-serving-health", daemon=True)
-            self._watcher.start()
+            watcher = threading.Thread(target=self.watch_engines, name="reef-serving-health", daemon=True)
+            watcher.start()
+            # Only a thread that runs: ``shutdown`` joins it.
+            self._watcher = watcher
 
     def prepare_generation(self, opened: OpenedEngines) -> None:
         """Resume the opened engines. Full-weight serving keeps them paused until its first verified activation."""

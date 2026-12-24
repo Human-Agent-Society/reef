@@ -2286,6 +2286,59 @@ def test_a_group_whose_start_and_stop_fail_keeps_its_gpus_until_a_later_stop(com
         runtime.shutdown()
 
 
+def test_a_new_owner_reaches_every_component_when_a_stop_fails(component, server, tmp_path, monkeypatch):
+    monkeypatch.setattr(FakeEngines, "recover", lambda engines: 0)
+    url = component[0]
+    other = RemoteInferenceServer(
+        engine=server.engine,
+        control_token=CONTROL_TOKEN,
+        inference_token=INFERENCE_TOKEN,
+        work_dir=tmp_path / "other",
+        num_gpus=1,
+    )
+    with serving(other.application()) as other_url:
+
+        def owner(sequence):
+            runtime = RuntimeRegistry().build(
+                serving_config(
+                    remote={"components": [{"url": url}, {"url": other_url}], "startup-timeout-s": 30},
+                    num_gpus=1,
+                    artifact_format=ArtifactFormat("full").to_dict(),
+                ),
+                model_path="Qwen/Qwen3-8B",
+                environ=TOKENS,
+            )
+            runtime.set_owner_sequence(sequence)
+            return runtime
+
+        weights = tmp_path / "hf"
+        weights.mkdir()
+        (weights / "config.json").write_text("{}")
+        earlier, later = owner(1), owner(2)
+        earlier.open()
+        for scenario in ("math", "code"):
+            earlier.activate_checkpoint(Artifact.local(weights), scenario=scenario)
+        call = RemoteControl.call
+
+        def unanswered_stop(control, method, route, **values):
+            if (method, route) == service_module.remote.STOP and control.url.startswith(f"{url}/"):
+                # The other component already refuses the requests of the earlier owner's groups.
+                assert other.control.owner_sequence == 2
+                raise OSError("the component does not answer")
+            return call(control, method, route, **values)
+
+        with monkeypatch.context() as failing:
+            failing.setattr(RemoteControl, "call", unanswered_stop)
+            with pytest.raises(OSError, match="does not answer"):
+                later.open()
+        assert server.control.groups[full(1)].backend is not None
+        assert other.control.groups[full(2)].backend is None
+        later.open()
+        assert server.control.groups[full(1)].backend is None
+        earlier.shutdown()
+        later.shutdown()
+
+
 def test_a_runtime_whose_handler_fails_starts_no_engine(component, monkeypatch):
     url, events, _, _ = component
 

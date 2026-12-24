@@ -41,6 +41,10 @@ GroupT = TypeVar("GroupT", bound=SavedWeightServingRuntime)
 #: The longest name of an engine group: a URL path segment of the component (``ENGINE_GROUP_NAME``).
 MAX_ENGINE_GROUP_NAME = 255
 
+#: The errors of a request to an engine group's component that failed: no answer, a refusal, or an answer that is not
+#: JSON. ``InferenceOwnerLostError`` is one of them, so a caller that must stop serving then catches it first.
+ENGINE_CONTROL_ERRORS = (ReefError, RuntimeError, OSError, ValueError)
+
 
 def engine_group_name(kind: str, number: int, model: str) -> str:
     """The name of the engine group ``number`` of ``kind`` whose engines run ``model``: ``<kind>-<number>-<model>``,
@@ -401,15 +405,15 @@ class EngineGroupsRuntime(LaunchedGroupsRuntime[FullWeightServingRuntime]):
         """Stop ``group``, which no collection holds. When the stop raises, log the error and keep the group in
         ``retiring``, because its engines may still hold their GPUs; ``take_group`` stops it again. An
         ``InferenceOwnerLostError`` also reaches the caller, because this process must then serve no more."""
+        self.retiring[name] = group
         try:
             self.launcher.stop_group(name, group)
         except InferenceOwnerLostError:
-            self.retiring[name] = group
             raise
-        except Exception:
+        except ENGINE_CONTROL_ERRORS:
             logger.exception("the engine group %s did not stop; its GPUs stay reserved until a stop succeeds", name)
-            self.retiring[name] = group
         else:
+            self.retiring.pop(name)
             self.unconfirmed.pop(name, None)
 
     @property
@@ -536,7 +540,7 @@ class EngineGroupsRuntime(LaunchedGroupsRuntime[FullWeightServingRuntime]):
         except InferenceOwnerLostError:
             self.retiring[name] = group
             raise
-        except Exception as error:
+        except ENGINE_CONTROL_ERRORS as error:
             logger.exception("the engine group %s did not pause after its release, so it stops", name)
             self.retire(name, group)
             if name in self.retiring:

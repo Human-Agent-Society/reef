@@ -7,33 +7,34 @@ from collections.abc import Iterable
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+#: The owner directories of ``tests/`` and what each one tests. A misplaced test prints them.
 TEST_DIRECTORIES = {
-    "artifact",
-    "cli",
-    "contributing",
-    "core",
-    "evaluation",
-    "execution",
-    "harness",
-    "inference",
-    "observability",
-    "packaging",
-    "plugin_contracts",
-    "recipes",
-    "reef_client",
-    "recipe",
-    "api",
-    "deploy",
-    "routing",
-    "sandbox",
-    "control",
-    "slime_backend",
-    "smoke",
-    "spindle_backend",
-    "storage",
-    "samples",
-    "tinker_backend",
-    "train",
+    "api": "HTTP contracts and service workflows across components",
+    "artifact": "artifact repositories and scenario components",
+    "cli": "the behavior of the CLI",
+    "contributing": "repository policy, documentation, and checks across the shipped examples",
+    "control": "scenario lifecycle, dispatcher coordination, and commit recovery",
+    "core": "shared value contracts",
+    "deploy": "deployment configuration, process startup, executors, and component selection",
+    "evaluation": "candidate evaluation",
+    "execution": "worker executors",
+    "harness": "harness adapters, trees, and execution",
+    "inference": "contracts that all engines share; engines/<engine>/ holds the behavior of one engine",
+    "observability": "experiment tracking and traces",
+    "packaging": "installed-package verification",
+    "plugin_contracts": "plugin boundaries",
+    "recipe": "shared recipe contracts and the built-in recipes from reef/control/recipe/",
+    "recipes": "tests/recipes/<recipe>/: a cookbook recipe and its examples, also for a beta recipe",
+    "reef_client": "the separate reef_client package",
+    "routing": "the Semantic Router integration: policy, lifecycle, and the routing deployment",
+    "samples": "the samples class of the training pipeline, the samples worker, and the generator",
+    "sandbox": "execution in a sandbox: environment contracts, isolation, file transfer, and cleanup",
+    "slime_backend": "contracts of the Slime training backend",
+    "smoke": "opt-in runs against real harnesses and external services",
+    "spindle_backend": "contracts of the Spindle training backend",
+    "storage": "record persistence",
+    "tinker_backend": "contracts of the Tinker training backend",
+    "train": "the training pipeline, for every backend",
 }
 
 
@@ -49,7 +50,7 @@ def layout_errors(root: Path, paths: Iterable[Path]) -> list[str]:
             continue
         parts = path.parts
         if len(parts) < 3 or parts[0] != "tests" or parts[1] not in TEST_DIRECTORIES:
-            errors.append(f"{path}: place tests in an owner directory from tests/AGENTS.md")
+            errors.append(f"{path}: place it in the directory that owns the behavior: {', '.join(TEST_DIRECTORIES)}")
         elif parts[1] == "recipes" and (
             len(parts) < 4
             or not any((root / location / parts[2]).is_dir() for location in ("recipes", "recipes/beta"))
@@ -90,6 +91,8 @@ def main() -> int:
     errors.extend(wheel_errors(ROOT, entries))
     for error in errors:
         print(error)
+    if any("owns the behavior" in error for error in errors):
+        print("\n".join(f"  tests/{name}/: {purpose}" for name, purpose in TEST_DIRECTORIES.items()))
     if errors:
         return 1
     print("Test placement and installed-wheel selection passed.")

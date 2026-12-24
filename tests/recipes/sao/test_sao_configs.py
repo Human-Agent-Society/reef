@@ -28,10 +28,11 @@ Level of validation achieved on CPU (no Megatron, no sglang installed):
   are stripped by prefix, unvalidated — the same convention slime itself uses
   to route them.
 
-Slime's parser transitively imports torch (megatron_utils.lora), so this
-module skips where torch is unavailable, and the parse checks skip where Slime
-is not installed; the CI gate with the training dependencies runs them. The
-discovery and deployment checks need neither.
+Slime's parser transitively imports torch (megatron_utils.lora), so the parse
+checks skip where torch or Slime is not installed; CI installs both. The
+discovery and deployment checks need neither, and run everywhere: a new example
+fails here until its deployment is in the expected set and its variables are in
+``_CONFIG_ENV``.
 
 Discovery covers every user-facing deployment under ``recipes`` and
 ``tutorials``.  A new example that selects ``training.backend: slime`` is
@@ -59,8 +60,6 @@ from unittest.mock import patch
 import pytest
 import yaml
 from tests.support.config_helpers import load_deployment, mounted_deployment, recipe_file_of
-
-pytest.importorskip("torch")
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 CONFIG_ROOTS = (REPO_ROOT / "recipes", REPO_ROOT / "tutorials")
@@ -242,6 +241,16 @@ _MEGATRON_ONLY_FLAGS = frozenset(
 # example's ``run.sh`` normally supplies these before invoking ``reef serve``;
 # setting them here makes the generated command testable without a GPU stack.
 _CONFIG_ENV = {
+    "GUIDANCE_STATE_DIR": "/tmp/reef-config-test/guidance",
+    "OPENCLAWRL_HOST_IP": "172.17.0.1",
+    "OPENCLAWRL_RUN_DIR": "/tmp/reef-config-test/openclawrl",
+    "REEF_AUTOENVSCALING_STATE_DIR": "/tmp/reef-config-test/autoenvscaling",
+    "REEF_CONTINUAL_ENVS_STATE_DIR": "/tmp/reef-config-test/continual-envs",
+    "REEF_MULTIMODAL_API_KEY": "config-test-key",
+    "REEF_SPADE_STATE_DIR": "/tmp/reef-config-test/spade",
+    "REEF_TINKER_STATE_DIR": "/tmp/reef-config-test/tinker",
+    "REEF_UPSTREAM_API_KEY": "config-test-key",
+    "SAO_RECIPE_API_URL": "http://172.17.0.1:28900",
     "REEF_CORAL_STATE_DIR": "/tmp/reef-config-test/coral",
     "GUIDANCE_MODEL_PATH": "/root/models/Qwen3-8B",
     "OPD_MODEL_PATH": "/root/models/Qwen3-8B-Base-SFT",
@@ -341,6 +350,7 @@ def _install_slime_parser_stubs() -> None:
 
 
 def _build_slime_parser() -> argparse.ArgumentParser:
+    pytest.importorskip("torch")
     _install_slime_parser_stubs()
     pytest.importorskip("slime.utils.arguments")
     from slime.utils.arguments import get_slime_extra_args_provider
@@ -550,6 +560,16 @@ def test_user_facing_example_deployments_are_discovered() -> None:
 
 @pytest.mark.unit
 @pytest.mark.parametrize("config_path", EXAMPLE_DEPLOYMENTS, ids=_config_id)
+def test_the_variables_of_an_example_deployment_are_in_the_test_environment(config_path: Path) -> None:
+    # A variable without a default reads as an empty string, or stops the load, when nobody sets it.
+    # The dump has the values of the file and none of its comments. A reference with a dot names a key of the file.
+    values = yaml.safe_dump(yaml.safe_load(config_path.read_text()), width=float("inf"), allow_unicode=True)
+    required = set(re.findall(r"\$\{(\w+)(?::\?)?\}", values))
+    assert required <= set(_CONFIG_ENV), f"add to _CONFIG_ENV: {sorted(required - set(_CONFIG_ENV))}"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("config_path", EXAMPLE_DEPLOYMENTS, ids=_config_id)
 def test_user_facing_example_deployment_resolves(config_path: Path) -> None:
     from reef.config.parsing import service_config_from_mapping
     from reef.control.recipe.base import WeightTrainingRecipe
@@ -616,6 +636,7 @@ def test_tttd_deployment_anchors_git_and_checkpoint_state_to_absolute_root() -> 
 @pytest.mark.unit
 @pytest.mark.parametrize("config_path", TRAINING_CONFIGS, ids=_config_id)
 def test_cookbook_training_config_parses_and_validates(config_path: Path) -> None:
+    pytest.importorskip("torch")
     from reef.train.slime_backend.objectives.loss_families import loss_family_reference
     from reef.train.slime_backend.reef_adapters.preflight import (
         validate_slime_args,

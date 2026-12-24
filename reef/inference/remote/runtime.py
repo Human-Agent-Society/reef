@@ -27,6 +27,7 @@ from reef.core.weight_layout import ArtifactFormat, ArtifactWeights, WeightLayou
 from reef.inference.contracts import InferenceHandler, InferenceRuntime
 from reef.inference.deployment import BUILTIN_ENGINES, InferenceConnection
 from reef.inference.engine_groups import (
+    ENGINE_CONTROL_ERRORS,
     AdapterGroupsRuntime,
     EngineGroupLauncher,
     EngineGroupsRuntime,
@@ -399,17 +400,43 @@ class RemoteEngineGroupLauncher(EngineGroupLauncher):
         a serving owner changes the engines.
 
         A new owner must stop every group of an earlier one, because it takes over none and needs their GPUs. So one
-        component that does not stop its engines in ``STOP_TIMEOUT_S`` fails the call."""
+        component that does not stop its engines in ``STOP_TIMEOUT_S`` fails the call.
+
+        A component refuses the requests of an earlier owner's groups from its first call by this owner. So the call
+        lists the groups of every component before it stops one, and a failure at one component does not keep the
+        others from their listing and their stops. The first failure is raised at the end, and each later one is
+        logged. ``InferenceOwnerLostError`` is raised at once."""
         if self.owner_sequence is None:
             raise RuntimeError("the engine groups need a serving-owner sequence before they stop or start engines")
+        failures: list[Exception] = []
+        group_urls: list[str] = []
         for component in self.remote.components:
-            with closing(self.control(component.url)) as listing_control:
-                listing = listing_control.call(*remote.LIST_GROUPS, timeout_s=self.remote.startup_timeout_s)
-            for group in listing["groups"]:
+            try:
+                with closing(self.control(component.url)) as listing_control:
+                    listing = listing_control.call(*remote.LIST_GROUPS, timeout_s=self.remote.startup_timeout_s)
+            except InferenceOwnerLostError:
+                raise
+            except ENGINE_CONTROL_ERRORS as error:
+                logger.warning("the inference component %s did not list its engine groups: %s", component.url, error)
+                failures.append(error)
+            else:
                 # A group whose stop still runs has no engines any more, but holds its GPUs until that stop ends.
-                if group["engines"] or group["num_gpus"]:
-                    with closing(self.control(engine_group_url(component.url, group["name"]))) as group_control:
-                        group_control.call(*remote.STOP, timeout_s=STOP_TIMEOUT_S)
+                group_urls += [
+                    engine_group_url(component.url, group["name"])
+                    for group in listing["groups"]
+                    if group["engines"] or group["num_gpus"]
+                ]
+        for group_url in group_urls:
+            try:
+                with closing(self.control(group_url)) as group_control:
+                    group_control.call(*remote.STOP, timeout_s=STOP_TIMEOUT_S)
+            except InferenceOwnerLostError:
+                raise
+            except ENGINE_CONTROL_ERRORS as error:
+                logger.warning("the engine group at %s did not stop: %s", group_url, error)
+                failures.append(error)
+        if failures:
+            raise failures[0]
         self.placements.clear()
         self.unstarted.clear()
 
@@ -483,7 +510,7 @@ class RemoteEngineGroupLauncher(EngineGroupLauncher):
             self.stop_group(name, self.unstarted[name])
         except InferenceOwnerLostError:
             raise
-        except Exception:
+        except ENGINE_CONTROL_ERRORS:
             logger.exception("the engine group %s, whose start failed, did not stop", name)
         else:
             self.unstarted.pop(name)
