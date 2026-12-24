@@ -82,6 +82,8 @@ class HarborTask:
     * ``config`` holds the task.toml keys other than :data:`RESERVED_CONFIG_KEYS`.
     * ``metadata`` holds the ``[metadata]`` keys other than ``reef``.
     * ``config`` and ``metadata`` read back from task.toml with the same JSON form, so they hold no TOML dates.
+      They are new copies of the given tables, which the task owns, and :meth:`document` gives copies again. The
+      digest is computed once at construction, so a caller must not change them after it.
     * ``source_agent_record_ids`` is a tuple of distinct non-empty strings.
     * Harbor's own task loader loads the directory that :meth:`directory_files` lays out. Reef keeps no rule of its
       own about what a Harbor task needs (an instruction, a verifier script, an image, config values).

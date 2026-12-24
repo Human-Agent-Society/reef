@@ -821,7 +821,9 @@ def test_trial_rollback_reuses_served_host_and_conversations_are_bounded(tmp_pat
             server._conversation("s2")
 
 
-def test_a_failed_preparation_behind_a_turn_answers_without_a_second_fetch(tmp_path: Path, reef: FakeReef) -> None:
+def test_a_failed_preparation_behind_a_turn_answers_without_a_second_fetch(
+    tmp_path: Path, reef: FakeReef, monkeypatch: pytest.MonkeyPatch
+) -> None:
     reef.publish("r1", {**RULES, **tool_files("shout")})
     with running(pulled_tree(tmp_path, reef, "r1"), follow="pinned") as server:
         fetches: list[str] = []
@@ -832,7 +834,7 @@ def test_a_failed_preparation_behind_a_turn_answers_without_a_second_fetch(tmp_p
             assert server._turn_lock.acquire(blocking=False)
             raise ArtifactClientError("timed out", timed_out=True)
 
-        server.client.fetch = failing_fetch  # type: ignore[method-assign]
+        monkeypatch.setattr(server.client, "fetch", failing_fetch)
         pending = server._enqueue(serve._Pending("r2", "release"))
         server._drain_if_idle()
         server._turn_lock.release()
@@ -853,11 +855,11 @@ def test_an_older_mount_that_settles_late_does_not_lose_a_replaced_head(tmp_path
         ]
         for number, request in enumerate(requests, 1):
             request.generation = number
-        server._next_generation, server._mounted_generation = 3, 1
+        server.next_generation, server.mounted_generation = 3, 1
         refused = {"mounted": False, "error": "refused"}
-        server._settle(requests[1], refused)
-        server._settle(requests[0], {"mounted": True, "error": None})
-        server._settle(requests[2], refused)
+        server.settle_mount(requests[1], refused)
+        server.settle_mount(requests[0], {"mounted": True, "error": None})
+        server.settle_mount(requests[2], refused)
         # The next poll announces the head again.
         assert server._watch._announced is None
 
@@ -874,9 +876,9 @@ def test_an_older_head_that_fails_late_does_not_hide_the_newest_replaced_head(tm
         ]
         for number, request in enumerate(requests, 1):
             request.generation = number
-        server._next_generation = 3
+        server.next_generation = 3
         for number in (1, 0, 2):
-            server._settle(requests[number], {"mounted": False, "error": "refused"})
+            server.settle_mount(requests[number], {"mounted": False, "error": "refused"})
         assert server._watch._announced is None
 
 
@@ -1020,7 +1022,7 @@ def test_a_mount_requeued_behind_a_turn_reuses_its_fetched_manifest(tmp_path: Pa
         pending = server._enqueue(serve._Pending("r2", "release"))
         try:
             server._drain_if_idle()
-            assert server._pending is pending
+            assert server.queued_mount is pending
         finally:
             if turn_started:
                 server._turn_lock.release()
@@ -1050,7 +1052,9 @@ def test_a_mount_requeued_after_the_last_drain_of_another_mount_lands(tmp_path: 
         assert server.artifact_id == "r3"
 
 
-def test_a_mount_queued_while_an_idle_drain_holds_the_turn_lock_lands(tmp_path: Path, reef: FakeReef) -> None:
+def test_a_mount_queued_while_an_idle_drain_holds_the_turn_lock_lands(
+    tmp_path: Path, reef: FakeReef, monkeypatch: pytest.MonkeyPatch
+) -> None:
     reef.publish("r1", {**RULES, **tool_files("shout")})
     reef.publish("r2", {**RULES, **tool_files("shout")})
     with running(pulled_tree(tmp_path, reef, "r1"), follow="pinned") as server:
@@ -1076,16 +1080,16 @@ def test_a_mount_queued_while_an_idle_drain_holds_the_turn_lock_lands(tmp_path: 
                     other.start()
                     other.join()
 
-        server._state_lock = QueueAfterTheCheck()  # type: ignore[assignment]
-        try:
+        with monkeypatch.context() as patch:
+            patch.setattr(server, "_state_lock", QueueAfterTheCheck())
             server._drain_if_idle()
-        finally:
-            server._state_lock = real_lock
         assert queued[0].wait(1.0) == {"mounted": True, "artifact_id": "r2", "error": None}
         assert server.artifact_id == "r2"
 
 
-def test_a_mount_queued_during_a_refused_turn_lands(tmp_path: Path, reef: FakeReef) -> None:
+def test_a_mount_queued_during_a_refused_turn_lands(
+    tmp_path: Path, reef: FakeReef, monkeypatch: pytest.MonkeyPatch
+) -> None:
     reef.publish("r1", {**RULES, **tool_files("shout")})
     reef.publish("r2", {**RULES, **tool_files("shout")})
     dest = pulled_tree(tmp_path, reef, "r1")
@@ -1102,7 +1106,7 @@ def test_a_mount_queued_during_a_refused_turn_lands(tmp_path: Path, reef: FakeRe
             queued.append(server._enqueue(serve._Pending("r2", "release")))
             return real_conversation(session_id)
 
-        server._conversation = queue_then_refuse  # type: ignore[method-assign]
+        monkeypatch.setattr(server, "_conversation", queue_then_refuse)
         with pytest.raises(ServeError, match="predates this process"):
             server.turn("one", "abc123", dest)
         assert queued[0].wait(1.0) == {"mounted": True, "artifact_id": "r2", "error": None}
@@ -1112,7 +1116,7 @@ def test_a_mount_queued_during_a_refused_turn_lands(tmp_path: Path, reef: FakeRe
             raise RuntimeError("drain failed")
 
         # A failure of the drain after a refused turn leaves the refusal as the error of the turn.
-        server._drain_if_idle = failing_drain  # type: ignore[method-assign]
+        monkeypatch.setattr(server, "_drain_if_idle", failing_drain)
         with pytest.raises(ServeError, match="predates this process"):
             server.turn("two", "abc123", dest)
 
@@ -1120,7 +1124,7 @@ def test_a_mount_queued_during_a_refused_turn_lands(tmp_path: Path, reef: FakeRe
             raise OSError("No space left on device")
 
         # So does a log that cannot take the failure of the drain.
-        server._log.write = full_log  # type: ignore[method-assign]
+        monkeypatch.setattr(server._log, "write", full_log)
         with pytest.raises(ServeError, match="predates this process"):
             server.turn("three", "abc123", dest)
 
@@ -1238,7 +1242,7 @@ def test_a_mount_that_cannot_write_its_files_fails_and_keeps_the_tree(
         def full_disk(tree: Any) -> Any:
             raise OSError("No space left on device")
 
-        server.build_host = full_disk  # type: ignore[method-assign]
+        monkeypatch.setattr(server, "build_host", full_disk)
         refused = {"mounted": False, "artifact_id": "r2", "error": "No space left on device"}
         assert server.mount("r2") == refused
         assert server.artifact_id == "r1"
@@ -1255,7 +1259,7 @@ def test_a_mount_that_cannot_write_its_files_fails_and_keeps_the_tree(
 @pytest.mark.parametrize("manual_lands_later", [True, False])
 @pytest.mark.parametrize("manual_fails_first", [True, False])
 def test_a_head_that_a_failed_manual_mount_replaced_is_announced_again_unless_a_later_mount_lands(
-    tmp_path: Path, reef: FakeReef, manual_fails_first: bool, manual_lands_later: bool
+    tmp_path: Path, reef: FakeReef, monkeypatch: pytest.MonkeyPatch, manual_fails_first: bool, manual_lands_later: bool
 ) -> None:
     reef.publish("r1", {**RULES, **tool_files("shout")})
     with running(pulled_tree(tmp_path, reef, "r1"), follow="head", poll_interval_s=3600.0) as server:
@@ -1271,7 +1275,7 @@ def test_a_head_that_a_failed_manual_mount_replaced_is_announced_again_unless_a_
                 assert fetched.wait(5.0)
             return prepare_manifest(pending)
 
-        server.prepare_manifest = slow_first_fetch  # type: ignore[method-assign]
+        monkeypatch.setattr(server, "prepare_manifest", slow_first_fetch)
         watch = threading.Thread(target=server._watch._consider, args=("r2", "poll"))
         watch.start()
         assert fetching.wait(5.0)
@@ -1307,7 +1311,7 @@ def test_a_head_that_a_failed_manual_mount_replaced_is_announced_again_unless_a_
 
 
 def test_a_fetch_that_times_out_after_a_newer_mount_landed_does_not_undo_that_mount(
-    tmp_path: Path, reef: FakeReef
+    tmp_path: Path, reef: FakeReef, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     reef.publish("r1", {**RULES, **tool_files("shout")})
     with running(pulled_tree(tmp_path, reef, "r1"), follow="head", poll_interval_s=3600.0) as server:
@@ -1323,7 +1327,7 @@ def test_a_fetch_that_times_out_after_a_newer_mount_landed_does_not_undo_that_mo
                 raise ArtifactClientError("timed out", timed_out=True)
             return fetch(artifact_id)
 
-        server.client.fetch = slow_first_fetch  # type: ignore[method-assign]
+        monkeypatch.setattr(server.client, "fetch", slow_first_fetch)
         watch = threading.Thread(target=server._watch._consider, args=("r2", "poll"))
         watch.start()
         assert fetching.wait(5.0)
@@ -1344,4 +1348,4 @@ def test_stop_settles_queued_mount_and_rejects_post_stop_enqueue(tmp_path: Path,
 
     after_stop = server._enqueue(serve._Pending("r2", "release"))
     assert after_stop.wait(1.0) == {"mounted": False, "artifact_id": "r2", "error": "server stopped"}
-    assert server._pending is None
+    assert server.queued_mount is None
