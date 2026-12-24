@@ -623,7 +623,7 @@ class RemoteWorkQueue(WorkQueue):
             return 0
         for item_id in item_ids:
             check_path_identifier(item_id, "item_id")
-        # One request: the Data service cancels all the items in one transaction, so a cancel never ends half done.
+        # One request, as on main: a later chunk that failed or was never sent would leave its items claimable.
         return self.response_count(
             self.http.request_json(
                 "POST",
