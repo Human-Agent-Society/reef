@@ -18,18 +18,11 @@ from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.samples import Sample, SampleResult, SampleStatus, TaskSample, TrajectorySample
 from reef.samples.base import Samples, SampleStage
 from reef.samples.context import PipelineContext
-from reef.samples.reports import (
-    GroupDecision,
-    ReportContext,
-    ReportGrouping,
-    ReportSamples,
-    ReportStage,
-    SkippedReport,
-)
+from reef.samples.report_context import ReportContext
+from reef.samples.reports import GroupDecision, ReportGrouping, ReportSamples, ReportStage, SkippedReport
 from reef.samples.sets import RecordSet, RecordSetUnit, SingleRecordSet, SingleSetUnit
 from reef.samples.staleness import ServedArtifacts, lags_behind, sampling_artifacts
-from reef.samples.traces import InferenceSamples
-from reef.samples.trajectories import TrajectorySet
+from reef.samples.trajectories import TrajectorySamples, TrajectorySet
 
 inference = partial(records.inference, scenario="s")
 report = partial(records.report, scenario="s")
@@ -257,7 +250,7 @@ class PairsOrNothing(ReportGrouping):
         return context.report.payload.get("group"), None
 
     def decide(self, key: object, members: tuple[ReportContext, ...]) -> GroupDecision:
-        if any(member.require_score() < 0 for member in members):
+        if any(member.score is not None and member.score < 0 for member in members):
             return GroupDecision.DISCARD
         return GroupDecision.READY if len(members) >= 2 else GroupDecision.INCOMPLETE
 
@@ -274,7 +267,7 @@ class GroupedTasks(ReportSamples):
         return TaskSample(Path(context.report.agent_record_id))
 
 
-class MarkedRuns(InferenceSamples):
+class MarkedRuns(TrajectorySamples):
     """One trace sample of each run, which ends at a call that says so, or none when that call asks to be skipped. A
     noisy call belongs to no run."""
 
