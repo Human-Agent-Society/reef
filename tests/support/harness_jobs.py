@@ -50,12 +50,7 @@ from reef.train.harness_backend.component import HarnessTrainingComponent, JobOb
 from reef.train.harness_backend.contract import AgentExecution, HarnessAlgorithm, HarnessJob
 from reef.train.harness_backend.job_values import ArtifactTextFiles, CommittedArtifacts
 from reef.train.harness_backend.services import JobServices
-from reef.train.harness_backend.settings import (
-    DEPLOYMENT_KEYS,
-    HarnessDeploymentSettings,
-    HarnessJobSettings,
-    JobLimits,
-)
+from reef.train.harness_backend.settings import HarnessDeploymentSettings, HarnessJobSettings, JobLimits
 from reef.train.harness_backend.workspace import Workspace
 
 #: The fake pi scores itself: its session event carries the rendered rules text, so a scorer can prefer a tree whose
@@ -134,6 +129,8 @@ class TreeArtifacts(CommittedArtifacts):
 #: The method setting of jobs whose method is a Python object: the test's component holds that object for the jobs'
 #: settings (``HarnessTrainingComponent.add_job_objects``), so the setting is never built.
 TEST_METHOD = "tests.support.harness_jobs:IdleMethod"
+#: The keys of the deployment's ``harness`` section that a test can set beside the job limits.
+DEPLOYMENT_KEYS = frozenset({"adapter", "binary", "models", "model_metadata", "state_dir", "agent", "multimodal"})
 #: The tasks that the jobs of ``harness_jobs`` evaluate a candidate on, unless a test gives others.
 TASKS = ("task one",)
 

@@ -121,10 +121,6 @@ class ServiceSet:
         return "inference" in self.names
 
     @property
-    def runs_samples(self) -> bool:
-        return "samples" in self.names
-
-    @property
     def runs_training(self) -> bool:
         return "training" in self.names
 

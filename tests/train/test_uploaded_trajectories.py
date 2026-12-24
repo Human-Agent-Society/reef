@@ -73,24 +73,24 @@ def tokenizer() -> TurnTokenizer:
     return TurnTokenizer()
 
 
-def _rendered(data: JobData, tokenizer: TurnTokenizer) -> JobData:
+def render_job(data: JobData, tokenizer: TurnTokenizer) -> JobData:
     """``data`` as the training component trains it: every sample rendered, none left out."""
     rendered, left_out = rendered_job_data(data, TokenizerChatTemplate(tokenizer))
     assert left_out == ()
     return rendered
 
 
-def _rendered_sample(sample: TrajectorySample, tokenizer: TurnTokenizer) -> Mapping[str, Any]:
-    (rendered,) = _rendered(JobData("science:data:1", (sample,)), tokenizer).samples
+def rendered_sample(sample: TrajectorySample, tokenizer: TurnTokenizer) -> Mapping[str, Any]:
+    (rendered,) = render_job(JobData("science:data:1", (sample,)), tokenizer).samples
     assert isinstance(rendered, TrajectorySample)
     return rendered.training
 
 
-def _left_out(sample: TrajectorySample, tokenizer: TurnTokenizer) -> tuple[int, ...]:
+def left_out_positions(sample: TrajectorySample, tokenizer: TurnTokenizer) -> tuple[int, ...]:
     return rendered_job_data(JobData("science:data:1", (sample,)), TokenizerChatTemplate(tokenizer))[1]
 
 
-def _uploaded(*steps: Mapping[str, Any]) -> TrajectorySample:
+def upload_of(*steps: Mapping[str, Any]) -> TrajectorySample:
     return TrajectorySample(
         {"schema_version": "ATIF-v1.4", "session_id": "u", "agent": {"name": "a"}, "steps": list(steps)}
     )
@@ -114,10 +114,10 @@ ANSWER_IDS = TurnTokenizer.text_ids({"content": "100 C"})
 
 @pytest.mark.unit
 def test_an_uploaded_trajectory_trains_every_agent_turn_and_masks_the_rest(tokenizer: TurnTokenizer) -> None:
-    uploaded = _uploaded(ASK, CALL, ANSWER, THANKS)
+    uploaded = upload_of(ASK, CALL, ANSWER, THANKS)
 
     trained_turns(uploaded.trajectory, keep_images=True)
-    training = _rendered_sample(uploaded, tokenizer)
+    training = rendered_sample(uploaded, tokenizer)
     # The step after the last agent turn is left out; the generation prompt of the first agent turn ends the prompt.
     assert training["tokens"] == [
         *ASK_IDS,
@@ -142,7 +142,7 @@ def test_copied_context_agent_steps_render_and_train_nothing(tokenizer: TurnToke
     template = TokenizerChatTemplate(tokenizer)
 
     # The copied turn is context: in the tokens, before the prompt that the loss mask starts after.
-    (rendered,) = render_trajectory(template, _uploaded(ASK, {**CALL, "is_copied_context": True}, ANSWER).trajectory)
+    (rendered,) = render_trajectory(template, upload_of(ASK, {**CALL, "is_copied_context": True}, ANSWER).trajectory)
     assert rendered.tokens == [
         *ASK_IDS,
         GENERATION_PROMPT,
@@ -156,7 +156,7 @@ def test_copied_context_agent_steps_render_and_train_nothing(tokenizer: TurnToke
     assert rendered.loss_mask == [1] * (len(ANSWER_IDS) + 1)
 
     # A copied turn after the last trained one trains nothing either, so the sample ends before it.
-    (rendered,) = render_trajectory(template, _uploaded(ASK, CALL, {**ANSWER, "is_copied_context": True}).trajectory)
+    (rendered,) = render_trajectory(template, upload_of(ASK, CALL, {**ANSWER, "is_copied_context": True}).trajectory)
     assert rendered.tokens == [*ASK_IDS, GENERATION_PROMPT, *LOOK_IDS, END_OF_TURN]
     assert rendered.loss_mask == [1] * (len(LOOK_IDS) + 1)
 
@@ -181,7 +181,7 @@ def test_copied_context_agent_steps_render_and_train_nothing(tokenizer: TurnToke
 )
 def test_an_uploaded_trajectory_that_cannot_train_is_refused(steps, reason) -> None:
     with pytest.raises(ValueError, match=reason):
-        trained_turns(_uploaded(*steps).trajectory, keep_images=True)
+        trained_turns(upload_of(*steps).trajectory, keep_images=True)
 
 
 @pytest.mark.unit
@@ -189,8 +189,8 @@ def test_a_long_sample_is_left_out_and_a_template_that_changes_earlier_turns_tra
     tokenizer: TurnTokenizer, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # The upload names the limit; the component leaves out a sample that renders longer.
-    long = _uploaded(ASK, ANSWER).with_metadata(max_tokens=5)
-    assert _left_out(long, tokenizer) == (0,)
+    long = upload_of(ASK, ANSWER).with_metadata(max_tokens=5)
+    assert left_out_positions(long, tokenizer) == (0,)
     render = tokenizer.apply_chat_template
 
     def drops_earlier_turns(conversation, **options):
@@ -200,9 +200,9 @@ def test_a_long_sample_is_left_out_and_a_template_that_changes_earlier_turns_tra
 
     monkeypatch.setattr(tokenizer, "apply_chat_template", drops_earlier_turns)
     # The answer's call rendered the first turn shorter, so each turn trains in a segment of its own.
-    sample = _uploaded(ASK, CALL, ANSWER)
+    sample = upload_of(ASK, CALL, ANSWER)
     assert len(render_trajectory(TokenizerChatTemplate(tokenizer), sample.trajectory)) == 2
-    assert _left_out(sample, tokenizer) == ()
+    assert left_out_positions(sample, tokenizer) == ()
 
 
 @pytest.mark.unit
@@ -211,11 +211,11 @@ def test_a_requested_job_trains_the_uploaded_trajectory_that_it_names(tokenizer:
     pipeline = TrainingPipeline(context, samples=NoSamples(), jobs=SFTJobData(context, None, None))
     samples = pipeline.store.store
     metadata = {"kind": "trajectory", "scenarios": {"science": "train"}}
-    samples.data.create(samples.owner, [NewItem("t1", dict(_uploaded(ASK, ANSWER).trajectory), metadata)])
+    samples.data.create(samples.owner, [NewItem("t1", dict(upload_of(ASK, ANSWER).trajectory), metadata)])
     pipeline.queue_requests([TrainingRequest("train", "session-1", "artifact-1", id="r1", samples=("t1",))])
     data = pipeline.build_job_data(None)
     # The job data directory holds the samples of a request.
     directory = pipeline.job_data.pending.directory
-    (item,) = _rendered(directory.read(), tokenizer).samples
+    (item,) = render_job(directory.read(), tokenizer).samples
     assert item.training["loss_mask"] == [1] * (len(ANSWER_IDS) + 1)
     assert "sample:t1" in pipeline.job_data.acknowledge(data.data_id)

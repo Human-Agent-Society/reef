@@ -208,7 +208,7 @@ SECTIONS = (
 
 #: Declared top-level keys that the page leaves out, each with the reason.
 OMITTED_KEYS = {
-    "sandbox.harness-runs": "only the evaluation of a HarnessEvolutionRecipe starts these runs",
+    "sandbox.harness-runs": "only an evaluation inside a harness job starts these runs, and no training request asks for one",
 }
 
 #: Top-level keys whose default the deploy layer takes from another key. The declared default applies only to
@@ -222,18 +222,12 @@ DERIVED_DEFAULTS = {
 EXCLUDED = {
     "reef.config.settings.ServiceSettings": "its fields are the top-level keys, listed by their public paths",
     "reef.config.layout.DeploymentSettings": "its fields are top-level keys of the reef section",
-    "reef.control.recipe.base.Recipe": "the config of a recipe class",
-    "reef.control.recipe.base.WeightTrainingRecipe": "the config of a recipe class",
-    "reef.train.harness_backend.settings.EvolutionSettings": "the config of the recipe class HarnessEvolutionRecipe",
-    "reef.evaluation.harness.settings.EvaluationSettings": "the config of the recipe class HarnessEvolutionRecipe",
+    "reef.evaluation.harness.settings.EvaluationSettings": "the evaluation of a harness job, which no deployment sets",
     "reef.train.harness_backend.agent.method.AgentMethodSettings": "the options of one harness training method",
     "reef.train.jobs.base.JobsSettings": "the config of a recipe's jobs class",
     "reef.train.jobs.traces.TraceJobDataSettings": "the config of a recipe's jobs class",
     "reef.samples.recorded.SampleAssemblySettings": "the config of a recipe's samples class",
-    "reef.samples.distill.DistillSamplesSettings": "the config of a recipe's samples class",
-    "reef.samples.distill.DemonstrationSettings": "the config of a recipe's samples class",
     "reef.samples.trajectories.TrajectorySettings": "the config of a recipe's samples class",
-    "reef.samples.sft.SFTSettings": "the config of a recipe's samples class",
     "reef.samples.generated_tasks.settings.GeneratedTaskSettings": "the config of a recipe's samples class",
     "reef.inference.remote.runtime.RemoteServingRuntimeSettings": "Reef builds this config from the inference section",
     "reef.integration.tinker.weights.TinkerSamplerWeightsSettings": "the Tinker backend builds this config",

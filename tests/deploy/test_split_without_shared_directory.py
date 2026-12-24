@@ -49,7 +49,6 @@ from reef.control.scenario.registration import ItemStart
 from reef.control.workers.work_retention import EndedWorkSweeper
 from reef.core.snapshot import ItemIdentity
 from reef.core.training_jobs import SavedCheckpoint
-from reef.core.work.samples import SAMPLES_QUEUE
 from reef.core.work.scenario import DELETES_QUEUE
 from reef.core.work.training import CHECKS_QUEUE, JOBS_QUEUE
 from reef.execution.workers import SERVICE_NAMES, QueueWorker
@@ -492,8 +491,8 @@ def test_a_deleted_scenario_leaves_nothing_in_any_service_after_the_sweep(tmp_pa
         # The mark alone: the scenario is gone for every caller before any cleanup.
         assert not control.scenarios.has("demo")
         control.lifecycle.sweeper.sweep()
-        # Each service ends the items of its cleanup: the training service's archive, the samples worker's drop.
-        queues = (JOBS_QUEUE, CHECKS_QUEUE, SAMPLES_QUEUE, DELETES_QUEUE)
+        # Each service ends the items of its cleanup: such as the training service's archive.
+        queues = (JOBS_QUEUE, CHECKS_QUEUE, DELETES_QUEUE)
         # The training service queues its archive only when it reads the cleanup item, so wait for the archive too:
         # before it exists, every item that does exist can already be final.
         wait_until(
@@ -512,10 +511,6 @@ def test_a_deleted_scenario_leaves_nothing_in_any_service_after_the_sweep(tmp_pa
             timeout_seconds=WAIT_SECONDS,
             interval_seconds=POLL_SECONDS,
             message="the services did not end the items of the deleted scenario",
-        )
-        assert any(
-            "trigger:delete" in item.metadata
-            for item in control.coordination.work_queue.items(SAMPLES_QUEUE, scenario="demo")
         )
         ((cleanup_state, cleanup_result),) = [
             (item.state, item.result) for item in control.coordination.work_queue.items(DELETES_QUEUE, scenario="demo")

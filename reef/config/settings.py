@@ -391,13 +391,13 @@ class ServiceSettings:
             "or modal. An evaluation request that names no sandbox uses it."
         ),
     )
-    #: The sandbox of each run of a harness recipe: ``provider`` and that provider's options
+    #: The sandbox of each run of a harness evaluation: ``provider`` and that provider's options
     #: (``reef.execution.sandbox.config.build_executor``).
     harness_run_sandbox: Mapping[str, Any] = config_option(
         default_factory=dict,
         public_path=("sandbox", "harness_runs"),
         help=(
-            "Where the runs of a harness recipe run: provider (none, host, e2b, modal or a "
+            "Where the runs of a harness evaluation run: provider (none, host, e2b, modal or a "
             "package.module:ClassName; default none) and its options. none runs on the Reef host without "
             "isolation; host is the host's sandbox, bubblewrap on Linux and Seatbelt on macOS. Options: "
             "egress_hosts, limits and env_from for host; the provider's options, forward_ports and env_from for a "
@@ -595,8 +595,8 @@ class ServiceSettings:
         None,
         public_path=("data", "url"),
         help=(
-            "Base URL of the data service, where control's trainers read a scenario's samples, tasks and "
-            "records, so the reads load the data service, not control. Unset reads them in the control process. "
+            "Base URL of the data service, for the reads of a stage that makes samples. A training request names its "
+            "samples and needs no such read. Unset makes the reads in the control process. "
             "The reads send the first token of reef.tokens, so the URL must use HTTPS unless its host is "
             "loopback or in data.plain-http-hosts."
         ),

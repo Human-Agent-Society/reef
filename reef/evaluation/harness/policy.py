@@ -19,7 +19,7 @@ decides whether it serves. ``evolution.evaluation.policy`` names one policy:
 ``none``
     Run no task; keep every candidate that passed validation.
 
-A recipe names its policy class in ``HarnessEvolutionRecipe.evaluation``: one of the three classes, or a subclass
+A job's settings can name another policy class (``HarnessJobSettings.evaluation_class``): a subclass of one of these
 that fixes a setting (``setting_defaults``) or decides in its own way (``decide``).
 """
 
@@ -147,16 +147,15 @@ def evaluation_of(scores: VersionScores) -> EvaluationResult:
 
 class PublicationPolicy(CandidateEvaluationPlugin, Evaluation, ABC):
     """The base of the publication policies of harness evolution: the ``Evaluation`` classes that Reef has for a
-    harness recipe. A policy also runs the evaluation (``evaluate``) and records its decision (``decide``).
+    harness job. A policy also runs the evaluation (``evaluate``) and records its decision (``decide``).
 
     Values: ``policy_name`` is the ``evolution.evaluation.policy`` name of the class, one of ``POLICIES``; a
     subclass of a built-in policy keeps its name, and the harness training component builds the subclass as it
     builds that policy. ``setting_defaults`` maps keys of the ``evolution.evaluation`` section to the values that a
-    recipe with this class has unless the deployment sets them: for example ``{"statistic": "mean"}``.
+    job with this class has unless its settings hold others: for example ``{"statistic": "mean"}``.
     Operations: ``accepts(scores)``, the method of ``Evaluation``, is what ``decide`` selects for an evaluation
     that holds ``scores``.
-    Purpose: ``HarnessEvolutionRecipe.evaluation`` names a subclass; the recipe reads the two values, and the
-    harness training component builds the class for each scenario component (``build_policy``).
+    Purpose: ``HarnessJobSettings`` names a policy or a subclass; the harness training component builds the class for each scenario component (``build_policy``).
     """
 
     policy_name: ClassVar[str]
@@ -370,10 +369,10 @@ def policy_name_of(evaluation: type[Evaluation]) -> str:
 
 
 class EvaluationPolicy(PublicationPolicy):
-    """The publication policy of a harness recipe whose ``evaluation`` is an ``Evaluation`` that is no policy
+    """The publication policy of a harness job whose ``evaluation`` is an ``Evaluation`` that is no policy
     itself.
 
-    Values: ``evaluator`` scores the candidate, and ``evaluation`` is the recipe's evaluation, built without
+    Values: ``evaluator`` scores the candidate, and ``evaluation`` is the job's evaluation, built without
     arguments.
     Operations: ``evaluate`` runs the sides that the evaluation names, and no task for an evaluation without
     sides. ``decide`` selects exactly when ``evaluation.accepts`` is true for the scores of those sides; an

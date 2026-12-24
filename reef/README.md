@@ -59,8 +59,9 @@ Manages the scenarios and runs their training in the background.
 The features: samples, training, evaluation, serving and agents.
 
 - **`samples/`**: turns records into training samples.
-  - `service/`: runs record selections, makes samples and generates tasks using `core/work/samples.py`.
+  - `service/`: queues record sets with the messages of `core/work/samples.py`, and reads a trainer's records.
   - `generated_tasks/`: the samples of generated tasks, with their training pool.
+  - `generator/`: the client of a task generator that runs as its own service. It uses `core/http/generator.py`.
 - **`train/`**: runs training. It sends the data of each job to a backend.
   - `service/`: runs training jobs and checks with the messages in `core/work/jobs.py`.
   - `jobs/`: puts samples together into the data of one training job.

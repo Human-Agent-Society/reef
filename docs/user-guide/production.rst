@@ -214,24 +214,6 @@ Your authorizer also decides about the tokens of ``reef.tokens``. The example ac
 ``BearerTokenAuthorizer``, which accepts every request when it has no token. So the example refuses to start without
 one. Reef also needs ``reef.tokens`` to sign page links and download URLs.
 
-In a split deployment that sets ``data.url``, control reads the samples of a scenario from the data service. It sends
-the first token of ``reef.tokens``, or the token that the ``data.credentials`` plugin gives for the scenario. Your
-authorizer must accept that token. If it refuses a read, that read fails with ``TaskStoreError``.
-
-Before you send traffic to the new data service, check the route with the token that control sends. Use the HTTPS
-address of ``data.url``, because the request carries the token:
-
-.. code:: bash
-
-   # DATA_URL: the value of data.url. DATA_TOKEN: the token that control sends for this scenario.
-   printf 'Authorization: Bearer %s' "$DATA_TOKEN" |
-     curl -q -sS -o /dev/null -w "%{http_code}\n" -H @- "${DATA_URL%/}/reef/scenarios/<scenario>/samples"
-
-``curl`` reads the header from its standard input, so the token is not in the list of processes. ``-q`` skips your
-``curl`` configuration file, which could write the header to a trace file. The command must print 200. A 401 or a
-403 means that your authorizer refused the read. If ``data.credentials`` gives a different token for each scenario,
-repeat the check for a scenario of each kind that your authorizer treats differently.
-
 Route the requests
 ~~~~~~~~~~~~~~~~~~
 

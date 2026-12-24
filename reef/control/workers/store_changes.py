@@ -159,8 +159,8 @@ class StoreChangesWatcher(IntervalWorker):
         self.serving_sequence = 0
 
     def run_round(self) -> None:
-        """One round: report the scenarios whose jobs
-        saved a checkpoint or ended, then those with new training requests or published routes.
+        """One round: report the scenarios whose jobs saved a checkpoint or ended, then those with new training
+        requests or published routes.
 
         A sequence advances only after its report returns, so a report that raises comes again next round.
         """

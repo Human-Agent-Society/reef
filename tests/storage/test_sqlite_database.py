@@ -182,7 +182,7 @@ def test_an_older_database_that_replaces_the_file_is_upgraded(storages, call, ve
             (SCENARIO_FIRST_VERSION + len(SCENARIO_SCHEMA_STEPS),)
         ]
     settings = storage.read_settings("math")
-    assert settings == ScenarioSettings(artifact_evaluation={"sandbox": "e2b"})
+    assert settings == ScenarioSettings(owner="acme", artifact_evaluation={"sandbox": "e2b"})
 
 
 @pytest.mark.unit

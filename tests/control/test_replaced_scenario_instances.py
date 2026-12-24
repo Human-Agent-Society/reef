@@ -29,28 +29,6 @@ def idle_dispatcher(tmp_path):
     opened.close()
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 def test_a_reload_that_the_training_binding_refuses_keeps_the_loaded_instance(dispatcher, monkeypatch):
     registry = dispatcher.lifecycle.registry
     before = registry.require("s")

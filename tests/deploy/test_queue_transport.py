@@ -20,11 +20,13 @@ from reef.artifact.artifact import Artifact
 from reef.config.settings import ServiceSettings
 from reef.control.api.app import get_dispatcher
 from reef.control.scenario.live_objects import LiveObjects
+from reef.control.training_requests import TrainingRequestQueue
 from reef.control.workers.served_models import ServedModelsPublisher
 from reef.control.workers.serving import ServingWorker
 from reef.core.http.data import task_response
-from reef.core.work.samples import SAMPLES_QUEUE
+from reef.core.training_request import TrainingRequest
 from reef.core.work.training import CHECKS_QUEUE, JOBS_QUEUE
+from reef.core.work.training_requests import TRAINING_REQUESTS_QUEUE
 from reef.data.client import RemoteWorkQueue
 from reef.data.serving_client import RemoteServingRequests
 from reef.data.transport import QueueTransportResources, configure_queue_transport, data_queue_settings
@@ -33,7 +35,6 @@ from reef.deploy.server import startup as server
 from reef.execution.workers import SERVICE_NAMES, QueueWorker, ServiceWorkers
 from reef.protocol.base import ReefError
 from reef.protocol.training.job_data import JobData
-from reef.samples.service.worker import request_selection
 from reef.storage.coordination.store import CoordinationResource
 from reef.storage.data.training_job import TrainingJob
 from reef.train.component import JobCheckPendingError
@@ -325,16 +326,18 @@ def test_split_control_and_training_exchange_work_through_the_data_app(
             )
             try:
                 assert isinstance(control.coordination.work_queue, RemoteWorkQueue)
-                queued = await asyncio.to_thread(
-                    request_selection, control.coordination.work_queue, "demo", "weights", trigger="records"
+                requests_of_demo = TrainingRequestQueue(control.coordination.work_queue).of("demo")
+                request = TrainingRequest("train", "", "", id="queued")
+                await asyncio.to_thread(requests_of_demo.file, request)
+                observed = await asyncio.to_thread(
+                    control.coordination.work_queue.read, TRAINING_REQUESTS_QUEUE, "queued"
                 )
-                observed = await asyncio.to_thread(control.coordination.work_queue.read, SAMPLES_QUEUE, queued.id)
-                assert observed == queued
-                assert data.coordination.work_queue.read(SAMPLES_QUEUE, queued.id) == observed
+                assert observed is not None and observed.scenario == "demo"
+                assert data.coordination.work_queue.read(TRAINING_REQUESTS_QUEUE, "queued") == observed
                 assert control.coordination.work_queue.lock_queue is not None
                 # Separate database files make accidental local submission observable.
-                assert control.coordination.work_queue.lock_queue.read(SAMPLES_QUEUE, queued.id) is None
-                assert not control.coordination.work_queue.lock_queue.items(SAMPLES_QUEUE)
+                assert control.coordination.work_queue.lock_queue.read(TRAINING_REQUESTS_QUEUE, "queued") is None
+                assert not control.coordination.work_queue.lock_queue.items(TRAINING_REQUESTS_QUEUE)
                 training = services.build_service_app(
                     "training",
                     service_settings(tmp_path / "training"),
@@ -373,7 +376,7 @@ def test_split_control_and_training_exchange_work_through_the_data_app(
                     assert component.submitted[0].job_id == job.job_id
                     assert len(status.checkpoints) == 1
                     assert not control.coordination.work_queue.lock_queue.items(JOBS_QUEUE)
-                    assert ("POST", "/internal/v1/samples/generations") in requests
+                    assert ("POST", "/internal/v1/training/requests") in requests
                     assert ("POST", "/internal/v1/training/checks") in requests
                     assert ("POST", "/internal/v1/training/checks/claim") in requests
                     assert ("POST", "/internal/v1/training/jobs") in requests
