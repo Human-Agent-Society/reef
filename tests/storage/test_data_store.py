@@ -10,6 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from contextlib import closing
 from dataclasses import asdict, replace
+from pathlib import Path
 
 import pytest
 import sqlalchemy
@@ -69,8 +70,9 @@ from reef.storage.scenario.record_items import (
     run_call_item,
     stored_evaluation_call,
 )
+from reef.storage.sql.data import store as sql_data
 from reef.storage.sql.data.schema import USES_TABLE
-from reef.storage.sql.data.store import PostgresDataStore, SQLiteDataStore
+from reef.storage.sql.data.store import ITEM_INSERT_ROWS, READ_CONNECTIONS, PostgresDataStore, SQLiteDataStore
 from reef.storage.sql.data.trajectory_nodes import TrajectoryNodes
 from reef.storage.sql.setup import prefix_upper_bound
 from reef.storage.sql.tables import IN_LIST_SIZE
@@ -1454,7 +1456,9 @@ def test_one_call_takes_more_items_than_one_statement_has_variables(tmp_path):
     task_files = LocalTaskFileStore(tmp_path / "task-files")
     with closing(task_files), closing(SQLiteDataStore(tmp_path / "data", task_files)) as store:
         # The lower bound keeps the test short. A list of 500 IDs fits in a statement, and 500 rows do not.
-        store.connection.connection.driver_connection.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 600)
+        for read_only in (False, True):
+            with store.transaction(read_only=read_only) as connection:
+                connection.connection.driver_connection.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 600)
         ids = [f"t{index:04d}" for index in range(610)]
         created = store.create("acme", [trajectory(item_id) for item_id in ids])
         assert [item.item_id for item in created] == ids
@@ -1463,6 +1467,18 @@ def test_one_call_takes_more_items_than_one_statement_has_variables(tmp_path):
         patch = {"scenarios": {"math": "train"}, "trajectory_sets": ["large"]}
         assert len(store.update("acme", ids, patch)) == len(ids)
         assert [(found.name, found.item_count) for found in store.sets("acme", "trajectory_set")] == [("large", 610)]
+
+
+def test_a_large_create_numbers_its_new_items_in_input_order(store):
+    kept = store.create("acme", [trajectory("t0050"), trajectory("t0000")])
+    # Several insert statements, and rows that they skip.
+    ids = [f"t{index:04d}" for index in reversed(range(2 * ITEM_INSERT_ROWS + 10))]
+    created = store.create("acme", [trajectory(item_id) for item_id in ids])
+    assert [item.item_id for item in created] == ids
+    new = [item for item in created if item.inserted]
+    assert len(new) == len(ids) - 2
+    assert [item.sequence for item in new] == sorted(item.sequence for item in new)
+    assert [item.item_id for item in store.query("acme", ItemFilter())] == [item.item_id for item in (*kept, *new)]
 
 
 def test_a_create_of_many_records_takes_as_many_statements_as_a_create_of_one(open_durable_store):
@@ -1527,27 +1543,21 @@ def test_concurrent_updates_of_one_item_keep_every_use(open_durable_store):
     ],
     ids=["read", "query", "record_links"],
 )
-def test_a_read_sees_one_snapshot_while_a_purge_commits(postgres_config, tmp_path, monkeypatch, read, expected):
-    url, schema = postgres_config
-    task_files = LocalTaskFileStore(tmp_path / "task-files")
-    with (
-        closing(task_files),
-        closing(PostgresDataStore(url, task_files, schema=schema)) as reader,
-        closing(PostgresDataStore(url, task_files, schema=schema)) as writer,
-    ):
-        writer.create("acme", calls(1, 2))
+def test_a_read_sees_one_snapshot_while_a_purge_commits(open_durable_store, monkeypatch, read, expected):
+    with closing(open_durable_store()) as store:
+        store.create("acme", calls(1, 2))
         paths = TrajectoryNodes.paths
 
         def paths_after_purge(self, connection, node_sequences, *columns):
             # The leaf call-2 and its node go between the read's item rows and its node rows.
-            assert writer.delete("acme", "coding/call-2")
-            assert writer.deleted_items.purge("acme", "coding/call-2")
+            assert store.delete("acme", "coding/call-2")
+            assert store.deleted_items.purge("acme", "coding/call-2")
             return paths(self, connection, node_sequences, *columns)
 
         with monkeypatch.context() as patch:
             patch.setattr(TrajectoryNodes, "paths", paths_after_purge)
-            assert read(reader) == expected
-        assert reader.read("acme", "coding/call-2") is None
+            assert read(store) == expected
+        assert store.read("acme", "coding/call-2") is None
 
 
 def test_a_create_reads_the_parents_of_its_calls_before_it_takes_the_lock(postgres_config, tmp_path, monkeypatch):
@@ -3433,6 +3443,113 @@ def test_sqlite_database_only_read_leaves_the_writer_slot_available(tmp_path):
             assert reader.scalar(select(store.items_table.c.item_id)) == "t"
             with closing(sqlite3.connect(tmp_path / "data-store.sqlite3", timeout=0)) as writer:
                 writer.execute("BEGIN IMMEDIATE")
+
+
+def test_a_closing_sqlite_store_waits_for_its_reads_and_refuses_the_one_that_has_no_connection(tmp_path, monkeypatch):
+    monkeypatch.setattr(sql_data, "WAL_WAIT_MS", 1)
+    with (
+        closing(LocalTaskFileStore(tmp_path / "tasks")) as files,
+        ThreadPoolExecutor(READ_CONNECTIONS + 2) as pool,
+        closing(SQLiteDataStore(tmp_path, files)) as store,
+    ):
+        store.create("acme", [trajectory("t1")])
+        reading, finish = threading.Barrier(READ_CONNECTIONS + 1), threading.Event()
+        count = select(func.count()).select_from(store.items_table)
+
+        def slow_read() -> tuple[int, int]:
+            with store.transaction(read_only=True) as connection:
+                before = connection.scalar(count)
+                reading.wait(10)
+                assert finish.wait(10)
+                return before, connection.scalar(count)
+
+        try:
+            running = [pool.submit(slow_read) for _ in range(READ_CONNECTIONS)]
+            reading.wait(10)
+            waiting = pool.submit(store.count, "acme", ItemFilter())
+            time.sleep(0.05)
+            # The reads hold every read connection, and one more read waits. A write goes on, also when it first tries
+            # to empty the WAL.
+            store.wal_limit_bytes = 1
+            store.create("acme", [trajectory("t2")])
+            closed = pool.submit(store.close)
+            deadline = time.monotonic() + 10
+            while store.connection is not None:
+                assert time.monotonic() < deadline
+                time.sleep(0.01)
+            assert not closed.done() and not waiting.done()
+        finally:
+            finish.set()
+        assert [read.result(timeout=10) for read in running] == [(1, 1)] * READ_CONNECTIONS
+        closed.result(timeout=10)
+        with pytest.raises(ReefError, match="closed"):
+            waiting.result(timeout=10)
+        # SQLite removes the WAL with the last connection.
+        assert not (tmp_path / "data-store.sqlite3-wal").exists()
+
+
+def test_a_sqlite_read_gets_a_connection_beside_threads_that_read_without_a_pause(tmp_path):
+    stop = threading.Event()
+    with (
+        closing(LocalTaskFileStore(tmp_path / "tasks")) as files,
+        closing(SQLiteDataStore(tmp_path, files)) as store,
+        ThreadPoolExecutor(5 * READ_CONNECTIONS + 1) as pool,
+    ):
+
+        def read_until_stop() -> None:
+            while not stop.is_set():
+                store.count("acme", ItemFilter())
+
+        try:
+            readers = [pool.submit(read_until_stop) for _ in range(5 * READ_CONNECTIONS)]
+            waiting = pool.submit(lambda: [store.count("acme", ItemFilter()) for _ in range(10)])
+            assert waiting.result(timeout=10) == [0] * 10
+        finally:
+            stop.set()
+        for reader in readers:
+            reader.result(timeout=10)
+
+
+def test_a_sqlite_read_has_its_snapshot_when_its_transaction_begins(tmp_path):
+    # The block of a read starts with its snapshot, so a write that commits in the block is not visible to it. This
+    # test does not observe ``read_start``: ``read_connection`` takes the snapshot while it holds that lock.
+    with closing(LocalTaskFileStore(tmp_path / "tasks")) as files, closing(SQLiteDataStore(tmp_path, files)) as store:
+        count = select(func.count()).select_from(store.items_table)
+        with store.transaction(read_only=True) as connection:
+            store.create("acme", [trajectory("t1")])
+            assert connection.scalar(count) == 0
+        assert store.count("acme", ItemFilter()) == 1
+
+
+def test_a_write_empties_a_large_sqlite_wal_unless_a_read_outlasts_its_wait(tmp_path, monkeypatch):
+    wal = tmp_path / "data-store.sqlite3-wal"
+    monkeypatch.setattr(sql_data, "WAL_LIMIT_BYTES", 2**20)
+    monkeypatch.setattr(sql_data, "WAL_WAIT_MS", 1)
+    with closing(LocalTaskFileStore(tmp_path / "tasks")) as files, closing(SQLiteDataStore(tmp_path, files)) as store:
+        store.create("acme", [trajectory("t1", "x" * 2**20)])
+        count = select(func.count()).select_from(store.items_table)
+        with store.transaction(read_only=True) as connection:
+            assert connection.scalar(count) == 1
+            store.create("acme", [trajectory("t2")])
+            assert connection.scalar(count) == 1
+        assert wal.stat().st_size > 2**20
+        # The next attempt comes when the WAL grew by its limit once more.
+        store.create("acme", [trajectory("t3", "x" * 2**20)])
+        store.create("acme", [trajectory("t4")])
+        assert wal.stat().st_size < 2**20
+        assert store.count("acme", ItemFilter()) == 4
+
+
+def test_a_sqlite_store_of_a_relative_directory_goes_on_after_the_process_changes_its_directory(tmp_path, monkeypatch):
+    (tmp_path / "other").mkdir()
+    monkeypatch.chdir(tmp_path)
+    with (
+        closing(LocalTaskFileStore(tmp_path / "tasks")) as files,
+        closing(SQLiteDataStore(Path("data"), files)) as store,
+    ):
+        monkeypatch.chdir(tmp_path / "other")
+        store.create("acme", [trajectory("t1")])
+        assert store.count("acme", ItemFilter()) == 1
 
 
 def test_a_job_directory_whose_delete_fails_stays_and_does_not_stop_the_others(store, monkeypatch):

@@ -118,7 +118,6 @@ def stored_changes(dispatcher: Dispatcher, monkeypatch: pytest.MonkeyPatch) -> l
         ({"module": "never"}, NEVER),
         (EVALUATED, EVALUATED),
         (None, ALWAYS),
-        ({"module": "always", "config": {"review_kinds": ["skill"]}}, None),
         ({"module": "evaluated", "config": {"min_mean_score": 1, "min_scored_share": 0.5}}, None),
     ],
 )

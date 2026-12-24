@@ -66,7 +66,7 @@ def test_a_scenario_activation_overrides_the_deployment_rule_and_applies_again_a
                 "model": None,
                 "job_parameters": {"trajectory": {}, "task": {}},
             }
-            rule = {"module": "always", "config": {"review_kinds": ["skill"]}}
+            rule = {"module": "always", "config": {}}
             response = await client.post("/reef/scenarios/s/update", headers=AUTH, json={"activation": rule})
             assert response.status == 200, await response.text()
             assert await response.json() == {"scenario": "s", "activation": rule}
@@ -110,7 +110,7 @@ def test_a_scenario_under_a_deployment_evaluated_rule_without_artifact_evaluatio
         dispatcher.lifecycle.registry.get_or_create("s", allow_implicit_creation=True)
     assert "activates no new artifact" in caplog.text
     with pytest.raises(ValueError, match="set artifact_evaluation"):
-        dispatcher.settings.set_evaluation_and_activation("s", artifact_evaluation=None, activation=None)
+        dispatcher.settings.set_evaluation_and_activation("s", {"artifact_evaluation": None, "activation": None})
     dispatcher.close()
 
 

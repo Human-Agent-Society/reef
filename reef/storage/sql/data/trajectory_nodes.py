@@ -21,7 +21,7 @@ from reef.core.trajectory.index import CallKey, ParentCandidate, best_parent
 from reef.core.trajectory.payloads import atif_agent
 from reef.protocol.base import ReefError, canonical_json
 from reef.storage.data.segments import SegmentLine, SegmentPartition
-from reef.storage.sql.tables import ScopedTable, batches, item_row_batches
+from reef.storage.sql.tables import ScopedTable, batches
 
 #: The columns that place a row's content in a segment, NULL for content in the row itself.
 SEGMENT_COLUMNS = ("segment_id", "segment_offset", "segment_length")
@@ -309,8 +309,7 @@ class TrajectoryNodes:
                     node.agent_record_id,
                 )
             )
-        for chunk in item_row_batches(values):
-            connection.execute(table.insert().values(chunk))
+        connection.execute(table.insert(), values)
         # A parent that is new in this call gets its children here too. Most parents have one child, so this is
         # usually one statement.
         by_count: dict[int, list[int]] = {}

@@ -1187,6 +1187,45 @@ def test_durable_commit_and_registration_formats() -> None:
     }
 
 
+def test_commit_record_with_snapshot_and_same_fields_avoid_reserialization(monkeypatch) -> None:
+    from reef.core.artifact_selection import ArtifactSelection
+    from reef.core.snapshot import SnapshotRef
+
+    record = sample_record()
+    other_snapshot = SnapshotRef("snapshot:w1:2", "base")
+
+    def forbid_json_value(*args, **kwargs):
+        raise AssertionError("with_snapshot must not call to_json_value")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(commits, "to_json_value", forbid_json_value)
+        updated = record.with_snapshot(other_snapshot)
+    assert updated.snapshot == other_snapshot
+    assert updated != record and record.snapshot != other_snapshot
+    with pytest.raises(commits.CommitHistoryError, match="must be a SnapshotRef"):
+        record.with_snapshot("snapshot:w1:2")
+    with pytest.raises(commits.CommitHistoryError, match="changes only its snapshot"):
+        replace(record, commit_number=-1, checked_record=record)
+    assert updated.same_fields(record.with_snapshot(other_snapshot), include_recorded_at=True)
+
+    # When selection is present, equality ignores snapshot to match to_dict().
+    selected = commits.CommitRecord(
+        scenario="math",
+        commit_number=1,
+        snapshot=SnapshotRef("a", None),
+        checkpoint=True,
+        algorithm_state={},
+        high_water_sequence=0,
+        high_water_offset=0,
+        recorded_at=1000.0,
+        component="weights",
+        components={"weights": "id-1"},
+        selection=ArtifactSelection({"weights": "id-1"}),
+    )
+    assert selected == selected.with_snapshot(SnapshotRef("b", None))
+    assert commits.CommitRecord.from_dict(selected.to_dict()) == selected
+
+
 @pytest.mark.unit
 def test_snapshot_catalog_caches_projections_and_reads_history_once_per_commit(tmp_path) -> None:
     storage = SQLiteScenarioStorage(tmp_path / "records")

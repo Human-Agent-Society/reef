@@ -458,7 +458,7 @@ The smallest built-in adapter is ``python`` (`adapter.yaml <../../reef/harness/a
      package: uv
      version: "0.13.4"
      binary_path: "venv/bin/uv"
-   # What Reef may evolve: the program's modules. A program is code, so a change always waits for a person.
+   # What Reef may evolve: the program's modules.
    evolve:
      program: program/{name}.py
    dirs:
@@ -512,10 +512,10 @@ These are the main keys. The loader refuses a key that it does not know:
    * - ``run.layer``, optional
      - What ``harness connect`` needs on a person's machine
 
-In ``python``, Reef may change only the program's modules, and each change waits for a person because it is code. The
-model reaches the program through ``program/model.json``, which Reef writes at each run. Each config file is the
-``defaults``, then the tree's ``config/<target>.json``, then the ``model`` binding; Reef writes it as TOML, YAML,
-``.env`` or JSON, by the suffix of the path.
+In ``python``, Reef may change only the program's modules. The model reaches the program through
+``program/model.json``, which Reef writes at each run. Each config file is the ``defaults``, then the tree's
+``config/<target>.json``, then the ``model`` binding; Reef writes it as TOML, YAML, ``.env`` or JSON, by the suffix of
+the path.
 
 The kind of file in ``evolve`` fixes its path in the tree and how Reef merges a person's change
 (`parts.py <../../reef/harness/adapters/parts.py>`__). ``rules``, ``skill``, ``command`` and ``memory`` merge by line.

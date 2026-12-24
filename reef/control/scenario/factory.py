@@ -64,7 +64,12 @@ from reef.core.plugins import PluginConfigError, PluginReference
 from reef.core.reports.any_component import shared_report_type
 from reef.core.snapshot import SCENARIO_METADATA_KEY, RootSource, SnapshotRef
 from reef.core.trainer_stores import TrainerStores
-from reef.evaluation.activation import activation_setting, build_activation_rule, scenario_activation_reference
+from reef.evaluation.activation import (
+    NeverActivate,
+    activation_setting,
+    build_activation_rule,
+    scenario_activation_reference,
+)
 from reef.observability.base import ExperimentTracker, NullExperimentTracker
 from reef.observability.commits import CommitExperimentObserver, ExperimentReportQueue, training_starts
 from reef.protocol.base import ReefError
@@ -406,16 +411,25 @@ class ScenarioFactory:
         the scenario sets (``ScenarioSettings.activation``), else the rule of the recipe that it mounts, else the
         rule that ``recipes`` gives a scenario without one, else the default, ``always`` (``build_activation_rule``).
         """
-        own = None if settings.activation is None else scenario_activation_reference(settings.activation)
+        own = self.own_activation(settings)
         if runs_recipe(recipe, settings):
             return recipe.activation_rule(own)
         return build_activation_rule(own or recipe.activation)
 
+    def own_activation(self, settings: ScenarioSettings) -> PluginReference | None:
+        """The rule that the scenario with ``settings`` sets for itself, or None. It is ``never`` when Reef refuses the
+        stored rule, such as one with a key that Reef no longer has: the scenario then serves what it served, and
+        activates nothing that its rule may have held back."""
+        if settings.activation is None:
+            return None
+        try:
+            return scenario_activation_reference(settings.activation)
+        except PluginConfigError:
+            return PluginReference(NeverActivate)
+
     def effective_activation(self, recipe: Recipe, settings: ScenarioSettings) -> Mapping[str, object]:
         """The JSON form of the rule of ``activation_rule``."""
-        if settings.activation is not None:
-            return settings.activation
-        return activation_setting(recipe.activation)
+        return activation_setting(self.own_activation(settings) or recipe.activation)
 
     def trained_components(self, scenario: str, settings: ScenarioSettings) -> set[str]:
         """The components that ``scenario`` trains with ``settings``, without a load: those of its trainers that have a
@@ -430,10 +444,10 @@ class ScenarioFactory:
             return {name for name, spec in specs.specs.items() if spec.job_component is not None}
         return set() if specs.job_component is None else {trainer_component(specs.component, components)}
 
-    def running_components(self, scenario: str) -> set[str]:
-        """The components whose newest training commit in the log of ``scenario`` names a running job. A commit whose
-        component is unknown (``record_component``) counts for none. It reads the store, so no instance must be loaded:
-        a loaded one can be about to commit a job."""
+    def running_jobs(self, scenario: str) -> dict[str, frozenset[str]]:
+        """The IDs of the running jobs that the newest training commit of each component of ``scenario`` names, without
+        the components that have none. A commit whose component is unknown (``record_component``) counts for none. It
+        reads the store, so no instance must be loaded: a loaded one can be about to commit a job."""
         components = scenario_components(self.live)
         store = self.storage.open(scenario)
         try:
@@ -448,13 +462,12 @@ class ScenarioFactory:
             component = components.names[0] if components.single else record_component(record, stores)
             if component is not None:
                 newest[component] = record
-        return {
-            component
-            for component, record in newest.items()
-            if record.algorithm_state is not None
-            and {"job", "jobs"} & set(record.algorithm_state)
-            and JobLoopState.from_dict(record.algorithm_state).jobs
-        }
+        running: dict[str, frozenset[str]] = {}
+        for component, record in newest.items():
+            state = record.algorithm_state
+            if state is not None and {"job", "jobs"} & set(state) and (jobs := JobLoopState.from_dict(state).jobs):
+                running[component] = frozenset(job.job_id for job in jobs)
+        return running
 
     def mounted_recipe(self, scenario: str, recipe: Mapping[str, Any]) -> Recipe:
         """The recipe that ``scenario`` mounts as ``recipe`` (``ScenarioSettings.recipe``), checked.
