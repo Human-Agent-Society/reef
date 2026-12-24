@@ -35,11 +35,11 @@ import signal
 import sys
 import time
 import traceback
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import replace
 from pathlib import Path
 from types import FrameType
-from typing import Any
+from typing import ParamSpec, TypeVar
 
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.durable_files import fsync_dir, read_json, write_json
@@ -57,9 +57,12 @@ from reef.train.slime_backend.jobs import (
     UNRELEASED_DRIVER_FILE,
 )
 from reef.train.slime_backend.rollout_group import SERVING_FILE
-from reef.train.slime_backend.runner import SlimeJobRunner, SlimeWorkers
-from reef.train.slime_backend.settings import SlimeSettings, settings_from_json
+from reef.train.slime_backend.runner import SlimeWorkers
+from reef.train.slime_backend.settings import settings_from_json
 from reef.train.task_rollouts import TooManyRolloutsFailedError
+
+P = ParamSpec("P")
+T = TypeVar("T")
 
 
 def main(argv: Sequence[str] | None = None) -> None:
@@ -113,11 +116,14 @@ def main(argv: Sequence[str] | None = None) -> None:
             signal.signal(signal.SIGTERM, stop)
             # The component blocked SIGTERM at the process's start, so a signal that it sent since arrives now.
             signal.pthread_sigmask(signal.SIG_UNBLOCK, (signal.SIGTERM,))
-            runner = start_runner(workers, settings, job, directory, serving=serving)
+            runner = recording_failure(directory, workers.start, settings, job, directory, serving=serving)
             # Ray can install a handler of its own while the runner starts, and it raises 15 or 1.
             signal.signal(signal.SIGTERM, stop)
             while True:
-                metrics = {**run_job(runner, job, directory), "driver_uptime_s": time.monotonic() - started_at}
+                metrics = {
+                    **recording_failure(directory, runner.run, job, directory),
+                    "driver_uptime_s": time.monotonic() - started_at,
+                }
                 # The result tells the component that the job ended, so the job's log is complete before it.
                 sys.stdout.flush()
                 write_json(directory / DRIVER_RESULT_FILE, {"metrics": metrics})
@@ -162,21 +168,11 @@ def main(argv: Sequence[str] | None = None) -> None:
             atexit.unregister(os._exit)
 
 
-def start_runner(
-    workers: SlimeWorkers, settings: SlimeSettings, job: TrainingJob, directory: Path, *, serving: bool
-) -> SlimeJobRunner:
-    """``workers.start``. A failed start is recorded (``record_failure``)."""
+def recording_failure(directory: Path, step: Callable[P, T], *args: P.args, **kwargs: P.kwargs) -> T:
+    """The result of ``step``, the start of the runner or its job in ``directory``. A failure is recorded there
+    (``record_failure``)."""
     try:
-        return workers.start(settings, job, directory, serving=serving)
-    except Exception as exc:
-        record_failure(directory, exc)
-        raise
-
-
-def run_job(runner: SlimeJobRunner, job: TrainingJob, directory: Path) -> Mapping[str, Any]:
-    """The metrics of ``job``, which ``runner`` trains. A failure is recorded (``record_failure``)."""
-    try:
-        return runner.run(job, directory)
+        return step(*args, **kwargs)
     except Exception as exc:
         # The error file tells the component why the job failed, so the job's log is complete before it.
         sys.stdout.flush()
