@@ -100,7 +100,8 @@ def top_level_imports(source: str) -> set[str]:
 
 
 def literal_paths(source: str) -> set[str]:
-    """The text of each string that ``source`` gives to ``open`` or ``Path`` as its first argument or ``file``.
+    """The text of each first argument or ``file`` of ``open`` or ``Path`` in ``source`` that has a string or bytes
+    literal in it.
 
     A relative path starts at the working directory, which is the checkout in the source suite only. Raises
     ``SyntaxError`` if ``source`` does not parse."""
@@ -112,8 +113,11 @@ def literal_paths(source: str) -> set[str]:
             paths.update(
                 ast.unparse(argument)
                 for argument in arguments
-                if isinstance(argument, ast.JoinedStr)
-                or (isinstance(argument, ast.Constant) and isinstance(argument.value, str))
+                if any(
+                    isinstance(part, ast.JoinedStr)
+                    or (isinstance(part, ast.Constant) and isinstance(part.value, str | bytes))
+                    for part in ast.walk(argument)
+                )
             )
     return paths
 

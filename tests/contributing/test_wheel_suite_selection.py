@@ -89,6 +89,8 @@ def test_a_new_moved_or_removed_module_runs_the_contracts_only_for_what_it_adds(
         "TEXT = Path('README.md').read_text()\n",
         "STREAM = open(\n    'README.md',\n    encoding='utf-8',\n)\n",
         "STREAM = open(file=f'{read}.md')\n",
+        "STREAM = open(b'README.md')\n",
+        "STREAM = open('templates/' + read.__name__)\n",
     ],
 )
 def test_a_module_edit_that_can_need_more_than_the_source_tree_runs_every_contract(
