@@ -94,7 +94,7 @@ const navigationSources: ReadonlyArray<{ title: string; files: ReadonlyArray<str
       // The templates for a new recipe and a new example
       "../recipes/minimal/README.md",
       "../recipes/basic/README.md",
-      // Beta: weight training, harness evolution, then the task generators of generated tasks
+      // Beta: weight training, harness evolution, then the recipes that generate tasks
       "../recipes/beta/coral/README.md",
       "../recipes/beta/reefine/README.md",
       "../recipes/beta/autoenvscaling/README.md",
