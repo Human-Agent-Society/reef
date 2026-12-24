@@ -27,7 +27,7 @@ def test_sglang_imports_with_training_packages_blocked():
 import sys
 sys.modules.update(dict.fromkeys(('slime', 'megatron', 'reef.train.slime_backend')))
 from reef.inference.engines.sglang import chat, config, engine, launch, plugin, service, worker
-from reef.inference.contracts import InferenceEngine
+from reef.inference.engine_contracts import InferenceEngine
 assert engine.ReefSGLangEngine.__bases__ == (InferenceEngine,)
 assert not any(name.startswith('slime.') or name.startswith('reef.train.slime_backend.') for name in sys.modules)
 """,

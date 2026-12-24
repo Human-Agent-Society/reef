@@ -19,7 +19,7 @@ import pytest
 QUICK_POLLS = (
     ("reef.control.workers.training", "POLL_SECONDS"),
     ("reef.evaluation.service.worker", "SERVE_POLL_S"),
-    ("reef.control.operations.evaluation_results", "RESULT_POLL_SECONDS"),
+    ("reef.control.evaluations.results", "RESULT_POLL_SECONDS"),
 )
 #: The queue workers that look for an item every ``QUICK_SECONDS`` where a test gives no ``poll_seconds``: the module and
 #: the class. The default is 0.2 s, and 0.5 s for rollouts and training jobs.

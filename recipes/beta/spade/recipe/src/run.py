@@ -123,6 +123,9 @@ if not 0 <= eval_fraction <= 1 or job_tasks < 1:
     raise SystemExit("eval_fraction is from 0 to 1, and job_tasks at least 1")
 if not 0 < float(config["model_timeout_s"]) <= MAX_CALL_SECONDS:
     raise SystemExit(f"model_timeout_s is above 0 and at most {MAX_CALL_SECONDS:g}")
+designer = Model(
+    reef, str(config["model"] or "active"), config["model_options"], timeout_s=float(config["model_timeout_s"])
+)
 
 
 def new_generation(generation: int) -> dict[str, Any]:
@@ -203,7 +206,7 @@ def propose_tasks() -> dict[str, Any] | None:
                 grounding=str(config["grounding"]),
             )
             try:
-                reply = kept_reply(Model.of_config(reef, config).chat(SYSTEM_PROMPT, prompt))
+                reply = kept_reply(designer.chat(SYSTEM_PROMPT, prompt))
             except OversizeReplyError as exc:
                 reply = {"refusal": f"reply refused: {exc}"}
             except ModelUnavailableError as exc:

@@ -30,9 +30,10 @@ from tests.support.serving import wait_for_serving
 from reef.control.api.app import create_app
 from reef.control.dispatcher import Dispatcher
 from reef.control.recipe.base import Recipe
-from reef.control.recipe.round_loop import RoundLoop
-from reef.control.recipe.round_store import RecipeRun, scenario_recipe_rounds, scenario_recipe_runs
-from reef.control.recipe.round_worker import RoundTrialWorker, round_routes_url, served_model_url
+from reef.control.recipe.rounds.loop import RoundLoop
+from reef.control.recipe.rounds.models import RecipeRun
+from reef.control.recipe.rounds.store import scenario_recipe_rounds, scenario_recipe_runs
+from reef.control.recipe.rounds.worker import RoundTrialWorker, round_routes_url, served_model_url
 from reef.control.recipe.sources import DirectorySources, source_digest
 from reef.control.scenario.snapshot_files import component_files
 from reef.core.http.auth import RoundCredential, round_token_for
@@ -63,15 +64,14 @@ TRICKLING_HEADERS, TRICKLING_BODY = "trickling headers", "trickling body"
 
 class ScriptedModel(ThreadingHTTPServer):
     """A chat completions endpoint on a free port of this host. It answers ``replies`` in order, each a reply text, an
-    HTTP status to refuse with, or ``TRICKLING_HEADERS`` or ``TRICKLING_BODY``, and keeps the prompt of each request in ``prompts``. With ``redirect``, it sends each
-    request on to that address instead. ``get_count`` counts the GET requests."""
+    HTTP status to refuse with, or ``TRICKLING_HEADERS`` or ``TRICKLING_BODY``. ``prompts`` keeps the prompt of each
+    request, and ``calls`` its path and its model."""
 
     def __init__(self) -> None:
         super().__init__(("127.0.0.1", 0), ScriptedHandler)
         self.replies: list[str | int] = []
         self.prompts: list[str] = []
-        self.redirect: str | None = None
-        self.get_count = 0
+        self.calls: list[tuple[str, str]] = []
 
     @property
     def url(self) -> str:
@@ -102,18 +102,9 @@ class ScriptedHandler(BaseHTTPRequestHandler):
             # The client left.
             pass
 
-    def do_GET(self) -> None:
-        self.server.get_count += 1
-        self.send_error(404)
-
     def do_POST(self) -> None:
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        if self.server.redirect is not None:
-            self.send_response(302)
-            self.send_header("Location", self.server.redirect)
-            self.send_header("Content-Length", "0")
-            self.end_headers()
-            return
+        self.server.calls.append((self.path, body["model"]))
         self.server.prompts.append(body["messages"][-1]["content"])
         reply = self.server.replies.pop(0) if self.server.replies else 418
         if reply in (TRICKLING_HEADERS, TRICKLING_BODY):
@@ -121,7 +112,11 @@ class ScriptedHandler(BaseHTTPRequestHandler):
             return
         status = reply if isinstance(reply, int) else 200
         message = {"role": "assistant", "content": reply}
-        answer = {"error": "refused"} if status != 200 else {"choices": [{"index": 0, "message": message}]}
+        answer = (
+            {"error": {"message": "the test says so"}}
+            if status != 200
+            else {"choices": [{"index": 0, "message": message}]}
+        )
         data = json.dumps(answer).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
@@ -169,6 +164,7 @@ class Rounds:
         base = f"http://127.0.0.1:{self.served.port}"
         environ = {
             **os.environ,
+            "REEF_MODELS_URL": f"{self.model.url}/models",
             **self.extra,
             "REEF_RECIPE_API_URL": round_routes_url(base, "s"),
             "REEF_MODEL_GATEWAY_URL": served_model_url(base, "s"),
@@ -526,7 +522,8 @@ def test_a_run_whose_model_never_answers_is_left_out_after_its_waits(start: Any)
     assert rounds.step(judged("success"), 429, 429).returncode == 0
     open_now(rounds)
     notes = rounds.notes(judged("success"), extracted("Two"), judged("failure"), extracted("Three"))
-    reason = "no answer in 12 rounds: the model active answered HTTP 429"
+    refusal = 'HTTP 429: inference provider returned 429: {"error": {"message": "the test says so"}}'
+    reason = f"no answer in 12 rounds: the model active answered {refusal}"
     assert notes["skipped"] == [{"record": "i0", "reason": reason}]
     assert (notes["runs"], notes["judged"], notes["added"]) == (3, 3, ["two", "three"])
 
@@ -562,8 +559,7 @@ def test_a_long_job_goes_on_in_the_next_round_and_loses_no_attempt(start: Any, t
 def test_a_reply_that_trickles_ends_in_the_time_of_a_call_and_the_round_keeps_its_progress(
     start: Any, model: ScriptedModel, trickling: str
 ) -> None:
-    outside = {"url": model.url, "model": "big-model", "timeout_s": 2}
-    rounds = start({"job_samples": 2, "judge_model": "big", "extract_model": "big", "models": {"big": outside}})
+    rounds = start({"job_samples": 2, "judge_model": "big", "extract_model": "big", "model_timeout_s": 2})
     rounds.accept(recorded_call("i1", "one"), recorded_call("i2", "two"))
     began = time.monotonic()
     finished = rounds.step(judged("success"), extracted("One"), judged("success"), trickling)
@@ -606,10 +602,9 @@ def test_the_time_of_a_call_covers_every_address_of_the_host(start: Any, tmp_pat
     (tmp_path / "patched").mkdir()
     (tmp_path / "patched" / "sitecustomize.py").write_text(TWO_ADDRESSES)
     path = f"{tmp_path / 'patched'}{os.pathsep}{os.environ.get('PYTHONPATH', '')}"
-    outside = {"url": "http://two.test", "model": "big-model", "timeout_s": 2}
     # A proxy of the developer would take the call.
-    extra = {"PYTHONPATH": path, "no_proxy": "*", "NO_PROXY": "*"}
-    rounds = start({"judge_model": "big", "models": {"big": outside}}, extra=extra)
+    extra = {"PYTHONPATH": path, "no_proxy": "*", "NO_PROXY": "*", "REEF_MODELS_URL": "http://two.test"}
+    rounds = start({"judge_model": "big", "model_timeout_s": 2}, extra=extra)
     rounds.accept(recorded_call("i1", "one"))
     finished = rounds.step()
     # A call that went on to the second address would say that there is no route.
@@ -628,16 +623,11 @@ def test_the_last_run_of_a_round_ends_before_reef_stops_the_script() -> None:
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize(("timeout_s", "refused"), [(900, False), (901, True)])
-def test_models_whose_calls_do_not_fit_in_a_round_are_refused(
-    start: Any, model: ScriptedModel, timeout_s: int, refused: bool
-) -> None:
-    outside = {"url": model.url, "model": "big-model", "timeout_s": timeout_s}
-    # The judge is the served model, with 600 seconds.
-    rounds = start({"extract_model": "big", "models": {"big": outside}})
-    finished = rounds.step()
+@pytest.mark.parametrize(("timeout_s", "refused"), [(750, False), (751, True)])
+def test_models_whose_calls_do_not_fit_in_a_round_are_refused(start: Any, timeout_s: int, refused: bool) -> None:
+    finished = start({"model_timeout_s": timeout_s}).step()
     assert (finished.returncode != 0) == refused
-    assert ("at most 1500 together" in finished.stderr) == refused
+    assert ("model_timeout_s is at most 750" in finished.stderr) == refused
 
 
 def open_now(rounds: Rounds) -> None:
@@ -654,7 +644,9 @@ def test_a_refused_request_skips_its_run_and_a_refused_key_fails_the_round(start
     rounds = start()
     rounds.accept(recorded_call("i1", "one"), recorded_call("i2", "two"))
     notes = rounds.notes(400)
-    assert notes["skipped"] == [{"record": "i1", "reason": "the model active refused the request with HTTP 400"}]
+    refusal = 'HTTP 400: inference provider returned 400: {"error": {"message": "the test says so"}}'
+    reason = f"the model active refused the request with {refusal}"
+    assert notes["skipped"] == [{"record": "i1", "reason": reason}]
     assert rounds.files() == dict(SEED.files) and rounds.bank() == []
     assert rounds.step(403).returncode != 0
     assert rounds.notes(judged("success"), extracted("Two"))["added"] == ["two"]
@@ -861,49 +853,19 @@ def test_the_oldest_item_leaves_first_after_a_return_to_an_older_harness(start: 
 
 
 @pytest.mark.integration
-def test_a_model_call_follows_no_redirect(start: Any, model: ScriptedModel) -> None:
-    outside = {"url": model.url, "model": "big-model", "api_key_env": "BIG_MODEL_KEY"}
-    config = {"judge_model": "big", "extract_model": "big", "models": {"big": outside}}
-    rounds = start(config, extra={"BIG_MODEL_KEY": "k"})
-    rounds.accept(recorded_call("i1", "one"))
-    with scripted_model() as elsewhere:
-        model.redirect = f"{elsewhere.url}/v1/chat/completions"
-        finished = rounds.step()
-        # The key stays with the model that the config names, and the round fails: a wait does not correct a setting.
-        assert (elsewhere.get_count, elsewhere.prompts) == (0, [])
-    assert finished.returncode != 0 and "answered with a redirect (HTTP 302)" in finished.stderr
-
-
-@pytest.mark.integration
-def test_the_config_can_name_a_model_outside_reef(start: Any, model: ScriptedModel) -> None:
-    outside = {"url": model.url, "model": "big-model", "api_key_env": "BIG_MODEL_KEY"}
-    config = {"judge_model": "big", "extract_model": "big", "models": {"big": outside}}
-    rounds = start(config, extra={"BIG_MODEL_KEY": "k"})
+def test_the_config_can_name_a_model_of_the_deployment(start: Any, model: ScriptedModel) -> None:
+    rounds = start({"judge_model": "small", "extract_model": "big"})
     rounds.accept(recorded_call("i1", "one"))
     assert rounds.notes(judged("success"), extracted("One"))["added"] == ["one"]
+    assert model.calls == [(f"/models/{name}/v1/chat/completions", name) for name in ("small", "big")]
+
+
+@pytest.mark.integration
+def test_a_name_that_reef_does_not_know_fails_the_round(start: Any) -> None:
+    rounds = start({"judge_model": "big"})
+    rounds.accept(recorded_call("i1", "one"))
+    stderr = rounds.step(404).stderr
+    assert "the model big answered HTTP 404: the test says so. Check the entry of the model in" in stderr
     # Empty, not absent: the developer may have exported the variable.
-    rounds.extra["BIG_MODEL_KEY"] = ""
-    rounds.accept(recorded_call("i2", "two"))
-    assert "BIG_MODEL_KEY" in rounds.step().stderr
-
-
-@pytest.mark.integration
-@pytest.mark.parametrize(("judge", "entry"), [("served", None), ("served", "served"), ("active", "active")])
-def test_active_alone_names_the_model_that_the_scenario_serves(
-    start: Any, model: ScriptedModel, judge: str, entry: str | None
-) -> None:
-    # In an older version, active could be the name of an entry, and served was the scenario's model.
-    outside = {"url": model.url, "model": "big-model"}
-    rounds = start({"judge_model": judge, "models": {} if entry is None else {entry: outside}})
-    rounds.accept(recorded_call("i1", "one"))
-    stderr = rounds.step().stderr
-    assert "active names the model that the scenario serves, and served is its old name" in stderr
-    assert model.prompts == []
-
-
-@pytest.mark.integration
-def test_the_token_of_the_round_goes_to_no_model_outside(start: Any, model: ScriptedModel) -> None:
-    outside = {"url": model.url, "model": "big-model", "api_key_env": "REEF_RECIPE_TOKEN"}
-    rounds = start({"judge_model": "big", "extract_model": "big", "models": {"big": outside}})
-    rounds.accept(recorded_call("i1", "one"))
-    assert "a name that starts with REEF_ is Reef's" in rounds.step().stderr
+    rounds.extra["REEF_MODELS_URL"] = ""
+    assert "'big' names a model of inference.models in the deployment file" in rounds.step().stderr

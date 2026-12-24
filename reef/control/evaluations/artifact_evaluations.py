@@ -11,7 +11,7 @@ rollouts that are not final in the queue, and adds the next ones as rollouts end
 rollouts that failed again, and a resume runs the rollouts that a cancel or a stop ended or that never started; both
 keep the same limit. With
 ``max_failed_fraction``, it stops an evaluation whose ended rollouts fail too often (RFC #1287). When every rollout of an
-evaluation is final, ``EvaluationResults`` (``evaluation_results``) reads the scores, stores their ``PolicyEvaluation``, and gives it to the
+evaluation is final, ``EvaluationResults`` (``results``) reads the scores, stores their ``PolicyEvaluation``, and gives it to the
 scenario's activation rule (``Scenario.evaluation_refusal`` says which components Reef evaluates). No aiohttp types
 appear here.
 ``reef.control.api.routes.evaluations`` adapts it to HTTP. ``EvaluationReads`` (``evaluation_reads``) reads the evaluations,
@@ -39,10 +39,10 @@ from typing import Literal, cast
 
 from reef.control.dispatcher_settings import DispatcherSettings
 from reef.control.evaluation_progress import CANCELLED_ERROR, evaluation_stop_reason, template_work
-from reef.control.operations.automatic_evaluations import AutomaticEvaluations, NewArtifacts
-from reef.control.operations.evaluation_admission import EvaluationAdmission
-from reef.control.operations.evaluation_retries import RolloutAdmission, plan_rerun
-from reef.control.operations.evaluation_scheduling import apply_admission
+from reef.control.evaluations.admission import EvaluationAdmission
+from reef.control.evaluations.automatic import AutomaticEvaluations, NewArtifacts
+from reef.control.evaluations.retries import RolloutAdmission, plan_rerun
+from reef.control.evaluations.scheduling import apply_admission
 from reef.core.evaluation.requests import (
     ArtifactEvaluationSettings,
     harness_item,

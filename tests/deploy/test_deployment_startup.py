@@ -87,8 +87,10 @@ def test_sigterm_during_startup_stops_the_reef_server_process(tmp_path: Path) ->
             "command": [
                 sys.executable,
                 "-c",
-                "import os,time; from pathlib import Path; "
-                f"Path({str(pid_file)!r}).write_text(str(os.getpid())); time.sleep(120)",
+                (
+                    "import os,time; from pathlib import Path; "
+                    f"Path({str(pid_file)!r}).write_text(str(os.getpid())); time.sleep(120)"
+                ),
             ],
             "ready": "false",
             "ready_timeout": 60,

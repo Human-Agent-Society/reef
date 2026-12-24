@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from aiohttp import web
@@ -16,12 +16,13 @@ from tests.support.chat_backend import BODIES, PATCH, RESPONSES_BODY, USAGE, Cha
 from reef.core.errors import UpstreamStatusError, inference_aborted
 from reef.inference import dialects
 from reef.inference.anthropic import BILLING_HEADER, anthropic_request, strip_billing_header_blocks
-from reef.inference.contracts import InferenceArtifact, InferenceHandler, converted_apis
+from reef.inference.contracts import InferenceHandler
 from reef.inference.dialects import BATCH_SECONDS, MESSAGES_PATH, RESPONSES_PATH, DeltaBatch, NativeCall, model_call
 from reef.inference.engines.sglang.chat import SGLangInferenceHandler
 from reef.inference.engines.vllm.chat import VLLMInferenceHandler
 from reef.inference.http import InferenceProxyRuntime
 from reef.inference.local_engine import LocalEngineRuntime
+from reef.inference.types import InferenceArtifact, converted_apis
 
 BOTH = pytest.mark.parametrize("path", [MESSAGES_PATH, RESPONSES_PATH])
 
@@ -435,6 +436,20 @@ def test_an_engine_abort_keeps_its_name(path):
     assert inference_aborted(send(backend, path))
 
 
+def test_a_streamed_abort_after_extra_whitespace_is_still_an_abort():
+    async def chunks():
+        yield b'data:  {"choices": [{"index": 0, "delta": {}, "finish_reason": "abort"}]}\n\n'
+
+    async def read() -> None:
+        exchange = dialects.ChatExchange(cast(Any, None), InferenceArtifact("a1"))
+        async for _ in exchange.frames(chunks()):
+            pass
+
+    with pytest.raises(UpstreamStatusError) as raised:
+        asyncio.run(read())
+    assert raised.value.status == 409
+
+
 def test_the_requested_log_probabilities_come_back():
     backend = ChatBackend()
     entries = [{"token": "Hello", "logprob": -0.5, "bytes": None, "top_logprobs": []}]
@@ -524,6 +539,81 @@ def test_a_call_can_be_sent_again(path):
 
     assert asyncio.run(twice())["model"]
     assert backend.bodies[0] == backend.bodies[1]
+
+
+def test_token_native_chat_handler_forwards_session_key_headers():
+    from reef.inference.chat import TokenNativeChatHandler
+    from reef.inference.types import REQUEST_SESSION_KEY, InferenceArtifact
+
+    class DummyClient:
+        generate_path = "/generate"
+        error_label = "dummy"
+
+    handler = TokenNativeChatHandler("http://engine", client=DummyClient(), model_path="m")
+    unset_headers = handler.post_arguments(InferenceArtifact("a1"), "/generate", {"input_ids": [1]})["headers"]
+    assert "x-session-id" not in unset_headers and "x-reef-session-key" not in unset_headers
+
+    token = REQUEST_SESSION_KEY.set("sess-42")
+    try:
+        headers = handler.post_arguments(InferenceArtifact("a1"), "/generate", {"input_ids": [1]})["headers"]
+    finally:
+        REQUEST_SESSION_KEY.reset(token)
+    assert headers["x-session-id"] == "sess-42"
+    assert headers["x-reef-session-key"] == "sess-42"
+
+
+def test_sglang_router_defaults_cache_aware_and_model_path_when_sharing_across_engines(monkeypatch):
+    import sys
+    import types
+    from dataclasses import dataclass
+
+    pytest.importorskip("ray")
+    from reef.inference.engines.sglang import launch as sglang_launch
+    from reef.inference.engines.sglang.config import SGLangSettings
+
+    @dataclass
+    class FakeRouterArgs:
+        policy: str = "round_robin"
+        model_path: str | None = None
+        host: str = ""
+        port: int = 0
+        prometheus_host: str = ""
+        prometheus_port: int = 0
+        pd_disaggregation: bool = False
+        disable_circuit_breaker: bool = False
+        disable_health_check: bool = False
+
+    router_mod = types.ModuleType("sglang_router.launch_router")
+    router_mod.RouterArgs = FakeRouterArgs  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "sglang_router.launch_router", router_mod)
+    captured: list[dict[str, object]] = []
+    ports = iter([3000, 4000, 3001, 4001])
+
+    class FakeProcess:
+        pid = 123
+
+    monkeypatch.setattr(sglang_launch, "node_address_and_port", lambda start_port: ("127.0.0.1", next(ports)))
+    monkeypatch.setattr(sglang_launch, "launch_router", lambda opts: (captured.append(dict(opts)), FakeProcess())[1])
+    monkeypatch.setattr(sglang_launch, "wait_ready", lambda *args, **kwargs: None)
+    monkeypatch.setattr(sglang_launch, "check_server_owner", lambda *args, **kwargs: None)
+
+    auto_cfg = SGLangSettings(
+        model_path="Qwen/Qwen3-8B", num_gpus=2, gpus_per_engine=1, gpus_per_node=2, pause_mode="retract"
+    )
+    sglang_launch.SGLangCluster(auto_cfg, object())._router()
+    assert captured[0]["policy"] == "cache_aware"
+    assert captured[0]["model_path"] == "Qwen/Qwen3-8B"
+
+    explicit_cfg = SGLangSettings(
+        model_path="Qwen/Qwen3-8B",
+        num_gpus=2,
+        gpus_per_engine=1,
+        gpus_per_node=2,
+        pause_mode="retract",
+        router_options={"policy": "round_robin"},
+    )
+    sglang_launch.SGLangCluster(explicit_cfg, object())._router()
+    assert captured[1]["policy"] == "round_robin"
 
 
 class MessageTokenTokenizer:
@@ -680,3 +770,48 @@ def test_native_anthropic_handlers_strip_billing_header_and_keep_recorded_body(
             assert only_header_count == {"input_tokens": len(received_prompt_ids[-1])}
 
     asyncio.run(run())
+
+
+def test_chat_exchange_close_closes_its_http_client() -> None:
+    call = prepared(ChatBackend(), MESSAGES_PATH)
+    exchange = dialects.ChatExchange(call, artifact())  # type: ignore[arg-type]
+    settings = dialects.litellm_settings(BODIES[MESSAGES_PATH], exchange)
+    http_client = exchange.http_client
+    assert http_client is not None
+    assert settings["client"]._client is http_client
+    assert not http_client.is_closed
+    asyncio.run(exchange.close())
+    assert http_client.is_closed
+    assert exchange.http_client is None
+
+
+def test_chat_exchange_reads_an_error_object_after_a_second_space() -> None:
+    exchange = dialects.ChatExchange(prepared(ChatBackend(), MESSAGES_PATH), artifact())  # type: ignore[arg-type]
+
+    async def chunks():
+        yield b'data:  {"error":{"message":"boom"}}\n\n'
+        yield b"data: [DONE]\n\n"
+
+    async def run() -> None:
+        async for _ in exchange.frames(chunks()):
+            pass
+
+    with pytest.raises(UpstreamStatusError, match="stream error"):
+        asyncio.run(run())
+    assert isinstance(exchange.failure, UpstreamStatusError)
+
+
+@BOTH
+def test_a_buffered_converted_call_closes_its_http_client(path: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    exchanges: list[dialects.ChatExchange] = []
+    exchange_type = dialects.ChatExchange
+
+    def noted_exchange(*args: Any) -> dialects.ChatExchange:
+        exchange = exchange_type(*args)
+        exchanges.append(exchange)
+        return exchange
+
+    monkeypatch.setattr(dialects, "ChatExchange", noted_exchange)
+    send(ChatBackend(), path)
+    (exchange,) = exchanges
+    assert exchange.http_client is None

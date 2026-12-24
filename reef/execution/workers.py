@@ -321,9 +321,11 @@ class QueueWorker(ServiceWorker):
         self.item_threads: list[threading.Thread] = []
         self._item_threads_lock = threading.Lock()
         self.stopped = threading.Event()
+        self.slot_freed = threading.Event()
         self.thread: threading.Thread | None = None
         self.last_poll_at: float | None = None
         self.last_lease_at: float | None = None
+        self.next_requeue_at: float = 0.0
         self._active_items = 0
         self._active_items_lock = threading.Lock()
 
@@ -382,6 +384,7 @@ class QueueWorker(ServiceWorker):
 
     def begin_stop(self) -> None:
         self.stopped.set()
+        self.slot_freed.set()
 
     def drain(self, grace_seconds: float) -> bool:
         """Stop taking new work and wait up to ``grace_seconds`` for running threads to finish.
@@ -435,7 +438,13 @@ class QueueWorker(ServiceWorker):
                 logger.exception("worker %s could not read the %s queue", self.worker_id, self.queue_name)
                 took = False
             if not took:
-                self.stopped.wait(self.poll_seconds)
+                with self._active_items_lock:
+                    all_slots_busy = self._active_items >= self.slots
+                if all_slots_busy and not self.stopped.is_set():
+                    self.slot_freed.wait(timeout=self.poll_seconds)
+                    self.slot_freed.clear()
+                else:
+                    self.stopped.wait(self.poll_seconds)
 
     def requeue_expired(self) -> None:
         """Return the expired items of every queue (``WorkMaintenance.requeue_expired``) and log a warning for each one
@@ -450,9 +459,12 @@ class QueueWorker(ServiceWorker):
         item, and gives back an item that it took while it began to stop (``WorkQueue.give_back``)."""
         if self.stopped.is_set() or not self.free_slots.acquire(blocking=False):
             return False
-        self.last_poll_at = time.monotonic()
+        now = time.monotonic()
+        self.last_poll_at = now
         try:
-            self.requeue_expired()
+            if now >= self.next_requeue_at:
+                self.requeue_expired()
+                self.next_requeue_at = now + max(self.poll_seconds, min(self.queue.lease_seconds / 4.0, 5.0))
             item = self.queue.take(
                 self.queue_name,
                 self.worker_id,
@@ -495,9 +507,12 @@ class QueueWorker(ServiceWorker):
             else:
                 self.run_taken(item)
         finally:
+            # The thread stays in ``item_threads`` until another thread sees it end (``run_once``, ``drain``,
+            # ``stop``), so a stop still waits for this cleanup.
             with self._active_items_lock:
                 self._active_items -= 1
             self.free_slots.release()
+            self.slot_freed.set()
 
     def run_taken(self, item: WorkItem) -> None:
         """Run the item that this worker took, and end it."""

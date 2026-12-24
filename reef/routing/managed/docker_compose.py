@@ -13,6 +13,7 @@ import tempfile
 import time
 import uuid
 from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import yaml
@@ -237,8 +238,8 @@ class DockerComposeRuntime(ContainerRuntime):
     def inspect(self, ownership: DeploymentOwnership, timeout_seconds: float = 5) -> ContainerInventory:
         deadline = time.monotonic() + timeout_seconds
         resources: dict[str, list[dict[str, object]]] = {}
+        list_specs: list[tuple[str, list[str]]] = []
         for kind in ("container", "network"):
-            resource_ids: set[str] = set()
             for label in (
                 f"com.docker.compose.project={ownership.project_name}",
                 f"io.reef.routing.deployment={ownership.deployment_id}",
@@ -246,12 +247,34 @@ class DockerComposeRuntime(ContainerRuntime):
                 arguments = [kind, "ls", "--quiet", "--no-trunc", "--filter", f"label={label}"]
                 if kind == "container":
                     arguments.append("--all")
-                resource_ids.update(self.run(arguments, deadline - time.monotonic()).split())
-            if not resource_ids:
+                list_specs.append((kind, arguments))
+        ids_by_kind: dict[str, set[str]] = {"container": set(), "network": set()}
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            list_futures = [
+                (kind, pool.submit(self.run, arguments, deadline - time.monotonic())) for kind, arguments in list_specs
+            ]
+            for kind, future in list_futures:
+                ids_by_kind[kind].update(future.result().split())
+        inspect_specs = [
+            (kind, [kind, "inspect", *sorted(ids_by_kind[kind])])
+            for kind in ("container", "network")
+            if ids_by_kind[kind]
+        ]
+        raw_by_kind: dict[str, str] = {}
+        if inspect_specs:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                inspect_futures = [
+                    (kind, pool.submit(self.run, arguments, deadline - time.monotonic()))
+                    for kind, arguments in inspect_specs
+                ]
+                for kind, future in inspect_futures:
+                    raw_by_kind[kind] = future.result()
+        for kind in ("container", "network"):
+            if kind not in raw_by_kind:
                 resources[kind] = []
                 continue
             try:
-                data = json.loads(self.run([kind, "inspect", *sorted(resource_ids)], deadline - time.monotonic()))
+                data = json.loads(raw_by_kind[kind])
             except json.JSONDecodeError:
                 raise ContainerCommandError("invalid Docker inspect JSON") from None
             if not isinstance(data, list):

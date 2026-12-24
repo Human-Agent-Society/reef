@@ -178,12 +178,11 @@ def apply_megatron_lora(
 
 @torch.no_grad()
 def collect_lora_train_metrics(model: Sequence[torch.nn.Module]) -> dict[str, float]:
-    """Summarize adapter-only trainability and the post-step LoRA-B update."""
+    """Summarize adapter-only trainability and the post-step LoRA-B update with one host sync per device."""
 
     adapter_parameters = 0
     base_trainable_parameters = 0
-    lora_b_nonzero = 0
-    lora_b_l1 = 0.0
+    device_totals: dict[torch.device, list[torch.Tensor]] = {}
     for model_chunk in model:
         for name, parameter in model_chunk.named_parameters():
             is_adapter = is_megatron_lora_parameter(name)
@@ -193,13 +192,26 @@ def collect_lora_train_metrics(model: Sequence[torch.nn.Module]) -> dict[str, fl
                 else:
                     base_trainable_parameters += parameter.numel()
             if is_adapter and ".linear_out." in name:
-                value = parameter.detach().float()
-                lora_b_nonzero += int(torch.count_nonzero(value).item())
-                lora_b_l1 += float(value.abs().sum().item())
+                detached = parameter.detach()
+                dev = detached.device
+                nonzero = torch.count_nonzero(detached)
+                l1 = detached.abs().sum(dtype=torch.float32)
+                if dev not in device_totals:
+                    device_totals[dev] = [nonzero, l1]
+                else:
+                    device_totals[dev][0] = device_totals[dev][0] + nonzero
+                    device_totals[dev][1] = device_totals[dev][1] + l1
+
+    lora_b_nonzero = 0.0
+    lora_b_l1 = 0.0
+    for nonzero, l1 in device_totals.values():
+        pair = torch.stack([nonzero.to(torch.float64), l1.to(torch.float64)]).tolist()
+        lora_b_nonzero += pair[0]
+        lora_b_l1 += pair[1]
 
     return {
         "train/lora_trainable_parameters": float(adapter_parameters),
         "train/lora_base_trainable_parameters": float(base_trainable_parameters),
-        "train/lora_b_nonzero": float(lora_b_nonzero),
+        "train/lora_b_nonzero": lora_b_nonzero,
         "train/lora_b_l1": lora_b_l1,
     }

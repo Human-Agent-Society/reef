@@ -59,18 +59,15 @@ from reef.core.work.inference import (
 from reef.core.work.queue import NewWork
 from reef.core.work.samples import SAMPLES_QUEUE
 from reef.inference.api.service import RegisteredScenarios
-from reef.inference.contracts import (
-    FixedEngineClients,
-    InferenceHandler,
-    InferenceOwnerLostError,
-    RuntimeContractError,
-)
+from reef.inference.contracts import InferenceHandler
 from reef.inference.engine_clients import DeploymentEngineClients
+from reef.inference.engine_contracts import FixedEngineClients
 from reef.inference.engine_groups import EngineGroupLauncher, EngineGroupsRuntime, GroupBinding, engine_group_name
 from reef.inference.http import InferenceProxyRuntime
 from reef.inference.null import NullInferenceRuntime
 from reef.inference.serving import FullWeightServingRuntime, OpenedEngines
 from reef.inference.startup import StartupFailedError, StartupStoppedError, redeploying, report_startup, stopping
+from reef.inference.types import InferenceOwnerLostError, RuntimeContractError
 from reef.protocol.base import MessageError
 from reef.storage.coordination.work_queue import WorkLeaseLostError
 from reef.storage.sql.coordination.store import open_coordination
@@ -1717,3 +1714,57 @@ def test_engine_groups_keep_a_withdrawn_checkpoint_until_its_stop_and_then_load_
     finally:
         worker.stop()
         control.close()
+
+
+@pytest.mark.unit
+def test_standby_serving_worker_throttles_requeue_expired_and_skips_existing_due_stops(startup, monkeypatch):
+    control, worker, runtime = startup[:3]
+    control.lifecycle.create_scenario("math")
+    runtime.release.set()
+    assert worker.run_once()
+    [served] = set(control.coordination.served_models.read_scenario("math").values())
+    control.coordination.served_models.schedule_stop(
+        ScheduledStop(served, 0.0), control_lease_number=control.lifecycle.publisher.lease_number
+    )
+    appends: list[list[NewWork]] = []
+    original_append_many = worker.queue.append_many
+
+    def tracked_append_many(items):
+        appends.append(list(items))
+        return original_append_many(items)
+
+    monkeypatch.setattr(worker.queue, "append_many", tracked_append_many)
+    # The worker takes no item in these rounds, so the stop stays due and its queue item stays queued.
+    with monkeypatch.context() as no_take:
+        no_take.setattr(worker.queue, "take", lambda *args, **kwargs: None)
+        worker.run_once()
+        assert len(appends) == 1 and len(appends[0]) == 1
+        [stop_item] = appends[0]
+        assert control.coordination.served_models.due_stops(time.time()) == (ScheduledStop(served, 0.0),)
+        assert worker.queue.read(SERVING_QUEUE, stop_item.id) is not None
+        # Running again while the stop is still due skips append_many because read_items(..., payload=False) finds it.
+        appends.clear()
+        worker.run_once()
+        assert appends == []
+    assert worker.run_once()
+
+    # A standby worker without ownership throttles requeue_expired() to once per 5 seconds.
+    standby = ServingWorker(
+        live_objects(StubTrainingComponent(worker.local_artifact_dir), PausedRuntime()),
+        worker.backends,
+        control.coordination,
+        worker_id="standby-throttle",
+    )
+    requeues = 0
+
+    def counted_requeue():
+        nonlocal requeues
+        requeues += 1
+
+    monkeypatch.setattr(standby, "requeue_expired", counted_requeue)
+    try:
+        assert not standby.run_once()
+        assert not standby.run_once()
+        assert requeues == 1
+    finally:
+        standby.stop()

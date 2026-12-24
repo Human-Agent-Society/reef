@@ -41,7 +41,7 @@ class RemoteInferenceServer:
     positive number of GPUs that all engine groups hold together. ``control.groups`` maps each group name that a control
     route named to its ``EngineGroup``. ``weights.shared_filesystem`` is True
     when the component sees the control plane's files at the same paths: then
-    a full-weight load may name a directory instead of uploading it.
+    a full-weight or adapter load may name a directory instead of uploading it.
     ``control.owner_sequence`` is the greatest positive serving-owner sequence accepted by this process, initially zero.
     Older owners cannot mutate any engines; the mark survives engine restarts but not a component restart.
     ``session`` forwards requests of groups without pinning. ``pinned_session`` forwards every admitted pinned
@@ -57,8 +57,8 @@ class RemoteInferenceServer:
     sends, replacing the group's running engines, and refuses any other backend name. It answers 409 when
     ``num_gpus`` is set and the other groups leave fewer GPUs free than the start asks for. The group's
     other control routes call its engines' ``InferenceBackend``, one at a time.
-    ``PUT weights`` loads an uploaded tar, or, with ``weights.shared_filesystem`` and
-    full weights, the directory that its ``path`` query names, in place.
+    ``PUT weights`` loads an uploaded tar, or, with ``weights.shared_filesystem``,
+    the directory that its ``path`` query names, in place.
     ``instance_id`` names this process: ``PUT engines``, a group's ``GET health`` and the component's
     ``GET groups`` report it, so the control plane sees a restarted component, which runs no
     engines. ``weights`` holds the version, receiver operation, weight-load, and adapter-unload handlers.

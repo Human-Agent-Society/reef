@@ -26,14 +26,14 @@ from reef.config.settings import ServiceSettings, setting_name
 from reef.control.api.app import assemble_evaluations, create_app
 from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
+from reef.control.evaluations.automatic import NewArtifacts
 from reef.control.operations.artifact_imports import ArtifactImports
-from reef.control.operations.automatic_evaluations import NewArtifacts
 from reef.control.operations.data_transfer import ArchiveWriters
 from reef.control.operations.harness_imports import HarnessSyncWorker
 from reef.control.operations.recipe_calls import RecipeCallRunner
 from reef.control.operations.scored_rollouts import ScoredRolloutProcessor
 from reef.control.recipe.host import ProcessHost, RecipeHost, recipe_host
-from reef.control.recipe.round_worker import RoundTrialWorker
+from reef.control.recipe.rounds.worker import RoundTrialWorker
 from reef.control.recipe.sources import RecipeSources, recipe_sources
 from reef.control.scenario.admission import ScenarioAdmission, ScenarioLimits
 from reef.control.scenario.live_objects import LiveObjects, ServedEndpoint, close_runtimes, harness_adapter
@@ -57,6 +57,7 @@ from reef.evaluation.service.worker import EvaluationRolloutWorker
 from reef.execution.workers import SERVICE_NAMES, ServiceSet
 from reef.inference.api.routed_inference import InferenceRetryPolicy
 from reef.inference.contracts import InferenceHandler
+from reef.inference.named_models import NamedModels
 from reef.observability.factory import build_experiment_tracker, build_record_observer
 from reef.routing.adapter import RoutingAdapter
 from reef.routing.lifecycle import LifecycleSettings
@@ -593,6 +594,10 @@ def build_app(
             max_s=settings.inference_retry_max_s,
             timeout_s=settings.inference_retry_timeout_s,
         )
+    named_models = None
+    if "inference" in components:
+        # The process that serves inference reads the keys, so a missing one stops it here and no other process.
+        named_models = NamedModels.from_config(settings.inference_models, os.environ if environ is None else environ)
     record_retention = RecordRetention(max_bytes=settings.agent_record_retention_max_bytes)
     # A composite's model calls come back to this service, which answers only once the app listens: its local
     # cycles wait for that, so a harness job started by the preload never fails its calls into a skip.
@@ -648,6 +653,7 @@ def build_app(
             upstream_api_key=settings.upstream_api_key,
             inference_timeout_s=settings.inference_timeout_s,
             inference_connection_limit=settings.inference_connection_limit,
+            named_models=named_models,
         )
         app.cleanup_ctx.append(EndOnLeaseLoss(dispatcher).run)
         return app
@@ -678,6 +684,6 @@ class EndOnLeaseLoss:
             await task
 
     async def watch(self) -> None:
-        while not self.dispatcher.lifecycle.lease_lost.is_set():
+        while not self.dispatcher.lifecycle.lease_lost.is_set():  # noqa: ASYNC110  # threading.Event across threads
             await asyncio.sleep(self.poll_seconds)
         signal.raise_signal(signal.SIGTERM)

@@ -34,8 +34,10 @@ def svg(p, fonts, width: int, height: int, label: str, title: str, subtitle: str
         for family, weight, data in fonts
     )
     out = [
-        f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}" '
-        f'role="img" aria-label="{label}">',
+        (
+            f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}" '
+            f'role="img" aria-label="{label}">'
+        ),
         f"<style>\n{faces}</style>",
         write(40, 44, title, 24, p["ink"], 600),
         write(40, 68, subtitle, 15, p["muted"]),

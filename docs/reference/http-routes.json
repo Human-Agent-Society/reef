@@ -640,6 +640,11 @@
     "path": "/reef/scenarios/{scenario}/evaluation/v1/{route}"
   },
   {
+    "operation": "inference.post_named_model",
+    "method": "POST",
+    "path": "/reef/scenarios/{scenario}/models/{model}/v1/{route}"
+  },
+  {
     "operation": "inference.post_component_evaluation",
     "method": "POST",
     "path": "/reef/scenarios/{scenario}/components/{component}/evaluation/v1/{route}"

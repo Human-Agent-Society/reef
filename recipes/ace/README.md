@@ -97,22 +97,39 @@ key):
 | `max_bullets` | integer | 100 | The most bullets that the playbook keeps |
 | `prune_margin` | integer | 2 | Remove a bullet when its harmful count exceeds its helpful count by this many or more |
 | `base_rules` | string | one line of rules | The rules of a harness that has none; empty adds none. A harness whose rules a person removed gets them again with the next version of the run that serves |
-| `model` | string | `active` | The model of the Reflector and the Curator: `active` is the model that the scenario serves, as in the paper. With a `model_url`, the name of the model there |
-| `model_url` | string | empty | The address of a model outside Reef, without `/v1` |
-| `model_api` | string | `openai` | The API of the model: `openai`, `responses` or `anthropic` |
-| `model_api_key_env` | string | empty | The variable of its key. The name cannot start with `REEF_` |
-| `model_timeout_s` | number | 600 | The seconds of one call, at most 750, so that the two calls of a run end before Reef stops the round |
-
-For a model outside Reef, copy the directory. In `src` of the copy's `recipe.yml`, add the host to `egress` and the
-key's name to `secrets`. Set the variable in the environment of `reef serve`. An `http://` address sends the key and the
-prompts unencrypted: use one only in a network that you trust. For example, with `--config`:
-
-```json
-{"model": "big", "model_url": "https://api.example.com", "model_api_key_env": "STRONG_API_KEY"}
-```
+| `model` | string | `active` | The model of the Reflector and the Curator: `active` is the model that the scenario serves, as in the paper. Another value is a [name of `inference.models`](#a-model-outside-reef) |
+| `model_timeout_s` | number | 600 | The seconds of one call, at most 750, so that the two calls of a run end before Reef stops the round. The `timeout-s` of an entry of `inference.models`, 600 by default, also ends a call |
 
 Deployment file ([`serve.yaml`](examples/serve.yaml), [the deployment file](../../docs/reference/configuration.rst)):
 `harness.adapter`, and `reef.recipe-sources` and `reef.recipe-api-url`, which run recipe directories.
+`inference.models` names models outside Reef.
+
+### A model outside Reef
+
+To use a model outside Reef, give it a name under `inference.models` in the
+[deployment file](../../docs/reference/configuration.rst). Its `api` is `openai`
+(the default), `responses` or `anthropic`. The recipe always sends Chat Completions to Reef, which converts the call.
+A name starts with a letter or a digit, has only
+letters, digits, `_` and `-`, and is not `active` or `served`. A deployment with `reef.routing-manifest` serves none of
+these models. For example:
+
+```yaml
+inference:
+  models:
+    strong:
+      url: https://api.example.com   # without /v1
+      model: big
+      api-key-env: STRONG_API_KEY
+```
+
+Set the key's variable in the environment of `reef serve`. Reef adds the address and the key to each call, so the recipe
+directory needs no change. The rounds of every scenario of the deployment can call the model. An `http://` address sends
+the key and the prompts unencrypted: use one only in a network that you trust. Then name the model, for
+example with `--config`:
+
+```json
+{"model": "strong"}
+```
 
 ## Results
 
@@ -141,7 +158,7 @@ has its setup and limits.
   without an answer, the job goes on without the run. Each round takes as long as its calls, up to `model_timeout_s` (600
   seconds) for each. A run is skipped at once when the model refuses it, such as one that is too long for it, or when a
   reply is empty or not the asked JSON.
-- A model call follows no redirect, so its key goes to no other host. A redirect fails the round, with the reason.
+- A model that Reef does not know by its name, or a key that is refused, fails the round, with the reason.
 - Reef imports a harness of at most 16 MiB. The lessons past that go as those past `max_bullets` do.
 - The Reflector reads each message once, as the last call of the session sent it, and no mark for an image.
 - Settings that cannot run, such as an adapter without `rules.md`, fail the rounds and then the run, with the reason.
@@ -173,7 +190,7 @@ fail with the same error.
    | Recipe file and deployment file | Recipe directory |
    |---|---|
    | `evolution.method.config.sections`, `max_bullets`, `prune_margin`, `max_traces_per_step` | the same names, with the same defaults |
-   | `evolution.method.config.model`, and its `harness.models` entry | `model_url`, `model`, `model_api`, `model_api_key_env` and `model_timeout_s` |
+   | `evolution.method.config.model`, and its `harness.models` entry | `model`, the same entry under `inference.models` of the deployment file, with a name that is valid there, and `model_timeout_s` |
    | `recipe.jobs.job-samples` | `job_samples` |
    | `evolution.seed` with a `rules.md` | `base_rules`, for a harness that has no rules |
    | `evolution.evaluation` with the policy `compare` or `floor` | no setting: each new playbook serves |
@@ -198,7 +215,7 @@ ace/
     src/runs.py          what a report and its call say of a run
     src/algorithm.py     the Reflector and the Curator
     src/playbook.py      the playbook, the merge, and its block in rules.md
-    src/models.py        the served model, or one outside Reef
+    src/models.py        the calls to the model
     src/prompts/         the Reflector's and the Curator's prompts
   examples/serve.yaml    an online deployment on pi
 ```

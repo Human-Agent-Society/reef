@@ -11,10 +11,6 @@ src:
   entry: src/run.py
   # A round starts Designer calls for one hour at most, and the last one can take model_timeout_s more.
   timeout_sec: 7200
-  # The host of model_url, for a Designer outside Reef.
-  egress: []
-  # The variable that model_api_key_env names, for a Designer outside Reef.
-  secrets: []
 config:
   # Required. What the tasks are about; every Designer call carries it.
   description: ""
@@ -28,14 +24,11 @@ config:
   difficulty: medium
   turn_limit: 12
   grounding: ""
-  # The Designer: a name that the scenario's model routes answer to, the API (openai or responses), and more fields of
-  # each request. model_url names a model outside Reef in place of the served one, without /v1.
+  # The Designer: active, the model that the scenario serves, or a name of inference.models in the deployment file. Also
+  # more Chat Completions fields of each request, and the seconds of one call, at most 3000.
   model: active
-  model_api: openai
   model_options: {}
   model_timeout_s: 1800
-  model_url: ""
-  model_api_key_env: ""
   # The most sandboxes of one check of the tasks.
   check_concurrency: 1
   # The fraction of the accepted tasks that goes to the scenario's eval split and does not train, and the seed of the

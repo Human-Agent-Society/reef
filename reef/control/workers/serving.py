@@ -40,7 +40,7 @@ from reef.core.work.inference import (
 )
 from reef.core.work.queue import WorkItem
 from reef.execution.workers import ItemFailedError, QueueWorker, WorkerStoppedError
-from reef.inference.contracts import InferenceOwnerLostError, InferenceRuntime
+from reef.inference.contracts import InferenceRuntime
 from reef.inference.startup import (
     STARTUP_FAILED_PREFIX,
     RequestingAttempt,
@@ -52,6 +52,7 @@ from reef.inference.startup import (
     serving_work,
     stopping,
 )
+from reef.inference.types import InferenceOwnerLostError
 from reef.protocol.base import JsonValue
 from reef.storage.coordination.store import Coordination
 from reef.storage.coordination.work_queue import LeaseExtender, WorkLeaseLostError, WorkQueue
@@ -254,6 +255,7 @@ class ServingWorker(QueueWorker):
         self.owner: ServingLease | None = None
         self.recovered = False
         self.release_due = False
+        self.next_requeue_at = 0.0
         self.activated: dict[str, str] = {}
         # The last start of each candidate, by scenario and serve_artifact payload: when it began, and its result.
         # Other serving work clears it, because a later start can give another endpoint.
@@ -290,7 +292,10 @@ class ServingWorker(QueueWorker):
             lifecycle = self.live.runtime_lifecycle
             if lifecycle is None or not lifecycle.runtime.serves_requests:
                 return False
-            self.requeue_expired()
+            now_monotonic = time.monotonic()
+            if now_monotonic >= self.next_requeue_at:
+                self.requeue_expired()
+                self.next_requeue_at = now_monotonic + 5.0
             self.owner = ServingLease.acquire(self.queue, self.worker_id, lifecycle, self.stopped)
         if self.owner is None or self.owner.lease_lost.is_set():
             return False
@@ -314,14 +319,25 @@ class ServingWorker(QueueWorker):
                 len(kept),
                 len(previous),
             )
-        for stop in self.routes.due_stops(time.time()):
-            identifier = hashlib.sha256(json.dumps(stop.to_json(), sort_keys=True).encode()).hexdigest()
-            # Every stop has the scenario "serving" and the serial key "serving": the stops run one at a time.
-            self.queue.append(
+        due_stops = self.routes.due_stops(time.time())
+        if due_stops:
+            candidates = [
+                (f"stop:{hashlib.sha256(json.dumps(stop.to_json(), sort_keys=True).encode()).hexdigest()}", stop)
+                for stop in due_stops
+            ]
+            existing = {
+                item.id: item
+                for item in self.queue.read_items(SERVING_QUEUE, [item_id for item_id, _ in candidates], payload=False)
+            }
+            new_stops = [
                 STOP_SERVING_KIND_CONTRACT.new_work(
-                    SERVING_QUEUE, f"stop:{identifier}", "serving", STOP_SERVING_KIND, stop, serial_key=SERVING_QUEUE
+                    SERVING_QUEUE, item_id, "serving", STOP_SERVING_KIND, stop, serial_key=SERVING_QUEUE
                 )
-            )
+                for item_id, stop in candidates
+                if item_id not in existing
+            ]
+            if new_stops:
+                self.queue.append_many(new_stops)
         # With one serving slot, each work ran to its end in this thread, so none runs now.
         if (
             self.release_due

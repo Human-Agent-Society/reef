@@ -24,10 +24,11 @@ from reef.control.scenario.registration import ModelStart
 from reef.core.errors import DeployConfigError, RuntimeConfigError
 from reef.deploy.orchestrator import resolve_deployment_config
 from reef.deploy.server.startup_recipes import deployment_objects
-from reef.inference.contracts import InferenceArtifact, InferenceRuntime
+from reef.inference.contracts import InferenceRuntime
 from reef.inference.http import InferenceProxyRuntime
 from reef.inference.local_engine import LocalEngineRuntime
 from reef.inference.registry import RuntimeFactory, RuntimeRegistry
+from reef.inference.types import InferenceArtifact
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 

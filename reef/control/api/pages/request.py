@@ -40,8 +40,8 @@ from reef.control.dispatcher import Dispatcher
 from reef.control.operations.harness import (
     STATE_WORDS,
     RequestView,
-    file_scenario,
     files_trainer,
+    locked_file_scenario,
     request_state,
     request_view,
     result_of,
@@ -457,15 +457,16 @@ def harness_request_page(
     unknown id, or one that is not a training request, raises
     ArtifactNotFoundError naming it.
     """
-    scenario = file_scenario(dispatcher, scenario_name)
-    # The step a request settled as counts the catalog rows, the ones the snapshot page opens.
-    rows = list(reversed(scenario.artifact_catalog.harness_rows()))
-    view = request_view(scenario, record_id, rows)
-    progress = step_progress(scenario)
-    reserved = files_trainer(scenario).pending_job_data
-    consumed = reserved is not None and reserved.request is not None and reserved.request.id == record_id
+    with locked_file_scenario(dispatcher, scenario_name) as scenario:
+        # The step a request settled as counts the catalog rows, the ones the snapshot page opens.
+        rows = list(reversed(scenario.artifact_catalog.harness_rows()))
+        view = request_view(scenario, record_id, rows)
+        progress = step_progress(scenario)
+        reserved = files_trainer(scenario).pending_job_data
+        consumed = reserved is not None and reserved.request is not None and reserved.request.id == record_id
+        resolved_name = scenario.name
     return build_request_page(
-        view, rows, scenario=scenario.name, progress=progress, consumed=consumed, link_query=link_query
+        view, rows, scenario=resolved_name, progress=progress, consumed=consumed, link_query=link_query
     )
 
 

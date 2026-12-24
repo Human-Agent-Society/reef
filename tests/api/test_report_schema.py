@@ -21,7 +21,8 @@ from tests.support.record_import import LearningRecipe, dispatcher_for, imported
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.config.settings import ServiceSettings
 from reef.control.api.app import create_app
-from reef.control.recipe.round_store import RUN_KEY_PREFIX, scenario_recipe_runs
+from reef.control.recipe.rounds.models import RUN_KEY_PREFIX
+from reef.control.recipe.rounds.store import scenario_recipe_runs
 from reef.control.recipe.sources import source_digest
 from reef.core.recipe_rounds.manifest import read_recipe_manifest
 from reef.core.recipe_rounds.report_schema import check_report_body, read_report_schema, request_body_schema
@@ -145,7 +146,7 @@ def test_a_restarted_reef_checks_reports_and_reads_the_runs_once(tmp_path: Path,
         assert [key for key in reads if key.count("/") == 1] == []
 
     # The round loop reads the runs too; it is not part of this test.
-    monkeypatch.setattr("reef.control.recipe.round_loop.RoundLoop.start", lambda self: None)
+    monkeypatch.setattr("reef.control.recipe.rounds.loop.RoundLoop.start", lambda self: None)
     # A repository on disk: the second process finds the scenario of the first.
     monkeypatch.setattr(assembly, "build_artifact_backend", shared_backend(tmp_path))
     serve(settings, first)

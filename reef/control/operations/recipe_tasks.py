@@ -23,12 +23,14 @@ from pathlib import Path
 from reef.control.data_access import DataAccess
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.collections import checked_hold
-from reef.control.operations.data import check_task_directories, sync_touched
+from reef.control.operations.data import sync_touched
+from reef.control.operations.data_tasks import check_task_directories
 from reef.control.operations.data_transfer import item_archive
 from reef.control.operations.recipe_actions import ActionConflictError, action_key, permitted_run
 from reef.control.operations.recipe_rounds import open_round
 from reef.control.operations.tasks import MAX_TASKS_PER_UPLOAD, unpack_task_archive
-from reef.control.recipe.round_store import TaskSetPlan, fingerprint_of, scenario_recipe_rounds
+from reef.control.recipe.rounds.models import TaskSetPlan, fingerprint_of
+from reef.control.recipe.rounds.store import scenario_recipe_rounds
 from reef.core.errors import RequestStatusError
 from reef.core.http.auth import RoundCredential
 from reef.core.tasks.harbor import TASK_NAME_PATTERN

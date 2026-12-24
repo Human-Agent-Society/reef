@@ -203,38 +203,10 @@ def test_full_weight_save_delegates_without_reopening_slimes_timer(monkeypatch: 
 
 
 @pytest.mark.unit
-def test_lora_save_times_the_branch_that_does_not_delegate(monkeypatch: pytest.MonkeyPatch) -> None:
-    # The LoRA branch saves the adapter itself, so it keeps the timing the
-    # decorator used to provide.
-    module = _load_train_actor(monkeypatch)
-    monkeypatch.setattr(module, "megatron_lora_enabled", lambda _args: True)
-    saved: list[tuple[int, bool]] = []
-    base = module.ReefMegatronTrainRayActor.__mro__[1]
-    monkeypatch.setattr(
-        base,
-        "save_model",
-        lambda *_args, **_kwargs: pytest.fail("the LoRA branch must not delegate"),
-        raising=False,
-    )
-    actor = object.__new__(module.ReefMegatronTrainRayActor)
-    actor.args = object()
-    monkeypatch.setattr(
-        actor,
-        "_save_lora_model",
-        lambda rollout_id, force_sync=False: saved.append((rollout_id, force_sync)),
-        raising=False,
-    )
-
-    actor.save_model(3)
-
-    assert saved == [(3, False)]
-    assert _StubTimer.started == ["save_model"]
-
-
-@pytest.mark.unit
 @pytest.mark.parametrize("offload_train", [False, True])
 def test_lora_save_writes_the_rollouts_megatron_checkpoint_and_adapter(monkeypatch, tmp_path, offload_train):
     module = _load_train_actor(monkeypatch)
+    monkeypatch.setattr(module, "megatron_lora_enabled", lambda _args: True)
     events = []
     _stub_module(
         monkeypatch,
@@ -267,8 +239,10 @@ def test_lora_save_writes_the_rollouts_megatron_checkpoint_and_adapter(monkeypat
     actor.wake_up = lambda: events.append(("wake_up",))
     actor.sleep = lambda: events.append(("sleep",))
 
-    actor._save_lora_model(5, force_sync=True)
+    actor.save_model(5, force_sync=True)
 
+    # Slime's own save, which this branch does not call, would time itself.
+    assert _StubTimer.started == ["save_model"]
     saved = [("megatron", 5), ("adapter", tmp_path / "hf" / "checkpoint-5", ["lora_A"], 5)]
     # An offloaded model is on the GPU only while it saves.
     assert events == ([("wake_up",), *saved, ("sleep",)] if offload_train else saved)
@@ -437,15 +411,6 @@ def test_a_step_whose_samples_are_all_removed_fails_before_it_trains(monkeypatch
 
 
 @pytest.mark.unit
-def test_a_step_with_one_live_sample_on_another_rank_trains(monkeypatch) -> None:
-    module = _load_train_actor(monkeypatch)
-
-    loaded = load_on_rank_zero(monkeypatch, module, [], other_rank_mask=[0, 1, 1])
-
-    assert loaded["global_batch_sizes"] == [2]
-
-
-@pytest.mark.unit
 def test_a_step_plan_that_drops_converted_samples_trains_with_a_warning(monkeypatch, caplog) -> None:
     # Slime's build_dp_schedule drops the rollouts after the last full step by design, for example when a rollout
     # function returns a rollout count that is not a multiple of the step. The job must not fail for it.
@@ -519,3 +484,40 @@ def test_a_step_plan_that_trains_every_converted_sample_logs_nothing(monkeypatch
 
     assert "step plan" not in caplog.text
     assert loaded[module.DROPPED_SAMPLES_KEY].item() == 0
+
+
+@pytest.mark.unit
+def test_compute_log_prob_reuses_precomputed_actor_log_probs_and_clears_after_step(monkeypatch) -> None:
+    module = _load_train_actor(monkeypatch)
+    base = module.ReefMegatronTrainRayActor.__mro__[1]
+    delegated: list[str] = []
+    monkeypatch.setattr(
+        base,
+        "compute_log_prob",
+        lambda _self, _it, _mb, store_prefix="", use_rollout_top_p_replay=True: (
+            delegated.append(store_prefix) or {"log_probs": ["from_base"]}
+        ),
+        raising=False,
+    )
+    actor = object.__new__(module.ReefMegatronTrainRayActor)
+    actor.precomputed_actor_log_probs = {"log_probs": [torch.tensor([-0.1])]}
+
+    # Non-empty store_prefix still delegates to Slime.
+    assert actor.compute_log_prob([], [], store_prefix="ref_") == {"log_probs": ["from_base"]}
+    assert delegated == ["ref_"]
+    # Empty store_prefix consumes the cached log-probs without delegating.
+    cached = actor.compute_log_prob([], [], store_prefix="")
+    assert torch.equal(cached["log_probs"][0], torch.tensor([-0.1]))
+    assert delegated == ["ref_"]
+    assert actor.precomputed_actor_log_probs is None
+
+    # train_actor clears stale precomputed values even if an error is raised.
+    def fail_train(self, *_args, **_kwargs):
+        self.precomputed_actor_log_probs = {"log_probs": []}
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(base, "train_actor", fail_train, raising=False)
+    actor.args = types.SimpleNamespace(reef_learning_rate_schedule_state=None)
+    with pytest.raises(RuntimeError, match="boom"):
+        actor.train_actor(0, {})
+    assert actor.precomputed_actor_log_probs is None

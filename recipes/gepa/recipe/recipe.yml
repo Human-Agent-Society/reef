@@ -11,9 +11,6 @@ src:
   entry: src/run.py
   # A round makes one model call, which can take model_timeout_s, and repeats it when the model is busy.
   timeout_sec: 3600
-  # To call a model outside Reef (model_url), add its host to egress and the variable of its key to secrets:
-  # egress: [api.example.com]
-  # secrets: [GEPA_API_KEY]
 config:
   # Required. The benchmark of the minibatches. The scenario must use it for training only: the script reads its tasks,
   # and Reef keeps held-out tasks from it.
@@ -36,13 +33,9 @@ config:
   components: [rules, skill]
   # The rules of a harness that has no file of these parts when the run starts. Empty adds none.
   base_rules: ""
-  # The model that reflects: the one that the scenario serves. For another one, set model_url to its address without
-  # /v1, model to its name, and model_api_key_env to the variable of its key.
+  # The model that reflects: active, the model that the scenario serves, or a name of inference.models in the deployment
+  # file.
   model: active
-  model_url: ""
-  model_api_key_env: ""
-  # The API of the model: openai (Chat Completions) or anthropic (Messages).
-  model_api: openai
   # The seconds of one call, at most 900.
   model_timeout_s: 600
 permissions:

@@ -33,29 +33,33 @@ from reef.control.operations.data import (
     FILTER_FIELDS,
     count_items,
     create_items,
-    create_stored_set,
-    create_task_items,
-    create_task_references,
     create_trajectory_items,
     delete_item,
     delete_items,
-    deleted_listing,
     group_items,
     jsonl_trajectories,
     parsed_metadata,
-    purge_item,
     query_items,
     read_item,
     read_items,
-    read_stored_set,
-    replace_task_item,
-    replace_task_reference,
     requested_filter,
-    restore_items,
-    set_listing,
     update_item_lists,
     update_items,
+)
+from reef.control.operations.data_sets import (
+    create_stored_set,
+    deleted_listing,
+    purge_item,
+    read_stored_set,
+    restore_items,
+    set_listing,
     update_stored_set,
+)
+from reef.control.operations.data_tasks import (
+    create_task_items,
+    create_task_references,
+    replace_task_item,
+    replace_task_reference,
 )
 from reef.control.operations.data_transfer import item_archive, start_transfer, transfer_status
 from reef.control.operations.tasks import DEFAULT_MAX_TASK_ARCHIVE_BYTES

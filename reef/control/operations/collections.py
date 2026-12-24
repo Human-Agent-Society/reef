@@ -12,16 +12,14 @@ scenario, and the holds of a set by the scenarios of its owner. No aiohttp types
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterator, Mapping
+from collections.abc import Mapping
 from typing import Any
 
+from reef.control.collection_reads import collection_tasks
 from reef.control.data_access import DataAccess
 from reef.control.operations.data import Use, check_uses, sync_touched
-from reef.core.work.data import MAX_QUERY_LIMIT, check_owner
-from reef.storage.data.items import StoredItem
-from reef.storage.data.queries import ItemFilter
+from reef.core.work.data import check_owner
 from reef.storage.data.sets import ScenarioHold, check_hold
-from reef.storage.data.store import DataStore
 from reef.storage.data.task_collections import (
     CollectionNotFoundError,
     TaskCollection,
@@ -31,25 +29,6 @@ from reef.storage.data.task_collections import (
 from reef.storage.data.tasks import SPLIT_NAMES
 
 logger = logging.getLogger(__name__)
-
-
-def benchmark_task_items(store: DataStore, owner: str, benchmark: str) -> Iterator[StoredItem]:
-    """The task items of ``benchmark`` that ``owner`` stores, without their content, in the order stored."""
-    after = 0
-    tasks = ItemFilter(kind="task", benchmark=benchmark)
-    while page := store.query(owner, tasks, after=after, limit=MAX_QUERY_LIMIT, content=False):
-        yield from page
-        after = page[-1].sequence
-
-
-def collection_tasks(store: DataStore, owner: str, name: str) -> tuple[TaskCollection, dict[str, tuple[str, ...]]]:
-    """The collection ``name`` of ``owner``, and the item IDs of the tasks of each of its benchmarks
-    (``collection_benchmarks``) in the order stored; ``CollectionNotFoundError`` for an unknown name. One query
-    reads the tasks of all the benchmarks (``DataStore.benchmark_item_ids``)."""
-    stored = {collection.name: collection for collection in store.task_collections.read_all(owner)}
-    if name not in stored:
-        raise CollectionNotFoundError(f"{owner!r} stores no collection {name!r}")
-    return stored[name], store.benchmark_item_ids(owner, collection_benchmarks(stored, name))
 
 
 def save_collection(data: DataAccess, owner: str, name: str, body: Mapping[str, Any]) -> dict[str, Any]:
@@ -277,8 +256,6 @@ def add_to_scenario(data: DataAccess, owner: str, name: str, body: Mapping[str, 
 
 __all__ = [
     "add_to_scenario",
-    "benchmark_task_items",
-    "collection_tasks",
     "delete_collection",
     "hold_set",
     "list_collections",

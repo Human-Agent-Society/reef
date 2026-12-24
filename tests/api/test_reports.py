@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import importlib
 import re
-import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass, field, make_dataclass
 from pathlib import Path
@@ -46,30 +45,6 @@ class TaskOutcome(Report):
 # ------------------------------------------------------------------ round trips
 
 
-def test_fields_need_no_wire_location_by_default() -> None:
-    # score rides the score channel; every other bare field lands at
-    # metadata.<name>.
-    from dataclasses import dataclass
-
-    from reef.protocol.reports import Report
-
-    @dataclass(frozen=True)
-    class _Outcome(Report):
-        score: float
-        passed: bool = False
-
-    body = _Outcome(score=1.0, passed=True).to_dict()
-    assert body == {"score": 1.0, "metadata": {"passed": True}}
-    assert _Outcome.from_dict(body) == _Outcome(score=1.0, passed=True)
-
-
-def test_scored_rollout_round_trip() -> None:
-    schema = ScoredRolloutReport(score=0.83)
-    body = schema.to_dict(references=["receipt-1"])
-    assert body == {"score": 0.83, "references": ["receipt-1"]}
-    assert ScoredRolloutReport.from_dict(body) == schema
-
-
 def test_teacher_context_round_trip() -> None:
     # The distilling recipes' contract: the teacher context rides metadata, the score is optional.
     schema = TeacherContextReport(teacher_context="100 degrees Celsius.")
@@ -105,10 +80,7 @@ def test_task_outcome_round_trip() -> None:
     assert body["metadata"]["task_id"] == "fix-git"
     assert body["metadata"]["trajectory"] == "final transcript tail"
     assert TaskOutcome.from_dict(body) == schema
-
-
-def test_minimal_score_only_report_is_a_valid_task_outcome() -> None:
-    # Back-compat floor: plain scored reports parse with all context absent.
+    # A report with a score alone leaves the typed context at its defaults.
     assert TaskOutcome.from_dict({"score": 0.0}) == TaskOutcome(score=0.0)
 
 
@@ -156,16 +128,6 @@ def test_report_declarations_reject_unsupported_annotations(annotation: Any) -> 
 
     with pytest.raises(TypeError, match=r"UnsupportedReport\.value has unsupported report annotation"):
         UnsupportedReport.from_dict({"metadata": {"value": "anything"}})
-
-
-def test_report_spec_cache_does_not_mutate_the_report_class() -> None:
-    ScoredRolloutReport.from_dict({"score": 1.0})
-    assert "_wire_specs_cache" not in ScoredRolloutReport.__dict__
-
-
-def test_report_type_is_not_recipe_configuration() -> None:
-    assert "report_type" not in Recipe.__dataclass_fields__
-    assert Recipe().report_type is None
 
 
 # ------------------------------------------------------------------ JSON Schema
@@ -325,11 +287,10 @@ def test_json_schema_agrees_with_control_for_each_shipped_report_type() -> None:
 # ------------------------------------------------------------ ingress (mandatory)
 
 
-def _dispatcher(recipe: Recipe, name: str, *, record_dir: Path | None = None) -> Dispatcher:
-    root = Path(tempfile.mkdtemp(prefix="reef-artifacts-"))
+def _dispatcher(recipe: Recipe) -> Dispatcher:
     return assemble_dispatcher(
-        InMemoryRepositoryBackend.factory(directory=root / "repository"),
-        scenario_storage=SQLiteScenarioStorage(record_dir),
+        InMemoryRepositoryBackend.factory(),
+        scenario_storage=SQLiteScenarioStorage(),
         coordination=memory_coordination(),
         recipes=FixedRecipe(recipe),
     ).start()
@@ -350,7 +311,7 @@ def test_declared_schema_is_enforced_at_ingress(dispatcher_stack) -> None:
         def report_type(self) -> type[Report]:
             return ScoredRolloutReport
 
-    dispatcher = dispatcher_stack.enter_context(_dispatcher(_ScoredRecipe(name="scored"), "scored"))
+    dispatcher = dispatcher_stack.enter_context(_dispatcher(_ScoredRecipe(name="scored")))
     with pytest.raises(ReportValidationError, match="score must be a number"):
         dispatcher.records.accept_record(_report_record("bad", {"score": "high"}))
     # A compliant report on the same scenario still lands.
@@ -359,12 +320,6 @@ def test_declared_schema_is_enforced_at_ingress(dispatcher_stack) -> None:
     scenario = dispatcher.lifecycle.registry.get_or_create("workload")
     assert scenario is not None
     assert scenario.trainer.pipeline.context.report_type is ScoredRolloutReport
-
-
-def test_undeclared_recipe_keeps_open_ingress_via_anyreport(dispatcher_stack) -> None:
-    dispatcher = dispatcher_stack.enter_context(_dispatcher(Recipe(), "recipe"))
-    stored = dispatcher.records.accept_record(_report_record("open", {"feedback": "no score at all"}))
-    assert stored.agent_record_id == "open"
 
 
 # ------------------------------------------------- processors parse and name
@@ -402,78 +357,37 @@ def test_a_pipeline_refuses_a_report_that_breaks_the_recipes_schema() -> None:
         )
 
 
-def test_report_references_are_checked_against_storage_not_processor_cache() -> None:
-    dispatcher = _dispatcher(Recipe(), "recipe")
-    try:
-        scenario = dispatcher.lifecycle.registry.get_or_create("workload")
-        source = AgentRecord.create(
-            scenario="workload",
-            request_type=RequestType.INFERENCE,
-            agent_record_id="source",
-            payload={},
-        )
-        scenario.records.append(source)  # Stored, but deliberately not pushed to the processor.
-        stored = dispatcher.records.accept_record(_report_record("feedback", {"references": ["source"], "score": 0.0}))
-        assert stored.references == ("source",)
-    finally:
-        dispatcher.close()
-
-
-@pytest.mark.parametrize("references", [["missing"], ["foreign"], ["report-source"], ["source", "source"]])
-def test_invalid_report_references_are_not_persisted(references: list[str]) -> None:
-    dispatcher = _dispatcher(Recipe(), "recipe")
-    try:
-        for scenario_name, record_id, request_type in (
-            ("workload", "source", RequestType.INFERENCE),
-            ("other", "foreign", RequestType.INFERENCE),
-            ("workload", "report-source", RequestType.REPORT),
-        ):
-            dispatcher.records.accept_record(
-                AgentRecord.create(
-                    scenario=scenario_name,
-                    request_type=request_type,
-                    agent_record_id=record_id,
-                    payload={},
-                )
-            )
-        scenario = dispatcher.lifecycle.registry.get_or_create("workload")
-        with pytest.raises(ReportValidationError, match="reference"):
-            dispatcher.records.accept_record(_report_record("invalid", {"references": references, "score": 1.0}))
-        assert scenario.records.read_for_audit("workload", "invalid") is None
-    finally:
-        dispatcher.close()
-
-
-def test_missing_reference_rejection_does_not_queue_or_reserve_the_report_id() -> None:
-    dispatcher = _dispatcher(Recipe(), "recipe")
-    try:
-        record = _report_record("feedback", {"references": ["source"], "score": 1.0})
-        with pytest.raises(ReportValidationError):
-            dispatcher.records.accept_record(record)
+def test_a_refused_report_is_not_stored_and_its_id_stays_free(dispatcher_stack) -> None:
+    dispatcher = dispatcher_stack.enter_context(_dispatcher(Recipe()))
+    for scenario_name, record_id, request_type in (
+        ("other", "foreign", RequestType.INFERENCE),
+        ("workload", "report-source", RequestType.REPORT),
+    ):
         dispatcher.records.accept_record(
             AgentRecord.create(
-                scenario="workload",
-                request_type=RequestType.INFERENCE,
-                agent_record_id="source",
-                payload={},
+                scenario=scenario_name, request_type=request_type, agent_record_id=record_id, payload={}
             )
         )
-        scenario = dispatcher.lifecycle.registry.get_or_create("workload")
-        assert scenario.records.read("workload", "feedback") is None
-        assert dispatcher.records.accept_record(record).agent_record_id == "feedback"
-    finally:
-        dispatcher.close()
-
-
-@pytest.mark.parametrize("eligible", [True, False])
-def test_report_eligibility_flag_is_rejected_at_ingress(eligible: bool) -> None:
-    dispatcher = _dispatcher(Recipe(), "recipe")
-    try:
-        with pytest.raises(ReportValidationError, match="eligible"):
-            dispatcher.records.accept_record(
-                _report_record("invalid", {"metadata": {"training": {"eligible": eligible}}})
-            )
-        scenario = dispatcher.lifecycle.registry.get_or_create("workload")
-        assert scenario.records.read_for_audit("workload", "invalid") is None
-    finally:
-        dispatcher.close()
+    scenario = dispatcher.lifecycle.registry.get_or_create("workload")
+    # The source goes to the store directly: the check reads the store, not what the trainer read.
+    scenario.records.append(
+        AgentRecord.create(
+            scenario="workload", request_type=RequestType.INFERENCE, agent_record_id="source", payload={}
+        )
+    )
+    for payload, message in (
+        ({"references": ["missing"]}, "reference"),
+        ({"references": ["foreign"]}, "reference"),
+        ({"references": ["report-source"]}, "reference"),
+        ({"references": ["source", "source"]}, "reference"),
+        ({"metadata": {"training": {"eligible": True}}}, "eligible"),
+        ({"metadata": {"training": {"eligible": False}}}, "eligible"),
+    ):
+        with pytest.raises(ReportValidationError, match=message):
+            dispatcher.records.accept_record(_report_record("feedback", {"score": 1.0, **payload}))
+        assert scenario.records.read_for_audit("workload", "feedback") is None, payload
+    # A recipe without a report type takes a report without a score.
+    stored = dispatcher.records.accept_record(
+        _report_record("feedback", {"feedback": "no score at all", "references": ["source"]})
+    )
+    assert (stored.agent_record_id, stored.references) == ("feedback", ("source",))

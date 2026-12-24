@@ -22,11 +22,11 @@ from reef.control.api.routes import register_routes
 from reef.control.api.routes.harness import register_harness_routes
 from reef.control.api.routes.records import register_record_routes
 from reef.control.dispatcher import Dispatcher
-from reef.control.operations.artifact_evaluations import ArtifactEvaluations
+from reef.control.evaluations.admission import EvaluationAdmission
+from reef.control.evaluations.artifact_evaluations import ArtifactEvaluations
+from reef.control.evaluations.automatic import NewArtifacts
+from reef.control.evaluations.results import EvaluationResults
 from reef.control.operations.artifact_imports import ArtifactImports
-from reef.control.operations.automatic_evaluations import NewArtifacts
-from reef.control.operations.evaluation_admission import EvaluationAdmission
-from reef.control.operations.evaluation_results import EvaluationResults
 from reef.control.operations.harness_imports import QueuedImports
 from reef.control.operations.recipe_calls import RecipeCallRunner
 from reef.control.operations.tasks import DEFAULT_MAX_TASK_ARCHIVE_BYTES
@@ -41,6 +41,7 @@ from reef.inference.api.routed_chat import serve_routed_chat
 from reef.inference.api.routed_inference import InferenceRetryPolicy
 from reef.inference.api.service import KnownScenarios
 from reef.inference.contracts import InferenceHandler
+from reef.inference.named_models import NamedModels
 from reef.routing.adapter import RoutingAdapter
 from reef.routing.lifecycle import (
     ADMITTED_ROUTING,
@@ -472,6 +473,7 @@ def create_app(
     upstream_api_key: str | None = None,
     inference_timeout_s: float = 300.0,
     inference_connection_limit: int | None = None,
+    named_models: NamedModels | None = None,
 ) -> web.Application:
     """Build the HTTP app around an existing dispatcher; close it only when requested.
 
@@ -508,6 +510,7 @@ def create_app(
     ``inference.timeout_s``), or through ``inference_handler`` when the caller gives one. The replica, and routed calls
     with routing, share provider connections while the app runs; each pool opens at most
     ``inference_connection_limit`` connections at once (``inference.connection_limit``), or any number when it is None.
+    ``named_models`` are the models of ``inference.models``, which the replica answers by name.
     """
     # Read ``tokens`` once: an iterator is empty after one pass, and no tokens would turn authentication off.
     accepted_tokens = normalize_tokens(tokens)
@@ -558,6 +561,7 @@ def create_app(
                 inference_handler=inference_handler,
                 connection_limit=inference_connection_limit,
                 scenarios=DirectoryScenarios(dispatcher.scenarios),
+                named_models=named_models,
             )
         else:
             replica = None

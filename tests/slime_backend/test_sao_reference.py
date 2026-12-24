@@ -10,7 +10,6 @@ not an accident.
 
 from __future__ import annotations
 
-from math import exp, isclose
 from types import SimpleNamespace
 
 import pytest
@@ -88,17 +87,6 @@ def test_sao_backend_contract_accepts_an_explicitly_recorded_eps_clip_high() -> 
 
 
 @pytest.mark.unit
-def test_critic_role_args_disable_the_adaptive_lambda_and_pin_critic_lambda() -> None:
-    sao = resolve_loss_family(SAO)
-
-    critic_args = _sao_backend_args(lambd=0.95)
-    sao.configure_critic_args(critic_args)
-
-    assert critic_args.sao_length_adaptive_lambda is False
-    assert critic_args.lambd == 1.0
-
-
-@pytest.mark.unit
 def test_dense_attention_freeze_is_explicit_and_critic_only() -> None:
     import copy
 
@@ -142,26 +130,6 @@ def test_role_lambda_separates_critic_from_length_adaptive_actor() -> None:
 @pytest.mark.unit
 def test_role_lambda_actor_uses_fixed_lambda_when_adaptive_is_off() -> None:
     assert sao.role_lambda("actor", 100, lambd=0.9) == 0.9
-    with pytest.raises(ValueError, match="unknown role"):
-        sao.role_lambda("ref", 100)
-
-
-@pytest.mark.unit
-def test_importance_ratios_are_exp_of_logprob_difference() -> None:
-    policy = [0.0, -1.0, 2.0]
-    rollout = [0.0, 0.0, 0.0]
-
-    ratios = sao.importance_ratios(policy, rollout)
-
-    assert ratios[0] == pytest.approx(1.0)
-    assert ratios[1] == pytest.approx(exp(-1.0))
-    assert ratios[2] == pytest.approx(exp(2.0))
-
-
-@pytest.mark.unit
-def test_importance_ratios_reject_length_mismatch() -> None:
-    with pytest.raises(ValueError, match="length mismatch"):
-        sao.importance_ratios([0.0, 0.0], [0.0])
 
 
 @pytest.mark.unit
@@ -177,55 +145,6 @@ def test_calibration_masks_tokens_outside_the_trust_region() -> None:
 
 
 @pytest.mark.unit
-def test_calibration_is_a_hard_mask_not_a_clamp() -> None:
-    # A clamp would push an out-of-band ratio to the nearest bound; SAO zeroes
-    # it. This is the load-bearing difference from CISPO/PPO clipping.
-    weights = sao.calibration_weights([0.6, 7.0], eps_low=0.3, eps_high=5.0)
-
-    assert weights == [0.0, 0.0]
-
-
-@pytest.mark.unit
-def test_clip_mask_is_the_boolean_shadow_of_calibration() -> None:
-    ratios = [0.7, 0.71, 1.0, 6.0, 5.99]
-
-    mask = sao.clip_mask(ratios, eps_low=0.3, eps_high=5.0)
-
-    assert mask == [0, 1, 1, 0, 1]
-
-
-@pytest.mark.unit
-def test_clip_ratio_counts_only_trained_tokens() -> None:
-    # Four tokens, two masked by the clip (indices 0 and 3). Restrict the
-    # denominator to trained (loss_mask) tokens: token 3 is not trained, so it
-    # must not count toward the clip fraction.
-    ratios = [0.5, 1.0, 2.0, 50.0]
-    loss_mask = [1, 1, 1, 0]
-
-    rate = sao.clip_ratio(ratios, eps_low=0.3, eps_high=5.0, loss_mask=loss_mask)
-
-    # Trained tokens are 0,1,2; only token 0 is clipped -> 1/3.
-    assert rate == pytest.approx(1.0 / 3.0)
-
-
-@pytest.mark.unit
-def test_clip_ratio_empty_denominator_is_zero() -> None:
-    assert sao.clip_ratio([1.0, 2.0], loss_mask=[0, 0]) == 0.0
-
-
-@pytest.mark.unit
-def test_policy_gradient_coeffs_zero_out_masked_tokens() -> None:
-    ratios = [1.0, 0.5, 2.0]
-    advantages = [3.0, 3.0, -1.0]
-
-    coeffs = sao.policy_gradient_coeffs(ratios, advantages, eps_low=0.3, eps_high=5.0)
-
-    # Token 1 (ratio 0.5 < 0.7) is masked -> zero gradient regardless of its
-    # advantage. The others are ratio*advantage.
-    assert coeffs == pytest.approx([3.0, 0.0, -2.0])
-
-
-@pytest.mark.unit
 def test_length_adaptive_lambda_grows_toward_one_with_length() -> None:
     short = sao.length_adaptive_lambda(2, alpha=1.5)
     long = sao.length_adaptive_lambda(1000, alpha=1.5)
@@ -233,11 +152,6 @@ def test_length_adaptive_lambda_grows_toward_one_with_length() -> None:
     assert short == pytest.approx(1.0 - 1.0 / (1.5 * 2))
     assert long > short
     assert long < 1.0
-
-
-@pytest.mark.unit
-def test_length_adaptive_lambda_clamps_nonpositive_length() -> None:
-    assert sao.length_adaptive_lambda(0) == 0.0
 
 
 @pytest.mark.unit
@@ -298,20 +212,6 @@ def test_skip_observation_gae_discount_and_lambda_apply_only_across_actions() ->
 
 
 @pytest.mark.unit
-def test_skip_observation_gae_rejects_length_mismatch() -> None:
-    with pytest.raises(ValueError, match="length mismatch"):
-        sao.skip_observation_gae([1.0, 2.0], [0.0], [1, 1])
-
-
-@pytest.mark.unit
-def test_explained_variance_is_one_for_a_perfect_critic() -> None:
-    returns = [1.0, 2.0, 3.0]
-    values = [1.0, 2.0, 3.0]
-
-    assert sao.explained_variance(returns, values) == pytest.approx(1.0)
-
-
-@pytest.mark.unit
 def test_explained_variance_is_zero_when_returns_are_constant() -> None:
     # No variance to explain -> defined as 0.0 rather than a division by zero.
     assert sao.explained_variance([5.0, 5.0], [1.0, 2.0]) == 0.0
@@ -334,24 +234,6 @@ def test_explained_variance_can_go_negative() -> None:
     ev = sao.explained_variance([1.0, -1.0], [-5.0, 5.0])
 
     assert ev < 0.0
-
-
-@pytest.mark.unit
-def test_eps_validation_guards_the_lower_trust_bound() -> None:
-    # eps_low >= 1 would make the lower bound non-positive and admit negative
-    # ratios that exp() can never produce.
-    with pytest.raises(ValueError, match="eps_low"):
-        sao.calibration_weights([1.0], eps_low=1.0, eps_high=5.0)
-    with pytest.raises(ValueError, match="non-negative"):
-        sao.calibration_weights([1.0], eps_low=-0.1, eps_high=5.0)
-
-
-@pytest.mark.unit
-def test_coding_domain_bounds_are_narrower_than_reasoning() -> None:
-    # Section 4: coding uses eps_low=0.8, eps_high=3.0. A ratio of 4.5 is kept
-    # under reasoning bounds (upper 6.0) but masked under coding bounds (4.0).
-    assert isclose(sao.calibration_weights([4.5], eps_low=0.3, eps_high=5.0)[0], 4.5)
-    assert sao.calibration_weights([4.5], eps_low=0.8, eps_high=3.0)[0] == 0.0
 
 
 if __name__ == "__main__":

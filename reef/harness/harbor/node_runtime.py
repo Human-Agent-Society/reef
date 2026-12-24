@@ -30,7 +30,7 @@ from pathlib import Path
 from reef.protocol.base import ReefError
 
 #: The Node release that every build below is of.
-NODE_VERSION = "v22.23.4"
+NODE_VERSION = "v24.24.0"
 #: The oldest glibc that the official Node builds of ``NODE_VERSION`` run on.
 OFFICIAL_GLIBC = (2, 28)
 #: The oldest glibc that the build for old x64 systems runs on.
@@ -70,24 +70,24 @@ class NodeBuild:
 NODE_BUILDS = {
     "darwin-arm64": NodeBuild(
         f"https://nodejs.org/dist/{NODE_VERSION}/node-{NODE_VERSION}-darwin-arm64.tar.xz",
-        "037650d0839f457747396f052073fb48333d31bf5abd3c98b74da20d89ebb1ad",
+        "b44dda7ea8b483f634fc68905757ce3f75f20a52467d748a12dfc364eb605960",
     ),
     "darwin-x64": NodeBuild(
         f"https://nodejs.org/dist/{NODE_VERSION}/node-{NODE_VERSION}-darwin-x64.tar.xz",
-        "f42abca7aaac61efc57d49fb42ea84fc53bbeba9a749cb03a291ce6e4e7a69c1",
+        "9f749d88dc6e897408052afabe47634f9543b3f79a1e019324cbc8adba4c4862",
     ),
     "x64": NodeBuild(
         f"https://nodejs.org/dist/{NODE_VERSION}/node-{NODE_VERSION}-linux-x64.tar.xz",
-        "1805bcd35e6815559bd2eb97db438d3fdb0eb3a5e6a977b7c1badca76337e9ce",
+        "e18f625c59096773a08eabc889e41a9b44a265478ca3ad36441b66f8216dde17",
     ),
     "arm64": NodeBuild(
         f"https://nodejs.org/dist/{NODE_VERSION}/node-{NODE_VERSION}-linux-arm64.tar.xz",
-        "6287aa46b6c375d816e63ae66d024fbbfd70404825aabdfdf898a970871d2f4b",
+        "1d72b6c0f94bed300f455af7a57c373b1b899cf6768c51176b336a200db5de31",
     ),
     "x64-glibc-217": NodeBuild(
         f"https://unofficial-builds.nodejs.org/download/release/{NODE_VERSION}/"
         f"node-{NODE_VERSION}-linux-x64-glibc-217.tar.xz",
-        "021b9ef3861926d32d0323c24a554c29f26d95895bfc56f5fdc3c2be7d062aa5",
+        "49e08a93c946511a92b25ee77e35b7856089c5c8c654c01f69a59b8b273e4855",
     ),
 }
 #: The names of ``uname -m`` by the architecture of a build.
