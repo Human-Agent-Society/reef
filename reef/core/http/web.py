@@ -23,10 +23,10 @@ def add_public_route(
 ) -> web.AbstractRoute:
     """Bind one declared operation and return its route. A GET also answers HEAD unless the service disables it. A
     route that a download signature opens (``signed_download`` in its credentials) is added as a signed download
-    (``add_signed_download``), which answers HEAD too."""
+    (``add_signed_download``), which follows ``head`` the same way."""
     route = ROUTES[operation]
     if "signed_download" in route.credentials:
-        return add_signed_download(app, route.path, handler)
+        return add_signed_download(app, route.path, handler, head=head)
     if route.method == "GET" and head:
         return app.router.add_get(route.path, handler)
     return app.router.add_route(route.method, route.path, handler)

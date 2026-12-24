@@ -21,6 +21,7 @@ from reef.control.operations.harness_imports import QueuedImports
 from reef.core.http.auth import EVALUATION_ROUTES, PAGE_ROUTES, ROUND_MODEL_ROUTES, ROUND_ROUTES, SIGNED_DOWNLOADS
 from reef.core.http.public import ROUTES
 from reef.core.http.routes import PARAMETER, PublicRoute, RouteTarget
+from reef.core.http.web import add_public_route
 from reef.core.http.wire import scenario_header
 from reef.data.app import create_data_app
 from reef.inference.api.service import INFERENCE_PATHS
@@ -132,6 +133,19 @@ def test_a_route_that_a_download_signature_opens_is_added_as_a_signed_download(d
             "/reef/scenarios/{scenario}/artifacts/{artifact_id}/files",
         }
     )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("head", [True, False])
+def test_a_signed_download_answers_head_only_when_the_service_allows_it(head: bool) -> None:
+    async def handler(request: web.Request) -> web.Response:
+        return web.Response()
+
+    app = web.Application()
+    add_public_route(app, "data.get_archive", handler, head=head)
+    methods = {route.method for route in app.router.routes()}
+    assert methods == ({"GET", "HEAD"} if head else {"GET"})
+    assert app[SIGNED_DOWNLOADS] == {"/reef/namespaces/{owner}/data/{item_id}/archive"}
 
 
 @pytest.mark.unit

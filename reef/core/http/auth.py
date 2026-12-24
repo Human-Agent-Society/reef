@@ -106,10 +106,10 @@ SIGNED_DOWNLOADS = web.AppKey("signed_downloads", set[str])
 QUEUE_ROUTES = web.AppKey("queue_routes", set[web.AbstractRoute])
 
 
-def add_signed_download(app: web.Application, path: str, handler: Handler) -> web.AbstractRoute:
+def add_signed_download(app: web.Application, path: str, handler: Handler, *, head: bool = True) -> web.AbstractRoute:
     """Add the GET route ``path`` to ``app`` as a download that a signed URL opens (``signed_download_url``), as
-    well as a request with a token, and return its route."""
-    route = app.router.add_get(path, handler)
+    well as a request with a token, and return its route. The route also answers HEAD unless ``head`` is False."""
+    route = app.router.add_get(path, handler, allow_head=head)
     if SIGNED_DOWNLOADS not in app:
         app[SIGNED_DOWNLOADS] = set()
     app[SIGNED_DOWNLOADS].add(route.resource.canonical if route.resource is not None else path)
