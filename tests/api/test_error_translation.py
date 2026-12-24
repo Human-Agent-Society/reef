@@ -13,6 +13,7 @@ bodies that model clients read.
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 import logging
 import re
@@ -619,7 +620,7 @@ def test_control_route_domain_errors_return_json_envelopes(tmp_path) -> None:
 
 @pytest.mark.unit
 def test_inference_domain_errors_match_non_model_and_model_contracts(
-    tmp_path, monkeypatch: pytest.MonkeyPatch
+    tmp_path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """Non-model inference routes return JSON envelopes; model routes keep plain-text bodies."""
     coordination = memory_coordination()
@@ -660,7 +661,7 @@ def test_inference_domain_errors_match_non_model_and_model_contracts(
                 retryable=False,
             )
 
-            sequences = iter([1, 2])
+            sequences = itertools.count(1)
             monkeypatch.setattr(coordination.served_models, "changed_sequence", lambda: next(sequences))
             await assert_envelope(
                 await client.get("/reef/scenarios/math/inference/target?model=active", headers=credential),
@@ -685,6 +686,21 @@ def test_inference_domain_errors_match_non_model_and_model_contracts(
             assert bad_json.content_type == "text/plain"
             assert await bad_json.text() == "request body must be valid JSON"
             assert "X-Request-ID" not in bad_json.headers
+
+            # The answer repeats the client's scenario name; the log does not.
+            caplog.clear()
+            with caplog.at_level(logging.WARNING, logger="reef.core.http.errors"):
+                unserved = await client.post(
+                    "/v1/chat/completions",
+                    headers={**credential, "x-reef-scenario": "client-text"},
+                    json={"messages": []},
+                )
+            messages = [record.getMessage() for record in caplog.records if record.name == "reef.core.http.errors"]
+            assert (unserved.status, messages) == (
+                404,
+                ["POST '/v1/chat/completions' failed with MissingResourceError (HTTP 404)"],
+            )
+            assert "client-text" in await unserved.text()
 
     try:
         asyncio.run(run())
