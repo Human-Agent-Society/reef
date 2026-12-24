@@ -309,11 +309,17 @@ class SavedWeightServingRuntime(InferenceRuntime):
         """
         return False
 
+    @property
+    def replaces_unbound_engines(self) -> bool:
+        """Whether the watcher replaces failed engines while the runtime ``awaits_first_activation``. True, the
+        default."""
+        return True
+
     def watch_engines(self) -> None:
         """Recover failed engines or retry an unfinished restoration, until the runtime shuts down.
 
         A runtime that awaits its first activation has nothing to restore. The watcher then only replaces failed
-        engines, and the replacements stay paused for that activation.
+        engines (``replaces_unbound_engines``), and the replacements stay paused for that activation.
         """
         while not self.stopping.wait(self.health_interval_s):
             try:
@@ -329,7 +335,7 @@ class SavedWeightServingRuntime(InferenceRuntime):
                     if not self.awaits_first_activation:
                         if not healthy or self.recovery_pending:
                             self.recover_engines()
-                    elif not healthy:
+                    elif not healthy and self.replaces_unbound_engines:
                         # Nothing loads into the replacements, so they stay paused and no route serves.
                         self.recovery_pending = True
                         self.backend.pause()
@@ -697,6 +703,13 @@ class FullWeightServingRuntime(SavedWeightServingRuntime):
         """True until the first verified activation, and again after ``release_checkpoint``: no artifact is known,
         so recovery has nothing to restore."""
         return self.served_files is None
+
+    @property
+    def replaces_unbound_engines(self) -> bool:
+        """False after ``release_checkpoint``. An engine start can take an hour, and a shutdown waits for the
+        watcher, so the start would keep the GPUs from the group that needs them. The next activation fails in the
+        lost engines instead, and its caller starts new ones."""
+        return self.release_count == 0
 
     def served_model_name(self, scenario: str) -> str:
         """The route name of the current load (``full_weight_name``), which the receiver admits only while the

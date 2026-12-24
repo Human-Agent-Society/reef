@@ -873,9 +873,15 @@ def test_a_release_that_reaches_no_engines_raises_and_blocks_no_other_group(tmp_
         serving.release_unreferenced_artifacts(())
     # The next round of the worker goes on, and the other GPUs serve.
     serving.release_unreferenced_artifacts(())
-    serving.stop_serving(route)
     serving.activate_checkpoint(b, scenario="code")
     assert list(serving.retiring) == [full(1)] and list(serving.groups) == [full(2)]
+    # A stop of the route that may still answer gives no success before the group stopped.
+    with pytest.raises(ReefError, match="may still answer"):
+        serving.stop_serving(route)
+    launcher.fail_stops = False
+    serving.stop_serving(route)
+    assert not serving.retiring and not serving.unconfirmed and launcher.stopped == [full(1)]
+    serving.stop_serving(route)
 
 
 class FailedStartLauncher(GroupLauncher):
@@ -1191,7 +1197,9 @@ class CountedService(WatchedService):
             assert self.checked.wait_for(lambda: self.checks >= target, timeout=5)
 
 
-@pytest.mark.parametrize("state", ["new_engines", "failed_first_activation", "released_checkpoint", "lost_engine"])
+@pytest.mark.parametrize(
+    "state", ["new_engines", "failed_first_activation", "released_checkpoint", "lost_engine", "lost_after_release"]
+)
 def test_the_health_watcher_restores_nothing_before_the_first_verified_full_weight_activation(tmp_path, caplog, state):
     engines = PartialFullWeightEngines()
     service = CountedService(engines, lost=1)
@@ -1204,23 +1212,26 @@ def test_the_health_watcher_restores_nothing_before_the_first_verified_full_weig
             with pytest.raises(RuntimeError, match="one replica changed"):
                 serving.activate_checkpoint(candidate)
             engines.fail_load = False
-        elif state == "released_checkpoint":
+        elif state in ("released_checkpoint", "lost_after_release"):
             # A released checkpoint is no recovery target: the runtime is as before its first activation.
             serving.activate_checkpoint(published_snapshot(saved_full_weights(tmp_path / "released"), "released"))
             serving.release_checkpoint()
         calls = len(engines.events)
-        if state == "lost_engine":
+        if state in ("lost_engine", "lost_after_release"):
             service.restart()
         service.wait_for_a_whole_check()
-        # No verified artifact exists. Healthy engines get no call; a lost engine is replaced, and nothing loads.
+        # No verified artifact exists. Healthy engines get no call; a lost engine is replaced, and nothing loads. After
+        # a release nothing starts engines, so a shutdown that needs the GPUs does not wait for a start.
         assert engines.events[calls:] == (["pause", ("recover", 1)] if state == "lost_engine" else [])
         # The log reports the failed health check only, and no failed recovery.
         logged = [record.levelno for record in caplog.records if record.name == "reef.inference.serving"]
-        assert logged == ([logging.WARNING] if state == "lost_engine" else [])
+        assert logged == ([logging.WARNING] if state in ("lost_engine", "lost_after_release") else [])
         # Admission stays closed until a later explicit activation, which serves as usual.
         assert serving.recovery_pending and serving.served_artifact("candidate", "math") is None
         with pytest.raises(RuntimeError, match="generation is paused"):
             engines.generate()
+        if state == "lost_after_release":
+            return
         serving.activate_checkpoint(candidate)
         assert engines.generate() == (candidate.local_path, candidate.local_path)
         assert serving.served_artifact("candidate", "math") is not None

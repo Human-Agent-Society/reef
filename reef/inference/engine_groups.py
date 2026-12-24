@@ -339,7 +339,8 @@ class EngineGroupsRuntime(LaunchedGroupsRuntime[FullWeightServingRuntime]):
     released group to its runtime, the earliest release first: its engines run paused and serve no checkpoint.
     ``retiring`` maps the name of each group whose stop failed to its runtime: its engines may still hold their GPUs,
     and it serves no checkpoint again. A name is in at most one of these three, and together they are at most
-    ``launcher.capacity``. ``active`` maps each scenario that has an active checkpoint to the name of its group,
+    ``launcher.capacity``. ``unconfirmed`` maps the name of each group of ``retiring`` whose engines did not pause
+    either to the route of its last checkpoint, which may still answer. ``active`` maps each scenario that has an active checkpoint to the name of its group,
     which ``bindings`` holds with that scenario.
 
     Each served checkpoint has its own group of its scenario's model, on GPUs that no other group holds. A scenario's
@@ -368,6 +369,7 @@ class EngineGroupsRuntime(LaunchedGroupsRuntime[FullWeightServingRuntime]):
         self.groups: dict[str, FullWeightServingRuntime] = {}
         self.idle: dict[str, FullWeightServingRuntime] = {}
         self.retiring: dict[str, FullWeightServingRuntime] = {}
+        self.unconfirmed: dict[str, ServedArtifact] = {}
         self.bindings: dict[str, GroupBinding] = {}
         self.active: dict[str, str] = {}
 
@@ -407,6 +409,8 @@ class EngineGroupsRuntime(LaunchedGroupsRuntime[FullWeightServingRuntime]):
         except Exception:
             logger.exception("the engine group %s did not stop; its GPUs stay reserved until a stop succeeds", name)
             self.retiring[name] = group
+        else:
+            self.unconfirmed.pop(name, None)
 
     @property
     def served_artifact_capacity(self) -> int:
@@ -516,7 +520,7 @@ class EngineGroupsRuntime(LaunchedGroupsRuntime[FullWeightServingRuntime]):
 
         A group whose engines do not pause stops instead (``retire``). ``ReefError`` when they did not stop either:
         the group's route may still answer, so the caller must not count it as stopped. The group is then in
-        ``retiring``, and no later release tries it again. ``InferenceOwnerLostError`` when another owner
+        ``retiring`` and its route in ``unconfirmed``. ``InferenceOwnerLostError`` when another owner
         took the engines: the group then goes to ``retiring``, and this process must serve no more.
         """
         group = self.groups.pop(name)
@@ -532,6 +536,8 @@ class EngineGroupsRuntime(LaunchedGroupsRuntime[FullWeightServingRuntime]):
             logger.exception("the engine group %s did not pause after its release, so it stops", name)
             self.retire(name, group)
             if name in self.retiring:
+                if binding is not None:
+                    self.unconfirmed[name] = binding.route
                 raise ReefError(
                     f"the engine group {name} neither paused nor stopped, so its route may still answer"
                 ) from error
@@ -540,6 +546,9 @@ class EngineGroupsRuntime(LaunchedGroupsRuntime[FullWeightServingRuntime]):
 
     def stop_serving(self, served: ServedArtifact) -> None:
         """Release the group of ``served`` when ``served`` is the route of a group's last verified load (``release``).
+
+        For a route of ``unconfirmed``, stop its group again; ``ReefError`` when that fails too, so a caller that
+        retries gets no success while the route may still answer.
 
         Any other value changes nothing: the route of an earlier load, or of a checkpoint without a group. The
         caller knows that no published route uses ``served`` (``InferenceRuntime.stop_serving``), so the group of an
@@ -550,11 +559,19 @@ class EngineGroupsRuntime(LaunchedGroupsRuntime[FullWeightServingRuntime]):
                 if binding.route == served:
                     self.release(name)
                     return
+            for name, route in tuple(self.unconfirmed.items()):
+                if route == served:
+                    self.retire(name, self.retiring.pop(name))
+                    if name in self.retiring:
+                        raise ReefError(f"the engine group {name} did not stop, so its route may still answer")
+                    return
 
     def release_unreferenced_artifacts(self, retained: Collection[ServedArtifact]) -> None:
         """Release each group whose route has a URL and model name that no route of ``retained`` has (``release``).
 
-        A group that a route of ``retained`` uses stays, also one that waits for its scheduled stop.
+        A group that a route of ``retained`` uses stays, also one that waits for its scheduled stop. A group of
+        ``retiring`` is not tried again here, because a component that does not answer would delay the caller's other
+        work each time.
         """
         used = {(route.url, route.model_name) for route in retained}
         with self.lock:

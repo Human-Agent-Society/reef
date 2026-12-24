@@ -396,7 +396,10 @@ class RemoteEngineGroupLauncher(EngineGroupLauncher):
 
     def stop_all(self) -> None:
         """Stop the engines of every group on the components. ``RuntimeError`` before ``set_owner_sequence``: only
-        a serving owner changes the engines."""
+        a serving owner changes the engines.
+
+        A new owner must stop every group of an earlier one, because it takes over none and needs their GPUs. So one
+        component that does not stop its engines in ``STOP_TIMEOUT_S`` fails the call."""
         if self.owner_sequence is None:
             raise RuntimeError("the engine groups need a serving-owner sequence before they stop or start engines")
         for component in self.remote.components:
@@ -405,7 +408,7 @@ class RemoteEngineGroupLauncher(EngineGroupLauncher):
             for group in listing["groups"]:
                 if group["engines"]:
                     with closing(self.control(engine_group_url(component.url, group["name"]))) as group_control:
-                        group_control.call(*remote.STOP)
+                        group_control.call(*remote.STOP, timeout_s=STOP_TIMEOUT_S)
         self.placements.clear()
         self.unstarted.clear()
 
