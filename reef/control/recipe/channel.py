@@ -9,7 +9,7 @@ import base64
 import contextlib
 import io
 import json
-import select
+import selectors
 import socket
 import struct
 import subprocess
@@ -23,8 +23,8 @@ from pathlib import Path
 from typing import IO, Any
 
 from reef.control.recipe.interface.algorithm import ControlQueries, RecipeAlgorithm, RecipeFacts, RecipeProgress
-from reef.control.recipe.interface.decisions import RecipeDecision, decision_from_json
-from reef.control.recipe.interface.events import RecipeEvent, RecordArrived
+from reef.control.recipe.interface.decisions import RecipeAnswer, decision_from_json
+from reef.control.recipe.interface.events import RecordArrived, ScenarioEvent
 from reef.control.recipe.sources import unpack_source
 from reef.control.recipe.stages import PipelineSettings, stage_class_name
 from reef.core.errors import InternalError
@@ -38,12 +38,16 @@ from reef.storage.data.tasks import TaskStoreError
 from reef.storage.scenario.data_service import DataServiceCredentials, DataServiceReads
 from reef.train.jobs.base import Jobs
 
-#: A stream of frames: a pipe, or a raw socket file whose waits ``select`` sees.
+#: A stream of frames: a pipe, or a raw socket file whose waits a selector sees.
 FrameStream = IO[bytes] | io.RawIOBase
 
 
 #: The seconds that control waits for one frame of the recipe before it stops the recipe.
 FRAME_TIMEOUT_SECONDS = 60.0
+
+
+#: The longest wait of one poll. ``poll`` counts milliseconds in a C int, so it refuses a wait above 24 days.
+MAX_POLL_SECONDS = 24 * 3600.0
 
 
 #: The seconds between two attempts to connect to a recipe that listens on a port, while it starts.
@@ -73,9 +77,13 @@ def read_frame(stream: FrameStream, timeout_seconds: float | None = None) -> dic
     """The next frame of ``stream``. ``RecipeHostError`` when the stream ends, when no frame starts within
     ``timeout_seconds`` (None waits), or when the frame is not one JSON object."""
     if timeout_seconds is not None:
-        ready, _, _ = select.select([stream], [], [], timeout_seconds)
-        if not ready:
-            raise RecipeHostError(f"the recipe sent no frame in {timeout_seconds:g} s")
+        # Not select.select: it refuses a file descriptor above 1023, and control can have more files open.
+        with selectors.PollSelector() as selector:
+            selector.register(stream, selectors.EVENT_READ)
+            deadline = time.monotonic() + timeout_seconds
+            while not selector.select(min(deadline - time.monotonic(), MAX_POLL_SECONDS)):
+                if time.monotonic() >= deadline:
+                    raise RecipeHostError(f"the recipe sent no frame in {timeout_seconds:g} s")
     (length,) = struct.unpack(">I", read_exactly(stream, 4))
     if length > MAX_FRAME_BYTES:
         raise RecipeHostError(f"a frame of {length} bytes is longer than {MAX_FRAME_BYTES}")
@@ -254,7 +262,7 @@ class SocketConnection(RecipeConnection):
 
     def __init__(self, connection: socket.socket) -> None:
         self.socket = connection
-        # Unbuffered: a frame wait (``select``) sees every byte that the recipe wrote.
+        # Unbuffered: a frame wait (``read_frame``) sees every byte that the recipe wrote.
         self.reader = connection.makefile("rb", buffering=0)
         self.writer = connection.makefile("wb", buffering=0)
         self.closed = False
@@ -414,7 +422,7 @@ class RecipeChannel(RecipeAlgorithm):
         """End the recipe's side at once, without a ``close`` request (``RecipeConnection.close``)."""
         self.connection.close()
 
-    def handle(self, event: RecipeEvent, control: ControlQueries) -> tuple[RecipeDecision, ...]:
+    def handle(self, event: ScenarioEvent, control: ControlQueries) -> tuple[RecipeAnswer, ...]:
         request: dict[str, Any] = {"request": "handle", "event": event.to_json()}
         if isinstance(event, RecordArrived) and self.records is not None and self.records.gives(event.record):
             # The trainer gives the record from its stores (``Trainer``, ``RecordReader.giving``), so a stage of the

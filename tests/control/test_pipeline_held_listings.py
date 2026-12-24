@@ -326,17 +326,30 @@ def test_build_job_data_uses_planned_sample_snapshot_and_clears_cache(tmp_path) 
 
 
 @pytest.mark.unit
-def test_build_job_data_rejects_freshly_read_non_train_sample_without_reserving(tmp_path) -> None:
+@pytest.mark.parametrize(
+    ("split", "error"),
+    [
+        pytest.param("eval", "no longer trainable", id="moved to eval before the plan read it"),
+        pytest.param(None, "missing samples", id="deleted after the plan read it"),
+    ],
+)
+def test_a_planned_sample_that_changed_reserves_nothing(tmp_path, split: str | None, error: str) -> None:
     original = TaskSample(tmp_path / "first")
-    train_listing = ListedSample(1, "t1", "task", "d1", "train", {}, None, None, None, False)
-    eval_listing = ListedSample(1, "t1", "task", "d1", "eval", {}, None, None, None, False)
-    store = RecordingStore([train_listing], {"t1": FakeStored(1, "t1", "train", original, component=None, group=None)})
 
-    def plan_without_reading(event: Any, queries: PipelineQueries) -> tuple[StartJob]:
-        # Simulate a Data update moving t1 to eval-only after readiness passed and before the fresh build read.
+    def listing(split: str) -> ListedSample:
+        return ListedSample(1, "t1", "task", "d1", split, {}, None, None, None, False)
+
+    def stored(split: str) -> FakeStored:
+        return FakeStored(1, "t1", split, original, component=None, group=None)
+
+    store = RecordingStore([listing("train")], {"t1": stored("train")})
+
+    def plan_then_change(event: Any, queries: PipelineQueries) -> tuple[StartJob]:
+        if split is None:
+            assert queries.samples(("t1",)) == (original,)
         store.replace_contents({})
-        store.replace_listings([eval_listing])
-        store.replace_contents({"t1": FakeStored(1, "t1", "eval", original, component=None, group=None)})
+        store.replace_listings([] if split is None else [listing(split)])
+        store.replace_contents({} if split is None else {"t1": stored(split)})
         return (StartJob(JobPlan((JobPlanEntry("t1"),))),)
 
     pipeline = make_pipeline(store, auto_ids=["t1"])
@@ -344,38 +357,10 @@ def test_build_job_data_rejects_freshly_read_non_train_sample_without_reserving(
         trains_upload=lambda sample_id, sample: True,
         automatic_job_samples=lambda queries: ["t1"],
         status=dict,
-        handle=plan_without_reading,
+        handle=plan_then_change,
     )
 
-    with pytest.raises(RuntimeError, match="no longer trainable"):
-        pipeline.build_job_data(1)
-    assert pipeline.untrained.held == {}
-    assert pipeline.job_data.pending is None
-    assert pipeline.job_data.planned_samples is None
-
-
-@pytest.mark.unit
-def test_build_job_data_rejects_deleted_cached_sample_without_reserving(tmp_path) -> None:
-    original = TaskSample(tmp_path / "first")
-    listing = ListedSample(1, "t1", "task", "d1", "train", {}, None, None, None, False)
-    store = RecordingStore([listing], {"t1": FakeStored(1, "t1", "train", original, component=None, group=None)})
-
-    def plan_then_delete(event: Any, queries: PipelineQueries) -> tuple[StartJob]:
-        assert queries.samples(("t1",)) == (original,)
-        # Simulate deletion after the recipe cached the planned content snapshot.
-        store.replace_contents({})
-        store.replace_listings([])
-        return (StartJob(JobPlan((JobPlanEntry("t1"),))),)
-
-    pipeline = make_pipeline(store, auto_ids=["t1"])
-    pipeline.recipe = SimpleNamespace(
-        trains_upload=lambda sample_id, sample: True,
-        automatic_job_samples=lambda queries: ["t1"],
-        status=dict,
-        handle=plan_then_delete,
-    )
-
-    with pytest.raises(RuntimeError, match="missing samples"):
+    with pytest.raises(RuntimeError, match=error):
         pipeline.build_job_data(1)
     assert pipeline.untrained.held == {}
     assert pipeline.job_data.pending is None

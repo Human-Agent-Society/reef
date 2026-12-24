@@ -8,8 +8,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from reef.control.recipe.interface.decisions import RecipeDecision
-from reef.control.recipe.interface.events import RecipeEvent
+from reef.control.recipe.interface.decisions import RecipeAnswer
+from reef.control.recipe.interface.events import ScenarioEvent
 from reef.protocol.base import JsonValue
 from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.samples import SAMPLE_KINDS, Sample, SampleKind, TrajectorySample
@@ -274,7 +274,7 @@ class RecipeAlgorithm(ABC):
     Operations: ``progress()`` gives the recipe's ``RecipeProgress``, and ``status()`` its status for a client.
     ``automatic_job_samples(control)`` and ``trains_upload(sample_id, sample)`` answer the polls of control without a
     change of state. ``handle(event, control)`` returns the recipe's decisions for ``event``, a tuple of
-    ``RecipeDecision`` in the order control carries them out. It reads the scenario only through ``control``, and it
+    ``RecipeAnswer`` in the order control carries them out. It reads the scenario only through ``control``, and it
     acts only through its decisions: it calls no service and opens no store. Control gives the events of one scenario
     one at a time, in order, to the same object.
 
@@ -284,7 +284,7 @@ class RecipeAlgorithm(ABC):
     facts: RecipeFacts
 
     @abstractmethod
-    def handle(self, event: RecipeEvent, control: ControlQueries) -> tuple[RecipeDecision, ...]:
+    def handle(self, event: ScenarioEvent, control: ControlQueries) -> tuple[RecipeAnswer, ...]:
         """The decisions for ``event``."""
 
     @abstractmethod

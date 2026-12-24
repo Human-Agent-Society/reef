@@ -16,6 +16,7 @@ from typing import Any
 from reef.control.scenario.scenario import Scenario
 from reef.control.trainers.recipe_calls import RecipeCall
 from reef.control.trainers.trainer import Trainer
+from reef.core.components import WEIGHTS_COMPONENT
 from reef.core.training_request import TrainingRequest
 from reef.core.work.data import MAX_QUERY_LIMIT
 from reef.core.work.queue import WorkItem
@@ -59,9 +60,11 @@ def file_request(
     Control resolves trajectory sets or benchmarks at admission. A resend of a queued
     request keeps the samples that the first send queued, since the sets can hold other items by then.
 
-    A retry of a request that the scenario queued before returns its item. Otherwise the text and ``requires``
-    must pass the screens (``training_request_refusal``), a trainer that trains must take the request's samples
-    (``Trainer.check_request``), and ``train_from`` must name an artifact of the scenario. The training mode does
+    A retry of a request that the scenario queued before returns its item. Otherwise the request goes to the trainer
+    of one component when it names one, or when the scenario trains several components on requests
+    (``routed_component``); the queued request names that component. The text and ``requires``
+    must pass the screens (``training_request_refusal``), that trainer, or else one that trains, must take the
+    request's samples (``Trainer.check_request``), and ``train_from`` must name an artifact of the scenario. The training mode does
     not matter: a request trains in ``auto`` too. Raise ``ValueError`` for a refused request, ``ReefError`` for a new
     request whose job another scenario's training would refuse (``JobLoop.check_training``), and
     ``RecordConflictError`` for an ID that the scenario queued with another payload.
@@ -71,12 +74,18 @@ def file_request(
     try:
         queued = current.training_requests.get(request_id)
         retry = queued is not None
-        trainers = [
-            component_trainer.trainer for component_trainer in current.trainers if component_trainer.trainer.trains
-        ]
+        training = {
+            component_trainer.component: component_trainer.trainer
+            for component_trainer in current.trainers
+            if component_trainer.trainer.trains
+        }
+        trainers = list(training.values())
         if not retry and not trainers:
             raise ValueError("explicit training requests require a training backend")
         request, sets = TrainingRequest.from_command(payload, request_id=request_id)
+        if len(current.request_objectives) > 1 and not retry and "harness" in request.parameters:
+            # It names an evaluation and classes to import. A client that trains the weights must not choose those too.
+            raise ValueError("a training request takes no parameters.harness: parameters.objective names the method")
         if request.isolated and not retry:
             # A harness continues its previous job's method state even when given a different starting tree.
             if len(trainers) != 1 or current.training_component is None:
@@ -88,8 +97,15 @@ def file_request(
             if not current.store.durable:
                 raise ValueError("isolated training requires a durable commit history")
         if queued is not None:
-            request = replay_selection(request, sets, request_of(queued))
+            unnamed = current.unnamed_request_component()
+            if unnamed is None and len(training) == 1:
+                (unnamed,) = training
+            request = replay_selection(request, sets, request_of(queued), unnamed)
         else:
+            start = None if request.train_from is None else request_start(current, request.train_from)
+            component = routed_component(current, request, None if start is None else str(start["component"]))
+            if component is not None:
+                request, trainers = replace(request, component=component), [training[component]]
             request = resolve_selection(request, sets, samples)
             refusal = training_request_refusal(request.text, request.requires)
             if refusal is not None:
@@ -98,22 +114,11 @@ def file_request(
             for request_trainer in trainers:
                 # Its job would meet another scenario's training (``TrainingSlot``): fail before it queues.
                 request_trainer.job_loop_required().check_training()
-            if request.train_from is not None:
-                start = next(
-                    (
-                        row
-                        for row in current.artifact_catalog.artifact_rows()
-                        if row["artifact_id"] == request.train_from
-                    ),
-                    None,
-                )
-                if start is None:
-                    raise ValueError(f"train_from names no artifact of the scenario: {request.train_from!r}")
-                if start.get("isolated") and not request.isolated:
-                    # A live child would bypass the candidate's activation guard on its first checkpoint.
-                    selected = current.artifact_status()[start["component"]]
-                    if request.train_from not in (selected["training_start"], selected["active"]):
-                        raise ValueError("select this isolated candidate for activation or training before live use")
+            if start is not None and start.get("isolated") and not request.isolated:
+                # A live child would bypass the candidate's activation guard on its first checkpoint.
+                selected = current.artifact_status()[start["component"]]
+                if request.train_from not in (selected["training_start"], selected["active"]):
+                    raise ValueError("select this isolated candidate for activation or training before live use")
         return current.training_requests.file(request)
     except RecordConflictError:
         current.operations.increment("ingest/rejected_conflict_total")
@@ -121,6 +126,68 @@ def file_request(
     except ValueError:
         current.operations.increment("ingest/rejected_request_total")
         raise
+
+
+def request_start(current: Scenario, artifact_id: str) -> Mapping[str, Any]:
+    """The catalog row of the artifact ``artifact_id`` that a request names in ``train_from``; ``ValueError`` when the
+    scenario has no such artifact."""
+    for row in current.artifact_catalog.artifact_rows():
+        if row["artifact_id"] == artifact_id:
+            return row
+    raise ValueError(f"train_from names no artifact of the scenario: {artifact_id!r}")
+
+
+def routed_component(current: Scenario, request: TrainingRequest, start_component: str | None) -> str | None:
+    """The component of ``current`` that the new ``request`` trains, or None for a request that names none where the
+    scenario's trainers take each request: in a scenario of one component, and under a composite recipe.
+
+    ``start_component`` is the component of the artifact that the request's ``train_from`` names, or None without
+    one. The component is the first of these:
+
+    1. The one that the request names. A round's train action names its recipe's target.
+    2. That of the one trainer of a scenario of several components. The request keeps it, so the trainer of another
+       component does not take it later.
+    3. That of ``start_component``: a job starts from an artifact of its own component.
+    4. ``weights`` without ``parameters.objective``: a harness job must name its method.
+    5. The one whose backend has the objective's name (``ScenarioBinding.request_objectives``), else the one whose
+       backend states no names.
+
+    Raise ``ValueError`` for a component that the scenario does not train, for a ``train_from`` of another component,
+    and for an objective that does not tell the component: a ``package.module:Name`` reference, or a name that both
+    backends have or that none has.
+    """
+    trained = [
+        component_trainer.component for component_trainer in current.trainers if component_trainer.trainer.trains
+    ]
+    named = request.component
+    if named is not None:
+        if named not in trained:
+            raise ValueError(f"scenario {current.name!r} trains no component {named!r}: it trains {trained}")
+        if start_component not in (None, named):
+            raise ValueError(f"train_from names an artifact of {start_component!r}, and the request trains {named!r}")
+        return named
+    objectives = current.request_objectives
+    if len(objectives) < 2:
+        served = current.commit_artifacts.stores is not None and len(current.trainers) == 1
+        return trained[0] if served and trained and trained[0] in current.components.names else None
+    if start_component in objectives:
+        return start_component
+    objective = request.parameters.get("objective")
+    if objective is None:
+        return WEIGHTS_COMPONENT
+    choices = sorted(objectives)
+    if not isinstance(objective, str) or ":" in objective:
+        raise ValueError(
+            f"the objective {objective!r} does not say which component the request trains: give component, one of "
+            f"{choices}"
+        )
+    having = [component for component, names in objectives.items() if names is not None and objective in names]
+    fitting = having or [component for component, names in objectives.items() if names is None]
+    if not fitting:
+        raise ValueError(f"no backend of the scenario has the objective {objective!r}")
+    if len(fitting) > 1:
+        raise ValueError(f"the backends of {fitting} both take the objective {objective!r}: give component")
+    return fitting[0]
 
 
 def validate_record(current: Scenario, item: AgentRecord, preceding: Mapping[str, AgentRecord]) -> AgentRecord | None:
@@ -175,9 +242,12 @@ def validate_record(current: Scenario, item: AgentRecord, preceding: Mapping[str
 
 
 def replay_selection(
-    request: TrainingRequest, sets: tuple[TrainingSource, ...], saved: TrainingRequest
+    request: TrainingRequest, sets: tuple[TrainingSource, ...], saved: TrainingRequest, unnamed: str | None
 ) -> TrainingRequest:
-    """Compare selectors, never live membership. The queue compares the remaining request fields."""
+    """Compare selectors, never live membership. The queue compares the remaining request fields.
+
+    ``unnamed`` is the component that trains a queued request without a component, or None when several do. A retry
+    that names another component than the one that trains ``saved`` raises ``RecordConflictError``."""
     saved_sets = tuple(source for source, _ in saved.sources)
     # Equality of sources leaves ``repeat`` out, so compare it on its own.
     changed = sets != saved_sets or [source.repeat for source in sets] != [source.repeat for source in saved_sets]
@@ -188,7 +258,16 @@ def replay_selection(
         bool(saved.samples) != bool(sets) or any(source.kind != "set" or source.repeat != 1 for source in sets)
     ):
         raise RecordConflictError(f"request {request.id!r} already has different content")
-    return replace(request, samples=saved.samples, sources=saved.sources, extra_positions=saved.extra_positions)
+    # Control chose the component of a request that named none, and a request from before the field has none.
+    if request.component not in (None, saved.component or unnamed):
+        raise RecordConflictError(f"request {request.id!r} already trains another component")
+    return replace(
+        request,
+        samples=saved.samples,
+        sources=saved.sources,
+        extra_positions=saved.extra_positions,
+        component=saved.component,
+    )
 
 
 def resolve_selection(

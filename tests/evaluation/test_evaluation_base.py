@@ -11,7 +11,6 @@ from typing import Any, cast
 
 import pytest
 
-from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.core.activation import MadeArtifact
 from reef.core.evaluation.selection import EvaluationResult, UpdateCandidate
 from reef.evaluation.activation import AlwaysActivate, EvaluatedActivation, EvaluationActivation, NeverActivate
@@ -186,13 +185,3 @@ def test_paired_means_hold_finite_means_exactly_when_a_pair_is_complete() -> Non
 def test_the_policy_name_of_an_evaluation_class_follows_its_sides() -> None:
     assert [policy_name_of(each) for each in (EveryVersion, HalfOrMore, BetterMean)] == ["none", "floor", "compare"]
     assert policy_name_of(FloorPolicy) == "floor"
-
-
-@pytest.mark.unit
-def test_a_harness_recipe_takes_its_policy_name_from_the_sides_of_its_evaluation() -> None:
-    class GatedRecipe(HarnessEvolutionRecipe):
-        evaluation = HalfOrMore
-
-    assert GatedRecipe.section_defaults["evolution"]["evaluation"] == {"policy": "floor"}
-    with pytest.raises(TypeError, match=r"Broken\.evaluation is an Evaluation class"):
-        type("Broken", (HarnessEvolutionRecipe,), {"evaluation": "compare"})

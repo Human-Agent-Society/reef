@@ -63,6 +63,11 @@ class Resource:
         """The plural form of the selector used in a claim."""
         return self.selector + "s"
 
+    @property
+    def ids_field(self) -> str:
+        """The field of a claim that names the only resources it takes, such as ``request_ids``."""
+        return self.id_field + "s"
+
     def kind(self, operation: str) -> str:
         """Resolve a public operation within this resource only."""
         require_text(operation, self.selector)
@@ -163,7 +168,7 @@ ROOT = "/internal/v1"
 RESOURCE_READS = ("read", "read-logs", "read-progress", "read-results")
 
 
-READS = ("read-batch", "changes", "search", "counts", "prefix-state-counts", "page")
+READS = ("read-batch", "changes", "search", "counts", "backlog", "prefix-state-counts", "page")
 
 
 def operations() -> Iterator[tuple[Route, str, str]]:

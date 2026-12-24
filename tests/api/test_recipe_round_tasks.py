@@ -12,44 +12,25 @@ from pathlib import Path
 
 import pytest
 from aiohttp.test_utils import TestClient
-from tests.support.harness_jobs import IdleMethod
-from tests.support.harness_recipes import harness_dispatcher, harness_recipe, mode_mount
+from tests.support.harbor_tasks import packed, task_for
 from tests.support.round_scripts import TOKEN, bearer
-from tests.support.task_service_stubs import packed, task_for
 from tests.support.trajectory_uploads import dispatcher_for, served
 
 from reef.control.dispatcher import Dispatcher
 from reef.control.ingest import resolve_selection
 from reef.control.operations import recipe_tasks
-from reef.control.recipe.base import Recipe
 from reef.control.recipe.rounds.store import scenario_recipe_rounds, scenario_recipe_runs
-from reef.control.recipe.stages import PipelineSettings
-from reef.core.plugins import PluginReference
 from reef.core.tasks.harbor import read_harbor_task, write_harbor_task
 from reef.core.training_request import TrainingRequest
 from reef.protocol.training import request_sets
-from reef.protocol.training.job_data import JobData
-from reef.samples.base import NoSamples
 from reef.storage.data.items import NewItem
 from reef.storage.data.queries import ItemFilter
 from reef.storage.sql.data.sets import ItemSets
-from reef.train.jobs.base import Jobs
 
 pytestmark = pytest.mark.integration
 
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
 TASKS = "/reef/scenarios/s/rounds/v1/tasks"
-
-
-class TaskJobs(Jobs):
-    accepts_imported_tasks = True
-
-    @classmethod
-    def from_config(cls, config, *, context, samples, environ):
-        return cls(context, None, None)
-
-    def make_job_data(self, samples, data_id):
-        return JobData(data_id, samples)
 
 
 class Round:
@@ -97,8 +78,7 @@ class Round:
 def with_round(
     tmp_path: Path, check: Callable[[Round], Awaitable[None]], *, actions: tuple[str, ...] = ("register_tasks",)
 ) -> None:
-    stages = PipelineSettings(samples=PluginReference(NoSamples, {}), jobs=PluginReference(TaskJobs, {}))
-    dispatcher = dispatcher_for(tmp_path, Recipe(pipeline_stages=stages))
+    dispatcher = dispatcher_for(tmp_path)
     dispatcher.lifecycle.round_loop.stop()
 
     async def served_check(client: TestClient) -> None:
@@ -366,23 +346,6 @@ def test_a_recipe_without_the_permission_registers_no_tasks(tmp_path: Path) -> N
         assert "permissions.actions" in await opened.register(403, **body)
 
     with_round(tmp_path, unlisted, actions=("train",))
-
-
-def test_a_train_split_that_a_mounted_recipe_does_not_train_is_refused(tmp_path: Path) -> None:
-    _, live = harness_recipe(tmp_path, IdleMethod())
-    dispatcher = harness_dispatcher(tmp_path, Recipe(), live)
-    dispatcher.lifecycle.round_loop.stop()
-
-    async def served_check(client: TestClient) -> None:
-        assert (await client.post("/reef/scenarios", headers=AUTH, json={"name": "s"})).status in (200, 201)
-        # Without a mounted recipe, the scenario takes any train task, for the scripts of the run.
-        dispatcher.settings.set_recipe("s", mode_mount("auto"))
-        opened = Round(client, dispatcher, ("register_tasks",))
-        body = {"key": "k", "archive": packed(tmp_path, "one")}
-        assert "does not train on imported tasks" in await opened.register(400, **body, split="train")
-        assert opened.plan("k") is None and tasks_of(dispatcher) == {}
-
-    served(dispatcher, served_check, token=TOKEN)
 
 
 def test_a_script_reaches_the_tasks_of_its_scenario_and_run_alone(tmp_path: Path) -> None:
