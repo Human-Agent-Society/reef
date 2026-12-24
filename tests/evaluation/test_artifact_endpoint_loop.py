@@ -5,7 +5,6 @@ import contextlib
 import http.client
 import json
 import threading
-import time
 import urllib.error
 import urllib.request
 from collections.abc import AsyncIterator, Callable
@@ -349,12 +348,10 @@ def test_the_capture_proxy_of_a_trial_keeps_a_cut_stream_as_a_failed_call() -> N
     try:
         with endpoint:
             answer_chunks(endpoint, chunks)
-            store = proxy.register_trial("trial-1", upstream=endpoint.url, scenario="s", is_unrecorded=True)
+            proxy.register_trial("trial-1", upstream=endpoint.url, scenario="s", is_unrecorded=True)
             status, body = post_json(f"http://127.0.0.1:{proxy.port}/t/trial-1", {"messages": [], "stream": True})
-            # The failed call lands just after the agent has its error event.
-            deadline = time.monotonic() + 5
-            while not store.tagged and time.monotonic() < deadline:
-                time.sleep(0.01)
+            # The failed call is in the store before the agent has its error event, so a call that the agent sends
+            # again comes after it.
             turns = proxy.unregister_trial("trial-1")
     finally:
         proxy.stop()
