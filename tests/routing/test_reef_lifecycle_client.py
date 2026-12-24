@@ -260,6 +260,23 @@ def test_each_attempt_whose_body_times_out_closes_its_reply_and_the_retries_end_
     assert max(client.attempt_ends) <= deadline <= ended
 
 
+def test_each_blocking_step_gets_only_the_time_left_before_the_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = 100.0
+    monkeypatch.setattr(client_module, "time", SimpleNamespace(monotonic=lambda: now))
+    with serving(SlowChild([])) as path:
+        connection = UnixHTTPConnection(path, deadline=now + 8.0)
+        with contextlib.closing(connection):
+            connection.connect()
+            assert connection.connected_socket is not None
+            assert connection.connected_socket.gettimeout() == 8.0
+            now += 6.0
+            connection.limit_next_step()
+            assert connection.connected_socket.gettimeout() == 2.0
+            now += 2.0
+            with pytest.raises(TimeoutError, match="deadline passed"):
+                connection.limit_next_step()
+
+
 def test_a_callers_deadline_ends_the_attempts_and_is_the_opens_deadline() -> None:
     child = SlowChild([1.0, 1.0, 1.0])
     with serving(child) as path:

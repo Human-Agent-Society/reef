@@ -849,10 +849,10 @@ def test_a_trickling_management_reply_ends_at_its_deadline(case: PolicyCase, tri
     with pytest.raises(RouterPolicyError):
         patient.runtime_hashes(deadline=started + 0.2)
     assert time.monotonic() - started < 30
-    # Without a phase deadline, the client's own one-second timeout bounds the whole exchange.
+    # Without a phase deadline, the client's own timeout bounds the whole exchange.
     started = time.monotonic()
     with pytest.raises(RouterPolicyError):
-        management.runtime_hashes()
+        replace(management, timeout_seconds=0.5).runtime_hashes()
     assert time.monotonic() - started < 30
 
 

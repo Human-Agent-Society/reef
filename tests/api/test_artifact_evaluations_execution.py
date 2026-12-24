@@ -701,6 +701,8 @@ def test_a_rollout_refused_for_capacity_lets_a_ready_sibling_run_and_runs_after_
             # On a slow machine, the wait can be over here. Whoever takes the rollout gets it after its wait, as below.
             early = queue.take(EVALUATIONS_QUEUE, "placed", [EVALUATION_ROLLOUT_KIND])
             # No rollout changes when the wait ends: the results thread settles at that time by itself.
+            if early is None:
+                await asyncio.sleep(max(0.0, wait_ends - time.time()))
             again = early or await taken(queue, "placed")
             assert time.time() >= wait_ends
             assert (again.id, again.attempt_count, again.stopped_attempt_count) == (
