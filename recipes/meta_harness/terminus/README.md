@@ -41,15 +41,16 @@ How the tree maps to Terminus:
 ## Run a published tree yourself
 
 1. Save the `files` of `GET /reef/harness` under a tree root.
-2. Write `terminus/config.json` with the service's `REEF_TOKEN` (any text when the service has no token). Your own run
-   through Reef needs the scenario header, or Reef answers HTTP 400; evaluation runs call the upstream directly.
+2. Write `terminus/config.json` with a client token of the scenario, which `reef token create <scenario> --expires-in
+   30d` prints (any text when the service has no token). Your own run through Reef needs the scenario header, or Reef
+   refuses it; evaluation runs call the upstream directly.
 
    ```json
    {
      "model_name": "<served model>",
      "api_base": "http://127.0.0.1:8901/v1",
      "llm_kwargs": {
-       "api_key": "<REEF_TOKEN>",
+       "api_key": "<client token>",
        "custom_llm_provider": "litellm_proxy",
        "extra_headers": {"x-reef-scenario": "<scenario>"}
      }

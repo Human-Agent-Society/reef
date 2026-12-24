@@ -14,7 +14,8 @@ For each stage:
 
     start   — ``docker compose up`` with the stage's starting weights and
               its step count, then ``reef scenario mount`` of the recipe
-              on the stage's scenario
+              on the stage's scenario, and a client token of that scenario
+              for the task's containers
     run     — ``lab.run`` builds the task's images, starts the judge, and
               runs the stage in the task container; the judge scores the
               served model on both skills every few steps
@@ -145,6 +146,13 @@ def mount_recipe(stream: str, scenario: str, model_path: str) -> None:
     )
 
 
+def client_token(stream: str, scenario: str) -> str:
+    """A client token of ``scenario``, signed in the stream's stack. The task containers get it in place of the service
+    token: it opens only the calls, reports and reads of this scenario. A stage runs for two days at most."""
+    command = ["docker", "exec", f"{CONTAINER}-{stream}", "reef", "token", "create", scenario, "--expires-in", "7d"]
+    return subprocess.run(command, check=True, stdout=subprocess.PIPE, text=True).stdout.strip()
+
+
 def stop_stack(stream: str, stage_dir: Path) -> None:
     environment = {"RUN_DIR": str(stage_dir), "EXPERIMENT_DIR": str(RUN_DIR)}
     compose(stream, "down", "--timeout", "120", environment=environment)
@@ -160,7 +168,7 @@ async def run_stream(stream: str, seed: int) -> None:
     for position, task in enumerate(STAGES):
         stage_dir = RUN_DIR / stream / ARM / task
         tags = {"stream": stream, "arm": ARM, "position": position, "seed": seed}
-        # The scenario names the stage; the task's compose file hands it to both containers.
+        # The scenario names the stage; the task's compose file hands it to both containers, with a client token of it.
         os.environ["REEF_SCENARIO"] = f"{stream}-{ARM}-{task}"
         os.environ["SDFT_SEED"] = str(seed)
         key = f"{stream}@{position:03d}:{ARM}:{task}:seed{seed}"
@@ -169,6 +177,7 @@ async def run_stream(stream: str, seed: int) -> None:
             start_stack(stream, model_path, stage_steps(task), stage_dir)
             try:
                 mount_recipe(stream, os.environ["REEF_SCENARIO"], model_path)
+                os.environ["REEF_CLIENT_TOKEN"] = client_token(stream, os.environ["REEF_SCENARIO"])
                 row = await lab.run(str(HARBOR / task), AGENT, tags=tags, key=key)
             finally:
                 stop_stack(stream, stage_dir)

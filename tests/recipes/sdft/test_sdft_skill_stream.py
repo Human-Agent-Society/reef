@@ -4,11 +4,18 @@ from __future__ import annotations
 
 import importlib.util
 import sys
+import time
+from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from tests.support.config_helpers import offline_pipeline
+from tests.support.records import inference, report
+from tests.support.round_scripts import REPLY, TOKEN, ServedReef
+from tests.support.running_rounds import RunningRounds
 
+from reef.core.http.auth import ClientCredential, client_token_for
 from reef.core.reports.teacher_context import TeacherContextReport
 from reef.samples.distill import DemonstrationSamples
 from reef.train.jobs.distill import DistillJobData
@@ -109,3 +116,30 @@ def test_the_recipe_file_names_the_sdft_algorithm_and_its_stages(monkeypatch) ->
         "skip-response-tokens": "3",
         "teacher-update-rate": "0",
     }
+
+
+@pytest.mark.integration
+def test_the_stage_counts_the_training_steps_with_a_client_token(
+    skills, reef: ServedReef, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The stage waits for a commit of the scenario. The commit comes here from a round of the ``sdpo`` recipe."""
+    monkeypatch.setattr(skills, "SERVICE_URL", f"http://127.0.0.1:{reef.served.port}")
+    monkeypatch.setattr(skills, "SCENARIO", "s")
+    monkeypatch.setattr(skills, "TOKEN", client_token_for(TOKEN, ClientCredential("s", int(time.time()) + 600)))
+    monkeypatch.setattr(skills, "time", SimpleNamespace(time=time.time, sleep=lambda _: time.sleep(0.05)))
+    with RunningRounds(tmp_path, reef, "sdpo", {"groups_per_step": 1, "rollouts_per_group": 2}):
+        before = skills.wait_for_training(0, 60)
+        serving = reef.dispatcher.lifecycle.registry.require("s").artifact_catalog.artifacts()[0]["artifact_id"]
+        for rollout in range(2):
+            called = inference(
+                f"i{rollout}", scenario="s", messages=[{"role": "user", "content": "?"}], response=REPLY
+            )
+            reef.dispatcher.records.accept_record(replace(called, artifact_id=serving))
+            metadata = {"step": 1, "group": 0, "rollout": rollout, "teacher_context": ""}
+            graded = report(f"r{rollout}", f"i{rollout}", scenario="s", score=float(rollout), metadata=metadata)
+            reef.dispatcher.records.accept_record(graded)
+        after = skills.wait_for_training(before + 1, 60)
+    assert after >= before + 1
+    assert skills.training_step_count() == skills.training_step_count(after)
+    monkeypatch.setattr(skills, "SCENARIO", "other")
+    assert skills.training_step_count() == skills.SERVICE_GONE

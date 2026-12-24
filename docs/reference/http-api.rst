@@ -95,8 +95,8 @@ A client token names one scenario and the time at which it expires. It opens the
    * - Report
      - ``POST /reef/report``
    * - Read the scenario
-     - ``GET /reef/scenarios/{scenario}/records``, ``/records/{record_id}``, ``/artifacts``, ``/commits``,
-       ``/contract`` and ``/inference/status``
+     - ``GET /reef/scenarios/{scenario}/records``, ``/records/{record_id}``, ``/artifacts``, ``/operations``,
+       ``/commits``, ``/contract`` and ``/inference/status``
 
 - **Scenario.** ``/v1/*`` and ``/reef/report`` need one ``x-reef-scenario`` header with the token's scenario. A missing,
   repeated or other scenario returns 403.
