@@ -607,14 +607,19 @@ def create_authentication_middleware(
     in :mod:`reef.core.http.errors`. With no ``tokens`` and no ``authorizer``,
     authentication is off and ``evaluation_tokens`` change nothing.
 
-    When a custom ``authorizer`` is supplied alongside service ``tokens``, Reef
-    still verifies its own HMAC-signed scoped credentials (``reef-round.*``
-    round tokens, evaluation tokens, page keys, and signed downloads) before
-    delegating external caller requests to ``authorizer``. It signs page
-    links and download URLs for an admin ``Caller`` of ``authorizer`` alone,
-    with the first sorted service token (of ``authorizer`` when it is a
-    subclass of ``BearerTokenAuthorizer``). For a non-admin ``Caller``, it
-    removes ``TOKEN_DIGEST``, so the caller signs nothing.
+    When an explicit ``authorizer`` is supplied (including
+    ``BearerTokenAuthorizer`` itself or a subclass), Reef verifies its own
+    HMAC-signed scoped credentials (``reef-round.*`` round tokens, evaluation
+    tokens, page keys, and signed downloads) before delegating other requests
+    to ``authorizer``. For ``BearerTokenAuthorizer`` (and subclasses), the
+    scoped check combines the middleware's configured digests with the
+    authorizer's own digests. Raw ``Authorization: Bearer <token>`` requests
+    for a configured token still fail ``authorizer.authorize`` if
+    ``authorizer`` excludes that token; only Reef HMAC-signed scoped
+    credentials pass ``scoped_credential_caller``. Reef signs page links and
+    download URLs for an admin ``Caller`` alone, with the first digest of
+    ``scoped_accepted`` (when ``TOKEN_DIGEST`` is unset). For a non-admin
+    ``Caller``, it removes ``TOKEN_DIGEST``, so the caller signs nothing.
 
     The middleware judges a request in this order:
 
@@ -625,22 +630,25 @@ def create_authentication_middleware(
        receives ``Caller(principal="anonymous", admin=True)`` only when the
        default bearer authorizer runs with no tokens; otherwise ``admin=False``.
     3. For every other request, the middleware records ``AUTH_ENABLED`` on the
-       request. When a custom ``authorizer`` (other than
-       ``BearerTokenAuthorizer`` itself) is supplied, it calls
-       ``scoped_credential_caller`` first, using the authorizer's own digests
-       for ``BearerTokenAuthorizer`` subclasses and the middleware's configured
-       digests otherwise. A valid scoped credential returns its non-admin
-       ``Caller`` without calling ``authorizer.authorize`` and without setting
-       ``SIGNING_DIGEST``. An invalid or expired ``reef-round.*`` token raises
-       401 ``unauthenticated`` without calling ``authorizer.authorize``.
+       request. When an explicit ``authorizer`` is supplied (including
+       ``BearerTokenAuthorizer`` itself or a subclass), it calls
+       ``scoped_credential_caller`` first. For ``BearerTokenAuthorizer`` (and
+       subclasses), ``scoped_accepted`` and ``scoped_eval_accepted`` combine
+       the middleware's configured digests with the authorizer's own digests,
+       and ``signing_digest`` is the first digest of ``scoped_accepted``.
+       Otherwise, it uses the middleware's configured digests. A valid scoped
+       credential returns its non-admin ``Caller`` without calling
+       ``authorizer.authorize`` and without setting ``SIGNING_DIGEST``. An
+       invalid or expired ``reef-round.*`` token raises 401
+       ``unauthenticated`` without calling ``authorizer.authorize``.
     4. Otherwise, it calls ``await authorizer.authorize(request, route, target)``.
        ``route`` is looked up from ``REGISTERED_ROUTES`` by resource and HTTP
        method (None for custom routes), and ``target`` comes from
        ``route.target`` (``RouteTarget(None, None)`` when ``route`` is None).
-       For custom ``authorizer`` paths, when a signing digest is configured
-       and ``authorize`` returns an admin ``Caller``, the middleware records
-       ``SIGNING_DIGEST`` on the request. For a non-admin ``Caller``, it
-       removes ``TOKEN_DIGEST``. A raised ``RequestStatusError`` is
+       When an explicit ``authorizer`` is supplied, if a signing digest is
+       configured and ``authorize`` returns an admin ``Caller``, the middleware
+       records ``SIGNING_DIGEST`` on the request. For a non-admin ``Caller``,
+       it removes ``TOKEN_DIGEST``. A raised ``RequestStatusError`` is
        translated with ``translate_model_error`` on model routes and
        ``translate_error`` elsewhere.
     5. The returned ``Caller`` is stored under ``CALLER``, and ``caller.admin``
@@ -663,20 +671,23 @@ def create_authentication_middleware(
     if authorizer is None:
         active: RequestAuthorizer = BearerTokenAuthorizer(sorted_tokens, evaluation_tokens=eval_tokens)
         unauthenticated_default = not accepted
+        check_scoped_in_middleware = False
+        scoped_accepted: tuple[bytes, ...] = ()
+        scoped_eval_accepted: tuple[bytes, ...] = ()
+        signing_digest: bytes | None = None
     else:
         active = authorizer
         unauthenticated_default = False
-    if isinstance(active, BearerTokenAuthorizer):
-        scoped_accepted = active.accepted
-        scoped_eval_accepted = active.evaluation_accepted
-    else:
-        scoped_accepted = accepted
-        scoped_eval_accepted = evaluation_accepted
-    # BearerTokenAuthorizer verifies scoped credentials inside authorize(); custom authorizers and
-    # subclasses run behind the middleware's scoped-credential check with aligned digests.
-    check_scoped_in_middleware = type(active) is not BearerTokenAuthorizer
-    # Sign with a digest that the scoped check accepts, so each link that Reef signs also opens.
-    signing_digest = scoped_accepted[0] if scoped_accepted else None
+        check_scoped_in_middleware = True
+        if isinstance(active, BearerTokenAuthorizer):
+            # Keep both deployment tokens (which workers and startup use for round and evaluation tokens)
+            # and the authorizer's own tokens (which it may sign links with via TOKEN_DIGEST).
+            scoped_accepted = tuple(dict.fromkeys((*accepted, *active.accepted)))
+            scoped_eval_accepted = tuple(dict.fromkeys((*evaluation_accepted, *active.evaluation_accepted)))
+        else:
+            scoped_accepted = accepted
+            scoped_eval_accepted = evaluation_accepted
+        signing_digest = scoped_accepted[0] if scoped_accepted else None
 
     @web.middleware
     async def authenticate(request: web.Request, handler):

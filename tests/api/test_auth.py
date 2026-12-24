@@ -21,6 +21,7 @@ from reef.core.http.auth import (
     authorized_caller,
     create_authentication_middleware,
     download_signature,
+    evaluation_token_for,
     holds_service_token,
     page_key_for_digest,
     page_query,
@@ -1007,5 +1008,131 @@ def test_a_non_admin_caller_of_a_bearer_authorizer_subclass_signs_nothing() -> N
             refused = await client.get(f"{path}?signed=1", headers=headers)
             assert refused.status == 403
             assert (await refused.json())["error"]["code"] == "forbidden"
+
+    asyncio.run(run())
+
+
+def test_bearer_authorizer_subclass_keeps_deployment_scoped_credentials() -> None:
+    """A subclass with different tokens still admits worker round tokens and startup evaluation tokens, while
+    rejecting the raw worker token and opening links signed with its own token via ``TOKEN_DIGEST``."""
+
+    class DerivedBearer(BearerTokenAuthorizer):
+        pass
+
+    eval_token = evaluation_token_for("worker-token")
+    assert eval_token is not None
+    app = service_application(
+        tokens="worker-token",
+        evaluation_tokens=eval_token,
+        authorizer=DerivedBearer("custom-token"),
+    )
+
+    async def inspect_caller(request: web.Request) -> web.Response:
+        caller = authorized_caller(request)
+        assert caller is not None
+        return web.json_response({"principal": caller.principal, "admin": caller.admin})
+
+    async def page_handler(request: web.Request) -> web.Response:
+        caller = authorized_caller(request)
+        assert caller is not None
+        return web.json_response({"principal": caller.principal, "query": page_query(request, "mine")})
+
+    async def download_handler(request: web.Request) -> web.Response:
+        caller = authorized_caller(request)
+        assert caller is not None
+        if request.query.get("signed") == "1":
+            url, expires_at = signed_download_url(request, 60)
+            return web.json_response({"principal": caller.principal, "url": url, "expires_at": expires_at})
+        return web.json_response({"principal": caller.principal})
+
+    app.router.add_get("/reef/scenarios/{scenario}/rounds/v1/{route:.+}", inspect_caller)
+    app.router.add_post("/reef/scenarios/{scenario}/evaluation/v1/{route:.+}", inspect_caller)
+    app.router.add_get("/reef/harness/requests/{record_id}/page", page_handler)
+    add_signed_download(app, "/reef/namespaces/{owner}/data/{item_id}/archive", download_handler)
+    app.router.add_get("/protected", inspect_caller)
+
+    expires_at = int(time.time()) + 600
+    worker_round_token = round_token_for("worker-token", RoundCredential("mine", "run-1", 5, 1, "src", expires_at))
+    assert worker_round_token is not None
+    expected_key = page_key_for_digest(hashlib.sha256(b"custom-token").digest(), "mine")
+
+    async def run() -> None:
+        async with TestClient(TestServer(app)) as client:
+            round_ok = await client.get(
+                "/reef/scenarios/mine/rounds/v1/round",
+                headers={"Authorization": f"Bearer {worker_round_token}"},
+            )
+            assert round_ok.status == 200
+            assert await round_ok.json() == {"principal": "round:mine:run-1", "admin": False}
+
+            eval_ok = await client.post(
+                "/reef/scenarios/mine/evaluation/v1/chat/completions",
+                headers={"Authorization": f"Bearer {eval_token}"},
+            )
+            assert eval_ok.status == 200
+            assert await eval_ok.json() == {"principal": "evaluation", "admin": False}
+
+            worker_raw = await client.get("/protected", headers={"Authorization": "Bearer worker-token"})
+            assert worker_raw.status == 401
+            assert (await worker_raw.json())["error"]["code"] == "unauthenticated"
+
+            custom_headers = {"Authorization": "Bearer custom-token"}
+            custom_ok = await client.get("/protected", headers=custom_headers)
+            assert custom_ok.status == 200
+            assert await custom_ok.json() == {"principal": "service", "admin": True}
+
+            issued_page = await client.get("/reef/harness/requests/req1/page", headers=custom_headers)
+            assert issued_page.status == 200
+            query = (await issued_page.json())["query"]
+            assert query == f"scenario=mine&key={expected_key}"
+            opened_page = await client.get(f"/reef/harness/requests/req1/page?{query}")
+            assert opened_page.status == 200
+            assert (await opened_page.json())["principal"] == "page"
+
+            issued_download = await client.get(
+                "/reef/namespaces/team/data/item/archive?signed=1", headers=custom_headers
+            )
+            assert issued_download.status == 200
+            signed_url = (await issued_download.json())["url"]
+            assert "expires=" in signed_url and "signature=" in signed_url
+            opened_download = await client.get(signed_url)
+            assert opened_download.status == 200
+            assert (await opened_download.json())["principal"] == "download"
+
+    asyncio.run(run())
+
+
+def test_explicit_bearer_authorizer_keeps_startup_evaluation_tokens() -> None:
+    """An explicit ``BearerTokenAuthorizer`` without constructor ``evaluation_tokens`` still admits the
+    startup-supplied evaluation token without granting admin access."""
+
+    eval_token = evaluation_token_for("svc")
+    assert eval_token is not None
+    app = service_application(
+        tokens="svc",
+        evaluation_tokens=eval_token,
+        authorizer=BearerTokenAuthorizer("svc"),
+    )
+
+    async def inspect_caller(request: web.Request) -> web.Response:
+        caller = authorized_caller(request)
+        assert caller is not None
+        return web.json_response({"principal": caller.principal, "admin": caller.admin})
+
+    app.router.add_post("/reef/scenarios/{scenario}/evaluation/v1/{route:.+}", inspect_caller)
+    app.router.add_get("/protected", inspect_caller)
+
+    async def run() -> None:
+        async with TestClient(TestServer(app)) as client:
+            eval_ok = await client.post(
+                "/reef/scenarios/mine/evaluation/v1/chat/completions",
+                headers={"Authorization": f"Bearer {eval_token}"},
+            )
+            assert eval_ok.status == 200
+            assert await eval_ok.json() == {"principal": "evaluation", "admin": False}
+
+            svc_ok = await client.get("/protected", headers={"Authorization": "Bearer svc"})
+            assert svc_ok.status == 200
+            assert await svc_ok.json() == {"principal": "service", "admin": True}
 
     asyncio.run(run())
