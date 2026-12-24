@@ -106,7 +106,13 @@ def test_a_reply_splits_the_same_whole_and_in_any_chunks(reply: str, split: tupl
         (True, [("a", ("thinking", "a")), ("<tool_", None), ("call>x", ("text", "<tool_call>x"))]),
         (
             False,
-            [("\n ", None), ("<thi", None), ("nk>", None), ("\t<think>b", ("thinking", "b")), ("</think>", None)],
+            [
+                ("\n ", None),
+                ("<thi", None),
+                ("nk>", None),
+                ("\t<think>b", ("thinking", "b")),
+                ("</think>answer", ("text", "answer")),
+            ],
         ),
     ],
 )

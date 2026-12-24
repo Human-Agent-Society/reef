@@ -32,7 +32,7 @@ def test_incremental_splits_keep_existing_placements_and_follow_shared_sources()
     extended = extend_split_by_source(
         previous=previous,
         previous_sources=previous_sources,
-        sources={"new-task": ("train-source", "new-source")},
+        sources={"new-task": iter(("train-source", "new-source"))},
     )
     assert extended.train == ("new-task", "train-task")
     assert extended.eval == previous.eval
@@ -72,7 +72,7 @@ def test_incremental_split_repeats_the_placement_for_a_seed(
     fraction: float, seed: int, train: tuple[str, ...], evaluation: tuple[str, ...]
 ) -> None:
     previous = TaskSplit(train=(), eval=(), seed=seed, eval_fraction=fraction)
-    sources = {"a": ("one",), "b": ("one",), "c": ("two",)}
+    sources = {"a": ["one"], "b": {"one"}, "c": {"two": 1}.keys()}
     first = extend_split_by_source(previous=previous, previous_sources={}, sources=sources)
     assert first == extend_split_by_source(
         previous=previous, previous_sources={}, sources=dict(reversed(list(sources.items())))
