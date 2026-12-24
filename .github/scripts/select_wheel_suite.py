@@ -147,7 +147,8 @@ def python_change_reasons(
 ) -> list[str]:
     """The reasons that a changed module ``path`` needs the full suite: a new import outside the standard library and
     ``first_party``, a new literal path, a new name of a checkout path, an added line that names a file location, a
-    package resource or the working directory, or a version that does not parse. ``base_source`` is empty for a module that the change adds."""
+    package resource or the working directory, or a version that does not parse. ``base_source`` is empty for a module that the change adds.
+    """
     try:
         new_imports = top_level_imports(head_source) - top_level_imports(base_source)
         new_paths = literal_paths(head_source) - literal_paths(base_source)
