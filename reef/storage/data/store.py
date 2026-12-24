@@ -201,7 +201,9 @@ class DataStore(ABC):
 
         The new and previous IDs must be disjoint. Removing an item removes it from every set that contains it.
         A retry can reuse a new ID with the same digest or name a previous ID that was already removed.
-        If reading the input fails, the previous items stay visible.
+        If reading the input fails, the previous items stay visible. ``ItemConflictError`` when the replacement finds
+        a new item of another write in the place of a previous item that it read: nothing changes, and a retry
+        checks the new item. A write that creates an item with a previous ID after that check is not refused.
 
         SQLite and PostgreSQL support this operation. Other storage plugins can implement it alongside ``create``.
         """
@@ -342,6 +344,58 @@ class DataStore(ABC):
 
     @abstractmethod
     def record_links(self, owner: str, item_ids: Sequence[str]) -> dict[str, RecordLink]: ...
+
+    def record_trajectories(self, owner: str, item_ids: Sequence[str]) -> dict[str, tuple[tuple[str, int], ...]]:
+        """Map each stored item ID in ``item_ids`` to its oldest-first trajectory chain ``(item_id, entry_count)``.
+
+        A stored item without trajectory links maps to ``()``. A missing item ID is omitted. The default walks
+        ``record_links`` iteratively; SQL stores resolve every requested chain in one read-only snapshot.
+        """
+        check_owner(owner)
+        unique_ids = list(dict.fromkeys(item_ids))
+        if not unique_ids:
+            return {}
+        present = {item.item_id for item in self.read_many(owner, unique_ids, content=False)}
+        chains: dict[str, tuple[tuple[str, int], ...]] = {}
+        for item_id in unique_ids:
+            if item_id not in present:
+                continue
+            path: list[tuple[str, int]] = []
+            current: str | None = item_id
+            while current is not None:
+                link = self.record_links(owner, [current]).get(current)
+                if link is None:
+                    break
+                path.append((current, link.entry_count))
+                current = link.parent
+            chains[item_id] = tuple(reversed(path))
+        return chains
+
+    def benchmark_counts(self, owner: str, benchmarks: Sequence[str]) -> dict[str, int]:
+        """Map each requested benchmark to its current task count, defaulting missing benchmarks to 0."""
+        check_owner(owner)
+        found = self.benchmark_item_ids(owner, benchmarks)
+        return {benchmark: len(found[benchmark]) for benchmark in benchmarks}
+
+    def collection_task_counts(self, owner: str, collections: Mapping[str, Sequence[str]]) -> dict[str, int]:
+        """Map each collection name to the count of distinct task items across its benchmarks."""
+        check_owner(owner)
+        all_benchmarks = tuple(dict.fromkeys(benchmark for names in collections.values() for benchmark in names))
+        tasks = self.benchmark_item_ids(owner, all_benchmarks)
+        return {
+            name: len({item_id for benchmark in names for item_id in tasks.get(benchmark, ())})
+            for name, names in collections.items()
+        }
+
+    def collection_counts(self, owner: str, benchmarks: Sequence[str]) -> tuple[dict[str, int], int]:
+        """The task count of each benchmark of ``benchmarks`` (0 for a benchmark without tasks), and the number of
+        distinct tasks across them, read from one state of the store, so that the two agree."""
+        check_owner(owner)
+        found = self.benchmark_item_ids(owner, benchmarks)
+        return (
+            {benchmark: len(found[benchmark]) for benchmark in benchmarks},
+            len({item_id for item_ids in found.values() for item_id in item_ids}),
+        )
 
     def benchmark_item_ids(self, owner: str, benchmarks: Sequence[str]) -> dict[str, tuple[str, ...]]:
         """Map each requested benchmark to the IDs of its current task items, in the order of their sequences.

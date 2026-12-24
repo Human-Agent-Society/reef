@@ -34,6 +34,7 @@ from abc import ABC, abstractmethod
 from collections import deque
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from itertools import batched
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlsplit
@@ -65,6 +66,9 @@ TRAJECTORY_FILE_SUFFIXES = (".jsonl", ".jsonl.gz")
 #: An import ends a transaction at ``MAX_ITEMS_PER_CREATE`` items, or at the line that brings its lines to this
 #: many characters.
 MAX_IMPORT_BATCH_CHARACTERS = 32 * 1024 * 1024
+#: The items of an export by ID that ``run_export`` reads at a time. It holds them, and the item that it wrote last.
+#: Each item holds its whole content, so the items of a full request can be larger than the memory of the worker.
+EXPORT_READ_ITEMS = 16
 
 
 def start_transfer(data: DataAccess, owner: str, segment: str, body: Mapping[str, JsonValue]) -> dict[str, JsonValue]:
@@ -212,11 +216,15 @@ def run_export(data: DataAccess, writers: ArchiveWriters, request: DataExportReq
 
     def selected_items() -> Iterator[StoredItem]:
         if request.ids is not None:
-            for item_id in request.ids:
-                item = store.read(owner, item_id)
-                if item is None:
-                    raise ItemNotFoundError(f"{owner!r} stores no item {item_id!r}")
-                yield item
+            for batch in batched(request.ids, EXPORT_READ_ITEMS):
+                found = {item.item_id: item for item in store.read_many(owner, list(batch))}
+                for item_id in batch:
+                    item = found.get(item_id)
+                    if item is None:
+                        raise ItemNotFoundError(f"{owner!r} stores no item {item_id!r}")
+                    yield item
+                # The next read must not hold this batch beside its own.
+                found.clear()
             return
         if request.set is None:
             exported = ItemFilter(kind=request.kind, scenario=request.scenario)

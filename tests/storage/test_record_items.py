@@ -32,8 +32,10 @@ from reef.storage.scenario.record_items import (
 )
 from reef.storage.scenario.records import AppendResult, RecordConflictError
 from reef.storage.scenario.store import ScenarioSettings
+from reef.storage.sql.data import reads
 from reef.storage.sql.data.store import SQLiteDataStore
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+from reef.storage.sql.tables import batches
 
 
 def record(record_id: str, request_type: RequestType = RequestType.REPORT, **payload) -> AgentRecord:
@@ -419,3 +421,57 @@ def test_append_many_hashes_fresh_record_once_and_skips_empty_read_many(item_rec
     read_many_calls.clear()
     assert item_records.append_many([replace(fresh, created_at=456.0)]) == (AppendResult(fresh, False),)
     assert read_many_calls == [["math/fresh"]]
+
+
+@pytest.mark.unit
+def test_trajectory_reads_use_constant_queries_and_skip_content_json(
+    item_records, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sqlalchemy.event
+
+    for turns in range(1, 7):
+        item_records.append(conversation(f"call-{turns}", turns))
+    statements: list[str] = []
+
+    def capture(conn, cursor, statement, parameters, context, executemany):
+        statements.append(statement)
+
+    engine = item_records.data.engine
+    sqlalchemy.event.listen(engine, "before_cursor_execute", capture)
+    try:
+        statements.clear()
+        links = item_records.links("math", ["call-6"])
+        assert links["call-6"].parent == "call-5"
+        assert not any("content_json" in sql for sql in statements)
+
+        statements.clear()
+        one = item_records.trajectory("math", "call-2")
+        one_count = len(statements)
+        assert one == ("call-1", "call-2")
+        assert not any("content_json" in sql for sql in statements)
+
+        statements.clear()
+        deep = item_records.trajectory("math", "call-6")
+        assert deep == ("call-1", "call-2", "call-3", "call-4", "call-5", "call-6")
+        assert len(statements) == one_count
+        assert not any("content_json" in sql for sql in statements)
+
+        statements.clear()
+        batched = item_records.trajectories("math", ["call-3", "call-6", "missing"])
+        assert batched == {
+            "call-3": ("call-1", "call-2", "call-3"),
+            "call-6": ("call-1", "call-2", "call-3", "call-4", "call-5", "call-6"),
+        }
+        assert len(statements) == one_count
+
+        # An ancestor that retention removed is left out, and its lookup takes no query of its own.
+        monkeypatch.setattr(reads, "batches", lambda values: batches(values, 1))
+        assert item_records.data.delete(item_records.owner, "math/call-3")
+        statements.clear()
+        assert item_records.trajectory("math", "call-2") == ("call-1", "call-2")
+        short_count = len(statements)
+        statements.clear()
+        assert item_records.trajectory("math", "call-6") == ("call-1", "call-2", "call-4", "call-5", "call-6")
+        assert len(statements) == short_count
+    finally:
+        sqlalchemy.event.remove(engine, "before_cursor_execute", capture)

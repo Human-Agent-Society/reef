@@ -110,9 +110,7 @@ def sync_touched(data: DataAccess, owner: str, scenarios: Iterable[str], *, wait
     while pending:
         # A sync item that is gone or final has ended.
         pending = {
-            item_id
-            for item_id in pending
-            if (item := queue.read(DATA_SYNC_QUEUE, item_id)) is not None and not item.final
+            item.id for item in queue.read_items(DATA_SYNC_QUEUE, sorted(pending), payload=False) if not item.final
         }
         if not pending or time.monotonic() >= deadline:
             break
@@ -546,8 +544,12 @@ def delete_item(data: DataAccess, owner: str, item_id: str) -> dict[str, Any]:
     items = touched_items(store, owner, [item_id])
     check_deletes(data, owner, items)
     touched = using_scenarios(store, owner, [item.metadata for item in items])
-    store.delete(owner, item_id)
+    deleted = store.delete(owner, item_id)
+    # A delete that another delete overlapped still syncs the scenarios that it read: the other one can end before its
+    # sync.
     synced = sync_touched(data, owner, touched)
+    if not deleted:
+        raise ItemNotFoundError(f"another write deleted or replaced item {item_id!r} of {owner!r}")
     return {"owner": owner, "id": item_id, "deleted": True, "synced": synced}
 
 
@@ -570,7 +572,13 @@ def delete_items(data: DataAccess, owner: str, body: Mapping[str, Any]) -> dict[
     # Read the holders before the write, so that a failed read leaves the items. Add those of the deleted metadata,
     # which another writer can have changed.
     touched = using_scenarios(store, owner, [item.metadata for item in items])
-    deleted = store.delete_many(owner, [item.item_id for item in items])
+    try:
+        deleted = store.delete_many(owner, [item.item_id for item in items])
+    except ItemNotFoundError:
+        # Another write deleted or replaced an item since the read, and this one deleted nothing. That write can end
+        # before its sync, so sync the scenarios that the read found.
+        sync_touched(data, owner, touched)
+        raise
     touched |= using_scenarios(store, owner, [item.metadata for item in deleted])
     return {"owner": owner, "deleted": len(deleted), "synced": sync_touched(data, owner, touched)}
 

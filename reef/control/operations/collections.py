@@ -15,7 +15,6 @@ import logging
 from collections.abc import Mapping
 from typing import Any
 
-from reef.control.collection_reads import collection_tasks
 from reef.control.data_access import DataAccess
 from reef.control.operations.data import Use, check_uses, sync_touched
 from reef.core.work.data import check_owner
@@ -56,15 +55,8 @@ def save_collection(data: DataAccess, owner: str, name: str, body: Mapping[str, 
     # train holder disables new benchmarks under the write lock so removal-only edits succeed without allowing
     # stale-snapshot additions.
     allow_new_benchmarks = True
-    holders = store.holds.holders(owner, "collection", sorted(affected))
-    train_uses = {
-        scenario: [Use(False, True)]
-        for scenario in holders
-        if any(
-            hold.kind == "collection" and hold.name in affected and hold.split == "train"
-            for hold in store.holds.of_scenario(owner, scenario)
-        )
-    }
+    train_holders = store.holds.holders(owner, "collection", sorted(affected), split="train")
+    train_uses = {scenario: [Use(False, True)] for scenario in train_holders}
     if train_uses:
         if after_benchmarks - before_benchmarks:
             check_uses(data, owner, train_uses)
@@ -94,12 +86,11 @@ def list_collections(data: DataAccess, owner: str, *, counts: bool = False) -> d
     records = [collection.to_json() for collection in stored.values()]
     if counts:
         expanded = {name: collection_benchmarks(stored, name) for name in stored}
-        benchmarks = tuple({benchmark for names in expanded.values() for benchmark in names})
-        tasks = store.benchmark_item_ids(owner, benchmarks)
+        task_counts = store.collection_task_counts(owner, expanded)
         for record in records:
             names = expanded[record["name"]]
             record["benchmark_count"] = len(names)
-            record["task_count"] = len(set().union(*(tasks[name] for name in names)))
+            record["task_count"] = task_counts[record["name"]]
     return {"owner": owner, "collections": records}
 
 
@@ -109,14 +100,19 @@ def read_collection(data: DataAccess, owner: str, name: str) -> dict[str, Any]:
     ``benchmark_task_counts`` gives ``{benchmark, task_count}`` for each benchmark of the collection and of the
     collections under it. ``task_count`` counts each task once.
     """
-    collection, tasks = collection_tasks(data.require_store(), owner, name)
+    store = data.require_store()
+    stored = {collection.name: collection for collection in store.task_collections.read_all(owner)}
+    if name not in stored:
+        raise CollectionNotFoundError(f"{owner!r} stores no collection {name!r}")
+    benchmarks = collection_benchmarks(stored, name)
+    benchmark_counts, total = store.collection_counts(owner, benchmarks)
     return {
         "owner": owner,
-        **collection.to_json(),
+        **stored[name].to_json(),
         "benchmark_task_counts": [
-            {"benchmark": benchmark, "task_count": len(item_ids)} for benchmark, item_ids in tasks.items()
+            {"benchmark": benchmark, "task_count": benchmark_counts[benchmark]} for benchmark in benchmarks
         ],
-        "task_count": len({item_id for item_ids in tasks.values() for item_id in item_ids}),
+        "task_count": total,
     }
 
 
@@ -236,12 +232,15 @@ def add_to_scenario(data: DataAccess, owner: str, name: str, body: Mapping[str, 
     # under the lock that kept the collection from changing.
     # A concurrent release and delete can remove the collection after the hold commits; still sync the scenario.
     try:
-        _, tasks = collection_tasks(store, owner, name)
+        stored = {collection.name: collection for collection in store.task_collections.read_all(owner)}
+        if name not in stored:
+            raise CollectionNotFoundError(f"{owner!r} stores no collection {name!r}")
+        benchmark_counts = store.benchmark_counts(owner, collection_benchmarks(stored, name))
     except CollectionNotFoundError:
-        tasks = {}
+        benchmark_counts = {}
     holds = [
-        ScenarioHold(scenario, "benchmark", benchmark, split, len(item_ids), via=name)
-        for benchmark, item_ids in tasks.items()
+        ScenarioHold(scenario, "benchmark", benchmark, split, count, via=name)
+        for benchmark, count in benchmark_counts.items()
     ]
     return {
         "owner": owner,

@@ -240,15 +240,21 @@ class ItemWrites:
                         values[item_id] = row
                     pending = PendingCreate(prepared, values, {}, None)
                     self.write_creates(owner, [pending], nullcontext(connection))
-                for item_id in sorted(old):
-                    kind = connection.scalar(
-                        select(self.database.items_table.c.kind).where(
-                            self.database.items_table.c.owner == owner, self.database.items_table.c.item_id == item_id
+                if old:
+                    old_rows = self.database.rows(connection, owner, sorted(old), content=False)
+                    for old_row in old_rows.values():
+                        if json.loads(old_row["metadata_json"]).get("kind") != "trajectory":
+                            raise ValueError("the previous revision contains a non-trajectory item")
+                    deleted = self.item_deletes.delete_rows(connection, owner, old_rows) if old_rows else {}
+                    left = [item_id for item_id in old_rows if item_id not in deleted]
+                    # ``delete_rows`` keeps an item that another write put in the place of a checked one. The error
+                    # ends the transaction, so that the new revision does not stand beside it. An item that another
+                    # write deleted is gone, as on a retry.
+                    replaced = self.database.rows(connection, owner, left, content=False) if left else {}
+                    if replaced:
+                        raise ItemConflictError(
+                            f"another write replaced previous item {next(iter(replaced))!r} of {owner!r}"
                         )
-                    )
-                    if kind is not None and kind != "trajectory":
-                        raise ValueError("the previous revision contains a non-trajectory item")
-                    self.item_deletes.delete_item(owner, item_id, nullcontext(connection))
 
     def commit_group(self, group: tuple[str, frozenset[str]]) -> None:
         """Write the first waiting creates of ``group``, up to ``GROUP_COMMIT_ITEMS`` items, in one transaction, and
@@ -337,7 +343,7 @@ class ItemWrites:
             # Check every create against the first row for this ID, including concurrent retries. A conflict rolls
             # back all inserts of this batch.
             kept = [item_id for item_id in values if item_id not in sequences]
-            stored_rows = self.database.rows(connection, owner, kept) if kept else {}
+            stored_rows = self.database.rows(connection, owner, kept, content=False) if kept else {}
             stored = {item.item_id: item for item in stored_items(list(stored_rows.values()))}
             for item, _, digest in prepared:
                 row = stored_rows[item.item_id] if item.item_id in stored_rows else values[item.item_id]
@@ -411,7 +417,7 @@ class ItemWrites:
                 self.database.lock_scenarios(connection, owner, [HOLDS_LOCK])
                 sets: dict[str, set[str]] = {}
                 joined_or_left: dict[str, set[str]] = {}
-                for row in self.database.rows(connection, owner, unique_ids).values():
+                for row in self.database.rows(connection, owner, unique_ids, content=False).values():
                     metadata = json.loads(row["metadata_json"])
                     kind, old_names = held_sets(metadata) or ("", ())
                     _, new_names = held_sets(patched_metadata(metadata, patch_of(metadata))) or ("", ())
@@ -427,7 +433,7 @@ class ItemWrites:
                 )
             self.database.lock_scenarios(connection, owner, marked)
             # A patch merges into the whole metadata, so a concurrent patch must read after this one commits.
-            existing = self.database.rows(connection, owner, unique_ids, lock=True)
+            existing = self.database.rows(connection, owner, unique_ids, lock=True, content=False)
             missing = [item_id for item_id in unique_ids if item_id not in existing]
             if missing:
                 raise ItemNotFoundError(f"{owner!r} stores no item {missing[0]!r}")
@@ -493,13 +499,13 @@ class ItemWrites:
     def replace_task(self, owner: str, item_id: str, files: Path | TaskFilesReference) -> StoredItem:
         check_owner(owner)
         with self.database.transaction() as connection:
-            row = self.database.rows(connection, owner, [item_id]).get(item_id)
+            row = self.database.rows(connection, owner, [item_id], content=False).get(item_id)
             if row is None:
                 raise ItemNotFoundError(f"{owner!r} stores no item {item_id!r}")
             metadata = json.loads(row["metadata_json"])
             # The locks order this write with the other writes of the item's scenarios, as an update does.
             self.item_uses.lock_uses(connection, owner, [metadata])
-            row = self.database.rows(connection, owner, [item_id], lock=True)[item_id]
+            row = self.database.rows(connection, owner, [item_id], lock=True, content=False)[item_id]
             stored = StoredItem(row["sequence"], owner, item_id, metadata, row["digest"])
             digest = replaced_task_digest(owner, stored, files, self.database.task_files)
             if digest == stored.digest:
@@ -513,8 +519,8 @@ class ItemWrites:
 
     def replace_trajectory(self, owner: str, item_id: str, content: Mapping[str, Any]) -> StoredItem:
         check_owner(owner)
-        with self.database.transaction() as connection:
-            row = self.database.rows(connection, owner, [item_id]).get(item_id)
+        with self.database.transaction(read_only=True) as connection:
+            row = self.database.rows(connection, owner, [item_id], content=False).get(item_id)
         if row is None:
             raise ItemNotFoundError(f"{owner!r} stores no item {item_id!r}")
         found = StoredItem(row["sequence"], owner, item_id, json.loads(row["metadata_json"]), row["digest"])
@@ -531,7 +537,7 @@ class ItemWrites:
         with self.database.transaction() as connection:
             # The locks order this write with the other writes of the item's scenarios, as an update does.
             self.item_uses.lock_uses(connection, owner, [found.metadata])
-            row = self.database.rows(connection, owner, [item_id], lock=True).get(item_id)
+            row = self.database.rows(connection, owner, [item_id], lock=True, content=False).get(item_id)
             if row is None:
                 raise ItemNotFoundError(f"{owner!r} stores no item {item_id!r}")
             stored = StoredItem(row["sequence"], owner, item_id, json.loads(row["metadata_json"]), row["digest"])

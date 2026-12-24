@@ -33,6 +33,7 @@ from reef.control.trainers.recipe_calls import RecipeCall, RecipeCalls
 from reef.core.evaluation.calls import EvaluationCall, EvaluationCallSummary
 from reef.evaluation.activation import AlwaysActivate, NeverActivate, activation_reference
 from reef.protocol.base import ReefError
+from reef.storage.data.items import ItemConflictError
 from reef.storage.data.queries import ItemFilter
 
 
@@ -168,7 +169,7 @@ def test_an_evaluation_that_a_recipe_asks_for_starts_once_and_gives_its_end_back
 
 @pytest.mark.integration
 def test_reefs_processor_writes_the_rollouts_with_the_score_into_a_trajectory_set(
-    dispatcher_stack, tmp_path: Path
+    dispatcher_stack, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
 
@@ -208,12 +209,78 @@ def test_reefs_processor_writes_the_rollouts_with_the_score_into_a_trajectory_se
             assert len(items) == result["trajectory_count"], "a second start of the run writes no duplicate items"
 
             # Without min_score, every scored rollout stays; another run writes another set.
+            create_calls = 0
+            original_create = store.create
+
+            def counting_create(owner, items):
+                nonlocal create_calls
+                create_calls += 1
+                return original_create(owner, items)
+
+            monkeypatch.setattr(store, "create", counting_create)
             await asyncio.to_thread(
                 processor.start, "s", "s", "run-2", {"evaluation_id": evaluation_id, "name": "all"}
             )
+            monkeypatch.undo()
+            assert create_calls == 1
             everything = processor.end("s", "s", "run-2")
             assert (everything["read"], everything["kept"]) == (2, 2) and everything["set"] != result["set"]
             assert everything["trajectory_count"] == 3
+
+            # A conflict of the last rollout refuses only its own items: the rollouts before it stay.
+            creates: list[list[str]] = []
+
+            def rollout_of_item(item_id: str) -> str:
+                return item_id.rsplit(".", 1)[0]
+
+            def conflicting_create(owner, items):
+                creates.append([item.item_id for item in items])
+                if any(rollout_of_item(item.item_id) == rollout_of_item(creates[0][-1]) for item in items):
+                    raise ItemConflictError("a replay with other content")
+                return original_create(owner, items)
+
+            monkeypatch.setattr(store, "create", conflicting_create)
+            conflict = {"evaluation_id": evaluation_id, "name": "conflict"}
+            with pytest.raises(ItemConflictError):
+                await asyncio.to_thread(processor.start, "s", "s", "run-conflict", conflict)
+            monkeypatch.undo()
+            (conflicting,) = store.stored_sets.read("s", "trajectory_set", source_key="recipe-run:s:run-conflict")
+            stayed = store.query("s", ItemFilter(kind="trajectory", trajectory_set=conflicting.name), content=False)
+            earlier = [
+                item_id for item_id in creates[0] if rollout_of_item(item_id) != rollout_of_item(creates[0][-1])
+            ]
+            assert earlier and sorted(item.item_id for item in stayed) == sorted(earlier)
+
+            # A group that fails where each of its rollouts does not, as a segment write can, writes each rollout.
+            def failing_group(owner, items):
+                if len({rollout_of_item(item.item_id) for item in items}) > 1:
+                    raise OSError("the segment file is not writable")
+                return original_create(owner, items)
+
+            monkeypatch.setattr(store, "create", failing_group)
+            grouped = {"evaluation_id": evaluation_id, "name": "grouped"}
+            await asyncio.to_thread(processor.start, "s", "s", "run-group", grouped)
+            monkeypatch.undo()
+            assert processor.end("s", "s", "run-group")["trajectory_count"] == 3
+
+            # A failed read of a later rollout also keeps the rollouts read before it.
+            reconstruct = reads.iter_rollout_trajectories
+            reconstructed: list[int] = []
+
+            def failing_reconstruction(*args, **kwargs):
+                reconstructed.append(len(reconstructed))
+                if len(reconstructed) > 1:
+                    raise OSError("the rollout's calls are not readable")
+                return reconstruct(*args, **kwargs)
+
+            monkeypatch.setattr(reads, "iter_rollout_trajectories", failing_reconstruction)
+            with pytest.raises(OSError, match="not readable"):
+                await asyncio.to_thread(
+                    processor.start, "s", "s", "run-read", {"evaluation_id": evaluation_id, "name": "read"}
+                )
+            monkeypatch.undo()
+            (partial,) = store.stored_sets.read("s", "trajectory_set", source_key="recipe-run:s:run-read")
+            assert store.query("s", ItemFilter(kind="trajectory", trajectory_set=partial.name), content=False)
 
             for refused, message in (
                 ({"evaluation_id": "none", "name": "x"}, "has no evaluation 'none'"),
