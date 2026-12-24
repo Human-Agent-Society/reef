@@ -76,6 +76,18 @@ def parse_sse_payload(data: str) -> dict[str, Any] | None:
     return payload if isinstance(payload, dict) else None
 
 
+def is_unreadable_json(data: str) -> bool:
+    """Whether ``data`` is JSON text that json cannot read: an integer with more digits than Python converts, or
+    arrays or objects nested too deep. Text that is not JSON is not unreadable JSON."""
+    try:
+        json.loads(data)
+    except json.JSONDecodeError:
+        return False
+    except JSON_READ_ERRORS:
+        return True
+    return False
+
+
 def is_terminal_sse_payload(path: str, data: str, payload: Mapping[str, Any] | None) -> bool:
     """Whether an SSE frame with ``data`` and parsed ``payload`` ends the stream for ``path``."""
     if path == "/v1/chat/completions":
@@ -637,6 +649,7 @@ __all__ = [
     "argument_text",
     "frame_ends_stream",
     "is_terminal_sse_payload",
+    "is_unreadable_json",
     "parse_sse_payload",
     "remaining_tool_arguments",
     "sse_frame",

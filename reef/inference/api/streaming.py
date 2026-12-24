@@ -15,6 +15,7 @@ from reef.core.errors import INFERENCE_ABORT_ERROR
 from reef.inference.chat_streaming import (
     is_error_event,
     is_terminal_sse_payload,
+    is_unreadable_json,
     parse_sse_payload,
     payload_failure,
     sse_frame,
@@ -332,6 +333,10 @@ class SSERelay:
                     continue
                 parsed = payload if part == data else parse_sse_payload(part)
                 if parsed is None:
+                    # The relay cannot tell whether such a payload reports a failure, so the call does not count as
+                    # complete. The frame still goes to the client.
+                    if is_unreadable_json(part):
+                        failure = failure or "the provider sent an event that json cannot read"
                     continue
                 failure = failure or payload_failure(parsed)
                 if not self.text_done and not self.captured_stream:

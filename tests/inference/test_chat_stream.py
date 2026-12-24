@@ -10,6 +10,7 @@ from reef.inference.chat_streaming import (
     _AnthropicEventWriter,
     _OpenAIChunkWriter,
     frame_ends_stream,
+    is_unreadable_json,
     sse_failure,
     sse_frame,
     sse_payloads,
@@ -112,6 +113,9 @@ def test_a_frame_that_json_cannot_read_ends_a_stream_only_with_an_event_of_its_o
     assert sse_payloads(deep) == ["[" * 100000 + f"\n{terminal}"]
     assert not frame_ends_stream("/v1/responses", deep)
     assert sse_failure(deep) is None and sse_failure(f'data: {{"n": {number}}}\n\n'.encode()) is None
+    # Text that is not JSON, and JSON that json reads, is not unreadable JSON.
+    assert is_unreadable_json(f'{{"n": {number}}}') and is_unreadable_json("[" * 100000)
+    assert not is_unreadable_json("not json") and not is_unreadable_json("[1, 2]")
 
 
 @pytest.mark.unit

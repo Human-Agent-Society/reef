@@ -249,12 +249,20 @@ def test_sse_relay_aggregates_text_in_single_pass_and_stream_record_reuses_it() 
     assert "message" not in skipped
 
 
-def test_a_relay_reads_a_payload_that_json_cannot_read_as_no_payload() -> None:
+@pytest.mark.parametrize(
+    "unreadable",
+    [
+        pytest.param(b'data: {"n": ' + b"1" * 5000 + b"}\n\n", id="number-too-long"),
+        pytest.param(b"data: " + b"[" * 100000 + b"\n\n", id="nested-too-deep"),
+        pytest.param(b'data: {"n": ' + b"1" * 5000 + b'}\ndata: {"choices":[]}\n\n', id="number-too-long-joined"),
+    ],
+)
+def test_a_relay_forwards_a_payload_that_json_cannot_read_and_fails_the_call(unreadable: bytes) -> None:
     # An integer with more digits than Python converts, and arrays nested deeper than the stack, make json raise
-    # ValueError and RecursionError. Such a payload is forwarded, and the payloads around it still count.
+    # ValueError and RecursionError. Such a payload can hide a failure, so the call fails, but the relay goes on.
     frames = (
-        b'data: {"n": ' + b"1" * 5000 + b'}\ndata: {"choices":[{"index":0,"delta":{"content":"A"}}]}\n\n',
-        b"data: " + b"[" * 100000 + b"\n\n",
+        b'data: {"choices":[{"index":0,"delta":{"content":"A"}}]}\n\n',
+        unreadable,
         b'data: {"choices":[{"index":0,"delta":{"content":"B"}}]}\n\n',
         b"data: [DONE]\n\n",
     )
@@ -262,7 +270,8 @@ def test_a_relay_reads_a_payload_that_json_cannot_read_as_no_payload() -> None:
     relay = SSERelay("/v1/chat/completions", sink, for_codex=False, captured_stream=False)
     for frame in frames:
         asyncio.run(relay.feed(frame))
-    assert relay.terminal == frames[-1] and relay.error is None
+    assert relay.terminal == frames[-1]
+    assert relay.error == relay.stream_error == "the provider sent an event that json cannot read"
     assert sink.written == list(frames[:-1])
     assert relay.aggregated_text == "AB"
 
