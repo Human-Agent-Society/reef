@@ -951,7 +951,7 @@ def test_session_records_failure_cause_for_verifier_and_sandbox_failures(tmp_pat
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("failure", ["malformed_json", "missing_key", "os_error"])
+@pytest.mark.parametrize("failure", ["malformed_json", "missing_key", "invalid_exception_shape", "os_error"])
 def test_training_rollout_failure_cause_ignores_unreadable_or_malformed_result_json(
     tmp_path: Path, monkeypatch, failure: str
 ) -> None:
@@ -961,6 +961,8 @@ def test_training_rollout_failure_cause_ignores_unreadable_or_malformed_result_j
         (trial / "result.json").write_text("{not json", encoding="utf-8")
     elif failure == "missing_key":
         (trial / "result.json").write_text("{}", encoding="utf-8")
+    elif failure == "invalid_exception_shape":
+        (trial / "result.json").write_text('{"exception_info": []}', encoding="utf-8")
     else:
 
         def raise_os_error(trial_uri: str | None) -> str | None:

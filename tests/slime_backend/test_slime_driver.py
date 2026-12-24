@@ -649,6 +649,29 @@ def test_ordinary_driver_failure_preserves_metrics_and_driver_log_tail(tmp_path,
 
 
 @pytest.mark.unit
+def test_driver_cleanup_failure_after_result_preserves_metrics_and_log_tail(parsed) -> None:
+    component = Component(SETTINGS)
+    component.script = (
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        f"(Path(sys.argv[1]) / {DRIVER_RESULT_FILE!r}).write_text(json.dumps({{'metrics': {{'trained_steps': 2}}}}))\n"
+        "print('cleanup exploded')\n"
+        "raise SystemExit(2)\n"
+    )
+    component.start_jobs()
+    try:
+        component.submit(sft_job(component))
+        status = finished(component, "job-0")
+        assert status.state == "failed"
+        assert status.error.startswith("JobFailedWithMetricsError: the Slime driver exited with 2")
+        assert "cleanup exploded" in status.error
+        assert status.metrics == {"trained_steps": 2}
+        assert not (component.job_directory("job-0") / DRIVER_ERROR_FILE).exists()
+    finally:
+        component.close()
+
+
+@pytest.mark.unit
 def test_a_close_that_fails_after_a_recorded_error_joins_that_error(tmp_path, monkeypatch) -> None:
     metrics = {"failed_rollouts": 1, "trained_steps": 0}
     calls: dict[str, Any] = {}

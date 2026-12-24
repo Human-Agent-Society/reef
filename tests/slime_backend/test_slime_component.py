@@ -43,7 +43,7 @@ from reef.protocol.samples import TaskSample, TrajectorySample
 from reef.protocol.training.job_data import JobData, trajectories
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.durable_files import read_json, write_json
-from reef.train.component import ScenarioRoot
+from reef.train.component import JobFailedWithMetricsError, ScenarioRoot
 from reef.train.learning_rate import LearningRateSchedule, LearningRateScheduleState
 from reef.train.local_jobs import CHECKPOINTS_FILE
 from reef.train.objectives import TrainingSignal, next_steps
@@ -294,6 +294,60 @@ def test_an_ordinary_trajectory_failure_after_a_step_records_trained_steps(tmp_p
         stack.component.run(job, directory)
     assert [checkpoint.step for checkpoint in stack.component.saved(directory)] == [1]
     assert read_json(directory / DRIVER_ERROR_FILE) == {"metrics": {"trained_steps": 1}}
+
+
+@pytest.mark.unit
+def test_trajectory_metrics_failure_after_a_step_merges_trained_steps(tmp_path, stacks, monkeypatch) -> None:
+    stack = stacks(tmp_path)
+    original_train_and_save = stack.component.train_and_save
+
+    def fail_on_second(job, directory, rollout, payload):
+        if rollout.step == 2:
+            raise JobFailedWithMetricsError("hook failed", {"custom_metric": 7})
+        return original_train_and_save(job, directory, rollout, payload)
+
+    monkeypatch.setattr(stack.component, "train_and_save", fail_on_second)
+    job = TrainingJob(
+        "job-0",
+        "slime",
+        stack.component.base_start,
+        job_data_ref(batch_for(0)),
+        {**parameters("sft"), "save_interval": 1},
+        scenario="s",
+    )
+    directory = stack.component.job_directory(job.job_id)
+    directory.mkdir(parents=True)
+    with pytest.raises(JobFailedWithMetricsError, match="hook failed") as caught:
+        stack.component.run(job, directory)
+    assert [checkpoint.step for checkpoint in stack.component.saved(directory)] == [1]
+    assert caught.value.metrics == {"custom_metric": 7, "trained_steps": 1}
+
+
+@pytest.mark.unit
+def test_trajectory_post_train_failure_counts_completed_training_step(tmp_path, stacks, monkeypatch) -> None:
+    stack = stacks(tmp_path)
+    original_save_model = stack.group.save_model
+
+    def fail_on_second_save(rollout_id: int, force_sync: bool = False) -> None:
+        if rollout_id == 1:
+            raise RuntimeError("save failed")
+        original_save_model(rollout_id, force_sync=force_sync)
+
+    monkeypatch.setattr(stack.group, "save_model", fail_on_second_save)
+    job = TrainingJob(
+        "job-0",
+        "slime",
+        stack.component.base_start,
+        job_data_ref(batch_for(0)),
+        {**parameters("sft"), "save_interval": 1},
+        scenario="s",
+    )
+    directory = stack.component.job_directory(job.job_id)
+    directory.mkdir(parents=True)
+    with pytest.raises(RuntimeError, match="save failed"):
+        stack.component.run(job, directory)
+    assert [checkpoint.step for checkpoint in stack.component.saved(directory)] == [1]
+    assert read_json(directory / DRIVER_ERROR_FILE) == {"metrics": {"trained_steps": 2}}
 
 
 @pytest.mark.unit

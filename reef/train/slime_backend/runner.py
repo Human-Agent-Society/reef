@@ -173,6 +173,8 @@ class SlimeJobRunner(SlimeJobs):
         #: Whether the actor loaded that rollout without its optimizer state, until a job reports it in its metrics.
         #: The actor's own arguments decide it: a role override of ``no_load_optim`` applies to the actor alone.
         self.optimizer_restarted = self.loaded_rollout_id is not None and role_arguments(args, "actor").no_load_optim
+        #: Completed training steps for the active trajectory job, updated before metric collection or saving.
+        self.job_trained_steps = 0
         super().__init__(args, lora=lora)
         # A job that continues an earlier rollout saves after the latest one, which Megatron's tracker names, so no
         # two rollouts share an ID.
@@ -357,7 +359,7 @@ class SlimeJobRunner(SlimeJobs):
                         step_offset=first,
                     )
         metrics: dict[str, Any] = {**prepared.metrics, **rollout_metrics}
-        trained_steps = done
+        self.job_trained_steps = done
         try:
             for first, last in runs:
                 if self.stopping(directory):
@@ -389,13 +391,15 @@ class SlimeJobRunner(SlimeJobs):
                     if self.optimizer_restarted:
                         metrics["optimizer_restarted"] = 1
                         self.optimizer_restarted = False
-                trained_steps = last
-        except JobFailedWithMetricsError:
-            raise
+                self.job_trained_steps = last
+        except JobFailedWithMetricsError as exc:
+            raise JobFailedWithMetricsError(
+                str(exc), {**exc.metrics, "trained_steps": self.job_trained_steps}
+            ) from exc
         except Exception:
-            write_json(directory / DRIVER_ERROR_FILE, {"metrics": {"trained_steps": trained_steps}})
+            write_json(directory / DRIVER_ERROR_FILE, {"metrics": {"trained_steps": self.job_trained_steps}})
             raise
-        metrics["trained_steps"] = trained_steps
+        metrics["trained_steps"] = self.job_trained_steps
         return metrics
 
     def recovered_schedule(self, rollout: SlimeRound, owned: bool) -> LearningRateScheduleState | None:
@@ -466,6 +470,7 @@ class SlimeJobRunner(SlimeJobs):
                 critic_group=self.critic_group,
                 resolve=self.resolve,
             )
+            self.job_trained_steps = rollout.step
             metrics = next(
                 (dict(value) for value in result.worker_results if isinstance(value, Mapping) and value), {}
             )
@@ -661,6 +666,7 @@ class SlimeJobRunner(SlimeJobs):
                 else:
                     task_reward = None
                 self.resolve(self.group.async_train(rollout_id, data))
+                trained_steps = step
                 if self.optimizer_restarted:
                     metrics["optimizer_restarted"] = 1
                     self.optimizer_restarted = False
@@ -670,7 +676,6 @@ class SlimeJobRunner(SlimeJobs):
                 if task_reward is not None:
                     rollout_metrics["rollout/raw_reward"] = task_reward
                 metrics.update(rollout_metrics)
-                trained_steps = step
                 if step % interval and step != total:
                     self.next_rollout_id = rollout_id + 1
                     continue

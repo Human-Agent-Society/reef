@@ -291,7 +291,7 @@ def training_rollout_failure_cause(rollout: TaskRollout) -> str:
         return "provider_unavailable"
     try:
         exception_type = trial_exception_type(rollout.trial_uri)
-    except (OSError, ValueError, KeyError):
+    except (OSError, ValueError, KeyError, TypeError):
         exception_type = None
     if exception_type in SANDBOX_CAPACITY_ERRORS:
         return "sandbox_capacity"

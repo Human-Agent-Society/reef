@@ -639,8 +639,8 @@ class SlimeTrainingComponent(SlimeJobs):
         A driver with a pipe for its next job becomes ``idle_driver`` when the job saved a checkpoint and is still
         ``reusable_job``. The call stops every other driver. The metrics are empty when the job was cancelled or the
         component closes. ``JobFailedWithMetricsError`` or ``TooManyRolloutsFailedError``: the driver recorded failure
-        metrics in ``DRIVER_ERROR_FILE``. ``RuntimeError``: the driver failed without recorded metrics, or ended
-        without ``DRIVER_RESULT_FILE``.
+        metrics in ``DRIVER_ERROR_FILE``, or exited non-zero after writing metrics to ``DRIVER_RESULT_FILE``.
+        ``RuntimeError``: the driver failed without recorded metrics, or ended without ``DRIVER_RESULT_FILE``.
         """
         is_idle = False
         try:
@@ -674,6 +674,9 @@ class SlimeTrainingComponent(SlimeJobs):
             message = f"the Slime driver exited with {driver.returncode}; the end of {DRIVER_LOG}:\n{tail}"
             if error_result is not None and isinstance(error_result.get("metrics"), Mapping):
                 raise JobFailedWithMetricsError(message, error_result["metrics"])
+            result = read_json(directory / DRIVER_RESULT_FILE)
+            if result is not None and isinstance(result.get("metrics"), Mapping):
+                raise JobFailedWithMetricsError(message, result["metrics"])
             raise RuntimeError(message)
         result = read_json(directory / DRIVER_RESULT_FILE)
         if result is None:

@@ -367,6 +367,23 @@ def test_an_ordinary_loop_failure_after_a_step_records_trained_steps(tmp_path, t
 
 
 @pytest.mark.unit
+def test_metrics_collection_failure_after_async_train_records_trained_steps(tmp_path, task_stack, monkeypatch) -> None:
+    stack, _, _ = task_stack
+
+    def fail_pop_metrics():
+        raise RuntimeError("metrics pop failed")
+
+    monkeypatch.setattr(stack.group, "async_pop_metrics", fail_pop_metrics)
+    job = task_job(stack, tmp_path, count=4, save_interval=1)
+    directory = stack.component.job_directory(job.job_id)
+    directory.mkdir(parents=True)
+    with pytest.raises(RuntimeError, match="metrics pop failed"):
+        stack.component.run(job, directory)
+    assert stack.component.saved(directory) == ()
+    assert read_json(directory / DRIVER_ERROR_FILE) == {"metrics": {"trained_steps": 1}}
+
+
+@pytest.mark.unit
 def test_max_failed_fraction_includes_rollouts_from_earlier_resumed_driver(tmp_path, task_stack, monkeypatch) -> None:
     stack, _, group = task_stack
     job = task_job(stack, tmp_path, count=4, save_interval=1, harbor_overrides={"max_failed_fraction": 0.4})
