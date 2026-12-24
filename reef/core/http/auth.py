@@ -195,8 +195,9 @@ def signed_download_url(request: web.Request, expires_in_seconds: int) -> tuple[
 
     The URL is the request's raw path with its ``DOWNLOAD_PARAMETERS``, ``expires`` and ``signature``. Raise
     ``ValueError`` for an ``expires_in_seconds`` outside 1 to ``MAX_DOWNLOAD_URL_SECONDS``. Raise
-    ``NotImplementedError`` when authentication is enabled without configured service tokens, so Reef cannot sign
-    the URL.
+    ``RequestStatusError`` with status 403 and code ``forbidden`` when a signed download credential tries to issue
+    another download URL. Raise ``NotImplementedError`` when authentication is enabled without configured service
+    tokens, so Reef cannot sign the URL.
     """
     if not 1 <= expires_in_seconds <= MAX_DOWNLOAD_URL_SECONDS:
         raise ValueError(f"expires_in must be 1 to {MAX_DOWNLOAD_URL_SECONDS} seconds")
@@ -208,6 +209,11 @@ def signed_download_url(request: web.Request, expires_in_seconds: int) -> tuple[
     if digest is None:
         digest = request.get(SIGNING_DIGEST)
     if digest is None and request.get(AUTH_ENABLED, False):
+        caller = request.get(CALLER)
+        if caller is not None and caller.principal == "download":
+            raise RequestStatusError(
+                "signed download credentials cannot issue download URLs", code="forbidden", status=403
+            )
         raise NotImplementedError("signed download URLs require service tokens when custom authorization is enabled")
     if digest is not None:
         query.update(expires=str(expires_at), signature=download_signature(digest, raw_path, parameters, expires_at))
@@ -499,6 +505,15 @@ def scoped_credential_caller(
     authorizer can never bypass round token checks.
     """
     presented = presented_credential(request)
+    if (
+        presented is not None
+        and accepted
+        and evaluation_accepted
+        and request.method == "POST"
+        and EVALUATION_ROUTES.match(request.rel_url.raw_path) is not None
+        and constant_time_match(token_digest(presented), evaluation_accepted)
+    ):
+        return Caller(principal="evaluation", admin=False)
     if presented is not None and presented.startswith(ROUND_TOKEN_PREFIX):
         if accepted and round_token_opens(request, presented, accepted):
             round_cred = request[ROUND_CREDENTIAL]
@@ -510,14 +525,6 @@ def scoped_credential_caller(
         return Caller(principal="page", admin=False)
     if download_signature_opens(request, accepted):
         return Caller(principal="download", admin=False)
-    if (
-        presented is not None
-        and evaluation_accepted
-        and request.method == "POST"
-        and EVALUATION_ROUTES.match(request.rel_url.raw_path) is not None
-        and constant_time_match(token_digest(presented), evaluation_accepted)
-    ):
-        return Caller(principal="evaluation", admin=False)
     return None
 
 
@@ -614,20 +621,24 @@ def create_authentication_middleware(
        without calling ``authorizer.authorize``, so probes stay reachable. It
        receives ``Caller(principal="anonymous", admin=True)`` only when the
        default bearer authorizer runs with no tokens; otherwise ``admin=False``.
-    3. For every other request, the middleware records ``AUTH_ENABLED`` and,
-       when service ``tokens`` are configured, ``SIGNING_DIGEST`` on the
+    3. For every other request, the middleware records ``AUTH_ENABLED`` on the
        request. When a custom ``authorizer`` (other than
        ``BearerTokenAuthorizer`` itself) is supplied, it calls
-       ``scoped_credential_caller`` first. A valid scoped credential returns
-       its non-admin ``Caller`` without calling ``authorizer.authorize``. An
-       invalid or expired ``reef-round.*`` token raises 401 ``unauthenticated``
-       without calling ``authorizer.authorize``.
+       ``scoped_credential_caller`` first, using the authorizer's own digests
+       for ``BearerTokenAuthorizer`` subclasses and the middleware's configured
+       digests otherwise. A valid scoped credential returns its non-admin
+       ``Caller`` without calling ``authorizer.authorize`` and without setting
+       ``SIGNING_DIGEST``. An invalid or expired ``reef-round.*`` token raises
+       401 ``unauthenticated`` without calling ``authorizer.authorize``.
     4. Otherwise, it calls ``await authorizer.authorize(request, route, target)``.
        ``route`` is looked up from ``REGISTERED_ROUTES`` by resource and HTTP
        method (None for custom routes), and ``target`` comes from
        ``route.target`` (``RouteTarget(None, None)`` when ``route`` is None).
-       A raised ``RequestStatusError`` is translated with
-       ``translate_model_error`` on model routes and ``translate_error`` elsewhere.
+       For custom ``authorizer`` paths, when service ``tokens`` are configured
+       and ``authorize`` accepts the request, the middleware records
+       ``SIGNING_DIGEST`` on the request. A raised ``RequestStatusError`` is
+       translated with ``translate_model_error`` on model routes and
+       ``translate_error`` elsewhere.
     5. The returned ``Caller`` is stored under ``CALLER``, and ``caller.admin``
        is mirrored under ``SERVICE_CREDENTIAL`` (``holds_service_token``).
 
@@ -640,19 +651,26 @@ def create_authentication_middleware(
     ``EVALUATION_ROUTES`` POST). A failed check raises 401 ``unauthenticated``.
     """
 
-    sorted_tokens = sorted(normalize_tokens(tokens))
+    sorted_tokens = tuple(sorted(normalize_tokens(tokens)))
+    eval_tokens = tuple(sorted(normalize_tokens(evaluation_tokens)))
     accepted = tuple(token_digest(token) for token in sorted_tokens)
-    evaluation_accepted = tuple(token_digest(token) for token in normalize_tokens(evaluation_tokens))
+    evaluation_accepted = tuple(token_digest(token) for token in eval_tokens)
     signing_digest = accepted[0] if accepted else None
     auth_enabled = authorizer is not None or bool(accepted)
     if authorizer is None:
-        active: RequestAuthorizer = BearerTokenAuthorizer(tokens, evaluation_tokens=evaluation_tokens)
+        active: RequestAuthorizer = BearerTokenAuthorizer(sorted_tokens, evaluation_tokens=eval_tokens)
         unauthenticated_default = not accepted
     else:
         active = authorizer
         unauthenticated_default = False
-    # BearerTokenAuthorizer verifies scoped credentials with its own digests; any other authorizer
-    # (including a subclass) runs behind Reef's scoped-credential check.
+    if isinstance(active, BearerTokenAuthorizer):
+        scoped_accepted = active.accepted
+        scoped_eval_accepted = active.evaluation_accepted
+    else:
+        scoped_accepted = accepted
+        scoped_eval_accepted = evaluation_accepted
+    # BearerTokenAuthorizer verifies scoped credentials inside authorize(); custom authorizers and
+    # subclasses run behind the middleware's scoped-credential check with aligned digests.
     check_scoped_in_middleware = type(active) is not BearerTokenAuthorizer
 
     @web.middleware
@@ -672,8 +690,6 @@ def create_authentication_middleware(
             request[SERVICE_CREDENTIAL] = unauthenticated_default
             return await handler(request)
         request[AUTH_ENABLED] = auth_enabled
-        if signing_digest is not None:
-            request[SIGNING_DIGEST] = signing_digest
         target = (
             route.target(request.match_info, request.headers, request.query)
             if route is not None
@@ -681,11 +697,13 @@ def create_authentication_middleware(
         )
         try:
             if check_scoped_in_middleware:
-                scoped = scoped_credential_caller(request, accepted, evaluation_accepted)
+                scoped = scoped_credential_caller(request, scoped_accepted, scoped_eval_accepted)
                 if scoped is not None:
                     caller = scoped
                 else:
                     caller = await active.authorize(request, route, target)
+                    if signing_digest is not None:
+                        request[SIGNING_DIGEST] = signing_digest
             else:
                 caller = await active.authorize(request, route, target)
         except RequestStatusError as exc:
