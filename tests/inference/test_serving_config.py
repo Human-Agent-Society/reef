@@ -22,6 +22,7 @@ from reef.inference.contracts import InferenceHandler
 from reef.inference.engine_contracts import FixedEngineClients
 from reef.inference.types import InferenceArtifact
 from reef.protocol.base import JsonValue
+from reef.storage.sql.coordination.store import open_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 CHAT = {"model": "reef", "messages": [{"role": "user", "content": "hello"}]}
@@ -105,7 +106,9 @@ def test_serving_artifacts_follow_control_without_a_new_commit(tmp_path, change)
             backends,
             live=live_objects(StubTrainingComponent(tmp_path / role / "checkpoints"), runtime),
             scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
-            coordination=memory_coordination(),
+            coordination=open_coordination(
+                "sqlite", agent_record_dir=str(tmp_path / "records"), record_database_url=None
+            ),
             components=frozenset({role}),
             local_artifact_dir=tmp_path / role,
         )

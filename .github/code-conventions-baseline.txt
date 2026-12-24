@@ -471,7 +471,7 @@ underscore-name|reef/harness/runs/model_binding.py|2
 underscore-name|reef/harness/runs/trajectory.py|1
 underscore-name|reef/inference/api/streaming.py|1
 underscore-name|reef/inference/chat.py|22
-underscore-name|reef/inference/chat_streaming.py|21
+underscore-name|reef/inference/chat_streaming.py|20
 underscore-name|reef/inference/contracts.py|2
 underscore-name|reef/inference/engines/control.py|18
 underscore-name|reef/inference/engines/recovery.py|1
@@ -498,7 +498,7 @@ underscore-name|reef/protocol/reports.py|8
 underscore-name|reef/routing/managed/deployment_controller_policy.py|1
 underscore-name|reef/storage/scenario/commit_history.py|23
 underscore-name|reef/storage/scenario/samples.py|2
-underscore-name|reef/storage/sql/coordination/work_queue.py|1
+underscore-name|reef/storage/sql/coordination/work_queue_claims.py|1
 underscore-name|reef/storage/sql/scenario/commits.py|11
 underscore-name|reef/storage/sql/scenario/database.py|3
 underscore-name|reef/storage/sql/scenario/postgres.py|16

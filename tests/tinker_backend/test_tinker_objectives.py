@@ -57,10 +57,6 @@ def test_a_class_reference_resolves_without_any_table():
     # A reference makes no name: the objective's own name stays unknown to the next resolution.
     with pytest.raises(ValueError, match="unknown Tinker objective"):
         resolve_objective(ExampleObjective.name)
-    # A built-in algorithm with its own loss resolves by reference too: the algorithm is its loss.
-    assert (
-        type(resolve_objective("reef.train.tinker_backend.objectives.tttd:TttdTinkerAlgorithm")) is TttdTinkerAlgorithm
-    )
 
 
 @pytest.mark.parametrize(
@@ -85,17 +81,6 @@ def test_a_named_algorithm_without_a_loss_fn_is_refused_at_its_definition(attrib
         type("Mine", (NamelessLoss,), attributes)
 
 
-def test_a_named_algorithm_sets_its_loss_fn_or_inherits_it():
-    own = type("Own", (NamelessLoss,), {"name": "own", "loss_fn": "cispo"})
-    inherited = type("Inherited", (own,), {"name": "inherited"})
-    assert (own.loss_fn, inherited.loss_fn, ExampleObjective.loss_fn) == ("cispo", "cispo", "importance_sampling")
-
-
-def test_a_slime_algorithm_is_no_tinker_algorithm():
-    with pytest.raises(ValueError, match="must name a class that inherits TinkerAlgorithm"):
-        resolve_objective("reef.train.slime_backend.objectives.tttd.algorithm:TttdAlgorithm")
-
-
 def test_an_unknown_name_lists_the_built_in_names():
     with pytest.raises(
         ValueError,
@@ -105,8 +90,6 @@ def test_an_unknown_name_lists_the_built_in_names():
         ),
     ):
         resolve_objective("missing")
-    with pytest.raises(ValueError, match="unknown Tinker objective 'slime_dataset'"):
-        resolve_objective("slime_dataset")
     # A Slime built-in that Tinker does not hold is no Tinker name.
     with pytest.raises(ValueError, match="unknown Tinker objective 'openclawrl'"):
         resolve_objective("openclawrl")

@@ -30,7 +30,8 @@ from tests.routing.routing_fakes import (
 
 from reef.control.api.app import CONTROL_APPLICATION, create_app
 from reef.control.dispatcher import Dispatcher
-from reef.inference.api.streaming import is_terminal_sse_payload, parse_sse_payload, receipt_sse_events
+from reef.inference.api.streaming import receipt_sse_events
+from reef.inference.chat_streaming import is_terminal_sse_payload, parse_sse_payload
 from reef.routing.lifecycle import LifecycleSettings
 
 pytestmark = pytest.mark.unit

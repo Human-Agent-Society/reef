@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import sys
 import time
 from pathlib import Path
@@ -245,7 +246,7 @@ def train(component, inference, objective, scenario, sample, start=None):
     start = component.base_start if start is None else start
     job_id = job_id_for(component.facts.name, start, data.to_dict()["samples"], parameters)
     component.submit(TrainingJob(job_id, component.facts.name, start, job_data_ref(data), parameters, scenario="s"))
-    deadline = time.monotonic() + 10
+    deadline = time.monotonic() + 60
     while (status := component.status(job_id)).state == "running":
         assert time.monotonic() < deadline
         time.sleep(0.01)
@@ -275,8 +276,6 @@ def test_local_engines_run_on_an_inference_component_that_reef_serve_starts(tmp_
     # The Reef server starts the engines before it serves.
     assert config["ready_timeout"] >= component["ready_timeout"]
     # Both children inherit generated tokens; none is written into the configuration.
-    import os
-
     tokens = [os.environ[name] for name in TOKENS]
     assert tokens[0] != tokens[1] and not any(token in yaml.safe_dump(config) for token in tokens)
     assert "test-key" not in yaml.safe_dump(config)

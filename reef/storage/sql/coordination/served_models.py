@@ -32,7 +32,7 @@ from reef.core.work.queue import WorkItem
 from reef.protocol.base import JsonValue, canonical_json, require_text
 from reef.storage.coordination.served_models import ControlLeaseConflictError, ServedModelsWriter, ServingRequests
 from reef.storage.sql.coordination.control_lease import SQLControlLease
-from reef.storage.sql.coordination.database import SERVED_SEQUENCE, WORK_SEQUENCE, SequenceCounter
+from reef.storage.sql.coordination.database import SERVED_SEQUENCE, SequenceCounter
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 from reef.storage.sql.coordination.work_queue_rows import item_from_row
 
@@ -106,7 +106,7 @@ class SQLServedModels(ServedModelsWriter, ServingRequests):
                     return current
         table = self.tables.work_item
         with (
-            self.database.write(WORK_SEQUENCE) as (connection, counter),
+            self.work.changes(SERVING_QUEUE) as (connection, counter),
             self.database.counter(connection, SERVED_SEQUENCE) as served_counter,
         ):
             self.checked(connection, control_lease_number)
@@ -241,7 +241,7 @@ class SQLServedModels(ServedModelsWriter, ServingRequests):
         if not math.isfinite(stop_delay_seconds) or stop_delay_seconds < 0:
             raise ValueError("stop_delay_seconds must be finite and non-negative")
         moment = self.database.moment(now)
-        with self.database.write(WORK_SEQUENCE) as (connection, counter):
+        with self.work.changes(SERVING_QUEUE) as (connection, counter):
             self.checked_owner(connection, owner, worker_id, moment)
             held = self.work.held(connection, item.queue, item.id, worker_id, moment, claim=item)
             current = self.request_in(connection, item.scenario)
@@ -269,7 +269,7 @@ class SQLServedModels(ServedModelsWriter, ServingRequests):
         if item.queue != SERVING_QUEUE or item.kind != STOP_SERVING_KIND:
             raise ValueError("only serving cleanup work can complete a stop")
         moment = self.database.moment(now)
-        with self.database.write(WORK_SEQUENCE) as (connection, counter):
+        with self.work.changes(SERVING_QUEUE) as (connection, counter):
             self.checked_owner(connection, owner, worker_id, moment)
             held = self.work.held(connection, item.queue, item.id, worker_id, moment, claim=item)
             with self.database.counter(connection, SERVED_SEQUENCE) as served_counter:
@@ -317,7 +317,7 @@ class SQLServedModels(ServedModelsWriter, ServingRequests):
             ),
         )
         with (
-            self.database.write(WORK_SEQUENCE) as (connection, counter),
+            self.work.changes(SERVING_QUEUE) as (connection, counter),
             self.database.counter(connection, SERVED_SEQUENCE) as served_counter,
         ):
             self.checked_owner(connection, owner, worker_id, moment)

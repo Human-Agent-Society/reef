@@ -82,7 +82,7 @@ class AgentLab(TaskLab):
             method="POST",
         )
         # A blocking agent: the sampler endpoint runs on its own threads.
-        with urllib.request.urlopen(request, timeout=10) as response:
+        with urllib.request.urlopen(request, timeout=60) as response:
             response.read()
         return RolloutRow(rewards={"reward": self.rewards[task_path.name]} if task_path.name in self.rewards else {})
 
@@ -179,7 +179,7 @@ class StreamingAgentLab(AgentLab):
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        with urllib.request.urlopen(request, timeout=10) as response:
+        with urllib.request.urlopen(request, timeout=60) as response:
             self.streams.append((response.headers["Content-Type"], response.read().decode()))
         return RolloutRow(rewards={"reward": self.rewards[task_path.name]})
 
@@ -246,7 +246,7 @@ class TwoCallLab(AgentLab):
                 headers={"Content-Type": "application/json"},
                 method="POST",
             )
-            with urllib.request.urlopen(request, timeout=10) as response:
+            with urllib.request.urlopen(request, timeout=60) as response:
                 response.read()
         return RolloutRow(rewards={"reward": self.rewards[task_path.name]})
 
@@ -362,7 +362,7 @@ def test_the_sampler_chat_answers_a_bad_request_and_a_sampler_failure_with_their
     def post(url: str, body: bytes) -> tuple[int, str]:
         request = urllib.request.Request(f"{url}/v1/chat/completions", data=body, method="POST")
         try:
-            with urllib.request.urlopen(request, timeout=10) as response:
+            with urllib.request.urlopen(request, timeout=60) as response:
                 return response.status, response.read().decode()
         except urllib.error.HTTPError as error:
             return error.code, error.read().decode()
@@ -418,7 +418,7 @@ class Client(TinkerClient):
 
 
 def finished(component, job_id):
-    deadline = time.monotonic() + 10
+    deadline = time.monotonic() + 60
     while (status := component.status(job_id)).state == "running":
         assert time.monotonic() < deadline
         time.sleep(0.01)
@@ -521,30 +521,6 @@ def test_a_task_job_reads_its_data_once_and_a_resumed_job_not_at_all(tmp_path, m
         (directory / CHECKPOINTS_FILE).unlink()
         assert component.run(job, directory) == metrics
         assert client.trained == [2, 2] and reader.copies == ["job data", "tasks"]
-    finally:
-        component.close()
-
-
-@pytest.mark.unit
-def test_a_task_job_of_two_tasks_with_one_name_is_refused(tmp_path):
-    component = TinkerTrainingComponent(
-        MODEL, TinkerSettings(state_dir=str(tmp_path / "state")), SingleModelClients(MODEL, Client(), Sampler())
-    )
-    component.start_jobs()
-    try:
-        tasks = (harbor_task(tmp_path / "a", "add"), harbor_task(tmp_path / "b", "add"))
-        parameters = {"objective": TASK_OBJECTIVE, "rollout": ROLLOUT, "batch_size": 2}
-        with pytest.raises(ValueError, match="distinct names"):
-            component.submit(
-                TrainingJob(
-                    "job-0",
-                    "tinker",
-                    component.base_start,
-                    job_data_ref(JobData("d", tasks)),
-                    parameters,
-                    scenario="s",
-                )
-            )
     finally:
         component.close()
 

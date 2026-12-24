@@ -9,7 +9,10 @@ from reef.inference.chat_streaming import (
     StreamedToolCall,
     _AnthropicEventWriter,
     _OpenAIChunkWriter,
+    frame_ends_stream,
     sse_failure,
+    sse_frame,
+    sse_payloads,
     stream_error_frame,
 )
 
@@ -93,6 +96,25 @@ def test_stream_error_frame_is_detected_by_sse_failure(path: str, event_type: st
 
 
 @pytest.mark.unit
+def test_a_frame_that_json_cannot_read_ends_a_stream_only_with_an_event_of_its_own() -> None:
+    number = "1" * 5000
+    terminal = '{"type": "response.completed"}'
+    # One JSON value with an integer that Python does not convert: a line inside it is no event of its own.
+    one_value = f'data: {{"n": {number},\ndata: "a":\ndata: {terminal}\ndata: }}\n\n'.encode()
+    assert sse_payloads(one_value) == [f'{{"n": {number},\n"a":\n{terminal}\n}}']
+    assert not frame_ends_stream("/v1/responses", one_value)
+    # Several values, one on each line: each line is a payload.
+    several = f'data: {{"n": {number}}}\ndata: {terminal}\n\n'.encode()
+    assert sse_payloads(several) == [f'{{"n": {number}}}', terminal]
+    assert frame_ends_stream("/v1/responses", several)
+    # Data nested too deep to read is one payload, and no failure.
+    deep = ("data: " + "[" * 100000 + f"\ndata: {terminal}\n\n").encode()
+    assert sse_payloads(deep) == ["[" * 100000 + f"\n{terminal}"]
+    assert not frame_ends_stream("/v1/responses", deep)
+    assert sse_failure(deep) is None and sse_failure(f'data: {{"n": {number}}}\n\n'.encode()) is None
+
+
+@pytest.mark.unit
 def test_sse_relay_parses_each_frame_json_once(monkeypatch) -> None:
     import asyncio
 
@@ -145,3 +167,19 @@ def test_load_litellm_caches_loaded_module(monkeypatch) -> None:
     first = dialects_module.load_litellm()
     second = dialects_module.load_litellm()
     assert first is second and first == (fake_litellm, marker)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("event", "compact", "expected"),
+    [
+        (None, False, b'data: {"a": [1, "\xc3\xa9"], "b": null}\n\n'),
+        (None, True, b'data: {"a":[1,"\xc3\xa9"],"b":null}\n\n'),
+        ("delta", False, b'event: delta\ndata: {"a": [1, "\xc3\xa9"], "b": null}\n\n'),
+        ("delta", True, b'event: delta\ndata: {"a":[1,"\xc3\xa9"],"b":null}\n\n'),
+    ],
+)
+def test_sse_frame_writes_one_data_line_in_the_form_that_its_caller_asks_for(
+    event: str | None, compact: bool, expected: bytes
+) -> None:
+    assert sse_frame({"a": [1, "\u00e9"], "b": None}, event=event, compact=compact) == expected
