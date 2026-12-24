@@ -1174,8 +1174,7 @@ Make an artifact a candidate of the round. Without tests, the last candidate ser
    * - Error
      - When
    * - 400
-     - The artifact is of another component than the recipe's ``target``, it changes a part of the harness that needs a
-       person's review, or the round has 64 candidates
+     - The artifact is of another component than the recipe's ``target``, or the round has 64 candidates
    * - 404
      - The scenario has no such artifact
 
@@ -1630,8 +1629,7 @@ What `artifact_tree`_ gives.
        The harness adapter, such as ``pi``.
 
    ``parts`` : ``dict[str, dict[str, Any]]``
-       What the adapter takes, such as ``rules``: its ``path``, ``format``, ``renders``, ``holds`` and ``review``. A
-       round cannot change a part with ``review: true``.
+       What the adapter takes, such as ``rules``: its ``path``, ``format``, ``renders`` and ``holds``.
 
    ``config_targets`` : ``tuple[str, ...]``
        The names that ``{name}`` takes in the path of the ``config`` part.

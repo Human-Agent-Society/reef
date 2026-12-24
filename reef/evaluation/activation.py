@@ -3,13 +3,13 @@
 An ``activation`` section has this shape::
 
     activation:
-      module: always            # or never, evaluated, or a package.module:ClassName
+      module: evaluated         # or always, never, or a package.module:ClassName
       config:
-        review_kinds: [skill]
+        min_mean_score: 0.8
 
-- ``always`` (``AlwaysActivate``) activates every new artifact, except a harness tree that changes a reviewed
-  kind: a kind in ``review_kinds``. A harness recipe adds the parts its adapter always reviews. It is the
-  default.
+The rule alone decides, for a harness as for weights: what an artifact changes plays no role.
+
+- ``always`` (``AlwaysActivate``) activates every new artifact. It is the default.
 - ``never`` (``NeverActivate``) activates none; a person sets what the scenario serves
   (``served`` of ``POST /reef/scenarios/{scenario}/update``).
 - ``evaluated`` (``EvaluatedActivation``) activates an artifact once an evaluation of it finishes with a
@@ -37,36 +37,14 @@ from reef.protocol.evaluation.selection import Evaluation, VersionScores
 
 
 class AlwaysActivate(ActivationRule):
-    """Activate every new artifact, except a harness tree that changes a reviewed kind.
+    """Activate every new artifact.
 
-    Values: ``review_kinds`` is a frozenset of non-empty node kind names. Operations: ``activates(made)`` is true
-    exactly when ``made.changed_kinds`` has no kind in ``review_kinds``;
-    ``activates_evaluated`` is false. Purpose: the ``always`` activation section, and the rule when there is no
-    section.
+    Operations: ``activates`` and ``accepts`` are true, and ``activates_evaluated`` is false. Purpose: the ``always``
+    activation section, which takes no config, and the rule when there is no section.
     """
 
-    def __init__(self, review_kinds: frozenset[str] = frozenset()) -> None:
-        if not isinstance(review_kinds, frozenset) or any(
-            not isinstance(kind, str) or not kind for kind in review_kinds
-        ):
-            raise ValueError("review_kinds is a set of non-empty node kind names")
-        self.review_kinds = review_kinds
-
-    @classmethod
-    def from_config(cls, config: Mapping[str, Any]) -> Self:
-        unknown = sorted(set(config) - {"review_kinds"})
-        if unknown:
-            raise PluginConfigError(f"the always activation takes only review_kinds, not {unknown}")
-        kinds = config.get("review_kinds", [])
-        if not isinstance(kinds, list) or not all(isinstance(kind, str) for kind in kinds):
-            raise PluginConfigError("activation.config.review_kinds must be a list of node kind names")
-        try:
-            return cls(frozenset(kinds))
-        except ValueError as exc:
-            raise PluginConfigError(f"activation.config.{exc}") from exc
-
     def activates(self, made: MadeArtifact) -> bool:
-        return not (made.changed_kinds & self.review_kinds)
+        return True
 
     def accepts(self, scores: VersionScores) -> bool:
         return True
@@ -336,17 +314,13 @@ def activation_setting(reference: PluginReference | None) -> dict[str, object]:
 def built_in_setting(rule: ActivationRule) -> dict[str, object]:
     """The ``activation`` setting (``scenario_activation_reference``) that gives a scenario the rule ``rule``.
 
-    It holds what the built rule does: ``review_kinds`` also names the parts that a harness recipe added to
-    ``always``. Raise ``PluginConfigError``, which names the class, for a rule that is none of ``BUILT_IN_RULES``,
-    because a scenario cannot store it.
+    Raise ``PluginConfigError``, which names the class, for a rule that is none of ``BUILT_IN_RULES``, because a
+    scenario cannot store it.
     """
     config: dict[str, object] = {}
-    if type(rule) is AlwaysActivate:
-        if rule.review_kinds:
-            config["review_kinds"] = sorted(rule.review_kinds)
-    elif type(rule) is EvaluatedActivation:
+    if type(rule) is EvaluatedActivation:
         config.update(min_mean_score=rule.min_mean_score, min_scored_share=rule.min_scored_share)
-    elif type(rule) is not NeverActivate:
+    elif type(rule) not in (AlwaysActivate, NeverActivate):
         decides = rule.evaluation if isinstance(rule, EvaluationActivation) else rule
         raise PluginConfigError(
             f"the activation rule {class_reference(type(decides))} is none of {', '.join(BUILT_IN_RULES)}, so a "

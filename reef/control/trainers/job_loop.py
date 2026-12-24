@@ -448,7 +448,6 @@ class JobLoop:
                 training_job_id=job.job_id,
                 train_from=job.train_from,
                 isolated=job.isolated,
-                changed_kinds=self.component.changed_parts(job.start, checkpoint),
             )
         )
 

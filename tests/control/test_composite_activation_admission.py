@@ -23,6 +23,7 @@ from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.scenario import Scenario
 from reef.control.training_errors import local_error_source
 from reef.core.errors import TrainingStartRefusedError
+from reef.evaluation.activation import NeverActivate
 from reef.protocol.base import ReefError
 
 
@@ -110,7 +111,7 @@ def test_activating_a_held_harness_artifact_leaves_held_admission_closed(tmp_pat
     runtime = _runtime(dispatcher)
     try:
         scenario = _scenario(dispatcher)
-        harness.hold_next = True
+        scenario.set_activation_rule(NeverActivate())
         _step(scenario, HARNESS)
         held = next(row for row in scenario.artifact_catalog.artifacts() if row["operation"] == "training")
         assert held["component"] == HARNESS and not held["active"]

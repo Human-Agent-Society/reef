@@ -64,7 +64,12 @@ from reef.core.plugins import PluginConfigError, PluginReference
 from reef.core.reports.any_component import shared_report_type
 from reef.core.snapshot import SCENARIO_METADATA_KEY, RootSource, SnapshotRef
 from reef.core.trainer_stores import TrainerStores
-from reef.evaluation.activation import activation_setting, build_activation_rule, scenario_activation_reference
+from reef.evaluation.activation import (
+    NeverActivate,
+    activation_setting,
+    build_activation_rule,
+    scenario_activation_reference,
+)
 from reef.observability.base import ExperimentTracker, NullExperimentTracker
 from reef.observability.commits import CommitExperimentObserver, ExperimentReportQueue, training_starts
 from reef.protocol.base import ReefError
@@ -406,16 +411,25 @@ class ScenarioFactory:
         the scenario sets (``ScenarioSettings.activation``), else the rule of the recipe that it mounts, else the
         rule that ``recipes`` gives a scenario without one, else the default, ``always`` (``build_activation_rule``).
         """
-        own = None if settings.activation is None else scenario_activation_reference(settings.activation)
+        own = self.own_activation(settings)
         if runs_recipe(recipe, settings):
             return recipe.activation_rule(own)
         return build_activation_rule(own or recipe.activation)
 
+    def own_activation(self, settings: ScenarioSettings) -> PluginReference | None:
+        """The rule that the scenario with ``settings`` sets for itself, or None. It is ``never`` when Reef refuses the
+        stored rule, such as one with a key that Reef no longer has: the scenario then serves what it served, and
+        activates nothing that its rule may have held back."""
+        if settings.activation is None:
+            return None
+        try:
+            return scenario_activation_reference(settings.activation)
+        except PluginConfigError:
+            return PluginReference(NeverActivate)
+
     def effective_activation(self, recipe: Recipe, settings: ScenarioSettings) -> Mapping[str, object]:
         """The JSON form of the rule of ``activation_rule``."""
-        if settings.activation is not None:
-            return settings.activation
-        return activation_setting(recipe.activation)
+        return activation_setting(self.own_activation(settings) or recipe.activation)
 
     def trained_components(self, scenario: str, settings: ScenarioSettings) -> set[str]:
         """The components that ``scenario`` trains with ``settings``, without a load: those of its trainers that have a
