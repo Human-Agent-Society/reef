@@ -23,7 +23,14 @@ from reef.execution.sandbox.process import (
     SandboxRequestError,
     SandboxUnavailableError,
 )
-from reef.execution.sandbox.remote import TUNNEL_PORT_BASE, probe_command, protected_command, remote_root, unpack
+from reef.execution.sandbox.remote import (
+    PROCESS_ID,
+    TUNNEL_PORT_BASE,
+    probe_command,
+    protected_command,
+    remote_root,
+    unpack,
+)
 from reef.harness.adapters import get_adapter
 from reef.harness.runs.run import run_task
 from reef.harness.runs.vendor_install import AdapterProgram
@@ -495,6 +502,7 @@ def test_open_retries_capacity_refusals_with_one_idempotency_key(monkeypatch, e2
         assert fake.create_calls[0]["metadata"] == {
             "reef": "sandbox",
             "reef_owner": "deployment",
+            "reef_process": PROCESS_ID,
             "reef_create_key": key,
         }
         assert sandbox.connection_config.request_timeout == 60.0

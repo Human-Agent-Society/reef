@@ -111,6 +111,10 @@ RELAY_READY_S = 60.0
 PROVIDER_CALL_THREADS = 8
 #: The (provider, owner) pairs this process has reaped: each once, before its first sandbox.
 REAPED_OWNERS: set[tuple[str, str]] = set()
+#: The tag that names the process that started a sandbox, and its value for this process. A failed sweep lets this
+#: process open sandboxes before the next sweep, so the reaper never stops a sandbox that carries this value.
+PROCESS_LABEL = "reef_process"
+PROCESS_ID = secrets.token_hex(16)
 REAP_LOCK = threading.Lock()
 #: Headers that describe one connection and never cross the tunnel.
 HOP_BY_HOP = frozenset(
@@ -323,7 +327,8 @@ class RemoteExecutor(ProgramExecutor):
 
     @abstractmethod
     def reap(self) -> int:
-        """Stop this deployment's running sandboxes and answer how many; without an ``owner`` none is touched."""
+        """Stop this deployment's running sandboxes that another process started (``is_leftover``) and answer how
+        many; without an ``owner`` none is touched."""
 
     def for_program(self, program: SandboxProgram, *, binary: str | None = None) -> tuple[ProgramExecutor, str]:
         """Resolve the program in the sandbox's image, without installing it on the Reef host."""
@@ -353,8 +358,17 @@ class RemoteExecutor(ProgramExecutor):
         return replace(self, forward_ports=ports, timeout_s=max(self.timeout_s, timeout_s)).open()
 
     def labels(self) -> dict[str, str]:
-        """The tags every sandbox this executor starts carries."""
+        """The tags of this deployment's sandboxes, which a listing for ``reap`` asks for."""
         return {"reef": "sandbox", **({"reef_owner": self.owner} if self.owner else {})}
+
+    def started_labels(self) -> dict[str, str]:
+        """The tags of a sandbox that this executor starts: ``labels`` and the ID of this process."""
+        return {**self.labels(), PROCESS_LABEL: PROCESS_ID}
+
+    def is_leftover(self, tags: Mapping[str, str]) -> bool:
+        """Whether ``reap`` stops a sandbox with ``tags``: it has this executor's non-empty owner, and another
+        process, or a build without ``PROCESS_LABEL``, started it."""
+        return bool(self.owner) and tags.get("reef_owner") == self.owner and tags.get(PROCESS_LABEL) != PROCESS_ID
 
     def reap_once(self) -> None:
         """Stop this deployment's leftovers the first time this process opens a sandbox; a failed look is

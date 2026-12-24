@@ -204,7 +204,7 @@ def test_a_session_starts_a_tagged_sandbox_with_a_tunnel_for_each_forwarded_port
     assert isinstance(session, ModalSession)
     (options,) = created
     assert options["timeout"] == 600 + remote.SANDBOX_MARGIN_S
-    assert options["tags"] == {"reef": "sandbox", "reef_owner": "team"}
+    assert options["tags"] == {"reef": "sandbox", "reef_owner": "team", "reef_process": remote.PROCESS_ID}
     assert options["encrypted_ports"] == [TUNNEL_PORT_BASE, TUNNEL_PORT_BASE + 1]
     assert (
         options["image"].steps[0] == modal_sandbox.NODE_IMAGE and "npm install -g pi@1.0.0" in options["image"].steps
@@ -237,18 +237,20 @@ class TaggedSandbox(Sandbox):
 @pytest.mark.unit
 def test_a_restart_stops_only_the_sandboxes_its_deployment_left(monkeypatch) -> None:
     # Each call for a sandbox waits for the others: Reef sends them at the same time.
-    answering = threading.Barrier(3)
-    mine, more, theirs = (TaggedSandbox(owner, answering) for owner in ("team", "team", "other"))
+    answering = threading.Barrier(4)
+    mine, more, theirs, live = (TaggedSandbox(owner, answering) for owner in ("team", "team", "other", "team"))
+    # A sandbox that this process started after a failed sweep is no leftover.
+    live.tags[remote.PROCESS_LABEL] = remote.PROCESS_ID
 
     def listing(*, app_id: str, tags: dict[str, str]) -> list[TaggedSandbox]:
         assert app_id == "ap-1"
         assert tags == {"reef": "sandbox", "reef_owner": "team"}
-        return [mine, more, theirs]
+        return [mine, more, theirs, live]
 
     fake_modal(monkeypatch, [])
     monkeypatch.setattr(sys.modules["modal"].Sandbox, "list", staticmethod(listing))
     assert ModalExecutor(owner="team").reap() == 2
-    assert mine.terminated and more.terminated and not theirs.terminated
+    assert mine.terminated and more.terminated and not theirs.terminated and not live.terminated
     assert ModalExecutor().reap() == 0
 
 

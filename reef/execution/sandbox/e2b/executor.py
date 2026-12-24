@@ -292,7 +292,7 @@ class E2BExecutor(RemoteExecutor):
                 stops += [
                     pool.submit(_kill, info.sandbox_id)
                     for info in pages.next_items()
-                    if (info.metadata or {}).get("reef_owner") == self.owner
+                    if self.is_leftover(info.metadata or {})
                 ]
             return sum(stop.result() for stop in stops)
 
@@ -377,7 +377,7 @@ class E2BExecutor(RemoteExecutor):
             # E2B refuses a longer life than its ceiling; the session extends it while the run still needs it.
             "timeout": min(int(self.timeout_s + SANDBOX_MARGIN_S), SANDBOX_MAX_TIMEOUT_S),
             "api_key": self.api_key,
-            "metadata": {**self.labels(), CREATE_KEY_LABEL: create_key},
+            "metadata": {**self.started_labels(), CREATE_KEY_LABEL: create_key},
             "idempotency_key": create_key,
         }
         try:

@@ -145,7 +145,7 @@ class ModalExecutor(RemoteExecutor):
         import modal
 
         def _terminate(sandbox: modal.Sandbox) -> bool:
-            if sandbox.get_tags().get("reef_owner") != self.owner:
+            if not self.is_leftover(sandbox.get_tags()):
                 return False
             sandbox.terminate()
             return True
@@ -203,7 +203,7 @@ class ModalExecutor(RemoteExecutor):
                 app=self.app(),
                 image=self.sandbox_image(),
                 timeout=lifetime,
-                tags=self.labels(),
+                tags=self.started_labels(),
                 encrypted_ports=ports,
                 cpu=self.cpu,
                 memory=self.memory_mb,

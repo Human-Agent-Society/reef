@@ -776,6 +776,11 @@ def test_the_first_sandbox_stops_only_the_ones_its_own_deployment_left(tmp_path:
         SimpleNamespace(sandbox_id="left-2", metadata={"reef": "sandbox", "reef_owner": mine}),
         # A filter the API does not honour must not cost another deployment its sandbox.
         SimpleNamespace(sandbox_id="other", metadata={"reef": "sandbox", "reef_owner": theirs}),
+        # A sandbox that this process started after a failed sweep is no leftover.
+        SimpleNamespace(
+            sandbox_id="live",
+            metadata={"reef": "sandbox", "reef_owner": mine, "reef_process": remote_executor.PROCESS_ID},
+        ),
     ]
     queries, killed, unreachable = [], [], {"left-1"}
     # A stop waits for the other one: Reef sends them at the same time.
