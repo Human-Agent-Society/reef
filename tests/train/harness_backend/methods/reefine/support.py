@@ -34,6 +34,7 @@ from reef.train.harness_backend.calls import JobCalls
 from reef.train.harness_backend.contract import AgentOutcome, HarnessAlgorithm, Services
 from reef.train.harness_backend.methods.reefine.answer import Answer, answer_request
 from reef.train.harness_backend.methods.reefine.answer_formatting import EXTENSION_ADAPTER
+from reef.train.harness_backend.multimodal import MultimodalSettings
 from reef.train.harness_backend.state import HarnessState
 from reef.train.harness_backend.workspace import Trace, Workspace
 from reef.train.types.results import TrainingCommit
@@ -106,6 +107,10 @@ class ModelServices(Services):
 
     @property
     def agent(self) -> None:
+        return None
+
+    @property
+    def multimodal(self) -> None:
         return None
 
     def check(self, tree: HarnessTree) -> ValidationResult:
@@ -218,15 +223,21 @@ def step_workspace(
 
 
 def reefine_step(
-    root: Path, method: HarnessAlgorithm, data: JobData, models: ModelBindings, agent: AgentSettings | None = None
+    root: Path,
+    method: HarnessAlgorithm,
+    data: JobData,
+    models: ModelBindings,
+    agent: AgentSettings | None = None,
+    multimodal: MultimodalSettings | None = None,
 ) -> tuple[TrainingCommit, tuple[Mapping[str, Any], ...]]:
     """One step of ``method`` through the backend's phases on the pi seed of ``tests.support.harness_jobs``, its
-    state under ``root``, ``models`` the deployment's, ``agent`` its coding agent, and the evaluation off: a changed
-    tree publishes. Beside
+    state under ``root``, ``models`` the deployment's, ``agent`` its coding agent, ``multimodal`` its multimodal
+    gateway, and the evaluation off: a changed tree publishes. Beside
     the result, the step's activity as the request page reads it while the candidate is evaluated; none for a
     skipped step."""
     backend, _ = harness_backend(root, method, evaluation={"policy": "none"}, agent=agent)
     backend.models = models
+    backend.multimodal = multimodal
     prepared = backend.prepare_job(data, HarnessState().to_json(), 0, head=head_of(backend))
     if prepared.candidate is None:
         return TrainingCommit(prepared.state, prepared.metrics), ()

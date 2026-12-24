@@ -348,6 +348,42 @@ def test_the_training_service_keeps_composite_harness_evaluation_on_the_served_e
     assert bindings[0].api_key is None
 
 
+def test_the_process_that_trains_reads_the_key_of_the_multimodal_gateway(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = replace(
+        settings(tmp_path),
+        upstream_url="http://127.0.0.1:9",
+        harness_settings={"state_dir": str(tmp_path / "state"), "multimodal": {"api-key-env": "MM_KEY"}},
+    )
+    keys: list[str | None] = []
+    start = TrainingJobWorker.start
+
+    def observe_start(worker: TrainingJobWorker) -> None:
+        component = worker.component
+        assert isinstance(component, HarnessTrainingComponent)
+        keys.append(None if component.multimodal is None else component.multimodal.api_key)
+        start(worker)
+
+    monkeypatch.setattr(TrainingJobWorker, "start", observe_start)
+
+    async def run() -> None:
+        async with TestClient(TestServer(build_service_app("training", config, environ={"MM_KEY": "sk-mm"}))):
+            pass
+
+    asyncio.run(run())
+    missing = r"harness\.multimodal\.api-key-env names MM_KEY, which has no value"
+    with pytest.raises(ValueError, match=missing):
+        build_service_app("training", config, environ={})
+    # The one-process layout runs the training service too; the other services start without the variable.
+    dispatcher = assembly.build_dispatcher(config, environ={"MM_KEY": "sk-mm"})
+    dispatcher.close()
+    assert keys == ["sk-mm", "sk-mm"]
+    with pytest.raises(ValueError, match=missing):
+        assembly.build_dispatcher(config, environ={})
+    assembly.build_dispatcher(config, environ={}, components=frozenset(SERVICE_NAMES) - {"training"}).close()
+
+
 @pytest.mark.parametrize("failure_stage", ["jobs", "start"])
 @pytest.mark.parametrize("stop_fails", [False, True])
 def test_failed_assembly_stops_workers_before_closing_their_stores(

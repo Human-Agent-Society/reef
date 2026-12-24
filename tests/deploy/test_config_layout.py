@@ -325,6 +325,8 @@ def named_model(name, **entry):
         (named_model("judge", url="http://u", token="t"), "inference.models.judge"),
         (named_model("judge", url="http://u", **{"timeout-s": 0}), "inference.models.judge"),
         (named_model("judge", url="http://u", **{"timeout-s": float("inf")}), "inference.models.judge"),
+        ({"harness": {"multimodal": {"preset": "nope"}}}, "harness.multimodal.preset must be one of"),
+        ({"harness": {"multimodal": {"url": "gw.example"}}}, "harness.multimodal.url must be an absolute http"),
     ],
 )
 def test_a_key_that_no_component_reads_stops_the_deployment_before_any_process_starts(
@@ -388,6 +390,12 @@ def test_an_operation_that_reads_no_component_section_does_not_check_it(tmp_path
         ),
         ({"harness": {"agent": {"timeout_s": 30}}}, "harness.agent.timeout-s", "60", {"agent": {"timeout_s": 60}}),
         ({"harness": {"state-dir": "a"}}, "harness.state_dir", "b", {"state-dir": "b"}),
+        (
+            {"harness": {"multimodal": {"api-key-env": "A"}}},
+            "harness.multimodal.api_key_env",
+            "B",
+            {"multimodal": {"api-key-env": "B"}},
+        ),
         ({"generator": {"tasks-root": "a"}}, "generator.tasks_root", "b", {"tasks-root": "b"}),
         (
             {"observability": {"wandb": {"group-prefix": "a"}}},

@@ -24,10 +24,10 @@ activates a tree that changes an extension.
 
 The deployment's ``harness.agent`` says where the coding agent that answers a request on pi runs
 (``reef.train.harness_backend.agent.settings``); on pi, the agent runs on the harness's own binary unless the
-section names another. Without that section the method answers in text. ``ReefineMethod`` reads its own two
-settings from ``evolution.method.config``:
-``trial_timeout_s``, the limit of each trial, and ``multimodal``, the gateway for images, embeddings, speech and
-decisions (``reef.train.harness_backend.methods.reefine.multimodal``).
+section names another. Without that section the method answers in text. The deployment's
+``harness.multimodal`` is the gateway for images, embeddings, speech and decisions that the agent's trials reach.
+``ReefineMethod`` reads its own setting from ``evolution.method.config``: ``trial_timeout_s``, the limit of each
+trial.
 """
 
 from __future__ import annotations

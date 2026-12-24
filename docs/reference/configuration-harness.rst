@@ -68,6 +68,10 @@ The keys
      - object
      - Unset
      - The coding agent of a method (`The coding agent`_).
+   * - ``harness.multimodal``
+     - object
+     - Unset
+     - The gateway for images, embeddings, speech and decisions (`The multimodal gateway`_).
    * - ``harness.inference-url``
      - string
      - Unset
@@ -175,6 +179,60 @@ check. Its keys:
      - number
      - ``1800``
      - The time limit of the agent in seconds.
+
+The multimodal gateway
+----------------------
+
+Set ``harness.multimodal`` once for the deployment to let a method's agent try changes that use images, embeddings,
+speech or decisions. The ``reefine`` method uses it on requests that its coding agent answers. The agent and its
+trials call the gateway through Reef and hold no key. Its keys:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 20 15 20 45
+
+   * - Key
+     - Type
+     - Default
+     - Meaning
+   * - ``preset``
+     - string
+     - ``openrouter``
+     - The kind of gateway: ``openrouter``, or ``openai-compatible`` for OrcaRouter, LiteLLM and others.
+       ``openai-compatible`` serves no decisions.
+   * - ``url``
+     - string
+     - The preset's address
+     - The gateway's HTTP or HTTPS address, without ``/v1``. ``openai-compatible`` requires it.
+   * - ``api-key``
+     - string
+     - Unset
+     - The key itself. Reef uses it before ``api-key-env``. An empty value is no key.
+   * - ``api-key-env``
+     - string
+     - Unset
+     - The environment variable that holds the key. Use it to keep the key out of the file.
+
+.. code:: yaml
+
+   harness:
+     agent: {}
+     multimodal:
+       preset: openai-compatible
+       url: https://gateway.example.com
+       api-key-env: MULTIMODAL_API_KEY
+
+Without a key, Reef uses the key of the served model when that model is at the same address. Without either key, and
+without the section, the multimodal routes answer ``501`` to the agent.
+
+``reef serve`` refuses an unknown key, preset or unusable ``url`` before it starts a process. The training service
+reads the variable of ``api-key-env`` when it starts, and stops with an error when it needs the variable and the
+variable has no value. In a deployment with separate services, only the training service needs the variable.
+
+A recipe cannot set the gateway. When you mount a recipe with ``evolution.method.config.multimodal``, Reef refuses it.
+A scenario that already runs such a recipe continues to serve its harness, but starts no training job: a request waits,
+and the training status shows the error. Set ``harness.multimodal``, then mount the recipe without the key. The
+requests that wait then run.
 
 The sandboxes
 -------------

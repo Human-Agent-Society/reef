@@ -549,6 +549,9 @@ The harness that every scenario of the deployment evolves: the adapter, the mode
    ``harness.agent`` : object : unset
        The coding agent a method runs: adapter, binary and timeout-s. sandbox.harness-agent sets where it runs. An agent on the harness's own adapter without a binary runs on harness.binary. Unset runs no agent, and a job whose method needs one fails its check.
 
+   ``harness.multimodal`` : object : unset
+       The gateway for images, embeddings, speech and decisions that a method's agent reaches in its trials: preset (openrouter or openai-compatible), url, and api-key or api-key-env. Without a key, Reef uses the served model's key when that model is at the same address. Unset, those routes answer 501.
+
 Sandboxes
 ~~~~~~~~~
 
