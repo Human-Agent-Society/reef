@@ -62,7 +62,7 @@ from reef.inference.engine_contracts import FixedEngineClients
 from reef.inference.http import HttpInferenceHandler
 from reef.protocol.base import ERROR_CODE_PATTERN, MessageError, ReefError
 from reef.storage.data.items import ItemConflictError, ItemNotFoundError
-from reef.storage.data.sets import SetNotFoundError
+from reef.storage.data.sets import SetInUseError, SetNotFoundError, SetRevisionConflictError
 from reef.storage.data.task_collections import CollectionNotFoundError
 from reef.storage.data.tasks import TaskConflictError, TaskFilesNotFoundError
 from reef.storage.scenario.evaluations import EvaluationStartConflictError, EvaluationStateConflictError
@@ -82,6 +82,8 @@ from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
         (ScenarioNotFoundError("no such scenario"), 404),
         (ItemNotFoundError("no such item"), 404),
         (SetNotFoundError("no such set"), 404),
+        (SetInUseError("set is in use"), 409),
+        (SetRevisionConflictError("stale revision"), 412),
         (CollectionNotFoundError("no such collection"), 404),
         (TaskFilesNotFoundError("no task files"), 404),
         (ItemConflictError("item id already used"), 409),
@@ -142,6 +144,8 @@ def error_body(answer: web.Response) -> dict:
         (ArtifactSourceError("source unreachable"), "artifact_source_unavailable", True),
         (CommitPendingError("a training result waits for its commit"), "commit_pending", True),
         (InferenceUnavailableError("no inference"), "inference_unavailable", False),
+        (SetInUseError("set is in use"), "set_in_use", False),
+        (SetRevisionConflictError("stale revision"), "precondition_failed", False),
         (RequestStatusError("slow down", code="busy", status=429), "busy", True),
         (RequestStatusError("refused", code="refused", status=400), "refused", False),
         (UpstreamStatusError("refused", status=400), "upstream_error", False),

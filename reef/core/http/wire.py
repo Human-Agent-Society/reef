@@ -14,25 +14,23 @@ from dataclasses import dataclass, field, fields
 from email.message import Message
 from typing import Any
 
+from reef.protocol import headers as protocol_headers
 from reef.protocol.base import ReefError
 from reef.protocol.records import RequestType, parse_references
 
-#: The request header that names the scenario of a request.
-SCENARIO_HEADER = "x-reef-scenario"
-#: The request header that marks an inference call of a rollout that Reef runs itself. The service
-#: serves the call from the scenario's snapshot as it serves any other, keeps no record of it, and returns the
-#: response with its training block. Such a rollout is not user data, so it never becomes a record.
-ROLLOUT_HEADER = "x-reef-rollout"
+# Backward-compatible re-exports of the wire header constants defined in reef.protocol.headers.
+ARTIFACT_HEADER = protocol_headers.ARTIFACT_HEADER
+ATTEMPT_HEADER = protocol_headers.ATTEMPT_HEADER
+BINDING_HEADER = protocol_headers.BINDING_HEADER
+CLIENT_RECORDS_CUT_HEADER = protocol_headers.CLIENT_RECORDS_CUT_HEADER
+PARENT_HEADER = protocol_headers.PARENT_HEADER
+RECORD_HEADER = protocol_headers.RECORD_HEADER
+ROLLOUT_HEADER = protocol_headers.ROLLOUT_HEADER
+SCENARIO_HEADER = protocol_headers.SCENARIO_HEADER
+SERVED_MODEL_HEADER = protocol_headers.SERVED_MODEL_HEADER
+SESSION_KEY_HEADER = protocol_headers.SESSION_KEY_HEADER
+TAG_HEADER_PREFIX = protocol_headers.TAG_HEADER_PREFIX
 
-#: Harness-stamped side-channel context. The
-#: service carries each pair through to the INFERENCE record so a samples class
-#: can correlate on it, and reads no value itself. Header-free correlation stays the
-#: fallback; a tag is what a harness offers when its agent does not resend
-#: the transcript it is continuing.
-TAG_HEADER_PREFIX = "x-reef-tag-"
-#: The receipt of the earlier call of the same scenario that a model call follows (RFC #1964). The service keeps it in
-#: the record as ``metadata.parent``; the store links the call to that call when the content continues it.
-PARENT_HEADER = "x-reef-parent"
 CONTENT_LENGTH_DIGITS = re.compile(r"^[0-9]+$")
 
 
@@ -180,20 +178,3 @@ def with_request_tags(payload: Mapping[str, Any], parsed: RequestHeaders) -> Map
     if parsed.parent:
         metadata["parent"] = parsed.parent
     return {**payload, "metadata": metadata}
-
-
-#: A client's identifier of a conversation, which keeps the conversation on one artifact of a traffic split.
-SESSION_KEY_HEADER = "x-reef-session-key"
-#: The header that carries the ID of the request's record.
-RECORD_HEADER = "x-reef-agent-record-id"
-#: The header that carries the ID of the artifact that answered.
-ARTIFACT_HEADER = "x-reef-artifact-id"
-#: Optional strict-call headers: the selected binding and the caller's attempt identifier.
-BINDING_HEADER = "x-reef-binding-id"
-ATTEMPT_HEADER = "x-reef-attempt-id"
-#: The client appends the record of a stream that it cuts itself, so the replica records no such stream.
-CLIENT_RECORDS_CUT_HEADER = "x-reef-client-records-cut"
-
-#: The request header with the engine-side name of the weights that a request selects. A remote inference
-#: component that keeps each request on its weights admits the request only while it serves that name.
-SERVED_MODEL_HEADER = "x-reef-served-model"

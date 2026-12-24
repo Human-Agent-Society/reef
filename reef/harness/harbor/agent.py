@@ -259,12 +259,19 @@ class BridgedAgent(BaseInstalledAgent):
             return
         tunnel_port = RELAY_TUNNEL_PORT + 1 if self.bridge_port == RELAY_TUNNEL_PORT else RELAY_TUNNEL_PORT
         await self.exec_as_agent(environment, command=f"mkdir -p {RELAY_DIR}/replies && chmod 700 {RELAY_DIR}")
-        await environment.upload_file(Path(sandbox_relay.__file__), f"{RELAY_DIR}/relay.py")
-        await environment.upload_file(Path(bridge_client.__file__), f"{RELAY_DIR}/client.py")
         with tempfile.TemporaryDirectory(prefix="reef-relay-") as staging:
             secret_file = Path(staging) / "secret"
             secret_file.write_text(secrets.token_hex(16), encoding="utf-8")
-            await environment.upload_file(secret_file, f"{RELAY_DIR}/secret")
+            # Wait for all uploads before removing staging so a sibling cannot lose secret_file mid-upload.
+            results = await asyncio.gather(
+                environment.upload_file(Path(sandbox_relay.__file__), f"{RELAY_DIR}/relay.py"),
+                environment.upload_file(Path(bridge_client.__file__), f"{RELAY_DIR}/client.py"),
+                environment.upload_file(secret_file, f"{RELAY_DIR}/secret"),
+                return_exceptions=True,
+            )
+            for result in results:
+                if isinstance(result, BaseException):
+                    raise result
         python = await self.relay_python(environment)
         await self.exec_as_agent(
             environment,
@@ -545,18 +552,22 @@ class AdapterAgent(BridgedAgent):
             platform = (await environment.exec(command=PLATFORM_COMMAND)).stdout or ""
             machine, glibc = glibc_version(platform)
             pip_platform = python_pip_platform(machine, musl=False, glibc=glibc)
-        py_archive = await asyncio.to_thread(relay_python_archive, machine, musl, uv_cache_directory())
-        bundle = await asyncio.to_thread(
-            git_agent_bundle,
-            self.repository,
-            self.ref,
-            self.binary,
-            pip_platform,
-            agent_cache_directory(),
-            extras=self.extras,
+        py_archive, bundle = await asyncio.gather(
+            asyncio.to_thread(relay_python_archive, machine, musl, uv_cache_directory()),
+            asyncio.to_thread(
+                git_agent_bundle,
+                self.repository,
+                self.ref,
+                self.binary,
+                pip_platform,
+                agent_cache_directory(),
+                extras=self.extras,
+            ),
         )
-        await environment.upload_file(py_archive, CONTAINER_PYTHON_ARCHIVE)
-        await environment.upload_file(bundle, CONTAINER_AGENT_ARCHIVE)
+        await asyncio.gather(
+            environment.upload_file(py_archive, CONTAINER_PYTHON_ARCHIVE),
+            environment.upload_file(bundle, CONTAINER_AGENT_ARCHIVE),
+        )
         root = shlex.quote(CONTAINER_AGENT_ROOT)
         await self.exec_as_root(
             environment,
@@ -590,6 +601,17 @@ class AdapterAgent(BridgedAgent):
             cpu = node_cpu((await environment.exec(command="uname -m")).stdout or "")
             await self.ensure_system_dependencies(environment, ("nodejs", "npm"))
             unpack_node = f"mkdir -p {root}"
+            bundle = await asyncio.to_thread(
+                agent_bundle,
+                self.package,
+                str(self._version),
+                cpu,
+                libc,
+                agent_cache_directory(),
+                self.packages,
+                self.commands,
+            )
+            await environment.upload_file(bundle, CONTAINER_AGENT_ARCHIVE)
         else:
             libc = "glibc"
             platform = (await environment.exec(command=PLATFORM_COMMAND)).stdout or ""
@@ -597,23 +619,27 @@ class AdapterAgent(BridgedAgent):
             # old for the official build.
             name = node_build_name(platform)
             cpu = node_cpu(platform.splitlines()[0])
-            archive = await asyncio.to_thread(node_archive, name, node_cache_directory())
-            await environment.upload_file(archive, CONTAINER_NODE_ARCHIVE)
+            archive, bundle = await asyncio.gather(
+                asyncio.to_thread(node_archive, name, node_cache_directory()),
+                asyncio.to_thread(
+                    agent_bundle,
+                    self.package,
+                    str(self._version),
+                    cpu,
+                    libc,
+                    agent_cache_directory(),
+                    self.packages,
+                    self.commands,
+                ),
+            )
+            await asyncio.gather(
+                environment.upload_file(archive, CONTAINER_NODE_ARCHIVE),
+                environment.upload_file(bundle, CONTAINER_AGENT_ARCHIVE),
+            )
             unpack_node = (
                 f"mkdir -p {CONTAINER_NODE} && "
                 f"tar -xzf {CONTAINER_NODE_ARCHIVE} -C {CONTAINER_NODE} --strip-components=1"
             )
-        bundle = await asyncio.to_thread(
-            agent_bundle,
-            self.package,
-            str(self._version),
-            cpu,
-            libc,
-            agent_cache_directory(),
-            self.packages,
-            self.commands,
-        )
-        await environment.upload_file(bundle, CONTAINER_AGENT_ARCHIVE)
         # Root unpacks under a directory that every user reads; the agent user may have a small home or none.
         await self.exec_as_root(
             environment,
@@ -715,12 +741,19 @@ class AdapterAgent(BridgedAgent):
 
     @override
     async def relay_python(self, environment: BaseEnvironment) -> str:
-        """Use the image's Python when possible and stage a private interpreter for offline tasks otherwise."""
+        """Use the image's Python or installed container Python when possible, else stage a private interpreter."""
         if (await environment.exec(command=RELAY_PYTHON_CHECK)).return_code == 0:
             return "python3 -I"
         if "python3" in (*self.deps, *self.private_deps):
             # The setup uploaded the same build already.
             return f"{runtime_command('python3')} -I"
+        container_python = f"{CONTAINER_PYTHON}/bin/python3"
+        container_check = (
+            f'[ -x "{container_python}" ] && '
+            f'"{container_python}" -I -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)"'
+        )
+        if (await environment.exec(command=container_check)).return_code == 0:
+            return f'"{container_python}" -I'
         machine = (await environment.exec(command="uname -m")).stdout or ""
         musl = (await environment.exec(command=MUSL_CHECK)).return_code == 0
         archive = await asyncio.to_thread(relay_python_archive, machine.strip(), musl, uv_cache_directory())

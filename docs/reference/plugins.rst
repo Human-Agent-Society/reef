@@ -177,7 +177,7 @@ Import from ``reef.plugins.data_store``.
 
 **Errors**
 
-``CollectionNotFoundError``, ``ItemConflictError``, ``ItemNotFoundError``, ``PluginConfigError``, ``ScenarioArchivedError``, ``SegmentNotFoundError``, ``SetNotFoundError``, ``TaskConflictError``, ``TaskFilesNotFoundError``, ``TaskStoreError``.
+``CollectionNotFoundError``, ``ItemConflictError``, ``ItemNotFoundError``, ``PluginConfigError``, ``ScenarioArchivedError``, ``SegmentNotFoundError``, ``SetInUseError``, ``SetNotFoundError``, ``SetRevisionConflictError``, ``TaskConflictError``, ``TaskFilesNotFoundError``, ``TaskStoreError``.
 
 evaluation
 ----------

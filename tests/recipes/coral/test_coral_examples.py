@@ -53,8 +53,9 @@ def test_the_gateway_returns_the_receipts_of_reef() -> None:
     assert model["litellm_params"]["api_base"] == "os.environ/REEF_API_BASE"
 
 
-@pytest.mark.unit
-def test_run_coral_connects_the_adapter_and_the_watcher(monkeypatch, tmp_path: Path) -> None:
+def stand_in_coral(monkeypatch, tmp_path: Path) -> list:
+    """Install a stand-in CORAL for a script in the task directory ``tmp_path``; return the managers that it makes."""
+
     async def downstream(scope, receive, send):
         pass
 
@@ -95,11 +96,17 @@ def test_run_coral_connects_the_adapter_and_the_watcher(monkeypatch, tmp_path: P
         module = types.ModuleType(name)
         vars(module).update(content)
         monkeypatch.setitem(sys.modules, name, module)
+    monkeypatch.setenv("REEF_API_BASE", "")
+    monkeypatch.chdir(tmp_path)
+    return managers
+
+
+@pytest.mark.unit
+def test_run_coral_connects_the_adapter_and_the_watcher(monkeypatch, tmp_path: Path) -> None:
+    managers = stand_in_coral(monkeypatch, tmp_path)
     polled = []
     monkeypatch.setattr(AttemptWatcher, "poll_once", lambda self: polled.append(self) or [])
     monkeypatch.setenv("REEF_TOKEN", "client-token")
-    monkeypatch.setenv("REEF_API_BASE", "")
-    monkeypatch.chdir(tmp_path)
     # The reader copies the script into the task's directory.
     runpy.run_path(shutil.copy(EXAMPLES / "run_coral.py", tmp_path), run_name="__main__")
 
@@ -110,3 +117,42 @@ def test_run_coral_connects_the_adapter_and_the_watcher(monkeypatch, tmp_path: P
     watcher = polled[0]
     assert (watcher.coral_dir, watcher.token) == (manager.paths.coral_dir, "client-token")
     assert watcher.scenario == manager._gateway._middleware.app.scenario == "coral-demo"
+
+
+@pytest.mark.unit
+def test_run_coral_stops_the_agents_when_the_watcher_does_not_start(monkeypatch, tmp_path: Path) -> None:
+    managers = stand_in_coral(monkeypatch, tmp_path)
+    script = shutil.copy(EXAMPLES / "run_coral.py", tmp_path)
+    # Without a token, no agent starts.
+    monkeypatch.delenv("REEF_TOKEN", raising=False)
+    with pytest.raises(KeyError, match="REEF_TOKEN"):
+        runpy.run_path(script, run_name="__main__")
+    assert managers == []
+
+    def refuse(self, **options):
+        raise ValueError("no such run")
+
+    monkeypatch.setenv("REEF_TOKEN", "client-token")
+    monkeypatch.setattr(AttemptWatcher, "__init__", refuse)
+    with pytest.raises(ValueError, match="no such run"):
+        runpy.run_path(script, run_name="__main__")
+    assert managers[0].stopped
+
+
+@pytest.mark.unit
+def test_run_coral_reports_the_last_attempts_after_an_interrupt(monkeypatch, tmp_path: Path) -> None:
+    managers = stand_in_coral(monkeypatch, tmp_path)
+    manager_class = sys.modules["coral.agent.manager"].AgentManager
+    steps = []
+
+    def interrupt(self):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(manager_class, "monitor_loop", interrupt)
+    # The thread ends without a report: the poll after the join has to send them.
+    monkeypatch.setattr(AttemptWatcher, "run", lambda self, stop: stop.wait(timeout=30))
+    monkeypatch.setattr(AttemptWatcher, "poll_once", lambda self: steps.append(managers[0].stopped) or [])
+    monkeypatch.setenv("REEF_TOKEN", "client-token")
+    with pytest.raises(KeyboardInterrupt):
+        runpy.run_path(shutil.copy(EXAMPLES / "run_coral.py", tmp_path), run_name="__main__")
+    assert steps == [True]  # one poll, after the agents stopped

@@ -82,8 +82,22 @@ reward nor verifier output is reported as a possible mount problem.
 - **E2B:** set `E2B_API_KEY`.
 - **Modal:** set `MODAL_TOKEN_ID` and `MODAL_TOKEN_SECRET`, and install the `modal` package.
 
-An `extension` file is Python that runs in the process of `reef-terminus`, outside the task's environment. Read the file
-before you run its tree.
+An `extension` file is Python that runs in the process of `reef-terminus`, outside the task's environment. So the runner
+refuses a tree with one unless Reef runs it in its sandbox and the task runs in a remote environment. In a run of your
+own, it always refuses such a tree. In a service, the sandbox is `sandbox.harness-runs`, here for E2B:
+
+```yaml
+sandbox:
+  harness-runs:
+    provider: host
+    egress_hosts: [api.e2b.dev]
+    env_from: [REEF_TERMINUS_ENVIRONMENT, E2B_API_KEY]
+```
+
+Start that service with `REEF_TERMINUS_ENVIRONMENT=e2b` and `E2B_API_KEY`. It needs Linux and bubblewrap.
+
+Use this only with extensions that you trust. The extension runs in the process that holds `E2B_API_KEY`, and
+`egress_hosts` is not a firewall: the process can reach any host.
 
 ## Tests
 
