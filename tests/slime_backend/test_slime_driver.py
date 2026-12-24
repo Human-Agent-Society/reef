@@ -44,7 +44,13 @@ from reef.train.slime_backend.component import (
     SlimeTrainingComponent,
     scenario_save_root,
 )
-from reef.train.slime_backend.jobs import DRIVER_ERROR_FILE, DRIVER_FILE, DRIVER_RESULT_FILE, TOO_MANY_ROLLOUTS_FAILED
+from reef.train.slime_backend.jobs import (
+    DRIVER_ERROR_FILE,
+    DRIVER_FILE,
+    DRIVER_RESULT_FILE,
+    ROLLOUT_FILE,
+    TOO_MANY_ROLLOUTS_FAILED,
+)
 from reef.train.slime_backend.rollout_group import SERVING_FILE
 from reef.train.slime_backend.settings import SlimeSettings, settings_to_json
 from reef.train.task_rollouts import TooManyRolloutsFailedError
@@ -649,8 +655,9 @@ def test_ordinary_driver_failure_preserves_metrics_and_driver_log_tail(tmp_path,
 
 
 @pytest.mark.unit
-def test_driver_cleanup_failure_after_result_preserves_metrics_and_log_tail(parsed) -> None:
+def test_driver_cleanup_failure_after_result_preserves_metrics_and_log_tail(parsed, monkeypatch) -> None:
     component = Component(SETTINGS)
+    monkeypatch.setattr(component, "can_keep_workers", lambda job: False)
     component.script = (
         "import json, sys\n"
         "from pathlib import Path\n"
@@ -958,3 +965,161 @@ def test_stop_driver_handles_missing_process_group_and_closes_stdin(monkeypatch)
     monkeypatch.setattr(slime_component.os, "killpg", raise_missing)
     slime_component.stop_driver(FakeDriver())  # type: ignore[arg-type]
     assert events == ["killpg", "wait", "stdin.close"]
+
+
+@pytest.mark.unit
+def test_write_driver_files_preserves_racing_refusal(tmp_path, parsed, monkeypatch) -> None:
+    model = tmp_path / "model"
+    model.mkdir()
+    (model / "config.json").write_text('{"model_type": "qwen3"}')
+    metrics = {"failed_rollouts": 3, "trained_steps": 1}
+    refusal = {
+        "error": "too many rollouts failed: 3 of 4 (75%), over the limit of 50%",
+        "error_type": TOO_MANY_ROLLOUTS_FAILED,
+        "metrics": metrics,
+    }
+    component = Component(SETTINGS)
+    component.start_jobs()
+    try:
+        job = sft_job(component)
+        directory = component.job_directory(job.job_id)
+        directory.mkdir(parents=True)
+        monkeypatch.setattr(component, "model_of", lambda current_job: str(model))
+
+        def write_refusal_during_download(model_name: str) -> Path:
+            write_json(directory / DRIVER_ERROR_FILE, refusal)
+            return model
+
+        monkeypatch.setattr(slime_component, "model_directory", write_refusal_during_download)
+        with pytest.raises(TooManyRolloutsFailedError, match="3 of 4") as caught:
+            component.write_driver_files(job, directory)
+        assert caught.value.metrics == metrics
+        assert read_json(directory / DRIVER_ERROR_FILE) == refusal
+        assert not list(directory.glob(f".{DRIVER_ERROR_FILE}.*"))
+    finally:
+        component.close()
+
+
+WARM_OR_FRESH_FAILURE_DRIVER = """
+import json, os, sys
+from pathlib import Path
+from reef.storage.durable_files import write_json
+from reef.train.slime_backend.dataset import save_root
+
+directory = Path(sys.argv[1])
+if directory.name == "job-0":
+    settings = json.loads((directory / "driver.json").read_text())
+    paths = dict(a[2:].split("=", 1) for a in settings["arguments"] if a.startswith("--save"))
+    start = save_root(paths["save-hf"]) / "reef-starts" / "rollout_0"
+    start.mkdir(parents=True, exist_ok=True)
+    (start / "start.json").write_text(json.dumps(
+        {"rollout_id": 0, "objective": None, "algorithm_state": {}, "schedule_state": None}
+    ))
+    megatron = Path(paths["save"])
+    (megatron / "iter_0000000").mkdir(parents=True, exist_ok=True)
+    (megatron / "latest_checkpointed_iteration.txt").write_text("0")
+    write_json(directory / "checkpoints.json", {"checkpoints": [
+        {"step": 2, "path": str(start), "artifact_path": str(start), "metrics": {}, "changed_kinds": []}
+    ]})
+    write_json(directory / "driver-result.json", {"metrics": {"pid": os.getpid(), "rollout": 0}})
+    line = sys.stdin.readline()
+    if not line:
+        raise SystemExit(0)
+    directory = directory.with_name(json.loads(line))
+    write_json(directory / "driver-error.json", __ERROR_PAYLOAD__)
+    if __WRITE_ROLLOUT__:
+        write_json(directory / "rollout.json", {"rollout_id": 1, "step": 1})
+    print("continued driver failed")
+    raise SystemExit(1)
+
+(directory / "fresh-ran").touch()
+write_json(directory / "driver-result.json", {"metrics": {"pid": os.getpid(), "retried": True}})
+"""
+
+
+@pytest.mark.unit
+def test_continued_idle_driver_metrics_only_failure_before_rollout_retries_fresh_driver(parsed, monkeypatch) -> None:
+    monkeypatch.setattr(slime_component, "role_arguments", lambda args, role: args)
+    component = Component(SETTINGS)
+    component.script = WARM_OR_FRESH_FAILURE_DRIVER.replace(
+        "__ERROR_PAYLOAD__", repr({"metrics": {"trained_steps": 0}})
+    ).replace("__WRITE_ROLLOUT__", "False")
+    component.start_jobs()
+    try:
+        component.submit(sft_job(component, "job-0"))
+        status0 = finished(component, "job-0")
+        assert status0.state == "finished", status0.error
+        pid0 = status0.metrics["pid"]
+
+        job1 = replace(sft_job(component, "job-1", status0.checkpoints[-1].path), previous_job_id="job-0")
+        component.submit(job1)
+        status1 = finished(component, "job-1")
+        assert status1.state == "finished", status1.error
+        assert status1.metrics["driver_started"] == 1
+        assert status1.metrics["retried"] is True
+        assert status1.metrics["pid"] != pid0
+        directory1 = component.job_directory("job-1")
+        assert (directory1 / "fresh-ran").exists()
+        assert not (directory1 / DRIVER_ERROR_FILE).exists()
+    finally:
+        component.close()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("error_payload", "write_rollout", "expected_error_prefix", "expected_metrics"),
+    [
+        (
+            {
+                "error": "too many rollouts failed",
+                "error_type": TOO_MANY_ROLLOUTS_FAILED,
+                "metrics": {"failed_rollouts": 2, "trained_steps": 0},
+            },
+            False,
+            "TooManyRolloutsFailedError: too many rollouts failed",
+            {"failed_rollouts": 2, "trained_steps": 0},
+        ),
+        (
+            {"error": "no trainable prompt groups", "metrics": {"trained_steps": 0}},
+            False,
+            "JobFailedWithMetricsError: no trainable prompt groups",
+            {"trained_steps": 0},
+        ),
+        (
+            {"metrics": {"trained_steps": 0}},
+            True,
+            "JobFailedWithMetricsError: the Slime driver exited with 1",
+            {"trained_steps": 0},
+        ),
+    ],
+)
+def test_continued_idle_driver_does_not_retry_with_refusal_error_or_rollout(
+    parsed, monkeypatch, error_payload, write_rollout, expected_error_prefix, expected_metrics
+) -> None:
+    monkeypatch.setattr(slime_component, "role_arguments", lambda args, role: args)
+    component = Component(SETTINGS)
+    component.script = WARM_OR_FRESH_FAILURE_DRIVER.replace("__ERROR_PAYLOAD__", repr(error_payload)).replace(
+        "__WRITE_ROLLOUT__", repr(write_rollout)
+    )
+    component.start_jobs()
+    try:
+        component.submit(sft_job(component, "job-0"))
+        status0 = finished(component, "job-0")
+        assert status0.state == "finished", status0.error
+        pid0 = status0.metrics["pid"]
+
+        job1 = replace(sft_job(component, "job-1", status0.checkpoints[-1].path), previous_job_id="job-0")
+        component.submit(job1)
+        status1 = finished(component, "job-1")
+        assert status1.state == "failed"
+        assert status1.error.startswith(expected_error_prefix), status1.error
+        assert status1.metrics == expected_metrics
+        directory1 = component.job_directory("job-1")
+        assert not (directory1 / "fresh-ran").exists()
+        assert read_json(directory1 / DRIVER_ERROR_FILE) == error_payload
+        assert (directory1 / ROLLOUT_FILE).exists() is write_rollout
+        assert component.idle_driver is None
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid0, 0)
+    finally:
+        component.close()

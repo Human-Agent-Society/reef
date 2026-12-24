@@ -584,7 +584,18 @@ class SlimeTrainingComponent(SlimeJobs):
             role_config = Path(self.args.megatron_config_path).read_bytes()
             write_json(directory / ROLE_CONFIG_FILE, {"sha256": hashlib.sha256(role_config).hexdigest()})
         (directory / DRIVER_RESULT_FILE).unlink(missing_ok=True)
-        (directory / DRIVER_ERROR_FILE).unlink(missing_ok=True)
+        error_path = directory / DRIVER_ERROR_FILE
+        stale_path = directory / f".{DRIVER_ERROR_FILE}.{os.getpid()}.{time.time_ns()}"
+        try:
+            os.replace(error_path, stale_path)
+        except FileNotFoundError:
+            pass
+        else:
+            stale = read_json(stale_path)
+            if stale is not None and stale.get("error_type") == TOO_MANY_ROLLOUTS_FAILED:
+                os.replace(stale_path, error_path)
+                raise TooManyRolloutsFailedError(stale["error"], stale["metrics"])
+            stale_path.unlink(missing_ok=True)
         # An idle driver can end before it opens the log, whose end the error of a failed driver quotes.
         (directory / DRIVER_LOG).touch()
 
@@ -601,18 +612,28 @@ class SlimeTrainingComponent(SlimeJobs):
         if continued is not None:
             try:
                 return self.driver_metrics(continued, job, directory)
-            except RuntimeError:
+            except (RuntimeError, JobFailedWithMetricsError) as exc:
                 # The runner writes ROLLOUT_FILE before the workers train and before Slime's own loop generates.
-                # Without a rollout, result, or error file, the job changed nothing, so a new driver can train it.
-                # With any one, the job must not run again.
+                # Without a rollout or result file, and with at most a metrics-only error file from an ordinary
+                # failure, the job changed nothing, so a new driver can train it.
+                if isinstance(exc, TooManyRolloutsFailedError):
+                    raise
                 if self.stopping(directory):
                     return {}
-                if (
-                    (directory / ROLLOUT_FILE).exists()
-                    or (directory / DRIVER_RESULT_FILE).exists()
-                    or (directory / DRIVER_ERROR_FILE).exists()
-                ):
+                if (directory / ROLLOUT_FILE).exists() or (directory / DRIVER_RESULT_FILE).exists():
                     raise
+                error_path = directory / DRIVER_ERROR_FILE
+                stale_path = directory / f".{DRIVER_ERROR_FILE}.{os.getpid()}.{time.time_ns()}"
+                try:
+                    os.replace(error_path, stale_path)
+                except FileNotFoundError:
+                    pass
+                else:
+                    stale = read_json(stale_path)
+                    if stale is not None and (stale.get("error_type") == TOO_MANY_ROLLOUTS_FAILED or "error" in stale):
+                        os.replace(stale_path, error_path)
+                        raise
+                    stale_path.unlink(missing_ok=True)
                 logger.warning(
                     "the idle Slime driver ended before job %s trained; a new driver trains it",
                     job.job_id,
