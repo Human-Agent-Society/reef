@@ -36,8 +36,8 @@ from reef.control.evaluation_progress import (
     STOPPED_ERROR,
     evaluation_stop_reason,
 )
-from reef.control.operations.automatic_evaluations import NewArtifact, NewArtifacts
-from reef.control.operations.evaluation_activations import ACTIVATION_ATTEMPTS
+from reef.control.evaluations.activations import ACTIVATION_ATTEMPTS
+from reef.control.evaluations.automatic import NewArtifact, NewArtifacts
 from reef.control.operations.recipe_calls import RecipeCallRunner
 from reef.control.operations.scored_rollouts import ScoredRolloutProcessor
 from reef.control.recipe.base import Recipe
@@ -214,7 +214,7 @@ def test_an_activation_that_waits_for_a_commit_is_tried_again_until_the_commit_i
         dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
     )
     queue = dispatcher.coordination.work_queue
-    monkeypatch.setattr("reef.control.operations.evaluation_activations.ACTIVATION_RETRY_SECONDS", 0.05)
+    monkeypatch.setattr("reef.control.evaluations.activations.ACTIVATION_RETRY_SECONDS", 0.05)
 
     async def run() -> None:
         evaluations = assemble_evaluations(dispatcher)
@@ -255,7 +255,7 @@ def test_an_activation_that_waits_for_a_commit_does_not_hold_up_the_end_of_anoth
     )
     queue = dispatcher.coordination.work_queue
     # The next try is far away: a reader of the results that waited for it would end no evaluation meanwhile.
-    monkeypatch.setattr("reef.control.operations.evaluation_activations.ACTIVATION_RETRY_SECONDS", 60.0)
+    monkeypatch.setattr("reef.control.evaluations.activations.ACTIVATION_RETRY_SECONDS", 60.0)
 
     async def run() -> None:
         evaluations = assemble_evaluations(dispatcher)
@@ -372,7 +372,7 @@ def test_a_failed_waiting_activation_does_not_stop_the_results_reader(
         raise InternalError("the serving store failed")
 
     monkeypatch.setattr(dispatcher.serving, "activate", activate)
-    monkeypatch.setattr("reef.control.operations.evaluation_activations.ACTIVATION_RETRY_SECONDS", 0.01)
+    monkeypatch.setattr("reef.control.evaluations.activations.ACTIVATION_RETRY_SECONDS", 0.01)
     request = ArtifactEvaluationRequest("a1", "weights", harness={"name": "terminus-2"})
     with results.due_settles_lock:
         results.activations.due_activations[("s", "weights", "a1")] = (request, 1, 0.0, 1, None)

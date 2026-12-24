@@ -45,8 +45,8 @@ from reef.control.dispatcher import Dispatcher
 from reef.control.operations.data_transfer import ArchiveWriters
 from reef.control.operations.scenario_files import artifact_directory
 from reef.control.recipe.errors import RecipeConfigError
-from reef.control.recipe.round_loop import RoundLoop
-from reef.control.recipe.round_worker import RoundTrialWorker
+from reef.control.recipe.rounds.loop import RoundLoop
+from reef.control.recipe.rounds.worker import RoundTrialWorker
 from reef.control.scenario.live_objects import (
     LiveObjects,
     check_recipe_components,

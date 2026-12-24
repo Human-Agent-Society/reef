@@ -47,6 +47,7 @@ from reef.storage.data.items import StoredItem
 from reef.storage.data.queries import ItemFilter
 from reef.storage.data.store import DataStore
 from reef.storage.data.tasks import GenerationState, TaskStoreError, TaskStoreReads
+from reef.storage.scenario import data_service
 from reef.storage.scenario.data_service import (
     DataServiceCredentials,
     DataServiceReads,
@@ -1220,11 +1221,20 @@ def test_a_data_service_read_ignores_proxies_and_trusts_the_configured_certifica
     monkeypatch.setenv("HTTPS_PROXY", "http://proxy.invalid:3128")
     requests = []
 
-    def get(url: str, **options: object) -> httpx.Response:
-        requests.append(options)
-        return httpx.Response(200, json={"tasks": []}, request=httpx.Request("GET", url))
+    class Client:
+        def __init__(self, **options: object) -> None:
+            requests.append(options)
 
-    monkeypatch.setattr(httpx, "get", get)
+        def get(self, url: str, **_: object) -> httpx.Response:
+            return httpx.Response(200, json={"tasks": []}, request=httpx.Request("GET", url))
+
+        def close(self) -> None:
+            pass
+
+    # The reads share one client per process: make a new one under the environment above.
+    monkeypatch.setattr(data_service, "HTTP_CLIENT_HOLDER", [])
+    monkeypatch.setattr(httpx, "Client", Client)
+    read_json("https://data.example", TOKEN, "/reef/v1/tasks", {})
     read_json("https://data.example", TOKEN, "/reef/v1/tasks", {})
     [options] = requests
     assert options["trust_env"] is False

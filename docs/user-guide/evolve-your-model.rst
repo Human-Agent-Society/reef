@@ -514,7 +514,7 @@ each optimizer step (`sdft/worker.py <../../reef/train/slime_backend/objectives/
 
    # 2. The divergence between the teacher's distribution and the student's over the whole vocabulary, at each
    #    token. The ``divergence`` setting names it: ``forward``, SDFT's default, is KL(teacher || student).
-   divergences = full_vocabulary_divergences(
+   divergences, sampled_log_probs = full_vocabulary_divergences_with_sampled(
        args, batch, student_rows, divergence=settings.divergence, jsd_beta=settings.jsd_beta
    )
 
@@ -535,6 +535,7 @@ each optimizer step (`sdft/worker.py <../../reef/train/slime_backend/objectives/
        sum_of_sample_mean,
        cap=settings.importance_sampling_cap,
        level=settings.importance_sampling_level,
+       student_log_probs=sampled_log_probs,
    )
 
    # 5. The loss: for each sample, its weight times the mean of the divergence over its tokens; then the sum

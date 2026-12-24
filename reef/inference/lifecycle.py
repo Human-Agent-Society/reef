@@ -5,7 +5,8 @@ from __future__ import annotations
 from threading import Event, RLock
 from typing import Literal
 
-from reef.inference.contracts import InferenceOwnerLostError, InferenceRuntime
+from reef.inference.contracts import InferenceRuntime
+from reef.inference.types import InferenceOwnerLostError
 
 
 class RuntimeLifecycle:

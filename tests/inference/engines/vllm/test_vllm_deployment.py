@@ -93,7 +93,7 @@ from reef.inference.engines.vllm.service import VLLMInferenceService
 service = VLLMInferenceService.from_config(dict(model_path='model', num_gpus=1, gpus_per_engine=1, gpus_per_node=1))
 assert service.config.options['logprobs_mode'] == 'processed_logprobs'
 from reef.inference.engines.vllm import engine, launch, service as service_module, worker
-from reef.inference.contracts import InferenceEngine
+from reef.inference.engine_contracts import InferenceEngine
 assert engine.ReefVLLMEngine.__bases__ == (InferenceEngine,)
 assert not any(name.startswith(('slime.', 'reef.train.slime_backend.', 'reef.inference.engines.sglang')) for name in sys.modules)
 service.close()

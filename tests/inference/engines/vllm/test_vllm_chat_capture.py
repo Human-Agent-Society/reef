@@ -18,7 +18,6 @@ from reef.core.errors import UpstreamStatusError, inference_aborted
 from reef.harness.capture import call_answered
 from reef.inference.api.streaming import stream_record
 from reef.inference.chat_streaming import sse_failure
-from reef.inference.contracts import InferenceArtifact, InferenceStream, full_weight_name
 from reef.inference.engines.vllm.chat import (
     IncrementalTokenDecoder,
     ParsedToolCall,
@@ -28,6 +27,7 @@ from reef.inference.engines.vllm.chat import (
     VLLMToolCallParser,
 )
 from reef.inference.http import HttpInferenceHandler
+from reef.inference.types import InferenceArtifact, InferenceStream, full_weight_name
 
 
 class FixedParserClient(VLLMGenerateClient):

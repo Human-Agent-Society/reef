@@ -14,6 +14,7 @@ from __future__ import annotations
 import threading
 from collections import OrderedDict
 from collections.abc import Mapping
+from contextlib import closing
 from dataclasses import dataclass, field, replace
 from typing import Any
 
@@ -156,7 +157,7 @@ class RemoteServingRuntimeSettings:
     options: Mapping[str, Any] = field(default_factory=dict, metadata=config_metadata("Native engine options."))
     adapter_capacity: int = config_option(1, help="Adapters the engines keep resident.")
     prefix_sharing: bool = config_option(
-        False, help="Share the prefix cache among requests on the same weights; each change of weights clears it."
+        True, help="Share the prefix cache among requests on the same weights; each change of weights clears it."
     )
     executor: str = config_option("auto", help="Executor backend of the serving engines.")
     executor_options: Mapping[str, Any] = field(
@@ -388,10 +389,12 @@ class RemoteEngineGroupLauncher(EngineGroupLauncher):
         if self.owner_sequence is None:
             raise RuntimeError("the engine groups need a serving-owner sequence before they stop or start engines")
         for component in self.remote.components:
-            listing = self.control(component.url).call(*remote.LIST_GROUPS, timeout_s=self.remote.startup_timeout_s)
+            with closing(self.control(component.url)) as listing_control:
+                listing = listing_control.call(*remote.LIST_GROUPS, timeout_s=self.remote.startup_timeout_s)
             for group in listing["groups"]:
                 if group["engines"]:
-                    self.control(engine_group_url(component.url, group["name"])).call(*remote.STOP)
+                    with closing(self.control(engine_group_url(component.url, group["name"]))) as group_control:
+                        group_control.call(*remote.STOP)
         self.placements.clear()
 
     def start_group(self, name: str, model: str) -> SavedWeightServingRuntime:
@@ -454,7 +457,8 @@ class RemoteEngineGroupLauncher(EngineGroupLauncher):
             if not isinstance(engines, ComponentEngines):
                 raise TypeError(f"engine group {name} runs no component engines")
             # A group's engines hold its GPUs until they stop; the component then frees them for the next group.
-            self.control(engines.base_url).call(*remote.STOP)
+            with closing(self.control(engines.base_url)) as control:
+                control.call(*remote.STOP)
 
 
 class RemoteServingRuntimeFactory(RuntimeFactory):

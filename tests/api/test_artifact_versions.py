@@ -34,7 +34,8 @@ from reef.control.dispatcher import Dispatcher
 from reef.control.trainers.job_loop import JobLoopState
 from reef.control.trainers.trainer import Trainer
 from reef.core.training_jobs import SavedCheckpoint
-from reef.inference.contracts import InferenceArtifact, InferenceHandler
+from reef.inference.contracts import InferenceHandler
+from reef.inference.types import InferenceArtifact
 from reef.observability.base import TrainFromExperimentEvent, TrainingExperimentContext, TrainingExperimentEvent
 from reef.storage.scenario.commit_history import CommitHistoryScenarioStore
 from reef.storage.scenario.commits import CommitRecord

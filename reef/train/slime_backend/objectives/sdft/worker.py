@@ -33,7 +33,6 @@ from reef.train.slime_backend.objectives.distill.objective import (
     batch_sample_weights,
     distill_actor_pre_train,
     distill_loss,
-    full_vocabulary_divergences,
     full_vocabulary_divergences_with_sampled,
     leave_out_first_response_tokens,
     loss_metrics,
@@ -100,16 +99,9 @@ def sdft_loss(
 
     # 2. The divergence between the teacher's distribution and the student's over the whole vocabulary, at each
     #    token. The ``divergence`` setting names it: ``forward``, SDFT's default, is KL(teacher || student).
-    sampled_log_probs: list[torch.Tensor] | None
-    if settings.importance_sampling_cap > 0:
-        divergences, sampled_log_probs = full_vocabulary_divergences_with_sampled(
-            args, batch, student_rows, divergence=settings.divergence, jsd_beta=settings.jsd_beta
-        )
-    else:
-        divergences = full_vocabulary_divergences(
-            args, batch, student_rows, divergence=settings.divergence, jsd_beta=settings.jsd_beta
-        )
-        sampled_log_probs = None
+    divergences, sampled_log_probs = full_vocabulary_divergences_with_sampled(
+        args, batch, student_rows, divergence=settings.divergence, jsd_beta=settings.jsd_beta
+    )
 
     # 3. The first ``skip_response_tokens`` tokens of each reply are left out of the loss.
     loss_masks, sum_of_sample_mean = leave_out_first_response_tokens(

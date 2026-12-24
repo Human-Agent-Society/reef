@@ -90,15 +90,31 @@ def gather_teacher_rows(
         scaled_local_logits = logits.squeeze(0).float()
         temperature = float(getattr(args, "rollout_temperature", 1.0) or 1.0)
         scaled_local_logits = scaled_local_logits / temperature if temperature != 1.0 else scaled_local_logits
+        row_chunks: list[torch.Tensor] = []
+        sq_chunks: list[torch.Tensor] = []
+        lengths: list[int] = []
         offset = 0
         for tokens, total_length, response_length in zip(
             unconcat_tokens, total_lengths, response_lengths, strict=True
         ):
             rows = scaled_local_logits[offset + total_length - response_length - 1 : offset + total_length - 1]
             sq = _SQ_BY_TOKENS[id(tokens)].to(device=rows.device, dtype=torch.long)
-            teacher_log_probs.append(gather_log_probs_at_ids(rows, sq, tp_group, tp_world, tp_rank).cpu())
-            teacher_topk_token_ids.append(native_topk_ids(rows, sq.size(-1), tp_group, tp_world, tp_rank).cpu())
+            row_chunks.append(rows)
+            sq_chunks.append(sq)
+            lengths.append(response_length)
             offset += total_length
+        widths = {sq.size(-1) for sq in sq_chunks}
+        if row_chunks and len(widths) == 1 and sum(lengths) > 0:
+            all_rows = torch.cat(row_chunks, dim=0)
+            all_sq = torch.cat(sq_chunks, dim=0)
+            all_lp = gather_log_probs_at_ids(all_rows, all_sq, tp_group, tp_world, tp_rank).cpu()
+            all_native = native_topk_ids(all_rows, all_sq.size(-1), tp_group, tp_world, tp_rank).cpu()
+            teacher_log_probs = list(all_lp.split(lengths, dim=0))
+            teacher_topk_token_ids = list(all_native.split(lengths, dim=0))
+        else:
+            for rows, sq in zip(row_chunks, sq_chunks, strict=True):
+                teacher_log_probs.append(gather_log_probs_at_ids(rows, sq, tp_group, tp_world, tp_rank).cpu())
+                teacher_topk_token_ids.append(native_topk_ids(rows, sq.size(-1), tp_group, tp_world, tp_rank).cpu())
     return torch.empty((0,), device=logits.device), {
         "lp_at_sq": teacher_log_probs,
         "native_topk": teacher_topk_token_ids,
@@ -108,10 +124,10 @@ def gather_teacher_rows(
 def compute_openclaw_teacher_cands(actor: Any, rollout_data: dict[str, Any]) -> None:
     """Fill the three ``prm_teacher_*_cand`` keys from the frozen teacher.
 
-    Runs upstream's K-loop against the ``openclaw_teacher`` weights backed up
-    at init, then restores the actor's own weights. The actor backup is
-    refreshed first so the restore returns the weights training is about to
-    use, not the ones init saw.
+    Flattens all unique ``(sample, candidate)`` sequences into one ``forward_only``
+    pass against the ``openclaw_teacher`` weights backed up at init (avoiding
+    cyclic duplicate forwards across ragged candidate counts), then restores
+    the actor's own weights.
     """
     # Consumed here, and REMOVED here: the candidate sequences are ragged
     # per-sample lists, and slime's log_rollout_data averages every non-tensor
@@ -147,7 +163,23 @@ def compute_openclaw_teacher_cands(actor: Any, rollout_data: dict[str, Any]) -> 
                     capacity,
                 )
         sanitized.append(keep or [native])
-    k_max = max(len(cands) for cands in sanitized)
+
+    flat_tokens: list[torch.Tensor] = []
+    flat_lengths: list[int] = []
+    flat_response_lengths: list[int] = []
+    flat_loss_masks: list[torch.Tensor] = []
+    flat_sq: list[torch.Tensor] = []
+    flat_owners: list[int] = []
+    loss_masks = rollout_data["loss_masks"]
+    for index, cands in enumerate(sanitized):
+        for cand in cands:
+            tensor = torch.as_tensor(cand, dtype=torch.long, device=device)
+            flat_tokens.append(tensor)
+            flat_lengths.append(int(tensor.size(0)))
+            flat_response_lengths.append(response_lengths[index])
+            flat_loss_masks.append(loss_masks[index])
+            flat_sq.append(sq_rows[index])
+            flat_owners.append(index)
 
     collected_lp: list[list[torch.Tensor]] = [[] for _ in sanitized]
     collected_native: list[list[torch.Tensor]] = [[] for _ in sanitized]
@@ -155,41 +187,34 @@ def compute_openclaw_teacher_cands(actor: Any, rollout_data: dict[str, Any]) -> 
     actor.weights_backuper.backup("actor")
     actor._switch_model("openclaw_teacher")
     try:
-        for k in range(k_max):
-            pass_tokens = [
-                torch.as_tensor(cands[k % len(cands)], dtype=torch.long, device=device) for cands in sanitized
-            ]
-            pass_lengths = [int(t.size(0)) for t in pass_tokens]
-            schedule = pack_forward_schedule(pass_lengths, budget)
-            view = {
-                "tokens": pass_tokens,
-                "loss_masks": rollout_data["loss_masks"],
-                "total_lengths": pass_lengths,
-                "response_lengths": response_lengths,
-                "micro_batch_indices": schedule,
-            }
+        schedule = pack_forward_schedule(flat_lengths, budget)
+        view = {
+            "tokens": flat_tokens,
+            "loss_masks": flat_loss_masks,
+            "total_lengths": flat_lengths,
+            "response_lengths": flat_response_lengths,
+            "micro_batch_indices": schedule,
+        }
+        _SQ_BY_TOKENS.clear()
+        _TOKENS_ALIVE.clear()
+        for tokens, sq in zip(flat_tokens, flat_sq, strict=True):
+            _SQ_BY_TOKENS[id(tokens)] = sq
+            _TOKENS_ALIVE.append(tokens)
+        try:
+            result = forward_only(
+                gather_teacher_rows,
+                args,
+                actor.model,
+                [DataIterator(view, schedule) for _ in range(vpp)],
+                [len(schedule)],
+            )
+        finally:
             _SQ_BY_TOKENS.clear()
             _TOKENS_ALIVE.clear()
-            for tokens, sq in zip(pass_tokens, sq_rows, strict=True):
-                _SQ_BY_TOKENS[id(tokens)] = sq
-                _TOKENS_ALIVE.append(tokens)
-            try:
-                result = forward_only(
-                    gather_teacher_rows,
-                    args,
-                    actor.model,
-                    [DataIterator(view, schedule) for _ in range(vpp)],
-                    [len(schedule)],
-                )
-            finally:
-                _SQ_BY_TOKENS.clear()
-                _TOKENS_ALIVE.clear()
-            if not result:  # non-last pipeline stages hold no logits
-                continue
-            for index, (lp, native) in enumerate(zip(result["lp_at_sq"], result["native_topk"], strict=True)):
-                if k < len(sanitized[index]):  # cyclic duplicates never ship
-                    collected_lp[index].append(lp)
-                    collected_native[index].append(native)
+        if result:
+            for owner, lp, native in zip(flat_owners, result["lp_at_sq"], result["native_topk"], strict=True):
+                collected_lp[owner].append(lp)
+                collected_native[owner].append(native)
     finally:
         actor._switch_model("actor")
 

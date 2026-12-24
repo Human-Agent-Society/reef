@@ -165,7 +165,8 @@ class TrainingJobWorker(QueueWorker):
         )
         self.component = component
         self.run_scope = component.run_scope
-        self.lost_runs: set[tuple[str, int, int]] = set()
+        self.lost_runs: set[str] = set()
+        self.releasing_runs: set[str] = set()
         self.lost_runs_lock = threading.Lock()
         self.data_store = data_store
         self.backends = backends
@@ -189,42 +190,62 @@ class TrainingJobWorker(QueueWorker):
         return super().run_once()
 
     def check_lost_runs(self, lost: WorkItem | None = None) -> None:
-        """Stop the local runs of lost attempts that no attempt continues.
+        """Stop the local runs of lost or failed attempts that no attempt continues, and release their resources.
 
-        ``lost_runs`` holds ``(job ID, created_sequence, attempt_count)`` of each lost attempt to check. The worker
-        cancels the local run when the item is gone, when the item of the same creation is final, or when a
-        replacement attempt has a different known run scope. It checks the entry again while the item of the same
-        creation is not final and is queued, held by the lost attempt, or held by an attempt of this run scope. It
-        forgets the entry in every other case. The queue row stays locked through cancellation, so another attempt
-        cannot adopt this run in between. The worker's idle rounds and the polls of its active jobs both check.
+        ``lost_runs`` holds the job ID of each run to check. The worker's idle rounds and the polls of its active jobs
+        both check. The release can take long, so the worker holds neither ``lost_runs_lock`` nor the queue row then.
+        ``releasing_runs`` holds the job ID meanwhile, so no other slot releases the same run. The worker logs an
+        error of the cleanup, and a later check tries again.
         """
         with self.lost_runs_lock:
             if lost is not None:
-                self.lost_runs.add((lost.id, lost.created_sequence, lost.attempt_count))
-            for job_id, creation, attempt in tuple(self.lost_runs):
-                with self.queue.locked_item(JOBS_QUEUE, job_id) as current:
-                    same_creation = current is not None and current.created_sequence == creation
-                    if (
-                        current is None
-                        or (same_creation and current.final)
-                        or (
-                            self.run_scope is not None
-                            and current.run_scope is not None
-                            and self.run_scope != current.run_scope
-                        )
-                    ):
-                        self.component.cancel(job_id)
-                    elif (
-                        self.run_scope is not None
-                        and same_creation
-                        and (
-                            current.state == "queued"
-                            or current.attempt_count == attempt
-                            or current.run_scope == self.run_scope
-                        )
-                    ):
-                        continue
-                self.lost_runs.remove((job_id, creation, attempt))
+                self.lost_runs.add(lost.id)
+            job_ids = tuple(self.lost_runs)
+        for job_id in job_ids:
+            try:
+                resources = self.take_abandoned_run(job_id)
+                if resources is not None:
+                    try:
+                        self.component.release_job_resources(resources)
+                    finally:
+                        with self.lost_runs_lock:
+                            self.releasing_runs.remove(job_id)
+            except Exception:
+                logger.exception("worker %s could not clean up the run of job %s", self.worker_id, job_id)
+                with self.lost_runs_lock:
+                    self.lost_runs.add(job_id)
+
+    def take_abandoned_run(self, job_id: str) -> object | None:
+        """Cancel the local run of ``job_id`` if no attempt can continue it. Return its resources to release, or None.
+
+        No attempt can continue the run when the item is gone or final, or has a different known run scope. In every
+        other case an attempt can still adopt it, also one of a new item with the same ID, so the run stays in
+        ``lost_runs``. The queue row stays locked while the worker cancels the run and reads its resources
+        (``job_resources``). So no attempt adopts the run in between, and the release cannot reach the resources of a
+        later attempt. The resources stay when the item finished and no other known run scope finished it: the next
+        job can continue on them. The caller releases the returned resources and then clears ``releasing_runs``.
+        """
+        with self.lost_runs_lock:
+            if job_id not in self.lost_runs or job_id in self.releasing_runs:
+                # Another slot of this worker has checked the run, or releases it now.
+                return None
+            resources: object | None = None
+            with self.queue.locked_item(JOBS_QUEUE, job_id) as current:
+                other_scope = (
+                    self.run_scope is not None
+                    and current is not None
+                    and current.run_scope is not None
+                    and self.run_scope != current.run_scope
+                )
+                if current is not None and not current.final and not other_scope:
+                    return None
+                self.component.cancel(job_id)
+                if current is None or current.state == "failed" or other_scope:
+                    resources = self.component.job_resources(job_id)
+            self.lost_runs.remove(job_id)
+            if resources is not None:
+                self.releasing_runs.add(job_id)
+        return resources
 
     def run_item(self, item: WorkItem, lease_lost: threading.Event) -> Mapping[str, JsonValue]:
         """Run the job of ``item`` on the component, and store and record its checkpoints, by step.
@@ -232,14 +253,14 @@ class TrainingJobWorker(QueueWorker):
         The component gets the job with its own start (``resolved_job``). For each checkpoint that the item does
         not hold yet, the worker first runs the admission check of the job's component on the checkpoint's
         ``artifact_path`` (``ComponentChecks.validate``). A refusal (``ValueError`` or ``ReefError``) cancels the
-        component's run, the worker stores the job's record files, and the job fails for good with the refusal's
-        message. Earlier checkpoints stay recorded. The worker tracks each content name in metadata before
-        storing the files. Each attempt uses its own name. The worker then appends the checkpoint reference and
-        changed parts under the same lease. If it loses the lease, it discards only the content it staged. A
-        worker that stops between the store and the append leaves the name for the sweep. The worker also copies
-        the component's ``job_progress`` into the item's metadata when it changed, and it stores the job's record files
-        (``job_records``) under ``job_records_content`` when the job ends. At each poll the worker
-        reads the item. When control cancels this attempt, the component cancels its local run.
+        component's run. The worker stores the job's record files, fails the job with the refusal's message, and then
+        releases the run's resources (``fail_attempt``). Earlier checkpoints stay recorded. The worker tracks each
+        content name in metadata before storing the files. Each attempt uses its own name. The worker then appends
+        the checkpoint reference and changed parts under the same lease. If it loses the lease, it discards only the
+        content it staged. A worker that stops between the store and the append leaves the name for the sweep. The
+        worker also copies the component's ``job_progress`` into the item's metadata when it changed, and it stores
+        the job's record files (``job_records``) under ``job_records_content`` when the job ends. At each poll the
+        worker reads the item. When control cancels this attempt, the component cancels its local run.
         After takeover, the worker cancels its local run if the replacement has a distinct run scope. A worker
         that continues a job reports only the steps absent from the item. When the worker stops, the job goes back to the queue, so another
         worker continues it at once: the component keeps running it, and that worker's ``submit`` continues from
@@ -338,6 +359,24 @@ class TrainingJobWorker(QueueWorker):
         except WorkLeaseLostError:
             self.check_lost_runs(item)
             raise
+
+    def finish_item(self, item: WorkItem, result: Mapping[str, JsonValue]) -> None:
+        """Record the job's success. If the attempt is lost first, check its local run (``check_lost_runs``)."""
+        try:
+            super().finish_item(item, result)
+        except WorkLeaseLostError:
+            self.check_lost_runs(item)
+            raise
+
+    def fail_attempt(self, item: WorkItem, error: Exception, metadata: Mapping[str, JsonValue]) -> None:
+        """Fail the attempt, then check its local run (``check_lost_runs``), even if the queue call raises.
+
+        The local run can outlive the worker's error, and the run of a refused checkpoint can still hold resources.
+        """
+        try:
+            super().fail_attempt(item, error, metadata)
+        finally:
+            self.check_lost_runs(item)
 
     def check_job_claim(self, item: WorkItem, current: WorkItem | None) -> None:
         """Raise WorkLeaseLostError unless the queue still assigns this attempt to this worker."""

@@ -1,6 +1,6 @@
 """Pure rollout state, stop reason, progress and work-item helpers for artifact evaluations.
 
-``reef.control.operations.evaluation_results`` holds ``EvaluationResults``, which advances and ends evaluations using
+``reef.control.evaluations.results`` holds ``EvaluationResults``, which advances and ends evaluations using
 these functions. ``evaluation_reads``, ``artifact_evaluations`` and ``automatic_evaluations`` import them directly.
 """
 

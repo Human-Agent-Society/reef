@@ -264,8 +264,11 @@ def first_entry_in_directory(directory: Path) -> Path | None:
     while pending:
         current = pending.pop()
         subdirectories: list[Path] = []
-        with os.scandir(current) as entries:
-            ordered = sorted(entries, key=lambda entry: entry.name)
+        try:
+            with os.scandir(current) as entries:
+                ordered = sorted(entries, key=lambda entry: entry.name)
+        except OSError:
+            continue
         for entry in ordered:
             entry_path = Path(entry.path)
             if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
@@ -458,14 +461,17 @@ class AgentRun:
                 "trial", f"not run, validation refused the tree: {validation.message()}", failed=True
             )
             return self.record_check("trial", {"ran": False, "refusal": validation.message(), "unread": unread})
-        timeout = min(self.agent.trial_timeout_s, self.remaining_seconds() - self.finish_seconds)
+        with self.workspace_lock:
+            timeout = min(self.agent.trial_timeout_s, self.remaining_seconds() - self.finish_seconds)
+            if timeout > 0:
+                self.trials += 1
+                trial_number = self.trials
+            else:
+                trial_number = 0
         if timeout <= 0:
             return self.record_check(
                 "trial", {"ran": False, "refusal": "finish the current candidate; trial budget exhausted"}
             )
-        with self.workspace_lock:
-            self.trials += 1
-            trial_number = self.trials
         self.services.calls.note(
             "trial", f"trial {trial_number} running the changed harness: {task or 'scripted session'}"
         )
@@ -741,8 +747,7 @@ def keep_session(sessions: Path, target: Path) -> None:
     if not logs:
         return
     with open(target, "x", encoding="utf-8") as kept:
-        for log in logs:
-            kept.write(log.read_text(encoding="utf-8", errors="replace"))
+        kept.writelines(log.read_text(encoding="utf-8", errors="replace") for log in logs)
 
 
 def keep_left_tree(workspace: Workspace, candidate: HarnessTree) -> None:

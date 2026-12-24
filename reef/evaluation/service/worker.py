@@ -1,7 +1,7 @@
 """The evaluation service's worker: it runs one rollout of an evaluation and writes its score.
 
 Control keeps an evaluation in the scenario's evaluation store, and adds one ``evaluation_rollout`` item for each of
-its rollouts to the ``evaluations`` queue (``reef.control.operations.artifact_evaluations``; the queue's items are
+its rollouts to the ``evaluations`` queue (``reef.control.evaluations.artifact_evaluations``; the queue's items are
 defined by ``EVALUATIONS_CONTRACT``). An ``EvaluationRolloutWorker`` takes a rollout item,
 runs the task once with a Harbor agent against the candidate's model, and finishes the item with the rollout's
 ``RolloutScore``. Control reads the scores back when every rollout of the evaluation is final.

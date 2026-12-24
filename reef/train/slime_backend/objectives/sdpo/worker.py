@@ -40,8 +40,7 @@ from reef.train.slime_backend.objectives.distill.objective import (
     loss_metrics,
     student_response_rows,
     sum_of_weighted_sample_means,
-    top_k_divergences,
-    top_k_divergences_with_sampled,
+    top_k_divergences_with_stats,
     truncated_importance_weights,
 )
 from reef.train.slime_backend.objectives.distill.teacher import compute_teacher_rows, process_teacher_weights
@@ -119,12 +118,7 @@ def sdpo_loss(
     #    is its probabilities at the K ids, plus one bucket that holds the probability of all other ids. The
     #    ``divergence`` setting names the divergence: ``jsd``, SDPO's default, is the generalized Jensen-Shannon
     #    divergence, in which ``jsd_beta`` is the teacher's weight in the mixture.
-    sampled_log_probs: list[torch.Tensor] | None
-    if settings.importance_sampling_cap > 0:
-        divergences, sampled_log_probs = top_k_divergences_with_sampled(settings, batch, student_rows)
-    else:
-        divergences = top_k_divergences(settings, batch, student_rows)
-        sampled_log_probs = None
+    divergences, sampled_log_probs, _ = top_k_divergences_with_stats(settings, batch, student_rows)
 
     # 3. The first ``skip_response_tokens`` tokens of each reply are left out of the loss. SDPO trains every
     #    token by default.

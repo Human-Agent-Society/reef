@@ -12,13 +12,18 @@ keeps in its state. Reef's control plane reads none of it.
 
 from __future__ import annotations
 
-import random
 from collections.abc import Sequence
 from dataclasses import dataclass
 from itertools import pairwise
 
 from reef.protocol.training.job_data import JobData, trajectories
-from reef.train.step_scheduling import RolloutUnit, StepScheduling, job_data_schedule_seed, pack_rollouts, rollout_ids
+from reef.train.step_scheduling import (
+    RolloutUnit,
+    StepScheduling,
+    job_data_schedule_seed,
+    plan_rollout_steps,
+    rollout_ids,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,68 +101,34 @@ def materialize_schedule(
     keep first-occurrence order unless ``scheduling.shuffle``; epochs are laid
     out back to back.
     """
-    if isinstance(step_size, bool) or not isinstance(step_size, int) or step_size <= 0:
-        raise ValueError(f"step_size must be a positive int, got {step_size!r}")
-    groups: dict[int, list[int]] = {}
-    for row, rollout_id in enumerate(rollout_ids):
-        groups.setdefault(rollout_id, []).append(row)
-    ordered_groups = list(groups.values())
-    if not ordered_groups:
-        raise ValueError("cannot schedule empty job data")
-    if scheduling.packing_length is None:
-        unit_name = "rollouts"
-        units = [[group] for group in range(len(ordered_groups))]
-    else:
-        if token_counts is None or len(token_counts) != len(rollout_ids):
-            raise ValueError("packing needs the token count of every row")
-        unit_name = "packs"
-        group_tokens = [sum(token_counts[row] for row in group) for group in ordered_groups]
-        units = pack_rollouts(group_tokens, scheduling.packing_length)
-
-    total = len(units)
-    dropped = 0
-    tail_units = 0
-    if total % step_size:
-        if scheduling.remainder == "error":
-            raise ValueError(
-                f"{total} {unit_name} do not form complete optimizer steps of {step_size}; "
-                "set the backend's batch size to a divisor, or set the scheduling parameter's remainder to partial or drop"
-            )
-        if scheduling.remainder == "drop":
-            if total < step_size:
-                raise ValueError(f"{total} {unit_name} do not form one complete optimizer step of {step_size}")
-            dropped = sum(len(unit) for unit in units[total - total % step_size :])
-            units = units[: total - total % step_size]
-        else:
-            tail_units = total % step_size
-    kept = sum(len(unit) for unit in units)
-
+    planned = plan_rollout_steps(
+        rollout_ids,
+        scheduling,
+        step_size=step_size,
+        seed=seed,
+        token_counts=token_counts,
+    )
     row_indices: list[int] = []
     emitted_ids: list[int] = []
     step_sizes: list[int] = []
     # The rollouts are numbered in emission order, over every epoch.
     next_rollout_id = 0
-    for epoch in range(scheduling.epochs):
-        order = list(range(len(units)))
-        if scheduling.shuffle:
-            random.Random(f"{seed}:{epoch}").shuffle(order)
-        for first in range(0, len(order), step_size):
-            step_groups = [group for unit in order[first : first + step_size] for group in units[unit]]
-            for group in step_groups:
-                for row in ordered_groups[group]:
-                    row_indices.append(row)
-                    emitted_ids.append(next_rollout_id)
-                next_rollout_id += 1
-            step_sizes.append(len(step_groups))
+    for step_groups in planned.step_groups:
+        for group in step_groups:
+            for row in planned.ordered_groups[group]:
+                row_indices.append(row)
+                emitted_ids.append(next_rollout_id)
+            next_rollout_id += 1
+        step_sizes.append(len(step_groups))
 
     return MaterializedSchedule(
         row_indices=tuple(row_indices),
         rollout_ids=tuple(emitted_ids),
         step_sizes=tuple(step_sizes),
-        epochs=scheduling.epochs,
-        rollouts_per_epoch=kept,
-        dropped_rollouts=dropped,
-        tail_rollouts=step_sizes[-1] if tail_units else 0,
+        epochs=planned.epochs,
+        rollouts_per_epoch=planned.rollouts_per_epoch,
+        dropped_rollouts=planned.dropped_rollouts,
+        tail_rollouts=step_sizes[-1] if planned.tail_units else 0,
     )
 
 

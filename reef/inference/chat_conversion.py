@@ -18,8 +18,9 @@ from typing import Any
 import httpx
 
 from reef.core.errors import UpstreamStatusError
-from reef.inference.contracts import InferenceArtifact, InferenceHandler, InferenceStream
+from reef.inference.contracts import InferenceHandler
 from reef.inference.dialects import MESSAGES_PATH, RESPONSES_PATH, ModelCall, load_litellm
+from reef.inference.types import InferenceArtifact, InferenceStream
 from reef.protocol.base import JsonValue
 
 #: The most tokens of an answer of the Messages API, which needs a limit, for a call that names none.

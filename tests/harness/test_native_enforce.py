@@ -235,8 +235,10 @@ def test_the_static_read_follows_compound_statements_at_module_scope(tmp_path: P
     # A run bound inside a compound statement at module scope loads and runs: the binding the import makes.
     for source, answer in (
         (
-            "try:\n    import reef_no_such_module\n\n    def run(args, workdir):\n        return 'fast'\n"
-            "except ImportError:\n\n    def run(args, workdir):\n        return 'fallback'\n",
+            (
+                "try:\n    import reef_no_such_module\n\n    def run(args, workdir):\n        return 'fast'\n"
+                "except ImportError:\n\n    def run(args, workdir):\n        return 'fallback'\n"
+            ),
             "fallback",
         ),
         ("if 1 > 2:\n    run = None\nelse:\n\n    def run(args, workdir):\n        return 'else'\n", "else"),

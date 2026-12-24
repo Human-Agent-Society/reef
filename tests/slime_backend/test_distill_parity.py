@@ -516,3 +516,195 @@ def test_the_settings_pick_the_teacher_weights() -> None:
     assert isinstance(teacher_weights(DistillAlgorithmSettings(teacher_update_rate=0.0)), MovingCopy)
     separate = teacher_weights(DistillAlgorithmSettings(teacher="separate", teacher_checkpoint="/models/teacher"))
     assert isinstance(separate, SeparateCheckpoint)
+
+
+@pytest.mark.unit
+def test_forward_kl_stacks_tp_all_reduces_into_max_plus_single_sum(monkeypatch: pytest.MonkeyPatch) -> None:
+    import torch.distributed as dist
+
+    ops: list[object] = []
+
+    def fake_all_reduce(tensor, op, group=None):
+        ops.append((op, tuple(tensor.shape)))
+
+    monkeypatch.setattr(dist, "all_reduce", fake_all_reduce)
+    student, teacher_lp = _rows(12)
+    token_divergence(student, teacher_lp, divergence="forward", tp_group="fake-tp", tp_world=2)
+    assert ops == [(dist.ReduceOp.MAX, (_ROWS,)), (dist.ReduceOp.SUM, (4, _ROWS))]
+
+
+@pytest.mark.unit
+def test_batched_full_vocab_and_topk_divergences_use_constant_collectives(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+    from types import SimpleNamespace
+
+    import torch.distributed as dist
+
+    from reef.train.slime_backend.objectives.distill.objective import (
+        full_vocabulary_divergences,
+        top_k_divergences_with_stats,
+    )
+
+    mpu = SimpleNamespace(get_tensor_model_parallel_group=lambda: "fake-tp")
+    monkeypatch.setitem(sys.modules, "megatron.core", SimpleNamespace(mpu=mpu))
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_world_size", lambda group=None: 2)
+    monkeypatch.setattr(dist, "get_rank", lambda group=None: 0)
+    ops: list[object] = []
+    monkeypatch.setattr(dist, "all_reduce", lambda tensor, op, group=None: ops.append(op))
+
+    student, teacher_lp = _rows(13)
+    student_rows = [
+        (student[:2], torch.tensor([0, 1])),
+        (student[2:], torch.tensor([2, 3, 4])),
+    ]
+    full_batch = {"distill_teacher_log_probs": [teacher_lp[:2], teacher_lp[2:]]}
+    full_args = SimpleNamespace(log_probs_chunk_size=0)
+    full_divs = full_vocabulary_divergences(full_args, full_batch, student_rows, divergence="forward")
+    assert [d.shape for d in full_divs] == [(2,), (3,)]
+    assert ops == [dist.ReduceOp.MAX, dist.ReduceOp.SUM]
+    # With a row limit, ChunkedTokenDivergence still coalesces into a single MAX + SUM across the micro-batch.
+    ops.clear()
+    full_vocabulary_divergences(
+        SimpleNamespace(log_probs_chunk_size=4), full_batch, student_rows, divergence="forward"
+    )
+    assert ops == [dist.ReduceOp.MAX, dist.ReduceOp.SUM]
+
+    ops.clear()
+    topk_ids = torch.tensor([[0, 1], [2, 3], [4, 5], [1, 2], [3, 4]])
+    topk_lp = torch.gather(teacher_lp, -1, topk_ids)
+    sampled_lp = torch.gather(teacher_lp, -1, torch.tensor([[0], [1], [2], [3], [4]]))[:, 0]
+    topk_batch = {
+        "distill_teacher_topk_ids": [topk_ids[:2], topk_ids[2:]],
+        "distill_teacher_topk_log_probs": [topk_lp[:2], topk_lp[2:]],
+        "distill_teacher_sampled_log_probs": [sampled_lp[:2], sampled_lp[2:]],
+    }
+    topk_divs, sampled, lse = top_k_divergences_with_stats(
+        DistillAlgorithmSettings(divergence="forward", top_k=2), topk_batch, student_rows
+    )
+    assert [d.shape for d in topk_divs] == [(2,), (3,)]
+    assert [s.shape for s in sampled] == [(2,), (3,)]
+    assert lse.shape == (5,)
+    # 1 MAX + 1 SUM for global_lse, plus 1 SUM for GatherAcrossVocabShards (independent of batch size = 2).
+    assert ops == [dist.ReduceOp.MAX, dist.ReduceOp.SUM, dist.ReduceOp.SUM]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("chunk_size", [0, 1, 2, 3, 7])
+def test_full_vocabulary_divergences_cut_rows_across_samples_and_keep_values_and_gradients(
+    monkeypatch: pytest.MonkeyPatch, chunk_size: int
+) -> None:
+    import sys
+    from types import SimpleNamespace
+
+    from reef.train.slime_backend.objectives.distill.objective import full_vocabulary_divergences
+
+    monkeypatch.setitem(
+        sys.modules,
+        "megatron.core",
+        SimpleNamespace(mpu=SimpleNamespace(get_tensor_model_parallel_group=lambda: None)),
+    )
+    student, teacher_lp = _rows(17)
+    # Samples of 2, 0, 2 and 1 rows, so chunks start and end inside samples and an empty sample sits in between.
+    bounds = [(0, 2), (2, 2), (2, 4), (4, 5)]
+    expected_student = student.clone().requires_grad_(True)
+    expected = [
+        token_divergence(expected_student[a:b], teacher_lp[a:b], divergence="forward", tp_group=None, tp_world=1)
+        for a, b in bounds
+    ]
+    torch.cat(expected).sum().backward()
+
+    batched_student = student.clone().requires_grad_(True)
+    student_rows = [(batched_student[a:b], torch.arange(b - a)) for a, b in bounds]
+    batch = {"distill_teacher_log_probs": [teacher_lp[a:b] for a, b in bounds]}
+    divergences = full_vocabulary_divergences(
+        SimpleNamespace(log_probs_chunk_size=chunk_size), batch, student_rows, divergence="forward"
+    )
+    assert [d.shape for d in divergences] == [(2,), (0,), (2,), (1,)]
+    for got, want in zip(divergences, expected, strict=True):
+        torch.testing.assert_close(got, want)
+    torch.cat(divergences).sum().backward()
+    torch.testing.assert_close(batched_student.grad, expected_student.grad)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("chunk_size", [0, 1, 2, 3, 7])
+def test_full_vocabulary_divergences_with_sampled_matches_values_and_gradients(
+    monkeypatch: pytest.MonkeyPatch, chunk_size: int
+) -> None:
+    import sys
+    from types import SimpleNamespace
+
+    from reef.train.slime_backend.objectives.distill.objective import full_vocabulary_divergences_with_sampled
+
+    monkeypatch.setitem(
+        sys.modules,
+        "megatron.core",
+        SimpleNamespace(mpu=SimpleNamespace(get_tensor_model_parallel_group=lambda: None)),
+    )
+    student, teacher_lp = _rows(23)
+    bounds = [(0, 2), (2, 2), (2, 4), (4, 5)]
+    sampled_ids = torch.tensor([0, 3, 1, 2, 4], dtype=torch.long)
+
+    expected_student = student.clone().requires_grad_(True)
+    expected_divs = [
+        token_divergence(expected_student[a:b], teacher_lp[a:b], divergence="forward", tp_group=None, tp_world=1)
+        for a, b in bounds
+    ]
+    torch.cat(expected_divs).sum().backward()
+    expected_log_probs = torch.log_softmax(student, dim=-1).gather(-1, sampled_ids[:, None]).squeeze(-1)
+
+    batched_student = student.clone().requires_grad_(True)
+    student_rows = [(batched_student[a:b], sampled_ids[a:b]) for a, b in bounds]
+    batch = {"distill_teacher_log_probs": [teacher_lp[a:b] for a, b in bounds]}
+    divergences, sampled_lp = full_vocabulary_divergences_with_sampled(
+        SimpleNamespace(log_probs_chunk_size=chunk_size), batch, student_rows, divergence="forward"
+    )
+    assert [d.shape for d in divergences] == [(2,), (0,), (2,), (1,)]
+    assert [s.shape for s in sampled_lp] == [(2,), (0,), (2,), (1,)]
+    for got, want in zip(divergences, expected_divs, strict=True):
+        torch.testing.assert_close(got, want)
+    torch.testing.assert_close(torch.cat(sampled_lp), expected_log_probs)
+    torch.cat(divergences).sum().backward()
+    torch.testing.assert_close(batched_student.grad, expected_student.grad)
+
+
+@pytest.mark.unit
+def test_chunked_token_divergence_zero_rows_keeps_gradient_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+    from types import SimpleNamespace
+
+    from reef.train.slime_backend.objectives.distill.objective import (
+        ChunkedTokenDivergence,
+        full_vocabulary_divergences_with_sampled,
+    )
+
+    monkeypatch.setitem(
+        sys.modules,
+        "megatron.core",
+        SimpleNamespace(mpu=SimpleNamespace(get_tensor_model_parallel_group=lambda: None)),
+    )
+    empty_student = torch.empty((0, 8), dtype=torch.float32, requires_grad=True)
+    empty_teacher = torch.empty((0, 8), dtype=torch.float32)
+    empty_sampled = torch.empty((0,), dtype=torch.long)
+
+    values, sampled = ChunkedTokenDivergence.apply(
+        empty_student, empty_teacher, empty_sampled, "forward", 0.5, 4, None, 1, 0
+    )
+    assert values.requires_grad
+    assert not sampled.requires_grad
+    values.sum().backward()
+    assert empty_student.grad is not None
+    assert empty_student.grad.shape == (0, 8)
+
+    zero_student = torch.empty((0, 8), dtype=torch.float32, requires_grad=True)
+    divs, lps = full_vocabulary_divergences_with_sampled(
+        SimpleNamespace(log_probs_chunk_size=4),
+        {"distill_teacher_log_probs": [empty_teacher]},
+        [(zero_student, empty_sampled)],
+        divergence="reverse",
+    )
+    assert divs[0].requires_grad
+    assert not lps[0].requires_grad
+    divs[0].sum().backward()
+    assert zero_student.grad is not None
