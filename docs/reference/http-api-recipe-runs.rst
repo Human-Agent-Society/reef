@@ -77,7 +77,9 @@ Start a recipe run
 
    **Served by:** `control <services.rst#control>`__
 
-Starts a run of an uploaded recipe directory. ``reef recipe run SCENARIO DIRECTORY`` does the whole work from a
+Starts a run of an uploaded recipe directory on a scenario that exists. To create the scenario and start the run in one
+request, send the body of this route as ``recipe_run`` of `POST /reef/scenarios
+<http-api-scenarios.rst#create-a-scenario>`__: a run that Reef refuses then creates no scenario. ``reef recipe run SCENARIO DIRECTORY`` does the whole work from a
 directory on disk (`CLI <cli.rst>`__):
 
 - It checks ``recipe.yml`` and uploads the directory.
@@ -95,7 +97,8 @@ directory on disk (`CLI <cli.rst>`__):
 
    ``config`` : object : {}
        Merges into the ``config`` of ``recipe.yml`` key by key, in nested objects too. A key that the request does not
-       name keeps its value.
+       name keeps its value. Each top-level key must be a key of that ``config``. The keys of a nested object, such as
+       ``job_parameters``, are not checked.
 
 **Response:** 201 with the run:
 
@@ -122,20 +125,30 @@ directory on disk (`CLI <cli.rst>`__):
    ``actions``, ``objectives`` : list
        What ``permissions`` of ``recipe.yml`` allows the scripts.
 
+   ``report_schema`` : object or null
+       The JSON Schema that Reef checks client reports against while the run runs (`report of recipe.yml
+       <../user-guide/recipes/recipe-directory.rst#the-reports-that-a-recipe-takes>`__); null when the recipe takes
+       every report.
+
 **Errors:**
 
 .. container:: errors
 
    400
-       An unknown key, a source that control does not keep, or an invalid ``recipe.yml``. The deployment does not have
-       the recipe's ``target`` component. ``permissions.objectives`` names an objective that is no built-in of the
-       backend that trains the target. Fix the recipe or the deployment, then start again.
+       An unknown key of the request or of ``config``, a source that control does not keep, or an invalid
+       ``recipe.yml``. The deployment does not have the recipe's ``target`` component.
+       ``permissions.objectives`` names an objective that is no built-in of the backend that trains the target.
+       ``report`` names a JSON Schema with a keyword that Reef does not check. Fix the request, the recipe or the
+       deployment, then start again.
    403
        Another token than the service token.
    404
        An unknown scenario.
    409
        ``run_conflict``: the scenario runs a recipe. Stop that run first.
+   501
+       The deployment sets no ``reef.recipe-api-url``, or neither ``reef.recipe-sources`` nor
+       ``reef.recipe-host.config.sources``. The message names the setting to add.
 
 **Example:**
 
@@ -152,7 +165,7 @@ directory on disk (`CLI <cli.rst>`__):
       {"run_id": "0b5c7a5a3c4c4c0f9f6f2f1f4a7d9e21",
        "source": "7d865e959b2466918c9863afca942d0fb89d7c9ac0c99bafc3749504ded97730",
        "target": "weights", "config": {"lr": 0.00002, "batch": 16}, "state": "running", "reason": null,
-       "actions": ["register_set", "train"], "objectives": ["sft"]}
+       "actions": ["register_set", "train"], "objectives": ["sft"], "report_schema": null}
 
 List the recipe runs
 --------------------
@@ -191,7 +204,7 @@ Lists every run of the scenario. ``reef recipe status SCENARIO`` prints it.
       {"runs": [{"run_id": "0b5c7a5a3c4c4c0f9f6f2f1f4a7d9e21",
                  "source": "7d865e959b2466918c9863afca942d0fb89d7c9ac0c99bafc3749504ded97730",
                  "target": "weights", "config": {"lr": 0.00002, "batch": 16}, "state": "running", "reason": null,
-                 "actions": ["register_set", "train"], "objectives": ["sft"]}]}
+                 "actions": ["register_set", "train"], "objectives": ["sft"], "report_schema": null}]}
 
 Read a recipe run
 -----------------
@@ -284,7 +297,7 @@ Each round has:
       {"run_id": "0b5c7a5a3c4c4c0f9f6f2f1f4a7d9e21",
        "source": "7d865e959b2466918c9863afca942d0fb89d7c9ac0c99bafc3749504ded97730",
        "target": "weights", "config": {"lr": 0.00002, "batch": 16}, "state": "running", "reason": null,
-       "actions": ["register_set", "train"], "objectives": ["sft"],
+       "actions": ["register_set", "train"], "objectives": ["sft"], "report_schema": null,
        "rounds": [
          {"round": 0, "attempt": 1, "stage": "decided", "start_artifact": "artifact-1",
           "serving_artifact": "artifact-1", "candidates": ["artifact-2"], "resume": null, "finish_reason": null,
@@ -338,7 +351,8 @@ round. A training or an evaluation that the run started goes on: it belongs to t
       {"run_id": "0b5c7a5a3c4c4c0f9f6f2f1f4a7d9e21",
        "source": "7d865e959b2466918c9863afca942d0fb89d7c9ac0c99bafc3749504ded97730",
        "target": "weights", "config": {"lr": 0.00002, "batch": 16}, "state": "stopped",
-       "reason": "a person stopped the run", "actions": ["register_set", "train"], "objectives": ["sft"]}
+       "reason": "a person stopped the run", "actions": ["register_set", "train"], "objectives": ["sft"],
+       "report_schema": null}
 
 The round routes
 ----------------
@@ -469,7 +483,29 @@ takes the URL with ``/v1``, and an Anthropic client takes it as it is:
 - The URL has the address of ``reef.recipe-api-url``. When the model routes have another address, set
   ``reef.served-url`` to one that the round's sandbox reaches.
 
-A model outside Reef needs its host in ``src.egress`` and its key in ``src.secrets`` of ``recipe.yml``.
+Call a model outside Reef
+~~~~~~~~~~~~~~~~~~~~~~~~~
+
+``src`` can also call each model that `inference.models <configuration-inference.rst#name-models-outside-reef>`__ of
+the deployment names, with the same key ``REEF_RECIPE_TOKEN``. ``REEF_MODELS_URL`` in its environment is the base URL
+of these calls, such as ``https://reef.example.com/reef/scenarios/demo/models``. It is set in every round, also when
+the scenario serves no model. Add the name of the model:
+
+.. code:: python
+
+   client = OpenAI(base_url=os.environ["REEF_MODELS_URL"] + "/judge/v1", api_key=os.environ["REEF_RECIPE_TOKEN"])
+   answer = client.chat.completions.create(model="judge", messages=[{"role": "user", "content": "Name one color."}])
+
+- Reef keeps the provider's key and adds it to the call. The recipe needs neither the key nor the provider's host.
+- The name in the URL selects the model. Reef replaces ``model`` of the body.
+- Chat Completions reaches every model, whatever its ``api`` is. It streams only from a model with ``api: openai``.
+- Reef makes no record of these calls.
+- The tests do not get the variable, and their token opens no model call (401).
+- An unknown name returns 404 with the names that the deployment has (`the route
+  <http-api-inference.rst#call-a-named-model>`__).
+
+A recipe can take the name from its config: ``active`` for the model that the scenario serves, and any other value for
+a name of ``inference.models``.
 
 Read the round
 --------------

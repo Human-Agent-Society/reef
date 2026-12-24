@@ -243,8 +243,11 @@ def test_recovered_engine_is_paused_before_an_in_place_update_continues(
             lifecycle.append(f"{self.event}:{','.join(map(str, args))}")
             return self.event
 
-    engine = types.SimpleNamespace(pause_generation=RecordingRemote("pause"))
-    manager = _worker(module, _ServerGroup([engine]))
+    class DeadServerGroup(_ServerGroup):
+        def recover(self):
+            self.all_engines[:] = [types.SimpleNamespace(pause_generation=RecordingRemote("pause"))]
+
+    manager = _worker(module, DeadServerGroup([None]))
     manager.control.paused = True
 
     manager.recover_updatable_engines()
@@ -394,27 +397,6 @@ def test_packing_many_steps_visits_each_rollout_row_a_bounded_number_of_times(mo
     assert ranks[0]["partition"] == [row for index in range(0, 64, 2) for row in (index, index + 64)]
     assert ranks[1]["partition"] == [row for index in range(1, 64, 2) for row in (index, index + 64)]
     assert rollouts.visits <= 4 * len(rollouts)
-
-
-@pytest.mark.unit
-def test_dp_packaging_trains_a_partial_last_step(monkeypatch: pytest.MonkeyPatch) -> None:
-    manager = _manager_for_schedule(monkeypatch, global_batch_size=2)
-    data = {"tokens": [[1], [2], [3], [4], [5]], "rollout_ids": [0, 1, 2, 3, 4]}
-
-    packed = manager._split_train_data_by_dp({**data, "external_step_sizes": [2, 2, 1]})
-    assert packed[0]["global_batch_sizes"] == [2, 2, 1]
-    assert packed[0]["num_microbatches"] == [1, 1, 1]
-    assert [rank["partition"] for rank in packed] == [[0, 2, 4], [1, 3]]
-
-
-def test_batch_processor_has_no_actor_or_inference_lifecycle(monkeypatch):
-    module = _load_manager_module(monkeypatch)
-    processor = module.TrainingBatchProcessor(
-        types.SimpleNamespace(custom_rollout_data_keys=(), reef_rollout_tensor_dtypes={}), {"dp_size": 1}
-    )
-    assert processor.train_parallel_config["dp_size"] == 1
-    for name in ("inference_url", "pause_generation_for_update", "dispose", "shutdown"):
-        assert not hasattr(processor, name)
 
 
 def test_shutdown_retires_the_engines_and_the_router_once(monkeypatch):

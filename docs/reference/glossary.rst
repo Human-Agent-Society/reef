@@ -254,7 +254,7 @@ Training start
 The artifact that the next job of a component starts from, when the job names no ``train_from``. Each such job moves it to
 the artifact that it made, also when that artifact does not serve. A person can `set it
 <http-api-training.rst#set-the-training-start>`__. So it can differ from the `active artifact <#active-artifact>`__. A
-round of a recipe run has it as ``start_artifact``.
+round of a recipe run has it as ``start_artifact``, and its script also as ``reef.round.training_start``.
 
 Trajectory set
 --------------

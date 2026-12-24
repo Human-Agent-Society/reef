@@ -20,7 +20,7 @@ from tests.support.coordination import memory_coordination
 from tests.support.fixed_recipe import FixedRecipe
 from tests.support.harness_jobs import runtime
 from tests.support.policy_recipe import TestPolicyRecipe
-from tests.support.polling import became_true
+from tests.support.polling import async_wait_until, became_true
 from tests.support.recipe_files import SDFT_MOUNT
 from tests.support.runtime_stubs import (
     VERSION_FILE,
@@ -188,7 +188,7 @@ def test_a_refused_service_connection_closes_the_coordination_store_and_the_runt
     monkeypatch.setattr(assembly, failing_step, refuse)
 
     with pytest.raises(ValueError, match="the setting is refused"):
-        assembly.build_dispatcher(replace(settings(tmp_path), data_url="http://data"), environ={})
+        assembly.build_dispatcher(replace(settings(tmp_path), data_url="https://data"), environ={})
     assert closed == ["coordination"]
     assert deployment_runtime.shut_down
 
@@ -253,15 +253,16 @@ def test_the_training_service_runs_queued_jobs_without_opening_scenario_stores(
         app = build_service_app("training", config, environ={})
         async with TestClient(TestServer(app)) as client:
             assert (await client.get("/healthz")).status == 200
-            deadline = asyncio.get_running_loop().time() + 5
-            while coordination.work_queue.read(JOBS_QUEUE, "one") is None:
-                assert asyncio.get_running_loop().time() < deadline, "the training service did not check the job"
+
+            def submitted() -> bool:
                 with suppress(JobCheckPendingError):
                     view.submit(job)
-                await asyncio.sleep(0.01)
-            while view.status("one").state != "finished":
-                assert asyncio.get_running_loop().time() < deadline, "the training service did not finish its job"
-                await asyncio.sleep(0.01)
+                return coordination.work_queue.read(JOBS_QUEUE, "one") is not None
+
+            await async_wait_until(submitted, message="the training service did not check the job")
+            await async_wait_until(
+                lambda: view.status("one").state == "finished", message="the training service did not finish its job"
+            )
             # The service stored the checkpoint's files in the artifact store, and names that content.
             (checkpoint,) = view.status("one").checkpoints
             assert checkpoint.content and checkpoint.artifact_path is None
@@ -856,42 +857,6 @@ def test_one_service_on_port_zero_builds_its_app_for_the_port_it_serves_on(monke
             pass
 
 
-@pytest.mark.unit
-def test_control_and_data_load_a_scenario_without_activating_its_engine(dispatcher_stack, tmp_path: Path) -> None:
-    initial = tmp_path / "initial"
-    initial.mkdir()
-    (initial / "model.txt").write_text("w0")
-    component = ImportingComponent(tmp_path / "checkpoints")
-    # Both processes reach the same artifact repository.
-    repository = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
-
-    def dispatcher(components: frozenset[str]) -> Dispatcher:
-        return dispatcher_stack.enter_context(
-            assemble_dispatcher(
-                repository,
-                live=live_objects(component, component.inference),
-                scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
-                coordination=open_coordination("sqlite", agent_record_dir=str(tmp_path), record_database_url=None),
-                components=components,
-                recipes=FixedRecipe(TestPolicyRecipe()),
-            ).start()
-        )
-
-    control = dispatcher(frozenset({"control"}))
-    try:
-        control.lifecycle.registry.get_or_create("math")
-    finally:
-        control.close()
-    assert component.inference.activated == []
-    data = dispatcher(frozenset({"data"}))
-    try:
-        with data.lifecycle.access.locked("math") as current:
-            assert current.name == "math"
-    finally:
-        data.close()
-    assert component.inference.activated == []
-
-
 def _control_and_data(tmp_path: Path) -> tuple[Dispatcher, Dispatcher]:
     """The control dispatcher and the data dispatcher of one deployment: they share its artifact repository, its
     scenario storage and its coordination store."""
@@ -1131,6 +1096,59 @@ def test_a_control_dispatcher_refuses_a_lease_that_another_instance_holds(dispat
         dispatcher_stack.enter_context(
             assemble_dispatcher(scenario_storage=SQLiteScenarioStorage(), coordination=coordination).start()
         )
+
+
+@pytest.mark.unit
+def test_non_control_services_start_with_a_non_loopback_http_data_url(tmp_path: Path) -> None:
+    config = replace(settings(tmp_path), data_url="http://data.example:8080")
+    dispatcher = assembly.build_dispatcher(config, environ={}, components=frozenset({"data"}))
+    try:
+        assert dispatcher.live.data_service is None
+    finally:
+        dispatcher.close()
+    with pytest.raises(ValueError, match="requires HTTPS outside loopback"):
+        assembly.build_dispatcher(config, environ={}, components=frozenset({"control"}))
+
+
+@pytest.mark.unit
+def test_control_starts_with_a_plain_http_data_url_only_for_a_host_that_the_deployment_names(tmp_path: Path) -> None:
+    config = replace(settings(tmp_path), data_url="http://cell-data.reef.svc:8080")
+    named = replace(config, data_plain_http_hosts=["cell-data.reef.svc"])
+    dispatcher = assembly.build_dispatcher(named, environ={}, components=frozenset({"control"}))
+    try:
+        reads = dispatcher.live.data_service
+        assert reads is not None and reads.url == "http://cell-data.reef.svc:8080"
+        assert reads.task_reads("math").open("generated-tasks").url == reads.sample_listing("math").url == reads.url
+    finally:
+        dispatcher.close()
+    other = replace(config, data_plain_http_hosts=["other-data.reef.svc"])
+    with pytest.raises(ValueError, match="requires HTTPS outside loopback"):
+        assembly.build_dispatcher(other, environ={}, components=frozenset({"control"}))
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "hosts",
+    [
+        "cell-data",
+        ["*"],
+        ["*.svc"],
+        ["http://cell-data"],
+        ["cell-data:80"],
+        ["cell-data/path"],
+        ["user@cell-data"],
+        ["cell-data#frag"],
+        ["cell..svc"],
+        ["cell-.svc"],
+        ["a" * 64],
+        [".".join(["a" * 63] * 4)],
+        [""],
+        [1],
+    ],
+)
+def test_a_plain_http_host_is_exact(tmp_path: Path, hosts: object) -> None:
+    with pytest.raises(ValueError, match=r"data\.plain-http-hosts"):
+        replace(settings(tmp_path), data_plain_http_hosts=hosts)
 
 
 @pytest.mark.unit

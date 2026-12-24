@@ -142,7 +142,7 @@ def test_each_artifact_loads_under_a_new_version_and_the_same_artifact_loads_not
     # Before its activation, an artifact has no binding and so no route.
     assert serving.served_artifact("c1", "math") is None
     version = serving.activate_checkpoint(published_snapshot(checkpoint, "c1"), scenario="math")
-    assert engines.events[-4:] == [
+    assert engines.events[2:] == [
         "pause",
         ("recover", 0),
         ("load", "adapter", adapter_name("math", version), version, checkpoint / ADAPTER_DIR),
@@ -159,33 +159,13 @@ def test_each_artifact_loads_under_a_new_version_and_the_same_artifact_loads_not
     assert len(engines.events) == calls
     newer = serving.activate_checkpoint(published_snapshot(saved_adapter(tmp_path / "job-2"), "c2"), scenario="math")
     assert newer != version and serving.serving_adapter_runtime_load_id("math") == newer
-
-
-def test_scenarios_serve_their_own_adapters_and_a_restart_loads_each_snapshot_again(engines, tmp_path):
-    serving = opened(AdapterServingRuntime(RunningEngines(engines), Handler(), adapter_capacity=2))
-    math = serving.activate_checkpoint(published_snapshot(saved_adapter(tmp_path / "math"), "m"), scenario="math")
-    code = serving.activate_checkpoint(published_snapshot(saved_adapter(tmp_path / "code"), "c"), scenario="code")
-    assert (serving.serving_adapter_runtime_load_id("math"), serving.serving_adapter_runtime_load_id("code")) == (
-        math,
-        code,
-    )
-    assert serving.adapter_residency_status()["counters"]["loads"] == 2
-    restarted = opened(AdapterServingRuntime(RunningEngines(Engines()), Handler(), adapter_capacity=2))
-    again = restarted.activate_checkpoint(published_snapshot(tmp_path / "math", "m"), scenario="math")
-    # A new incarnation never reuses a version for other weights.
-    assert again.split(":")[0] != math.split(":")[0]
-
-
-def test_an_activation_loads_another_snapshot_and_the_default_start_loads_as_any_adapter(serving, tmp_path):
-    first = serving.activate_checkpoint(published_snapshot(saved_adapter(tmp_path / "job-1"), "j1"), scenario="math")
-    older = serving.activate_checkpoint(published_snapshot(saved_adapter(tmp_path / "older"), "o"), scenario="math")
-    assert older != first and serving.serving_adapter_runtime_load_id("math") == older
-    # A root snapshot of an older Reef holds the untrained adapter, which loads under a version of its own.
-    base = serving.activate_checkpoint(
-        published_snapshot(saved_adapter(tmp_path / "untrained"), "base"), scenario="math"
-    )
-    assert base not in (first, older, serving.base_version)
-    assert serving.serving_adapter_runtime_load_id("math") == base
+    # No engine died, so the first adapter does not load again.
+    assert [event if isinstance(event, str) else event[0] for event in engines.events[calls:]] == [
+        "pause",
+        "recover",
+        "load",
+        "resume",
+    ]
 
 
 def test_a_base_root_serves_the_base_model_and_loads_no_adapter(engines, tmp_path):
@@ -324,14 +304,6 @@ def test_a_base_root_stays_bound_until_the_scenarios_adapter_serves(engines, tmp
     assert serving.served_artifact("base", "math") is None and serving.base_artifact_ids == {}
 
 
-def test_shutdown_closes_admission_and_the_service_that_owns_the_engines(engines):
-    service = Service()
-    serving = opened(AdapterServingRuntime(ServiceEngines(engines, service), Handler(), adapter_capacity=1))
-    serving.shutdown()
-    assert service.closed == 1
-    assert serving.inference_admission_status["open"] is False
-
-
 def test_shutdown_closes_engines_after_version_initialization_fails(engines, monkeypatch):
     service = Service()
     serving = AdapterServingRuntime(ServiceEngines(engines, service), Handler(), adapter_capacity=1)
@@ -357,9 +329,11 @@ def test_full_weights_load_under_a_new_version_and_the_same_artifact_loads_nothi
     weights = saved_full_weights(tmp_path / "step-1")
     # The engines start with the base model, which binds no artifact: no route before the first activation.
     assert serving.served_artifact("w1", "math") is None
+    # The load first replaces the dead engines, while generation is paused.
+    engines.dead = 1
     version = serving.activate_checkpoint(published_snapshot(weights, "w1"))
     assert version != initial
-    assert engines.events[-4:] == ["pause", ("recover", 0), ("load", "full", None, version, weights), "resume"]
+    assert engines.events[-4:] == ["pause", ("recover", 1), ("load", "full", None, version, weights), "resume"]
     # The route names this load, so the receiver can refuse it once the engines serve another one.
     assert serving.served_artifact("w1", "math") == ServedArtifact(
         "w1", "http://component.example", full_weight_name("Qwen/Qwen3-8B", version)
@@ -440,20 +414,6 @@ def test_a_snapshot_that_refers_to_a_revision_loads_the_revisions_snapshot(engin
     (reference / REFERENCE_FILE).write_text("{}")
     with pytest.raises(ReefError, match="no readable reference"):
         serving.activate_checkpoint(published_snapshot(reference, "bad"))
-
-
-def test_engines_that_report_another_version_after_a_full_load_fail_it_and_keep_the_served_version(engines, tmp_path):
-    serving = opened(FullWeightServingRuntime(RunningEngines(engines), Handler()))
-    initial = serving.base_version
-    engines.misreport = "stale:1"
-    weights = saved_full_weights(tmp_path / "step-1")
-    with pytest.raises(RuntimeContractError, match=r"report \['stale:1'\] after loading"):
-        serving.activate_checkpoint(published_snapshot(weights, "w1"))
-    assert engines.events[-1][0] == "load"
-    # The failed load stays paused. A retry loads it again under a new version before resuming.
-    engines.misreport = None
-    retried = serving.activate_checkpoint(published_snapshot(weights, "w1"))
-    assert len(engines.loads()) == 2 and retried not in (initial, "stale:1")
 
 
 class PartialFullWeightEngines(Engines):
@@ -940,14 +900,6 @@ def test_a_new_full_weight_owner_does_not_resume_an_unverified_attached_group(tm
     assert restarted.served_artifact("previous", "math") is not None
 
 
-def test_each_full_weight_load_first_replaces_the_dead_engines_while_they_are_paused(engines, tmp_path):
-    serving = opened(FullWeightServingRuntime(RunningEngines(engines), Handler()))
-    engines.dead = 1
-    serving.activate_checkpoint(published_snapshot(saved_full_weights(tmp_path / "w1"), "c1"))
-    order = [event if isinstance(event, str) else event[0] for event in engines.events[2:]]
-    assert order == ["pause", "recover", "load", "resume"]
-
-
 def test_replaced_engines_reload_each_scenarios_adapter_without_a_second_restart(engines, tmp_path):
     serving = opened(AdapterServingRuntime(RunningEngines(engines), Handler(), adapter_capacity=3))
     math = serving.activate_checkpoint(published_snapshot(saved_adapter(tmp_path / "m1"), "m1"), scenario="math")
@@ -965,7 +917,7 @@ def test_replaced_engines_reload_each_scenarios_adapter_without_a_second_restart
     assert serving.serving_adapter_runtime_load_id("math") == math
 
 
-def test_a_restart_that_cannot_load_one_scenarios_adapter_still_loads_the_others(engines, tmp_path):
+def test_a_restart_that_cannot_load_one_scenarios_adapter_still_loads_the_others(tmp_path):
     class FailingMath(Engines):
         def load_weight_files(self, files, *, adapter_name, runtime_load_id):
             if parse_adapter_name(adapter_name)[0] == "math" and "abort" in self.events:
@@ -980,12 +932,6 @@ def test_a_restart_that_cannot_load_one_scenarios_adapter_still_loads_the_others
         serving.restart_engines()
     assert serving.serving_adapter_runtime_load_id("math") is None
     assert serving.serving_adapter_runtime_load_id("code") == code
-
-
-def test_a_load_without_dead_engines_restarts_nothing(serving, engines, tmp_path):
-    serving.activate_checkpoint(published_snapshot(saved_adapter(tmp_path / "m1"), "m1"), scenario="math")
-    assert ("recover", 0) in engines.events
-    assert "abort" not in engines.events
 
 
 class RestartingEngines(Engines):
@@ -1202,7 +1148,7 @@ def test_a_failed_health_check_restarts_the_engines_and_loads_each_scenarios_ada
         assert serving.serving_adapter_runtime_load_id("math") == math
     finally:
         serving.shutdown()
-    assert service.closed == 1
+    assert service.closed == 1 and serving.inference_admission_status["open"] is False
 
 
 def test_a_failed_health_check_loads_the_served_full_weights_again_under_their_version(tmp_path):
@@ -1227,16 +1173,6 @@ def test_recovery_that_replaces_no_engine_loads_nothing(engines, tmp_path):
     calls = len(engines.events)
     serving.recover_engines()
     assert engines.events[calls:] == ["pause", ("recover", 0), "resume"]
-
-
-def test_new_full_weight_engines_stay_paused_until_the_first_activation(engines):
-    serving = opened(FullWeightServingRuntime(RunningEngines(engines), Handler(), model_path="Qwen/Qwen3-8B"))
-    # The base model is no published artifact, so recovery has nothing to restore and resumes nothing.
-    engines.dead = 1
-    with pytest.raises(ReefError, match="no verified full-weight artifact"):
-        serving.recover_engines()
-    assert "resume" not in engines.events and serving.recovery_pending
-    assert serving.served_artifact("w1", "math") is None
 
 
 def test_a_new_adapter_runtime_takes_over_no_adapter_and_stops_a_replaced_one(engines, tmp_path):

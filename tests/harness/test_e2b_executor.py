@@ -178,22 +178,7 @@ def test_cleanup_failure_is_reported_and_can_be_retried():
     assert sandbox.kill.call_count == 2 and session.closed
 
 
-def test_session_preserves_script_driver_commands(tmp_path, monkeypatch):
-    pytest.importorskip("e2b")
-    sandbox = Mock()
-    sandbox.commands.run.return_value.wait.return_value = SimpleNamespace(exit_code=0, stdout="ok", stderr="")
-    session = E2BSession(sandbox)
-    monkeypatch.setattr(session, "push", lambda root: None)
-    monkeypatch.setattr(session, "pull", lambda root: None)
-    try:
-        session.launch(["node", "trial.mjs"], root=tmp_path, workspace=tmp_path, env={}, timeout=10)
-        command = shlex.split(sandbox.commands.run.call_args.args[0])
-        assert command[-1] == "exec node trial.mjs"
-    finally:
-        session.close()
-
-
-def test_session_applies_the_deployment_environment_over_the_callers(tmp_path, monkeypatch):
+def test_session_preserves_script_command_and_deployment_environment(tmp_path, monkeypatch):
     pytest.importorskip("e2b")
     sandbox = Mock()
     sandbox.commands.run.return_value.wait.return_value = SimpleNamespace(exit_code=0, stdout="ok", stderr="")
@@ -201,7 +186,15 @@ def test_session_applies_the_deployment_environment_over_the_callers(tmp_path, m
     monkeypatch.setattr(session, "push", lambda root: None)
     monkeypatch.setattr(session, "pull", lambda root: None)
     try:
-        session.launch(["pi"], root=tmp_path, workspace=tmp_path, env={"SETTING": "caller", "OTHER": "x"}, timeout=10)
+        session.launch(
+            ["node", "trial.mjs"],
+            root=tmp_path,
+            workspace=tmp_path,
+            env={"SETTING": "caller", "OTHER": "x"},
+            timeout=10,
+        )
+        command = shlex.split(sandbox.commands.run.call_args.args[0])
+        assert command[-1] == "exec node trial.mjs"
         envs = sandbox.commands.run.call_args.kwargs["envs"]
         assert envs["SETTING"] == "deployment" and envs["OTHER"] == "x"
     finally:

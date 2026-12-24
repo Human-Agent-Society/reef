@@ -3,12 +3,12 @@
 The authentication middleware checks a token's signature, scenario and expiry (``reef.core.http.auth``). Only the
 round store knows whether the token's round is still open. Control checks it under the scenario's lock
 (``reef.control.operations.recipe_rounds.open_round``). The inference service, which loads no scenario, checks it in
-the scenario's store before a script's call to the served model (``require_open_round``).
+the scenario's store before a script's call to the served model or to a named model (``require_open_round``).
 """
 
 from __future__ import annotations
 
-from reef.control.recipe.round_store import RUNS_STORE_NAME, RoundRecord, ScenarioRecipeRuns, ScenarioRounds
+from reef.control.recipe.round_store import RUNS_STORE_NAME, RoundRecord, ScenarioRounds, read_run
 from reef.core.errors import RequestStatusError
 from reef.core.http.auth import RoundCredential
 from reef.storage.data.tasks import TaskStore
@@ -27,7 +27,7 @@ def current_round(store: TaskStore, credential: RoundCredential) -> tuple[Scenar
 
     ``RoundClosedError`` when the run does not run, or its current record has another round or attempt than the
     credential. The caller checks the stage (``require_stage``)."""
-    run = ScenarioRecipeRuns(store).read(credential.run_id)
+    run = read_run(store, credential.run_id)
     if run is None or run.state != "running":
         raise RoundClosedError(f"recipe run {credential.run_id} does not run")
     rounds = ScenarioRounds(store, credential.run_id)

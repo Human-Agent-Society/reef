@@ -72,28 +72,36 @@ def inference_records(records: Any) -> tuple[Any, ...]:
     return tuple(item for item in records.replay("math") if item.request_type is RequestType.INFERENCE)
 
 
-async def ask(tmp_path: Path, *, write: bool = True) -> tuple[int, dict[str, Any], Any]:
-    storage = SQLiteScenarioStorage(tmp_path / "records")
+async def ask(
+    tmp_path: Path,
+    engine: web.Application,
+    *,
+    storage_type: type[SQLiteScenarioStorage] = SQLiteScenarioStorage,
+    engine_url: str | None = None,
+    write: bool = True,
+    stream: bool = False,
+) -> tuple[int, dict[str, Any], str, Any]:
+    """Send one chat request and return the status, the headers, the text and the record store. ``engine`` answers
+    it, or nothing at ``engine_url``. ``write`` False writes no served model."""
+    storage = storage_type(tmp_path / "records")
     store = storage.open("math")
     store.append_commit(expected_commit_number=0, commit=commit("artifact-1"))
     coordination = memory_coordination()
-    table = coordination.served_models
     number = coordination.control_lease.acquire("control-1").number
-    async with TestServer(engine_app()) as engine:
+    async with TestServer(engine) as server:
         if write:
-            served = ServedArtifact("artifact-1", str(engine.make_url("/")), "math-v1")
-            table.write(ScenarioModel("math", ACTIVE), served, control_lease_number=number)
+            served = ServedArtifact("artifact-1", engine_url or str(server.make_url("/")), "math-v1")
+            coordination.served_models.write(ScenarioModel("math", ACTIVE), served, control_lease_number=number)
         app = build_inference_app(coordination, storage, Engines(), tokens=TOKEN)
         async with TestClient(TestServer(app)) as client:
-            response = await client.post(
-                "/v1/chat/completions", headers=HEADERS, json={"model": "any", "messages": [{"role": "user"}]}
-            )
-            return response.status, dict(response.headers), store.records
+            body = {"model": "any", "messages": [{"role": "user"}], "stream": stream}
+            response = await client.post("/v1/chat/completions", headers=HEADERS, json=body)
+            return response.status, dict(response.headers), await response.text(), store.records
 
 
 @pytest.mark.unit
 def test_a_request_goes_to_the_served_artifact_and_its_record_joins_the_record_store(tmp_path: Path) -> None:
-    status, headers, records = asyncio.run(ask(tmp_path))
+    status, headers, _, records = asyncio.run(ask(tmp_path, engine_app()))
     assert status == 200
     assert headers[ARTIFACT_HEADER] == "artifact-1"
     (item,) = inference_records(records)
@@ -135,7 +143,7 @@ def test_a_request_reads_the_served_models_table_off_the_event_loop(tmp_path: Pa
 
 @pytest.mark.unit
 def test_a_scenario_without_a_served_model_is_not_found(tmp_path: Path) -> None:
-    status, _, records = asyncio.run(ask(tmp_path, write=False))
+    status, _, _, records = asyncio.run(ask(tmp_path, engine_app(), write=False))
     assert status == 404
     assert inference_records(records) == ()
 
@@ -145,41 +153,18 @@ class BrokenStorage(SQLiteScenarioStorage):
 
     def open(self, scenario: str):
         store = super().open(scenario)
-        if self.refuse:
 
-            def refuse(item):
-                raise OSError("the disk is full")
+        def refuse(item):
+            raise OSError("the disk is full")
 
-            store.records.append = refuse
+        store.records.append = refuse
         return store
-
-
-async def ask_failing(tmp_path: Path, *, engine_url: str | None, refuse_records: bool) -> int:
-    storage = BrokenStorage(tmp_path / "records")
-    storage.refuse = False
-    storage.open("math").append_commit(expected_commit_number=0, commit=commit("artifact-1"))
-    storage.refuse = refuse_records
-    coordination = memory_coordination()
-    table = coordination.served_models
-    number = coordination.control_lease.acquire("control-1").number
-    async with TestServer(engine_app()) as engine:
-        url = engine_url or str(engine.make_url("/"))
-        table.write(
-            ScenarioModel("math", ACTIVE), ServedArtifact("artifact-1", url, "math-v1"), control_lease_number=number
-        )
-        async with TestClient(
-            TestServer(build_inference_app(coordination, storage, Engines(), tokens=TOKEN))
-        ) as client:
-            response = await client.post(
-                "/v1/chat/completions", headers=HEADERS, json={"model": "any", "messages": [{"role": "user"}]}
-            )
-            return response.status
 
 
 @pytest.mark.unit
 def test_an_answer_without_its_record_is_never_returned_and_a_dead_engine_is_a_bad_gateway(tmp_path: Path) -> None:
-    assert asyncio.run(ask_failing(tmp_path / "records", engine_url=None, refuse_records=True)) == 503
-    assert asyncio.run(ask_failing(tmp_path / "engine", engine_url="http://127.0.0.1:9", refuse_records=False)) == 502
+    assert asyncio.run(ask(tmp_path / "records", engine_app(), storage_type=BrokenStorage))[0] == 503
+    assert asyncio.run(ask(tmp_path / "engine", engine_app(), engine_url="http://127.0.0.1:9"))[0] == 502
 
 
 #: An engine's refusal of a prompt that fills the model's context window, in Tinker's words.
@@ -200,35 +185,17 @@ def refusing_engine_app(status: int, message: str) -> web.Application:
     return app
 
 
-async def ask_refused(tmp_path: Path, status: int, message: str, *, stream: bool) -> tuple[int, str]:
-    storage = SQLiteScenarioStorage(tmp_path / "records")
-    storage.open("math").append_commit(expected_commit_number=0, commit=commit("artifact-1"))
-    coordination = memory_coordination()
-    table = coordination.served_models
-    number = coordination.control_lease.acquire("control-1").number
-    async with TestServer(refusing_engine_app(status, message)) as engine:
-        served = ServedArtifact("artifact-1", str(engine.make_url("/")), "math-v1")
-        table.write(ScenarioModel("math", ACTIVE), served, control_lease_number=number)
-        async with TestClient(
-            TestServer(build_inference_app(coordination, storage, Engines(), tokens=TOKEN))
-        ) as client:
-            response = await client.post(
-                "/v1/chat/completions",
-                headers=HEADERS,
-                json={"model": "any", "messages": [{"role": "user"}], "stream": stream},
-            )
-            return response.status, await response.text()
-
-
 @pytest.mark.unit
 @pytest.mark.parametrize("stream", [False, True])
 def test_an_engine_that_refuses_a_request_answers_with_its_own_status_and_one_that_fails_is_a_bad_gateway(
     tmp_path: Path, stream: bool
 ) -> None:
     # An agent reads the refusal to repair its run: Harbor's terminus-2 ends or compacts on a context error.
-    status, body = asyncio.run(ask_refused(tmp_path / "refused", 400, CONTEXT_ERROR, stream=stream))
+    refusing = refusing_engine_app(400, CONTEXT_ERROR)
+    status, _, body, _ = asyncio.run(ask(tmp_path / "refused", refusing, stream=stream))
     assert status == 400 and "context_length_exceeded" in body
-    status, body = asyncio.run(ask_refused(tmp_path / "failed", 500, "the engine ran out of memory", stream=stream))
+    failing = refusing_engine_app(500, "the engine ran out of memory")
+    status, _, body, _ = asyncio.run(ask(tmp_path / "failed", failing, stream=stream))
     assert status == 502 and "the engine ran out of memory" in body
 
 
@@ -1275,3 +1242,97 @@ def test_the_service_answers_502_for_malformed_anthropic_tool_calls_and_400_for_
                 ).status == 400
 
     asyncio.run(run())
+
+
+@pytest.mark.unit
+def test_served_models_cache_singleflights_concurrent_refreshes(tmp_path: Path) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    from reef.inference.api.served_models import ServedModelsCache
+
+    coordination = memory_coordination()
+    number = coordination.control_lease.acquire("control-1").number
+    coordination.served_models.write(
+        ScenarioModel("math", ACTIVE),
+        ServedArtifact("artifact-1", "http://engine", "math-v1"),
+        control_lease_number=number,
+    )
+    reads = 0
+    read_lock = threading.Lock()
+    entered = threading.Event()
+    release = threading.Event()
+    original_read = coordination.served_models.read_scenario
+
+    def slow_read(scenario: str):
+        nonlocal reads
+        with read_lock:
+            reads += 1
+            entered.set()
+        assert release.wait(5.0)
+        return original_read(scenario)
+
+    coordination.served_models.read_scenario = slow_read  # type: ignore[method-assign]
+    cache = ServedModelsCache(coordination.served_models)
+    try:
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            futures = [pool.submit(cache.serving, "math") for _ in range(4)]
+            assert entered.wait(5.0)
+            release.set()
+            results = [future.result(timeout=5.0) for future in futures]
+    finally:
+        coordination.close()
+    assert reads == 1
+    assert all(result.rows["active"].artifact_id == "artifact-1" for result in results)
+
+
+@pytest.mark.unit
+def test_answer_reads_served_models_config_once_per_request(tmp_path: Path) -> None:
+    async def run() -> int:
+        storage = SQLiteScenarioStorage(tmp_path / "records")
+        storage.open("math").append_commit(expected_commit_number=0, commit=commit("artifact-1"))
+        coordination = memory_coordination()
+        table = coordination.served_models
+        number = coordination.control_lease.acquire("control-1").number
+        calls = 0
+        original_config = table.read_serving_config
+
+        def counted_config(scenario: str):
+            nonlocal calls
+            calls += 1
+            return original_config(scenario)
+
+        table.read_serving_config = counted_config  # type: ignore[method-assign]
+        async with TestServer(engine_app()) as engine:
+            table.write(
+                ScenarioModel("math", ACTIVE),
+                ServedArtifact("artifact-1", str(engine.make_url("/")), "math-v1"),
+                control_lease_number=number,
+            )
+            async with TestClient(
+                TestServer(build_inference_app(coordination, storage, Engines(), tokens=TOKEN))
+            ) as client:
+                body = {"model": "any", "messages": [{"role": "user"}]}
+                assert (await client.post("/v1/chat/completions", headers=HEADERS, json=body)).status == 200
+        storage.close()
+        coordination.close()
+        return calls
+
+    assert asyncio.run(run()) == 1
+
+
+@pytest.mark.unit
+def test_a_complete_stream_that_no_relay_reads_keeps_its_text_in_the_record(tmp_path: Path) -> None:
+    async def plain_sse(request: web.Request) -> web.StreamResponse:
+        # SSE data under another content type: the service forwards it, and no SSE relay reads it.
+        response = web.StreamResponse(headers={"Content-Type": "text/plain"})
+        await response.prepare(request)
+        await response.write(b'data: {"choices":[{"index":0,"delta":{"content":"The answer."}}]}\n\n')
+        await response.write(b"data: [DONE]\n\n")
+        return response
+
+    engine = web.Application()
+    engine.router.add_post("/v1/chat/completions", plain_sse)
+    status, _, text, records = asyncio.run(ask(tmp_path, engine, stream=True))
+    assert status == 200 and "[DONE]" in text
+    (item,) = inference_records(records)
+    assert item.payload["response"]["message"] == {"role": "assistant", "content": "The answer."}

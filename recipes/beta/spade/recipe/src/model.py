@@ -1,16 +1,15 @@
-"""The calls to the Designer: the model that the scenario serves, or one outside Reef."""
+"""The Designer, which each round calls through Reef."""
 
 import http.client
 import json
 import os
 import signal
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
-from typing import Any
 
-from reef_client.provider_protocol import provider_headers
 from reef_client.recipe import Reef
 
 #: The statuses with which a model refuses the request itself. Another attempt gets the same answer.
@@ -19,7 +18,8 @@ REFUSED = (400, 413, 422)
 UNAVAILABLE = (408, 409, 425, 429, 500, 502, 503, 504, 529)
 #: The most bytes of an answer that the script reads. An answer also holds the reasoning before the reply.
 MAX_ANSWER_BYTES = 16 * 1024 * 1024
-PATHS = {"openai": "/v1/chat/completions", "responses": "/v1/responses"}
+#: The most characters of the message of an error answer that the script repeats.
+ERROR_CHARACTERS = 300
 
 
 class ModelRefusedError(Exception):
@@ -34,13 +34,6 @@ class OversizeReplyError(Exception):
     """The model's answer has more than ``MAX_ANSWER_BYTES``."""
 
 
-class NoRedirect(urllib.request.HTTPRedirectHandler):
-    """Follows no redirect, so that the key goes to the model's host alone."""
-
-    def redirect_request(self, *_: Any) -> None:
-        return None
-
-
 class OutOfTimeError(Exception):
     """A call took its whole time (``deadline``). It is no ``OSError``: ``socket.create_connection`` catches those, and
     goes on with the next address of the host."""
@@ -51,7 +44,7 @@ def deadline(seconds: float) -> Iterator[None]:
     """Raises ``OutOfTimeError`` in its block once that took ``seconds``. A socket's own timeout starts again with each
     piece of a reply, so it never ends a call whose reply trickles. Only the main thread can use it."""
 
-    def _out_of_time(*_: Any) -> None:
+    def _out_of_time(*_: object) -> None:
         raise OutOfTimeError(f"no whole reply in {seconds:g} seconds")
 
     signal.signal(signal.SIGALRM, _out_of_time)
@@ -62,103 +55,82 @@ def deadline(seconds: float) -> Iterator[None]:
         signal.setitimer(signal.ITIMER_REAL, 0)
 
 
-class Model:
-    """One model endpoint.
+def model_url(reef: Reef, name: str) -> str:
+    """The base URL of the calls to the model ``name``, without ``/v1``. ``SystemExit`` when the round has none."""
+    if name == "active":
+        if reef.model_url is None:
+            raise SystemExit(
+                "the scenario serves no model: set model to a name of inference.models in the deployment file"
+            )
+        return reef.model_url
+    models_url = os.environ.get("REEF_MODELS_URL")
+    if not models_url:
+        raise SystemExit(
+            f"{name!r} names a model of inference.models in the deployment file, but this round has no REEF_MODELS_URL: "
+            "run the recipe on a Reef that has this setting"
+        )
+    return f"{models_url.rstrip('/')}/{urllib.parse.quote(name, safe='')}"
 
-    Values: ``url`` is its address without ``/v1``. ``name`` is the model of each request; ``active`` is the model
-    that the scenario serves. ``key`` is the API key, or None. ``api`` is one of ``PATHS``. ``options`` holds more fields
-    of each request, and ``timeout`` is the seconds that one call may take. Purpose: ``of_config`` makes it from the
-    recipe's config, and each proposal calls ``chat``.
+
+def error_text(status: int, answer: bytes) -> str:
+    """What the error ``answer`` says: its status, and the message of its JSON body, or the whole text of another body.
+    A 404 also says where to look: Reef or the provider does not know the model."""
+    try:
+        message = json.loads(answer)["error"]["message"]
+    except (ValueError, LookupError, TypeError):
+        message = answer.decode("utf-8", "replace")
+    text = f"HTTP {status}: {' '.join(str(message).split())[:ERROR_CHARACTERS]}"
+    if status == 404:
+        text += ". Check the entry of the model in inference.models of the deployment file"
+    return text
+
+
+class Model:
+    """The Designer, which the round calls through Reef.
+
+    Values: ``name`` is ``active``, the model that the scenario serves, or a name of ``inference.models`` in the
+    deployment file. ``url`` is the base URL of its calls (``model_url``), and ``token`` the token of the round.
+    ``options`` holds more fields of each request, and ``timeout_s`` is the seconds that one call may take. Purpose: the
+    script makes it from the recipe's config, and each proposal calls ``chat``.
     """
 
-    def __init__(self, url: str, name: str, key: str | None, api: str, options: Mapping, timeout: float) -> None:
-        self.url, self.name, self.key, self.api = url.rstrip("/"), name, key, api
-        self.options, self.timeout = dict(options), timeout
-        self.opener = urllib.request.build_opener(NoRedirect)
-
-    @classmethod
-    def of_config(cls, reef: Reef, config: Mapping) -> "Model":
-        """The Designer of ``config``: the model at ``model_url`` with the key of the variable ``model_api_key_env``, or,
-        without a ``model_url``, the one that the scenario serves. ``SystemExit`` with the reason for a config that
-        names none."""
-        name, api, options = str(config["model"]), str(config["model_api"]), config["model_options"]
-        timeout = float(config["model_timeout_seconds"])
-        if api not in PATHS or not isinstance(options, Mapping) or timeout <= 0:
-            raise SystemExit(
-                f"model_api is one of {', '.join(PATHS)}, model_options an object and model_timeout_seconds above 0"
-            )
-        if not config["model_url"]:
-            if reef.model_url is None:
-                raise SystemExit("the scenario serves no model: set model_url to a model that writes the tasks")
-            return cls(reef.model_url, name, reef.model_token, api, options, timeout)
-        if not str(config["model_url"]).startswith(("http://", "https://")):
-            raise SystemExit("model_url is an http or https URL without /v1")
-        variable = str(config["model_api_key_env"] or "")
-        if variable.startswith("REEF_"):
-            # The token of the round, which opens this run, is in such a variable.
-            raise SystemExit(
-                f"model_api_key_env names {variable}: a name that starts with REEF_ is Reef's, and its value never goes "
-                "to a model outside. Give the key another name in src.secrets"
-            )
-        key = os.environ.get(variable) if variable else None
-        if variable and not key:
-            raise SystemExit(f"model_api_key_env names {variable}, which is not set: add it to src.secrets")
-        return cls(str(config["model_url"]), name, key, api, options, timeout)
+    def __init__(self, reef: Reef, name: str, options: Mapping, timeout_s: float) -> None:
+        if not isinstance(options, Mapping):
+            raise SystemExit("model_options is an object")
+        self.name, self.url, self.token = name, model_url(reef, name), reef.token
+        self.options, self.timeout_s = dict(options), timeout_s
 
     def chat(self, system: str, prompt: str) -> str:
         """The text that the model answers to ``prompt`` under ``system``; empty when the reply holds no text.
 
-        ``ModelRefusedError`` and ``ModelUnavailableError`` say why no reply came, with the status alone: a provider's
-        error text can repeat the prompt or the key. ``OversizeReplyError`` for an answer that is too long to read.
-        ``urllib.error.HTTPError`` for another status, such as a wrong key or a redirect, which only a person can
-        correct."""
-        return reply_text(self.post(system, prompt))
-
-    def post(self, system: str, prompt: str) -> object:
-        """The JSON answer to one request; None when the answer is not JSON."""
-        if self.api == "responses":
-            text = [{"type": "input_text", "text": prompt}]
-            asked: dict[str, Any] = {"input": [{"role": "user", "content": text}], "instructions": system}
-        else:
-            asked = {"messages": [{"role": "system", "content": system}, {"role": "user", "content": prompt}]}
-        path = PATHS[self.api]
+        ``ModelRefusedError`` and ``ModelUnavailableError`` say why no reply came. ``OversizeReplyError`` for an answer
+        that is too long to read. ``SystemExit`` for another refusal, such as of the name of the model, which only a
+        person can correct."""
+        messages = [{"role": "system", "content": system}, {"role": "user", "content": prompt}]
         request = urllib.request.Request(
-            self.url + path,
-            data=json.dumps({**self.options, "model": self.name, **asked}).encode(),
-            headers={"Content-Type": "application/json", **provider_headers(path, self.key)},
-            method="POST",
+            f"{self.url}/v1/chat/completions",
+            data=json.dumps({**self.options, "model": self.name, "messages": messages}).encode(),
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {self.token}"},
         )
         try:
-            with deadline(self.timeout), self.opener.open(request) as response:
-                answer = response.read(MAX_ANSWER_BYTES + 1)
-        except urllib.error.HTTPError as exc:
-            if exc.code in REFUSED:
-                raise ModelRefusedError(f"the model refused the request with status {exc.code}") from exc
-            if exc.code in UNAVAILABLE:
-                raise ModelUnavailableError(f"the model answered with status {exc.code}") from exc
-            raise
+            with deadline(self.timeout_s):
+                try:
+                    with urllib.request.urlopen(request) as response:
+                        status, answer = response.status, response.read(MAX_ANSWER_BYTES + 1)
+                except urllib.error.HTTPError as exc:
+                    status, answer = exc.code, exc.read()
         except (OutOfTimeError, OSError, http.client.HTTPException) as exc:
-            raise ModelUnavailableError(f"no model answered: {exc!r}") from exc
+            raise ModelUnavailableError(f"no model answered: {exc}") from exc
+        if status in REFUSED:
+            raise ModelRefusedError(f"the model {self.name} refused the request with {error_text(status, answer)}")
+        if status in UNAVAILABLE:
+            raise ModelUnavailableError(f"the model {self.name} answered {error_text(status, answer)}")
+        if status >= 300:
+            raise SystemExit(f"the model {self.name} answered {error_text(status, answer)}")
         if len(answer) > MAX_ANSWER_BYTES:
             raise OversizeReplyError(f"the answer has more than {MAX_ANSWER_BYTES} bytes")
         try:
-            return json.loads(answer)
-        except (ValueError, RecursionError):
-            return None
-
-
-def reply_text(answer: Any) -> str:
-    """The text of the model's ``answer``, of either API; empty for an answer in another shape."""
-    try:
-        if "output" in answer:
-            return "".join(
-                part["text"]
-                for item in answer["output"]
-                if item["type"] == "message"
-                for part in item["content"]
-                if part["type"] == "output_text"
-            )
-        text = answer["choices"][0]["message"]["content"]
-    except (KeyError, IndexError, TypeError):
-        return ""
-    return text if isinstance(text, str) else ""
+            text = json.loads(answer)["choices"][0]["message"]["content"]
+        except (ValueError, LookupError, TypeError, RecursionError):
+            return ""
+        return text if isinstance(text, str) else ""

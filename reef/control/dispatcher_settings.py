@@ -8,12 +8,13 @@ from dataclasses import replace
 from typing import Any
 
 from reef.control import ingest
+from reef.control.recipe.round_store import scenario_recipe_runs
 from reef.control.serving import ScenarioServing
 from reef.control.workers.data_sync import ItemSync
 from reef.control.workers.store_changes import ScenarioWork
+from reef.core.recipe_rounds.report_schema import request_body_schema
 from reef.core.serving_config import ServingConfig
 from reef.core.values import deep_merge
-from reef.core.work.data import check_owner
 from reef.evaluation.activation import activation_setting, check_rule_can_activate, scenario_activation_reference
 from reef.protocol.samples import SAMPLE_KINDS
 from reef.storage.data.sync import ScenarioUses
@@ -42,7 +43,9 @@ class DispatcherSettings(ItemSync, ScenarioUses, EvaluationSource):
         """What ``scenario`` accepts. ``parameters_schema`` is the JSON Schema of a training job's parameters, by the
         kind of its samples: only the kinds whose schema the training backend's facts declare
         (``TrainingBackendFacts.parameters_schema``). ``report_schema`` is the JSON Schema of a report body
-        (``Report.json_schema``) of the scenario's report type, or ``None`` when the recipe declares none."""
+        (``Report.json_schema``) of the scenario's report type, or the one that its running recipe run stores
+        (``RecipeRun.report_schema``, with ``agent_record_id``: ``request_body_schema``); ``allOf`` both when it has both, and ``None`` when it has neither. The run comes
+        from the store, not from memory: the data service answers this too, and control changes the runs."""
         registry = self.work.access.registry
         with registry.lock_for(scenario):
             current = registry.require(scenario)
@@ -51,6 +54,15 @@ class DispatcherSettings(ItemSync, ScenarioUses, EvaluationSource):
             schemas = {
                 kind: None if component is None else component.facts.parameters_schema(kind) for kind in SAMPLE_KINDS
             }
+            run = scenario_recipe_runs(current).running()
+            report_schemas = [
+                schema
+                for schema in (
+                    None if current.report_type is None else current.report_type.json_schema(),
+                    None if run is None or run.report_schema is None else request_body_schema(run.report_schema),
+                )
+                if schema is not None
+            ]
             return {
                 "scenario": scenario,
                 # The class name of the recipe's jobs class, which the recipe reports: it may run in another process.
@@ -59,7 +71,9 @@ class DispatcherSettings(ItemSync, ScenarioUses, EvaluationSource):
                 "status": dict(current.trainer.pipeline_status()),
                 "required_request_types": sorted(rt.value for rt in pipeline.facts.request_types),
                 "parameters_schema": {kind: schema for kind, schema in schemas.items() if schema is not None},
-                "report_schema": None if current.report_type is None else current.report_type.json_schema(),
+                "report_schema": (
+                    {"allOf": report_schemas} if len(report_schemas) > 1 else next(iter(report_schemas), None)
+                ),
             }
 
     @contextmanager
@@ -82,20 +96,16 @@ class DispatcherSettings(ItemSync, ScenarioUses, EvaluationSource):
         """Give ``scenario`` the owner ``owner``, and load it again, so that it reads the items of that owner.
 
         Repeating the same owner resumes an interrupted reload or copy request and otherwise does nothing.
-        A scenario gets its owner when it is created, so only a scenario that still has the default owner (its
-        own name) and uses none of its trajectory or task items can take another. A queued or running evaluation of a
-        named benchmark runs task files of the present owner, so it also holds the change back. The data service then copies the
-        scenario's artifacts and records to items of ``owner``. Raise ``ValueError`` otherwise, and
+        A scenario gets its owner when it is created, so few can take another (``ScenarioRegistry.check_owner_change``).
+        A queued or running evaluation of a named benchmark runs task files of the present owner, so it also holds the
+        change back. The data service then copies the scenario's artifacts and records to items of ``owner``. Raise ``ValueError`` otherwise, and
         ``ScenarioNotFoundError`` for a scenario that does not exist.
         """
-        check_owner(owner)
         access = self.work.access
         with access.locked(scenario) as current:
             settings = access.registry.storage.read_settings(scenario)
+            access.registry.check_owner_change(scenario, settings.owner or scenario, owner)
             if settings.owner != owner:
-                samples = access.registry.storage.sample_store(scenario, current.store)
-                if settings.owner != scenario or (samples is not None and samples.page(limit=1)):
-                    raise ValueError(f"scenario {scenario!r} has the owner {settings.owner!r}; it is set at creation")
                 if any(open_one.request.benchmark is not None for open_one in current.store.evaluations.active()):
                     raise ValueError(f"scenario {scenario!r} runs an evaluation of a benchmark of {settings.owner!r}")
                 settings = replace(settings, owner=owner, owner_change_step="reload")

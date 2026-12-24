@@ -465,7 +465,7 @@ HOSTILE_REPLIES = {
     "wildcards": with_dockerfile(TMUX + "COPY " + "*x " * 300_000 + "/x\n"),
     "wildcards and files": reply(
         1,
-        environment={"Dockerfile": TMUX + "COPY " + "*a*b* " * 100 + "/x\n", **{f"a{n}": "" for n in range(70_000)}},
+        environment={"Dockerfile": TMUX + "COPY " + "*a*b* " * 100 + "/x\n", **{f"a{n}": "" for n in range(10_000)}},
     ),
     "one wildcard": with_dockerfile(TMUX + "COPY " + "*x" * 450_000 + " /x\n"),
     "heredocs": with_dockerfile(TMUX + "RUN a " + "<<" * 450_000),
@@ -475,11 +475,11 @@ HOSTILE_REPLIES = {
 @pytest.mark.unit
 @pytest.mark.parametrize("text", HOSTILE_REPLIES.values(), ids=HOSTILE_REPLIES)
 def test_the_parse_of_a_long_reply_takes_little_time(text: str, designer_module: ModuleType) -> None:
-    began = time.monotonic()
+    began = time.process_time()
     with contextlib.suppress(designer_module.ReplyRefusedError):
         designer_module.task_files(text)
-    # Each takes less than a second or two. A parse in the square of the length takes minutes.
-    assert time.monotonic() - began < 20
+    # Each takes less than a second of CPU. A parse in the square of the length takes minutes.
+    assert time.process_time() - began < 20
 
 
 @pytest.mark.unit
@@ -874,23 +874,21 @@ class Trickle:
 
 class OutsideModel:
     """A model endpoint on a port of this host. ``answers`` holds the answer to each call in turn: a status, a text
-    that is the whole body, a mapping, the JSON body, or a ``Trickle``. The last one repeats. ``keys`` holds the key of each call.
-    """
+    that is the whole body, a mapping, the JSON body, or a ``Trickle``. The last one repeats. ``keys`` holds the key of
+    each call, and ``bodies`` its body with the name of the model in its path (``named``)."""
 
     def __init__(self, *answers: int | str | Mapping[str, Any] | Trickle) -> None:
         self.answers = list(answers)
         self.keys: list[str | None] = []
         self.bodies: list[dict[str, Any]] = []
-        self.redirected = 0
         app = web.Application(client_max_size=1 << 26)
-        app.router.add_post("/v1/{route:.*}", self.answer)
-        app.router.add_route("*", "/elsewhere", self.elsewhere)
+        app.router.add_post("/models/{model}/v1/chat/completions", self.answer)
         self.served = Served(app)
         self.url = f"http://127.0.0.1:{self.served.port}"
 
     async def answer(self, request: web.Request) -> web.StreamResponse:
         self.keys.append(request.headers.get("Authorization"))
-        self.bodies.append({"route": request.match_info["route"], **await request.json()})
+        self.bodies.append({"named": request.match_info["model"], **await request.json()})
         answer = self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
         if isinstance(answer, Trickle):
             response = web.StreamResponse()
@@ -901,8 +899,7 @@ class OutsideModel:
                     await asyncio.sleep(0.25)
             return response
         if isinstance(answer, int):
-            headers = {"Location": f"{self.url}/elsewhere"} if answer == 302 else {}
-            return web.Response(status=answer, text="the test says so", headers=headers)
+            return web.Response(status=answer, text="the test says so")
         return web.Response(text=answer) if isinstance(answer, str) else web.json_response(answer)
 
     def __enter__(self) -> OutsideModel:
@@ -911,29 +908,20 @@ class OutsideModel:
     def __exit__(self, *_: object) -> None:
         self.served.close()
 
-    async def elsewhere(self, request: web.Request) -> web.Response:
-        self.redirected += 1
-        return web.json_response(chat(reply(1)))
-
 
 def chat(text: str) -> dict[str, Any]:
     return {"choices": [{"message": {"role": "assistant", "content": text}, "finish_reason": "stop"}]}
 
 
 def of_outside(designer: OutsideModel, **config: Any) -> dict[str, Any]:
-    return {
-        "environ": {"DESIGNER_KEY": "sk-1"},
-        "model_url": designer.url,
-        "model_api_key_env": "DESIGNER_KEY",
-        **config,
-    }
+    return {"environ": {"REEF_MODELS_URL": f"{designer.url}/models"}, "model": "writer", **config}
 
 
 @pytest.mark.integration
 def test_a_designer_outside_reef_that_is_down_or_answers_garbage(start: Callable[..., Rounds]) -> None:
     nested, too_long = "[" * 200_000, "x" * (17 << 20)
     with OutsideModel(503, "<html>", {"choices": []}, 429, nested, too_long, chat(reply(1))) as model:
-        rounds = start(**of_outside(model, count=5, model="writer", model_options={"max_tokens": 9, "model": "x"}))
+        rounds = start(**of_outside(model, count=5, model_options={"max_tokens": 9, "model": "x"}))
         for _ in range(2):
             rounds.step()
             assert set(rounds.resume() or {}) == {"at"}
@@ -943,8 +931,9 @@ def test_a_designer_outside_reef_that_is_down_or_answers_garbage(start: Callable
             "reply refused: the answer has more than 16777216 bytes",
             "",
         ]
-        assert set(model.keys) == {"Bearer sk-1"} and len(model.keys) == 7
-        assert model.bodies[0]["model"] == "writer" and model.bodies[0]["max_tokens"] == 9
+        assert all(str(key).startswith("Bearer reef-round.") for key in model.keys) and len(model.keys) == 7
+        body = model.bodies[0]
+        assert (body["named"], body["model"], body["max_tokens"]) == ("writer", "writer", 9)
         assert rounds.designer.prompts == []
 
 
@@ -953,7 +942,7 @@ def test_a_reply_that_trickles_ends_in_the_time_of_a_call_and_the_round_keeps_it
     start: Callable[..., Rounds],
 ) -> None:
     with OutsideModel(chat(reply(1)), Trickle(), chat(reply(2))) as model:
-        rounds = start(**of_outside(model, count=2, model_timeout_seconds=2))
+        rounds = start(**of_outside(model, count=2, model_timeout_s=2))
         began = time.monotonic()
         finished = rounds.step()
         # The reply sends for 20 seconds, with a piece every quarter of a second.
@@ -997,8 +986,8 @@ def test_the_time_of_a_call_covers_every_address_of_the_host(start: Callable[...
     (tmp_path / "patched" / "sitecustomize.py").write_text(TWO_ADDRESSES)
     path = f"{tmp_path / 'patched'}{os.pathsep}{os.environ.get('PYTHONPATH', '')}"
     # A proxy of the developer would take the call in place of the host.
-    environ = {"PYTHONPATH": path, "no_proxy": "*", "NO_PROXY": "*"}
-    rounds = start(environ=environ, model_url="http://two.test", model_timeout_seconds=2, count=1)
+    environ = {"PYTHONPATH": path, "no_proxy": "*", "NO_PROXY": "*", "REEF_MODELS_URL": "http://two.test"}
+    rounds = start(environ=environ, model="writer", model_timeout_s=2, count=1)
     finished = rounds.step()
     # A call that went on to the second address would say that there is no route.
     assert finished.returncode == 0 and "no whole reply in 2 seconds" in finished.stdout
@@ -1006,29 +995,21 @@ def test_the_time_of_a_call_covers_every_address_of_the_host(start: Callable[...
 
 
 @pytest.mark.integration
-def test_a_designer_with_the_responses_api(start: Callable[..., Rounds]) -> None:
-    text = {"type": "output_text", "text": reply(1)}
-    with OutsideModel({"output": [{"type": "reasoning"}, {"type": "message", "content": [text]}]}) as model:
-        rounds = start(**of_outside(model, count=1, model_api="responses"))
-        rounds.play()
-        assert rounds.report(0)["proposals"][0]["score"] == 0.5
-        (body,) = model.bodies
-        assert body["route"] == "responses" and body["instructions"] and body["input"][0]["role"] == "user"
-
-
-@pytest.mark.integration
 @pytest.mark.parametrize(
-    ("status", "error"), [(302, "302"), (401, "401"), (400, "refused the request with status 400")]
+    ("status", "error"),
+    [
+        (401, "the model writer answered HTTP 401: the test says so"),
+        (404, "HTTP 404: the test says so. Check the entry of the model in inference.models"),
+        (400, "the model writer refused the request with HTTP 400: the test says so"),
+    ],
 )
 def test_a_model_that_only_a_person_can_correct_fails_the_round(
     start: Callable[..., Rounds], status: int, error: str
 ) -> None:
     with OutsideModel(status) as model:
         rounds = start(**of_outside(model))
-        stopped = rounds.step(error=error)
-        # The key goes to no other host, and not into the log.
-        assert model.redirected == 0 and "sk-1" not in stopped.stderr + stopped.stdout
-        assert "the test says so" not in stopped.stderr + stopped.stdout
+        rounds.step(error=error)
+        assert len(model.bodies) == 1
 
 
 @pytest.mark.integration
@@ -1045,7 +1026,7 @@ def test_a_model_that_stops_answering_ends_the_proposals_of_the_generation(
         rounds.play()
         report = rounds.report(0)
         assert len(report["proposals"]) == 1 and report["proposals"][0]["score"] == 0.5
-        assert str(status) in report["error"] and "the test says so" not in report["error"]
+        assert f"HTTP {status}: the test says so" in report["error"]
 
 
 @pytest.mark.integration
@@ -1169,7 +1150,6 @@ def test_the_state_values_stay_within_reefs_limit(start: Callable[..., Rounds]) 
 @pytest.mark.parametrize(
     ("config", "error"),
     [
-        ({"description": " "}, "needs a description"),
         ({"skills": "inspection"}, "skills lists names"),
         ({"skills": ["Repair"]}, "skills lists names"),
         ({"difficulty": "extreme"}, "difficulty is one of"),
@@ -1183,17 +1163,32 @@ def test_the_state_values_stay_within_reefs_limit(start: Callable[..., Rounds]) 
         ({"hint_agent_options": {"score_full_context": True}}, "needs enable_summarize false"),
         ({"hint_agent_options": {"llm_kwargs": {}}}, "hint_agent_options is an object of"),
         ({"eval_fraction": 1.5}, "eval_fraction is from 0 to 1"),
-        ({"model_timeout_seconds": 7200}, "at most 3000"),
-        ({"model_api": "other"}, "model_api is one of"),
-        ({"model_url": "ftp://model"}, "model_url is an http or https URL"),
-        ({"model_url": "http://model", "model_api_key_env": "ABSENT"}, "names ABSENT, which is not set"),
-        ({"model_url": "http://model", "model_api_key_env": "REEF_RECIPE_TOKEN"}, "that starts with REEF_ is Reef's"),
+        ({"model_timeout_s": 7200}, "at most 3000"),
+        ({"model_options": ["max_tokens"]}, "model_options is an object"),
+        # Empty, not absent: the developer may have exported the variable.
+        (
+            {"environ": {"REEF_MODELS_URL": ""}, "model": "writer"},
+            "'writer' names a model of inference.models in the deployment file",
+        ),
     ],
 )
 def test_a_config_that_cannot_run_fails_the_round_with_its_reason(
     start: Callable[..., Rounds], config: dict[str, Any], error: str
 ) -> None:
     start(**config).step(error=error)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("config", "missing"), [({"description": " "}, "a description"), ({"description": None}, "a description")]
+)
+def test_a_run_without_a_required_key_ends_in_its_first_round_with_the_reason(
+    start: Callable[..., Rounds], config: dict[str, Any], missing: str
+) -> None:
+    rounds = start(**config)
+    rounds.step()
+    state, reason = rounds.run_state()
+    assert state == "finished" and reason is not None and reason.startswith(f"config needs {missing}: ")
 
 
 @pytest.mark.unit

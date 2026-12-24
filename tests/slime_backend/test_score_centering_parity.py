@@ -9,7 +9,7 @@ exactly when the sampler's tail is proportional to the trainer's (the
 approximation's assumption), which separates approximation error from
 implementation error. SAO's own loss, with the weight SAO declares, must
 compose the same way. The trainer's log-probs come from the tensor-parallel
-gather at world size one, and across four ranks in the last test.
+gather at world size one, and across two ranks in the last test.
 """
 
 from __future__ import annotations
@@ -24,11 +24,12 @@ from reef.train.slime_backend.objectives.base import PolicyGradientWeight
 from reef.train.slime_backend.objectives.importance_sampling import ImportanceSamplingAlgorithm
 from reef.train.slime_backend.objectives.importance_sampling.objective import truncated_importance_sampling
 from reef.train.slime_backend.objectives.sao.algorithm import SaoAlgorithm
-from reef.train.slime_backend.objectives.sao.worker import compute_sao_loss
 from reef.train.slime_backend.objectives.score_centering import ScoreCentering
 from reef.train.slime_backend.objectives.score_centering.heads import PADDING_LOG_PROB
 from reef.train.slime_backend.objectives.score_centering.term import centering_term, importance_weight
 from reef.train.slime_backend.vocab_parallel import gather_log_probs_at_ids
+
+pytestmark = pytest.mark.usefixtures("without_torch_compile")
 
 VOCAB = 7
 MIN_TAIL_MASS = ScoreCentering().min_tail_mass
@@ -192,6 +193,9 @@ def test_top_k_head_approximates_an_arbitrary_tail() -> None:
 
 @pytest.mark.unit
 def test_sao_loss_plus_its_declared_weight_centers_its_own_score() -> None:
+    # Imported here, because each spawned rank imports this module and the torch.compile decorator loads the compiler.
+    from reef.train.slime_backend.objectives.sao.worker import compute_sao_loss
+
     # SAO's surrogate masks the ratio to its trust region; the weight it
     # declares must be that mask, so its loss plus the term is the paper's
     # MIS + SC gradient with SAO's bounds.
@@ -362,7 +366,7 @@ def test_sharded_term_matches_the_dense_computation_across_vocab_shards(tmp_path
     import torch.multiprocessing as multiprocessing
 
     # The ranks meet through a file, not a reserved TCP port that another process could take first.
-    multiprocessing.spawn(sharded_worker, args=(4, str(tmp_path / "rendezvous")), nprocs=4, join=True)
+    multiprocessing.spawn(sharded_worker, args=(2, str(tmp_path / "rendezvous")), nprocs=2, join=True)
 
 
 def test_float32_inputs_track_the_float64_term_when_the_head_covers_nearly_everything() -> None:

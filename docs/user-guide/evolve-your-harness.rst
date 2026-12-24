@@ -159,7 +159,10 @@ benchmarks: one for the minibatches, and one for the validation pass. The config
 
 .. code:: yaml
 
+   # Required. The benchmark of the minibatches. The scenario must use it for training only: the script reads its tasks,
+   # and Reef keeps held-out tasks from it.
    train_benchmark: ""
+   # Required. The benchmark of the validation pass, of at most 1000 tasks, also for training only.
    validation_benchmark: ""
    # The tasks on which a parent and its child are compared.
    minibatch_size: 3
@@ -205,7 +208,8 @@ The feedback is the whole signal that the reflection gets. The default only rest
 When you can say why an answer is wrong, replace this file in a copy of the recipe directory. The function gets the
 files of the task, its solution too, and the rewards of the verifier.
 
-The model that the scenario serves reflects. To use a stronger one, set ``model_url`` in the config
+The model that the scenario serves reflects. To use a stronger one, set ``model`` in the config to a name of
+``inference.models`` in the deployment file
 (`GEPA's configuration <../../recipes/gepa/README.md>`__).
 
 The comparison on the minibatch

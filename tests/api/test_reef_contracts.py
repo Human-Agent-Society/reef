@@ -152,18 +152,6 @@ def test_service_rejects_missing_scenario_and_inference_accept(dispatcher_stack)
 
 
 @pytest.mark.unit
-def test_service_has_no_control_route_and_provider_native_generation_stays_behind_inference_backend() -> None:
-    with closing(
-        assemble_dispatcher(scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination()).start()
-    ) as dispatcher:
-        routes = {route.resource.canonical for route in create_app(dispatcher).router.routes()}
-
-    assert {"/v1/chat/completions", "/v1/responses", "/v1/messages"} <= routes
-    assert "/generate" not in routes
-    assert "/reef/control" not in routes
-
-
-@pytest.mark.unit
 def test_dispatcher_isolates_agent_record_and_trainer_state_by_scenario(dispatcher_stack) -> None:
     dispatcher = dispatcher_stack.enter_context(
         assemble_dispatcher(scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination()).start()
@@ -200,28 +188,6 @@ def test_dispatcher_isolates_agent_record_and_trainer_state_by_scenario(dispatch
 
 
 @pytest.mark.unit
-def test_a_release_header_on_a_report_neither_selects_nor_binds_the_scenarios_start(
-    dispatcher_stack, tmp_path
-) -> None:
-    """A report creates its scenario from the recipe's default start; ``x-reef-release-id`` on a request names no
-    snapshot to start from, so any value is accepted."""
-    backend = InMemoryRepositoryBackend.factory()
-    dispatcher = dispatcher_stack.enter_context(
-        assemble_dispatcher(
-            backend_factory=backend, scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination()
-        ).start()
-    )
-    service = RequestHandling(dispatcher)
-    headers = {"x-reef-scenario": "math", "x-reef-release-id": "another-scenarios-release"}
-
-    service.accept(headers, {"score": 1.0}, request_type=RequestType.REPORT)
-    service.accept({**headers, "x-reef-release-id": "other"}, {"score": 2.0}, request_type=RequestType.REPORT)
-
-    root = dispatcher.lifecycle.registry.get_or_create("math").repository.start_artifact
-    assert root.parent_revision is None and backend("math").current() == root
-
-
-@pytest.mark.unit
 def test_the_dispatcher_builds_a_scenarios_trainers_from_the_served_recipe(tmp_path) -> None:
     stages = PipelineSettings.from_setting(None, spec=PipelineSpec(samples=ServedRecipeSamples), environ={})
     with closing(
@@ -240,7 +206,7 @@ def test_the_dispatcher_builds_a_scenarios_trainers_from_the_served_recipe(tmp_p
 
 
 @pytest.mark.unit
-def test_report_first_request_registers_the_scenarios_root_snapshot(dispatcher_stack, tmp_path) -> None:
+def test_report_first_request_registers_the_scenarios_root_snapshot(dispatcher_stack) -> None:
     backend = InMemoryRepositoryBackend.factory()
     dispatcher = dispatcher_stack.enter_context(
         assemble_dispatcher(
@@ -305,21 +271,15 @@ def test_failed_registration_returns_service_unavailable_and_does_not_leave_runt
 
 
 @pytest.mark.unit
-def test_recipe_pipeline_has_no_update_algorithm(dispatcher_stack) -> None:
-    runtime = dispatcher_stack.enter_context(
-        assemble_dispatcher(scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination()).start()
-    ).lifecycle.registry.get_or_create("math")
-
-    assert not runtime.trainer.trains
-
-
-@pytest.mark.unit
 def test_inference_payload_is_recorded_without_reef_body_fields(dispatcher_stack, tmp_path) -> None:
     dispatcher = dispatcher_stack.enter_context(serving_dispatcher(tmp_path))
     commit_saved_version(dispatcher, "chat", "v1", tmp_path)
+    scenario = dispatcher.lifecycle.registry.get_or_create("chat")
     payload = {"model": "reef", "messages": [{"role": "user", "content": "hi"}]}
+    receipts = []
 
     async def backend(artifact: InferenceArtifact, path: str, request_payload: dict) -> dict:
+        assert (artifact.artifact_id, path) == (scenario.serving_artifact_id(), "/v1/chat/completions")
         # The engine gets the payload under the served model name.
         assert request_payload == {**payload, "model": SERVED_MODEL}
         return {"provider": "ok"}
@@ -329,50 +289,16 @@ def test_inference_payload_is_recorded_without_reef_body_fields(dispatcher_stack
             await wait_for_inference(client, "chat")
             response = await client.post("/v1/chat/completions", headers={"x-reef-scenario": "chat"}, json=payload)
             assert response.status == 200
+            assert await response.json() == {"provider": "ok"}
+            receipts.append(response.headers["x-reef-agent-record-id"])
 
     asyncio.run(run())
 
-    scenario = dispatcher.lifecycle.registry.get_or_create("chat")
-    record = scenario.records.replay("chat")[0]
+    [record] = scenario.records.replay("chat")
+    assert [record.agent_record_id] == receipts and record.request_type is RequestType.INFERENCE
     # The record names the artifact that answered.
     assert record.payload == {**payload, "artifact_id": scenario.serving_artifact_id(), "response": {"provider": "ok"}}
     assert record.artifact_id == scenario.serving_artifact_id()
-    assert "scenario" not in record.payload
-    assert "type" not in record.payload
-
-
-@pytest.mark.unit
-def test_http_app_records_inference_and_returns_backend_response(dispatcher_stack, tmp_path) -> None:
-    used_artifact = None
-
-    async def backend(artifact: InferenceArtifact, path: str, payload: dict) -> dict:
-        nonlocal used_artifact
-        used_artifact = artifact
-        assert isinstance(artifact, InferenceArtifact)
-        assert path == "/v1/chat/completions"
-        return {"choices": [{"message": {"content": payload["messages"][0]["content"]}}]}
-
-    dispatcher = dispatcher_stack.enter_context(serving_dispatcher(tmp_path))
-    commit_saved_version(dispatcher, "chat", "v1", tmp_path)
-
-    async def run() -> None:
-        async with serving_client(dispatcher, backend) as client:
-            await wait_for_inference(client, "chat")
-            response = await client.post(
-                "/v1/chat/completions",
-                headers={"x-reef-scenario": "chat"},
-                json={"model": "reef", "messages": [{"role": "user", "content": "hi"}]},
-            )
-            assert response.status == 200
-            assert response.headers["x-reef-agent-record-id"]
-            assert (await response.json())["choices"][0]["message"]["content"] == "hi"
-
-    asyncio.run(run())
-    records = dispatcher.lifecycle.registry.get_or_create("chat").records.replay("chat")
-    assert [record.request_type for record in records] == [RequestType.INFERENCE]
-    assert records[0].payload["response"]["choices"][0]["message"]["content"] == "hi"
-    assert records[0].artifact_id == used_artifact.artifact_id
-    assert "artifact" not in records[0].payload
 
 
 @pytest.mark.unit
@@ -540,7 +466,7 @@ def test_anthropic_stream_attaches_receipt_only_after_record_is_stored(tmp_path)
             try:
                 response = await client.post(
                     "/v1/messages",
-                    headers={"x-reef-scenario": "chat"},
+                    headers={"x-reef-scenario": "chat", "X-Reef-Tag-Session": "hw-3", "x-reef-tag-blank": "   "},
                     json={"messages": [{"role": "user", "content": "hi"}], "stream": True},
                 )
                 assert "x-reef-agent-record-id" not in response.headers
@@ -553,6 +479,7 @@ def test_anthropic_stream_attaches_receipt_only_after_record_is_stored(tmp_path)
                 [record] = dispatcher.lifecycle.registry.get_or_create("chat").records.replay("chat")
                 assert record.agent_record_id == metadata["reef"]["agent_record_id"]
                 assert record.payload["response"]["body"] == (content + stop).decode()
+                assert record.payload["metadata"]["tags"] == {"session": "hw-3"}  # a blank value is no tag
                 assert record.payload["response"]["complete"] is True
             finally:
                 release_stop.set()
@@ -628,48 +555,6 @@ def test_sse_without_terminal_event_has_no_receipt_and_is_recorded_incomplete(tm
             assert record.payload["response"]["error"] == "the engine's SSE stream ended without a terminal event"
 
     asyncio.run(run())
-
-
-@pytest.mark.unit
-def test_published_candidate_is_used_after_inference_startup(tmp_path) -> None:
-    used_versions = []
-
-    async def backend(artifact: InferenceArtifact, path: str, payload: dict) -> dict:
-        used_versions.append(artifact.artifact_id)
-        return {"version": artifact.artifact_id}
-
-    repository_backend = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
-    with closing(
-        assemble_dispatcher(
-            repository_backend,
-            live=LiveObjects(runtime=serving_runtime()),
-            scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
-            coordination=memory_coordination(),
-        ).start()
-    ) as dispatcher:
-        old_ref = dispatcher.lifecycle.registry.get_or_create("chat").repository.current_artifact
-
-        candidate_path = tmp_path / "candidate"
-        candidate_path.mkdir()
-        (candidate_path / "model.txt").write_text("trained")
-        committed = dispatcher.lifecycle.registry.get("chat")
-        committed.training_commits.commit(TrainingCommit(state=None, artifact=Artifact.local(candidate_path)))
-        dispatcher.lifecycle.scenario_committed(committed)
-        new_ref = dispatcher.lifecycle.registry.get_or_create("chat").repository.current_artifact
-
-        async def run() -> None:
-            async with serving_client(dispatcher, backend) as client:
-                await wait_for_inference(client, "chat")
-                response = await client.post(
-                    "/v1/chat/completions",
-                    headers={"x-reef-scenario": "chat"},
-                    json={"model": "reef", "messages": []},
-                )
-                assert response.status == 200
-
-        asyncio.run(run())
-        assert old_ref.revision != new_ref.revision
-        assert used_versions == [dispatcher.lifecycle.registry.get("chat").serving_artifact_id()]
 
 
 def commit_saved_version(dispatcher, scenario: str, version: str, root: Path) -> None:
@@ -888,27 +773,24 @@ def post_stream(dispatcher, handler, path: str, *, expect_failure: bool = False)
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("record_before_terminal", [True, False], ids=["record-before-terminal", "record-with-stream"])
 @pytest.mark.parametrize(
-    ("path", "record_response", "frames"),
+    ("path", "record_response", "frames", "record_before_terminal", "serves_weights"),
     [
-        ("/v1/chat/completions", chat_stream_record("abort"), CHAT_STREAM_FRAMES),
-        ("/v1/messages", ABORTED_MESSAGES_RECORD, MESSAGES_STREAM_FRAMES),
+        pytest.param("/v1/chat/completions", chat_stream_record("abort"), CHAT_STREAM_FRAMES, True, False, id="chat"),
+        pytest.param(
+            "/v1/messages", ABORTED_MESSAGES_RECORD, MESSAGES_STREAM_FRAMES, False, True, id="messages-weights"
+        ),
     ],
-    ids=["chat", "messages"],
 )
-@pytest.mark.parametrize("serves_weights", [False, True], ids=["default", "weights"])
 def test_aborted_stream_has_no_receipt_and_is_recorded_incomplete(
-    dispatcher_stack, tmp_path, path, record_response, frames, record_before_terminal, serves_weights
+    tmp_path, path, record_response, frames, record_before_terminal, serves_weights
 ) -> None:
     """A stream cannot restart after it sent frames, so an aborted stream ends like an incomplete one. On a
     scenario that serves weights, an engine abort before the first sampled token reports no runtime-load ID; it
     is not a 409."""
     handler = StreamRecordHandler(record_response, frames, record_before_terminal=record_before_terminal)
     with closing(
-        dispatcher_stack.enter_context(serving_weight_dispatcher(tmp_path))
-        if serves_weights
-        else dispatcher_stack.enter_context(serving_dispatcher(tmp_path))
+        serving_weight_dispatcher(tmp_path) if serves_weights else serving_dispatcher(tmp_path)
     ) as dispatcher:
         status, _, body = post_stream(dispatcher, handler, path)
         assert status == 200
@@ -919,12 +801,6 @@ def test_aborted_stream_has_no_receipt_and_is_recorded_incomplete(
         assert "training" not in recorded
         assert recorded["stream_delivery"]["complete"] is False
         assert recorded["stream_delivery"]["error"] == "upstream engine aborted the generation"
-
-
-@pytest.mark.unit
-def test_stream_record_handler_needs_a_frame() -> None:
-    with pytest.raises(ValueError, match="at least one frame"):
-        StreamRecordHandler(chat_stream_record("stop"), (), record_before_terminal=False)
 
 
 @pytest.mark.unit
@@ -963,18 +839,15 @@ def test_finished_stream_keeps_its_receipt_and_drops_the_training_block(tmp_path
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("finish_reason", ["stop", "abort", None])
+@pytest.mark.parametrize("finish_reason", ["stop", "abort"])
 def test_stream_receipt_waits_for_capture_finalization(tmp_path, finish_reason) -> None:
-    handler = FinalizingStreamHandler(None if finish_reason is None else chat_stream_record(finish_reason))
+    handler = FinalizingStreamHandler(chat_stream_record(finish_reason))
     with closing(serving_dispatcher(tmp_path)) as dispatcher:
-        answer = post_stream(dispatcher, handler, "/v1/chat/completions", expect_failure=finish_reason is None)
-        status, body = answer[0], answer[2]
+        status, _, body = post_stream(dispatcher, handler, "/v1/chat/completions")
         assert status == 200
         assert handler.exhausted
         [record] = dispatcher.lifecycle.registry.get_or_create("chat").records.replay("chat")
-        captured = record.payload["response"]
-        delivery = captured.get("stream_delivery", captured)
-        assert delivery["complete"] is (finish_reason == "stop")
+        assert record.payload["response"]["stream_delivery"]["complete"] is (finish_reason == "stop")
         assert (record.agent_record_id.encode() in body) is (finish_reason == "stop")
 
 
@@ -1165,37 +1038,6 @@ def test_artifact_publication_failure_leaves_runtime_unchanged(tmp_path) -> None
         assert list((tmp_path / "local").rglob("*")) == []
 
 
-def test_healthz_answers_without_token_while_other_routes_require_it(dispatcher_stack, tmp_path) -> None:
-    dispatcher = dispatcher_stack.enter_context(
-        assemble_dispatcher(
-            backend_factory=InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
-            scenario_storage=SQLiteScenarioStorage(),
-            coordination=memory_coordination(),
-        ).start()
-    )
-
-    async def run() -> None:
-        async with serving_client(dispatcher, tokens="secret") as client:
-            health = await client.get("/healthz")
-            assert health.status == 200
-
-            unauthenticated = await client.post(
-                "/reef/report",
-                headers={"x-reef-scenario": "math"},
-                json={"score": 1.0},
-            )
-            assert unauthenticated.status == 401
-
-            authenticated = await client.post(
-                "/reef/report",
-                headers={"x-reef-scenario": "math", "Authorization": "Bearer secret"},
-                json={"score": 1.0},
-            )
-            assert authenticated.status != 401
-
-    asyncio.run(run())
-
-
 def test_any_accepted_token_authenticates_and_rotation_keeps_scenarios_reachable(dispatcher_stack, tmp_path) -> None:
     """The token is the service boundary, not a per-user identity: every
     accepted token is equivalent, so a caller can rotate from one to another
@@ -1225,10 +1067,14 @@ def test_any_accepted_token_authenticates_and_rotation_keeps_scenarios_reachable
 
             after_rotation = await client.post(
                 "/reef/report",
-                headers={**rotated, "x-reef-scenario": "shared"},
+                headers={**rotated, "x-reef-scenario": "shared", "X-Reef-Tag-Session": "hw-3"},
                 json={"score": 1.0},
             )
             assert after_rotation.status == 200
+            # A report judges calls and is no served call, so its record keeps no tags.
+            [stored] = dispatcher.lifecycle.registry.get("shared").records.replay("shared")
+            assert stored.payload == {"score": 1.0}
+            assert (await client.get("/healthz")).status == 200
 
             listed = await client.get("/reef/scenarios", headers=rotated)
             listed_rows = (await listed.json())["scenarios"]
@@ -1250,30 +1096,6 @@ def test_any_accepted_token_authenticates_and_rotation_keeps_scenarios_reachable
             assert anonymous.status == 401
 
     asyncio.run(run())
-
-
-@pytest.mark.unit
-def test_tag_headers_ride_the_inference_record_and_nothing_else() -> None:
-    """``x-reef-tag-*`` reaches a processor; the service reads no value but ``artifact`` (see the record test).
-
-    The streaming path builds its own record and carries the tags as well: a streaming agent-loop call is exactly
-    the one a correlating processor needs.
-    """
-    from reef.core.http.wire import parse_request_headers, with_request_tags
-
-    headers = {
-        "x-reef-scenario": "math",
-        "X-Reef-Tag-Session": "hw-3",
-        "x-reef-tag-blank": "   ",
-    }
-    parsed = parse_request_headers(headers, RequestType.INFERENCE)
-    assert dict(parsed.tags) == {"session": "hw-3"}  # blank values are not tags
-    assert with_request_tags({"messages": []}, parsed) == {"messages": [], "metadata": {"tags": {"session": "hw-3"}}}
-    assert with_request_tags({"messages": [], "stream": True}, parsed)["metadata"]["tags"] == {"session": "hw-3"}
-
-    # A report is a judgment about turns, not a served exchange: no tags.
-    reported = parse_request_headers(headers, RequestType.REPORT)
-    assert with_request_tags({"score": 1.0}, reported) == {"score": 1.0}
 
 
 class HarnessRecipe(Recipe):

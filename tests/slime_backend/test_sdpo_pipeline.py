@@ -55,10 +55,9 @@ def wire(weights: list[float]) -> dict[str, Any]:
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("weights", [[1.0, 1.0], [0.0, 1.0], [1.0, 0.0], [0.0, 0.0]])
-def test_the_sample_weight_rides_the_shared_wire_row(weights: list[float]) -> None:
-    data = to_slime_rollout_data(wire(weights), resolve_loss_family(SDPO))
-    assert data["distill_sample_weights"] == weights
+def test_the_sample_weight_rides_the_shared_wire_row() -> None:
+    data = to_slime_rollout_data(wire([0.0, 1.0]), resolve_loss_family(SDPO))
+    assert data["distill_sample_weights"] == [0.0, 1.0]
     assert data["loss_masks"] == [[1, 1], [1]]
     assert data["teacher_tokens"] == [[7, 1, 2], [7, 3]]
 

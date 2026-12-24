@@ -183,7 +183,7 @@ class RoundCredential:
     from 1. ``phase`` is ``src`` or ``tests``: the script that holds the token. ``expires_at`` is a positive Unix
     time in whole seconds, after which the token opens nothing. Purpose: control makes one for each script of a
     round (``round_token_for``); the authentication middleware reads it back from a valid token, and the round
-    routes and the evaluation route read it (``round_credential``) to decide what the script may do.
+    routes and the model routes of ``src`` read it (``round_credential``) to decide what the script may do.
     """
 
     scenario: str
@@ -250,9 +250,10 @@ EVALUATION_ROUTES = re.compile(r"^/reef/scenarios/[^/]+(/components/[^/]+|/artif
 #: that the router reads from the path.
 ROUND_ROUTES = re.compile(r"^/reef/scenarios/[^/]+/rounds/v1/.+$")
 
-#: The unrecorded calls to the model that a scenario serves, matched on the raw path: the only other routes that a
-#: round token opens, for ``src`` alone. The evaluation routes that name an artifact or a component stay closed.
-ROUND_MODEL_ROUTES = re.compile(r"^/reef/scenarios/[^/]+/evaluation/v1/.+$")
+#: The unrecorded calls to the model that a scenario serves, and those to a model that ``inference.models`` names,
+#: matched on the raw path: the only other routes that a round token opens, for ``src`` alone. The evaluation routes
+#: that name an artifact or a component stay closed.
+ROUND_MODEL_ROUTES = re.compile(r"^/reef/scenarios/[^/]+/(evaluation|models/[^/]+)/v1/.+$")
 
 
 def constant_time_match(presented: bytes, expected_values: Iterable[bytes]) -> bool:
@@ -463,7 +464,8 @@ def create_authentication_middleware(
        - a round token (``round_token_for``, ``round_token_opens``), until it
          expires, on the round routes (``ROUND_ROUTES``) of its own scenario,
          on any method, and, for a token of ``src``, on a POST of an unrecorded
-         call to the model that its own scenario serves
+         call to the model that its own scenario serves, or to a model that
+         ``inference.models`` names, under the path of its own scenario
          (``ROUND_MODEL_ROUTES``). Each of these routes reads its claims
          (``round_credential``) and checks that its round is open.
 

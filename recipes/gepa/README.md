@@ -70,18 +70,39 @@ key):
 | `perfect_score` | number | 1.0 | The score of a solved task |
 | `components` | list of strings | `[rules, skill]` | The parts of the harness that GEPA rewrites: `rules`, `skill` or `command` |
 | `base_rules` | string | empty | The rules of a harness that has no file to rewrite when the run starts; empty adds none |
-| `model` | string | `active` | The reflection model: `active` is the model that the scenario serves. With a `model_url`, the name of the model there |
-| `model_url` | string | empty | The address of a reflection model outside Reef, without `/v1` |
-| `model_api` | string | `openai` | The API of the reflection model: `openai` or `anthropic` |
-| `model_api_key_env` | string | empty | The variable of its key |
-
-For a reflection model outside Reef, copy the directory. In `src` of the copy's `recipe.yml`, add the host to `egress`
-and the variable of the key to `secrets`. An `http://` address sends the key and the prompts unencrypted: use one only in
-a network that you trust.
+| `model` | string | `active` | The reflection model: `active` is the model that the scenario serves. Another value is a [name of `inference.models`](#a-reflection-model-outside-reef) |
+| `model_timeout_s` | number | 600 | The seconds of one call, at most 900, so that the repeats of a call end before Reef stops the round. The `timeout-s` of an entry of `inference.models`, 600 by default, also ends a call |
 
 Deployment file ([`serve.yaml`](examples/aime/rounds/serve.yaml),
 [the deployment file](../../docs/reference/configuration.rst)): `harness.adapter`, and `reef.recipe-sources` and
-`reef.recipe-api-url`, which run recipe directories.
+`reef.recipe-api-url`, which run recipe directories. `inference.models` names models outside Reef.
+
+### A reflection model outside Reef
+
+To use a model outside Reef, give it a name under `inference.models` in the
+[deployment file](../../docs/reference/configuration.rst). Its `api` is `openai`
+(the default), `responses` or `anthropic`. The recipe always sends Chat Completions to Reef, which converts the call.
+A name starts with a letter or a digit, has only
+letters, digits, `_` and `-`, and is not `active` or `served`. A deployment with `reef.routing-manifest` serves none of
+these models. For example:
+
+```yaml
+inference:
+  models:
+    strong:
+      url: https://api.example.com   # without /v1
+      model: big
+      api-key-env: STRONG_API_KEY
+```
+
+Set the key's variable in the environment of `reef serve`. Reef adds the address and the key to each call, so the recipe
+directory needs no change. The rounds of every scenario of the deployment can call the model. An `http://` address sends
+the key and the prompts unencrypted: use one only in a network that you trust. Then add the name to
+the config of the run:
+
+```json
+{"train_benchmark": "my-train", "validation_benchmark": "my-validation", "model": "strong"}
+```
 
 ## Results
 
@@ -123,7 +144,7 @@ and accepts and archives by the same rules. The tests compare it with a recorded
   text.
 - While the scenario loads its model, an evaluation waits, and the next round asks again after five minutes. This loses
   no try, no iteration and no metric call. After 12 rounds in a row, the run ends with the reason.
-- A model call follows no redirect, so its key goes to no other host. A redirect ends the run, with the reason.
+- A model that Reef does not know by its name, or a key that is refused, ends the run, with the reason.
 
 ## Move from the built-in method
 
@@ -154,7 +175,7 @@ with the same error.
    | `evolution.method.config.max_metric_calls` | the same name; the default is 150, not no limit |
    | `evolution.method.config.trainset_size` | no setting: the search always follows the order of the training benchmark |
    | `evolution.method.config.feedback`, a `Feedback` class | the function `feedback` of `src/feedback.py` |
-   | `evolution.method.config.reflection_model`, and its `harness.models` entry | `model_url`, `model`, `model_api` and `model_api_key_env` |
+   | `evolution.method.config.reflection_model`, and its `harness.models` entry | `model`, the same entry under `inference.models` of the deployment file, with a name that is valid there, and `model_timeout_s` |
    | the runs that a client reports | `train_benchmark`: Reef runs each parent itself |
    | `evolution.evaluation.tasks` and `scorer` | `validation_benchmark` |
    | `evolution.evaluation.repeats` | `validation_rollouts` |

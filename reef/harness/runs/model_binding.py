@@ -37,6 +37,7 @@ from reef.core.model_metadata import ModelMetadata
 from reef.core.work.harness import token_limits
 from reef.harness.adapters.descriptor import AdapterDescriptor
 from reef.inference.contracts import PROVIDER_APIS, InferenceRuntime
+from reef.inference.model_entry import ModelEntry
 from reef.protocol.base import ReefError
 
 #: The API dialects a binding can speak. ``openai`` is Chat Completions,
@@ -196,8 +197,8 @@ class ModelBinding:
         name = model or runtime.model_path
         if not name:
             raise ValueError(
-                "model binding requires a model name: name the scenario's model in its recipe file, or set "
-                "inference.upstream-model"
+                "model binding requires a model name: name the scenario's model in its recipe file, or create the "
+                "scenario with one"
             )
         apis = runtime.client_apis if through_reef else runtime.apis
         if api is not None:
@@ -229,39 +230,18 @@ class ModelBinding:
         *,
         where: str = "model",
     ) -> ModelBinding:
-        """A binding from a config section: ``url``, ``model``, optional
-        ``api`` (default ``openai``), ``timeout_s``, and the credential as a
-        literal ``api_key`` or the name of an environment variable in
-        ``api_key_env`` (so the key itself stays out of the file)."""
-
-        def text(key: str, *, required: bool = True) -> str | None:
-            value = config.get(key)
-            if value is None and not required:
-                return None
-            if not isinstance(value, str) or not value.strip():
-                raise ValueError(f"{where}.{key} must be a non-empty string")
-            return value.strip()
-
-        api_key = text("api_key", required=False)
-        env_name = text("api_key_env", required=False)
-        if api_key is None and env_name is not None:
-            api_key = environ.get(env_name, "").strip() or None
-        timeout_raw = config.get("timeout_s", 600.0)
-        try:
-            timeout_s = float(timeout_raw)
-        except (TypeError, ValueError) as exc:
-            raise ValueError(f"{where}.timeout_s must be a number") from exc
-        try:
-            return cls(
-                base_url=text("url") or "",
-                model=text("model") or "",
-                api_key=api_key,
-                api=text("api", required=False) or "openai",
-                timeout_s=timeout_s,
-                metadata=ModelMetadata.from_config(config["metadata"]) if "metadata" in config else None,
-            )
-        except ValueError as exc:
-            raise ValueError(f"{where}: {exc}") from exc
+        """The binding of a model entry of the configuration, such as one of ``harness.models``; ``where`` names the
+        section in errors, and ``environ`` holds the variable of ``api_key_env``. Raise ``ValueError`` as
+        ``ModelEntry.from_config``, which describes the keys."""
+        entry = ModelEntry.from_config(config, environ, where=where)
+        return cls(
+            base_url=entry.base_url,
+            model=entry.model,
+            api_key=entry.api_key,
+            api=entry.api,
+            timeout_s=entry.timeout_s,
+            metadata=entry.metadata,
+        )
 
     def with_metadata(self, metadata: ModelMetadata | None = None) -> ModelBinding:
         """Resolve capabilities before replacing the provider URL with Reef's evaluation route."""
@@ -271,7 +251,7 @@ class ModelBinding:
                 selected = provider_model_metadata(self.base_url, self.model, self.api_key)
             except (IncompleteRead, OSError, ValueError):
                 logging.getLogger(__name__).warning(
-                    "Could not read metadata for model %r; configure harness.model_metadata", self.model
+                    "Could not read metadata for model %r; configure harness.model-metadata", self.model
                 )
         return replace(self, metadata=selected)
 

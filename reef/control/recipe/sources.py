@@ -165,7 +165,7 @@ class DirectorySources(RecipeSources):
 RECIPE_SOURCES: dict[str, type[RecipeSources]] = {"directory": DirectorySources}
 
 
-def recipe_sources(setting: object, name: str = "reef.recipe_host.config.sources") -> RecipeSources | None:
+def recipe_sources(setting: object, name: str = "reef.recipe-host.config.sources") -> RecipeSources | None:
     """The store that the setting ``name`` names: None for none, or ``{module, config}`` where ``module`` is a key of
     ``RECIPE_SOURCES`` or a ``package.module:ClassName`` of a ``RecipeSources``. ``PluginConfigError`` for another
     value."""

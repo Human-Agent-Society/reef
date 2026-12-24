@@ -101,6 +101,7 @@ This one uses every group of keys that Reef applies:
      objectives: [sft]
    budget:
      deadline: 2027-01-31T00:00:00Z
+   report: report.schema.json
 
 Reef refuses a key that this page does not list, and a file that the manifest names and the directory does not hold.
 
@@ -161,7 +162,8 @@ Reef refuses a key that this page does not list, and a file that the manifest na
      - Object
      - ``{}``
      - A JSON object that both scripts read. ``reef recipe run --config`` merges into it for one run,
-       key by key, in nested objects too
+       key by key, in nested objects too. Declare each key that a script reads: Reef refuses a run with another
+       top-level key
    * - ``permissions.actions``
      - List
      - ``[]``
@@ -174,12 +176,38 @@ Reef refuses a key that this page does not list, and a file that the manifest na
      - String
      - No deadline
      - An ISO 8601 time with a time zone. The run ends then
+   * - ``report``
+     - String
+     - Every report passes
+     - The path of a JSON Schema file for client reports (`The reports that a recipe takes`_)
 
 .. note::
 
-   Reef checks these keys but does not apply them yet: ``budget.gpu_hours``, ``budget.credits``,
-   ``permissions.models``, and ``report``, the path of a JSON Schema for client reports. Do not rely on them as a
-   limit.
+   Reef checks these keys but does not apply them yet: ``budget.gpu_hours``, ``budget.credits`` and
+   ``permissions.models``. Do not rely on them as a limit.
+
+The reports that a recipe takes
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+A recipe that cannot train on a report without a score says so in the file that ``report`` names:
+
+.. code:: json
+
+   {"type": "object", "required": ["score"], "properties": {"score": {"type": "number"}}}
+
+While the run runs, ``POST /reef/report`` checks each report against this schema, and answers 400 with the field that is
+wrong, such as ``score is required``. So a client learns at once that its report cannot train. `GET .../contract
+<../../reference/http-api-scenarios.rst#get-reef-scenarios-scenario-contract>`__ shows the schema.
+
+- The schema describes the body as the client sends it, without ``agent_record_id``. Reef stores only ``score``,
+  ``feedback``, ``references`` and ``metadata``, so require no other key. ``"additionalProperties": false`` refuses a
+  misspelled key.
+- Reef takes these keywords: ``type``, ``properties``, ``required``, ``additionalProperties``, ``items`` and ``anyOf``.
+  ``title``, ``description``, ``default``, ``examples``, ``$schema`` and ``$comment`` explain and check nothing. The
+  start of a run refuses any other keyword, such as ``$ref`` or ``minimum``.
+- The file holds at most 64 KiB, 32 levels of schemas, and 16 options in its ``anyOf`` lists together.
+- The schema applies from the start of the run to its end. Reef does not check stored reports again, nor reports that
+  a client imports with ``POST /reef/records``. So the script still skips a report that it cannot use.
 
 Permissions
 ~~~~~~~~~~~
@@ -340,6 +368,9 @@ Use the variables, not the paths:
    * - ``REEF_MODEL_GATEWAY_URL``
      - ``src`` only, when the scenario serves a model: where to `call it
        <../../reference/http-api-recipe-runs.rst#call-the-served-model>`__
+   * - ``REEF_MODELS_URL``
+     - ``src`` only: where to `call the models outside Reef
+       <../../reference/http-api-recipe-runs.rst#call-a-model-outside-reef>`__ that the deployment names
    * - Each name of ``src.secrets``
      - ``src`` only: its value
 
@@ -383,10 +414,15 @@ A new run starts with none of them.
 Network and secrets
 -------------------
 
-``src`` reaches Reef's round routes, the served model and the hosts of ``src.egress``. The tests reach the round
-routes only. Docker cannot enforce this: there, both scripts reach the whole network.
+``src`` reaches Reef's round routes, the served model, the models of ``inference.models`` and the hosts of
+``src.egress``. The tests reach the round routes only. Docker cannot enforce this: there, both scripts reach the whole
+network.
 
-``src.secrets`` names variables, such as ``OPENAI_API_KEY``. Set each one in the environment of the evaluation service,
+To call a model outside Reef, such as a judge, name it in `inference.models
+<../../reference/configuration-inference.rst#name-models-outside-reef>`__ of the deployment. Reef sends the call and
+keeps the provider's key.
+
+``src.secrets`` names variables, such as ``HF_TOKEN``. Set each one in the environment of the evaluation service,
 which is the process of ``reef serve`` when one process runs every service. A round fails when a variable is
 missing. A name has upper case letters, digits and ``_``, and does not start with ``REEF_``.
 

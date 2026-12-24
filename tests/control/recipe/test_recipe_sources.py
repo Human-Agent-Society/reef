@@ -246,3 +246,15 @@ def test_the_subprocess_host_names_its_store_of_sources(tmp_path: Path) -> None:
     assert host.sources.directory == tmp_path
     with pytest.raises(PluginConfigError):
         recipe_host({"module": "subprocess", "config": {"sources": {"module": "directory", "config": {}}}})
+
+
+@pytest.mark.unit
+def test_the_recipe_host_runs_the_recipes_of_the_deployment_s_store(tmp_path: Path, sources: DirectorySources) -> None:
+    own = {"module": "directory", "config": {"path": str(tmp_path / "own")}}
+    for config in ({}, {"sources": own}):
+        # Control puts each upload in the deployment's store, so this one also holds when the host names another.
+        host = recipe_host({"module": "subprocess", "config": config}, sources)
+        assert isinstance(host, SubprocessHost) and host.source(DIGEST) == sources.get(DIGEST)
+    with pytest.raises(PluginConfigError, match=r"set reef\.recipe-sources"):
+        recipe_host("subprocess").source(DIGEST)
+    assert isinstance(recipe_host(None, sources), InProcessHost)

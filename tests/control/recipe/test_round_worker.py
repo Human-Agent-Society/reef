@@ -158,13 +158,17 @@ def test_src_gets_the_address_of_the_model_that_its_scenario_serves(
     assert result.error is None
     assert seen["solution"]["env"].get("REEF_MODEL_GATEWAY_URL") == expected
     assert "REEF_MODEL_GATEWAY_URL" not in seen["verifier"]["env"]
+    # The models of the deployment need no model of the scenario.
+    base = "https://reef.test" if served_url is None else "https://models.test"
+    assert seen["solution"]["env"]["REEF_MODELS_URL"] == f"{base}/reef/scenarios/s/models"
+    assert "REEF_MODELS_URL" not in seen["verifier"]["env"]
 
 
 @pytest.mark.unit
 def test_a_round_that_cannot_run_answers_why(tmp_path: Path, monkeypatch) -> None:
     sources, digest = source(tmp_path)
-    assert "reef.recipe_sources" in worker(tmp_path, None).run_round("s", work_of(digest)).error
-    assert "reef.recipe_api_url" in worker(tmp_path, sources, url=None).run_round("s", work_of(digest)).error
+    assert "reef.recipe-sources" in worker(tmp_path, None).run_round("s", work_of(digest)).error
+    assert "reef.recipe-api-url" in worker(tmp_path, sources, url=None).run_round("s", work_of(digest)).error
     missing = worker(tmp_path, sources)
     missing.environ = {}
     assert "HF_TOKEN" in missing.run_round("s", work_of(digest)).error

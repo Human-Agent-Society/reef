@@ -15,7 +15,6 @@ import signal
 import socket
 import subprocess
 import sys
-import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -45,6 +44,7 @@ from tests.support.polling import wait_until
 
 from reef.harness.capture import CaptureProxy
 from reef.harness.runners.native import serve, serve_types
+from reef.harness.runners.native.__main__ import main
 from reef.harness.runners.native.artifact_client import ArtifactClient, ArtifactClientError, EventWriter, HeadWatch
 from reef.harness.runners.native.serve import Server
 from reef.harness.runners.native.serve_types import HARNESS_SNAPSHOT_FILE, ServeError
@@ -207,12 +207,13 @@ def test_a_failed_mount_keeps_the_previous_tree_serving(tmp_path: Path, reef: Fa
         assert failed["artifact_id"] == "r2" and failed["source"] == "release"
         assert "no top level statement of broken.py binds run" in failed["error"]
         assert server.status()["artifact_id"] == "r1" and sorted(server.host.tools) == ["good", "spare"]
-        assert server.host.tools["good"].run({}, ".") == "ok"
         assert mounted_tools(server) == ["good.py", "spare.py"]
         result, streamed = run_turn(server, "go")
         assert result["exit"] == 0 and typed(streamed, "tool/result")[0]["content"] == "ok"
         # Announced once: the head that failed is not retried every poll while it stands.
-        time.sleep(0.25)
+        polls = reef.polls
+        # The second request can only start after the previous poll and its mount attempt return.
+        wait_until(lambda: reef.polls >= polls + 2)
         assert len(typed(logged_events(log), "harness/mount-failed")) == 1
 
     assert json.loads((dest / HARNESS_SNAPSHOT_FILE).read_text())["artifact_id"] == "r1"
@@ -397,7 +398,9 @@ def launcher(tmp_path: Path) -> Path:
     return path
 
 
-def test_the_serve_status_turn_and_mount_subcommands_run_end_to_end(tmp_path: Path, reef: FakeReef) -> None:
+def test_the_serve_status_turn_and_mount_subcommands_run_end_to_end(
+    tmp_path: Path, reef: FakeReef, capsys: pytest.CaptureFixture[str]
+) -> None:
     reef.publish("r1", {**RULES, **tool_files("shout", "    return 'LOUD'")})
     reef.replies = [
         model_reply("hello"),
@@ -419,12 +422,12 @@ def test_the_serve_status_turn_and_mount_subcommands_run_end_to_end(tmp_path: Pa
         wait_until(lambda: socket_path.exists() or process.poll() is not None, timeout_seconds=30.0)
         assert process.poll() is None, process.stderr.read()  # type: ignore[union-attr]
 
-        def run(*args: str) -> subprocess.CompletedProcess[str]:
-            return subprocess.run([str(binary), *args, "--tree", str(dest)], capture_output=True, text=True, env=env)
+        def run(*args: str) -> tuple[int, str]:
+            """One client command against the serve process: its exit code and its output."""
+            return main([*args, "--tree", str(dest)]), capsys.readouterr().out
 
-        status = run("status")
-        assert status.returncode == 0, status.stderr
-        assert json.loads(status.stdout) == {
+        exit_code, output = run("status")
+        assert exit_code == 0 and json.loads(output) == {
             "artifact_id": "r1",
             "parent_artifact_id": None,
             "follow": "head",
@@ -434,27 +437,25 @@ def test_the_serve_status_turn_and_mount_subcommands_run_end_to_end(tmp_path: Pa
             "socket": str(socket_path),
             "self_tools": False,
         }
-        turn = run("turn", "-p", "say hello", "--workdir", str(tmp_path))
-        assert turn.returncode == 0, turn.stderr
-        lines = [json.loads(line) for line in turn.stdout.splitlines()]
-        assert lines[0]["type"] == "session" and lines[-1]["type"] == "turn/result"
+        exit_code, output = run("turn", "-p", "say hello", "--workdir", str(tmp_path))
+        lines = [json.loads(line) for line in output.splitlines()]
+        assert exit_code == 0 and lines[0]["type"] == "session" and lines[-1]["type"] == "turn/result"
         session = lines[-1]["data"]["session"]
         assert lines[-1]["data"] == {"exit": 0, "session": session, "turn": 1, "text": "hello", "receipts": ["r-1"]}
-        quiet = run("turn", "-p", "shout", "--session", session, "--quiet")
-        assert (quiet.returncode, quiet.stdout) == (0, "loud enough\n")
+        assert run("turn", "-p", "shout", "--session", session, "--quiet") == (0, "loud enough\n")
         assert len(reef.requests) == 3 and reef.requests[2]["body"]["messages"][1]["content"] == "say hello"
 
         reef.publish("r2", {**RULES, **tool_files("shout", "    return 'LOUD'"), **tool_files("hum")}, parent="r1")
-        # The wait reads the status over the socket, so it starts no process per poll.
         wait_until(
             lambda: serve.request(socket_path, {"control": "status"})["data"]["artifact_id"] == "r2",
         )
-        mounted = run("mount", "r1")
-        assert mounted.returncode == 0 and json.loads(mounted.stdout)["mounted"] is True
+        exit_code, output = run("mount", "r1")
+        assert exit_code == 0 and json.loads(output)["mounted"] is True
         # A manual move off the head sticks: the head was announced once and is not redone every poll.
-        time.sleep(0.3)
-        assert json.loads(run("status").stdout)["artifact_id"] == "r1"
-        assert run("mount", "r9").returncode == 1
+        polls = reef.polls
+        wait_until(lambda: reef.polls >= polls + 2)
+        assert json.loads(run("status")[1])["artifact_id"] == "r1"
+        assert run("mount", "r9")[0] == 1
     finally:
         process.send_signal(signal.SIGTERM)
         stderr = process.communicate(timeout=30)[1]
@@ -462,8 +463,7 @@ def test_the_serve_status_turn_and_mount_subcommands_run_end_to_end(tmp_path: Pa
     assert "artifact r1 on" in stderr
     assert not socket_path.exists() and not (dest / "native" / "mounts").exists()
     # The run form and its flags are untouched behind the dispatch.
-    version = subprocess.run([str(binary), "--version"], capture_output=True, text=True, env=env)
-    assert version.returncode == 0 and version.stdout.startswith("reef-native ")
+    assert main(["--version"]) == 0 and capsys.readouterr().out.startswith("reef-native ")
 
 
 # -- the self tools ----------------------------------------------------------------------------------------
@@ -484,6 +484,7 @@ def test_a_trial_mount_tags_its_calls_and_is_unmounted_at_turn_end(tmp_path: Pat
         assert sorted(server.host.tools) == ["harness_inspect", "harness_try", "shout"]
         result, streamed = run_turn(server, "try a whisper")
         assert result["exit"] == 0 and result["text"] == "done"
+        assert result["receipts"] == ["r-1"]
         assert sorted(server.host.tools) == ["harness_inspect", "harness_try", "shout"]
         assert server.live_tree() == HarnessTree(served)
         assert "whisper.py" not in mounted_tools(server)
@@ -505,18 +506,6 @@ def test_a_trial_mount_tags_its_calls_and_is_unmounted_at_turn_end(tmp_path: Pat
     # A trial is not served: the snapshot file and the stored source tree still name r1.
     assert json.loads((dest / HARNESS_SNAPSHOT_FILE).read_text())["artifact_id"] == "r1"
     assert HarnessTree.read(dest / serve_types.SOURCE_DIR) == HarnessTree(served)
-
-
-def test_a_turns_receipts_leave_out_the_calls_a_trial_made(tmp_path: Path, reef: FakeReef) -> None:
-    reef.publish("r1", {**RULES, **tool_files("shout", "    return 'LOUD'")})
-    reef.replies = [
-        model_reply(tool_calls=[tool_call("harness_try", {"patch": WHISPER}, "c1")]),
-        model_reply(tool_calls=[tool_call("whisper", {}, "c2")]),
-        model_reply("done"),
-    ]
-    with running(pulled_tree(tmp_path, reef, "r1"), self_tools=True) as server:
-        result, _ = run_turn(server, "try a whisper")
-    assert result["receipts"] == ["r-1"]
 
 
 def test_a_trial_that_fails_validation_or_load_is_refused_and_the_served_tree_stays(

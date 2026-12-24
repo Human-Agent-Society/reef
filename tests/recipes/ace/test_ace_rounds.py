@@ -9,6 +9,7 @@ cover what only a round has: a failed attempt, a version that does not serve, an
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -84,16 +85,21 @@ def curation(*contents: str, section: str = "Others") -> str:
 TRICKLING_HEADERS, TRICKLING_BODY = "trickling headers", "trickling body"
 
 
+#: Reef's answer for a name that ``inference.models`` does not have.
+UNKNOWN_MODEL = (404, {"error": {"code": "not_found", "message": "no model 'big'; known: strong", "retryable": False}})
+Reply = str | int | bytes | tuple[int, dict[str, Any]]
+
+
 class ScriptedModel(ThreadingHTTPServer):
     """A model endpoint that answers ``replies`` in order: a text as the assistant's reply, a number as that status,
-    ``TRICKLING_HEADERS`` and ``TRICKLING_BODY`` as a reply that never ends, and bytes as the whole body. ``requests`` holds the path and the body of each request.
+    a pair as that status with that JSON body, ``TRICKLING_HEADERS`` and ``TRICKLING_BODY`` as a reply that never ends,
+    and bytes as the whole body. ``requests`` holds the path and the body of each request, and ``keys`` its key.
     """
 
     def __init__(self) -> None:
         super().__init__(("127.0.0.1", 0), ScriptedHandler)
-        self.replies: list[str | int | bytes] = []
-        #: The address that an answer with a redirect status names.
-        self.redirects_to = ""
+        self.replies: list[Reply] = []
+        self.keys: list[str | None] = []
         self.requests: list[tuple[str, dict[str, Any]]] = []
 
 
@@ -124,25 +130,21 @@ class ScriptedHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.server.requests.append((self.path, body))
+        self.server.keys.append(self.headers["Authorization"])
         reply = self.server.replies.pop(0) if self.server.replies else 500
         if reply in (TRICKLING_HEADERS, TRICKLING_BODY):
             self.trickle(reply.split()[-1])
             return
         if isinstance(reply, int):
             answer, status = b"refused", reply
+        elif isinstance(reply, tuple):
+            answer, status = json.dumps(reply[1]).encode(), reply[0]
         elif isinstance(reply, bytes):
             answer, status = reply, 200
         else:
             content: dict[str, Any] = {"choices": [{"message": {"role": "assistant", "content": reply}}]}
-            if self.path == "/v1/messages":
-                content = {"type": "message", "content": [{"type": "text", "text": reply}]}
-            elif self.path == "/v1/responses":
-                message = {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": reply}]}
-                content = {"output": [{"type": "reasoning"}, message]}
             answer, status = json.dumps(content).encode(), 200
         self.send_response(status)
-        if 300 <= status < 400:
-            self.send_header("Location", self.server.redirects_to)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(answer)))
         self.end_headers()
@@ -235,7 +237,7 @@ class AceRounds:
 
     def round(
         self,
-        *replies: str | int | bytes,
+        *replies: Reply,
         environ: Mapping[str, str] | None = None,
         meanwhile: Callable[[], object] = lambda: None,
     ) -> RoundRecord | None:
@@ -260,6 +262,7 @@ class AceRounds:
                 "REEF_RECIPE_TOKEN": round_token_for(TOKEN, credential),
                 "REEF_ROUND_FILE": str(round_file),
                 "REEF_MODEL_GATEWAY_URL": f"http://127.0.0.1:{self.endpoint.server_port}",
+                "REEF_MODELS_URL": f"http://127.0.0.1:{self.endpoint.server_port}/models",
                 **(environ or {}),
             },
             timeout=120,
@@ -273,7 +276,7 @@ class AceRounds:
         with self.dispatcher.lifecycle.access.locked("s") as current:
             return scenario_recipe_rounds(current, self.run.run_id).current()
 
-    def passed(self, *replies: str | int | bytes) -> RoundRecord:
+    def passed(self, *replies: Reply) -> RoundRecord:
         """``round``, whose script must end without an error."""
         record = self.round(*replies)
         assert record is not None and self.output.returncode == 0, self.output.stderr
@@ -602,20 +605,20 @@ def stopping(tmp_path: Path, module: str, **environ: object) -> dict[str, str]:
     return {"PYTHONPATH": path, **{name: str(value) for name, value in environ.items()}}
 
 
-@pytest.mark.integration
-@pytest.mark.parametrize(
-    ("lost_after", "lost_call", "runs_kept"),
-    # The writes of the state: the served playbook, the job, then the playbook and the job after each of the two runs,
-    # and the finished job. The next attempt asks the model again for the runs that the state does not hold.
-    [
-        *(("set", call, runs_kept) for call, runs_kept in enumerate((0, 0, 0, 1, 1, 2, 2), 1)),
-        ("import_artifact", 1, 2),
-        ("propose", 1, 2),
-        ("resume_when", 1, 2),
-    ],
+#: Each call after which an attempt is lost, its number, and the runs that the state holds then. The writes of the state
+#: are the served playbook, the job, then the playbook and the job after each of the two runs, and the finished job. The
+#: next attempt asks the model again for the runs that the state does not hold.
+LOST_CALLS = (
+    *(("set", call, runs_kept) for call, runs_kept in enumerate((0, 0, 0, 1, 1, 2, 2), 1)),
+    ("import_artifact", 1, 2),
+    ("propose", 1, 2),
+    ("resume_when", 1, 2),
 )
+
+
+@pytest.mark.integration
 def test_an_attempt_after_a_lost_one_serves_what_one_attempt_does(
-    rounds: Callable[..., AceRounds], tmp_path: Path, lost_after: str, lost_call: int, runs_kept: int
+    rounds: Callable[..., AceRounds], model: ScriptedModel, tmp_path: Path
 ) -> None:
     sessions = [*session("a", "First."), *session("b", "Second.")]
     first = [reflection(), curation("From a.", "Also from a.", section="Common mistakes to avoid")]
@@ -624,19 +627,23 @@ def test_an_attempt_after_a_lost_one_serves_what_one_attempt_does(
     whole.accept(*sessions)
     whole.passed(*first, *second)
 
-    ace = rounds(job_samples=2, base_rules=BASE_RULES)
-    ace.accept(*sessions)
-    environ = stopping(tmp_path, LOST, LOST_AFTER=lost_after, LOST_CALL=lost_call)
-    lost = ace.round(*first, *second, environ=environ)
-    assert ace.output.returncode == 9 and lost is not None and lost.attempt == 2, ace.output.stderr
-    again = ace.passed(*[*first, *second][2 * runs_kept :])
-    assert ace.tree() == whole.tree() and ace.notes() == whole.notes()
-    imported = [row for row in ace.current.artifact_catalog.artifacts() if row["operation"] == "import"]
-    assert again.candidates == (ace.serving(),) == (imported[0]["artifact_id"],) and len(imported) == 1
-    # The next round starts after the runs.
-    ace.accept(*session("c", "Third."), *session("d", "Fourth."))
-    ace.passed(reflection(), curation("From c."), reflection(), curation())
-    assert "[ace-00003] helpful=0 harmful=0 :: From c." in ace.rules()
+    for number, (lost_after, lost_call, runs_kept) in enumerate(LOST_CALLS):
+        case = (lost_after, lost_call)
+        environ = stopping(tmp_path, LOST, LOST_AFTER=lost_after, LOST_CALL=lost_call)
+        with contextlib.closing(
+            AceRounds(tmp_path / f"lost-{number}", model, job_samples=2, base_rules=BASE_RULES)
+        ) as ace:
+            ace.accept(*sessions)
+            lost = ace.round(*first, *second, environ=environ)
+            assert ace.output.returncode == 9 and lost is not None and lost.attempt == 2, (case, ace.output.stderr)
+            again = ace.passed(*[*first, *second][2 * runs_kept :])
+            assert ace.tree() == whole.tree() and ace.notes() == whole.notes(), case
+            imported = [row for row in ace.current.artifact_catalog.artifacts() if row["operation"] == "import"]
+            assert again.candidates == (ace.serving(),) == (imported[0]["artifact_id"],) and len(imported) == 1, case
+            # The next round starts after the runs.
+            ace.accept(*session("c", "Third."), *session("d", "Fourth."))
+            ace.passed(reflection(), curation("From c."), reflection(), curation())
+            assert "[ace-00003] helpful=0 harmful=0 :: From c." in ace.rules(), case
 
 
 @pytest.mark.integration
@@ -714,7 +721,7 @@ def test_a_run_whose_model_never_answers_is_left_out_after_12_rounds(
     ace.passed(503, 503)
     open_next_round_now(ace)
     ace.passed(reflection(), curation("From b."), reflection(), curation("From c."))
-    reason = "no answer in 12 rounds: the model active answered HTTP 503"
+    reason = "no answer in 12 rounds: the model active answered HTTP 503: refused"
     assert ace.notes()["skipped"] == [{"trace": "i-a", "reason": reason}]
     assert (ace.notes()["runs"], ace.notes()["added"]) == (3, 2)
 
@@ -724,8 +731,7 @@ def test_a_run_whose_model_never_answers_is_left_out_after_12_rounds(
 def test_a_reply_that_trickles_ends_in_the_time_of_a_call_and_the_round_keeps_its_progress(
     rounds: Callable[..., AceRounds], model: ScriptedModel, trickling: str
 ) -> None:
-    outside = {"url": f"http://127.0.0.1:{model.server_port}", "model": "big-model", "timeout_s": 2}
-    ace = rounds(job_samples=2, model="big", models={"big": outside})
+    ace = rounds(job_samples=2, model_timeout_s=2)
     ace.accept(*session("a", "First."), *session("b", "Second."))
     began = time.monotonic()
     waits = ace.passed(reflection(), curation("From a."), trickling)
@@ -767,10 +773,11 @@ socket.getaddrinfo, socket.socket = getaddrinfo, Socket
 
 @pytest.mark.integration
 def test_the_time_of_a_call_covers_every_address_of_the_host(rounds: Callable[..., AceRounds], tmp_path: Path) -> None:
-    ace = rounds(model="big", models={"big": {"url": "http://two.test", "model": "big-model", "timeout_s": 2}})
+    ace = rounds(model="big", model_timeout_s=2)
     ace.accept(*session("a", "First."))
     # A proxy of the developer would take the call.
-    waits = ace.round(environ=stopping(tmp_path, TWO_ADDRESSES, no_proxy="*", NO_PROXY="*"))
+    environ = stopping(tmp_path, TWO_ADDRESSES, no_proxy="*", NO_PROXY="*", REEF_MODELS_URL="http://two.test")
+    waits = ace.round(environ=environ)
     # A call that went on to the second address would say that there is no route.
     assert ace.output.returncode == 0 and "no whole reply in 2 seconds" in ace.output.stdout, ace.output.stderr
     assert waits is not None and waits.resume is not None and waits.resume.at is not None
@@ -908,49 +915,37 @@ def test_the_script_calls_the_model_that_the_scenario_serves(
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize(("api", "route"), [("anthropic", "/v1/messages"), ("responses", "/v1/responses")])
-def test_the_config_can_name_a_model_outside_reef(
-    rounds: Callable[..., AceRounds], model: ScriptedModel, api: str, route: str
-) -> None:
-    url = f"http://127.0.0.1:{model.server_port}/"
-    outside = {"url": url, "model": "big-model", "api": api, "api_key_env": "ACE_API_KEY"}
-    ace = rounds(model="big", models={"big": outside})
+def test_the_config_can_name_a_model_of_the_deployment(rounds: Callable[..., AceRounds], model: ScriptedModel) -> None:
+    ace = rounds(model="big")
     ace.accept(*session("a", "First."))
-    record = ace.round(reflection(), curation("From a."), environ={"ACE_API_KEY": "k", "REEF_MODEL_GATEWAY_URL": ""})
+    record = ace.round(reflection(), curation("From a."), environ={"REEF_MODEL_GATEWAY_URL": ""})
     assert record is not None and record.candidates == (ace.serving(),), ace.output.stderr
-    path, body = model.requests[0]
-    assert (path, body["model"]) == (route, "big-model")
-    if api == "anthropic":
-        assert body["max_tokens"] == 4096 and body["system"].startswith("You review one session")
-        assert [message["role"] for message in body["messages"]] == ["user"]
-    else:
-        assert [message["role"] for message in body["input"]] == ["system", "user"]
+    assert [(path, body["model"]) for path, body in model.requests] == [("/models/big/v1/chat/completions", "big")] * 2
+    assert [message["role"] for message in model.requests[0][1]["messages"]] == ["system", "user"]
+    # The key is the token of the round.
+    assert all(str(key).startswith("Bearer reef-round.") for key in model.keys)
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
-def test_a_model_call_follows_no_redirect(rounds: Callable[..., AceRounds], model: ScriptedModel, status: int) -> None:
-    other = ScriptedModel()
-    thread = threading.Thread(target=other.serve_forever, daemon=True)
-    thread.start()
-    asked: list[str] = []
-    other.RequestHandlerClass = type(
-        "OtherHandler",
-        (ScriptedHandler,),
-        {name: lambda handler: asked.append(handler.command) for name in ("do_GET", "do_POST")},
-    )
-    model.redirects_to = f"http://localhost:{other.server_port}/v1/chat/completions"
-    try:
-        ace = rounds()
-        ace.accept(*session("a", "First."))
-        ace.round(status)
-        # The round fails: a wait does not correct a setting.
-        assert ace.output.returncode != 0 and f"answered with a redirect (HTTP {status})" in ace.output.stderr
-        assert asked == [] and len(model.requests) == 1
-    finally:
-        other.shutdown()
-        other.server_close()
-        thread.join()
+@pytest.mark.parametrize(
+    ("answer", "reason"),
+    [
+        (
+            UNKNOWN_MODEL,
+            "HTTP 404: no model 'big'; known: strong. Check the entry of the model in inference.models",
+        ),
+        (401, "the model big answered HTTP 401: refused"),
+        (403, "the model big answered HTTP 403: refused"),
+    ],
+)
+def test_an_answer_that_only_a_person_can_correct_fails_the_round(
+    rounds: Callable[..., AceRounds], model: ScriptedModel, answer: Reply, reason: str
+) -> None:
+    ace = rounds(model="big")
+    ace.accept(*session("a", "First."))
+    ace.round(answer)
+    assert ace.output.returncode != 0 and reason in ace.output.stderr
+    assert len(model.requests) == 1
 
 
 @pytest.mark.integration
@@ -1018,25 +1013,11 @@ def test_a_lesson_with_a_credential_across_two_lines_keeps_the_others(rounds: Ca
         ({"sections": ["Others", "others "]}, {}, "sections must be one or more names"),
         ({"max_bullets": 0}, {}, "must be at least 1"),
         ({"job_samples": 1001}, {}, "job_samples is from 1 to 1000"),
-        ({"served_api": "other"}, {}, "the api of a model is one of"),
         ({}, {"REEF_MODEL_GATEWAY_URL": ""}, "the scenario serves no model"),
-        ({"model": "big"}, {}, "models has no entry 'big'"),
-        (
-            {"model": "big", "models": {"big": {"url": "http://x", "model": "m", "api_key_env": "ACE_API_KEY"}}},
-            # Empty, not absent: the developer may have exported the variable.
-            {"ACE_API_KEY": ""},
-            "list it in src.secrets",
-        ),
-        (
-            {"model": "big", "models": {"big": {"url": "http://x", "model": "m", "api_key_env": "REEF_RECIPE_TOKEN"}}},
-            {},
-            "a name that starts with REEF_ is Reef's",
-        ),
-        (
-            {"model": "big", "models": {"big": {"url": "http://x", "model": "m", "timeout_s": 751}}},
-            {},
-            "timeout_s of the model is at most 750",
-        ),
+        # Empty, not absent: the developer may have exported the variable.
+        ({"model": "big"}, {"REEF_MODELS_URL": ""}, "'big' names a model of inference.models"),
+        # The limit also holds for the model that the scenario serves.
+        ({"model_timeout_s": 751}, {}, "model_timeout_s is at most 750"),
     ],
 )
 def test_settings_that_cannot_run_fail_the_round_with_the_reason(

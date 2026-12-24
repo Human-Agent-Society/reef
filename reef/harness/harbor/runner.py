@@ -21,7 +21,14 @@ from reef.core.tasks.harbor import HarborTaskError, primary_reward, task_instruc
 from reef.execution.sandbox.environment import run_sync
 from reef.execution.sandbox.process import ProgramLaunchError
 from reef.harness.adapters.descriptor import AdapterDescriptor, InstallSpec
-from reef.harness.harbor.agent import CONTAINER_ROOT, SESSIONS_DIR, AdapterAgent, TreeAgent, can_run_in_task_container
+from reef.harness.harbor.agent import (
+    AGENT_SETUP_TIMEOUT_SECONDS,
+    CONTAINER_ROOT,
+    SESSIONS_DIR,
+    AdapterAgent,
+    TreeAgent,
+    can_run_in_task_container,
+)
 from reef.harness.harbor.rollouts import COMMAND_FILE, ReefEvalLab, TaskLab, TaskRolloutError
 from reef.harness.runs.run import TaskResult, TaskRunError, headless_env, write_rendered
 from reef.harness.runs.trajectory import reader_for
@@ -39,7 +46,7 @@ def adapter_agent_kwargs(
         "version": install.version,
         "binary": descriptor.binary,
         "argv": list(descriptor.argv),
-        "env": headless_env(descriptor, Path(CONTAINER_ROOT)),
+        "env": {**headless_env(descriptor, Path(CONTAINER_ROOT)), **descriptor.container_env},
         "writable_paths": list(descriptor.writable_paths),
         "sessions": descriptor.trajectory_path,
         "trajectory_format": descriptor.trajectory_format,
@@ -73,6 +80,7 @@ def tree_agent(
         raise ValueError(f"adapter {descriptor.name!r} cannot play a Harbor task directory in the task's container")
     return {
         "import_path": f"{TreeAgent.__module__}:{TreeAgent.__name__}",
+        "override_setup_timeout_sec": AGENT_SETUP_TIMEOUT_SECONDS,
         "kwargs": {
             **adapter_agent_kwargs(descriptor, install, files_dir, timeout, deps=deps),
             "adapter": descriptor.name,
@@ -123,6 +131,7 @@ def run_harbor_task(
     timeout: float = 600.0,
     keep_dir: Path | None = None,
     lab: TaskLab | None = None,
+    work_directory: Path | None = None,
 ) -> TaskResult:
     """Run one run of ``descriptor``'s agent on the Harbor task directory ``task``, in the task's container.
 
@@ -130,8 +139,11 @@ def run_harbor_task(
     ``lab`` runs the trial (reef-eval's Lab under a fresh directory by default, the seam a test replaces).
     The result's trajectory is one ``verifier`` event, then the adapter's reading of the agent's session files;
     ``exit_code``, ``stdout`` and ``stderr`` are the agent command's, and an agent that never ran reports exit
-    code 1 with the trial's error. ``keep_dir`` receives a copy of the session files. ``TaskRunError`` when
-    the adapter cannot run in a container or the trial cannot start.
+    code 1 with the trial's error. ``keep_dir`` receives a copy of the session files. ``work_directory`` is the
+    directory under which the run has its own directory while it runs, made when it is missing, or None for the
+    system's temp directory; the Docker daemon must see it at the same path. On macOS it has no effect: the run is
+    under ``~/.reef/runs``. A worker on another host gets None, because the path is the driver's. ``TaskRunError`` when
+    the adapter cannot run in a container, the run's directory cannot be made, or the trial cannot start.
     """
     if not can_run_in_task_container(descriptor):
         raise TaskRunError(
@@ -149,13 +161,13 @@ def run_harbor_task(
         raise TaskRunError(f"{task!r} is not a Harbor task directory: {exc}") from exc
     # Harbor bind-mounts the trial's directories into the task's container. Docker on macOS runs in a VM that
     # shares the home directory with the host and, under colima, not the temp directory.
-    parent = Path.home() / ".reef" / "runs" if sys.platform == "darwin" else None
-    if parent is not None:
-        try:
+    parent = Path.home() / ".reef" / "runs" if sys.platform == "darwin" else work_directory
+    try:
+        if parent is not None:
             parent.mkdir(parents=True, exist_ok=True)
-        except OSError as exc:
-            raise TaskRunError(f"cannot create the run directory {parent}: {exc}") from exc
-    work = Path(tempfile.mkdtemp(prefix=f"reef-task-run-{descriptor.name}-", dir=parent))
+        work = Path(tempfile.mkdtemp(prefix=f"reef-task-run-{descriptor.name}-", dir=parent))
+    except OSError as exc:
+        raise TaskRunError(f"cannot create a run directory in {parent or tempfile.gettempdir()}: {exc}") from exc
     try:
         tree_dir = work / "tree"
         try:
@@ -165,6 +177,7 @@ def run_harbor_task(
         tree_dir.mkdir(exist_ok=True)
         agent = {
             "import_path": f"{AdapterAgent.__module__}:{AdapterAgent.__name__}",
+            "override_setup_timeout_sec": AGENT_SETUP_TIMEOUT_SECONDS,
             "kwargs": adapter_agent_kwargs(descriptor, install, tree_dir, timeout),
         }
         runner = lab or ReefEvalLab(work / "lab")

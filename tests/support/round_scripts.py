@@ -28,10 +28,12 @@ from reef.control.api.app import create_app
 from reef.control.operations.recipe_actions import MAX_SET_RECORDS
 from reef.control.recipe.base import Recipe
 from reef.control.recipe.round_store import scenario_recipe_rounds, scenario_recipe_runs
-from reef.control.recipe.round_worker import RoundTrialWorker, round_routes_url, served_model_url
+from reef.control.recipe.round_worker import RoundTrialWorker, named_models_url, round_routes_url, served_model_url
 from reef.core.http.auth import RoundCredential, round_token_for
 from reef.core.recipe_rounds.manifest import read_recipe_manifest
+from reef.core.recipe_rounds.report_schema import read_report_schema
 from reef.core.work.recipe_rounds import RoundWork
+from reef.inference.named_models import NamedModels
 from reef.storage.data.queries import ItemFilter
 from reef.storage.data.training_job import TrainingJob
 
@@ -57,16 +59,18 @@ class SavingComponent(UploadComponent):
 class ServedReef:
     """A Reef app with a stub trainer, served on a port of this host: its ``dispatcher``, and the jobs that its
     trainer ran, in ``batches``. The engine at ``model_url`` answers the calls to the served model; the default is an
-    address that no engine answers at."""
+    address that no engine answers at. ``named_models`` are the models of ``inference.models``."""
 
-    def __init__(self, tmp_path: Path, *, model_url: str = "http://inference-runtime") -> None:
+    def __init__(
+        self, tmp_path: Path, *, model_url: str = "http://inference-runtime", named_models: NamedModels | None = None
+    ) -> None:
         self.batches: list[RecordedJob] = []
         component = SavingComponent(self.batches, DefaultStart())
         component.checkpoint_root = tmp_path / "checkpoints"
         runtime = StubInferenceRuntime(model_url, shared_by_training_scenarios=True)
         self.dispatcher = dispatcher_for(tmp_path, Recipe(), live=live_objects(component, runtime))
         self.dispatcher.lifecycle.round_loop.stop()
-        self.served = Served(create_app(self.dispatcher, tokens=TOKEN))
+        self.served = Served(create_app(self.dispatcher, tokens=TOKEN, named_models=named_models))
 
     def close(self) -> None:
         self.served.close()
@@ -109,6 +113,7 @@ def run_round(
                 {**manifest.config, **config},
                 actions=manifest.permissions.actions,
                 objectives=manifest.permissions.objectives,
+                report_schema=read_report_schema(directory, manifest),
             )
             run_id = run.run_id
             rounds = scenario_recipe_rounds(current, run_id)
@@ -133,6 +138,7 @@ def run_round(
     environ = {
         **os.environ,
         "REEF_RECIPE_API_URL": round_routes_url(f"http://127.0.0.1:{served.port}", "s"),
+        "REEF_MODELS_URL": named_models_url(f"http://127.0.0.1:{served.port}", "s"),
         "REEF_MODEL_GATEWAY_URL": served_model_url(f"http://127.0.0.1:{served.port}", "s"),
         "REEF_RECIPE_TOKEN": round_token_for(TOKEN, credential),
         "REEF_ROUND_FILE": str(round_file),
@@ -184,6 +190,12 @@ def registered_trajectories(reef: ServedReef, run_id: str, key: str) -> list[dic
         raise LookupError(f"the run registered no set {key!r}")
     items = reef.dispatcher.data.store.query("s", ItemFilter(kind="trajectory", trajectory_set=plan.set_name))
     return [dict(item.content) for item in items]
+
+
+def finish_reason(reef: ServedReef, run_id: str) -> str | None:
+    """The reason with which the round of the run ``run_id`` that is open now finished the run, or None."""
+    with reef.dispatcher.lifecycle.access.locked("s") as current:
+        return scenario_recipe_rounds(current, run_id).current().finish_reason
 
 
 def current_resume(reef: ServedReef, run_id: str):

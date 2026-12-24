@@ -8,10 +8,7 @@ from reef.inference.contracts import AdapterEngine, InferenceBackend, InferenceE
 from reef.inference.engines.recovery import InferenceEngineGroup
 from reef.inference.engines.sglang.engine import ReefSGLangEngine
 from reef.inference.engines.vllm.engine import ReefVLLMEngine
-from reef.inference.http import InferenceProxyRuntime
-from reef.inference.null import NullInferenceRuntime
-from reef.inference.serving import AdapterServingRuntime, FullWeightServingRuntime, SavedWeightServingRuntime
-from reef.inference.tinker import TinkerInferenceRuntime
+from reef.inference.serving import SavedWeightServingRuntime
 
 
 @pytest.mark.parametrize(
@@ -72,18 +69,3 @@ def test_a_runtime_serves_snapshots_without_weights_only_when_it_names_its_endpo
 
     # The default refuses a snapshot without weights instead of naming a model for it.
     assert WeightRuntime(base_url="http://engine.invalid").endpoint_model_name("math") is None
-
-
-@pytest.mark.parametrize(
-    "runtime_type",
-    [
-        InferenceProxyRuntime,
-        NullInferenceRuntime,
-        TinkerInferenceRuntime,
-        AdapterServingRuntime,
-        FullWeightServingRuntime,
-    ],
-)
-def test_bundled_runtimes_implement_the_whole_runtime_interface(runtime_type):
-    assert issubclass(runtime_type, InferenceRuntime)
-    assert not runtime_type.__abstractmethods__

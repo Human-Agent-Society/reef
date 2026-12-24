@@ -204,7 +204,7 @@ def test_the_examples_print_what_the_page_shows(monkeypatch, tmp_path: Path) -> 
     ran = 0
     for name, text in entries().items():
         examples = [block for block in code_blocks(text, "python") if ") -> " not in block]
-        if name in ("from_env", "model_url") or not examples:
+        if name in ("from_env", "model_url", "REEF_MODELS_URL") or not examples:
             continue
         (example,), shown = examples, code_blocks(text, "text")
         printed = io.StringIO()

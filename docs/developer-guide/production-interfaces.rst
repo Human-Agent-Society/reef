@@ -243,12 +243,12 @@ the body of the Responses API, and ``/v1/messages`` and ``/v1/messages/count_tok
      - The receipt of the last model call of each run that the report scores
    * - ``score``
      - Number
-     - When the recipe's report type requires it
+     - When the recipe's report type or report schema requires it
      - A finite number
    * - ``metadata``
      - Object
-     - When the recipe's report type has fields
-     - The other fields of the report type
+     - When the recipe's report type or report schema has fields in it
+     - The other fields of the report
    * - ``agent_record_id``
      - String
      - No
@@ -310,7 +310,7 @@ deployment file, ``serve.yaml``, sets the address and the tokens
      - The client's host
      - ``pip install reef-client``; it has no dependency
      - The token, as ``ReefClient(url, token=...)``
-     - Reef itself requires version 0.18 or later
+     - Reef itself requires version 0.19 or later
      - Fake: `test_reef_client.py <../../tests/reef_client/test_reef_client.py>`__ calls a stand-in HTTP server
    * - ``reef-client harness connect``
      - A person's machine, with Claude Code, Codex, OpenCode or pi
@@ -518,8 +518,12 @@ route, such as ``/v1/chat/completions``. ``payload`` is the request body, and th
      - Unset
    * - ``inference.upstream-apis``
      - A list of the APIs that the provider answers. With ``openai`` in the list, Reef converts the calls of the other
-       APIs to it.
+       APIs to it. Without ``upstream-api``, Reef itself calls the provider in ``openai`` when the list has it, and else
+       in the first entry.
      - Empty: each call goes to the provider unchanged
+   * - ``inference.models``
+     - Models outside Reef by name, for the ``src`` scripts of recipe rounds. Reef adds the key
+     - Empty
    * - ``inference.serving-config``
      - The settings of a ``RuntimeFactory`` of your own
      - Empty

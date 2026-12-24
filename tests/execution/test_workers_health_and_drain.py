@@ -196,3 +196,19 @@ def test_service_application_healthz_reflects_worker_health(tmp_path) -> None:
             assert data["workers"][0]["healthy"] is False
 
     asyncio.run(run())
+
+
+def test_queue_worker_clears_finished_threads_and_signals_slot_freed(tmp_path) -> None:
+    worker = _make_worker(tmp_path, slots=1)
+    worker.queue.append(NewWork("evaluations", "item-1", "scenario-1", "rollout", {"task": "t1"}))
+    worker.release_item.set()
+    assert worker.run_once() is True
+    wait_deadline = time.monotonic() + 2.0
+    while worker.finished_items != ["item-1"] and time.monotonic() < wait_deadline:
+        time.sleep(0.01)
+    assert worker.slot_freed.wait(timeout=2.0)
+    assert worker.item_threads == []
+
+    worker.slot_freed.clear()
+    worker.begin_stop()
+    assert worker.slot_freed.is_set()

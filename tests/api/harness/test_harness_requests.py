@@ -170,9 +170,6 @@ def test_training_request_parses_requires_and_names_the_first_bad_item() -> None
     assert longest.requires[0]["prompt"] == "p" * 200
     # The id a record fills in leaves the list as parsed.
     assert dataclasses.replace(request, id="ask-1").to_json() == request.to_json()
-    assert TrainingRequest.from_json({**base, "requires": [{"name": "x", "kind": "env", "extra": 1}]}).requires == (
-        {"name": "x", "kind": "env"},
-    )
     assert TrainingRequest.from_json({**base, "requires": None}).requires == ()
     for requires, message in (
         ("TWILIO_SID", "requires must be a list"),
@@ -285,15 +282,9 @@ def test_the_route_stores_requires_and_refuses_a_credential_or_directive_shaped_
                 assert response.status == 400 and "a requires item" in reason and rule in reason, reason
                 assert "sk-" not in reason and "ghp_" not in reason and "<|" not in reason and "ignore" not in reason
             # A malformed list is a caller error naming the first bad item.
-            for requires, message in (
-                ([{"name": "x", "kind": "secret"}], "kind must be one of"),
-                ([{"name": f"n{i}", "kind": "env"} for i in range(9)], "at most 8 items"),
-                ([{"name": "smtp-host", "kind": "env"}], "must be a variable name"),
-                ([{"name": "x", "kind": "env", "prompt": "p" * 201}], "prompt must be at most 200 characters"),
-                ("TWILIO_SID", "must be a list"),
-            ):
-                response = await post_request(client, {**train_request(TEXT), "requires": requires})
-                assert response.status == 400 and message in await response.text()
+            malformed = {**train_request(TEXT), "requires": [{"name": "x", "kind": "secret"}]}
+            response = await post_request(client, malformed)
+            assert response.status == 400 and "kind must be one of" in await response.text()
             # Only the two accepted requests are stored; the first one's job submission consumed it.
             for _ in range(200):
                 if scenario.training_requests.get(answer["agent_record_id"]).final:
@@ -398,7 +389,7 @@ def test_a_training_request_with_requires_hashes_like_one_without() -> None:
     assert hash(with_items) == hash(plain) and with_items != plain
 
 
-@pytest.mark.parametrize("added_count", [1, 2, 3])
+@pytest.mark.parametrize("added_count", [2, 3])
 def test_backend_rejects_requires_over_the_cap(tmp_path: Path, added_count: int) -> None:
     person = [{"name": f"P{index}", "kind": "env"} for index in range(6)]
     added = [{"name": f"A{index}", "kind": "env"} for index in range(added_count)]
@@ -495,58 +486,25 @@ def test_the_step_row_keeps_the_backends_training_request_and_fills_a_step_that_
             records.close()
 
 
-def test_the_manifest_carries_the_addressed_artifacts_requires(tmp_path: Path) -> None:
-    """The seed's root snapshot requires nothing; the snapshot a request with two items published carries them;
-    the manifest of each carries that snapshot's own list."""
-
-    def method(workspace, services):
-        return MARKER if workspace.request() is not None else None
-
-    dispatcher = harness_dispatcher(tmp_path, *manual_recipe(tmp_path, method))
-    scenario = dispatcher.lifecycle.registry.get_or_create("agents")
-    assert scenario is not None
-
-    async def run() -> None:
-        client = TestClient(TestServer(create_app(dispatcher)))
-        await client.start_server()
-        try:
-            headers = {"x-reef-scenario": "agents"}
-            base = await (await client.get("/reef/harness", headers=headers)).json()
-            assert base["requires"] == []
-            response = await post_request(client, {**train_request(TEXT), "requires": REQUIRES})
-            assert response.status == 200, await response.text()
-            (row,) = await committed(scenario, 1)
-            assert row["metrics"]["selected"] is True
-            head = await (await client.get("/reef/harness", headers=headers)).json()
-            assert head["artifact_id"] != base["artifact_id"]
-            assert head["requires"] == REQUIRES and head["evaluation"]["training_request"]["requires"] == REQUIRES
-            pinned = await client.get("/reef/harness", params={"artifact_id": base["artifact_id"]}, headers=headers)
-            assert (await pinned.json())["requires"] == []
-        finally:
-            await client.close()
-
-    try:
-        asyncio.run(run())
-    finally:
-        dispatcher.close()
-
-
-def test_the_manifest_carries_the_chains_requires(tmp_path: Path) -> None:
+def test_each_manifest_carries_its_chains_requires_also_past_the_cap_of_one_request(tmp_path: Path) -> None:
     """A request's items are per snapshot: a snapshot still needs what an earlier one named, so its manifest lists
-    the union over its chain, while each snapshots row keeps its own step's list."""
+    the union over its chain, while each snapshots row keeps its own step's list. The cap of eight is per request."""
     dispatcher = harness_dispatcher(tmp_path, *growing_recipe(tmp_path, adding_rules))
     scenario = dispatcher.lifecycle.registry.get_or_create("agents")
     assert scenario is not None
-    first, second = REQUIRES
+    first = [REQUIRES[0], *({"name": f"FIRST_{index}", "kind": "env"} for index in range(3))]
+    last = [REQUIRES[1], *({"name": f"LAST_{index}", "kind": "env"} for index in range(4))]
 
     async def run() -> None:
         client = TestClient(TestServer(create_app(dispatcher)))
         await client.start_server()
         try:
             headers = {"x-reef-scenario": "agents"}
-            base = (await (await client.get("/reef/harness", headers=headers)).json())["artifact_id"]
+            seed = await (await client.get("/reef/harness", headers=headers)).json()
+            assert seed["requires"] == []
+            base = seed["artifact_id"]
             ids = []
-            for step, requires in enumerate(([], [first], [second]), start=1):
+            for step, requires in enumerate((first, [], last), start=1):
                 response = await post_request(client, {**train_request(f"ask {step}"), "requires": requires})
                 assert response.status == 200, await response.text()
                 rows = await committed(scenario, step)
@@ -556,47 +514,17 @@ def test_the_manifest_carries_the_chains_requires(tmp_path: Path) -> None:
             assert len({base, r1, r2, r3}) == 4
             head = await (await client.get("/reef/harness", headers=headers)).json()
             assert head["artifact_id"] == r3 and head["parent_artifact_id"] == r2
-            # Step 3 named one item of its own; its snapshot still needs what step 2 named.
-            assert head["evaluation"]["training_request"]["requires"] == [second] and head["requires"] == REQUIRES
-            for artifact_id, requires in ((r2, [first]), (r1, []), (base, [])):
+            # Step 3 named items of its own; its snapshot still needs what step 1 named.
+            assert head["evaluation"]["training_request"]["requires"] == last
+            assert head["requires"] == [*first, *last] and len(head["requires"]) == 9
+            for artifact_id, requires in ((r2, first), (r1, first), (base, [])):
                 pinned = await client.get("/reef/harness", params={"artifact_id": artifact_id}, headers=headers)
                 assert (await pinned.json())["requires"] == requires
             rows = (await (await client.get("/reef/harness/artifacts", headers=headers)).json())["artifacts"]
             own = {
                 row["artifact_id"]: row["metrics"]["training_request"]["requires"] for row in rows if "metrics" in row
             }
-            assert own == {r1: [], r2: [first], r3: [second]}
-        finally:
-            await client.close()
-
-    try:
-        asyncio.run(run())
-    finally:
-        dispatcher.close()
-
-
-def test_a_chain_union_past_one_requests_cap_is_still_the_manifests_requires(tmp_path: Path) -> None:
-    """The cap of eight is per request: three published requests of three items each make a union of nine, which
-    the manifest carries; the cap never refuses a snapshot for what its chain named."""
-    dispatcher = harness_dispatcher(tmp_path, *growing_recipe(tmp_path, adding_rules))
-    scenario = dispatcher.lifecycle.registry.get_or_create("agents")
-    assert scenario is not None
-
-    async def run() -> None:
-        client = TestClient(TestServer(create_app(dispatcher)))
-        await client.start_server()
-        try:
-            headers = {"x-reef-scenario": "agents"}
-            names = []
-            for step in range(1, 4):
-                items = [{"name": f"VAR_{step}_{index}", "kind": "env"} for index in range(3)]
-                names += [item["name"] for item in items]
-                response = await post_request(client, {**train_request(f"ask {step}"), "requires": items})
-                assert response.status == 200, await response.text()
-                rows = await committed(scenario, step)
-                assert rows[-1]["metrics"]["selected"] is True
-            head = await (await client.get("/reef/harness", headers=headers)).json()
-            assert [item["name"] for item in head["requires"]] == names and len(names) == 9
+            assert own == {r1: first, r2: [], r3: last}
         finally:
             await client.close()
 

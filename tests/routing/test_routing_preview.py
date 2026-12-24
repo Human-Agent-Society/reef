@@ -17,7 +17,7 @@ from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator
 
 import pytest
-from aiohttp import TCPConnector, web
+from aiohttp import web
 from aiohttp.test_utils import TestServer
 
 import reef.routing.preview as routing_preview
@@ -29,7 +29,6 @@ from reef.routing.preview import (
     RETURNED_HASH_HEADER,
     PreviewSettings,
     RoutingPreviewClient,
-    preview_body,
 )
 from reef.routing.selection import READINESS_TEXT
 
@@ -266,7 +265,6 @@ def test_the_request_holds_only_the_entrypoint_messages_and_selection_credential
             {"role": "user", "content": "reef_teacher_required", "reasoning_content": "r"},
         ],
     }
-    assert data == preview_body(CHAT, original)
     assert headers["Authorization"] == "Bearer " + TOKEN
     assert headers[EXPECTED_HASH_HEADER] == ACTIVE
     assert headers["Content-Type"] == "application/json"
@@ -274,15 +272,6 @@ def test_the_request_holds_only_the_entrypoint_messages_and_selection_credential
     everything = json.dumps(headers) + data.decode()
     assert PROVIDER_SECRET not in everything and CALLER_TOKEN not in everything
     assert "caller-identity" not in everything and "x-reef" not in everything.lower()
-
-
-def test_the_projection_copies_messages_instead_of_sharing_them() -> None:
-    payload = request_payload()
-    projected = routing_preview.preview_messages(payload)
-    assert projected == payload["messages"]
-    assert projected[0] is not payload["messages"][0]
-    projected[0]["content"] = "changed"
-    assert payload["messages"][0]["content"] == "hello"
 
 
 def test_connections_are_reused_across_selections() -> None:
@@ -295,18 +284,6 @@ def test_connections_are_reused_across_selections() -> None:
     results, peers = asyncio.run(run())
     assert [result.rule_name for result in results] == ["default"] * 3
     assert len(peers) == 3 and len(set(peers)) == 1
-
-
-def test_the_client_opens_an_unlimited_tcp_connector() -> None:
-    async def run() -> None:
-        async with started("http://127.0.0.1:9") as client:
-            assert client.session is not None
-            connector = client.session.connector
-            assert isinstance(connector, TCPConnector)
-            assert connector.limit == 0
-        assert connector.closed
-
-    asyncio.run(run())
 
 
 def test_more_than_100_concurrent_selections_reach_the_router_together() -> None:
@@ -602,13 +579,13 @@ def test_a_malformed_or_cut_off_reply_is_a_protocol_failure_not_unavailability(r
 
 def test_an_unreachable_router_is_unavailable() -> None:
     async def run() -> RoutingRequestError:
-        async with fake_router(error_reply(500, "INTERNAL")) as served:
-            url = served[1]
-        # The fake router has stopped; its port no longer accepts connections.
-        async with started(url) as client:
-            with pytest.raises(RoutingRequestError) as caught:
-                await client.select(ROUTING, CHAT, request_payload())
-            return caught.value
+        # A bound port that does not listen refuses connections, and no other process can take it.
+        with socket.socket() as reserved:
+            reserved.bind(("127.0.0.1", 0))
+            async with started(f"http://127.0.0.1:{reserved.getsockname()[1]}") as client:
+                with pytest.raises(RoutingRequestError) as caught:
+                    await client.select(ROUTING, CHAT, request_payload())
+                return caught.value
 
     error = asyncio.run(run())
     assert (error.status, error.code) == (503, "routing_unavailable")
@@ -851,9 +828,11 @@ def test_the_client_must_be_started_once_and_closes_cleanly() -> None:
         await client.start()
         with pytest.raises(RuntimeError, match="already started"):
             await client.start()
+        session = client.session
+        assert session is not None
         await client.close()
         await client.close()
-        assert client.session is None
+        assert client.session is None and session.closed
 
     asyncio.run(run())
 

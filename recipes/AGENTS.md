@@ -251,9 +251,16 @@ and GPU isolation. Docker Compose and third-party task files retain their own sc
 ## `config.json`
 
 The config of a recipe directory's run, for `reef recipe run --config @config.json`. It is a JSON object with the keys
-of `config` in `recipe.yml` that the example changes, such as `job_samples` and `job_parameters`. No `${ENV_VAR}`
-reference expands in it. A variant pairs `serve-<name>.yaml` with `config-<name>.json`, such as TTT-Discover's
-`serve-tinker.yaml` and `config-tinker.json`.
+of `config` in `recipe.yml` that the example changes, such as `job_samples` and `job_parameters`. Reef refuses a run
+with another key. No `${ENV_VAR}` reference expands in it. A variant pairs `serve-<name>.yaml` with
+`config-<name>.json`, such as TTT-Discover's `serve-tinker.yaml` and `config-tinker.json`.
+
+Declare each key that a script reads in `config` of `recipe.yml`, with an empty value when it has no default.
+A recipe that calls one model uses the keys `model` and `model_timeout_s`. A recipe that calls several models has one
+such key for each, such as `judge_model` and `extract_model`. The value is `active`, the model that the scenario serves,
+or a name of `inference.models` in the deployment file. A recipe has no key for the address, the key or the API of a
+model: Reef holds them. The script sends each call with the round token. For `active`,
+it calls `reef.model_url + "/v1/chat/completions"`. For a name, it calls `$REEF_MODELS_URL/<name>/v1/chat/completions`.
 
 ## `recipe.yaml`
 
