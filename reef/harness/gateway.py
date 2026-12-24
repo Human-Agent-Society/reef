@@ -184,7 +184,7 @@ class AgentGateway:
                 gateway.get(self, path[len(prefix) :], query)
 
             def log_message(self, format: str, *args: Any) -> None:
-                logger.debug("agent gateway: " + format, *args)
+                logger.debug("agent gateway: %s", format % args)
 
         return Handler
 

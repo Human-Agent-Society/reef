@@ -28,14 +28,8 @@ from reef.core.errors import RuntimeConfigError
 from reef.core.http.remote import DEFAULT_ENGINE_GROUP, ENGINE_GROUPS_PATH, engine_group_url
 from reef.core.weight_layout import ADAPTER_DIR, ArtifactFormat, WeightFiles
 from reef.inference import deployment as deployment_module
-from reef.inference.contracts import (
-    FixedEngineClients,
-    InferenceArtifact,
-    InferenceBackend,
-    RuntimeContractError,
-    full_weight_name,
-)
 from reef.inference.deployment import InferenceConnection, InferenceService
+from reef.inference.engine_contracts import FixedEngineClients, InferenceBackend
 from reef.inference.engine_groups import AdapterGroupsRuntime, EngineGroupsRuntime, engine_group_name
 from reef.inference.engines.sglang.chat import SGLangInferenceHandler
 from reef.inference.engines.vllm.chat import VLLMInferenceHandler
@@ -52,6 +46,7 @@ from reef.inference.remote.server_control import control_call
 from reef.inference.remote.service import RemoteControl, RemoteInferenceBackend, RemoteInferenceService
 from reef.inference.residency import AdapterCapacityExhaustedError, adapter_name
 from reef.inference.serving import AdapterServingRuntime, FullWeightServingRuntime
+from reef.inference.types import InferenceArtifact, RuntimeContractError, full_weight_name
 from reef.protocol.base import ReefError
 
 CONTROL_TOKEN = "control-secret"
@@ -1318,7 +1313,7 @@ def test_component_sets_no_limit_on_its_connections_to_the_engines(component, se
         assert session is not None and session.connector is not None and session.connector.limit == 0
 
 
-def test_a_shared_filesystem_loads_full_weights_in_place_and_uploads_adapters(component, server, tmp_path):
+def test_a_shared_filesystem_loads_full_weights_and_adapters_in_place(component, server, tmp_path):
     url, events, work_dir, _ = component
     server.weights.shared_filesystem = True
     service = RemoteInferenceService(
@@ -1337,15 +1332,25 @@ def test_a_shared_filesystem_loads_full_weights_in_place_and_uploads_adapters(co
     _, layout, _, version, contents, served = events[-1]
     assert (layout, version, contents, served) == ("full", "inc:2", {"config.json": "{}"}, weights)
     assert weights.is_dir() and list(work_dir.iterdir()) == []
-    # An adapter is small, and the component keeps its files while it is loaded: it is still uploaded.
+    # Adapters also load in place without a tar upload, and the component never deletes shared directories.
     adapter = tmp_path / "adapter"
     adapter.mkdir()
     (adapter / "adapter_config.json").write_text('{"r": 16}')
     backend.load_weight_files(WeightFiles(adapter, "adapter"), adapter_name="math@inc:3", runtime_load_id="inc:3")
-    assert events[-1][-1].parent == work_dir
+    assert events[-1][-1] == adapter and list(work_dir.iterdir()) == []
+    replacement = tmp_path / "adapter-v2"
+    replacement.mkdir()
+    (replacement / "adapter_config.json").write_text('{"r": 32}')
+    backend.load_weight_files(WeightFiles(replacement, "adapter"), adapter_name="math@inc:3", runtime_load_id="inc:4")
+    assert adapter.is_dir() and (adapter / "adapter_config.json").read_text() == '{"r": 16}'
+    backend.unload_adapter("math@inc:3")
+    assert replacement.is_dir() and (replacement / "adapter_config.json").read_text() == '{"r": 32}'
+    backend.load_weight_files(WeightFiles(adapter, "adapter"), adapter_name="math@inc:5", runtime_load_id="inc:5")
+    service.close()
+    assert adapter.is_dir() and list(work_dir.iterdir()) == []
 
 
-def test_a_component_reads_a_path_only_with_a_shared_filesystem_and_for_full_weights(component, server, tmp_path):
+def test_a_component_reads_a_path_only_with_a_shared_filesystem_and_absolute_dir(component, server, tmp_path):
     url, events, _, _ = component
     started_service(url)
     control = RemoteControl(group_url(url), CONTROL_TOKEN)
@@ -1357,10 +1362,11 @@ def test_a_component_reads_a_path_only_with_a_shared_filesystem_and_for_full_wei
     refused = [
         {"layout": "full", "path": "hf"},
         {"layout": "full", "path": str(tmp_path / "missing")},
-        {"layout": "adapter", "adapter_name": "math@inc:2", "path": str(weights)},
+        {"layout": "adapter", "adapter_name": "math@inc:2", "path": "adapter"},
+        {"layout": "adapter", "adapter_name": "math@inc:2", "path": str(tmp_path / "missing")},
     ]
     for query in refused:
-        with pytest.raises(RuntimeError, match=r"400.*absolute directory of full weights"):
+        with pytest.raises(RuntimeError, match=r"400.*absolute weight directory"):
             control.call("PUT", "weights", query=query)
     assert not [event for event in events if isinstance(event, tuple) and event[0] == "load"]
 
@@ -1646,8 +1652,8 @@ def test_full_weight_runtime_loads_a_published_checkpoint_through_the_component(
     version = runtime.activate_checkpoint(artifact, scenario="math")
     assert server.control.groups[full(1)].pins.enabled
     assert started_engines(events[0]) == ("sglang", "Qwen/Qwen3-8B", 1, None, "placement-2")
-    # Without prefix sharing the engines pause in place, which keeps no prefix cache.
-    assert events[0][1]["pause_mode"] == "in_place"
+    # By default prefix sharing is enabled so the engines pause with retract and clear the cache before each load.
+    assert events[0][1]["pause_mode"] == "retract"
     _, layout, name, loaded, contents, _ = events[-2]
     assert (layout, name, loaded, contents) == ("full", None, version, {"config.json": "{}"})
     # The route names this load, and the component admits requests under that name only.
@@ -2190,7 +2196,9 @@ def test_cancelled_non_pinned_adapter_load_records_adapter_and_keeps_files(compo
         release.set()
         with pytest.raises(asyncio.CancelledError):
             await task
-        assert group.adapters["ad1"].is_dir()
+        assert "ad1" in group.adapters
+        assert group.adapters["ad1"].uploaded is True
+        assert group.adapters["ad1"].path.is_dir()
 
     asyncio.run(run())
 
@@ -2586,3 +2594,17 @@ def test_pinned_server_streams_sse_incrementally_and_quarantines_invalid_sse(
                 assert default_group(server).pins.uncertain is True
                 with pytest.raises(RuntimeError, match="binding recovery"):
                     service.check_health()
+
+
+def test_a_closed_remote_control_keeps_no_exit_hook_for_its_pool(monkeypatch):
+    from reef.inference.remote import service as service_module
+
+    registered: list[object] = []
+    unregistered: list[object] = []
+    monkeypatch.setattr(service_module.atexit, "register", registered.append)
+    monkeypatch.setattr(service_module.atexit, "unregister", unregistered.append)
+    control = RemoteControl("http://127.0.0.1:9", CONTROL_TOKEN)
+    pool = control.client()
+    control.close()
+    # The process can turn over many temporary controls: a closed one leaves nothing behind until the exit.
+    assert registered == unregistered == [pool.close]

@@ -44,6 +44,7 @@ from reef.execution.sandbox.process import (
 from reef.execution.sandbox.remote import (
     SANDBOX_MARGIN_S,
     TUNNEL_PORT_BASE,
+    PreflightState,
     RemoteExecutor,
     RemoteSession,
     protected_command,
@@ -71,6 +72,7 @@ __all__ = [
     "E2BTrialEnvironment",
     "HandoffRecordError",
     "InternalError",
+    "PreflightState",
     "PreparedImage",
     "ProcessOutcome",
     "ProcessScope",

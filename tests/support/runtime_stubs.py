@@ -17,7 +17,8 @@ from reef.core.serving import ServedArtifact
 from reef.core.snapshot import RootSource
 from reef.core.training_jobs import JobStatus, SavedCheckpoint
 from reef.core.weight_layout import ArtifactFormat
-from reef.inference.contracts import InferenceBackend, InferenceHandler, InferenceRuntime
+from reef.inference.contracts import InferenceHandler, InferenceRuntime
+from reef.inference.engine_contracts import InferenceBackend
 from reef.inference.http import HttpInferenceHandler
 from reef.inference.serving import OpenedEngines, ServingEngines
 from reef.protocol.base import JsonValue, ReefError

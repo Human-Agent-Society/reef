@@ -174,12 +174,12 @@ with open({str(result_path)!r}, "wb") as result_file:
 
 
 _CPU_CONDITION = threading.Condition()
-_AVAILABLE_CPUS: set[int] | None = None
+#: The CPUs that no lease holds, under ``"available"``, set from the affinity of the process at the first lease.
+_CPU_POOL: dict[str, set[int]] = {}
 
 
 @contextlib.contextmanager
 def _lease_cpus(max_cpus: int):
-    global _AVAILABLE_CPUS
     if not hasattr(os, "sched_getaffinity"):
         yield ()
         return
@@ -187,18 +187,16 @@ def _lease_cpus(max_cpus: int):
     allowed = set(os.sched_getaffinity(0))
     requested = min(max_cpus, len(allowed))
     with _CPU_CONDITION:
-        if _AVAILABLE_CPUS is None:
-            _AVAILABLE_CPUS = set(allowed)
-        while len(_AVAILABLE_CPUS) < requested:
+        available = _CPU_POOL.setdefault("available", set(allowed))
+        while len(available) < requested:
             _CPU_CONDITION.wait()
-        leased = tuple(sorted(_AVAILABLE_CPUS)[:requested])
-        _AVAILABLE_CPUS.difference_update(leased)
+        leased = tuple(sorted(available)[:requested])
+        available.difference_update(leased)
     try:
         yield leased
     finally:
         with _CPU_CONDITION:
-            assert _AVAILABLE_CPUS is not None
-            _AVAILABLE_CPUS.update(leased)
+            available.update(leased)
             _CPU_CONDITION.notify_all()
 
 

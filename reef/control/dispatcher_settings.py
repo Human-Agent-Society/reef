@@ -8,7 +8,7 @@ from dataclasses import replace
 from typing import Any
 
 from reef.control import ingest
-from reef.control.recipe.round_store import scenario_recipe_runs
+from reef.control.recipe.rounds.store import scenario_recipe_runs
 from reef.control.serving import ScenarioServing
 from reef.control.workers.data_sync import ItemSync
 from reef.control.workers.store_changes import ScenarioWork

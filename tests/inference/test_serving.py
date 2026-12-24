@@ -19,7 +19,7 @@ from reef.core.http.remote import ENGINE_GROUP_NAME
 from reef.core.serving import ServedArtifact
 from reef.core.snapshot import SnapshotRef
 from reef.core.weight_layout import ADAPTER_DIR
-from reef.inference.contracts import InferenceHandler, RuntimeContractError, full_weight_name
+from reef.inference.contracts import InferenceHandler
 from reef.inference.deployment import InferenceService
 from reef.inference.engine_groups import (
     EngineGroupLauncher,
@@ -34,6 +34,7 @@ from reef.inference.residency import (
     parse_adapter_name,
 )
 from reef.inference.serving import AdapterServingRuntime, FullWeightServingRuntime, OpenedEngines, ServingEngines
+from reef.inference.types import RuntimeContractError, full_weight_name
 from reef.protocol.base import ReefError
 
 

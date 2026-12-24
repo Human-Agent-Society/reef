@@ -28,7 +28,8 @@ from reef.artifact.artifact import Artifact, ArtifactNotFoundError
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.recipe_actions import ActionConflictError, action_key, permitted_run
 from reef.control.operations.recipe_rounds import open_round, require_phase
-from reef.control.recipe.round_store import fingerprint_of, scenario_recipe_runs
+from reef.control.recipe.rounds.models import fingerprint_of
+from reef.control.recipe.rounds.store import scenario_recipe_runs
 from reef.control.scenario.harness_parts import harness_descriptor, unreviewed_changes
 from reef.control.scenario.scenario import Scenario
 from reef.control.scenario.snapshot_files import component_files

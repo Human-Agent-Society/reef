@@ -12,7 +12,7 @@ from reef_client.provider_protocol import SSE_DONE, SSEFrameDecoder, frame_data,
 
 from reef.core.errors import INFERENCE_ABORT_ERROR
 from reef.inference.chat_streaming import is_error_event, payload_failure
-from reef.inference.contracts import InferenceStream
+from reef.inference.types import InferenceStream
 
 UNSET_AGGREGATED_TEXT = object()
 

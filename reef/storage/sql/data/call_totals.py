@@ -19,6 +19,7 @@ from reef.storage.data.call_totals import EvaluationCallTotalStore
 from reef.storage.data.metadata import RolloutCallTotals, sum_evaluation_calls
 from reef.storage.sql.data.database import SQLDataDatabase
 from reef.storage.sql.data.schema import CALL_TOTAL_COLUMNS, CALL_TOTAL_KEY
+from reef.storage.sql.tables import batches, item_row_batches
 
 #: The item sequences that one transaction of ``fill_call_totals`` reads.
 CALL_TOTAL_FILL_SEQUENCES = 20_000
@@ -90,13 +91,15 @@ class CallTotals(EvaluationCallTotalStore):
         if not rows:
             return
         table = self.database.call_totals_table
-        upsert = (postgresql_insert if connection.dialect.name == "postgresql" else sqlite_insert)(table).values(rows)
-        connection.execute(
-            upsert.on_conflict_do_update(
-                index_elements=list(CALL_TOTAL_KEY),
-                set_={name: table.c[name] + upsert.excluded[name] for name, _ in CALL_TOTAL_COLUMNS},
+        dialect_insert = postgresql_insert if connection.dialect.name == "postgresql" else sqlite_insert
+        for chunk in item_row_batches(rows):
+            upsert = dialect_insert(table).values(chunk)
+            connection.execute(
+                upsert.on_conflict_do_update(
+                    index_elements=list(CALL_TOTAL_KEY),
+                    set_={name: table.c[name] + upsert.excluded[name] for name, _ in CALL_TOTAL_COLUMNS},
+                )
             )
-        )
         if sign < 0:
             for row in rows:
                 connection.execute(
@@ -150,13 +153,18 @@ class CallTotals(EvaluationCallTotalStore):
             table.c.owner == owner, table.c.scenario == scenario, table.c.evaluation_id == evaluation_id
         )
         wanted = None if rollouts is None else set(rollouts)
-        if wanted is not None:
-            statement = statement.where(table.c.task_index.in_(sorted({task_index for task_index, _ in wanted})))
         with self.database.transaction(read_only=True) as connection:
             end, through = self.call_fill_state(connection)
             if through < end:
                 return None
-            rows = connection.execute(statement).mappings().all()
+            if wanted is None:
+                rows = connection.execute(statement).mappings().all()
+            else:
+                rows = []
+                for task_indices in batches(sorted({task_index for task_index, _ in wanted})):
+                    rows.extend(
+                        connection.execute(statement.where(table.c.task_index.in_(task_indices))).mappings().all()
+                    )
         found: dict[tuple[int, int], RolloutCallTotals] = {}
         for row in rows:
             rollout = (int(row["task_index"]), int(row["repeat"]))
