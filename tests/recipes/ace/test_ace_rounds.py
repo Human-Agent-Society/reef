@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from tests.support.harness_jobs import PI_SEED, IdleMethod, harness_recipe
+from tests.support.harness_jobs import PI_SEED, IdleMethod, harness_jobs
 from tests.support.harness_service import harness_dispatcher
 from tests.support.recipe_sources import tar_gz
 from tests.support.records import inference, report
@@ -35,7 +35,6 @@ from tests.support.serving import wait_for_serving
 
 from reef.artifact.sources import DirectorySource
 from reef.control.api.app import create_app
-from reef.control.recipe.base import Recipe
 from reef.control.recipe.rounds.loop import RoundLoop
 from reef.control.recipe.rounds.models import MAX_STATE_VALUE_BYTES, RecipeRun, RoundRecord
 from reef.control.recipe.rounds.store import scenario_recipe_rounds, scenario_recipe_runs
@@ -46,7 +45,6 @@ from reef.core.http.auth import RoundCredential, round_token_for
 from reef.core.recipe_rounds.manifest import read_recipe_manifest
 from reef.core.work.evaluation import RECIPE_ROUND_KIND_CONTRACT
 from reef.core.work.recipe_rounds import RECIPE_ROUND_KIND, RECIPE_ROUNDS_QUEUE, RoundTrialResult
-from reef.evaluation.activation import activation_reference
 from reef.harness.tree.tree import HarnessTree
 from reef.inference.http import InferenceProxyRuntime
 from reef.protocol.records import AgentRecord
@@ -167,16 +165,16 @@ class AceRounds:
     ) -> None:
         tmp_path.mkdir()
         self.tmp_path, self.endpoint = tmp_path, endpoint
-        rule = None
-        if review_kinds is not None:
-            rule = activation_reference({"module": "always", "config": {"review_kinds": review_kinds}})
-        _, live = harness_recipe(tmp_path, IdleMethod())
+        _, live = harness_jobs(tmp_path, IdleMethod())
         # The scenario serves the model of the endpoint.
         runtime = InferenceProxyRuntime(model_path="qwen", base_url=f"http://127.0.0.1:{endpoint.server_port}")
         live = replace(live, runtime=runtime)
-        self.dispatcher = harness_dispatcher(tmp_path, Recipe(activation=rule), live)
+        self.dispatcher = harness_dispatcher(tmp_path, live)
         self.dispatcher.lifecycle.round_loop.stop()
         self.current = self.dispatcher.lifecycle.registry.get_or_create("s")
+        if review_kinds is not None:
+            rule = {"module": "always", "config": {"review_kinds": review_kinds}}
+            self.dispatcher.settings.set_evaluation_and_activation("s", artifact_evaluation=None, activation=rule)
         self.served = Served(create_app(self.dispatcher, tokens=TOKEN))
         #: The recipe directory whose script the rounds run.
         self.recipe = RECIPE
@@ -678,7 +676,7 @@ def test_a_harness_without_rules_gets_the_base_rules_also_after_a_lost_attempt(
 
 @pytest.mark.integration
 def test_the_base_rules_come_again_after_a_version_that_was_not_put_in_service(
-    rounds: Callable[..., AceRounds]
+    rounds: Callable[..., AceRounds],
 ) -> None:
     ace = rounds(base_rules=BASE_RULES)
     # A person activates another harness without rules while the first round runs, so the version of the round is kept.
