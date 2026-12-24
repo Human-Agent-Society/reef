@@ -20,7 +20,6 @@ from reef.core.http.remote import ENGINE_GROUP_NAME
 from reef.inference.deployment import InferenceResources, InferenceService, inference_service_for
 from reef.inference.engine_contracts import InferenceBackend
 from reef.inference.remote.pins import RequestPins
-from reef.inference.types import RuntimeLoadId
 
 logger = logging.getLogger(__name__)
 
@@ -51,9 +50,9 @@ class EngineGroup:
     component's GPUs that the group holds: from the check of a start until that start fails, it is the start's
     GPU count; otherwise it is the GPU count of the running stack, or 0 when no engines run. Only the event loop
     writes it, so the check of a start and its reservation happen with no other check between them.
-    ``load_requests`` maps each runtime load ID that a running load request names to the token of the newest such
-    request. Only the holder of that token may load, so a repeated load retires the earlier request. A full-weight
-    load that starts also retires the older loads (``retire_older_loads``).
+    ``load_requests`` holds a token for each full-weight load request that may still load. A load that starts
+    removes the tokens of all other requests: control runs one load at a time, so it gave those up or must send
+    them again.
 
     Purpose: ``RemoteInferenceServer`` makes one the first time a control route names the group, and keeps it
     until the component stops. Its control routes call ``start_stack`` and ``stop_stack`` in a worker thread.
@@ -71,26 +70,7 @@ class EngineGroup:
         self.inference_url: str | None = None
         self.adapters: dict[str, LoadedAdapter] = {}
         self.reserved_gpus = 0
-        self.load_requests: dict[str, object] = {}
-
-    def retire_older_loads(self, runtime_load_id: str) -> None:
-        """Remove each load request whose ID has the incarnation of ``runtime_load_id`` and a smaller sequence.
-
-        Control numbers its loads in order, so such a request belongs to an activation that control gave up. A
-        request with a larger sequence stays: its files can still travel while a recovery loads the served weights
-        again. An ID without the form ``<incarnation>:<sequence>`` has no order and retires nothing.
-        """
-        try:
-            started = RuntimeLoadId.parse(runtime_load_id)
-        except ValueError:
-            return
-        for requested_id in list(self.load_requests):
-            try:
-                requested = RuntimeLoadId.parse(requested_id)
-            except ValueError:
-                continue
-            if requested.incarnation == started.incarnation and requested.sequence < started.sequence:
-                self.load_requests.pop(requested_id)
+        self.load_requests: set[object] = set()
 
     def running_backend(self) -> InferenceBackend:
         if self.backend is None:

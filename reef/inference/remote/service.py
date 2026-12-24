@@ -170,6 +170,13 @@ class ComponentUnreachableError(InternalError, RuntimeError):
     """
 
 
+class LoadRetiredError(InternalError, RuntimeError):
+    """The component refused a full-weight load because another load started after its request arrived (HTTP 410).
+
+    The refused request changed no engine, so the caller may send the files again.
+    """
+
+
 class RemoteControl:
     """Blocking calls to the control routes of one engine group, or of the component itself.
 
@@ -271,6 +278,8 @@ class RemoteControl:
             message = f"remote inference {method} {route} returned {response.status_code}: {detail}"
             if response.status_code in PROXY_FAILURE_STATUSES:
                 raise ComponentUnreachableError(message)
+            if response.status_code == 410:
+                raise LoadRetiredError(message)
             raise RuntimeError(message)
         return json.loads(response.content or b"null")
 
@@ -325,18 +334,21 @@ class StagedUpload(StagedWeightLoad):
         if self.decided.is_set():
             raise ReefError("a staged load ends once")
         # ``run`` stores the failure before it sets ``sent``, which ``start`` waited for.
-        failed_before_load = self.error is not None
+        changed_no_engine = self.error is not None
         self.loading = True
         self.decided.set()
         self.thread.join()
         if self.error is None:
             return
-        if not failed_before_load and not isinstance(self.error, ComponentUnreachableError):
+        if isinstance(self.error, LoadRetiredError):
+            changed_no_engine = True
+        if not changed_no_engine and not isinstance(self.error, ComponentUnreachableError):
             raise self.error
-        # The upload was lost, such as with a component that restarted or a proxy that closed the idle connection.
+        # The upload was lost, such as with a component that restarted or a proxy that closed the idle connection,
+        # or a recovery loaded the served weights while the files travelled.
         # A load can repeat, so send the files again while the engines are paused.
         logger.warning("the staged weight upload failed; uploading the files again: %s", self.error)
-        if not failed_before_load:
+        if not changed_no_engine:
             # The component may have started the load, which leaves its engines uncertain. It loads nothing into such
             # engines, so replace them first. This raises while that load still runs.
             self.backend.recover()

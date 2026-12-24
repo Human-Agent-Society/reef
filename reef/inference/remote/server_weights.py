@@ -233,15 +233,14 @@ class RemoteInferenceWeights:
             layout, adapter_name, runtime_load_id, path = remote.weight_fields(request.query)
         except ValueError as exc:
             raise web.HTTPBadRequest(text=str(exc)) from exc
-        # A repeated load retires the earlier request with its ID, which can still run after control stopped waiting.
+        # A full-weight request can outlive control's wait for it, so a later load must be able to retire it.
         request_token = object()
-        if runtime_load_id is not None:
-            group.load_requests[runtime_load_id] = request_token
+        if layout == "full":
+            group.load_requests.add(request_token)
         try:
             return await self.receive_load(request, group, layout, adapter_name, runtime_load_id, path, request_token)
         finally:
-            if runtime_load_id is not None and group.load_requests.get(runtime_load_id) is request_token:
-                group.load_requests.pop(runtime_load_id)
+            group.load_requests.discard(request_token)
 
     async def receive_load(
         self,
@@ -253,7 +252,10 @@ class RemoteInferenceWeights:
         path: str | None,
         request_token: object,
     ) -> web.StreamResponse:
-        """Receive the weight files of one load request, and load them unless a repeated or a newer load retired it."""
+        """Receive the weight files of one load request, and load them.
+
+        A full-weight request is refused with HTTP 410 when another full-weight load started after it arrived.
+        """
         # Only an uploaded directory is this component's own, to remove after the load.
         uploaded = path is None
         if path is not None:
@@ -343,11 +345,8 @@ class RemoteInferenceWeights:
             async with self.control.lock(request, group):
                 backend = group.running_backend()
                 pins = group.pins
-                if runtime_load_id is not None:
-                    if group.load_requests.get(runtime_load_id) is not request_token:
-                        raise web.HTTPConflict(text="a repeated or a newer load replaced this request")
-                    if layout == "full":
-                        group.retire_older_loads(runtime_load_id)
+                if layout == "full" and request_token not in group.load_requests:
+                    raise web.HTTPGone(text="another load started after this request arrived; send the files again")
                 if pins.enabled:
                     if pins.uncertain or pins.accepting or pins.active:
                         raise web.HTTPConflict(
@@ -359,6 +358,8 @@ class RemoteInferenceWeights:
                         pins.full_load_id = None
                     elif adapter_name in pins.adapters:
                         raise web.HTTPConflict(text="an adapter name is immutable; load a fresh name")
+                if layout == "full":
+                    group.load_requests.intersection_update({request_token})
 
                 def run_load() -> None:
                     nonlocal backend_loaded
