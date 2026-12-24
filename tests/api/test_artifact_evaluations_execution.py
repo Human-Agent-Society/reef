@@ -13,8 +13,8 @@ from types import SimpleNamespace
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from tests.support.artifact_evaluations import AUTH, TOKEN, ArtifactRuntime, created, finished, taken
+from tests.support.harbor_tasks import task_for
 from tests.support.runtime_stubs import served_weights_live
-from tests.support.task_service_stubs import task_for
 from tests.support.trajectory_uploads import dispatcher_for
 
 from reef.control.api.app import assemble_evaluations, create_app

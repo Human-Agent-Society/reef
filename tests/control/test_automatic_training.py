@@ -16,18 +16,14 @@ from typing import Any, Literal
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from tests.support.artifact_versions import ImportingComponent, finished_jobs, inference, report
-from tests.support.component_trainers import _records, stop_workers
+from tests.support.component_recipes import _records
+from tests.support.component_trainers import stop_workers
 from tests.support.coordination import memory_coordination
 from tests.support.fixed_recipe import FixedRecipe
 from tests.support.policy_recipe import TestPolicyRecipe
 from tests.support.polling import became_true
-from tests.support.runtime_stubs import (
-    StubFacts,
-    StubInferenceRuntime,
-    StubTrainingComponent,
-    job_sized_stages,
-    live_objects,
-)
+from tests.support.recipe_stages import job_sized_stages
+from tests.support.runtime_stubs import StubFacts, StubInferenceRuntime, StubTrainingComponent, live_objects
 from tests.support.samples import made_task
 from tests.support.samples_service import make_samples, without_samples_worker
 from tests.support.serving import wait_for_serving

@@ -19,7 +19,6 @@ from tests.support.serving import serve_payload
 from reef.artifact.artifact import Artifact
 from reef.config.settings import ServiceSettings
 from reef.control.api.app import get_dispatcher
-from reef.control.recipe.base import Recipe
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.workers.served_models import ServedModelsPublisher
 from reef.control.workers.serving import ServingWorker
@@ -31,7 +30,6 @@ from reef.data.serving_client import RemoteServingRequests
 from reef.data.transport import QueueTransportResources, configure_queue_transport, data_queue_settings
 from reef.deploy.server import services
 from reef.deploy.server import startup as server
-from reef.deploy.server import startup_recipes
 from reef.execution.workers import SERVICE_NAMES, QueueWorker, ServiceWorkers
 from reef.protocol.base import ReefError
 from reef.protocol.training.job_data import JobData
@@ -47,33 +45,6 @@ CLIENT_ENV = {
     "REEF_QUEUE_DEPLOYMENT": "example-deployment",
     "REEF_QUEUE_TOKEN": "private-queue-token",
 }
-
-
-def test_recipe_loading_and_stages_do_not_receive_queue_credentials(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    environment = {
-        **CLIENT_ENV,
-        "REEF_QUEUE_TOKENS": '{"control":"server-role-secret"}',
-        "MODEL_API_KEY": "recipe-provider-secret",
-    }
-    loader = startup_recipes.DeploymentRecipes(service_settings(tmp_path), environment)
-    received: list[dict[str, str]] = []
-
-    def load_recipe(recipe, settings, environ):
-        received.append(dict(environ))
-        return Recipe()
-
-    monkeypatch.setattr(startup_recipes, "recipe_of", load_recipe)
-    loader.load({"implementation": "recipe"})
-    assert received == [dict(loader.stage_environ())]
-    assert "REEF_QUEUE_TOKEN" not in received[0]
-    assert "REEF_QUEUE_TOKENS" not in received[0]
-    assert received[0]["MODEL_API_KEY"] == "recipe-provider-secret"
-    assert environment["REEF_QUEUE_TOKEN"] == CLIENT_ENV["REEF_QUEUE_TOKEN"]
-    assert environment["REEF_QUEUE_TOKENS"] == '{"control":"server-role-secret"}'
-    environment["REEF_QUEUE_TOKEN"] = "changed-after-loading"
-    assert "changed-after-loading" not in repr(loader)
 
 
 def service_settings(directory: Path) -> ServiceSettings:

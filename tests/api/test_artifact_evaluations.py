@@ -25,8 +25,8 @@ from tests.support.artifact_evaluations import (
     evaluating_server,
     finished,
 )
+from tests.support.harbor_tasks import task_for
 from tests.support.runtime_stubs import served_weights_live
-from tests.support.task_service_stubs import task_for
 from tests.support.trajectory_uploads import dispatcher_for
 
 from reef.artifact.memory import InMemoryRepositoryBackend

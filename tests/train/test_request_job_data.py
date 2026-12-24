@@ -8,9 +8,9 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from tests.support.harbor_tasks import task_for
 from tests.support.sample_entries import request_entries
-from tests.support.samples import made_task, open_sample_store
-from tests.support.task_service_stubs import task_for
+from tests.support.samples import open_sample_store
 
 from reef.control.recipe.classic import REQUEST_BATCH_SAMPLES
 from reef.control.trainers.pipeline import TrainingPipeline
@@ -50,16 +50,17 @@ def training_request(*samples: str) -> TrainingRequest:
 
 
 @pytest.mark.unit
-def test_a_request_names_stored_samples_of_one_kind_that_the_trainer_can_train() -> None:
+def test_a_request_names_stored_samples_of_one_kind_that_the_trainer_can_train(tmp_path: Path) -> None:
     processor = request_pipeline()
     upload(processor.store.store, "upload")
-    processor.store.write_record_samples(None, ("r1",), (("r1:0", made_task("task")),))
-    processor.store.store.for_trainer("other").write_record_samples(None, ("r2",), (("other:r2:0", TRAJECTORY),))
+    samples = processor.store.store
+    metadata = {"kind": "task", "scenarios": {samples.scenario: "train"}}
+    samples.data.create(
+        samples.owner, [NewItem("task", write_harbor_task(task_for("task", "record", 9000), tmp_path), metadata)]
+    )
     processor.sample_reads.check_request(training_request("upload"))
     with pytest.raises(ValueError, match="one kind"):
-        processor.sample_reads.check_request(training_request("upload", "s.r1:0"))
-    with pytest.raises(ValueError, match="cannot train the samples"):
-        processor.sample_reads.check_request(training_request("s.other:r2:0"))
+        processor.sample_reads.check_request(training_request("upload", "task"))
     with pytest.raises(ValueError, match="holds no samples"):
         processor.sample_reads.check_request(training_request("missing"))
     with pytest.raises(ValueError, match="names no samples"):

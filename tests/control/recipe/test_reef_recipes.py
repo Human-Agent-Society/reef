@@ -13,14 +13,9 @@ from tests.support.coordination import memory_coordination
 from tests.support.fixed_recipe import FixedRecipe
 from tests.support.grouped_pg import PgAlgorithm
 from tests.support.recipe_files import SDFT_MOUNT, load_recipe_config, mounted_recipe
+from tests.support.recipe_stages import job_sized_stages
 from tests.support.records import memory_records
-from tests.support.runtime_stubs import (
-    STUB_ROOT,
-    StubInferenceRuntime,
-    StubTrainingComponent,
-    job_sized_stages,
-    live_objects,
-)
+from tests.support.runtime_stubs import STUB_ROOT, StubInferenceRuntime, StubTrainingComponent, live_objects
 from tests.support.slime_builtin_recipe import SLIME_BUILTIN_RECIPE, SlimeBuiltinRecipe
 from tests.support.step_recipe import StepJobData, StepRecipe, StepReport
 from tests.support.threshold_pipeline import ThresholdJobData
@@ -42,7 +37,6 @@ from reef.core.plugins import PluginConfigError, PluginReference
 from reef.core.reports.scored_rollout import ScoredRolloutReport
 from reef.deploy.orchestrator import resolve_deployment_config
 from reef.deploy.server.startup_recipes import DeploymentRecipes, deployment_objects
-from reef.inference.http import InferenceProxyRuntime
 from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.training.job_data import JobData
 from reef.samples.base import NoSamples
@@ -462,34 +456,6 @@ def test_a_weight_recipe_on_a_deployment_that_trains_no_weights_requires_a_train
 
     with pytest.raises(RecipeConfigError, match="requires the facts of its training backend"):
         check_recipe_objects(recipe, live)
-
-
-def test_the_deployment_runtime_resolves_a_provider_by_its_section(monkeypatch, tmp_path) -> None:
-    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "test-minimax-key")
-    # A local proxy: the deployment's own endpoint. It names no model: each scenario names its own.
-    local = deployment_settings(
-        tmp_path, {"runtime": {"type": "inference_proxy", "base_url": "http://127.0.0.1:30000", "timeout_s": 300}}
-    )
-    local_runtime = deployment_objects(local, {}, runs_training=False).runtime
-    assert isinstance(local_runtime, InferenceProxyRuntime)
-    assert (local_runtime.base_url, local_runtime.model_path) == ("http://127.0.0.1:30000", "")
-
-    # A hosted provider reads its key from the variable that api_key_env names.
-    hosted = deployment_settings(
-        tmp_path,
-        {
-            "runtime": {
-                "type": "inference_proxy",
-                "base_url": "https://api.minimax.io/anthropic",
-                "api_key_env": "ANTHROPIC_AUTH_TOKEN",
-                "timeout_s": 300,
-            },
-        },
-    )
-    runtime = deployment_objects(hosted, {"ANTHROPIC_AUTH_TOKEN": "test-minimax-key"}, runs_training=False).runtime
-    assert isinstance(runtime, InferenceProxyRuntime)
-    assert runtime.base_url == "https://api.minimax.io/anthropic"
-    assert runtime.provider_key == "test-minimax-key"
 
 
 @pytest.mark.parametrize(

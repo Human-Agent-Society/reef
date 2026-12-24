@@ -24,13 +24,14 @@ from typing import Any, Self
 import pytest
 from tests.support.component_trainers import advance_job
 from tests.support.coordination import memory_coordination
+from tests.support.recipe_stages import job_sized_stages
 from tests.support.record_stage import counting_jobs, inference, report
 from tests.support.record_stages import Judge, JudgedTurns
 from tests.support.records import memory_records
-from tests.support.runtime_stubs import STUB_ROOT, job_sized_stages
+from tests.support.request_training import give_requests
+from tests.support.runtime_stubs import STUB_ROOT
 from tests.support.samples_service import make_samples
 from tests.support.threshold_pipeline import ThresholdJobData, ThresholdSamples
-from tests.support.trainers import give_requests
 from tests.support.trajectories import policy_trajectory
 
 from reef.control.recipe.stages import PipelineSpec

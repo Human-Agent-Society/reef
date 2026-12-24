@@ -19,22 +19,18 @@ from pathlib import Path
 from typing import Any, Self
 
 import pytest
-from tests.support.component_trainers import (
-    HARNESS,
+from tests.support.component_recipes import (
     MAX_ARTIFACT_LAG,
-    WEIGHTS,
     JudgedAtOnce,
     TextHarnessRecipe,
     WeightsRecipe,
     _dispatcher,
     _scenario,
-    checked_commit,
     component_stages,
-    finish_job,
     harness_recipe,
-    seeded_start,
     two_trainer_recipe,
 )
+from tests.support.component_trainers import HARNESS, WEIGHTS, checked_commit, finish_job, seeded_start
 from tests.support.harness_jobs import TEST_METHOD
 from tests.support.record_stages import JudgedTurns
 from tests.support.records import report, token_inference

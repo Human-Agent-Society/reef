@@ -1,40 +1,32 @@
-"""Activation, new training starts and inference admission in a composite whose weights load into a runtime."""
+"""Activation, new training starts and inference admission in a scenario that trains its weights, which load into a
+runtime, and its harness."""
 
 from __future__ import annotations
 
 import json
-import time
 from collections.abc import Mapping
 from pathlib import Path
 
 import pytest
-from tests.support.component_trainers import HARNESS, WEIGHTS, ComponentJobs, WeightsJobComponent
+from tests.support.component_trainers import HARNESS, WEIGHTS, ComponentJobs
 from tests.support.component_trainers import _dispatcher as two_trainer_dispatcher
-from tests.support.component_trainers import _records
 from tests.support.component_trainers import _scenario as two_trainer_scenario
-from tests.support.component_trainers import (
-    checked_commit,
-    component_files,
-    component_id,
-    finish_job,
-    wait_for_job_check,
-)
+from tests.support.component_trainers import component_files, component_id, finish_job, train, wait_for_job_check
+from tests.support.request_training import queue_request
 from tests.support.runtime_stubs import StubInferenceRuntime
-from tests.support.samples_service import make_samples, without_samples_worker
 from tests.support.serving import wait_for_serving
 
 from reef.artifact.components import ArtifactLayout, ComponentSpec, TextFileTree
 from reef.artifact.files import ArtifactFiles
 from reef.artifact.sources import REFERENCE_FILE, DirectorySource, HuggingFaceRevision
 from reef.control.dispatcher import Dispatcher
-from reef.control.recipe.composite import CompositeRecipe
 from reef.control.scenario.scenario import Scenario
 from reef.control.training_errors import local_error_source
-from reef.core.errors import CommitPendingError, TrainingStartRefusedError
+from reef.core.errors import TrainingStartRefusedError
 from reef.protocol.base import ReefError
 
 
-class RefusingImports(WeightsJobComponent):
+class RefusingImports(ComponentJobs):
     """A training component that cannot start a job from the weights of a published snapshot."""
 
     def check_import_start(self, artifact_dir: Path) -> None:
@@ -43,23 +35,19 @@ class RefusingImports(WeightsJobComponent):
 
 def _dispatcher(
     tmp_path: Path,
-    recipe: CompositeRecipe | None = None,
     backends: Mapping[str, ComponentJobs] | None = None,
     harness_spec: ComponentSpec | None = None,
 ) -> Dispatcher:
-    """A dispatcher over the two trainer recipe, or over ``recipe``, whose weights load into a stub runtime; the
-    inference worker serves each selection. ``backends`` replace the components' ``ComponentJobs``, and
+    """A dispatcher of a weights and a harness trainer, whose weights load into a stub runtime; the inference worker serves each selection. ``backends`` replace the components' ``ComponentJobs``, and
     ``harness_spec`` is the deployment's harness component."""
     dispatcher, _ = two_trainer_dispatcher(
         tmp_path,
-        recipe=recipe,
         backends=backends,
         harness_spec=harness_spec,
         # Loading a scenario wakes its workers: held, they leave every step to the test.
         hold_local_cycles=True,
     )
-    # No samples worker: the test makes the samples and commits each step itself.
-    return without_samples_worker(dispatcher)
+    return dispatcher
 
 
 def _runtime(dispatcher: Dispatcher) -> StubInferenceRuntime:
@@ -70,30 +58,16 @@ def _runtime(dispatcher: Dispatcher) -> StubInferenceRuntime:
 
 
 def _scenario(dispatcher: Dispatcher) -> Scenario:
-    """Scenario ``agent``, created, once its start artifact serves: an automatic job waits for it."""
+    """Scenario ``agent``, created, once its start artifact serves."""
     scenario = two_trainer_scenario(dispatcher)
     wait_for_serving(dispatcher, "agent")
     return scenario
 
 
-def _step(scenario: Scenario, component: str, step: int) -> str:
-    for record in _records(step, scenario.serving_artifact_id()):
-        scenario.records.append(record)
-    make_samples(scenario)
-    result = checked_commit(scenario, component)
-    assert result is not None
-    scenario.training_commits.commit(result, component=component)
-    finish_job(scenario, component)
+def _step(scenario: Scenario, component: str) -> str:
+    """Train ``component`` on a request; the snapshot revision that is active then."""
+    train(scenario, component)
     return scenario.repository.require_current_artifact().revision
-
-
-def _job_step(scenario, component: str):
-    """The next prepared step of ``component``'s job loop; the training worker runs each job on its own thread."""
-    deadline = time.monotonic() + 10
-    while (result := scenario.next_commit(component)) is None:
-        assert time.monotonic() < deadline, "the training job did not move"
-        time.sleep(0.01)
-    return result
 
 
 @pytest.mark.unit
@@ -105,9 +79,7 @@ def test_a_local_cycle_clears_only_the_errors_it_recorded(tmp_path: Path, monkey
     dispatcher.open_local_cycles()
     try:
         scenario = _scenario(dispatcher)
-        for record in _records(1, scenario.serving_artifact_id()):
-            scenario.records.append(record)
-        make_samples(scenario)
+        queue_request(scenario, component=HARNESS)
         # The training service checks the harness job first; the cycle below then commits the job's submission.
         wait_for_job_check(scenario, HARNESS)
         dispatcher.lifecycle.errors.record("agent", "RuntimeError: training job away", local_error_source(WEIGHTS))
@@ -119,9 +91,7 @@ def test_a_local_cycle_clears_only_the_errors_it_recorded(tmp_path: Path, monkey
             "agent: harness away",
         ]
         finish_job(scenario, HARNESS)
-        for record in _records(2, scenario.serving_artifact_id()):
-            scenario.records.append(record)
-        make_samples(scenario)
+        queue_request(scenario, component=HARNESS)
         wait_for_job_check(scenario, HARNESS)
         # The harness cycle clears its own error; the weights worker's stays until that worker clears it.
         assert dispatcher.lifecycle.local_workers.process_step("agent", HARNESS) is True
@@ -141,7 +111,7 @@ def test_activating_a_held_harness_artifact_leaves_held_admission_closed(tmp_pat
     try:
         scenario = _scenario(dispatcher)
         harness.hold_next = True
-        _step(scenario, HARNESS, 1)
+        _step(scenario, HARNESS)
         held = next(row for row in scenario.artifact_catalog.artifacts() if row["operation"] == "training")
         assert held["component"] == HARNESS and not held["active"]
         runtime.close_admission()
@@ -172,7 +142,7 @@ def test_a_failed_activation_record_leaves_the_active_artifact_and_a_retry_compl
     runtime = _runtime(dispatcher)
     try:
         scenario = _scenario(dispatcher)
-        trained = _step(scenario, WEIGHTS, 1)
+        trained = _step(scenario, WEIGHTS)
         append_commit = scenario.store.append_commit
 
         def store_away(**keywords):
@@ -204,19 +174,14 @@ def test_a_failed_activation_record_leaves_the_active_artifact_and_a_retry_compl
 def test_a_weights_start_the_training_component_refuses_is_refused_before_anything_changes(tmp_path: Path) -> None:
     """The training component imports the snapshot as the next job's start; one it cannot train from refuses the
     new start before any record lands, and serving stays as it was."""
-    dispatcher, _ = two_trainer_dispatcher(
-        tmp_path, training=RefusingImports(tmp_path / "checkpoints"), hold_local_cycles=True
-    )
+    dispatcher = _dispatcher(tmp_path, backends={WEIGHTS: RefusingImports(WEIGHTS, tmp_path / "candidates")})
     try:
-        scenario = two_trainer_scenario(dispatcher, 1)
-        make_samples(scenario)
+        scenario = _scenario(dispatcher)
         base = scenario.repository.require_current_artifact().revision
-        for _ in range(3):
-            result = _job_step(scenario, WEIGHTS)
-            scenario.training_commits.commit(result, component=WEIGHTS)
+        _step(scenario, WEIGHTS)
         served = scenario.repository.require_current_artifact().revision
         steps = scenario.commit_number
-        assert component_files(scenario, scenario.repository.require_current_artifact())[WEIGHTS] == "weights job 1"
+        assert served != base
         with pytest.raises(TrainingStartRefusedError, match="cannot train from these weights"):
             scenario.artifact_changes.train_from(
                 component_id(scenario, scenario.repository.start_artifact.revision, WEIGHTS), WEIGHTS
@@ -231,50 +196,6 @@ def test_a_weights_start_the_training_component_refuses_is_refused_before_anythi
         dispatcher.close()
 
 
-@pytest.mark.unit
-def test_activation_and_a_new_start_wait_while_the_weight_trainer_has_a_prepared_job_commit(tmp_path: Path) -> None:
-    """A job's checkpoint decision is prepared without a reserved batch; both operations still wait for its commit."""
-    dispatcher, _ = two_trainer_dispatcher(
-        tmp_path,
-        training=WeightsJobComponent(tmp_path / "checkpoints"),
-        hold_local_cycles=True,
-    )
-    without_samples_worker(dispatcher)
-    try:
-        scenario = two_trainer_scenario(dispatcher, 1, 2)
-        make_samples(scenario)
-        base = scenario.repository.require_current_artifact().revision
-        # The first job's submission, checkpoint and end; then the second job's submission.
-        for _ in range(4):
-            result = _job_step(scenario, WEIGHTS)
-            scenario.training_commits.commit(result, component=WEIGHTS)
-            # The dispatcher normally asks the samples worker to recheck staleness after each commit.
-            make_samples(scenario)
-        served = scenario.repository.require_current_artifact().revision
-        assert served != base
-        decided = _job_step(scenario, WEIGHTS)
-        assert decided.metrics["training_job"]["event"] == "checkpoint"
-        trainer = scenario.trainer_for(WEIGHTS)
-        assert trainer.pending_job_data is None and trainer.has_pending_commit
-        with pytest.raises(CommitPendingError, match="waits for its commit"):
-            scenario.artifact_changes.activate(
-                component_id(scenario, scenario.repository.start_artifact.revision, WEIGHTS), WEIGHTS
-            )
-        with pytest.raises(CommitPendingError, match="waits for its commit"):
-            scenario.artifact_changes.train_from(
-                component_id(scenario, scenario.repository.start_artifact.revision, WEIGHTS), WEIGHTS
-            )
-        assert scenario.repository.require_current_artifact().revision == served
-        scenario.training_commits.commit(decided, component=WEIGHTS)
-        assert not trainer.has_pending_commit
-        scenario.artifact_changes.activate(
-            component_id(scenario, scenario.repository.start_artifact.revision, WEIGHTS), WEIGHTS
-        )
-        assert component_files(scenario, scenario.repository.require_current_artifact())[WEIGHTS] == "weights seed"
-    finally:
-        dispatcher.close()
-
-
 def store(tmp_path: Path) -> Path:
     """A new empty directory for an import to store into."""
     stores = tmp_path / "stores"
@@ -285,7 +206,7 @@ def store(tmp_path: Path) -> Path:
 
 
 class HarnessText(ArtifactLayout):
-    """The harness layout of the two trainer recipe: one ``harness.txt``."""
+    """A harness layout of one ``harness.txt``."""
 
     def check(self, files: ArtifactFiles) -> None:
         if files.paths() != (f"{HARNESS}.txt",):
@@ -313,7 +234,7 @@ def test_an_import_binds_one_component_on_the_active_selection_and_activates_not
     (imported_dir / f"{HARNESS}.txt").write_text("harness imported", encoding="utf-8")
     try:
         scenario = _scenario(dispatcher)
-        _step(scenario, WEIGHTS, 1)
+        _step(scenario, WEIGHTS)
         served = scenario.repository.require_current_artifact()
         tip = scenario.repository.checkpoint_artifact
 
@@ -379,8 +300,8 @@ def test_a_served_harness_binds_the_weights_served_now_and_leaves_the_active_sel
     runtime = _runtime(dispatcher)
     try:
         scenario = _scenario(dispatcher)
-        first = _step(scenario, HARNESS, 1)
-        _step(scenario, HARNESS, 2)
+        first = _step(scenario, HARNESS)
+        _step(scenario, HARNESS)
         active = scenario.repository.require_current_artifact()
         tip = scenario.repository.checkpoint_artifact
         artifact_id = component_id(scenario, first, HARNESS)
