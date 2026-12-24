@@ -92,8 +92,9 @@ class EngineChat(RolloutChat):
     ``training`` block holds the prompt and response token IDs, the response's loss mask and sampled log-probs,
     ``runtime_load_id``, the weights the engines hold for the job, the engines' ``weight_version`` when they give it,
     and with ``topk_logprobs`` the heads ``topk_indices`` and ``topk_log_probs``, one list of ``topk_logprobs`` per
-    response token. Another path gets 404, a request outside text system, user and assistant messages (or with ``n``
-    other than 1) 400, an engine error status its own status, and an unusable engine answer 502.
+    response token. The reply's text has no special tokens; the token IDs keep them. Another path gets 404, a request
+    outside text system, user and assistant messages (or with ``n`` other than 1) 400, an engine error status its own
+    status, and an unusable engine answer 502.
 
     ``template_kwargs`` supplies the job's renderer defaults. A request may override individual template keys.
     The request token limit remains bounded by the job and trial limits and by the rest of the context.
@@ -175,6 +176,9 @@ class EngineChat(RolloutChat):
             return 404, {"error": {"message": f"no route {path}"}}
         trial = dict(sampling_params or {})
         trial_limit = trial.pop("max_new_tokens", None)
+        # Slime asks for a text with special tokens. The agent sends the text back in its next request, where the chat
+        # template adds the end-of-turn token again. So the engines keep their default, a text without special tokens.
+        trial.pop("skip_special_tokens", None)
         try:
             messages, sampling, template_kwargs = chat_request(
                 payload, default_max_tokens=trial_limit if trial_limit is not None else DEFAULT_MAX_TOKENS

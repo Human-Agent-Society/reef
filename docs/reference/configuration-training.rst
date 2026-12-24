@@ -368,6 +368,9 @@ Sampling and chat
   its work so far.
 - A reply that ends at a ``rollout-stop`` string keeps that string, unlike an OpenAI reply. The text then matches the
   tokens that train.
+- The text of a reply has no special tokens, also with ``rollout-skip-special-tokens: false``. The chat template puts
+  the end-of-turn token back in the next prompt, so that token still trains. An earlier reply with another special
+  token, such as ``<|endoftext|>`` at its end, differs from its form in the next prompt. That reply does not train.
 - Set the chat template defaults with ``apply-chat-template-kwargs``. An agent can override single keys.
 
 Scores and excluded rollouts

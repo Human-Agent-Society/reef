@@ -10,6 +10,7 @@ import asyncio
 import dataclasses
 import json
 import math
+import re
 import threading
 import urllib.error
 import urllib.request
@@ -1126,6 +1127,39 @@ def test_the_engine_chat_answers_with_the_capture_of_the_engines_tokens() -> Non
         "slime:job",
         "3",
     )
+
+
+class EndTokenChat(Chat):
+    """An engine and a template with the end-of-turn token 9, whose text is ``<end>``.
+
+    The template puts it after each message. The engine's reply is the tokens of ``ok`` and 9, and its text holds
+    ``<end>`` only without ``skip_special_tokens``, which is true by default, as in SGLang.
+    """
+
+    def render(self, messages, template_kwargs):
+        texts = [message["content"] + "<end>" for message in messages]
+        return [9 if piece == "<end>" else ord(piece) for piece in re.findall("<end>|.", "".join(texts))]
+
+    def generate(self, body):
+        self.bodies.append(body)
+        text = "ok" if body["sampling_params"].get("skip_special_tokens", True) else "ok<end>"
+        log_probs = [[-0.1, token, None] for token in (ord("o"), ord("k"), 9)]
+        return 200, {"text": text, "meta_info": {"output_token_logprobs": log_probs, "finish_reason": "stop"}}
+
+
+@pytest.mark.unit
+def test_the_next_prompt_repeats_a_reply_with_one_end_of_turn_token() -> None:
+    # Slime's own sampling options of a rollout.
+    chat = EndTokenChat((200, None))
+    trial = TrialEngineChat(chat, {"skip_special_tokens": False, "no_stop_trim": True})
+    messages = [{"role": "user", "content": "hi"}]
+    _, first = trial.answer("/v1/chat/completions", {"messages": messages})
+    reply = first["choices"][0]["message"]
+    assert reply == {"role": "assistant", "content": "ok"}
+    trial.answer("/v1/chat/completions", {"messages": [*messages, reply, {"role": "user", "content": "go"}]})
+    trained = first["training"]["tokens"]
+    assert trained[-3:] == [ord("o"), ord("k"), 9]
+    assert chat.bodies[1]["input_ids"] == [*trained, ord("g"), ord("o"), 9]
 
 
 @pytest.mark.unit
