@@ -18,8 +18,8 @@ import threading
 import uuid
 from abc import abstractmethod
 from collections import deque
-from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager, suppress
+from collections.abc import Mapping
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -236,55 +236,21 @@ class LocalJobComponent(TrainingComponent):
         return JobStatus(job_id, result["state"], checkpoints, metrics=result["metrics"], error=result.get("error"))
 
     def cancel(self, job_id: str) -> None:
-        """A queued job never starts; a running job ends at its next save; an unknown or ended job stays as it is.
-
-        A subclass can override this method and call it: it never calls ``cancellation``, which can call the override.
-        """
-        with self.local_cancellation(job_id) as cancel_job:
-            cancel_job()
-
-    @contextmanager
-    def cancellation(self, job_id: str) -> Iterator[Callable[[], None]]:
-        """``local_cancellation``, or the default for a subclass that overrides ``cancel``: the function then calls the
-        override, which can do more than end the job."""
-        if type(self).cancel is LocalJobComponent.cancel:
-            prepared = self.local_cancellation(job_id)
-        else:
-            prepared = super().cancellation(job_id)
-        with prepared as cancel_job:
-            yield cancel_job
-
-    @contextmanager
-    def local_cancellation(self, job_id: str) -> Iterator[Callable[[], None]]:
-        """Prepare the result of the cancelled job. The function only gives the file its name, which is durable after
-        the block. For an unknown or ended job, the function does nothing.
-
-        The block holds ``jobs_lock``. So the function waits for no write of the job thread, which records neither a
-        checkpoint nor a result in between.
-        """
+        """A queued job never starts; a running job ends at its next save; an unknown or ended job stays as it is."""
         directory = self.job_directory(job_id)
         with self.jobs_lock:
             if not (directory / JOB_FILE).exists() or (directory / RESULT_FILE).exists():
-                yield lambda: None
                 return
-            with tempfile.NamedTemporaryFile(
-                "w", encoding="utf-8", dir=directory, prefix=f".{RESULT_FILE}.", suffix=".tmp"
-            ) as result:
+            # A second service can finish the job while we write. Keep whichever result was published first.
+            with tempfile.NamedTemporaryFile(dir=directory, mode="w", encoding="utf-8") as result:
                 json.dump({"state": "failed", "metrics": {}, "error": "cancelled"}, result)
                 result.flush()
                 os.fsync(result.fileno())
-
-                def _cancel_job() -> None:
-                    # The first result stays, also the one of another process that shares the jobs directory.
-                    with suppress(FileExistsError):
-                        os.link(result.name, directory / RESULT_FILE)
-                    if job_id in self.queue:
-                        self.queue.remove(job_id)
-
-                try:
-                    yield _cancel_job
-                finally:
-                    fsync_dir(directory)
+                with suppress(FileExistsError):
+                    os.link(result.name, directory / RESULT_FILE)
+            fsync_dir(directory)
+            if job_id in self.queue:
+                self.queue.remove(job_id)
 
     def close(self) -> None:
         with self.jobs_lock:

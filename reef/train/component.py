@@ -24,10 +24,8 @@ from __future__ import annotations
 import json
 import os
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager
+from collections.abc import Mapping
 from dataclasses import dataclass
-from functools import partial
 from pathlib import Path
 from typing import Any, cast
 
@@ -577,24 +575,13 @@ class TrainingComponent(ABC):
     def cancel(self, job_id: str) -> None:
         """Stop the job, which then reports ``failed``; nothing for an unknown or ended job."""
 
-    @contextmanager
-    def cancellation(self, job_id: str) -> Iterator[Callable[[], None]]:
-        """Give the block a function that cancels the job. If the block does not call it, the job runs on.
-
-        The training worker locks the job's queue row inside the block and calls the function while it holds the row.
-        A component whose ``cancel`` is slow does the slow work before and after the ``yield``. The default prepares
-        nothing, and its function calls ``cancel``.
-        """
-        yield partial(self.cancel, job_id)
-
     def job_resources(self, job_id: str) -> object | None:
         """The resources now retained for a continuation of ``job_id``, or None when there are none, the default.
 
         The value identifies one allocation for one attempt. Resources that the component retains later for the same
         job ID are another value, and so are the same resources after a repeated ``submit`` of the job. The worker
-        calls this after it cancelled the job (``cancellation``) when a checkpoint is rejected or no attempt continues
-        a failed or lost one, even if the job already finished. The worker holds the job's queue row, so the call must
-        not wait for a release.
+        calls this after ``cancel`` when a checkpoint is rejected or no attempt continues a failed or lost one, even if
+        the job already finished. The worker holds the job's queue row, so the call must not wait for a release.
         """
         return None
 

@@ -6,7 +6,6 @@ from __future__ import annotations
 import os
 import threading
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -226,81 +225,21 @@ def test_a_job_cancelled_while_it_waits_never_runs(tmp_path, make_component):
 
 
 @pytest.mark.unit
-def test_a_cancellation_without_its_confirmation_or_after_a_result_changes_nothing(tmp_path, make_component):
+def test_cancel_keeps_a_result_another_service_published_during_the_write(tmp_path, make_component, monkeypatch):
     component = make_component(tmp_path)
-    for job_id in ("a", "b"):
-        component.submit(training_job(job_id))
+    component.submit(training_job("a"))
     directory = component.job_directory("a")
-    with component.cancellation("a"):
-        pass
-    assert component.status("a").state == "running" and list(component.queue) == ["a", "b"]
+    sync = os.fsync
 
-    with component.cancellation("a") as cancel_job:
-        # Another process of the same jobs directory ends the job after the cancellation was prepared.
+    def finish_elsewhere(fd):
+        monkeypatch.setattr(os, "fsync", sync)
         write_json(directory / RESULT_FILE, {"state": "finished", "metrics": {}})
-        cancel_job()
+        sync(fd)
+
+    monkeypatch.setattr(os, "fsync", finish_elsewhere)
+    component.cancel("a")
     assert component.status("a").state == "finished"
-    # No prepared result stays in the job's directory.
     assert sorted(path.name for path in directory.iterdir()) == [JOB_FILE, RESULT_FILE]
-
-
-class OwnCancelComponent(GatedComponent):
-    """A component from before ``cancellation``, which overrides only ``cancel``. ``calls`` has its cancelled jobs."""
-
-    def __init__(self, jobs_root: Path) -> None:
-        super().__init__(jobs_root)
-        self.calls: list[str] = []
-
-    def cancel(self, job_id: str) -> None:
-        self.calls.append(job_id)
-        super().cancel(job_id)
-
-
-class OwnCancellationComponent(GatedComponent):
-    """A component that overrides only ``cancellation``. ``calls`` lists the jobs whose cancellation it prepared."""
-
-    def __init__(self, jobs_root: Path) -> None:
-        super().__init__(jobs_root)
-        self.calls: list[str] = []
-
-    @contextmanager
-    def cancellation(self, job_id: str) -> Iterator[Callable[[], None]]:
-        self.calls.append(job_id)
-        with super().cancellation(job_id) as cancel_job:
-            yield cancel_job
-
-
-class OwnCancelAndCancellationComponent(OwnCancellationComponent, OwnCancelComponent):
-    """A component that overrides both, so ``calls`` lists each confirmed job twice."""
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("component_class", "unconfirmed", "confirmed"),
-    [
-        (OwnCancelComponent, [], ["a"]),
-        (OwnCancellationComponent, ["a"], ["a"]),
-        (OwnCancelAndCancellationComponent, ["a"], ["a", "a"]),
-    ],
-)
-def test_a_cancellation_calls_each_override_of_a_subclass_once(tmp_path, component_class, unconfirmed, confirmed):
-    component = component_class(tmp_path)
-    for job_id in ("a", "b"):
-        component.submit(training_job(job_id))
-    with component.cancellation("a"):
-        pass
-    assert component.calls == unconfirmed
-    assert component.status("a").state == "running" and list(component.queue) == ["a", "b"]
-
-    component.calls.clear()
-    with component.cancellation("a") as cancel_job:
-        cancel_job()
-    assert component.calls == confirmed
-    # A direct cancel works too.
-    component.cancel("b")
-    for job_id in ("a", "b"):
-        assert (component.status(job_id).state, component.status(job_id).error) == ("failed", "cancelled")
-    assert not component.queue
 
 
 @pytest.mark.unit

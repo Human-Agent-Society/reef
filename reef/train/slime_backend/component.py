@@ -72,7 +72,7 @@ from reef.artifact.base_root import MODEL_INPUT
 from reef.artifact.sources import model_directory
 from reef.execution.workers import ItemDeferredError
 from reef.storage.data.training_job import TrainingJob
-from reef.storage.durable_files import read_json, write_json, write_text
+from reef.storage.durable_files import fsync_dir, read_json, write_json, write_text
 from reef.train.component import JobFailedWithMetricsError, ScenarioRoot
 from reef.train.local_jobs import JOB_FILE, RESULT_FILE
 from reef.train.slime_backend.arguments import (
@@ -1051,8 +1051,12 @@ class SlimeTrainingComponent(SlimeJobs):
         """Set ``release_failure`` unless the exit status of ``driver``, whose last job is ``job``, confirms that it
         released its workers (``RELEASED_EXIT_STATUSES``). They can still run then. The caller has ``driver_lock``."""
         if driver.returncode in RELEASED_EXIT_STATUSES:
-            # The driver removed its record, but ``continued_driver`` can have written it again since.
-            (self.root / UNRELEASED_DRIVER_FILE).unlink(missing_ok=True)
+            record = self.root / UNRELEASED_DRIVER_FILE
+            if record.exists():
+                # The driver removed its record, but ``continued_driver`` wrote it again since. Without the sync, a
+                # crash of the host could bring the file back.
+                record.unlink(missing_ok=True)
+                fsync_dir(self.root)
         else:
             with self.idle_driver_lock:
                 self.has_unstopped_driver = driver.returncode is None

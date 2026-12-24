@@ -1437,22 +1437,15 @@ def test_a_job_that_no_longer_waits_takes_no_driver_from_another_service(reusing
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("call", ["cancel", "cancellation"])
 @pytest.mark.parametrize("moment", ["as soon as it has the request", "while it waits"])
-def test_a_cancel_withdraws_the_request_before_its_service_looks_again(reusing, monkeypatch, moment, call):
+def test_a_cancel_withdraws_the_request_before_its_service_looks_again(reusing, monkeypatch, moment):
     assert ended(reusing, sft_job(reusing)).state == "finished"
     idle, other, request = reusing.idle_driver, new_service(), reusing.root / DRIVER_REQUEST_FILE
     take_driver_lock, can_look_again, kept = other.take_driver_lock, threading.Event(), []
 
     def cancel_then_hand_over() -> None:
-        if call == "cancel":
-            other.cancel("job-1")
-            reusing.hand_over_idle_driver()
-        else:
-            # The training worker ends a job in this way, inside a transaction of its queue.
-            with other.cancellation("job-1") as cancel_job:
-                cancel_job()
-                reusing.hand_over_idle_driver()
+        other.cancel("job-1")
+        reusing.hand_over_idle_driver()
         # The other service did not look at its job yet, so it still has the lock of its request.
         assert other.driver_request is not None
         kept.append(reusing.idle_driver is idle and idle.process.poll() is None)
@@ -1501,6 +1494,7 @@ def test_a_cancel_withdraws_the_request_before_its_service_looks_again(reusing, 
 @pytest.mark.parametrize(
     "failure",
     [
+        "the job cannot be prepared",
         "the files cannot be written",
         "the process cannot be launched",
         "the process fails during its imports",
@@ -1516,7 +1510,7 @@ def test_a_service_without_a_driver_leaves_the_job_to_the_one_that_trains_it(reu
     directory.mkdir()
     hanging.touch()
 
-    def refuse_files(job, directory, files):
+    def refuse(*arguments):
         raise OSError("no space left on device")
 
     def wait_without_process(job, directory, standby):
@@ -1532,8 +1526,10 @@ def test_a_service_without_a_driver_leaves_the_job_to_the_one_that_trains_it(reu
     try:
         reusing.submit(sft_job(reusing))
         wait_until((directory / ROLLOUT_FILE).exists)
-        if failure == "the files cannot be written":
-            monkeypatch.setattr(other, "write_driver_files", refuse_files)
+        if failure == "the job cannot be prepared":
+            monkeypatch.setattr(other, "prepare_driver_files", refuse)
+        elif failure == "the files cannot be written":
+            monkeypatch.setattr(other, "write_driver_files", refuse)
         elif failure == "the process cannot be launched":
             monkeypatch.setattr(other, "driver_command", lambda directory: [str(directory / "missing-python")])
         elif failure == "the process fails during its imports":
@@ -1618,15 +1614,20 @@ def test_an_idle_driver_gets_no_job_whose_failure_another_service_records(steppe
 @pytest.mark.unit
 def test_an_idle_driver_that_ended_before_its_next_job_leaves_no_record(stepped, monkeypatch):
     assert ran(stepped, sft_job(stepped)).state == "finished"
-    process = stepped.idle_driver.process
+    process, record, synced = stepped.idle_driver.process, stepped.root / UNRELEASED_DRIVER_FILE, []
     process.terminate()
     process.wait()
+    monkeypatch.setattr(slime_component, "fsync_dir", lambda path: synced.append((path, record.exists())))
     # No new driver starts for the job, which could replace the record.
     stop_at(stepped, monkeypatch, "continued_driver", lambda: stepped.cancel("job-1"))
     assert ran(stepped, continuing_job(stepped, "job-0", "job-1")).error == "cancelled"
-    assert not (stepped.root / UNRELEASED_DRIVER_FILE).exists() and stepped.release_failure is None
+    # The sync comes after the removal, so a crash of the host cannot bring the record back.
+    assert synced == [(stepped.root, False)] and not record.exists() and stepped.release_failure is None
     following = ran(stepped, continuing_job(stepped, "job-0", "job-2"))
     assert following.state == "finished" and following.metrics["driver_started"] == 1, following.error
+    # This driver removes its own record, so the component has nothing to sync.
+    stepped.stop_idle_driver()
+    assert len(synced) == 1 and not record.exists()
 
 
 @pytest.mark.unit
@@ -2338,38 +2339,6 @@ def test_a_job_that_is_not_ready_keeps_the_idle_driver_only_from_an_archive_of_i
     assert status.state == "finished" and kept == [(is_kept, is_kept)], status.error
     assert ("driver_started" in status.metrics) is not is_kept
     assert stepped.idle_driver.job.job_id == "job-1"
-
-
-@pytest.mark.unit
-def test_a_service_that_cannot_prepare_a_job_leaves_it_to_the_driver_that_trains_it(reusing, tmp_path, caplog):
-    directory = reusing.job_directory("job-0")
-    directory.mkdir()
-    (directory / "hanging").touch()
-    # The second service resumes the unfinished job of the first one, and its own deployment misses a file.
-    arguments = (*SETTINGS.arguments, f"--megatron-config-path={tmp_path / 'missing.yaml'}")
-    other = ScriptedComponent(replace(SETTINGS, arguments=arguments))
-    try:
-        reusing.submit(sft_job(reusing))
-        wait_until((directory / ROLLOUT_FILE).exists)
-        other.start_jobs()
-        wait_until(lambda: "job job-0 cannot be prepared" in caplog.text)
-        # A result of the second service would cancel the job in the first one.
-        assert other.status("job-0").state == "running" and other.driver_request is None
-        (directory / "hanging").unlink()
-        wait_until(lambda: reusing.status("job-0").state != "running" and other.reusable_job is None)
-        status = reusing.status("job-0")
-        assert status.state == "finished" and len(status.checkpoints) == 1, status.error
-
-        # A driver that trains another job does not delay the failure, and stays.
-        other.submit(replace(sft_job(other, "job-1"), scenario="other"))
-        wait_until(lambda: other.status("job-1").state != "running")
-        assert "missing.yaml" in other.status("job-1").error
-        reused = ended(reusing, continuing_job(reusing, "job-0", "job-2"))
-        assert reused.state == "finished" and "driver_started" not in reused.metrics, reused.error
-    finally:
-        (directory / "hanging").unlink(missing_ok=True)
-        other.close()
-    assert [event for _, event in driver_events(reusing)] == ["start", "train job-0", "train job-2"]
 
 
 @pytest.mark.unit

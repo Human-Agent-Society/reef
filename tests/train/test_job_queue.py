@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 import shutil
 import subprocess
 import threading
@@ -991,106 +990,8 @@ def test_a_queue_outage_keeps_the_finished_run_until_no_attempt_can_use_it(
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("cause", ["cancelled attempt", "refused checkpoint"])
-def test_the_slow_writes_of_a_cancellation_block_no_other_queue_writer(tmp_path, monkeypatch, cause):
-    queue = memory_coordination(lease_seconds=30).work_queue
-    queue.append(NewWork(JOBS_QUEUE, "j1", "s", job_kind("steps"), JobPayload.of(job("j1")).to_json()))
-    component = HeldSteps(tmp_path / "jobs")
-    worker = TrainingJobWorker(
-        component,
-        queue,
-        SQLiteDataStore(None, LocalTaskFileStore(tmp_path / "tasks")),
-        registered_backends(tmp_path / "artifacts"),
-        checks=RefuseSecondStep() if cause == "refused checkpoint" else ACCEPT_ALL,
-        worker_id="training",
-        poll_seconds=0.02,
-    )
-    worker_thread, fsync = threading.current_thread(), os.fsync
-    written: list[bool] = []
-
-    def cancel_attempt(job_id: str) -> Mapping[str, Any]:
-        queue.cancel(JOBS_QUEUE, job_id, "cancelled")
-        return {"step": 1}
-
-    def write_during_the_sync(descriptor: int) -> None:
-        if threading.current_thread() is worker_thread:
-            other = NewWork(CHECKS_QUEUE, f"other-{len(written)}", "s", "training_check:steps", {"check": "archive"})
-            writer = threading.Thread(target=queue.append, args=(other,), daemon=True)
-            writer.start()
-            # SQLite has one writer. Its write would wait here for a queue row that the worker holds.
-            writer.join(WAIT_SECONDS)
-            written.append(not writer.is_alive())
-        fsync(descriptor)
-
-    if cause == "cancelled attempt":
-        monkeypatch.setattr(component, "job_progress", cancel_attempt)
-    monkeypatch.setattr(os, "fsync", write_during_the_sync)
-    try:
-        assert worker.run_once()
-        assert component.status("j1").error == "cancelled" and not worker.lost_runs
-        assert written and all(written)
-    finally:
-        component.release.set()
-        worker.stop()
-
-
-class OwnCancelSteps(HeldSteps):
-    """A component from before ``TrainingComponent.cancellation``: its ``cancel`` also stops what a job started."""
-
-    def __init__(self, jobs_root: Path) -> None:
-        super().__init__(jobs_root)
-        self.cancelled: list[str] = []
-
-    def cancel(self, job_id: str) -> None:
-        self.cancelled.append(job_id)
-        super().cancel(job_id)
-        self.release.set()
-
-
-@pytest.mark.unit
-def test_a_cancelled_attempt_calls_the_cancel_that_a_component_overrides(tmp_path, monkeypatch):
-    queue = memory_coordination(lease_seconds=30).work_queue
-    queue.append(NewWork(JOBS_QUEUE, "j1", "s", job_kind("steps"), JobPayload.of(job("j1")).to_json()))
-    component = OwnCancelSteps(tmp_path / "jobs")
-    worker = TrainingJobWorker(
-        component,
-        queue,
-        SQLiteDataStore(None, LocalTaskFileStore(tmp_path / "tasks")),
-        registered_backends(tmp_path / "artifacts"),
-        checks=ACCEPT_ALL,
-        worker_id="training",
-        poll_seconds=0.02,
-    )
-    locked_item = queue.locked_item
-
-    @contextmanager
-    def retry_then_lock(queue_name: str, item_id: str) -> Iterator[WorkItem | None]:
-        # Control retries the job after the worker found it cancelled and before the worker locks its row.
-        monkeypatch.setattr(queue, "locked_item", locked_item)
-        assert queue.retry(JOBS_QUEUE, "j1").state == "queued"
-        with locked_item(queue_name, item_id) as current:
-            yield current
-
-    try:
-        lost = queue.take(JOBS_QUEUE, "training", [job_kind("steps")], run_scope=component.run_scope)
-        component.submit(job("j1"))
-        queue.cancel(JOBS_QUEUE, "j1", "cancelled")
-        monkeypatch.setattr(queue, "locked_item", retry_then_lock)
-        worker.check_lost_runs(lost)
-        assert component.status("j1").state == "running" and not component.cancelled
-
-        queue.cancel(JOBS_QUEUE, "j1", "cancelled")
-        worker.check_lost_runs()
-        assert component.status("j1").error == "cancelled" and component.cancelled == ["j1"]
-        assert component.release.is_set() and not worker.lost_runs
-    finally:
-        component.release.set()
-        worker.stop()
-
-
-@pytest.mark.unit
 @pytest.mark.parametrize("is_adopted", [False, True])
-def test_a_job_that_is_retried_during_the_slow_writes_of_its_cancellation_runs_on(tmp_path, monkeypatch, is_adopted):
+def test_a_job_that_is_retried_just_before_the_worker_locks_its_row_runs_on(tmp_path, monkeypatch, is_adopted):
     queue = memory_coordination(lease_seconds=30).work_queue
     queue.append(NewWork(JOBS_QUEUE, "j1", "s", job_kind("steps"), JobPayload.of(job("j1")).to_json()))
     component = HeldSteps(tmp_path / "jobs")
@@ -1104,23 +1005,23 @@ def test_a_job_that_is_retried_during_the_slow_writes_of_its_cancellation_runs_o
     )
     released: list[str] = []
     monkeypatch.setattr(component, "release_job_resources", released.append)
-    worker_thread, fsync = threading.current_thread(), os.fsync
+    locked_item = queue.locked_item
 
-    def retry_during_the_sync(descriptor: int) -> None:
-        if threading.current_thread() is worker_thread:
-            monkeypatch.setattr(os, "fsync", fsync)
-            # The worker found the job cancelled, and holds neither its row nor its result yet.
-            assert queue.retry(JOBS_QUEUE, "j1").state == "queued"
-            if is_adopted:
-                # Another service shares the jobs directory, and so the run.
-                assert queue.take(JOBS_QUEUE, "other", [job_kind("steps")], run_scope=component.run_scope) is not None
-        fsync(descriptor)
+    @contextmanager
+    def retry_then_lock(queue_name: str, item_id: str) -> Iterator[WorkItem | None]:
+        monkeypatch.setattr(queue, "locked_item", locked_item)
+        assert queue.retry(JOBS_QUEUE, "j1").state == "queued"
+        if is_adopted:
+            # Another service shares the jobs directory, and so the run.
+            assert queue.take(JOBS_QUEUE, "other", [job_kind("steps")], run_scope=component.run_scope) is not None
+        with locked_item(queue_name, item_id) as current:
+            yield current
 
     try:
         lost = queue.take(JOBS_QUEUE, "training", [job_kind("steps")], run_scope=component.run_scope)
         component.submit(job("j1"))
         queue.cancel(JOBS_QUEUE, "j1", "cancelled")
-        monkeypatch.setattr(os, "fsync", retry_during_the_sync)
+        monkeypatch.setattr(queue, "locked_item", retry_then_lock)
         worker.check_lost_runs(lost)
         assert queue.read(JOBS_QUEUE, "j1").state == ("assigned" if is_adopted else "queued")
         assert component.status("j1").state == "running" and not released and worker.lost_runs == {"j1"}
