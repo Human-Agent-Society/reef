@@ -57,6 +57,7 @@ import re
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -119,9 +120,9 @@ DRIVER_STOP_TIMEOUT_S = 60
 #: A driver that released its workers exits with 0 on EOF, 15 after handling SIGTERM or 1 after a failed job or start.
 #: A negative return code means a signal killed the driver before it could confirm the release.
 RELEASED_EXIT_STATUSES = (0, 1, signal.SIGTERM)
-#: In the component's save root, the empty file whose ``flock`` a component takes before it starts a driver. The driver
-#: inherits the open file, so the lock lasts until the driver ends, also when the component's process ended before. The
-#: file stays, so all processes lock the same one.
+#: In the component's save root, the empty file whose ``flock`` a component takes before it starts a driver or disposes
+#: the serving session. The driver or the disposal's process inherits the open file, so the lock lasts until that
+#: process ends, also when the component's process ended before. The file stays, so all processes lock the same one.
 DRIVER_LOCK_FILE = "reef-driver.lock"
 #: In the component's save root, the empty file whose ``flock`` a component holds while it waits for the lock of
 #: ``DRIVER_LOCK_FILE``. One component at a time holds it, and no other one can start the next driver. The component
@@ -131,7 +132,7 @@ DRIVER_REQUEST_FILE = "reef-driver-request.lock"
 #: Seconds that ``archive_scenario`` waits for the lock of the drivers. A component with an idle driver looks for a
 #: request each second.
 ARCHIVE_WAIT_S = 5
-#: The output of the disposal of the component's Slime serving session, in the save root.
+#: The output of the disposal of the component's Slime serving session, in the save root (``open_serving_log``).
 SERVING_LOG = "reef-serving.log"
 #: Under the component's save root, the save root of each scenario that trains from the startup weights.
 SCENARIO_ROOTS = "reef-scenarios"
@@ -488,14 +489,15 @@ class SlimeTrainingComponent(SlimeJobs):
 
     def dispose_command(self, lease: str) -> list[str]:
         """The command that disposes the Slime serving session recorded under ``lease``, in a Ray session of its own. A
-        later session, with another lease, stays."""
+        later session, with another lease, stays. With ``has_unstopped_driver`` the record stays too: that driver can
+        still start, and then it records a session that a later component must find."""
         python = os.environ.get("REEF_PYTHON", sys.executable)
         settings = self.settings
         return [
             python,
             "-m",
             "reef.train.slime_backend.driver",
-            "--dispose",
+            "--dispose-and-keep-record" if self.has_unstopped_driver else "--dispose",
             str(self.root),
             lease,
             settings.ray_address,
@@ -841,7 +843,9 @@ class SlimeTrainingComponent(SlimeJobs):
         session, which then stays.
 
         The call holds ``driver_lock`` from the read of the record to the end of the disposal, so no other component
-        starts a driver on the session meanwhile.
+        starts a driver on the session meanwhile. The disposal's process inherits the lock and keeps it until it ends,
+        also when this process ends first. It gets the descriptor's number as its last argument, as a driver does, so
+        that the processes it starts do not keep the lock.
         """
         with self.idle_driver_lock:
             if self.driver_lock is None:
@@ -855,9 +859,10 @@ class SlimeTrainingComponent(SlimeJobs):
                 if self.closing_session is None:
                     self.closing_session = session
                 if session is not None and session == self.closing_session:
-                    with open(self.root / SERVING_LOG, "ab") as log:
+                    with open_serving_log(self.root) as log:
                         subprocess.run(
-                            self.dispose_command(session["lease"]),
+                            [*self.dispose_command(session["lease"]), str(self.driver_lock)],
+                            pass_fds=(self.driver_lock,),
                             cwd=self.root,
                             stdout=log,
                             stderr=subprocess.STDOUT,
@@ -1056,6 +1061,17 @@ def locked_file(path: Path) -> int | None:
         os.close(descriptor)
         raise
     return descriptor
+
+
+def open_serving_log(root: Path) -> IO[bytes]:
+    """The file for the output of a disposal in the save root ``root``: ``SERVING_LOG``, or a new file beside it when
+    this user cannot write that one, which a service of another user can have left. The old file stays as it is."""
+    try:
+        return open(root / SERVING_LOG, "ab")
+    except PermissionError:
+        descriptor, own_log = tempfile.mkstemp(prefix="reef-serving-", suffix=".log", dir=root)
+        logger.warning("cannot write %s: the output of this disposal is in %s", root / SERVING_LOG, own_log)
+        return os.fdopen(descriptor, "wb")
 
 
 def stop_driver(driver: subprocess.Popen[bytes]) -> bool:

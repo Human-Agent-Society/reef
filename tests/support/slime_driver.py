@@ -131,13 +131,46 @@ driver.main()
 """
 
 
+#: ``driver.main`` for the disposal of a serving session, without a Ray cluster. It adds the event ``disposed`` to
+#: ``driver-events`` in the save root, its working directory. While ``held-disposal`` exists there, the disposal writes
+#: the file ``disposing`` and does not go on. With ``leaving-child`` it starts a process that outlives it, and adds the
+#: event ``child <process ID>`` first.
+SERVING_DISPOSAL = """
+import os, subprocess, time
+from pathlib import Path
+import ray
+from reef.train.slime_backend import driver, runner
+
+def dispose_serving(session, timeout_s):
+    while Path("held-disposal").exists():
+        Path("disposing").touch()
+        time.sleep(0.01)
+    with open("driver-events", "a") as events:
+        if Path("leaving-child").exists():
+            # The child inherits each descriptor that the disposal does not keep for itself.
+            child = subprocess.Popen(["sleep", "600"], close_fds=False, start_new_session=True)
+            events.write(f"{os.getpid()} child {child.pid}\\n")
+        events.write(f"{os.getpid()} disposed\\n")
+
+ray.init = lambda **options: None
+ray.shutdown = lambda: None
+runner.dispose_serving = dispose_serving
+runner.retire_lease = lambda lease, nodes: None
+driver.main()
+"""
+
+
 class ScriptedComponent(SlimeTrainingComponent):
-    """The component with a driver that runs ``script`` on the job's directory."""
+    """The component with a driver that runs ``script`` on the job's directory, and with ``SERVING_DISPOSAL``."""
 
     script = REUSABLE_DRIVER
 
     def driver_command(self, directory: Path) -> list[str]:
         return [sys.executable, "-c", self.script, str(directory)]
+
+    def dispose_command(self, lease: str) -> list[str]:
+        # The arguments of the real command, after its ``-m`` and the module.
+        return [sys.executable, "-c", SERVING_DISPOSAL, *super().dispose_command(lease)[3:]]
 
 
 def stub_slime_parser(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, ...]]:

@@ -23,8 +23,10 @@ Only a complete release takes that status away, so repeated signals that prevent
 also when the component's process ended before. It writes ``UNRELEASED_DRIVER_FILE`` before it takes workers, and
 removes the file after their release. So a component that did not start this driver also knows if it released them.
 
-``--dispose SAVE_ROOT LEASE RAY_ADDRESS NAMESPACE`` disposes the session that the
-save root records under ``LEASE``: the component runs it when it closes.
+``--dispose SAVE_ROOT LEASE RAY_ADDRESS NAMESPACE [LOCK_DESCRIPTOR]`` disposes the session that the
+save root records under ``LEASE``: the component runs it when it closes. The process holds the lock of
+``LOCK_DESCRIPTOR`` until it ends, as a driver does. ``--dispose-and-keep-record``, with the same arguments, leaves
+the record: the component's own driver still runs and can change it.
 """
 
 from __future__ import annotations
@@ -64,21 +66,30 @@ DISPOSE_TIMEOUT_S = 120.0
 def main(argv: Sequence[str] | None = None) -> None:
     started_at = time.monotonic()
     arguments = sys.argv[1:] if argv is None else list(argv)
-    if arguments[:1] == ["--dispose"] and len(arguments) == 5:
-        root, lease, ray_address, namespace = arguments[1:]
-        dispose_component_serving(
-            Path(root), lease, ray_address=ray_address, namespace=namespace, timeout_s=DISPOSE_TIMEOUT_S
-        )
-        return
-    if len(arguments) not in (1, 2):
+    keeps_record = arguments[:1] == ["--dispose-and-keep-record"]
+    is_disposal = keeps_record or arguments[:1] == ["--dispose"]
+    required_count = 5 if is_disposal else 1
+    if len(arguments) not in (required_count, required_count + 1):
         raise SystemExit(
             "usage: python -m reef.train.slime_backend.driver JOB_DIRECTORY [LOCK_DESCRIPTOR]\n"
-            "       python -m reef.train.slime_backend.driver --dispose SAVE_ROOT LEASE RAY_ADDRESS NAMESPACE"
+            "       python -m reef.train.slime_backend.driver (--dispose | --dispose-and-keep-record) "
+            "SAVE_ROOT LEASE RAY_ADDRESS NAMESPACE [LOCK_DESCRIPTOR]"
         )
+    if len(arguments) > required_count:
+        # A process that this one starts can outlive it, and must not keep the lock.
+        os.set_inheritable(int(arguments[required_count]), False)
+    if is_disposal:
+        root, lease, ray_address, namespace = arguments[1:required_count]
+        dispose_component_serving(
+            Path(root),
+            lease,
+            ray_address=ray_address,
+            namespace=namespace,
+            timeout_s=DISPOSE_TIMEOUT_S,
+            keeps_record=keeps_record,
+        )
+        return
     directory = Path(arguments[0])
-    if len(arguments) == 2:
-        # A process that the driver starts can outlive it, and must not keep the lock.
-        os.set_inheritable(int(arguments[1]), False)
     job = read_job(directory)
     settings_value = read_json(directory / DRIVER_FILE)
     if settings_value is None:

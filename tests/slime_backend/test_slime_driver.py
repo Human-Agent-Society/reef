@@ -12,6 +12,7 @@ import sys
 import types
 from argparse import Namespace
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -2203,6 +2204,83 @@ def test_the_disposal_leaves_a_session_that_started_after_the_components_check(
     assert read_json(session) == (newer if is_replaced else None)
 
 
+@pytest.mark.unit
+@pytest.mark.parametrize("has_earlier_lock", [False, True])
+def test_a_serving_session_starts_and_ends_with_only_the_lock_of_the_drivers(stepped, monkeypatch, has_earlier_lock):
+    # An earlier version locked a file of its own for the session. A service of another user could leave it, without
+    # write access for this one, after its session ended. The lock of the drivers is writable.
+    earlier_lock, session = stepped.root / "reef-serving.lock", stepped.root / SERVING_FILE
+    if has_earlier_lock:
+        earlier_lock.touch()
+        earlier_lock.chmod(0o444)
+
+    def earlier_locks() -> list[tuple[int, int]]:
+        return [(path.stat().st_ino, path.stat().st_mode) for path in stepped.root.glob(earlier_lock.name)]
+
+    created = earlier_locks()
+    assert stepped.take_driver_lock() is not None and not session.exists()
+    monkeypatch.setattr(slime_runner, "serving_session", lambda args: "rollout:abc")
+    lease = slime_runner.serving_record(types.SimpleNamespace(), stepped.root)
+    assert read_json(session) == {"session": "rollout:abc", "lease": lease}
+
+    stepped.close()
+    assert not session.exists() and [event for _, event in driver_events(stepped)] == ["disposed"]
+    assert earlier_locks() == created
+
+
+#: The process of a training service that closes on the save root of its argument, and so disposes the serving session.
+CLOSING_SERVICE = """
+import sys
+from pathlib import Path
+import pytest
+from tests.support import slime_driver
+slime_driver.stub_slime_parser(Path(sys.argv[1]), pytest.MonkeyPatch())
+slime_driver.new_service().close()
+"""
+
+
+@pytest.mark.unit
+def test_no_driver_starts_until_the_disposal_of_a_killed_service_ended(tmp_path, parsed, caplog):
+    session, held, disposing = (tmp_path / name for name in (SERVING_FILE, "held-disposal", "disposing"))
+    write_json(session, {"session": "rollout:abc", "lease": "0" * 32})
+    held.touch()
+
+    def is_disposing() -> bool:
+        assert service.poll() is None, "the service ended before its disposal began"
+        return disposing.exists()
+
+    service = subprocess.Popen(
+        [sys.executable, "-c", CLOSING_SERVICE, str(tmp_path)],
+        cwd=Path(__file__).parents[2],
+        # The killed service cannot delete its temporary files.
+        env={**os.environ, "TMPDIR": str(tmp_path)},
+    )
+    component = None
+    try:
+        try:
+            # Both new processes import the training stack first.
+            wait_until(is_disposing, timeout_seconds=120)
+        finally:
+            service.kill()
+            service.wait()
+
+        component = new_service()
+        component.start_jobs()
+        component.submit(sft_job(component))
+        wait_until(lambda: "job job-0 waits" in caplog.text)
+        # The disposal still runs. A driver that started now could reuse the session that it ends.
+        assert session.exists() and not (tmp_path / "driver-events").exists()
+        held.unlink()
+        wait_until(lambda: component.status("job-0").state != "running")
+        assert component.status("job-0").state == "finished", component.status("job-0").error
+        assert not session.exists()
+        assert [event for _, event in driver_events(component)] == ["disposed", "start", "train job-0"]
+    finally:
+        held.unlink(missing_ok=True)
+        if component is not None:
+            component.close()
+
+
 #: A disposal of the serving session, which runs in the save root. It adds a line to ``disposals``, and it fails while
 #: the file ``unreachable`` exists.
 DISPOSAL = f"""
@@ -2214,6 +2292,56 @@ if Path("unreachable").exists():
     sys.exit("the Ray cluster does not answer")
 Path({SERVING_FILE!r}).unlink()
 """
+
+
+@pytest.mark.unit
+def test_a_process_that_a_disposal_left_does_not_keep_the_lock_of_the_drivers(stepped):
+    write_json(stepped.root / SERVING_FILE, {"session": "rollout:abc", "lease": "0" * 32})
+    (stepped.root / "leaving-child").touch()
+    stepped.close()
+    [(_, started), (_, ended_last)] = driver_events(stepped)
+    child = int(started.removeprefix("child "))
+    try:
+        os.kill(child, 0)
+        lock = slime_component.locked_file(stepped.root / DRIVER_LOCK_FILE)
+        assert lock is not None, "the child still has the lock"
+        os.close(lock)
+    finally:
+        os.kill(child, signal.SIGKILL)
+    assert ended_last == "disposed" and not (stepped.root / SERVING_FILE).exists()
+
+
+@pytest.mark.unit
+@pytest.mark.skipif(os.geteuid() == 0, reason="root opens every file")
+def test_a_log_that_another_service_left_does_not_keep_the_serving_session(stepped, caplog):
+    session, earlier_log = stepped.root / SERVING_FILE, stepped.root / SERVING_LOG
+    write_json(session, {"session": "rollout:abc", "lease": "0" * 32})
+    earlier_log.write_text("an earlier disposal\n")
+    earlier_log.chmod(0o444)
+    created = earlier_log.stat()
+    stepped.dispose_command = lambda lease: [sys.executable, "-c", DISPOSAL]
+    (stepped.root / "unreachable").touch()
+
+    def disposals() -> int:
+        return len((stepped.root / "disposals").read_text().splitlines())
+
+    # A disposal that fails runs once for each close, and its output is in a log of this service.
+    with pytest.raises(subprocess.CalledProcessError):
+        stepped.close()
+    assert disposals() == 1 and session.exists() and stepped.driver_lock is None
+    [own_log] = stepped.root.glob("reef-serving-*.log")
+    assert "the Ray cluster does not answer" in own_log.read_text() and str(own_log) in caplog.text
+
+    (stepped.root / "unreachable").unlink()
+    stepped.close()
+    assert disposals() == 2 and not session.exists()
+    # The earlier log is the same file, with the same content and permissions.
+    kept = earlier_log.stat()
+    assert (kept.st_ino, kept.st_mode, earlier_log.read_text()) == (
+        created.st_ino,
+        created.st_mode,
+        "an earlier disposal\n",
+    )
 
 
 #: ``DISPOSAL`` that removes the session only while the lock of the drivers is taken, so that no driver can start.
@@ -2367,7 +2495,8 @@ def test_a_close_leaves_the_session_while_the_driver_of_an_earlier_service_runs(
 
 
 @pytest.mark.unit
-def test_a_close_disposes_the_session_of_its_own_driver_that_no_signal_stopped(stepped, monkeypatch):
+@pytest.mark.parametrize("is_replaced", [False, True])
+def test_a_close_disposes_the_session_of_its_own_driver_that_no_signal_stopped(stepped, monkeypatch, is_replaced):
     driver_metrics, events = stepped.driver_metrics, stepped.root / "driver-events"
     drivers: list[subprocess.Popen[bytes]] = []
     stepped.job_directory("job-0").mkdir()
@@ -2379,21 +2508,41 @@ def test_a_close_disposes_the_session_of_its_own_driver_that_no_signal_stopped(s
         stepped.cancel(job.job_id)
         return driver_metrics(process, job, directory)
 
-    session = stepped.root / SERVING_FILE
-    stepped.dispose_command = lambda lease: [sys.executable, "-c", LOCKED_DISPOSAL]
+    session, held, disposing = (stepped.root / name for name in (SERVING_FILE, "held-disposal", "disposing"))
+    record = {"session": "rollout:abc", "lease": "0" * 32}
     try:
         with monkeypatch.context() as patch:
             refuse_signals(patch)
             patch.setattr(stepped, "driver_metrics", cancel_then_stop)
             ran(stepped, sft_job(stepped))
-        write_json(session, {"session": "rollout:abc", "lease": "0" * 32})
-        with pytest.raises(RuntimeError, match="exit status None;"):
-            stepped.close()
-        assert drivers[0].poll() is None and not session.exists()
+        write_json(session, record)
+        held.touch()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            closing = pool.submit(stepped.close)
+            try:
+                wait_until(disposing.exists, timeout_seconds=120)
+                if is_replaced:
+                    # What a driver that is still starting does: it records a new session while the old one ends.
+                    record = {"session": "rollout:abc", "lease": "1" * 32}
+                    write_json(session, record)
+            finally:
+                held.unlink()
+            with pytest.raises(RuntimeError, match="exit status None;"):
+                closing.result()
+        # The old session is disposed. The driver can still change the record, so the close leaves it.
+        assert drivers[0].poll() is None and driver_events(stepped)[-1][1] == "disposed"
+        assert read_json(session) == record
+        assert slime_component.locked_file(stepped.root / DRIVER_LOCK_FILE) is None
     finally:
         for process in drivers:
             process.kill()
             process.wait()
+
+    # The service ends too. The next one finds the record, and its close disposes what the driver could have started.
+    stepped.has_unstopped_driver = False
+    stepped.drop_driver_lock()
+    new_service().close()
+    assert [event for _, event in driver_events(stepped)][-2:] == ["disposed", "disposed"] and not session.exists()
 
 
 @pytest.mark.unit
