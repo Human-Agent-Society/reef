@@ -311,7 +311,7 @@ class TinkerSDKClient(TinkerClient):
         self._check_info(info, start.state_path)
         return service.create_training_client_from_state_with_optimizer(start.state_path)
 
-    def datum(self, row: TokenRow, inputs: Mapping[str, list[Any] | MatrixInput]) -> Any:
+    def datum(self, row: TokenRow, inputs: Mapping[str, list[Any] | MatrixInput]) -> object:
         """The SDK ``Datum`` of ``row``: the model reads its tokens but the last, and the loss reads ``inputs``."""
         return self._sdk.Datum(
             model_input=self._sdk.ModelInput.from_ints(list(row.tokens[:-1])),
