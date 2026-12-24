@@ -504,6 +504,32 @@ def test_a_closing_preparation_that_asks_to_wait_fails_its_scored_attempt(tmp_pa
 
 
 @pytest.mark.unit
+def test_a_cancellation_of_wrap_lab_fails_the_attempt(tmp_path):
+    class CancelledWrap(PreparedRollout):
+        def wrap_lab(self, lab: TaskLab) -> TaskLab:
+            raise asyncio.CancelledError
+
+    class CancellingPreparer(RolloutPreparer):
+        @contextmanager
+        def prepare(self, rollout: EvaluationRollout, attempt: int) -> Iterator[PreparedRollout]:
+            yield CancelledWrap(rollout)
+
+    queue = memory_coordination().work_queue
+    add_rollout(queue, rollout())
+    worker = ServedWorker(
+        queue,
+        AnsweringEndpoints(tmp_path / "tasks"),
+        worker_id="w",
+        lab=EnvironmentLab(),
+        rollout_preparer=CancellingPreparer(),
+    )
+    assert worker.run_once()
+    item = queue.read(EVALUATIONS_QUEUE, rollout().item_id())
+    assert (item.state, item.attempt_count) == ("queued", 1)
+    assert item.error == "ReefError: the rollout preparation was cancelled while it wrapped the lab"
+
+
+@pytest.mark.unit
 def test_a_failed_attempt_keeps_its_cause_when_its_preparation_fails_to_close(tmp_path):
     preparer = RecordingPreparer(
         {"agent": {"name": "prepared"}, "task_name": "other"}, close_error=RuntimeError("the cleanup failed")

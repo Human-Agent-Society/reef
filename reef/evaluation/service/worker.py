@@ -670,7 +670,11 @@ class EvaluationRolloutWorker(QueueWorker):
                 ) as endpoint,
             ):
                 runner = self.rollout_runner(effective, endpoint, Path(work), task_directory, prepared_images, calls)
-                runner.lab = prepared.wrap_lab(runner.lab)
+                try:
+                    runner.lab = prepared.wrap_lab(runner.lab)
+                except asyncio.CancelledError as exc:
+                    # As in ``preparation_of``: ``QueueWorker`` catches no cancellation.
+                    raise ReefError("the rollout preparation was cancelled while it wrapped the lab") from exc
                 if services is not None:
                     overlay_path = Path(work) / "services.yaml"
                     overlay_path.write_text(json.dumps(services), encoding="utf-8")

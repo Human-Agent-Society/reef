@@ -46,7 +46,8 @@ class RolloutPreparer(ABC):
     """Prepares each attempt of an evaluation rollout before its trial runs, and ends the preparation after it.
 
     A worker shares one preparer between its slots, and each slot calls ``prepare`` on its own thread. So keep the
-    state of an attempt in the ``PreparedRollout``, not in the preparer.
+    state of an attempt in the ``PreparedRollout``, not in the preparer. The queue does not say which workers prepare
+    a rollout, so give the same preparer to each worker that takes the rollouts of the queue.
     """
 
     @abstractmethod
