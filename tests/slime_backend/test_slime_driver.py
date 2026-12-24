@@ -1000,6 +1000,32 @@ def test_write_driver_files_preserves_racing_refusal(tmp_path, parsed, monkeypat
         component.close()
 
 
+@pytest.mark.unit
+def test_write_driver_files_restores_a_refusal_left_under_a_staged_name(parsed) -> None:
+    metrics = {"failed_rollouts": 3, "trained_steps": 1}
+    refusal = {
+        "error": "too many rollouts failed: 3 of 4 (75%), over the limit of 50%",
+        "error_type": TOO_MANY_ROLLOUTS_FAILED,
+        "metrics": metrics,
+    }
+    component = Component(SETTINGS)
+    component.start_jobs()
+    try:
+        job = sft_job(component)
+        directory = component.job_directory(job.job_id)
+        directory.mkdir(parents=True)
+        # A component stopped after it moved the refusal aside and before it moved the refusal back.
+        write_json(directory / f".{DRIVER_ERROR_FILE}.1.1", refusal)
+        write_json(directory / f".{DRIVER_ERROR_FILE}.1.2", {"metrics": {"trained_steps": 0}})
+        with pytest.raises(TooManyRolloutsFailedError, match="3 of 4") as caught:
+            component.write_driver_files(job, directory)
+        assert caught.value.metrics == metrics
+        assert read_json(directory / DRIVER_ERROR_FILE) == refusal
+        assert not list(directory.glob(f".{DRIVER_ERROR_FILE}.*"))
+    finally:
+        component.close()
+
+
 WARM_OR_FRESH_FAILURE_DRIVER = """
 import json, os, sys
 from pathlib import Path

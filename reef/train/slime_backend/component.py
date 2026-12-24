@@ -560,6 +560,13 @@ class SlimeTrainingComponent(SlimeJobs):
         owner = save_root_scenario(root)
         if owner is not None and owner != job.scenario:
             raise RuntimeError(f"the save root {root} trains scenario {owner!r}, not {job.scenario!r}")
+        # A component that stopped while it checked a moved error file left the file under its staged name.
+        for staged_path in directory.glob(f".{DRIVER_ERROR_FILE}.*"):
+            staged = read_json(staged_path)
+            if staged is not None and staged.get("error_type") == TOO_MANY_ROLLOUTS_FAILED:
+                os.replace(staged_path, directory / DRIVER_ERROR_FILE)
+            else:
+                staged_path.unlink(missing_ok=True)
         # A refusal is the job's result: a restart before the job recorded it runs the job no more and needs no model.
         earlier = read_json(directory / DRIVER_ERROR_FILE)
         if earlier is not None and earlier.get("error_type") == TOO_MANY_ROLLOUTS_FAILED:
