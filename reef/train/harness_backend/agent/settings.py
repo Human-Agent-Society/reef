@@ -107,7 +107,8 @@ def agent_settings(
 
     Without ``sandbox`` or its ``provider``, the agent runs in the host's sandbox where the host has one, and is off
     where it has none. No ``section`` runs no agent. Raise ValueError for a section that ``agent_program`` refuses, for
-    a bad ``sandbox``, and for options without a cloud provider.
+    a bad ``sandbox``, for options without a cloud provider, and for ``egress_hosts`` or ``limits`` with a cloud provider
+    that does not implement them.
     """
     if section is None:
         return None
@@ -119,6 +120,13 @@ def agent_settings(
     if selects_remote_executor(provider):
         try:
             remote = remote_executor(provider, options, environ, timeout_s=timeout_s, owner_anchor=state_dir)
+            refused = [
+                key for key in ("egress_hosts", "limits") if options.get(key) and key not in remote.provider_options
+            ]
+            if refused:
+                raise ValueError(
+                    f"sandbox.harness-agent.provider {provider} does not implement {' or '.join(refused)}"
+                )
             remote.preflight()
         except SandboxUnavailableError as exc:
             raise ValueError(f"sandbox.harness-agent.provider is {provider}, but {exc}") from exc

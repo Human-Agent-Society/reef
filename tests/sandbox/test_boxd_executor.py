@@ -278,7 +278,7 @@ def test_a_session_creates_an_isolated_labelled_machine_with_a_route_for_each_po
         ("reef-relay-0", TUNNEL_PORT_BASE),
         ("reef-relay-1", TUNNEL_PORT_BASE + 1),
     ]
-    setup = machines.commands[0]
+    setup = machines.commands[1]
     assert setup[:4] == ["sudo", "-n", "-u", "root"] and REMOTE_BASE in setup[-1]
     assert f"useradd --system --no-create-home --shell /usr/sbin/nologin {boxd_sandbox.RUN_USER}" in setup[-1]
     assert f"install -d -o {boxd_sandbox.RUN_USER}" in setup[-1]
@@ -304,7 +304,7 @@ def test_a_snapshot_machine_installs_nothing_and_auto_destroy_can_be_off(monkeyp
     (options,) = machines.created
     assert options["from_snapshot"] == "prepared" and options["isolated"] is True
     assert options["delete_after"] is None and options["vcpu"] is None and options["memory"] is None
-    assert "npm install" not in machines.commands[0][-1] and "apt-get" not in machines.commands[0][-1]
+    assert "npm install" not in machines.commands[1][-1] and "apt-get" not in machines.commands[1][-1]
     session.close()
 
 
@@ -395,6 +395,7 @@ class ProcessMachines(Machines):
 def process_session(monkeypatch, machines: ProcessMachines, env: dict[str, str] | None = None) -> BoxdSession:
     fake_boxd(monkeypatch, machines)
     monkeypatch.setattr(boxd_sandbox, "POLL_INTERVAL_S", 0)
+    monkeypatch.setattr(boxd_sandbox, "RESULT_RETRY_INTERVAL_S", 0)
     monkeypatch.setattr(machines.files, "download", lambda machine_id, path: machines.download(path))
     session = BoxdSession(types.SimpleNamespace(machines=machines), "machine-1", env=env)
     monkeypatch.setattr(session, "push", lambda path: None)
@@ -429,6 +430,88 @@ def test_a_process_runs_detached_in_the_jail_with_its_exit_status_and_output(tmp
 
 
 @pytest.mark.unit
+def test_a_dropped_call_does_not_lose_the_output_of_a_process_that_ended(tmp_path, monkeypatch) -> None:
+    root = tmp_path / "run"
+    (root / "workspace").mkdir(parents=True)
+    machines = ProcessMachines("0", stdout=b"done", stderr=b"note")
+    session = process_session(monkeypatch, machines)
+    drops = [BoxdError("connection dropped"), BoxdError("connection dropped")]
+
+    def download(machine_id: str, path: str) -> bytes:
+        if drops:
+            raise drops.pop()
+        return machines.download(path)
+
+    monkeypatch.setattr(machines.files, "download", download)
+    outcome = session.launch(["pi"], root=root, workspace=root / "workspace", env={}, timeout=30)
+    assert (outcome.exit_code, outcome.stdout, outcome.stderr) == (0, "done", "note")
+
+
+@pytest.mark.unit
+def test_a_dropped_call_does_not_lose_the_files_of_a_process_that_ended(tmp_path, monkeypatch) -> None:
+    root = tmp_path / "run"
+    (root / "workspace").mkdir(parents=True)
+    session = process_session(monkeypatch, ProcessMachines("0"))
+    drops = [BoxdError("connection dropped"), BoxdError("connection dropped")]
+    pulled: list[Path] = []
+
+    def pull(path: Path, relative: str = "") -> None:
+        if drops:
+            raise drops.pop()
+        pulled.append(path)
+
+    monkeypatch.setattr(session, "pull", pull)
+    outcome = session.launch(["pi"], root=root, workspace=root / "workspace", env={}, timeout=30)
+    assert (outcome.exit_code, pulled) == (0, [root])
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("error", "tries"), [(BoxdError, 3), (NotFoundError, 1), (ConflictError, 1)])
+def test_a_result_that_stays_unreadable_is_a_launch_error(tmp_path, monkeypatch, error, tries) -> None:
+    root = tmp_path / "run"
+    (root / "workspace").mkdir(parents=True)
+    session = process_session(monkeypatch, ProcessMachines("0"))
+    clock = [0.0]
+    monkeypatch.setattr(boxd_sandbox.time, "monotonic", lambda: clock[0])
+    calls: list[str] = []
+
+    def read_file(path: str) -> bytes:
+        calls.append(path)
+        clock[0] += boxd_sandbox.RESULT_RETRY_S / 2 - 1 if len(calls) < 3 else 2
+        raise error("the machine does not answer")
+
+    monkeypatch.setattr(session, "read_file", read_file)
+    with pytest.raises(ProgramLaunchError, match="does not answer"):
+        session.launch(["pi"], root=root, workspace=root / "workspace", env={}, timeout=30)
+    assert len(calls) == tries
+
+
+@pytest.mark.unit
+def test_a_process_starts_only_in_the_boot_whose_firewall_rules_were_set(tmp_path, monkeypatch) -> None:
+    root = tmp_path / "run"
+    (root / "workspace").mkdir(parents=True)
+    machines = ProcessMachines("0")
+    session = process_session(monkeypatch, machines)
+    session.boot_id = "first-boot"
+    answer = machines.answer
+    monkeypatch.setattr(
+        machines,
+        "answer",
+        lambda command: (
+            Result(stdout="first-boot\n") if command[-1] == f"cat {boxd_sandbox.BOOT_ID_FILE}" else answer(command)
+        ),
+    )
+    session.launch(["pi"], root=root, workspace=root / "workspace", env={}, timeout=30)
+    launching = next(command[-1] for command in machines.commands if "nohup setsid" in command[-1])
+    check = launching.split("cd ", 1)[0]
+    boot_file = tmp_path / "boot_id"
+    for boot, status in (("first-boot", 0), ("second-boot", 1)):
+        boot_file.write_text(f"{boot}\n")
+        script = check.replace(boxd_sandbox.BOOT_ID_FILE, str(boot_file)) + "true"
+        assert subprocess.run(["/bin/sh", "-c", script], check=False, capture_output=True).returncode == status
+
+
+@pytest.mark.unit
 def test_a_process_past_its_limit_is_a_timeout_and_what_it_wrote_comes_back(tmp_path, monkeypatch) -> None:
     root = tmp_path / "run"
     (root / "workspace").mkdir(parents=True)
@@ -458,6 +541,27 @@ def test_a_failed_command_is_a_launch_error_and_a_root_file_never_stays_readable
     monkeypatch.setattr(machines, "answer", lambda command: Result(2, stderr="no such file"))
     with pytest.raises(ProgramLaunchError, match="exited with 2: no such file"):
         session.run("false")
+
+
+@pytest.mark.unit
+def test_a_restart_while_the_machine_is_prepared_leaves_the_boot_id_from_before_it(monkeypatch) -> None:
+    class RestartsAfterTheRules(Machines):
+        boots = 1
+
+        def answer(self, command: list[str]) -> Result:
+            if command[3] == boxd_sandbox.RUN_USER and self.boots == 1:
+                return Result(1, stderr=f"sudo: unknown user {boxd_sandbox.RUN_USER}")
+            if command[-1] == f"cat {boxd_sandbox.BOOT_ID_FILE}":
+                return Result(stdout=f"boot-{self.boots}\n")
+            if "useradd" in command[-1]:
+                self.boots += 1
+            return super().answer(command)
+
+    machines = RestartsAfterTheRules()
+    fake_boxd(monkeypatch, machines)
+    session = BoxdSession(types.SimpleNamespace(machines=machines), "machine-1")
+    session.prepare("")
+    assert (session.boot_id, machines.boots) == ("boot-1", 2)
 
 
 @pytest.mark.unit

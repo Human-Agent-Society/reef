@@ -95,6 +95,10 @@ ROUTE_READY_S = 120.0
 COMMAND_TIMEOUT_S = 900.0
 #: Seconds between two checks of whether a process ended.
 POLL_INTERVAL_S = 0.5
+#: Seconds after a process ended in which a dropped call for its output or files is tried again. A call that is
+#: already running at the end of them still finishes.
+RESULT_RETRY_S = 120.0
+RESULT_RETRY_INTERVAL_S = 2.0
 #: Seconds a process may outlive its limit before ``timeout`` kills it outright.
 KILL_AFTER_S = 10
 #: Seconds past that kill before Reef stops waiting for the process's exit status.
@@ -384,7 +388,7 @@ class BoxdSession(RemoteSession):
         super().__init__(env=env)
         self.client = client
         self.machine_id = machine_id
-        #: The machine's boot ID when :meth:`prepare` finished, or ``""`` before that.
+        #: The machine's boot ID when :meth:`prepare` started, or ``""`` before that.
         self.boot_id = ""
 
     def execute(self, command: str, *, as_root: bool = False, timeout: float = COMMAND_TIMEOUT_S) -> ProcessOutcome:
@@ -434,10 +438,12 @@ class BoxdSession(RemoteSession):
             'rm /usr/local/bin/node && install -m 755 "$node_binary" /usr/local/bin/node; fi'
         )
         steps.append(firewall_command(forward_ports))
-        self.run(" && ".join(steps), as_root=True)
-        self.boot_id = self.execute(f"cat {BOOT_ID_FILE}").stdout.strip()
+        # Read before the rules are set: after a restart in between, the ID is the old one and no process launches.
+        # Root reads it, since RUN_USER does not exist yet.
+        self.boot_id = self.execute(f"cat {BOOT_ID_FILE}", as_root=True).stdout.strip()
         if not self.boot_id:
             raise ProgramLaunchError("the boxd machine did not report its boot ID")
+        self.run(" && ".join(steps), as_root=True)
 
     def write_file(self, path: str, data: bytes, *, as_root: bool = False) -> None:
         # A private directory holds the file until its owner has it: an upload is readable by every user.
@@ -457,6 +463,37 @@ class BoxdSession(RemoteSession):
             f"rm -rf {shlex.quote(staging)}; exit $status",
             as_root=True,
         )
+
+    def read_output(self, path: str, deadline: float) -> bytes:
+        """The bytes of the output file ``path`` of an ended process; a dropped call is tried again until
+        ``deadline`` on the monotonic clock."""
+        from boxd.errors import BoxdError, ConflictError, NotFoundError
+
+        while True:
+            try:
+                return self.read_file(path)
+            except (NotFoundError, ConflictError):
+                raise
+            except BoxdError as exc:
+                if time.monotonic() >= deadline:
+                    raise
+                logger.warning("could not read the boxd process's output; trying again: %s", exc)
+                time.sleep(RESULT_RETRY_INTERVAL_S)
+
+    def pull_result(self, root: Path, deadline: float) -> None:
+        """:meth:`pull` ``root`` after a process ended; a dropped call is tried again until ``deadline``."""
+        from boxd.errors import BoxdError, ConflictError, NotFoundError
+
+        while True:
+            try:
+                return self.pull(root)
+            except (NotFoundError, ConflictError):
+                raise
+            except BoxdError as exc:
+                if time.monotonic() >= deadline:
+                    raise
+                logger.warning("could not copy %s back from the boxd machine; trying again: %s", root.name, exc)
+                time.sleep(RESULT_RETRY_INTERVAL_S)
 
     def read_file(self, path: str) -> bytes:
         """The bytes of ``path``; root copies it to a private file that the download can read."""
@@ -576,8 +613,15 @@ class BoxdSession(RemoteSession):
             f'elif [ -f {directory}/session ] && ! kill -0 "$(cat {directory}/session)" 2>/dev/null; then '
             f"cat {directory}/status 2>/dev/null || echo ended; fi"
         )
+        same_boot = (
+            f'[ "$(cat {BOOT_ID_FILE})" = {shlex.quote(self.boot_id)} ] || '
+            "{ echo 'the machine restarted' >&2; exit 1; }; "
+            if self.boot_id
+            else ""
+        )
         finished = False
         started_process = False
+        result_deadline = 0.0
         try:
             # A restart ends the relays and the rules that keep a task from the machine's services.
             if self.boot_id and self.execute(f"cat {BOOT_ID_FILE}").stdout.strip() != self.boot_id:
@@ -588,7 +632,7 @@ class BoxdSession(RemoteSession):
             # A dropped call may still have started the process, so from here on the cleanup stops it.
             started_process = True
             self.run(
-                f"cd {shlex.quote(cwd)} || exit 1; "
+                f"{same_boot}cd {shlex.quote(cwd)} || exit 1; "
                 f"nohup setsid /bin/sh -c {shlex.quote(limited)} >/dev/null 2>&1 </dev/null &"
             )
             deadline = started + seconds + KILL_AFTER_S + EXIT_MARGIN_S
@@ -610,10 +654,11 @@ class BoxdSession(RemoteSession):
             status = int(status_text)
             if status in TIMEOUT_STATUSES and time.monotonic() - started >= timeout:
                 raise ProgramTimeoutError(f"the process ran past its {timeout:g} s limit on the boxd machine")
+            result_deadline = time.monotonic() + RESULT_RETRY_S
             outcome = ProcessOutcome(
                 status,
-                self.read_file(f"{directory}/stdout").decode(errors="replace"),
-                self.read_file(f"{directory}/stderr").decode(errors="replace"),
+                self.read_output(f"{directory}/stdout", result_deadline).decode(errors="replace"),
+                self.read_output(f"{directory}/stderr", result_deadline).decode(errors="replace"),
             )
             finished = True
             return outcome
@@ -630,7 +675,7 @@ class BoxdSession(RemoteSession):
             # Before the process starts, the machine's copy is not newer than the local root and must not replace it.
             if finished:
                 try:
-                    self.pull(root)
+                    self.pull_result(root, result_deadline)
                 except Exception as exc:
                     raise ProgramLaunchError(f"could not copy {root.name} back from the boxd machine") from exc
             elif started_process:
