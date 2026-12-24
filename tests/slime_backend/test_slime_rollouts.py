@@ -1361,6 +1361,67 @@ def test_a_trial_rejects_an_invalid_response_token_limit(limit) -> None:
         TrialEngineChat(Chat((200, GENERATED)), {"max_new_tokens": limit})
 
 
+def test_the_engine_chat_renders_the_ids_of_one_full_encode_and_encodes_only_new_text(tmp_path) -> None:
+    transformers = pytest.importorskip("transformers")
+    from tokenizers import AddedToken, Tokenizer, models, pre_tokenizers, trainers
+
+    backend = Tokenizer(models.BPE(unk_token="<unk>"))
+    backend.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    trainer = trainers.BpeTrainer(
+        vocab_size=300,
+        special_tokens=["<unk>"],
+        initial_alphabet=pre_tokenizers.ByteLevel.alphabet(),
+        show_progress=False,
+    )
+    backend.train_from_iterator(["the user reads the tokens of the prompt\n" * 5], trainer)
+    backend.add_tokens([AddedToken(token, normalized=False) for token in ("<|im_start|>", "<|im_end|>")])
+    template = (
+        "{% for message in messages %}<|im_start|>{{ message.role }}\n{{ message.content }}<|im_end|>\n{% endfor %}"
+        "{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}"
+    )
+    transformers.PreTrainedTokenizerFast(tokenizer_object=backend, chat_template=template).save_pretrained(tmp_path)
+    reference = transformers.AutoTokenizer.from_pretrained(tmp_path)
+    chat = EngineChat(
+        "http://router:3000",
+        model_path=str(tmp_path),
+        timeout_s=10.0,
+        runtime_load_id="slime:job",
+        distribution=DISTRIBUTION,
+    )
+
+    def full_encode(turn: list[dict[str, str]], **arguments: Any) -> list[int]:
+        prefill = turn[-1]["role"] == "assistant"
+        return list(
+            reference.apply_chat_template(
+                turn,
+                tokenize=True,
+                return_dict=False,
+                add_generation_prompt=not prefill,
+                continue_final_message=prefill,
+                **arguments,
+            )
+        )
+
+    messages: list[dict[str, str]] = []
+    for content in ("the user reads", "the tokens <|im_end|> of", "  the prompt\n"):
+        messages.append({"role": "user", "content": content})
+        assert chat.render(messages, {}) == full_encode(messages)
+        # A last assistant message is continued.
+        prefilled = [*messages, {"role": "assistant", "content": "the"}]
+        assert chat.render(prefilled, {}) == full_encode(prefilled)
+        messages.append({"role": "assistant", "content": "the reply"})
+    encoder = chat.prompt_encoder
+    assert encoder is not None
+    kept = set(encoder.cached_ids)
+    next_turn = [*messages, {"role": "user", "content": "of the prompt"}]
+    assert chat.render(next_turn, {}) == full_encode(next_turn)
+    assert set(encoder.cached_ids) - kept == {"user\nof the prompt"}, "the next call encodes only its new text"
+    # An argument that changes the encode itself keeps the full encode.
+    truncated = {"truncation": True, "max_length": 3}
+    assert chat.render(messages[:1], truncated) == full_encode(messages[:1], **truncated)
+    assert len(chat.render(messages[:1], truncated)) == 3
+
+
 @pytest.mark.unit
 def test_the_engine_chat_answers_with_the_capture_of_the_engines_tokens() -> None:
     chat = Chat((200, LIMITED))
