@@ -243,6 +243,9 @@ class WandbExperimentTracker(ExperimentTracker):
         self.scenario_locks: weakref.WeakValueDictionary[str, ManagedLock] = weakref.WeakValueDictionary()
         self.upload_executor: ThreadPoolExecutor | None = None
         self.pending_uploads: dict[str, set[Future[None]]] = {}
+        # Per checkpoint artifact name, the upload submitted last. A later upload of the name logs its version after
+        # it, so that the versions of one name keep the order of the commits.
+        self.last_uploads: dict[str, Future[None]] = {}
         self.closed = False
         self._run_configs: dict[str, dict[str, Any]] = {}
         self._client_lock = RLock()
@@ -270,13 +273,16 @@ class WandbExperimentTracker(ExperimentTracker):
             return lock
 
     def submit_checkpoint_upload(self, run_id: str, run: Any, event: TrainingExperimentEvent) -> None:
+        name = checkpoint_artifact_name(event)
         with self._lock:
             if self.closed:
                 return
             if self.upload_executor is None:
                 self.upload_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="reef-wandb-upload")
-            future: Future[None] = self.upload_executor.submit(self._upload_checkpoint, run_id, run, event)
+            earlier = self.last_uploads.get(name)
+            future: Future[None] = self.upload_executor.submit(self._upload_checkpoint, run_id, run, event, earlier)
             self.pending_uploads.setdefault(run_id, set()).add(future)
+            self.last_uploads[name] = future
 
         def cleanup(done: Future[None]) -> None:
             with self._lock:
@@ -285,6 +291,8 @@ class WandbExperimentTracker(ExperimentTracker):
                     entries.discard(done)
                     if not entries:
                         self.pending_uploads.pop(run_id, None)
+                if self.last_uploads.get(name) is done:
+                    self.last_uploads.pop(name)
 
         future.add_done_callback(cleanup)
 
@@ -732,7 +740,12 @@ class WandbExperimentTracker(ExperimentTracker):
             "produced_artifact_ids": produced.artifact_ids,
         }
 
-    def _upload_checkpoint(self, run_id: str, run: Any, event: TrainingExperimentEvent) -> None:
+    def _upload_checkpoint(
+        self, run_id: str, run: Any, event: TrainingExperimentEvent, earlier: Future[None] | None
+    ) -> None:
+        """Upload the checkpoint of ``event`` as a version of its artifact name. The files are read at once, and the
+        version is logged after ``earlier``, the upload of the same name that was submitted before it, ends. The pool
+        starts uploads in the order of their submission, so ``earlier`` runs or has ended."""
         try:
             client = self._client
             if client is None or event.checkpoint is None:
@@ -743,13 +756,21 @@ class WandbExperimentTracker(ExperimentTracker):
             directory = files.materialize().local_path
             if directory is None:
                 raise RuntimeError(f"snapshot {event.checkpoint.ref.revision} has no local files to upload")
-            identity = event.training_job_id or f"{event.context.scenario}-commit-{event.context.commit_number}"
-            artifact = client.Artifact(name=f"reef-checkpoint-{_artifact_name(identity)}", type="model")
+            artifact = client.Artifact(name=checkpoint_artifact_name(event), type="model")
             artifact.add_dir(str(directory))
+            if earlier is not None:
+                wait([earlier])
             with self._run_lock(run_id):
                 run.log_artifact(artifact)
         except Exception as exc:
             logger.warning("W&B checkpoint upload failed (%s); training will continue", type(exc).__name__)
+
+
+def checkpoint_artifact_name(event: TrainingExperimentEvent) -> str:
+    """The W&B artifact name of the checkpoint of ``event``: one name for each training job, or for each commit of
+    an event without a job."""
+    identity = event.training_job_id or f"{event.context.scenario}-commit-{event.context.commit_number}"
+    return f"reef-checkpoint-{_artifact_name(identity)}"
 
 
 def release_console_writes() -> None:

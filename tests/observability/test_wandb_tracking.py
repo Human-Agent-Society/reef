@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import dataclasses
+import threading
 import time
 from pathlib import Path
 
@@ -166,6 +167,43 @@ def test_upload_checkpoints_reads_the_committed_snapshot_from_the_artifact_store
     (uploaded,) = client.runs[0].artifacts
     assert uploaded.name.startswith("reef-checkpoint-")
     assert uploaded.files == {"weights.txt": "w1"}
+
+
+@pytest.mark.unit
+def test_the_checkpoints_of_one_job_are_logged_in_the_order_of_their_commits(tmp_path: Path) -> None:
+    """Two upload threads read the files of the checkpoints at once, but the versions of one artifact name are logged
+    in the order of the commits, also when a later checkpoint is read first."""
+    checkpoints = []
+    for number in (1, 2):
+        # One store for each checkpoint: a memory store keeps one snapshot.
+        backend = InMemoryRepositoryBackend("math", directory=tmp_path / f"store-{number}")
+        files = tmp_path / f"checkpoint-{number}"
+        files.mkdir()
+        (files / "weights.txt").write_text(f"w{number}")
+        checkpoints.append(Artifact(backend.register(Artifact.local(files), metadata={}), backend))
+    first_read = threading.Event()
+
+    class GatedArtifact(_StubArtifact):
+        """Reads the files of the first checkpoint only once ``first_read`` is set."""
+
+        def add_dir(self, directory: str) -> None:
+            super().add_dir(directory)
+            if self.files == {"weights.txt": "w1"}:
+                assert first_read.wait(10)
+
+    client = _StubClient()
+    client.Artifact = GatedArtifact
+    tracker = _tracker(client, upload_checkpoints=True)
+    tracker.record(dataclasses.replace(_event(commit_number=7), checkpoint=checkpoints[0]))
+    tracker.record(dataclasses.replace(_event(commit_number=8), checkpoint=checkpoints[1]))
+    # The second checkpoint is read while the first waits; its version must not be logged before the first one.
+    deadline = time.monotonic() + 0.5
+    while not client.runs[0].artifacts and time.monotonic() < deadline:
+        time.sleep(0.01)
+    first_read.set()
+    tracker.close()
+    assert [artifact.files for artifact in client.runs[0].artifacts] == [{"weights.txt": "w1"}, {"weights.txt": "w2"}]
+    assert tracker.last_uploads == {}
 
 
 @pytest.mark.unit
