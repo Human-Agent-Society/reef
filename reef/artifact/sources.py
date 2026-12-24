@@ -120,10 +120,12 @@ class S3PrefixFiles(SourceFiles):
     If the only key below ``model/`` is ``model/./weights``, callers use ``weights`` to read that raw key.
     ``version`` is the SHA-256 of sorted path and ETag pairs. ``sha256(path)`` streams the object body in chunks.
     ``copy_into(directory)`` downloads each mapped key to its normalized path under the directory, small objects in
-    ``S3_DOWNLOAD_THREADS`` threads of the one ``client``. Once a download fails, no other download starts, and
-    ``copy_into`` raises ``ArtifactSourceError`` with its key. No thread writes after ``copy_into`` returns or raises,
-    except when a ``KeyboardInterrupt`` ends its wait for the running downloads. Python raises that error only on the
-    main thread, and a Reef service imports on other threads.
+    ``S3_DOWNLOAD_THREADS`` threads of the one ``client``. Each download first checks that no download failed. After a
+    failure, a download starts only if another thread checked before the failure, so at most
+    ``S3_DOWNLOAD_THREADS - 1`` downloads start after it. ``copy_into`` then raises ``ArtifactSourceError`` with the
+    key of a failed download. No thread writes after ``copy_into`` returns or raises, except when a
+    ``KeyboardInterrupt`` ends its wait for the running downloads. Python raises that error only on the main thread,
+    and a Reef service imports on other threads.
     """
 
     def __init__(self, uri: str, client: Any, client_errors: tuple[type[Exception], ...]) -> None:
@@ -213,7 +215,8 @@ class S3PrefixFiles(SourceFiles):
         from boto3.s3.transfer import TransferConfig
 
         # Set by the first download that fails. A free thread can take a queued download before ``wait`` returns and
-        # the pool cancels the rest, so each download looks at it first, and the import downloads nothing more.
+        # the pool cancels the rest, so each download checks it first. A download in another thread that checked just
+        # before the failure still starts: the check and the request are not one step.
         failed = threading.Event()
 
         def _download(path: str, config: TransferConfig) -> None:
