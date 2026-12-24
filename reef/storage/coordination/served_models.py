@@ -73,7 +73,7 @@ class ServedModelsWriter(ServedModels):
         """Make ``weights`` the traffic split of ``scenario``. Empty ``weights`` remove the split.
 
         An artifact can have a weight before it has a route: inference then gives its requests to the active
-        artifact (``InferenceReplica.route``). A withdrawal of the scenario also removes the split.
+        artifact (``RowSelection.route``). A withdrawal of the scenario also removes the split.
         """
 
     @abstractmethod

@@ -30,6 +30,7 @@ from reef.artifact.artifact import Artifact
 from reef.core.http.wire import parse_request_headers
 from reef.core.serving import ServedArtifact
 from reef.core.work.inference import ACTIVE, ScenarioModel
+from reef.inference.api.row_selection import RowSelection
 from reef.inference.api.served_models import ServedModelsCache
 from reef.inference.api.service import InferenceReplica
 from reef.inference.api.startup_status import StartupStatus
@@ -266,7 +267,8 @@ async def relay(
     coordination, storage = stores
     served = ServedArtifact("artifact-1", "http://engine.invalid", "test-model")
     cache, engines = ServedModelsCache(coordination.served_models), FixedEngineClients(handler)
-    replica = InferenceReplica(cache, StartupStatus(cache, coordination.serving_requests, engines), storage, engines)
+    rows = RowSelection(cache, StartupStatus(cache, coordination.serving_requests, engines))
+    replica = InferenceReplica(rows, storage, engines)
     request = make_mocked_request("POST", "/v1/responses", headers={"x-reef-scenario": "reef-codex"})
     await replica.relay_stream(
         request,
