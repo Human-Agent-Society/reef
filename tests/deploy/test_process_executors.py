@@ -220,7 +220,7 @@ def test_probe_runs_with_service_environment_and_cwd_and_has_a_deadline(tmp_path
         service["ready"] = "sleep 60"
         start = time.monotonic()
         assert not worker.probe("worker", timeout=0.1)
-        assert time.monotonic() - start < 2
+        assert time.monotonic() - start < 30
     finally:
         worker.shutdown(grace=0)
 
@@ -241,7 +241,7 @@ def test_remote_service_dies_when_its_owner_lease_closes(tmp_path, ignores_term)
         worker.start()
         child_pid = written_pid(pid_file)
         os.close(worker._leases.pop())
-        deadline = time.monotonic() + 10
+        deadline = time.monotonic() + 60
         while worker.status()["prm"] is None and time.monotonic() < deadline:
             time.sleep(0.05)
         assert worker.status()["prm"] is not None

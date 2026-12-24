@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import dataclasses
 import re
 from pathlib import Path
 
@@ -19,6 +18,7 @@ from reef.config.layout import (
 )
 from reef.config.loading import load_config
 from reef.config.parsing import check_component_sections, normalize_service_config, service_config_from_mapping
+from reef.config.settings import ServiceSettings, service_config_arguments
 from reef.core.errors import DeployConfigError
 from reef.deploy import orchestrator
 from reef.deploy.cli import _apply_overrides, _parse_overrides
@@ -122,6 +122,12 @@ def test_component_yaml_spelling_and_public_references():
     assert translate_references(config, arguments)["reef"]["inference_options"]["custom"] == "9001"
 
 
+def test_a_deployment_refuses_an_execution_role_that_it_does_not_have(tmp_path):
+    raw = {"inference": {"upstream-url": "http://localhost:8000"}, "execution": {"services": "uni"}}
+    with pytest.raises(DeployConfigError, match="execution must be an object with training, rollout or evolution"):
+        orchestrator.resolve_deployment_config(raw, None, tmp_path / "serve.yaml")
+
+
 def test_native_options_reach_the_backend_parser():
     parser = argparse.ArgumentParser()
     parser.add_argument("--lr", type=float)
@@ -180,21 +186,6 @@ def test_null_is_kept_for_optional_fields(tmp_path):
     assert config["reef"]["upstream_api_key"] is None
 
 
-def test_a_local_engine_without_a_model_starts_with_the_first_scenarios_model(tmp_path):
-    raw = {"inference": {"backend": "vllm", "tensor-parallel-size": 2, "options": {"max-model-len": 4096}}}
-    config, _ = orchestrator.resolve_deployment_config(raw, None, tmp_path / "config.yaml")
-    runtime = config["reef"]["runtime"]
-    # The deployment starts only the Reef server; the inference worker starts the engine with a scenario's model.
-    assert [process["name"] for process in config["processes"]] == ["reef"]
-    assert runtime["type"] == "local_engine" and runtime["health_path"] == "/health"
-    command = runtime["command"]
-    assert command[command.index("--model") + 1] == "{model_path}"
-    assert command[command.index("--served-model-name") + 1] == "{served_model_name}"
-    assert command[command.index("--tensor-parallel-size") + 1] == "2" and "--max-model-len=4096" in command
-    assert runtime["base_url"] == f"http://127.0.0.1:{command[command.index('--port') + 1]}"
-    assert not {"upstream_url", "model_path"} & config["reef"].keys()
-
-
 @pytest.mark.parametrize(
     "inference, name",
     [
@@ -238,7 +229,14 @@ def test_a_flag_of_a_setting_that_moved_names_the_new_setting_as_the_file_does(t
 
 @pytest.mark.parametrize(
     "flag",
-    ["recipe.jobs.job-samples", "generator.port", "reef.recipe-host", "training.manager"],
+    [
+        "recipe.jobs.job-samples",
+        "generator.port",
+        "reef.recipe-host",
+        "training.manager",
+        "services",
+        "execution.services.backend",
+    ],
 )
 def test_an_unknown_flag_is_refused_with_the_name_as_typed(tmp_path, flag):
     raw = {"inference": {"upstream-url": "http://localhost:8000"}}
@@ -533,24 +531,6 @@ def test_shipped_reef_yamls_use_the_public_layout():
     assert len(configs) >= 15
 
 
-@pytest.mark.parametrize("num_gpus,tp,valid", [(2, 2, True), (4, 2, False), (0, 1, False)])
-def test_standalone_inference_capacity_is_one_engine(tmp_path, num_gpus, tp, valid):
-    raw = {
-        "inference": {
-            "backend": "sglang",
-            "num-gpus": num_gpus,
-            "tensor-parallel-size": tp,
-        },
-    }
-    if not valid:
-        with pytest.raises(DeployConfigError, match="must equal"):
-            orchestrator.resolve_deployment_config(raw, None, tmp_path / "c")
-        return
-    config, _ = orchestrator.resolve_deployment_config(raw, None, tmp_path / "c")
-    command = config["reef"]["runtime"]["command"]
-    assert command[command.index("--tp") + 1] == str(tp)
-
-
 def test_provider_without_local_model_rejects_gpu_request(tmp_path):
     raw = {
         "inference": {
@@ -562,44 +542,33 @@ def test_provider_without_local_model_rejects_gpu_request(tmp_path):
         orchestrator.resolve_deployment_config(raw, None, tmp_path / "c")
 
 
-def test_the_evaluation_section_sets_the_agent_host_of_a_task_container() -> None:
-    resolved = translate_layout({"reef": {"tokens": ["t"]}, "evaluation": {"agent_host": "10.0.0.5"}})
-
-    assert service_config_from_mapping(resolved).evaluation_agent_host == "10.0.0.5"
-
-
-@pytest.mark.parametrize(("sandboxes", "valid"), [(32, True), (0, False), (True, False)])
-def test_the_evaluation_section_sets_the_sandboxes_that_one_process_holds_at_once(sandboxes, valid) -> None:
-    resolved = translate_layout({"reef": {"tokens": ["t"]}, "evaluation": {"max_sandboxes": sandboxes}})
-
-    if not valid:
-        with pytest.raises(ValueError, match=r"evaluation\.max-sandboxes"):
-            service_config_from_mapping(resolved)
-        return
-    assert service_config_from_mapping(resolved).evaluation_max_sandboxes == sandboxes
-
-
-@pytest.mark.parametrize(("limit", "valid"), [(None, True), (64, True), (0, False), (True, False)])
-def test_the_inference_section_sets_the_most_provider_connections_of_a_service(limit, valid) -> None:
-    resolved = translate_layout({"reef": {"tokens": ["t"]}, "inference": {"connection_limit": limit}})
-
-    if not valid:
-        with pytest.raises(ValueError, match=r"inference\.connection-limit"):
-            service_config_from_mapping(resolved)
-        return
-    assert service_config_from_mapping(resolved).inference_connection_limit == limit
+@pytest.mark.parametrize(
+    ("section", "setting", "value", "refused"),
+    [
+        ("data", "max-task-archive-bytes", 2 * 1024**3, (0, True)),
+        ("evaluation", "agent-host", "10.0.0.5", ()),
+        ("evaluation", "max-sandboxes", 32, (0, True)),
+        ("evaluation", "on-stop", "finish", ("drain",)),
+        ("evaluation", "pin-task-files", True, ("sometimes",)),
+        ("evaluation", "require-prepared-templates", True, ("sometimes",)),
+        ("inference", "connection-limit", 64, (0, True)),
+        ("training", "max-jobs", 4, (0, True)),
+    ],
+)
+def test_a_section_sets_its_setting_and_refuses_a_value_outside_the_domain(section, setting, value, refused):
+    [declared] = [item for item in service_config_arguments() if item.public_name == f"{section}.{setting}"]
+    settings = service_config_from_mapping(translate_layout({section: {setting: value}}))
+    assert getattr(settings, declared.name) == value != getattr(ServiceSettings(), declared.name)
+    for other in refused:
+        with pytest.raises(ValueError, match=rf"{section}\.{setting}"):
+            service_config_from_mapping(translate_layout({section: {setting: other}}))
 
 
-@pytest.mark.parametrize(("on_stop", "valid"), [(None, True), ("requeue", True), ("finish", True), ("drain", False)])
-def test_the_evaluation_section_sets_what_a_stopping_process_does_with_its_rollouts(on_stop, valid) -> None:
-    evaluation = {} if on_stop is None else {"on_stop": on_stop}
-    resolved = translate_layout({"reef": {"tokens": ["t"]}, "evaluation": evaluation})
-
-    if not valid:
-        with pytest.raises(ValueError, match=r"evaluation\.on-stop must be one of requeue, finish"):
-            service_config_from_mapping(resolved)
-        return
-    assert service_config_from_mapping(resolved).evaluation_on_stop == (on_stop or "requeue")
+@pytest.mark.parametrize(("num_gpus", "tensor_parallel_size"), [(4, 2), (0, 1)])
+def test_a_standalone_engine_refuses_gpus_that_it_cannot_use(tmp_path, num_gpus, tensor_parallel_size):
+    inference = {"backend": "sglang", "num-gpus": num_gpus, "tensor-parallel-size": tensor_parallel_size}
+    with pytest.raises(DeployConfigError, match="must equal"):
+        orchestrator.resolve_deployment_config({"inference": inference}, None, tmp_path / "c")
 
 
 @pytest.mark.parametrize(
@@ -623,31 +592,6 @@ def test_the_evaluation_section_limits_how_long_a_stopping_process_finishes_roll
     assert service_config_from_mapping(from_cli).evaluation_finish_timeout_s == 600.0
     default = service_config_from_mapping(translate_layout({"reef": {"tokens": ["t"]}}))
     assert default.evaluation_finish_timeout_s is None
-
-
-@pytest.mark.parametrize(("archive_bytes", "valid"), [(2 * 1024**3, True), (0, False), (True, False)])
-def test_the_data_section_sets_the_largest_task_archive_body(archive_bytes, valid) -> None:
-    resolved = translate_layout({"reef": {"tokens": ["t"]}, "data": {"max-task-archive-bytes": archive_bytes}})
-
-    if not valid:
-        with pytest.raises(ValueError, match=r"data\.max-task-archive-bytes"):
-            service_config_from_mapping(resolved)
-        return
-    assert service_config_from_mapping(resolved).max_task_archive_bytes == archive_bytes
-    default = service_config_from_mapping(translate_layout({"reef": {"tokens": ["t"]}}))
-    assert default.max_task_archive_bytes == 512 * 1024**2
-
-
-@pytest.mark.parametrize(("jobs", "valid"), [(4, True), (0, False), (True, False)])
-def test_the_training_section_sets_the_jobs_that_one_process_runs_at_once(jobs, valid) -> None:
-    resolved = translate_layout({"reef": {"tokens": ["t"]}, "training": {"max_jobs": jobs}})
-
-    if not valid:
-        with pytest.raises(ValueError, match=r"training\.max-jobs"):
-            service_config_from_mapping(resolved)
-        return
-    assert service_config_from_mapping(resolved).training_max_jobs == jobs
-    assert service_config_from_mapping(translate_layout({"reef": {"tokens": ["t"]}})).training_max_jobs == 1
 
 
 def test_the_evaluation_section_names_a_trial_observer_plugin() -> None:
@@ -677,23 +621,3 @@ def test_the_evaluation_section_names_a_task_template_builder_plugin() -> None:
         match=r"evaluation\.task-template-builder .* must name a class that inherits TaskTemplateBuilder",
     ):
         service_config_from_mapping(resolved)
-
-
-def test_task_file_pinning_requires_a_boolean_in_service_settings() -> None:
-    default = service_config_from_mapping(translate_layout({"reef": {"tokens": ["t"]}}))
-    assert default.evaluation_pin_task_files is False
-    assert dataclasses.replace(default, evaluation_pin_task_files=True).evaluation_pin_task_files is True
-    with pytest.raises(ValueError, match=r"evaluation\.pin-task-files must be true or false"):
-        dataclasses.replace(default, evaluation_pin_task_files="false")
-
-
-def test_the_evaluation_section_requires_prepared_templates_only_when_it_says_so() -> None:
-    default = service_config_from_mapping(translate_layout({"reef": {"tokens": ["t"]}}))
-    assert default.evaluation_require_prepared_templates is False
-    resolved = translate_layout({"reef": {"tokens": ["t"]}, "evaluation": {"require_prepared_templates": True}})
-    assert service_config_from_mapping(resolved).evaluation_require_prepared_templates is True
-    resolved = translate_layout({"reef": {"tokens": ["t"]}, "evaluation": {"require_prepared_templates": "sometimes"}})
-    with pytest.raises(ValueError, match=r"evaluation\.require-prepared-templates"):
-        service_config_from_mapping(resolved)
-    with pytest.raises(ValueError, match=r"evaluation\.require-prepared-templates must be true or false"):
-        dataclasses.replace(default, evaluation_require_prepared_templates="yes")
