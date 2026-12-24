@@ -106,11 +106,14 @@ def always_raises(statements: list[ast.stmt]) -> bool:
     )
 
 
-def leaves_early(node: ast.AST) -> bool:
-    """Whether a statement below ``node`` leaves it without a raise. The body of a nested function does not count."""
+def leaves_early(node: ast.AST, exits: tuple[type[ast.stmt], ...] = (ast.Return, ast.Break, ast.Continue)) -> bool:
+    """Whether a statement of ``exits`` below ``node`` leaves it without a raise. A nested function does not count, and
+    a ``break`` or ``continue`` of a loop below ``node`` stays inside it."""
+    if isinstance(node, (ast.For, ast.AsyncFor, ast.While)):
+        exits = (ast.Return,)
     return any(
-        isinstance(child, (ast.Return, ast.Break, ast.Continue))
-        or (not isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)) and leaves_early(child))
+        isinstance(child, exits)
+        or (not isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)) and leaves_early(child, exits))
         for child in ast.iter_child_nodes(node)
     )
 

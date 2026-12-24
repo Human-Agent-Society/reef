@@ -55,6 +55,7 @@ def test_a_break_of_a_convention_is_found(policy: ModuleType, source: str, rule:
         "def read(value: dict[str, Any]) -> list[Any]: ...",
         "try:\n    run()\nexcept Exception as error:\n    raise RunError('no run') from error",
         "try:\n    run()\nexcept OSError:\n    pass",
+        "try:\n    run()\nexcept Exception:\n    for item in items:\n        continue\n    raise",
         "try:\n    run()\nexcept Exception as error:\n    if error.args:\n        raise\n    else:\n        raise RunError",
         "def investigate(): ...\ndelegate = aggregate = navigates = 1",
         "message = '# noqa'",

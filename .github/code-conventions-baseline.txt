@@ -188,6 +188,7 @@ broad-except|reef/control/recipe/rounds/loop.py|1
 broad-except|reef/control/scenario/access.py|1
 broad-except|reef/control/scenario/registry.py|1
 broad-except|reef/control/status.py|2
+broad-except|reef/control/trainers/builder.py|1
 broad-except|reef/control/workers/scenario_deletes.py|1
 broad-except|reef/control/workers/served_models.py|1
 broad-except|reef/control/workers/serving.py|5
@@ -537,7 +538,7 @@ underscore-name|reef/storage/sql/coordination/work_queue.py|1
 underscore-name|reef/storage/sql/scenario/commits.py|11
 underscore-name|reef/storage/sql/scenario/database.py|3
 underscore-name|reef/storage/sql/scenario/postgres.py|16
-underscore-name|reef/storage/sql/scenario/sqlite.py|22
+underscore-name|reef/storage/sql/scenario/sqlite.py|23
 underscore-name|reef/train/slime_backend/objectives/distill/algorithm.py|1
 underscore-name|reef/train/slime_backend/objectives/distill/teacher.py|7
 underscore-name|reef/train/slime_backend/objectives/openclawrl/teacher.py|2

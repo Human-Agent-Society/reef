@@ -563,7 +563,7 @@ def test_user_facing_example_deployments_are_discovered() -> None:
 def test_the_variables_of_an_example_deployment_are_in_the_test_environment(config_path: Path) -> None:
     # A variable without a default reads as an empty string, or stops the load, when nobody sets it.
     # The dump has the values of the file and none of its comments. A reference with a dot names a key of the file.
-    values = yaml.safe_dump(yaml.safe_load(config_path.read_text()), width=float("inf"))
+    values = yaml.safe_dump(yaml.safe_load(config_path.read_text()), width=float("inf"), allow_unicode=True)
     required = set(re.findall(r"\$\{(\w+)(?::\?)?\}", values))
     assert required <= set(_CONFIG_ENV), f"add to _CONFIG_ENV: {sorted(required - set(_CONFIG_ENV))}"
 
