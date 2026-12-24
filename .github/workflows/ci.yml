@@ -474,7 +474,7 @@ jobs:
       - run: |
           python -c "
           import importlib.util, pathlib
-          import reef, reef.deploy
+          import reef, reef.assembly
           import reef_client
           import reef.control.recipe as rp
           from reef.control.recipe.base import Recipe
