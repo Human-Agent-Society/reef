@@ -618,7 +618,10 @@ def job_task_samples(directory: Path) -> Iterator[TaskSample]:
                 files = json.loads(line)["files"]
                 if FILES_DIGEST_PATTERN.fullmatch(files["digest"]) is None:
                     raise ValueError("digest must be 64 lowercase hexadecimal characters")
-                (row,) = decode_rows([line], [Path(files["name"])], directory)
+                name = files["name"]
+                if name in ("", ".", "..") or "/" in name or "\0" in name:
+                    raise ValueError(f"{name!r} is not the name of a directory")
+                (row,) = decode_rows([line], [Path(name)], directory)
             except (KeyError, TypeError, ValueError, RecursionError) as exc:
                 raise ValueError(f"{directory}/{SAMPLES_FILE} line {number} holds no valid task: {exc!r}") from exc
             # ``decode_rows`` refuses a line of another kind, because the task path is then left over.

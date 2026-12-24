@@ -421,6 +421,13 @@ def test_store_backed_reads_keep_existing_posix_task_names_with_backslashes(tmp_
             job_task_files(job)
         with pytest.raises(ValueError, match="64 lowercase hexadecimal"):
             list(job_task_samples(job))
+    # A name that is no directory name could equal the name of another task.
+    line["files"]["digest"] = task.files.digest
+    for bad_name in ("", ".", "..", "other/add", "add/", "a\0b"):
+        line["files"]["name"] = bad_name
+        (job / SAMPLES_FILE).write_text(json.dumps(line) + "\n")
+        with pytest.raises(ValueError, match="is not the name of a directory"):
+            list(job_task_samples(job))
 
 
 @pytest.mark.parametrize("change", [{"repeat": 2}, {"kind": "other"}, {"metadata": None}])
