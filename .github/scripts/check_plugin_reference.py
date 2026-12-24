@@ -96,10 +96,12 @@ def render() -> str:
     modules = kinds()
     lines = title("Plugin kinds", "=")
     lines += [
-        "A plugin is a class that a deployment or a recipe writes and that Reef calls. Each kind below is one module of "
-        "``reef.plugins``: import everything for a plugin of that kind from its module. A setting of the deployment "
-        "file or of a recipe file names the class "
-        "(`Name a class in a setting <../developer-guide/production-interfaces.rst#name-a-class-in-a-setting>`__).",
+        (
+            "A plugin is a class that a deployment or a recipe writes and that Reef calls. Each kind below is one module of "
+            "``reef.plugins``: import everything for a plugin of that kind from its module. A setting of the deployment "
+            "file or of a recipe file names the class "
+            "(`Name a class in a setting <../developer-guide/production-interfaces.rst#name-a-class-in-a-setting>`__)."
+        ),
         "",
         f"This page is generated from ``reef/plugins`` (``{COMMAND}``).",
         "",

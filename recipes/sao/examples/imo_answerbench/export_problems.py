@@ -14,10 +14,10 @@ from datasets import load_dataset
 def main(out_path: str) -> None:
     data = load_dataset("OpenEvals/IMO-AnswerBench", split="train")
     with open(out_path, "w") as out:
-        for idx, row in enumerate(data):
-            out.write(
-                json.dumps({"problem_idx": idx, "problem": row["Problem"], "gold": str(row["Short Answer"])}) + "\n"
-            )
+        out.writelines(
+            json.dumps({"problem_idx": idx, "problem": row["Problem"], "gold": str(row["Short Answer"])}) + "\n"
+            for idx, row in enumerate(data)
+        )
     print(f"wrote {len(data)} problems to {out_path}")
 
 

@@ -132,6 +132,7 @@ class ServedModelsPublisher(IntervalWorker):
         self.scenario_locks: dict[str, threading.Lock] = {}
         self.publish_threads = ThreadPoolExecutor(PUBLISH_THREADS, thread_name_prefix="reef-publish")
         self.publishing: dict[str, Future[None]] = {}
+        self.next_lease_extend_at: float = 0.0
 
     @property
     def held(self) -> bool:
@@ -162,6 +163,7 @@ class ServedModelsPublisher(IntervalWorker):
                 raise ReefError(
                     f"control instance {None if holder is None else holder.instance_id} holds the control lease"
                 )
+        self.next_lease_extend_at = 0.0
 
     def start(self) -> None:
         """Take the lease synchronously and start renewal before the dispatcher loads any scenarios."""
@@ -197,24 +199,25 @@ class ServedModelsPublisher(IntervalWorker):
 
         The read is not a use of the scenario (``ScenarioRegistry.touch``): ``run_once`` reads every loaded scenario
         on each interval, and a use on each read would keep an idle scenario loaded."""
-        current = self.registry.get_optional(scenario)
-        if current is None:
-            return None
-        if current.runtime is None or not current.runtime.serves_requests or not current.serves:
-            return WITHDRAWAL
-        aliases = tuple(
-            status["active"] for status in current.artifact_status().values() if status["active"] is not None
-        )
-        return ServePayload(
-            ServeRequest(
-                current.serving_artifact_id(),
-                current.artifact_selection(),
-                aliases,
-                dict(current.artifact_catalog.served_beside()),
-                current.served_serving_config(),
-                model=current.named_model,
+        with self.registry.lock_for(scenario):
+            current = self.registry.get_optional(scenario)
+            if current is None:
+                return None
+            if current.runtime is None or not current.runtime.serves_requests or not current.serves:
+                return WITHDRAWAL
+            aliases = tuple(
+                status["active"] for status in current.artifact_status().values() if status["active"] is not None
             )
-        )
+            return ServePayload(
+                ServeRequest(
+                    current.serving_artifact_id(),
+                    current.artifact_selection(),
+                    aliases,
+                    dict(current.artifact_catalog.served_beside()),
+                    current.served_serving_config(),
+                    model=current.named_model,
+                )
+            )
 
     def write_traffic_weights(self, scenario: str, weights: Mapping[str, int]) -> None:
         """Make ``weights`` the traffic split of ``scenario`` (``ServedModelsWriter.write_traffic_weights``)."""
@@ -305,14 +308,16 @@ class ServedModelsPublisher(IntervalWorker):
         # A fresh epoch requires a fresh dispatcher. Never carry loaded trainers across an expiry.
         if self.lease is None:
             return False
-        state = self.coordination.control_lease.extend(self.instance_id, now=moment)
-        if state is None or state.number != self.lease.number:
-            self.lease = None
-            self.stopped.set()
-            logger.error("control instance %s lost the control lease", self.instance_id)
-            self.instance.control_lease_lost()
-            return False
-        self.lease = state
+        if moment >= self.next_lease_extend_at:
+            state = self.coordination.control_lease.extend(self.instance_id, now=moment)
+            if state is None or state.number != self.lease.number:
+                self.lease = None
+                self.stopped.set()
+                logger.error("control instance %s lost the control lease", self.instance_id)
+                self.instance.control_lease_lost()
+                return False
+            self.lease = state
+            self.next_lease_extend_at = moment + self.coordination.control_lease.lease_seconds / 3
         self.publishing = {name: running for name, running in self.publishing.items() if not running.done()}
         for current in self.registry.loaded_scenarios():
             if current.name not in self.publishing:

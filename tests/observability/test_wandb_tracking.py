@@ -71,8 +71,13 @@ class _StubClient:
 
 
 class _StubConfig(dict):
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.updates = 0
+
     def update(self, *args, allow_val_change=False, **kwargs) -> None:
         del allow_val_change
+        self.updates += 1
         super().update(*args, **kwargs)
 
 
@@ -164,6 +169,7 @@ def test_generic_wandb_provider_records_committed_backend_event() -> None:
     event = _event()
 
     correlation = tracker.correlation_metrics(event.context)
+    assert client.init_calls == []
     tracker.record(event)
 
     assert correlation == {
@@ -184,12 +190,12 @@ def test_generic_wandb_provider_records_committed_backend_event() -> None:
         "reef": {
             "scenario": "math",
             "recipe": "openclawrl",
-            "backend": None,
+            "backend": "ExampleTrainingBackend",
             "model": "Qwen/test",
             "run_segment": 0,
             "source_artifact_ids": {"weights": "artifact:7"},
         },
-        "backend": {},
+        "backend": {"runtime": "custom", "optimizer": "adamw"},
         "training": {"global_batch_size": 2, "lr": 1e-6},
     }
     assert client.runs[0].config["reef"]["backend"] == "ExampleTrainingBackend"
@@ -613,3 +619,121 @@ def test_initialize_run_releases_console_writes_and_disables_wandb_console(monke
     assert stdout.write == original_stdout_write
     assert stderr.write == original_stderr_write
     assert init_calls[0]["settings"] == {"console": "off"}
+
+
+@pytest.mark.unit
+def test_load_client_releases_console_writes_after_importing_wandb(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+    import types
+
+    from reef.observability import wandb as wandb_module
+
+    events: list[str] = []
+    fake_wandb = types.ModuleType("wandb")
+    monkeypatch.setitem(sys.modules, "wandb", fake_wandb)
+    monkeypatch.setattr(wandb_module, "release_console_writes", lambda: events.append("released"))
+    tracker = WandbExperimentTracker(WandbSettings(enabled=True, mode="offline"), model=None, training_config={})
+    assert tracker._load_client() is fake_wandb
+    assert events == ["released"]
+
+
+@pytest.mark.unit
+def test_blocking_init_on_one_scenario_does_not_block_another_and_skips_unchanged_config() -> None:
+    import threading
+
+    init_started = threading.Event()
+    release_init = threading.Event()
+
+    class BlockingClient(_StubClient):
+        def init(self, **kwargs):
+            if kwargs["group"] == "pg/slow":
+                init_started.set()
+                assert release_init.wait(timeout=5.0)
+            return super().init(**kwargs)
+
+    client = BlockingClient()
+    tracker = _tracker(client)
+    slow_thread = threading.Thread(target=tracker.record, args=(_event(scenario="slow"),))
+    slow_thread.start()
+    fast_event = _event(scenario="fast")
+
+    def record_fast() -> None:
+        tracker.record(fast_event)
+        tracker.record(_event(scenario="fast", commit_number=8, run_step=1))
+
+    fast_thread = threading.Thread(target=record_fast)
+    try:
+        assert init_started.wait(timeout=5.0)
+        # The fast scenario's records end while the slow scenario's initialization still waits.
+        fast_thread.start()
+        fast_thread.join(timeout=5.0)
+        assert not fast_thread.is_alive(), "the slow scenario's initialization blocked another scenario"
+        assert tracker.experiment_run(fast_event.context) is not None
+    finally:
+        release_init.set()
+        slow_thread.join(timeout=5.0)
+        fast_thread.join(timeout=5.0)
+    assert not slow_thread.is_alive()
+    groups = [call["group"] for call in client.init_calls]
+    assert sorted(groups) == ["pg/fast", "pg/slow"], "the slow scenario's run started too"
+    fast_run = next(
+        run for run, call in zip(client.runs, client.init_calls, strict=True) if call["group"] == "pg/fast"
+    )
+    assert fast_run.config.updates == 0
+
+
+def test_a_namespace_write_that_waits_beside_a_train_from_never_reopens_the_finished_run() -> None:
+    import threading
+
+    client = _StubClient()
+    tracker = _tracker(client)
+    context = _context()
+    scenario_logger = tracker.bind_scenario(
+        scenario=context.scenario,
+        recipe=context.recipe,
+        source_artifacts=context.source_artifacts,
+        run_segment=0,
+    )
+    picked = threading.Event()
+    release = threading.Event()
+    run_lock = tracker._run_lock
+
+    def pausing_run_lock(run_id: str):
+        # The namespace write has picked its run and waits before its run lock.
+        if threading.current_thread().name == "namespace" and not picked.is_set():
+            picked.set()
+            assert release.wait(timeout=5.0)
+        return run_lock(run_id)
+
+    tracker._run_lock = pausing_run_lock  # type: ignore[method-assign]
+    write = threading.Thread(
+        target=scenario_logger.log, args=({"records/unread_count": 1},), kwargs={"namespace": "operations"}
+    )
+    write.name = "namespace"
+    rotation = threading.Thread(
+        target=tracker.record_train_from,
+        args=(
+            TrainFromExperimentEvent(
+                scenario=context.scenario,
+                recipe=context.recipe,
+                commit_number=8,
+                run_segment=0,
+                start_artifacts=context.source_artifacts,
+            ),
+        ),
+    )
+    write.start()
+    try:
+        assert picked.wait(timeout=5.0)
+        rotation.start()
+        rotation.join(timeout=0.3)
+    finally:
+        release.set()
+        write.join(timeout=5.0)
+        rotation.join(timeout=5.0)
+    assert not write.is_alive() and not rotation.is_alive()
+    # The write went to the run it picked before that run finished; the next segment opened once and starts clean.
+    assert len(client.init_calls) == 2
+    first, second = client.runs
+    assert first.finished and [row["operations/records/unread_count"] for row, _ in first.logged] == [1]
+    assert not second.finished and second.logged == []

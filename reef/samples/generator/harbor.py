@@ -190,7 +190,7 @@ def missing_copy_sources(dockerfile: str, environment: Mapping[str, str]) -> lis
     missing: list[str] = []
     for line in dockerfile_logical_lines(dockerfile):
         for source in copy_sources(line):
-            path = source[2:] if source.startswith("./") else source
+            path = source.removeprefix("./")
             path = path.rstrip("/")
             if path in ("", "."):
                 continue

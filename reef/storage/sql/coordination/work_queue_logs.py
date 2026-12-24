@@ -9,7 +9,7 @@ from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from reef.core.work.queue import WorkLogLine
-from reef.storage.coordination.work_queue import WorkLogs, check_log_page
+from reef.storage.coordination.work_queue import WorkConflictError, WorkLogs, check_log_page
 from reef.storage.sql.coordination.database import CoordinationDatabase
 from reef.storage.sql.coordination.work_queue_rows import SQLWorkPart, queue_operation
 
@@ -35,7 +35,10 @@ class SQLWorkLogs(WorkLogs, SQLWorkPart):
         lines: Sequence[WorkLogLine],
         *,
         created_sequence: int | None = None,
+        refuse_conflicts: bool = False,
     ) -> None:
+        """``WorkLogs.append``; with ``refuse_conflicts``, ``WorkConflictError`` when a stored line of a number of
+        ``lines`` differs from the new one, checked in the transaction of the write, so none of ``lines`` is kept."""
         if not lines:
             return
         log = self.database.tables.work_log
@@ -53,6 +56,7 @@ class SQLWorkLogs(WorkLogs, SQLWorkPart):
             for line in lines
         ]
         items = self.database.tables.work_item
+        batch_size = 100
         with self.database.connection(write=True) as connection:
             if created_sequence is not None:
                 current = connection.scalar(
@@ -62,11 +66,31 @@ class SQLWorkLogs(WorkLogs, SQLWorkPart):
                 )
                 if current != created_sequence:
                     return
-            dialect_insert = sqlite_insert if connection.dialect.name == "sqlite" else postgresql_insert
-            statement = dialect_insert(log).on_conflict_do_nothing(
-                index_elements=["queue", "item_id", "attempt", "number"]
-            )
-            connection.execute(statement, rows)
+            insert = sqlite_insert if connection.dialect.name == "sqlite" else postgresql_insert
+            for start in range(0, len(rows), batch_size):
+                connection.execute(
+                    insert(log)
+                    .values(rows[start : start + batch_size])
+                    .on_conflict_do_nothing(index_elements=["queue", "item_id", "attempt", "number"])
+                )
+            if refuse_conflicts:
+                numbers = [line.number for line in lines]
+                stored = {
+                    int(row["number"]): WorkLogLine(
+                        int(row["number"]), float(row["at"]), row["level"], row["logger"], row["message"]
+                    )
+                    for row in connection.execute(
+                        select(log).where(
+                            log.c.queue == queue,
+                            log.c.item_id == item_id,
+                            log.c.attempt == attempt,
+                            log.c.number >= min(numbers),
+                            log.c.number <= max(numbers),
+                        )
+                    ).mappings()
+                }
+                if any(stored.get(line.number, line) != line for line in lines):
+                    raise WorkConflictError("log number already has different content")
 
     @queue_operation
     def read(

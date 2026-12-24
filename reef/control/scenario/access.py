@@ -10,9 +10,13 @@ from threading import Lock, Thread, current_thread
 
 from reef.control.scenario.registry import ScenarioRegistry
 from reef.control.scenario.scenario import Scenario
+from reef.storage.scenario.commits import UNLOCATED_SNAPSHOT
 from reef.storage.scenario.store import recipe_sha256
 
 logger = logging.getLogger(__name__)
+
+#: Commit operations that a follower process can apply in place without rebuilding the Scenario.
+INCREMENTAL_FOLLOW_OPERATIONS = frozenset({"activate", "serve", "stop_serving"})
 
 
 class ScenarioAccess:
@@ -73,12 +77,43 @@ class ScenarioAccess:
         new instance is in the registry's table, or when ``current`` left the table, and raises the load's error.
         """
         history = current.store.history()
+        settings = self.registry.storage.read_settings(current.name)
         behind = bool(history) and history[-1].commit_number > current.commit_number
-        if (
-            not behind
-            and recipe_sha256(self.registry.storage.read_settings(current.name).recipe) == current.recipe_sha256
-        ):
+        recipe_changed = recipe_sha256(settings.recipe) != current.recipe_sha256
+        if not behind and not recipe_changed:
             return None
+        if (
+            behind
+            and not recipe_changed
+            and current.store.durable
+            and settings.samples_config == current.samples_config
+        ):
+            new_records = tuple(record for record in history if record.commit_number > current.commit_number)
+            contiguous = bool(new_records) and all(
+                record.commit_number == current.commit_number + offset + 1 for offset, record in enumerate(new_records)
+            )
+            incremental = contiguous and all(
+                record.operation in INCREMENTAL_FOLLOW_OPERATIONS
+                and not record.sets_training_start
+                and not record.consumed_ids
+                and record.algorithm_state is None
+                and record.snapshot != UNLOCATED_SNAPSHOT
+                for record in new_records
+            )
+            if incremental:
+                with current.commits.publication_lock:
+                    for record in new_records:
+                        if record.selection is not None:
+                            current.repository.remember_selection(record.snapshot, record.selection)
+                        if record.activates or record.trained_artifact:
+                            current.repository.follow_commit(
+                                record.snapshot,
+                                activates=record.activates,
+                                trained_artifact=record.trained_artifact,
+                            )
+                        current.commits.advance_to(record)
+                    self.registry.apply_stored_settings_in_place(current, settings)
+                return None
         with self.lock:
             if self.closed:
                 return None

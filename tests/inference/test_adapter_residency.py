@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from reef.core.weight_layout import WeightFiles
-from reef.inference.contracts import AdapterEngine, InferenceOwnerLostError
+from reef.inference.engine_contracts import AdapterEngine
 from reef.inference.residency import (
     AdapterCapacityExhaustedError,
     AdapterEvictionFailedError,
@@ -15,6 +15,7 @@ from reef.inference.residency import (
     AdapterResidencyManager,
     adapter_name,
 )
+from reef.inference.types import InferenceOwnerLostError
 
 #: The adapter directory every test load names; the fake engine reads no files.
 FILES = WeightFiles(Path("adapter"), "adapter")

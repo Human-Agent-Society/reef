@@ -9,7 +9,7 @@ from unittest.mock import Mock
 from tests.support.coordination import memory_coordination
 
 from reef.config.settings import ServiceSettings
-from reef.control.recipe.round_worker import RoundTrialWorker
+from reef.control.recipe.rounds.worker import RoundTrialWorker
 from reef.control.scenario.live_objects import LiveObjects
 from reef.deploy.server.startup import add_server_workers
 from reef.evaluation.service.worker import EvaluationRolloutWorker

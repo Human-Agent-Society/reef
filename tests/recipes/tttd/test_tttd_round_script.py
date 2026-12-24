@@ -12,7 +12,7 @@ from tests.support.records import inference, report
 from tests.support.round_scripts import REPLY, ServedReef, current_resume, run_round
 from tests.support.stale_samples import StaleSampleTests
 
-from reef.control.recipe.round_store import scenario_recipe_rounds
+from reef.control.recipe.rounds.store import scenario_recipe_rounds
 from reef.core.recipe_rounds.manifest import read_recipe_manifest
 from reef.core.trajectory.atif import trajectory_reward
 

@@ -12,6 +12,7 @@ from reef.core.work.queue import FINAL_STATES, HELD_STATES, WorkItem
 from reef.storage.coordination.work_queue import LEASE_EXPIRED_ERROR, WorkMaintenance, clock
 from reef.storage.sql.coordination.database import WORK_SEQUENCE
 from reef.storage.sql.coordination.work_queue_rows import SQLWorkPart, SQLWorkQueueBase, item_from_row, queue_operation
+from reef.storage.sql.tables import batches
 
 
 class SQLWorkMaintenance(WorkMaintenance, SQLWorkPart):
@@ -38,6 +39,11 @@ class SQLWorkMaintenance(WorkMaintenance, SQLWorkPart):
             )
             .limit(1)
         )
+
+    def has_expired(self, *, now: float | None = None) -> bool:
+        """Whether at least one held work item's lease has expired, checked without acquiring ``WORK_SEQUENCE``."""
+        with self.database.read() as connection:
+            return connection.execute(self.any_expired, {"look_moment": clock(now)}).first() is not None
 
     @queue_operation
     def requeue_expired(self, *, now: float | None = None, limit: int | None = None) -> tuple[WorkItem, ...]:
@@ -93,14 +99,9 @@ class SQLWorkMaintenance(WorkMaintenance, SQLWorkPart):
                 )
             ),
         )
-        statement = delete(self.table).where(
+        candidates = select(self.table.c.queue, self.table.c.item_id).where(
             self.table.c.state.in_(sorted(FINAL_STATES)), self.table.c.ended_at < finished_before, not_(latest_serving)
         )
-        for queue, item_ids in (keep or {}).items():
-            if item_ids:
-                statement = statement.where(
-                    not_(and_(self.table.c.queue == queue, self.table.c.item_id.in_(sorted(item_ids))))
-                )
         log = self.database.tables.work_log
         orphan_lines = delete(log).where(
             not_(
@@ -111,8 +112,36 @@ class SQLWorkMaintenance(WorkMaintenance, SQLWorkPart):
                 )
             )
         )
+        keep_sets = {queue: set(item_ids) for queue, item_ids in (keep or {}).items() if item_ids}
         with self.database.write(WORK_SEQUENCE) as (connection, _counter):
-            deleted = int(connection.execute(statement).rowcount or 0)
+            if not keep_sets:
+                deleted = int(
+                    connection.execute(
+                        delete(self.table).where(
+                            self.table.c.state.in_(sorted(FINAL_STATES)),
+                            self.table.c.ended_at < finished_before,
+                            not_(latest_serving),
+                        )
+                    ).rowcount
+                    or 0
+                )
+            else:
+                to_delete: dict[str, list[str]] = {}
+                for queue_name, item_id in connection.execute(candidates).all():
+                    if item_id not in keep_sets.get(queue_name, ()):
+                        to_delete.setdefault(queue_name, []).append(item_id)
+                deleted = 0
+                for queue_name, ids in to_delete.items():
+                    for batch in batches(ids):
+                        deleted += int(
+                            connection.execute(
+                                delete(self.table).where(
+                                    self.table.c.queue == queue_name,
+                                    self.table.c.item_id.in_(batch),
+                                )
+                            ).rowcount
+                            or 0
+                        )
             connection.execute(orphan_lines)
             return deleted
 

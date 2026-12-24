@@ -138,19 +138,21 @@ def resolved_job(
     if backends is None:
         raise ValueError(f"job {job.job_id} starts from a snapshot, and this worker opens no artifact store")
     backend = backends(job.scenario)
+    ref = backend.resolve_snapshot(named.revision)
     snapshot = Artifact(
-        backend.resolve_snapshot(named.revision),
-        Repository(backend, backend.current(), local_dir=local_artifact_dir),
+        ref,
+        Repository(backend, ref, local_dir=local_artifact_dir),
+        metadata=backend.snapshot_metadata(ref),
     )
-    materialized = snapshot.materialize()
-    manifest = materialized.components
+    manifest = snapshot.components
     # A snapshot of one component is that component, whatever the trainer calls it.
-    whole = job.component is None or manifest is None or manifest.single
-    artifact = materialized if whole else materialized.component(cast(str, job.component))
+    selected = None if job.component is None or manifest is None or manifest.single else cast(str, job.component)
+    start_files = component.facts.start_files
     if named.root is None:
+        artifact = snapshot.component_files(selected, start_files)
         start = component.snapshot_start(artifact)
     else:
-        start = component.root_start(ScenarioRoot(artifact, named.root))
+        start = component.root_start(ScenarioRoot(snapshot, named.root, component=selected, files=start_files))
     if SnapshotStart.from_text(start) is not None:
         raise InternalError(f"the {component.facts.name} training component made a start that names a snapshot")
     return replace(job, start=start)

@@ -114,8 +114,10 @@ def card(p, x, y, w, kind, title, line, number=None, dashed=False):
     """A box: an optional step number, a title, and one line."""
     dash = ' stroke-dasharray="6 4"' if dashed else ""
     out = [
-        f'<rect x="{x}" y="{y}" width="{w}" height="{BOX_H}" rx="9" fill="{p["card"]}" '
-        f'stroke="{p[kind]}" stroke-width="1.4"{dash}/>'
+        (
+            f'<rect x="{x}" y="{y}" width="{w}" height="{BOX_H}" rx="9" fill="{p["card"]}" '
+            f'stroke="{p[kind]}" stroke-width="1.4"{dash}/>'
+        )
     ]
     title_x = x + 18
     if number is not None:
