@@ -1770,6 +1770,21 @@ def test_a_staged_load_whose_answer_is_lost_loads_again_into_replaced_engines(
     assert not default_group(server).pins.uncertain
 
 
+def test_a_repeated_load_retires_the_earlier_request_for_good(component, server, tmp_path):
+    services = component[3]
+    _, backend = pinned_service(component, server)
+    files = marker_files(tmp_path, "first")
+    # The component still receives the first request when control, which lost it, sends the same load again.
+    lost = backend.stage_weight_files(files, runtime_load_id="base:1")
+    wait_until(lambda: "base:1" in default_group(server).load_requests)
+    backend.load_weight_files(files, adapter_name=None, runtime_load_id="base:1")
+    backend.load_weight_files(marker_files(tmp_path, "second"), adapter_name=None, runtime_load_id="base:2")
+    with pytest.raises(RuntimeError, match="repeated request for the same load"):
+        lost.load()
+    assert services[0].engines.marker == "second" and backend.runtime_load_ids() == ["base:2"]
+    assert not default_group(server).pins.uncertain and default_group(server).load_requests == {}
+
+
 @pytest.mark.parametrize(
     ("status", "unreachable"), [(408, True), (502, True), (504, True), (500, False), (503, False)]
 )

@@ -16,8 +16,8 @@ from uuid import uuid4
 from aiohttp import web
 
 from reef.core.http import remote
-from reef.core.weight_layout import WeightFiles
-from reef.inference.remote.engine_group import LoadedAdapter
+from reef.core.weight_layout import WeightFiles, WeightLayout
+from reef.inference.remote.engine_group import EngineGroup, LoadedAdapter
 from reef.inference.remote.server_control import EngineControl, control_call
 
 UPLOAD_CHUNK_BYTES = 1024 * 1024
@@ -233,6 +233,27 @@ class RemoteInferenceWeights:
             layout, adapter_name, runtime_load_id, path = remote.weight_fields(request.query)
         except ValueError as exc:
             raise web.HTTPBadRequest(text=str(exc)) from exc
+        # A repeated load retires the earlier request with its ID, which can still run after control stopped waiting.
+        request_token = object()
+        if runtime_load_id is not None:
+            group.load_requests[runtime_load_id] = request_token
+        try:
+            return await self.receive_load(request, group, layout, adapter_name, runtime_load_id, path, request_token)
+        finally:
+            if runtime_load_id is not None and group.load_requests.get(runtime_load_id) is request_token:
+                group.load_requests.pop(runtime_load_id)
+
+    async def receive_load(
+        self,
+        request: web.Request,
+        group: EngineGroup,
+        layout: WeightLayout,
+        adapter_name: str | None,
+        runtime_load_id: str | None,
+        path: str | None,
+        request_token: object,
+    ) -> web.StreamResponse:
+        """Receive the weight files of one load request, and load them unless a repeated request retired it."""
         # Only an uploaded directory is this component's own, to remove after the load.
         uploaded = path is None
         if path is not None:
@@ -322,6 +343,8 @@ class RemoteInferenceWeights:
             async with self.control.lock(request, group):
                 backend = group.running_backend()
                 pins = group.pins
+                if runtime_load_id is not None and group.load_requests.get(runtime_load_id) is not request_token:
+                    raise web.HTTPConflict(text="a repeated request for the same load replaced this one")
                 if pins.enabled:
                     if pins.uncertain or pins.accepting or pins.active:
                         raise web.HTTPConflict(

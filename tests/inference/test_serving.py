@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import threading
-from concurrent.futures import ThreadPoolExecutor, wait
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -1255,12 +1255,30 @@ def test_a_shutdown_while_the_weights_are_sent_leaves_the_engines_alone(tmp_path
     assert runtime.served_artifact("w1", "math") is None
 
 
-def test_an_activation_of_the_served_artifact_waits_for_the_one_in_progress(tmp_path, monkeypatch):
+class SignallingLock:
+    """A lock that sets ``contended`` when a caller asks for it while another one holds it."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.contended = threading.Event()
+
+    def __enter__(self) -> None:
+        if not self.lock.acquire(blocking=False):
+            self.contended.set()
+            self.lock.acquire()
+
+    def __exit__(self, *error: object) -> None:
+        self.lock.release()
+
+
+@pytest.mark.parametrize("later", ["activate the served artifact", "release"])
+def test_a_later_call_waits_for_the_activation_in_progress_and_decides_what_serves(tmp_path, monkeypatch, later):
     engines = Engines()
     runtime = opened(FullWeightServingRuntime(RunningEngines(engines), Handler(), model_path="toy"))
     first = published_snapshot(saved_full_weights(tmp_path / "w1"), "w1")
     second = published_snapshot(saved_full_weights(tmp_path / "w2"), "w2")
     runtime.activate_checkpoint(first, scenario="math")
+    lock = runtime.activation_lock = SignallingLock()
     stage = engines.stage_weight_files
     sending, release = threading.Event(), threading.Event()
 
@@ -1273,14 +1291,20 @@ def test_an_activation_of_the_served_artifact_waits_for_the_one_in_progress(tmp_
     try:
         with ThreadPoolExecutor(2) as pool:
             newer = pool.submit(runtime.activate_checkpoint, second, scenario="math")
-            assert sending.wait(5)
-            again = pool.submit(runtime.activate_checkpoint, first, scenario="math")
             try:
-                assert wait([again], timeout=0.1).done == set()
+                assert sending.wait(5)
+                if later == "release":
+                    last = pool.submit(runtime.release_checkpoint)
+                else:
+                    last = pool.submit(runtime.activate_checkpoint, first, scenario="math")
+                assert lock.contended.wait(5)
+                assert not last.done()
             finally:
                 release.set()
             newer.result(timeout=5)
-            again.result(timeout=5)
-        assert runtime.served_artifact("w1", "math") is not None and runtime.served_artifact("w2", "math") is None
+            last.result(timeout=5)
+        assert runtime.served_artifact("w2", "math") is None
+        assert (runtime.served_artifact("w1", "math") is None) is (later == "release")
+        assert engines.events[-1] == ("pause" if later == "release" else "resume")
     finally:
         runtime.shutdown()
