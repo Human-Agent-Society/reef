@@ -72,8 +72,6 @@ from reef.train.step_scheduling import StepScheduling
 from reef.train.types.commits import PreparedCommit
 from reef.train.types.results import TrainingCommit
 
-NUM_GPUS = 0
-
 
 def sao_pipeline(context: PipelineContext, *, accept_multi_turn: bool = False) -> TrainingPipeline:
     return TrainingPipeline(
