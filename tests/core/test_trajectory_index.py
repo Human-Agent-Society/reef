@@ -199,3 +199,9 @@ def test_forgetting_a_call_keeps_it_while_a_later_call_links_to_it() -> None:
     assert index.trajectory("call-2") == ("call-1", "call-2")
     assert index.trajectory("call-3") == ()
     assert index.trajectory("plain") == ()
+    # The release of its last later call leaves nothing that needs it.
+    index.forget(["call-2"])
+    assert index.trajectory("call-2") == () and index.trajectory("call-1") == ("call-1",)
+    index.forget(["call-1", "call-1", "missing"])
+    assert index.trajectory("call-1") == ()
+    assert all(index.by_list.values())
