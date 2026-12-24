@@ -386,6 +386,18 @@ def test_the_backend_head_is_read_again_only_when_another_process_or_a_failure_c
     assert reads == []
     repository.synchronize_checkpoint(read_head=True)
     assert reads == [first]
+
+    def _unavailable(self: InMemoryRepositoryBackend) -> SnapshotRef:
+        raise ArtifactPublicationError("storage unavailable")
+
+    # A failed read leaves the head unknown, so the next synchronization reads it.
+    with monkeypatch.context() as patch:
+        patch.setattr(InMemoryRepositoryBackend, "current", _unavailable)
+        with pytest.raises(ArtifactPublicationError):
+            repository.synchronize_checkpoint(read_head=True)
+    reads.clear()
+    repository.synchronize_checkpoint()
+    assert reads == [first]
     # A follower learns of a commit whose snapshot another process published beside the chain: the head moves to it.
     second = backend.publish(trained, expected_parent=first, advance_head=False)
     repository.follow_commit(second, activates=True, trained_artifact=True)

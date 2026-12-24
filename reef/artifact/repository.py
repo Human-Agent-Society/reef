@@ -184,8 +184,8 @@ class Repository(ArtifactRepository):
         outside Reef does not clear ``backend_head``, so only a read finds it."""
         checkpoint = self.require_checkpoint_artifact()
         # A failure below leaves the head unknown.
-        known = None if read_head else self.backend_head
-        head, self.backend_head = known or self.backend.current(), None
+        known, self.backend_head = None if read_head else self.backend_head, None
+        head = known or self.backend.current()
         if head != checkpoint:
             if checkpoint.parent_revision is None:
                 raise ArtifactConflictError("a committed checkpoint without a parent cannot repair a different head")

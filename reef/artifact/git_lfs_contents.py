@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 
 from reef.artifact.artifact import (
     MANIFEST_FILE,
+    ArtifactError,
     ArtifactMaterializationError,
     ArtifactNotFoundError,
     ArtifactPublicationError,
@@ -162,8 +163,14 @@ class GitLFSContents(StoredContents):
             commit = self.workspace.commit(
                 changes + text_change(".gitattributes", LFS_ATTRIBUTES), parent=None, message="store content"
             )
-            self.workspace.upload_objects(object_ids)
-            self.workspace.push(RefUpdate(ref_name, commit))
+            try:
+                self.workspace.upload_objects(object_ids)
+                self.workspace.push(RefUpdate(ref_name, commit))
+            except (ArtifactError, OSError):
+                # The clone's ref of the commit keeps its objects, and a discard finds no commit when the repository
+                # has no ref. When the push made the ref and its answer was lost, a discard deletes that ref.
+                self.workspace.forget_commits((commit,))
+                raise
 
     def commit(self, name: str) -> str:
         """The commit of the stored content ``name``; ``ArtifactNotFoundError`` when the repository has none."""

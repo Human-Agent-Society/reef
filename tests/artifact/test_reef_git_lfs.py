@@ -1227,6 +1227,31 @@ def test_a_discard_deletes_the_refs_of_the_clone_that_keep_the_content(tmp_path:
 
 
 @pytest.mark.integration
+def test_a_store_whose_push_fails_keeps_no_ref_of_the_clone(
+    tmp_path: Path, fake_git_lfs: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backend = GitLFSRepositoryBackend(
+        "agent", tmp_path / "artifacts.git", work_dir=tmp_path / "work", cache_dir=tmp_path / "cache"
+    )
+    files = root_tree(tmp_path / "files", {"AGENTS.md": "staged"}).local_path
+    assert files is not None
+    clone = backend.contents.workspace.clone_dir
+
+    def refused(self: GitWorkspace, *updates: RefUpdate, atomic: bool = True) -> None:
+        raise ArtifactPublicationError("push refused")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(GitWorkspace, "push", refused)
+        with pytest.raises(ArtifactPublicationError, match="push refused"):
+            backend.contents.store("staged:1", files)
+    assert run_git("for-each-ref", "refs/reef-commits/", cwd=clone) == ""
+    with pytest.raises(ArtifactNotFoundError):
+        backend.contents.commit("staged:1")
+    backend.contents.store("staged:1", files)
+    assert files_of(backend.contents.materialize("staged:1")) == {"AGENTS.md": "staged"}
+
+
+@pytest.mark.integration
 @pytest.mark.parametrize("kind", ["memory", "git"])
 def test_a_backend_publishes_a_snapshot_of_stored_content_and_bound_artifacts_by_name(
     kind: str, tmp_path: Path, fake_git_lfs: None
