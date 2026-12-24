@@ -18,7 +18,7 @@ What only the component can answer, control asks through the ``training_checks``
   an ``ArchiveCheckPayload`` for ``TrainingComponent.archive_scenario`` of the item's scenario, which control adds
   when it deletes the scenario and whose answer nobody reads;
 - ``result`` is a ``CheckResult``: the message of the component's ``ValueError``, or null;
-- ``id`` is ``job:<job ID>`` for a job check, so control finds the check of a job in the queue,
+- ``id`` is ``JobCheckPayload.item_id`` for a job check, so control finds the check of a job in the queue,
   ``artifact:<random>`` for an artifact check, and ``archive_item_id`` for an archive;
 - ``metadata["asked_at"]`` is the time in seconds when control last asked for the answer, and
   ``metadata["answer_read"]`` is true once control read it.

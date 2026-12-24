@@ -30,6 +30,7 @@ from reef.control.scenario.scenario import Scenario
 from reef.control.trainers.trainer_jobs import TrainerJobs
 from reef.core.snapshot import SnapshotRef
 from reef.core.training_jobs import JobStatus, SavedCheckpoint
+from reef.core.work.jobs import JobCheckPayload
 from reef.core.work.training import CHECKS_QUEUE
 from reef.evaluation.activation import activation_reference
 from reef.evaluation.harness.settings import EvaluationSettings
@@ -143,7 +144,7 @@ def wait_for_job_check(scenario: Scenario, component: str | None = None, *, seco
     queued = job_loop.component
     assert isinstance(queued, JobQueueComponent)
     assert scenario.next_commit(component) is None and job_loop.waiting_job is not None
-    item_id = f"job:{job_loop.waiting_job.job_id}"
+    item_id = JobCheckPayload.of(job_loop.waiting_job).item_id
 
     def answered() -> bool:
         item = queued.queue.read(CHECKS_QUEUE, item_id)

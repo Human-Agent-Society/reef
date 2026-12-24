@@ -172,9 +172,6 @@ def status_from_item(item: WorkItem) -> JobStatus:
     return JobStatus(item.id, "running", checkpoints)
 
 
-#: The error of a job that another job of the same request replaced (``JobQueueComponent.submit``).
-REPLACED_JOB_ERROR = "another job of the same training request replaced it"
-
 #: The error of a job whose scenario was deleted.
 SCENARIO_DELETED_ERROR = "the scenario was deleted"
 
@@ -339,11 +336,12 @@ class JobQueueComponent(TrainingComponent):
       makes the component's start of the snapshot when it takes a job that names it (``resolved_job``).
     - ``submit(job)`` adds ``job`` to the jobs queue after the training service accepted it
       (``component.check_job``). The view keeps no state of its own: the check of a job is the item
-      ``job:<job ID>`` of the ``training_checks`` queue. A call adds the item when there is none, and raises
+      ``JobCheckPayload.item_id`` of the ``training_checks`` queue. A call adds the item when there is none, and raises
       ``JobCheckPendingError`` until the item has an answer that no call read. The call that reads the answer adds
       the job, or raises ``ValueError`` with the component's message for a refused job, or ``RuntimeError`` when
       the training service could not run the check; that error says so and is no refusal. A call after an answer
       was read, or after the check worker dropped the check as no longer asked for, queues the check again.
+    - ``accepted_job(job_id)`` is the payload of the job's queue item, in any state of the item.
     - ``status(job_id)`` is the status of the job's queue item. An item that does not parse, such as one that
       another release wrote, is a failed job whose error names what does not parse; the view cancels the item, so
       no worker runs it further. ``cancel`` cancels the item.
@@ -424,7 +422,8 @@ class JobQueueComponent(TrainingComponent):
 
     def require_checked(self, job: TrainingJob) -> None:
         """Return when the training service accepted ``job``; raise as ``submit`` does otherwise."""
-        item_id = f"job:{job.job_id}"
+        check = JobCheckPayload.of(job)
+        item_id = check.item_id
         pending = JobCheckPendingError(f"the {self.facts.name} training service has not checked job {job.job_id} yet")
         item = self.queue.read(CHECKS_QUEUE, item_id)
         if item is None:
@@ -434,7 +433,7 @@ class JobQueueComponent(TrainingComponent):
                     item_id,
                     job.scenario,
                     check_kind(self.facts.name),
-                    CheckPayload(JobCheckPayload.of(job)),
+                    CheckPayload(check),
                     serial_key=scenario_checks_key(job.scenario),
                 )
             )
@@ -482,11 +481,7 @@ class JobQueueComponent(TrainingComponent):
 
         A job of a request that failed meanwhile, such as one that a client cancelled while control built the job's
         data, is cancelled as soon as it is in the queue. A cancel marks the request first and cancels its jobs
-        second, so one of the two finds the job.
-
-        A second call with the same job ID changes nothing, so control repeats a submission whose answer it lost. When
-        the start or the parameters changed before the repeat, the request has another job: the earlier job of the
-        request and component, which no commit recorded, is cancelled first."""
+        second, so one of the two finds the job."""
         if job.backend != self.facts.name:
             raise ValueError(f"the job is for {job.backend!r}, not the {self.facts.name!r} training component")
         if self.queue.read(JOBS_QUEUE, job.job_id) is not None:
@@ -501,14 +496,6 @@ class JobQueueComponent(TrainingComponent):
                 sources = filed.source_counts
             text, parameters = ("", {}) if filed is None else (filed.text, dict(filed.parameters))
             request = JobRequestSummary(job.request_id, text, parameters)
-            for item, earlier in unended_jobs(self.queue, job.scenario):
-                if (
-                    item.kind == job_kind(self.facts.name)
-                    and earlier.component == job.component
-                    and earlier.request is not None
-                    and earlier.request.id == job.request_id
-                ):
-                    self.queue.cancel(JOBS_QUEUE, item.id, REPLACED_JOB_ERROR)
         payload = JobPayload.of(job, request, sources)
         self.queue.append(
             JOB_KIND_CONTRACT.new_work(JOBS_QUEUE, job.job_id, job.scenario, job_kind(self.facts.name), payload)
@@ -517,6 +504,10 @@ class JobQueueComponent(TrainingComponent):
             held = self.queue.read(TRAINING_REQUESTS_QUEUE, job.request_id)
             if held is not None and request_failure(held) is not None:
                 self.queue.cancel(JOBS_QUEUE, job.job_id, REQUEST_CANCELLED_ERROR)
+
+    def accepted_job(self, job_id: str) -> JobPayload | None:
+        item = self.queue.read(JOBS_QUEUE, job_id)
+        return None if item is None else JOB_KIND_CONTRACT.payload_of(item)
 
     def status(self, job_id: str) -> JobStatus:
         item = self.queue.read(JOBS_QUEUE, job_id)
@@ -595,7 +586,6 @@ class JobExperimentRecorder(ExperimentTracker):
 
 
 __all__ = [
-    "REPLACED_JOB_ERROR",
     "SCENARIO_DELETED_ERROR",
     "UNASKED_CHECK_ERROR",
     "UNASKED_CHECK_SECONDS",

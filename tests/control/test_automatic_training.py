@@ -181,7 +181,7 @@ def test_a_creation_that_fails_gives_the_training_back(tmp_path, monkeypatch) ->
 
 
 @pytest.mark.unit
-def test_lost_submission_acknowledgement_resubmits_the_same_job(tmp_path, monkeypatch) -> None:
+def test_lost_submission_acknowledgement_records_the_job_that_the_queue_took(tmp_path, monkeypatch) -> None:
     failure_timeout_seconds = 30
     monkeypatch.setattr("reef.control.workers.training.POLL_SECONDS", 0.01)
     dispatcher, component = automatic_dispatcher(tmp_path)
@@ -208,9 +208,10 @@ def test_lost_submission_acknowledgement_resubmits_the_same_job(tmp_path, monkey
         dispatcher.lifecycle.local_workers.wake(dispatcher.lifecycle.registry.get_or_create("math"))
         assert became_true(lambda: finished_jobs(dispatcher) == 1)
 
-        # The retry names the same job, so the component trains it once.
-        assert submissions[0] == submissions[1]
-        assert len(component.submitted) == 1
+        # The retry finds the job in the queue and records it, so the component trains it once.
+        assert [job.job_id for job in component.submitted] == submissions
+        history = dispatcher.lifecycle.registry.get_or_create("math").store.history()
+        assert {row.training_job_id for row in history} == set(submissions)
 
 
 @pytest.fixture

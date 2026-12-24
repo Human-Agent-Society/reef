@@ -51,6 +51,16 @@ def job_id_for(backend: str, start: str, data_identity: object, parameters: Mapp
     return hashlib.sha256(encoded).hexdigest()
 
 
+def request_job_id(backend: str, scenario: str, component: str | None, request_id: str) -> str:
+    """The ID of the one job that trains the request ``request_id`` of ``scenario`` for its component ``component``.
+
+    The start, the data and the parameters are not in it: they can change between two submissions of the request, and
+    the request still has one job.
+    """
+    identity = {"backend": backend, "scenario": scenario, "component": component, "request_id": request_id}
+    return hashlib.sha256(json.dumps(identity, separators=(",", ":"), sort_keys=True).encode()).hexdigest()
+
+
 @dataclass(frozen=True)
 class JobRequestSummary(Message):
     """The training request that a job trains, as the job listing shows it.
@@ -342,7 +352,7 @@ class JobCheckPayload(Message):
     JSON keys:
 
     - ``check`` (string): always ``"job"``.
-    - ``job_id`` (string): the non-empty ID of the job, also in the item's ID ``job:<job ID>``.
+    - ``job_id`` (string): the non-empty ID of the job, also in the item's ID (``item_id``).
     - ``job`` (object, a ``JobPayload``): the job, whose ``request`` control leaves null.
 
     Purpose: control asks it in ``JobQueueComponent.submit`` before it adds the job; the training service's
@@ -359,6 +369,15 @@ class JobCheckPayload(Message):
             raise MessageError("job_id must be a non-empty string")
         if not isinstance(self.job, JobPayload):
             raise MessageError("job must be a JobPayload")
+
+    @property
+    def item_id(self) -> str:
+        """The ID of the check's queue item: ``job:<job ID>:<hash of the job>``. The job of a request keeps its ID when
+        its start or its parameters change before a component accepts it, and the changed job needs its own answer.
+        The hash takes the data's ``key``, which names its content, and not the place of the directory."""
+        job = {**self.job.to_json(), "data": self.job.data["key"]}
+        encoded = json.dumps(job, separators=(",", ":"), sort_keys=True).encode()
+        return f"job:{self.job_id}:{hashlib.sha256(encoded).hexdigest()}"
 
     @classmethod
     def of(cls, job: JobSource) -> JobCheckPayload:

@@ -277,7 +277,7 @@ def test_the_training_service_checks_a_job_before_it_enters_the_queue(worked, tm
         view.submit(job("bad", invalid=True))
     with pytest.raises(ValueError, match=r"^this component cannot train the job$"):
         submit(view, job("bad", invalid=True))
-    assert [item.id for item in queue.items(CHECKS_QUEUE)] == ["job:bad"]
+    assert [item.id for item in queue.items(CHECKS_QUEUE)] == [JobCheckPayload.of(job("bad", invalid=True)).item_id]
 
     submit(view, job("boom", fail=True))
     failed = wait_for(lambda: view.status("boom"), "failed")
@@ -319,12 +319,13 @@ def test_the_check_worker_drops_a_check_that_control_stopped_asking_for(tmp_path
         worker_id="checks-1",
     )
     abandoned = job("abandoned")
-    payload = CheckPayload(JobCheckPayload.of(abandoned)).to_json()
+    check = JobCheckPayload.of(abandoned)
+    payload = CheckPayload(check).to_json()
     old = time.time() - UNASKED_CHECK_SECONDS - 1
-    queue.append(NewWork(CHECKS_QUEUE, "job:abandoned", "s", "training_check:steps", payload), now=old)
+    queue.append(NewWork(CHECKS_QUEUE, check.item_id, "s", "training_check:steps", payload), now=old)
     assert worker.run_once()
     # Nobody waits for the answer, so the component was not asked and imported nothing.
-    dropped = queue.read(CHECKS_QUEUE, "job:abandoned")
+    dropped = queue.read(CHECKS_QUEUE, check.item_id)
     assert (dropped.state, dropped.error, component.checked) == ("failed", UNASKED_CHECK_ERROR, [])
     # A trainer that comes back for the job asks again, and the check runs.
     with pytest.raises(JobCheckPendingError):

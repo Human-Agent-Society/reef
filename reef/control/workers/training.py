@@ -118,7 +118,7 @@ class LocalTrainingWorkers:
         #: which its next cycle does not run. A cycle that ends without an error removes the key.
         self.failed_cycles: dict[tuple[str, str | None], tuple[int, float]] = {}
         #: For each worker key: the last request whose submission failed without a refusal, and the monotonic time of
-        #: its first such failure.
+        #: its first such failure since its last successful submission.
         self.failed_submissions: dict[tuple[str, str | None], tuple[str, float]] = {}
         #: Jobs whose deletion check failed transiently after the instance left the table; kept across remove().
         self.pending_delete_cancels: dict[tuple[str, str | None, str], tuple[PendingDeleteCancel, int]] = {}
@@ -418,6 +418,10 @@ class LocalTrainingWorkers:
                 raise
             if result is None:
                 return False
+            if current.trainer_for(component).submitted_request_id is not None:
+                # The submission succeeded: a later failure of the request starts its time again.
+                with self.lock:
+                    self.failed_submissions.pop((scenario, component), None)
             pending_cancel: PendingDeleteCancel | None = None
             # Keep only the short commit and recovery window under the scenario
             # registry lock. Candidate generation above can take minutes and must
@@ -465,10 +469,11 @@ class LocalTrainingWorkers:
         """Fail the reserved request of ``component`` or leave it queued, after its submission raised ``cause``.
 
         A refusal (``SUBMISSION_REFUSALS``) fails the request. After any other error the request stays queued, and the
-        next cycle submits it again: the same request names the same job (``JobLoop.job_id``), so a job that the
-        training backend accepted before runs once. Return the error that says so, for the training status, and None
-        for any other result. The request fails when an error still occurs ``SUBMISSION_RETRY_SECONDS`` after its
-        first one in this process. Its jobs are cancelled before a commit consumes the failed request (``Scenario.prepare_job``).
+        next cycle submits it again. A request names one job (``JobLoop.job_id``), so the trainer then records the job
+        that the training backend accepted before, if there is one. Return the error that says so, for the training
+        status, and None for any other result. The request fails when an error still occurs
+        ``SUBMISSION_RETRY_SECONDS`` after its first one in this process. Its jobs are cancelled before a commit
+        consumes the failed request (``Scenario.prepare_job``).
         """
         request_id = current.trainer_for(component).reserved_request_id
         if request_id is None:

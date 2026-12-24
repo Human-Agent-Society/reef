@@ -144,10 +144,20 @@ Each entry of ``requires`` has:
 **When a request fails.** A failed request does not run again. Its commit has ``skipped: "request failed"`` and
 ``error``, and the samples stay untrained. Reef cancels a job that the training service holds for it.
 
-**When Reef cannot submit the job.** A lost connection does not fail the request. The request stays ``queued``, and Reef
-submits the same job again, so the request trains once. ``error`` of `GET /reef/status <http-api-status.rst>`__ says so
-meanwhile. The request fails when the error still occurs after 10 minutes. A restart of control starts this time again.
-A job that the training backend refuses fails the request at once.
+**When Reef cannot submit the job.** Control submits the job of a request to the training service. A lost connection
+does not fail the request. The request stays ``queued``, and Reef submits it again. When the training service accepted
+the job before the connection broke, Reef uses that job, also when the job ended since. So a request has at most one job
+for each component. When the training start changed since, Reef cancels that job, as it does for each running job that
+continues the start before. ``error`` of `GET /reef/status <http-api-status.rst>`__ says that Reef submits the request
+again. The request fails when an error still occurs 10 minutes after the first one. A restart of control starts this
+time again.
+
+**When the training backend refuses the job.** The time of the refusal decides what fails:
+
+- Before the job is in the queue, the training service checks it, for example its parameters. A refusal fails the
+  request at once: its ``state`` is ``failed``, and there is no job.
+- Later, when the training service runs the job, a refusal fails the job. The request is ``consumed``, its samples are
+  used, and `List jobs`_ shows the job with the ``state`` ``failed`` and its ``error``.
 
 Choose the data
 ~~~~~~~~~~~~~~~

@@ -26,7 +26,8 @@ from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.live_objects import DeploymentChecks, LiveObjects
 from reef.control.scenario.scenario import Scenario
-from reef.control.trainers.job_loop import JobLoopState
+from reef.control.trainers.job_loop import JobLoopState, RunningJob
+from reef.control.workers.training import SUBMISSION_RETRY_SECONDS, SubmissionRepeatedError
 from reef.control.workers.work_retention import EndedWorkSweeper
 from reef.core.errors import CommitPendingError, TrainingStartRefusedError
 from reef.core.training_jobs import JobStatus
@@ -42,12 +43,7 @@ from reef.storage.scenario.samples import consumed_sample_id
 from reef.storage.sql.coordination.store import open_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.component import SnapshotStart
-from reef.train.service.job_queue import (
-    REPLACED_JOB_ERROR,
-    SCENARIO_DELETED_ERROR,
-    job_records_content,
-    scenario_requests,
-)
+from reef.train.service.job_queue import SCENARIO_DELETED_ERROR, job_records_content, scenario_requests
 from reef.train.service.worker import TrainingCheckWorker, TrainingJobWorker
 from reef.train.types.results import TrainingCommit
 
@@ -610,29 +606,82 @@ def test_a_restart_after_a_lost_answer_records_the_job_that_the_queue_took(
 
 
 @pytest.mark.unit
-def test_a_new_start_after_a_lost_answer_replaces_the_job_that_the_queue_took(
-    tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("first_job", ["queued", "ended"])
+def test_a_job_whose_answer_was_lost_is_cancelled_when_the_start_changed(
+    tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch, first_job: str
 ) -> None:
-    """The training start changes before the submission is repeated, so the request has another job. The first job is
-    in no commit, so it must not train beside the second one."""
-    training = StubTrainingComponent(tmp_path / "checkpoints")
-    dispatcher = deployment.open(training, components=WITHOUT_TRAINING)
+    """The training start changes before the submission is repeated. The request keeps the job that the queue took, and
+    control cancels it as any job that continued the start before: it publishes nothing, and the new start stays."""
+    training = HeldJobs(tmp_path / "checkpoints")
+    dispatcher = deployment.open(training)
     scenario = loaded(dispatcher)
+    queue_request(scenario, "t0")
+    submit_job(scenario)
+    training.finish(submitted_jobs(training, 1)[0])
+    settle_job(scenario)
+    first_start = loop_state(scenario).start
+
     queue_request(scenario, "t1")
     lost = lose_submission_answers(dispatcher, monkeypatch)
-    checks = deployment.check_worker(dispatcher, training)
-    checks.start()
-    try:
+    with pytest.raises(RemoteQueueUnavailableError):
+        checked_commit(scenario)
+    job = submitted_jobs(training, 2)[1]
+    queue = dispatcher.coordination.work_queue
+    if first_job == "ended":
+        training.finish(job)
+        assert became_true(lambda: queue.read(JOBS_QUEUE, lost[0]).state == "finished")
+    scenario = dispatcher.lifecycle.registry.reload("math")
+    root = root_artifact(scenario)
+    scenario.artifact_changes.train_from(root)
+    new_start = loop_state(scenario).start
+    assert new_start != first_start
+
+    submit_job(scenario)
+    assert loop_state(scenario).jobs == (RunningJob(lost[0], first_start, cancelled=True),)
+    settle_job(scenario)
+    assert job_events(scenario)[-2:] == ["submitted", "failed"]
+    assert loop_state(scenario).start == new_start
+    assert scenario.artifact_status()["weights"]["training_start"] == root
+    assert len(queue.items(JOBS_QUEUE)) == len(training.submitted) == 2
+
+
+@pytest.mark.unit
+def test_a_successful_submission_starts_the_time_of_failed_submissions_again(
+    tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A submission fails, the next one succeeds and its commit fails. A failure after that is a first one again, also
+    when the time since the first failure is over."""
+    training = StubTrainingComponent(tmp_path / "checkpoints")
+    dispatcher = deployment.open(training)
+    scenario = loaded(dispatcher)
+    workers = dispatcher.lifecycle.local_workers
+    # The test runs each cycle itself; a wake starts no competing worker.
+    monkeypatch.setattr(workers, "start", lambda scenario, component=None: None)
+    dispatcher.open_local_cycles()
+    request = queue_request(scenario, "t1")
+    wait_for_job_check(scenario)
+    lost = lose_submission_answers(dispatcher, monkeypatch)
+    with pytest.raises(SubmissionRepeatedError):
+        workers.process_step("math")
+    [(key, (failed, first_failure))] = workers.failed_submissions.items()
+    assert failed == request
+    workers.failed_submissions[key] = (request, first_failure - SUBMISSION_RETRY_SECONDS)
+
+    def fail(*args: object, **fields: object) -> None:
+        raise RemoteQueueUnavailableError("the Data Service did not answer")
+
+    scenario = dispatcher.lifecycle.registry.get_or_create("math")
+    with monkeypatch.context() as patch:
+        patch.setattr(scenario.store, "append_commit", fail)
         with pytest.raises(RemoteQueueUnavailableError):
-            checked_commit(scenario)
-        scenario = dispatcher.lifecycle.registry.reload("math")
-        scenario.artifact_changes.train_from(root_artifact(scenario))
-        submit_job(scenario)
-    finally:
-        checks.stop()
-    first, second = dispatcher.coordination.work_queue.items(JOBS_QUEUE)
-    assert (first.id, first.state, first.error) == (lost[0], "failed", REPLACED_JOB_ERROR)
-    assert second.state == "queued" and [job.job_id for job in loop_state(scenario).jobs] == [second.id]
+            workers.process_step("math")
+    with monkeypatch.context() as patch:
+        patch.setattr(dispatcher.coordination.work_queue, "read", fail)
+        with pytest.raises(SubmissionRepeatedError):
+            workers.process_step("math")
+    assert workers.process_step("math") is True
+    [submitted] = dispatcher.lifecycle.registry.get_or_create("math").store.history()
+    assert (submitted.training_job_id, submitted.metrics["training_job"]["event"]) == (lost[0], "submitted")
 
 
 @pytest.mark.unit
