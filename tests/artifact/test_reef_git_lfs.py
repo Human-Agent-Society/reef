@@ -1881,6 +1881,45 @@ def test_artifact_backend_does_not_hold_global_lock_across_workspace_lock(tmp_pa
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize(("legacy", "multiline"), [(False, True), (True, False), (True, True)])
+def test_content_lfs_cleanup_handles_multiline_filenames(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, legacy: bool, multiline: bool
+) -> None:
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_SYSTEM", os.devnull)
+    if not legacy and "--json" not in run_git("lfs", "ls-files", "-h"):
+        pytest.skip("Git LFS does not support JSON output")
+    if legacy:
+        real_git_lfs = shutil.which("git-lfs")
+        assert real_git_lfs is not None
+        shim = tmp_path / "bin" / "git-lfs"
+        shim.parent.mkdir()
+        shim.write_text(
+            '#!/bin/sh\nif [ "$1" = ls-files ] && [ "$2" = --json ]; then\n'
+            "  printf 'Error: unknown flag: --json\\n' >&2\n  exit 2\nfi\n"
+            f'exec "{real_git_lfs}" "$@"\n'
+        )
+        shim.chmod(0o755)
+        monkeypatch.setenv("PATH", f"{shim.parent}{os.pathsep}{os.environ['PATH']}")
+
+    remote = tmp_path / "artifacts.git"
+    work_dir = tmp_path / "work"
+    backend = GitLFSRepositoryBackend("agent", remote, work_dir=work_dir, cache_dir=tmp_path / "cache")
+    export = tmp_path / "export"
+    export.mkdir()
+    weights = b"stored weights"
+    (export / ("model\nweights.safetensors" if multiline else "weights.safetensors")).write_bytes(weights)
+
+    backend.contents.store("checkpoint", export)
+
+    oid = hashlib.sha256(weights).hexdigest()
+    object_path = Path(oid[:2]) / oid[2:4] / oid
+    clone = work_dir / "repository"
+    assert (remote / "lfs" / "objects" / object_path).read_bytes() == weights
+    assert (clone / ".git" / "lfs" / "objects" / object_path).exists() == (legacy and multiline)
+
+
+@pytest.mark.integration
 def test_register_and_publish_drop_clone_lfs_objects_and_allow_reclamation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

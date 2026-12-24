@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
+import logging
 import os
 import re
 import shutil
@@ -978,10 +980,35 @@ class GitWorkspace:
         if self.local_objects is None:
             return
         clone_objects = self.clone_dir / ".git" / "lfs" / "objects"
-        for line in self.client.run(("git", "lfs", "ls-files", "--long", commit), cwd=self.clone_dir).splitlines():
-            oid = line.split(" ", 1)[0]
-            if oid:
-                (clone_objects / oid[:2] / oid[2:4] / oid).unlink(missing_ok=True)
+        for oid in self.cleanup_object_ids(commit):
+            if not isinstance(oid, str) or not re.fullmatch(r"[0-9a-f]{64}", oid):
+                continue
+            target = clone_objects / oid[:2] / oid[2:4] / oid
+            if target.resolve().is_relative_to(clone_objects):
+                target.unlink(missing_ok=True)
+
+    def cleanup_object_ids(self, commit: str) -> Iterator[object]:
+        """Read IDs separately from filenames before dropping any clone objects."""
+        try:
+            output = self.client.git("lfs", "ls-files", "--json", commit)
+        except ArtifactPublicationError as exc:
+            if not str(exc).partition("\n")[0].endswith(": Error: unknown flag: --json"):
+                raise
+            # Older Git LFS has no JSON output. Use its text listing only when the NUL-delimited
+            # Git tree proves no filename can introduce an extra line. Keep ls-tree's metadata
+            # so GitClient's stdout stripping cannot hide a leading newline in the first filename.
+            tree = self.client.git("ls-tree", "-r", "-z", commit)
+            if any(entry.splitlines() != [entry] for entry in tree.split("\0") if entry):
+                logging.getLogger(__name__).warning(
+                    "skipping clone LFS cleanup for %s: Git LFS JSON unavailable", commit
+                )
+                return
+            listing = self.client.git("lfs", "ls-files", "--long", commit)
+            yield from (line.split(" ", 1)[0] for line in listing.splitlines())
+        else:
+            if output:
+                for entry in json.loads(output)["files"] or ():
+                    yield entry["oid"]
 
 
 def sole_name(path: Path, device: int) -> bool:
