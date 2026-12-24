@@ -215,13 +215,12 @@ four have passed, and then waits until the new version serves:
        passed, left = passed + int(score), left + 1
 
 ``ask`` is the call of step 2, and ``report`` is the report of step 3. Then a round of the recipe trains one job on
-the four runs, and the next round serves the new version. The client waits for that version: ``serving_artifact``
-reads the artifact that the scenario serves, and the client waits until it is not the first one.
+the four runs, and the next round serves the new version. The client waits for that version: ``wait_for_version``
+returns when the model serves an artifact that is not the first one, and stops the client when the model did not start.
 
 .. code:: python
 
-   while (served := serving_artifact()) == first:
-       time.sleep(10)
+   print(f"a new version serves: {wait_for_version(previous=first)}")
 
 Run the client in the second terminal (on Tinker, with the environment active):
 
