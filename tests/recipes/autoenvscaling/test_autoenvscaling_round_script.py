@@ -371,7 +371,7 @@ def test_an_outage_of_the_sandboxes_refuses_no_seed(
     rounds = start([seed(name) for name in "abc"], lab, count=3)
     rounds.step()
     # More checks than a seed gets whose batch had a score.
-    for attempt in range(2, 5):
+    for attempt in range(2, 6):
         rounds.step()
         # No sandbox started: the next check waits, and names every seed again.
         assert rounds.progress()["batch"]["attempt"] == attempt and set(rounds.resume() or {}) == {"at"}

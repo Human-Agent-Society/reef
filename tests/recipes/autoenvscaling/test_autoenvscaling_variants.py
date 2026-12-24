@@ -586,11 +586,20 @@ def test_the_artifact_of_a_job_waits_for_the_calibration_that_runs(start: Callab
 
 
 @pytest.mark.integration
-def test_a_variant_that_the_policy_cannot_measure_does_not_train(start: Callable[..., Rounds]) -> None:
-    # The rollouts without a score run once more, and are no pass rate of 0.
-    rounds = start(PLAIN_AGENT, policy=[1.0, *[None] * 6], **CALIBRATED)
+@pytest.mark.parametrize(
+    ("policy", "reason"),
+    [
+        ([0.5] * 4, "the policy's rewards over 4 calibration rollouts do not vary: 0.000"),
+        # The rollouts without a score run once more, and are no pass rate of 0.
+        ([1.0, *[None] * 6], "1 of 7 calibration rollouts gave a score, too few to measure it"),
+    ],
+)
+def test_a_variant_that_the_calibration_refuses_does_not_train(
+    start: Callable[..., Rounds], policy: list[float | None], reason: str
+) -> None:
+    rounds = start(PLAIN_AGENT, policy=policy, **CALIBRATED)
     drain(rounds, lambda: rounds.run_state()[0] == "finished")
-    assert "1 of 7 calibration rollouts gave a score, too few to measure it" in rounds.output
+    assert reason in rounds.output
     assert rounds.progress()["results"] == {"variant_refused": 1}
     assert rounds.lab.policy == []  # type: ignore[attr-defined]
 
