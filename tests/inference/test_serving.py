@@ -1230,11 +1230,11 @@ def test_the_health_watcher_restores_nothing_before_the_first_verified_full_weig
         assert serving.recovery_pending and serving.served_artifact("candidate", "math") is None
         with pytest.raises(RuntimeError, match="generation is paused"):
             engines.generate()
-        if state == "lost_after_release":
-            return
         serving.activate_checkpoint(candidate)
         assert engines.generate() == (candidate.local_path, candidate.local_path)
         assert serving.served_artifact("candidate", "math") is not None
+        # The load itself replaced the engines that were lost after the release.
+        assert (("recover", 1) in engines.events) == (state in ("lost_engine", "lost_after_release"))
     finally:
         serving.shutdown()
 

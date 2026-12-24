@@ -2415,7 +2415,7 @@ class LifecycleChecks(RequestChecks):
         cache = await self.still_cached("B alone", slots)
         self.run.report.passed(
             "a public update without A ends its route at once, and the serving worker releases A's engine group "
-            "after the grace time, which keeps its engines paused, while B serves unchanged",
+            "after the grace time, which then serves no checkpoint and keeps its GPUs, while B serves unchanged",
             grace_s=grace,
             **release,
             cached_tokens=cache,

@@ -406,7 +406,8 @@ class RemoteEngineGroupLauncher(EngineGroupLauncher):
             with closing(self.control(component.url)) as listing_control:
                 listing = listing_control.call(*remote.LIST_GROUPS, timeout_s=self.remote.startup_timeout_s)
             for group in listing["groups"]:
-                if group["engines"]:
+                # A group whose stop still runs has no engines any more, but holds its GPUs until that stop ends.
+                if group["engines"] or group["num_gpus"]:
                     with closing(self.control(engine_group_url(component.url, group["name"]))) as group_control:
                         group_control.call(*remote.STOP, timeout_s=STOP_TIMEOUT_S)
         self.placements.clear()
