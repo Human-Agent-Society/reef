@@ -31,13 +31,21 @@ def artifact_directory(dispatcher: Dispatcher, scenario: str, artifact_id: str, 
 
 
 def artifact_files(
-    dispatcher: Dispatcher, scenario: str, artifact_id: str, component: str | None, expires_in_seconds: int
+    dispatcher: Dispatcher,
+    scenario: str,
+    artifact_id: str,
+    component: str | None,
+    expires_in_seconds: int,
+    *,
+    sign_urls: bool = True,
 ) -> dict[str, Any]:
     """``{scenario, artifact_id, files}``: each file of the artifact as ``{path, bytes, url, url_expires_at}``, in
     path order.
 
-    When the repository backend signs URLs (``RepositoryBackend.file_downloads``), ``url`` opens the file in its
-    storage until ``url_expires_at``, ``expires_in_seconds`` from now, and the snapshot is not materialized. Otherwise
+    When the repository backend signs URLs (``RepositoryBackend.file_downloads``) and ``sign_urls`` is True, ``url``
+    opens the file in its storage until ``url_expires_at``, ``expires_in_seconds`` from now, and the snapshot is not
+    materialized. When ``sign_urls`` is False, ``url`` and ``url_expires_at`` are null even when
+    ``RepositoryBackend.file_downloads`` returns signed URLs, and the snapshot is still not materialized. Otherwise
     both are null, and the files are those of the materialized snapshot. Raise ``ValueError`` for an
     ``expires_in_seconds`` outside 1 to ``MAX_DOWNLOAD_URL_SECONDS``, and as ``Scenario.resolve_artifact`` does.
     """
@@ -53,8 +61,8 @@ def artifact_files(
             {
                 "path": download.path.removeprefix(prefix),
                 "bytes": download.byte_count,
-                "url": download.url,
-                "url_expires_at": download.expires_at,
+                "url": download.url if sign_urls else None,
+                "url_expires_at": download.expires_at if sign_urls else None,
             }
             for download in downloads
             if download.path.startswith(prefix)

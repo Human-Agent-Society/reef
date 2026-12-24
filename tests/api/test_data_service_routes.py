@@ -3,6 +3,7 @@ and control's cancel of a job and the contract's capabilities."""
 
 from __future__ import annotations
 
+import asyncio
 import gzip
 import io
 import json
@@ -13,7 +14,8 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from aiohttp.test_utils import TestClient
+from aiohttp import web
+from aiohttp.test_utils import TestClient, TestServer
 from tests.support.job_data import job_data_ref
 from tests.support.polling import async_wait_for_value
 from tests.support.task_service_stubs import task_for
@@ -32,7 +34,11 @@ from reef.artifact.base_root import BASE_FILE, BaseRoot
 from reef.artifact.files import DirectoryFiles
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.artifact.sources import ArtifactSources
+from reef.control.api.app import create_app
 from reef.control.operations import data_transfer
+from reef.core.errors import RequestStatusError
+from reef.core.http.auth import Caller, RequestAuthorizer
+from reef.core.http.routes import PublicRoute, RouteTarget
 from reef.core.snapshot import SnapshotRef
 from reef.core.tasks.harbor import write_harbor_task
 from reef.core.work.data import DATA_IMPORT_KIND, DATA_QUEUE, ItemCount
@@ -442,6 +448,50 @@ def test_an_artifacts_file_list_gives_the_repositorys_urls_without_materializing
         assert (await client.get(f"{files_route}?expires_in=0", headers=AUTH)).status == 400
 
     served(dispatcher, check)
+
+
+def test_non_admin_custom_caller_gets_artifact_file_metadata_without_backend_urls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class RoleAuthorizer(RequestAuthorizer):
+        async def authorize(self, request: web.Request, route: PublicRoute | None, target: RouteTarget) -> Caller:
+            del route, target
+            user = request.headers.get("x-user", "")
+            if user in ("reader", "root"):
+                return Caller(principal=user, admin=user == "root")
+            raise RequestStatusError("login required", code="unauthenticated", status=401)
+
+    factory = SigningBackend.factory(directory=tmp_path / "repository")
+    dispatcher = dispatcher_for(tmp_path, UploadRecipe(start=DefaultStart(files={"model.txt": "w0"})), factory)
+
+    def materialized(*args: object) -> None:
+        raise AssertionError("the file list materialized the artifact")
+
+    async def run() -> None:
+        app = create_app(dispatcher, tokens=TOKEN, authorizer=RoleAuthorizer())
+        async with TestClient(TestServer(app)) as client:
+            assert (await client.post("/reef/scenarios", headers={"x-user": "root"}, json={"name": "s"})).status == 201
+            artifacts = await (await client.get("/reef/scenarios/s/artifacts", headers={"x-user": "root"})).json()
+            files_route = f"/reef/scenarios/s/artifacts/{artifacts['artifacts'][0]['artifact_id']}/files"
+            monkeypatch.setattr("reef.control.operations.scenario_files.artifact_directory", materialized)
+            before = int(time.time())
+            admin_response = await client.get(f"{files_route}?expires_in=600", headers={"x-user": "root"})
+            assert admin_response.status == 200
+            admin_listing = await admin_response.json()
+            assert [(entry["path"], entry["bytes"], entry["url"]) for entry in admin_listing["files"]] == [
+                ("model.txt", 2, "https://store.example/model.txt")
+            ]
+            assert before + 600 <= admin_listing["files"][0]["url_expires_at"] <= int(time.time()) + 600
+
+            reader_response = await client.get(f"{files_route}?expires_in=600", headers={"x-user": "reader"})
+            assert reader_response.status == 200
+            reader_listing = await reader_response.json()
+            assert reader_listing["files"] == [{"path": "model.txt", "bytes": 2, "url": None, "url_expires_at": None}]
+
+    try:
+        asyncio.run(run())
+    finally:
+        dispatcher.close()
 
 
 def test_a_client_cancels_a_training_job_of_its_scenario_and_an_ended_job_stays_as_it_is(tmp_path: Path) -> None:

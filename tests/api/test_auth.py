@@ -946,7 +946,16 @@ def test_a_bearer_authorizer_subclass_signs_links_that_it_opens() -> None:
         assert caller is not None
         return web.json_response({"principal": caller.principal, "query": page_query(request, "mine")})
 
+    async def download_handler(request: web.Request) -> web.Response:
+        caller = authorized_caller(request)
+        assert caller is not None
+        if request.query.get("signed") == "1":
+            url, expires_at = signed_download_url(request, 60)
+            return web.json_response({"url": url, "expires_at": expires_at})
+        return web.json_response({"principal": caller.principal})
+
     app.router.add_get("/reef/harness/requests/{record_id}/page", page_handler)
+    add_signed_download(app, "/reef/namespaces/{owner}/data/{item_id}/archive", download_handler)
 
     async def run() -> None:
         async with TestClient(TestServer(app)) as client:
@@ -956,6 +965,16 @@ def test_a_bearer_authorizer_subclass_signs_links_that_it_opens() -> None:
             opened = await client.get(f"/reef/harness/requests/req1/page?{query}")
             assert opened.status == 200
             assert (await opened.json())["principal"] == "page"
+
+            download_meta = await client.get(
+                "/reef/namespaces/team/data/item/archive?signed=1", headers={"x-user": "root"}
+            )
+            assert download_meta.status == 200
+            signed_url = (await download_meta.json())["url"]
+            assert "expires=" in signed_url and "signature=" in signed_url
+            follow_download = await client.get(signed_url)
+            assert follow_download.status == 200
+            assert (await follow_download.json())["principal"] == "download"
 
     asyncio.run(run())
 
@@ -987,5 +1006,6 @@ def test_a_non_admin_caller_of_a_bearer_authorizer_subclass_signs_nothing() -> N
             assert await page.json() == {"query": "scenario=mine"}
             refused = await client.get(f"{path}?signed=1", headers=headers)
             assert refused.status == 403
+            assert (await refused.json())["error"]["code"] == "forbidden"
 
     asyncio.run(run())
