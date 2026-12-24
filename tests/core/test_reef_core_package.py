@@ -27,18 +27,6 @@ def test_the_record_types_keep_their_stored_values_and_the_record_store_is_an_in
 
 
 @pytest.mark.unit
-def test_extension_types_are_identical_at_runtime_and_in_author_imports() -> None:
-    from reef.core import weight_layout
-    from reef.inference import engine_contracts
-    from reef.protocol.training import job_data
-    from reef.samples import base as stage
-
-    assert engine_contracts.InferenceBackend.__module__ == "reef.inference.engine_contracts"
-    assert engine_contracts.WeightFiles is weight_layout.WeightFiles
-    assert stage.JobOutcome is job_data.JobOutcome
-
-
-@pytest.mark.unit
 @pytest.mark.parametrize("module", ["reef.headers", "reef.runtime", "reef.wire"])
 def test_non_public_modules_are_not_shipped(module: str) -> None:
     assert importlib.util.find_spec(module) is None

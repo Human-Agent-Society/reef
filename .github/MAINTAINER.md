@@ -85,19 +85,9 @@ security reports go through private vulnerability reporting. A workflow applies
 the primary `area:*` label selected by the author, but maintainers remain
 responsible for correcting the routing and adding secondary areas.
 
-Issue titles use exactly one of `[Bug]`, `[Feature]`, `[Performance]`,
-`[Task]`, `[Experiment]`, `[Example]`, `[RFC]`, `[Roadmap]`, or `[Question]`.
-The prefix describes the work type only. Areas, methods, projects, lifecycle
-states, and priorities belong in labels or the issue body. During triage,
-maintainers correct non-standard or multiple prefixes and keep the remaining
-title concise and outcome-oriented. `[Roadmap]` is reserved for a time-bounded
+The issue forms set one title prefix and the type label. During triage, maintainers correct non-standard or multiple
+prefixes and keep the remaining title concise and outcome-oriented. `[Roadmap]` is reserved for a time-bounded
 coordination index; its linked outcomes retain their actual work type.
-
-Use `type: experiment` for work whose primary deliverable is experimental results
-and `type: example` for a maintained, runnable user-facing reference. Use
-`type: task` for maintainer-approved internal work. Feature, bug, performance,
-question, RFC, and roadmap forms apply their corresponding existing labels.
-These type labels do not replace area or lifecycle labels.
 
 An RFC issue is both the proposal and the durable decision record. Maintainers
 must not ask authors to add RFC documents to the repository. The affected
@@ -109,19 +99,9 @@ withdrawn, or superseded RFCs are closed with a comment explaining the outcome
 and linking any replacement.
 
 Every new public issue starts with `status: needs-triage`. During triage, a
-maintainer should choose a clear next state:
-
-- `status: needs-reproduction` when the behavior needs a runnable reproducer
-  or independent confirmation;
-- `status: waiting-author` when the maintainer has asked the author a concrete
-  question that blocks progress;
-- `status: confirmed` when the problem has been reproduced or otherwise
-  validated, but the solution or ownership is not yet agreed;
-- `status: ready` when the scope is agreed and implementation can begin;
-- `status: blocked` when an external decision or dependency prevents progress;
-  or
-- close with `duplicate`, `invalid`, or `wontfix`, linking the canonical issue
-  or explaining the decision.
+maintainer should choose a clear next state from the `status:` labels, whose descriptions in
+[`labels.json`](labels.json) say when each applies, or close it with `duplicate`, `invalid`, or `wontfix`, linking the
+canonical issue or explaining the decision.
 
 When an issue author replies to an issue marked `status: waiting-author`, the
 automation removes that label and restores `status: needs-triage`. Maintainers
@@ -135,12 +115,7 @@ validation are specific enough that a new contributor is unlikely to need an
 architecture decision. Ask contributors to describe their approach before
 assignment when duplicate work is likely.
 
-Priority describes maintainer intent rather than intrinsic value:
-
-- `priority: p0` — an active incident, severe regression, or release blocker;
-- `priority: p1` — high-impact work maintainers intend to prioritize;
-- `priority: p2` — normal-priority accepted work; and
-- `priority: p3` — useful backlog work without a delivery commitment.
+The `priority:` labels describe maintainer intent rather than intrinsic value.
 
 Do not apply a public priority to an undisclosed vulnerability. Use
 `ci: gpu-required` when acceptance needs test results from a supported accelerator
@@ -192,19 +167,15 @@ Reviewers evaluate the change at the appropriate level:
 - operational cost and observability; and
 - long-term maintenance burden.
 
-For documentation changes, reviewers must apply the
-[Documentation review checklist](../AGENTS.md#documentation-review-checklist)
-to the complete affected sections and read the whole page when its structure
-changes. Check the author's Documentation impact explanation against the
-change. Identify specific obstacles to understanding, such as using a concept
+For documentation changes, reviewers read the complete affected sections, and
+the whole page when its structure changes. Check the author's Documentation
+impact explanation against the change. Identify specific obstacles to understanding, such as using a concept
 before defining it or omitting a prerequisite, rather than only asking for
 clearer writing.
 
 Each new or changed type must have an exact, complete, and consistent
-definition of its values and its purpose, as
-[Define every type with mathematical rigor](../CONTRIBUTING.md#define-every-type-with-mathematical-rigor)
-describes. A type without such a definition is a blocking finding. Name the
-missing part, such as an unstated invariant, a state that the definition does
+definition of its values and its purpose in its docstring. A type without such
+a definition is a blocking finding. Name the missing part, such as an unstated invariant, a state that the definition does
 not cover, a second role, or a subclass that breaks its base class definition.
 
 Review feedback should be actionable and identify whether it is blocking,
@@ -213,26 +184,11 @@ comments and may respectfully challenge a request with technical reasoning.
 
 ### 5. Continuous integration
 
-Draft pull requests run lint, type checks, and static Dockerfile checks. Ready
-pull requests automatically run the Python 3.12 source, sandbox, package,
-and combined coverage checks at the same time as lint. The package check runs the
-installed-wheel contracts only when a change can make the wheel behave differently from the
-source tree, such as a changed data file under `reef/`, a new
-third-party import in Reef or in the test and recipe code that the contracts run, or a
-packaging input; pushes to `main` always run them. Every package check verifies that the
-wheel ships exactly the files that git tracks under `reef/`. Documentation and real-harness
-smoke workflows select their jobs from changed paths, including renamed files.
-No maintainer action is needed for this routine feedback.
+[`ci.yml`](workflows/ci.yml) selects the checks of a pull request from its state and its changed paths. No maintainer
+action is needed for this routine feedback.
 
-A push to `main` runs lint and the package check. It also runs the source and
-sandbox suites, unless a pull request run from a branch of this repository passed
-on exactly the same files during the last day. The summary of `select-tests` then links that run.
-
-Reef supports Python 3.12 only, so the routine run is the complete
-validation. Keep the required `lint`, `test (3.12)`, and `package (3.12)` checks
-in the `protect-main` ruleset. Skipped suites must not turn the test gates
-green. The `docs-gate` permits a skipped build only for a draft or a
-successfully evaluated change set that does not affect documentation.
+Keep the required `lint`, `test (3.12)`, and `package (3.12)` checks in the `protect-main` ruleset. Skipped suites must
+not turn the test gates green.
 
 New pushes and conversion to draft cancel previous runs. To retry a failure, a
 contributor with repository write access reruns the latest `ci` run of the pull
@@ -291,20 +247,14 @@ remaining work and leave a clear prompt before closing it. When it is waiting on
 review, the requested code owner should review it or ask the area's backup owner
 to take over.
 
-The stale workflow marks a non-draft pull request after 60 days without
-activity and closes it after another 21 days. Drafts and work labeled `KIV`,
-`RFC`, `status: blocked`, or `status: keep-open` are exempt. Closure is
-housekeeping, not a judgment on the contributor, and does not prevent a current
-version from being reopened or resubmitted.
+[`stale.yml`](workflows/stale.yml) sets when a pull request or an issue is marked and closed, and which labels exempt
+it. Closure is housekeeping, not a judgment on the contributor, and does not prevent a current version from being
+reopened or resubmitted.
 
 ## Inactive issues
 
-The stale workflow marks an issue after 90 days without activity and closes it
-after another 30 days. Issues labeled `KIV`, `RFC`, `help wanted`, `roadmap`,
-`status: blocked`, `status: confirmed`, `status: keep-open`, or `status: ready`
-are exempt. Maintainers should use an exemption only when the issue remains
-intentional work or a durable decision record; ordinary backlog items should
-return to triage when someone is ready to pursue them.
+Maintainers should use an exemption only when the issue remains intentional work or a durable decision record; ordinary
+backlog items should return to triage when someone is ready to pursue them.
 
 [`labels.json`](labels.json) is the canonical catalog for managed labels. Its
 workflow creates or updates catalog entries after changes reach `main` and

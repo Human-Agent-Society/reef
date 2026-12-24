@@ -383,14 +383,14 @@ of your recipe, a lower case name such as ``strict``, in place of ``<name>``.
       checks your manifest. To run your script against a Reef server in the test, copy
       ``test_minimal_round_script.py``.
 
-   #. Write ``recipes/<name>/README.md`` for your recipe (template: `recipes/AGENTS.md <../../recipes/AGENTS.md>`__).
+   #. Write ``recipes/<name>/README.md`` for your recipe (template: `recipes/minimal/README.md <../../recipes/minimal/README.md>`__).
       Add the two deployment files of ``examples/`` to the expected set of
       ``test_user_facing_example_deployments_are_discovered`` in
       `test_sao_configs.py <../../tests/recipes/sao/test_sao_configs.py>`__.
 
 The last test finds every YAML file with a ``reef:`` section under ``recipes/`` and ``tutorials/``, and fails when
-the set differs. It then loads each one. The module skips where ``torch`` is not installed, and CI installs it: a
-file that you leave out passes on a machine without torch and fails in CI.
+the set differs. It then loads each one with the variables of ``_CONFIG_ENV`` in that module: add the variables that
+your deployment reads. This needs no ``torch``.
 
 Change what trains
 ~~~~~~~~~~~~~~~~~~
