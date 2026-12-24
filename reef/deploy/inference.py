@@ -267,8 +267,6 @@ _CONFIGURED_FIELDS = {
     "training_ready_timeout",
     "training_settings",
     "training_backend_options",
-    "activation_settings",
-    "pipeline_settings",
 }
 
 
@@ -286,11 +284,8 @@ def command_line_config(environ: Mapping[str, str]) -> dict[str, Any]:
 def assemble_provider_processes(config: dict[str, Any]) -> None:
     """Validate typed inputs and add the Reef server process and its readiness probe."""
     unsupported = set(config.get("reef", {})) & _CONFIGURED_FIELDS
-    # The pipeline and activation sections belong to any recipe; the recipe reads them.
     if unsupported or "training" in config:
-        raise DeployConfigError(
-            "select a weight-training recipe for training; Reef does not start custom process stacks"
-        )
+        raise DeployConfigError("set training.backend to train weights; Reef does not start custom process stacks")
     settings = service_config_from_mapping(config)
     if config.get("reef", {}).get("runtime"):
         if not settings.host.strip() or not 1 <= settings.port <= 65535:

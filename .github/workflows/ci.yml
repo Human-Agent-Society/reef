@@ -390,7 +390,7 @@ jobs:
               if requirement.marker is None or requirement.marker.evaluate({"extra": ""})
           }
           # harbor and reef-eval are core: reef.execution.sandbox implements Harbor's environment contract, and task
-          # directory runs, the task player and the generator play Harbor tasks.
+          # directory runs and the task player play Harbor tasks.
           expected_core = {
               "aiohttp",
               "harbor",
@@ -469,23 +469,15 @@ jobs:
           PY
       # Run outside the repo so `import reef` resolves to the installed wheel,
       # not the source tree. Proves the wheel is complete: core modules import,
-      # cookbook methods and named configs do not ship, entrypoint answers.
+      # the recipe cookbook does not ship, entrypoint answers.
       - run: |
           python -c "
-          import importlib.util, pathlib
+          import importlib.util
           import reef, reef.deploy
           import reef_client
-          import reef.control.recipe as rp
-          from reef.control.recipe.base import Recipe
-          from reef.control.recipe.registry import recipe_class_for
+          import reef.core.recipe_rounds.manifest
           assert importlib.util.find_spec('reef.train.slime_backend') is not None
           assert importlib.util.find_spec('recipes') is None
-          assert not hasattr(rp, 'register_kind')
-          assert recipe_class_for('recipe') is Recipe
-          assert recipe_class_for('sao') is None
-          leftover = sorted(p.name for p in (pathlib.Path(rp.__file__).parent / 'configs').glob('*.yaml'))
-          assert not leftover, f'named recipe configs are deployment data and must not ship: {leftover}'
-          print('core recipe:', recipe_class_for('recipe'))
           "
           reef --help
         working-directory: ${{ runner.temp }}

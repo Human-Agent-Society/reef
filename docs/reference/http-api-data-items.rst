@@ -31,15 +31,14 @@ Reef reads these keys. Other keys are the caller's.
        The distinct names of the benchmarks of a task.
 
    ``trajectory_sets`` : list
-       The distinct names of the sets of a trajectory. The trajectories that a scenario's stages make from its records
-       are in the `stored set <#create-a-stored-set>`__ with the source key ``samples:<scenario>``.
+       The distinct names of the sets of a trajectory.
 
    ``origin`` : object
        What made the item. It cannot change.
 
        - A record or an artifact: ``{scenario, artifact_id}``. The scenario of a record stays in ``scenarios``.
        - A call of a run: also ``source``, ``run`` and ``call`` (`Calls of a run`_).
-       - A trajectory or a task that a trainer's stage made: ``{scenario, component, records}``.
+       - A trajectory or a task made from records of a scenario: ``{scenario, component, records}``.
 
    ``evaluation_id`` : string
        The evaluation of an evaluation call, or of a trajectory that the verifier of an evaluation wrote. It cannot
@@ -997,8 +996,7 @@ Read a scenario's records by ID
    **Served by:** `control <services.rst#control>`__, `data <services.rst#data>`__
 
 Reads records of a scenario again by ID, as its trainers read them: its own records, and record items of another
-scenario that it uses. A stage that generates tasks reads its source sessions this way. The route does not load the
-scenario.
+scenario that it uses. The route does not load the scenario.
 
 **Request:** no body. Query parameter:
 
@@ -1037,16 +1035,16 @@ Read a scenario's task store
 
    **Served by:** `control <services.rst#control>`__, `data <services.rst#data>`__
 
-Reads one task store of a scenario: the groups of tasks that a trainer saved, each a **generation**, and the tasks that
-it published from them. The route does not load the scenario.
+Reads one task store of a scenario: the groups of tasks that it holds, each a **generation**, and the tasks that
+were published from them. The route does not load the scenario.
 
 **Request:** no body. Query parameter:
 
 .. container:: config
 
    ``name`` : string : required
-       The store: ``generated-tasks``, or ``<component>/generated-tasks`` for a trainer of a scenario with several
-       components. The name ``recipe-journal`` is reserved for control.
+       The store: ``generated-tasks``, or ``<component>/generated-tasks`` for one component of a scenario with
+       several. The name ``recipe-journal`` is reserved for control.
 
 **Response:** 200. A store that holds nothing yet is empty:
 
@@ -1094,8 +1092,7 @@ Read a task store's documents
 
    **Served by:** `control <services.rst#control>`__, `data <services.rst#data>`__
 
-Reads the documents that the trainer keeps in a task store. A document is written once, such as the rollout result of a
-task.
+Reads the documents of a task store. A document is written once, such as the rollout result of a task.
 
 **Request:** no body. Query parameters:
 

@@ -7,7 +7,6 @@ processes on several hosts, SQLite for processes on one host. The services are:
   and queues work for the other services.
 - ``inference``: starts selected artifacts, writes ``served_models``, answers model requests, and appends their records
   (``reef.inference.api.service``).
-- ``samples``: makes the samples of record selections from the samples queue.
 - ``training``: runs the jobs of the jobs queue on the training component.
 - ``evaluation``: runs the evaluation rollouts of the evaluations queue; it asks inference to serve each candidate.
 - ``data``: the data routes and the reads of each scenario, record copies, imports and exports
@@ -379,7 +378,7 @@ class TrainingApp(ServiceApp):
 
 
 class QueueServiceApp(ServiceApp):
-    """A service that only takes work from a queue (samples, evaluation): a dispatcher that runs only the
+    """A service that only takes work from a queue (evaluation): a dispatcher that runs only the
     service's own workers on the shared store, and answers ``/healthz`` alone. The evaluation service loads each
     rollout's scenario on demand, resolves the candidate artifact and asks inference to serve it.
 
@@ -420,7 +419,6 @@ class QueueServiceApp(ServiceApp):
 SERVICE_APPS: dict[str, ServiceApp] = {
     "control": ControlApp(),
     "inference": InferenceApp(),
-    "samples": QueueServiceApp("samples"),
     "training": TrainingApp(),
     "evaluation": QueueServiceApp("evaluation"),
     "data": DataServer(),

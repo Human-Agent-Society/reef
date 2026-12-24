@@ -1,13 +1,13 @@
 Run Reef in production
 ======================
 
-A Reef deployment is seven `services <../reference/services.rst>`__ that share one state. The services are
-control, inference, samples, training, evaluation, data and harness. The state is the records and work queues, the
-versions, and the files. On one host, ``reef serve`` runs all seven services in one process, and the state lives
+A Reef deployment is six `services <../reference/services.rst>`__ that share one state. The services are
+control, inference, training, evaluation, data and harness. The state is the records and work queues, the
+versions, and the files. On one host, ``reef serve`` runs all six services in one process, and the state lives
 under ``.reef/``. In production, the same deployment file runs. You only choose where each part runs:
 
 .. figure:: ../assets/production-choices-light.svg
-   :alt: What you choose for production. Agents, apps and coding agents call Reef. Reef's seven services run in one process or one process each. Serving runs on SGLang or vLLM on your GPUs, on an upstream provider or on Tinker's sampler. Training runs on Slime on your GPUs, on Tinker, on Spindle on Modal or on your own backend. Task sandboxes run on Docker, E2B or Modal. Every service reads and writes the state: records and work queues in SQLite or PostgreSQL, versions in a Git LFS repository, and files on a disk that the hosts share.
+   :alt: What you choose for production. Agents, apps and coding agents call Reef. Reef's six services run in one process or one process each. Serving runs on SGLang or vLLM on your GPUs, on an upstream provider or on Tinker's sampler. Training runs on Slime on your GPUs, on Tinker, on Spindle on Modal or on your own backend. Task sandboxes run on Docker, E2B or Modal. Every service reads and writes the state: records and work queues in SQLite or PostgreSQL, versions in a Git LFS repository, and files on a disk that the hosts share.
 
 .. list-table::
    :header-rows: 1
@@ -81,11 +81,10 @@ each service in its own process, with the same deployment file:
 
    reef serve -c serve.yaml --service control    --reef.port 8900
    reef serve -c serve.yaml --service inference  --reef.port 8902
-   reef serve -c serve.yaml --service samples    --reef.port 8903
-   reef serve -c serve.yaml --service training   --reef.port 8904
-   reef serve -c serve.yaml --service evaluation --reef.port 8905
-   reef serve -c serve.yaml --service data       --reef.port 8906
-   reef serve -c serve.yaml --service harness    --reef.port 8907
+   reef serve -c serve.yaml --service training   --reef.port 8903
+   reef serve -c serve.yaml --service evaluation --reef.port 8904
+   reef serve -c serve.yaml --service data       --reef.port 8905
+   reef serve -c serve.yaml --service harness    --reef.port 8906
 
 Leave out a service that the deployment does not use. The harness service starts only with a ``harness`` section, and
 the training service only with ``training.backend`` or a ``harness`` section.
@@ -107,9 +106,6 @@ The other services take work from their queues, so you can run several copies of
    * - inference
      - Any number. One of them starts the engines
      - The GPUs, or the address of the engines
-   * - samples
-     - Any number. They share the work that control sends, and keep nothing between items
-     - The state
    * - training
      - ``training.max-jobs`` jobs for each process
      - The training backend's credentials, and write access to the checkpoints
@@ -218,24 +214,21 @@ Your authorizer also decides about the tokens of ``reef.tokens``. The example ac
 ``BearerTokenAuthorizer``, which accepts every request when it has no token. So the example refuses to start without
 one. Reef also needs ``reef.tokens`` to sign page links and download URLs.
 
-In a split deployment that sets ``data.url``, the other services read the data service with the first token of
-``reef.tokens``, or with the token that the ``data.credentials`` plugin gives for the scenario. Your authorizer must
-accept that token on each route that they read. If it refuses a read, that read fails with ``TaskStoreError``.
+In a split deployment that sets ``data.url``, control reads the samples of a scenario from the data service. It sends
+the first token of ``reef.tokens``, or the token that the ``data.credentials`` plugin gives for the scenario. Your
+authorizer must accept that token. If it refuses a read, that read fails with ``TaskStoreError``.
 
-Before you send traffic to the new data service, check these routes with the token that the other services send. Use
-the HTTPS address of ``data.url``, because the request carries the token:
+Before you send traffic to the new data service, check the route with the token that control sends. Use the HTTPS
+address of ``data.url``, because the request carries the token:
 
 .. code:: bash
 
-   # DATA_URL: the value of data.url. DATA_TOKEN: the token that the other services send for this scenario.
-   for route in "task-store?name=generated-tasks" "task-store/documents?name=generated-tasks" \
-       "task-store/state-documents?name=generated-tasks&prefix=" "samples" "record-reads?record_id=none"; do
-     printf 'Authorization: Bearer %s' "$DATA_TOKEN" |
-       curl -q -sS -o /dev/null -w "%{http_code} $route\n" -H @- "${DATA_URL%/}/reef/scenarios/<scenario>/$route"
-   done
+   # DATA_URL: the value of data.url. DATA_TOKEN: the token that control sends for this scenario.
+   printf 'Authorization: Bearer %s' "$DATA_TOKEN" |
+     curl -q -sS -o /dev/null -w "%{http_code}\n" -H @- "${DATA_URL%/}/reef/scenarios/<scenario>/samples"
 
 ``curl`` reads the header from its standard input, so the token is not in the list of processes. ``-q`` skips your
-``curl`` configuration file, which could write the header to a trace file. Each line must start with 200. A 401 or a
+``curl`` configuration file, which could write the header to a trace file. The command must print 200. A 401 or a
 403 means that your authorizer refused the read. If ``data.credentials`` gives a different token for each scenario,
 repeat the check for a scenario of each kind that your authorizer treats differently.
 
@@ -297,9 +290,6 @@ A service that stops loses no work: its work waits in the queues until a process
      - Another replica starts the engines again, local and remote. Poll
        `the startup status <../reference/http-api-inference.rst#get-reef-scenarios-scenario-inference-status>`__
        before you send traffic. Restart inference after a reset of the coordination store
-   * - samples
-     - The work that control sent waits in the samples queue
-     - The process takes the waiting items. It keeps nothing between items, so more replicas share the queue
    * - training
      - Jobs wait and use no samples. Tinker and Spindle imports return 503 after 60 seconds
      - The next worker continues each job from its checkpoints

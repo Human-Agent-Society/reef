@@ -518,7 +518,7 @@ components:
         max_attempts: 3
       - component: weights
         trainer: ''
-        samples: reef.plugins.samples:InferenceSamples
+        samples: my_package.samples:MySamples
         samples_config: {}
         report_type: null
         sets:
@@ -532,7 +532,7 @@ components:
         max_attempts: 3
       - component: weights
         trainer: ''
-        samples: reef.plugins.samples:GeneratedTaskSamples
+        samples: my_package.samples:MyTaskSamples
         samples_config: {}
         report_type: null
         generation: 0

@@ -77,12 +77,12 @@ def test_unset_queue_environment_keeps_local_coordination(service: str) -> None:
     [
         (frozenset(SERVICE_NAMES), CLIENT_ENV, "one split service"),
         (frozenset({"data"}), CLIENT_ENV, "not queue client"),
-        (frozenset({"samples"}), {"REEF_QUEUE_DEPLOYMENT": "example"}, "REEF_QUEUE_URL"),
-        (frozenset({"samples"}), {"REEF_QUEUE_URL": "https://data.example.test"}, "REEF_QUEUE_DEPLOYMENT"),
-        (frozenset({"samples"}), {**CLIENT_ENV, "REEF_QUEUE_TOKEN": ""}, "REEF_QUEUE_TOKEN"),
-        (frozenset({"samples"}), {**CLIENT_ENV, "REEF_QUEUE_TOKEN": "secret\nheader"}, "REEF_QUEUE_TOKEN"),
-        (frozenset({"samples"}), {**CLIENT_ENV, "REEF_QUEUE_DEPLOYMENT": "déployment"}, "REEF_QUEUE_DEPLOYMENT"),
-        (frozenset({"samples"}), {**CLIENT_ENV, "REEF_QUEUE_TOKENS": "{}"}, "only valid"),
+        (frozenset({"evaluation"}), {"REEF_QUEUE_DEPLOYMENT": "example"}, "REEF_QUEUE_URL"),
+        (frozenset({"evaluation"}), {"REEF_QUEUE_URL": "https://data.example.test"}, "REEF_QUEUE_DEPLOYMENT"),
+        (frozenset({"evaluation"}), {**CLIENT_ENV, "REEF_QUEUE_TOKEN": ""}, "REEF_QUEUE_TOKEN"),
+        (frozenset({"evaluation"}), {**CLIENT_ENV, "REEF_QUEUE_TOKEN": "secret\nheader"}, "REEF_QUEUE_TOKEN"),
+        (frozenset({"evaluation"}), {**CLIENT_ENV, "REEF_QUEUE_DEPLOYMENT": "déployment"}, "REEF_QUEUE_DEPLOYMENT"),
+        (frozenset({"evaluation"}), {**CLIENT_ENV, "REEF_QUEUE_TOKENS": "{}"}, "only valid"),
     ],
 )
 def test_invalid_queue_opt_in_never_falls_back(components, environment, message) -> None:
@@ -111,7 +111,7 @@ def test_queue_url_rejects_credentials_and_non_http_targets(url: str) -> None:
     try:
         with pytest.raises(ValueError, match="REEF_QUEUE_URL"):
             configure_queue_transport(
-                coordination, {**CLIENT_ENV, "REEF_QUEUE_URL": url}, components=frozenset({"samples"})
+                coordination, {**CLIENT_ENV, "REEF_QUEUE_URL": url}, components=frozenset({"evaluation"})
             )
     finally:
         coordination.close()
@@ -139,7 +139,7 @@ def test_data_queue_credentials_are_explicit_and_separate(tokens: str) -> None:
     assert data_queue_settings({}, public_tokens=()) is None
 
 
-@pytest.mark.parametrize("service", ["control", "samples", "evaluation", "harness"])
+@pytest.mark.parametrize("service", ["control", "evaluation", "harness"])
 def test_dispatcher_captures_remote_queue_before_building_workers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, service: str
 ) -> None:
@@ -398,7 +398,7 @@ def test_dispatcher_setup_failure_closes_both_queue_resources(tmp_path: Path, mo
 
     monkeypatch.setattr(server, "deployment_objects", fail_objects)
     with pytest.raises(RuntimeError, match="deployment failed"):
-        server.build_dispatcher(service_settings(tmp_path), environ=CLIENT_ENV, components=frozenset({"samples"}))
+        server.build_dispatcher(service_settings(tmp_path), environ=CLIENT_ENV, components=frozenset({"evaluation"}))
     assert isinstance(coordination.database, QueueTransportResources)
     assert coordination.database.closed
     assert coordination.database.queue.http.client.is_closed

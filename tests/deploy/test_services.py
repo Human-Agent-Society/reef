@@ -128,10 +128,9 @@ def test_a_process_runs_the_workers_of_its_own_services_only(tmp_path: Path) -> 
         TaskTemplateWorker,
         RoundTrialWorker,
     }
-    # Control runs the record selections; the samples service makes the samples of the sets that they form.
+    # Control runs the record selections.
     assert worker_types(tmp_path / "control", frozenset({"control"})) == control | {SamplesWorker}
     # A process without control drops what it keeps of each deleted scenario.
-    assert worker_types(tmp_path / "samples", frozenset({"samples"})) == {SamplesWorker, DeletedScenarioFollower}
     assert worker_types(tmp_path / "data", frozenset({"data"})) == {DataWorker, DeletedScenarioFollower}
     assert worker_types(tmp_path / "evaluation", frozenset({"evaluation"})) == {
         EvaluationRolloutWorker,

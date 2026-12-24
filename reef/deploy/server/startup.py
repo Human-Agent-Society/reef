@@ -3,8 +3,8 @@
 This is the service's composition logic — a :class:`ServiceSettings` in, a
 running aiohttp application out. It knows nothing about the deployment config
 format; ``reef.deploy`` translates YAML into these settings and
-orchestrates processes around the result. ``reef.deploy.server.startup_recipes`` builds the recipes and the live
-objects. ``build_dispatcher`` lists the order in which a process builds its parts.
+orchestrates processes around the result. ``reef.deploy.server.startup_recipes`` builds the live objects.
+``build_dispatcher`` lists the order in which a process builds its parts.
 """
 
 from __future__ import annotations
@@ -30,26 +30,17 @@ from reef.control.evaluations.automatic import NewArtifacts
 from reef.control.operations.artifact_imports import ArtifactImports
 from reef.control.operations.data_transfer import ArchiveWriters
 from reef.control.operations.harness_imports import HarnessSyncWorker
-from reef.control.operations.recipe_calls import RecipeCallRunner
-from reef.control.operations.scored_rollouts import ScoredRolloutProcessor
-from reef.control.recipe.host import ProcessHost, RecipeHost, recipe_host
 from reef.control.recipe.rounds.worker import RoundTrialWorker
 from reef.control.recipe.sources import RecipeSources, recipe_sources
 from reef.control.scenario.admission import ScenarioAdmission, ScenarioLimits
 from reef.control.scenario.live_objects import LiveObjects, ServedEndpoint, close_runtimes, harness_adapter
-from reef.control.trainers.recipe_calls import RecipeCalls
 from reef.core.closing import CloseErrors, close_after_failure
 from reef.core.http.auth import RequestAuthorizer, evaluation_token_for
 from reef.data.client import RemoteWorkQueue
 from reef.data.record_client import RemoteRecords
 from reef.data.transport import configure_queue_transport
 from reef.data.worker import ArtifactCopy, DataExport, DataImport, DataJob, DataWorker
-from reef.deploy.server.startup_recipes import (
-    DeploymentRecipes,
-    composes_components,
-    deployment_objects,
-    harness_components,
-)
+from reef.deploy.server.startup_recipes import composes_components, deployment_objects, harness_components
 from reef.evaluation.service.endpoints import LocalCandidateEndpoints
 from reef.evaluation.service.task_templates import DockerfileTemplateBuilder, TaskTemplateBuilder
 from reef.evaluation.service.template_worker import TaskTemplateWorker
@@ -77,7 +68,6 @@ from reef.storage.sql.coordination.store import open_coordination
 from reef.storage.sql.data.store import PostgresDataStore, SQLiteDataStore
 from reef.storage.sql.scenario.postgres import PostgresScenarioStorage
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
-from reef.train.manager import TrainingManager
 
 #: The factory that ``storage.artifact_backend: git_lfs`` selects, over ``storage.artifact_repository``.
 GIT_LFS_ARTIFACT_BACKEND = "reef.artifact.git_lfs:GitLFSArtifactBackend"
@@ -261,16 +251,14 @@ def with_service_connections(
     env: Mapping[str, str],
     *,
     evaluation_token: str | None,
-    recipe_host: RecipeHost,
-    recipe_calls: RecipeCalls | None,
     recipe_sources: RecipeSources | None,
     runs_control: bool = True,
 ) -> LiveObjects:
     """``live`` with the connections of this process to other services, as ``build_dispatcher`` describes them.
 
     The result holds the served endpoint of a deployment of several components (``composes_components``): this
-    service's ``served_url``, else ``default_served_url``, with ``evaluation_token``. It holds ``recipe_host``,
-    ``recipe_calls``, ``recipe_sources`` and the setting ``recipe_api_url``. When ``runs_control`` is true and
+    service's ``served_url``, else ``default_served_url``, with ``evaluation_token``. It holds
+    ``recipe_sources`` and the setting ``recipe_api_url``. When ``runs_control`` is true and
     ``data.url`` is set, it holds the reads of the data service, with the tokens of ``data_credentials``. Raise what
     ``data_credentials`` raises for a bad setting.
     """
@@ -280,13 +268,11 @@ def with_service_connections(
         live = replace(live, served_endpoint=ServedEndpoint(url=served_url, token=evaluation_token))
     live = replace(
         live,
-        recipe_host=recipe_host,
-        recipe_calls=recipe_calls,
         recipe_sources=recipe_sources,
         recipe_api_url=settings.recipe_api_url,
     )
     if runs_control and settings.data_url is not None:
-        # Recipe code reads the scenarios' stores through the data service, not in this process.
+        # The trainers read the scenarios' stores through the data service, not in this process.
         reads = DataServiceReads(
             url=settings.data_url,
             credentials=data_credentials(settings, env),
@@ -312,14 +298,12 @@ def build_dispatcher(
     hold_local_cycles: bool = False,
     evaluation_token: str | None = None,
     new_artifacts: NewArtifacts | None = None,
-    recipe_calls: RecipeCalls | None = None,
     components: frozenset[str] = frozenset(SERVICE_NAMES),
 ) -> Dispatcher:
     """Build the dispatcher of a service, and start it.
 
     ``new_artifacts`` observes the scenario storage's commits, so the service
-    evaluates each new artifact with its scenario's settings. ``recipe_calls`` is where the trainers keep the
-    calls that control makes for a recipe outside the trainer's lock; None is a process that makes none.
+    evaluates each new artifact with its scenario's settings.
 
     The evaluation calls of a deployment of several components (``composes_components``) come back to this
     service, so a candidate of one component is evaluated against the snapshot the others serve;
@@ -345,13 +329,9 @@ def build_dispatcher(
     When a step fails, everything that the earlier steps opened is closed, and the error is raised.
     """
     env = os.environ if environ is None else environ
-    # Where each trainer's recipe runs (``reef.recipe-host``), and the uploaded recipe directories that a run names
-    # (``reef.recipe-sources``, else the host's sources). Both are resolved before anything opens, so a bad setting
-    # leaves nothing to close.
+    # The uploaded recipe directories that a run names, resolved before anything opens, so a bad setting leaves
+    # nothing to close.
     sources = recipe_sources(settings.recipe_sources, setting_name("recipe_sources"))
-    host = recipe_host(settings.recipe_host, sources)
-    if sources is None and isinstance(host, ProcessHost):
-        sources = host.sources
     services = ServiceSet.of(components)
     coordination = open_service_coordination(settings)
     try:
@@ -371,8 +351,6 @@ def build_dispatcher(
             settings,
             env,
             evaluation_token=evaluation_token,
-            recipe_host=host,
-            recipe_calls=recipe_calls,
             recipe_sources=sources,
             runs_control=services.runs_control,
         )
@@ -408,11 +386,6 @@ def build_dispatcher(
                 settings.scenario_admission, setting=setting_name("scenario_admission")
             )
         )
-        training_manager = (
-            None
-            if settings.training_manager is None
-            else TrainingManager.from_setting(settings.training_manager, setting=setting_name("training_manager"))
-        )
         dispatcher = assemble_dispatcher(
             backend_factory,
             live=live,
@@ -429,8 +402,6 @@ def build_dispatcher(
             components=components,
             work_retention_seconds=settings.work_retention_s,
             training_max_jobs=settings.training_max_jobs,
-            training_manager=training_manager,
-            recipes=DeploymentRecipes(settings, env),
         )
         add_server_workers(dispatcher, settings, live, env)
         return dispatcher.start()
@@ -553,7 +524,7 @@ def build_app(
     """Build the complete Reef server app from settings: dispatcher, retention, retries, tokens and cleanup.
 
     The app owns the dispatcher it builds and closes it on cleanup.
-    ``inference_handler`` replaces the recipe runtime's handler for every
+    ``inference_handler`` replaces the runtime's handler for every
     inference request; the caller owns it and releases it after the app stops.
     An embedding application adds its middleware and routes to the returned
     app before startup and reaches the dispatcher with ``get_dispatcher(app)``.
@@ -607,14 +578,12 @@ def build_app(
     # never a service token. Every process derives the same one from the service tokens.
     evaluation_token = evaluation_token_for(settings.tokens)
     new_artifacts = NewArtifacts()
-    recipe_calls = RecipeCalls()
     dispatcher = build_dispatcher(
         settings,
         environ=environ,
         hold_local_cycles=True,
         evaluation_token=evaluation_token,
         new_artifacts=new_artifacts,
-        recipe_calls=recipe_calls,
         components=components,
     )
     try:
@@ -626,9 +595,6 @@ def build_app(
             requires_prepared_templates=settings.evaluation_require_prepared_templates,
             pin_task_files=settings.evaluation_pin_task_files,
         )
-        # Reef's own trajectory processor; a deployment can give the runner another one before the app starts.
-        recipe_call_runner = RecipeCallRunner(dispatcher, recipe_calls, evaluations)
-        recipe_call_runner.use_processor(ScoredRolloutProcessor(dispatcher.data.store, evaluations.reads))
         # No tokens (e.g. REEF_TOKEN="" in the environment) means no auth,
         # not auth with the empty string.
         app = create_app(
@@ -645,7 +611,6 @@ def build_app(
             preview=preview,
             inference_retry_policy=retry_policy,
             evaluations=evaluations,
-            recipe_calls=recipe_call_runner,
             artifact_imports=ArtifactImports(
                 ArtifactSources.from_setting(settings.artifact_sources),
                 Path(settings.artifact_cache_dir) / "imports",

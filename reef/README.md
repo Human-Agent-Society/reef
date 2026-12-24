@@ -36,7 +36,7 @@ protocol definitions within Reef.
   for internal REST endpoints. Data registers the collections in `core/http/resources.py`. `worker.py` executes transfers.
 - **`assembly/`**: the list of the parts that build a Reef service, for a deployment that hosts Reef in a process of its own: the settings, the stores, the application and its dispatcher, and the backends from the settings. It defines nothing.
 - **`plugins/`**: the catalog of what code outside Reef can write: one module for each kind of plugin, with its base classes, their values and errors, and the built-in classes. It defines nothing. `docs/reference/plugins.rst` is made from it.
-- **`testing/`**: tools for the tests of code on Reef, with no server or GPU, such as a Slime save root with a saved rollout.
+- **`testing/`**: tools for the tests of code on Reef, with no server or GPU: the samples of a scenario as its trainer reads them, the stored state of a scenario, and a Slime save root with a saved rollout.
 
 ### Control
 
@@ -46,8 +46,8 @@ Manages the scenarios and runs their training in the background.
   training status.
   - `api/`: Entry layer for Control, the combined service and Harness. `routes/` contains public endpoints and `pages/` renders harness pages.
   - `scenario/`: keeps and recovers scenario state. The committer serializes changes and the artifact catalog serves reads.
-  - `trainers/`: the trainers of a scenario: they turn its records into samples and samples into the data of each
-    job, and each job's progress into commits.
+  - `trainers/`: the trainers of a scenario: they turn each training request into the data of a job, and each
+    job's progress into commits.
   - `workers/`: background workers for training, serving, sync and cleanup.
   - `evaluations/`: artifact evaluation admission, scheduling, retry planning, activation, settlement and automatic triggers.
   - `operations/`: client data, task, harness and recipe operations.
@@ -58,12 +58,9 @@ Manages the scenarios and runs their training in the background.
 
 The features: samples, training, evaluation, serving and agents.
 
-- **`samples/`**: picks the records to train on and turns them into samples: the samples class of a trainer,
-  and the stage that Reef runs around it.
-  - `service/`: queues record sets with the messages of `core/work/samples.py`, and reads a trainer's records.
-  - `generated_tasks/`: the samples class that trains on generated tasks, with its task generator contract and
-    training pool.
-  - `generator/`: the client of a task generator that runs as its own service. It uses `core/http/generator.py`.
+- **`samples/`**: turns records into training samples.
+  - `service/`: runs record selections, makes samples and generates tasks using `core/work/samples.py`.
+  - `generated_tasks/`: the samples of generated tasks, with their training pool.
 - **`train/`**: runs training. It sends the data of each job to a backend.
   - `service/`: runs training jobs and checks with the messages in `core/work/jobs.py`.
   - `jobs/`: puts samples together into the data of one training job.
@@ -98,7 +95,7 @@ Shared building blocks that the layers above use.
   `artifact_selection.py`, `weight_layout.py`, `training_jobs.py` and `serving.py`.
   `messages.py` validates service messages. `training_request.py` adds resolved sample IDs and client context.
   - `evaluation/`: separate modules for rollout policy, requests, scores, collection results, calls and candidate selection.
-  - `http/`: owns HTTP routes and codecs for the public API, Data, remote engines and generators.
+  - `http/`: owns HTTP routes and codecs for the public API, Data, and remote engines.
     It also provides web server setup, authentication, CORS and error responses.
   - `work/`: internal messages and queue declarations, grouped by domain. `queue.py` defines work items,
     kinds and contracts. Data and the service reference share the index in `catalog.py`.

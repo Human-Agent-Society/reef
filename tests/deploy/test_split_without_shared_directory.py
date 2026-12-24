@@ -169,12 +169,11 @@ def split(
     inference_apart: bool = False,
     data_apart: bool = False,
     harness_apart: bool = False,
-    samples_apart: bool = False,
     services: dict[str, Dispatcher] | None = None,
 ) -> Iterator[Dispatcher]:
     """Control with the facts of ``live`` and no training component, while the training service
     runs ``components`` from the same queue. The control process also runs the other services. With
-    ``inference_apart``, ``data_apart``, ``harness_apart`` or ``samples_apart``, that service is a dispatcher of its
+    ``inference_apart``, ``data_apart`` or ``harness_apart``, that service is a dispatcher of its
     own, with its own directory ``tmp_path / <service>``; with ``inference_apart`` it has its own runtime, so the weights that it
     loads are not under control's. ``services`` gets each dispatcher that runs apart, by its service name."""
     storage = SQLiteScenarioStorage(tmp_path / "records")
@@ -186,7 +185,6 @@ def split(
             ("inference", inference_apart),
             ("data", data_apart),
             ("harness", harness_apart),
-            ("samples", samples_apart),
         )
         if apart
     }
@@ -464,7 +462,6 @@ def test_a_deleted_scenario_leaves_nothing_in_any_service_after_the_sweep(tmp_pa
         data_apart=True,
         inference_apart=True,
         harness_apart=True,
-        samples_apart=True,
         services=services,
     ) as control:
         scenario = create_harness_scenario(control, "demo")
