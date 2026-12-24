@@ -34,7 +34,6 @@ tests/harness/test_e2b_tunnel.py
 tests/harness/test_program_executor.py
 tests/harness/test_evolution_executor_ray.py
 tests/harness/test_harbor_tasks.py
-tests/harness/test_harness_contracts.py
 tests/harness/test_harness_run.py
 tests/harness/test_harness_model_route.py
 tests/harness/test_harness_read.py
@@ -83,7 +82,6 @@ tests/control/test_deployment_components.py
 tests/control/recipe/test_generated_tasks.py
 tests/control/recipe/test_recipe_config_fields.py
 tests/control/recipe/test_recipe_runtime_model.py
-tests/control/recipe/test_reef_interface_inheritance.py
 tests/control/recipe/test_reef_recipes.py
 tests/deploy/test_component_config_arguments.py
 tests/deploy/test_config_layout.py
