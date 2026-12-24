@@ -740,3 +740,13 @@ def test_read_harbor_task_validates_in_place_and_caches_digest(
     assert loaded.digest == expected_digest
     assert loaded.digest == expected_digest
     assert calls == 0
+
+
+@pytest.mark.unit
+def test_harbor_task_isolates_caller_owned_mutable_metadata() -> None:
+    tags = ["math"]
+    created = task(metadata={"tags": tags})
+    original_digest = created.digest
+    tags.append("changed")
+    assert created.metadata == {"tags": ["math"]}
+    assert created.digest == original_digest

@@ -1046,3 +1046,14 @@ def test_cached_task_identity_reuses_result_until_task_toml_changes(tmp_path: Pa
     monkeypatch.setattr(rollouts_module, "task_identity", fake_identity)
     assert runner.cached_task_identity(task_dir) == runner.cached_task_identity(task_dir)
     assert calls == 1
+
+    # Symlink alias keeps a separate cache entry and requested path name.
+    alias = tmp_path / "alias-task"
+    alias.symlink_to(task_dir)
+    assert runner.cached_task_identity(alias) == {"name": "alias-task", "path": str(alias)}
+    assert calls == 2
+
+    # Editing another file in the task directory invalidates the cached identity.
+    (task_dir / "instruction.md").write_text("updated prompt\n", encoding="utf-8")
+    runner.cached_task_identity(task_dir)
+    assert calls == 3

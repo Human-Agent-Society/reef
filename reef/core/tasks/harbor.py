@@ -382,12 +382,13 @@ def checked_table(label: str, table: object) -> dict[str, object]:
     checked = dict(table)
     try:
         written = json.dumps(checked, sort_keys=True)
-        read_back = json.dumps(tomllib.loads(tomli_w.dumps({label: checked}))[label], sort_keys=True)
+        parsed = tomllib.loads(tomli_w.dumps({label: checked}))[label]
+        read_back = json.dumps(parsed, sort_keys=True)
     except (TypeError, ValueError) as exc:
         raise HarborTaskError(f"{label} must hold strings, numbers, booleans, lists and tables only: {exc}") from exc
-    if read_back != written:
+    if read_back != written or not isinstance(parsed, dict):
         raise HarborTaskError(f"{label} does not read back from task.toml as it was written")
-    return checked
+    return parsed
 
 
 def write_task_files(task: HarborTask, root: Path) -> None:

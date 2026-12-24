@@ -5,13 +5,17 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
 
 from reef.control.scenario.access import ScenarioAccess
+from reef.control.scenario.registry import ScenarioRegistry
 from reef.control.serving import ScenarioServing
-from reef.core.errors import CommitPendingError, InternalError, ScenarioNotFoundError
+from reef.core.errors import CommitPendingError, InternalError, ScenarioDeletedError, ScenarioNotFoundError
 from reef.core.evaluation.requests import ArtifactEvaluationRequest, harness_item
 from reef.protocol.base import ReefError
-from reef.storage.scenario.evaluations import EvaluationSource
+from reef.storage.scenario.evaluations import EvaluationSource, EvaluationStore
+from reef.storage.scenario.store import ScenarioStorage
 
 logger = logging.getLogger(__name__)
 
@@ -19,6 +23,26 @@ logger = logging.getLogger(__name__)
 #: and the seconds it waits after the first attempt, growing with each.
 ACTIVATION_ATTEMPTS = 5
 ACTIVATION_RETRY_SECONDS = 1.0
+
+
+class StorageEvaluationSource(EvaluationSource):
+    """Read-only evaluation-store source backed directly by ``ScenarioStorage`` without loading scenarios.
+
+    Values: ``storage`` is the deployment's ``ScenarioStorage``.
+    Purpose: startup checks in ``EvaluationResults.fail_stopped`` and ``EvaluationActivations.reconcile_pending_activations``
+    inspect active evaluations and pending markers without loading idle scenarios into ``ScenarioRegistry``.
+    """
+
+    def __init__(self, storage: ScenarioStorage) -> None:
+        self.storage = storage
+
+    @contextmanager
+    def evaluation_store(self, scenario: str) -> Iterator[EvaluationStore]:
+        with closing(self.storage.open(scenario)) as session:
+            yield session.evaluations
+
+    def scenario_owner(self, scenario: str) -> str:
+        return self.storage.read_settings(scenario).owner or scenario
 
 
 class EvaluationActivations:
@@ -435,13 +459,21 @@ class EvaluationActivations:
         a retried evaluation cannot be activated from a stale snapshot. When ``source`` is given, scenarios without
         pending activations are skipped without loading them into ``ScenarioRegistry``.
         """
+        startup_source = (
+            StorageEvaluationSource(self.access.registry.storage)
+            if source is None and isinstance(self.access.registry, ScenarioRegistry)
+            else source
+        )
         for scenario in self.access.registry.directory.names():
             to_activate: list[tuple[int | None, float | None, str, ArtifactEvaluationRequest]] = []
             try:
-                if source is not None:
-                    with source.evaluation_store(scenario) as evaluations:
-                        if not evaluations.pending_activations():
-                            continue
+                if startup_source is not None:
+                    try:
+                        with startup_source.evaluation_store(scenario) as evaluations:
+                            if not evaluations.pending_activations():
+                                continue
+                    except ScenarioDeletedError:
+                        continue
                 with self.access.locked(scenario) as current:
                     evaluations = current.store.evaluations
                     for stored in evaluations.pending_activations():

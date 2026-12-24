@@ -336,3 +336,42 @@ def test_transient_marker_read_failure_requeues_activation_retry(
     assert calls == ["a1"]
     assert activation_key not in results.activations.due_activations
     assert activation_key not in results.activations.pending_activation_evaluations
+
+
+def test_fail_stopped_skips_idle_scenarios_without_loading_and_clear_wait_marks_returns_updated_items(
+    dispatcher_stack, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from reef.core.work.evaluation import (
+        EVALUATION_ROLLOUT_KIND,
+        EVALUATIONS_QUEUE,
+        RETRY_WAIT_METADATA,
+        rollout_item_id,
+    )
+
+    dispatcher = dispatcher_stack.enter_context(
+        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(StubInferenceRuntime()))
+    )
+    dispatcher.lifecycle.create_scenario("idle")
+    dispatcher.lifecycle.registry.unload("idle")
+    loaded_calls: list[str] = []
+    real_require = dispatcher.lifecycle.registry.require
+
+    def tracked_require(name: str):
+        loaded_calls.append(name)
+        return real_require(name)
+
+    monkeypatch.setattr(dispatcher.lifecycle.registry, "require", tracked_require)
+    results = assemble_evaluations(dispatcher).results
+    results.fail_stopped()
+    assert loaded_calls == []
+
+    dispatcher.lifecycle.create_scenario("active")
+    item_id = rollout_item_id("e-wait", 0, 0)
+    from reef.core.work.queue import NewWork
+
+    results.reads.queue.append(NewWork(EVALUATIONS_QUEUE, item_id, "active", EVALUATION_ROLLOUT_KIND, {}))
+    results.reads.queue.write_metadata(EVALUATIONS_QUEUE, item_id, RETRY_WAIT_METADATA, True)
+    results.reads.queue.cancel_items(EVALUATIONS_QUEUE, [item_id], "cancelled")
+    updated = results.clear_wait_marks("active", "e-wait", "cancelled")
+    assert len(updated) == 1
+    assert updated[0].metadata[RETRY_WAIT_METADATA] is False

@@ -88,6 +88,7 @@ class RemoteWorkQueue(WorkQueue):
         self.claims_by_attempt: dict[tuple[str, str, int, int], dict[str, dict[str, object]]] = {}
         self.logs = RemoteWorkLogs(self)
         self.maintenance = RemoteWorkMaintenance(self)
+        self.changes_supports_payload = True
 
     def close(self) -> None:
         """Release this client's connections once; the separately owned local queue remains open."""
@@ -246,9 +247,16 @@ class RemoteWorkQueue(WorkQueue):
         self, queue: str, after_sequence: int, *, limit: int = 1000, payload: bool = True
     ) -> tuple[WorkItem, ...]:
         require_integer(limit, "limit", minimum=1)
-        # Omit payload when True so older servers that reject the key remain compatible.
-        filters: Mapping[str, object] = {} if payload else {"payload": False}
-        return self.read_pages(queue, "changes", filters, after_sequence=after_sequence, limit=limit)
+        if not payload and self.changes_supports_payload:
+            try:
+                return self.read_pages(
+                    queue, "changes", {"payload": False}, after_sequence=after_sequence, limit=limit
+                )
+            except ValueError as exc:
+                if "payload" not in str(exc):
+                    raise
+                self.changes_supports_payload = False
+        return self.read_pages(queue, "changes", {}, after_sequence=after_sequence, limit=limit)
 
     def items(
         self,

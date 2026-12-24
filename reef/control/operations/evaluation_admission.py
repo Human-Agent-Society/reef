@@ -12,7 +12,7 @@ from dataclasses import asdict, dataclass, replace
 from typing import Any, Literal, cast
 
 from reef.artifact.artifact import Artifact
-from reef.artifact.components import TextFileTree
+from reef.artifact.components import ScenarioComponents, TextFileTree
 from reef.artifact.sources import ArtifactSources
 from reef.control.candidates import ScenarioCandidates
 from reef.control.data_access import DataAccess, DataStoreUnavailableError
@@ -214,7 +214,9 @@ class EvaluationAdmission:
         artifact_id: str | None,
         settings: ArtifactEvaluationSettings,
         override: Mapping[str, JsonValue] | None = None,
-    ) -> tuple[CheckedEvaluation, tuple[Artifact, InferenceRuntime, dict[str, JsonValue]] | None]:
+    ) -> tuple[
+        CheckedEvaluation, tuple[ScenarioComponents, Artifact, str, InferenceRuntime, dict[str, JsonValue]] | None
+    ]:
         """Validate ``settings`` under the scenario lock, deferring weight materialization when possible."""
         kinds = {name: component.kind for name, component in current.components.components.items()}
         component = settings.component
@@ -247,24 +249,31 @@ class EvaluationAdmission:
                 f"the harness {request.harness['name']!r} calls no model, so it evaluates no artifact: leave out "
                 "artifact_id"
             )
-        # The evaluated component alone is resolved under lock; materialization runs outside the lock.
+        # Capture snapshot and component name under lock; resolve and materialize the component outside the lock.
         selected, snapshot = current.resolve_artifact(artifact_id, component)
-        artifact = current.components.component_artifact(snapshot, selected.component)
         fields = current.serving_config.component(component)
         if override:
             fields.update(ServingConfig({component: override}).component(component))
             runtime.serving_config(fields)
-        return CheckedEvaluation(request, None, runtime.client_apis, {}), (artifact, runtime, fields)
+        return CheckedEvaluation(request, None, runtime.client_apis, {}), (
+            current.components,
+            snapshot,
+            selected.component,
+            runtime,
+            fields,
+        )
 
     def materialize_checked(
         self,
         checked: CheckedEvaluation,
-        artifact: Artifact,
+        components: ScenarioComponents,
+        snapshot: Artifact,
+        component: str,
         runtime: InferenceRuntime,
         fields: dict[str, JsonValue],
     ) -> CheckedEvaluation:
-        """Materialize ``artifact`` and compute its serving config and model outside the scenario lock."""
-        local = artifact.materialize()
+        """Resolve and materialize the evaluated component and compute its serving config outside the scenario lock."""
+        local = components.component_artifact(snapshot, component).materialize()
         serving_config = dict(runtime.evaluation_serving_config(local, fields))
         model = runtime.evaluation_model(local, serving_config=serving_config)
         return replace(checked, model=model, serving_config=serving_config)
@@ -480,7 +489,9 @@ class EvaluationAdmission:
         """
         # The tasks that the evaluation can run: those of the named benchmark, else those of the eval split.
         held = {} if settings.benchmark is None else self.benchmark_digests(scenario, settings.benchmark)
-        pending_materialization: tuple[Artifact, InferenceRuntime, dict[str, JsonValue]] | None = None
+        pending_materialization: (
+            tuple[ScenarioComponents, Artifact, str, InferenceRuntime, dict[str, JsonValue]] | None
+        ) = None
         # Read the request, the serving settings and the eval split's tasks under the scenario's lock.
         with self.access.locked(scenario) as current:
             selection: dict[str, JsonValue] = {}

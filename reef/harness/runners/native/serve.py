@@ -164,6 +164,9 @@ class Server(ServeState, ArtifactUpdateListener):
         self._artifact_id: str | None = None
         self._parent_artifact_id: str | None = None
         self._pending: _Pending | None = None
+        self._next_generation = 0
+        self._mounted_generation = 0
+        self._preparing_count = 0
         self._trial: str | None = None
         self._builtin_tools: list[HostTool] = []
         self._conversations: OrderedDict[str, _Conversation] = OrderedDict()
@@ -172,6 +175,7 @@ class Server(ServeState, ArtifactUpdateListener):
         self._deadline = 0.0
         self._turn_lock = threading.Lock()
         self._state_lock = threading.Lock()
+        self._prepare_cond = threading.Condition(self._state_lock)
         self._stopped = threading.Event()
         self._started = False
         self._log: EventLog
@@ -290,7 +294,8 @@ class Server(ServeState, ArtifactUpdateListener):
 
     def stop(self) -> None:
         """Take the process down: the socket, the watch, every module's inverse, the proxy, the log."""
-        self._stopped.set()
+        with self._state_lock:
+            self._stopped.set()
         if self._socket_server is not None:
             self._socket_server.shutdown()
             self._socket_server.server_close()
@@ -298,6 +303,8 @@ class Server(ServeState, ArtifactUpdateListener):
             self.socket_path.unlink(missing_ok=True)
         if hasattr(self, "_watch"):
             self._watch.stop()
+        with self._prepare_cond:
+            self._prepare_cond.wait_for(lambda: self._preparing_count == 0)
         with self._turn_lock:
             self.mounts.clear()
         if hasattr(self, "_proxy"):
@@ -359,6 +366,8 @@ class Server(ServeState, ArtifactUpdateListener):
 
     def _enqueue(self, pending: _Pending) -> _Pending:
         with self._state_lock:
+            self._next_generation += 1
+            pending.generation = self._next_generation
             previous, self._pending = self._pending, pending
         if previous is not None:
             previous.settle(
@@ -371,80 +380,115 @@ class Server(ServeState, ArtifactUpdateListener):
         return pending
 
     def _drain_if_idle(self) -> None:
-        if not self._turn_lock.acquire(blocking=False):
-            return
-        try:
-            if self._trial is not None:
+        while True:
+            if not self._turn_lock.acquire(blocking=False):
                 return
-            with self._state_lock:
-                pending, self._pending = self._pending, None
-            if pending is None:
-                return
-        finally:
-            self._turn_lock.release()
-        # Fetch manifest and build the candidate host outside _turn_lock so incoming turns do not block on network I/O.
-        prepared = self.prepare_manifest(pending)
-        if not self._turn_lock.acquire(blocking=False):
-            if isinstance(prepared, tuple):
-                shutil.rmtree(prepared[2], ignore_errors=True)
-            with self._state_lock:
-                if self._pending is None:
-                    self._pending = pending
-                else:
-                    pending.settle(
-                        {
-                            "mounted": False,
-                            **pending.identity,
-                            "error": f"superseded by {next(iter(self._pending.identity.values()))}",
-                        }
-                    )
-            return
-        try:
-            if self._trial is not None:
-                if prepared is not None:
-                    shutil.rmtree(prepared[2], ignore_errors=True)
+            try:
                 with self._state_lock:
-                    if self._pending is None:
-                        self._pending = pending
-                    else:
-                        pending.settle(
-                            {
-                                "mounted": False,
-                                **pending.identity,
-                                "error": f"superseded by {next(iter(self._pending.identity.values()))}",
-                            }
-                        )
+                    if self._stopped.is_set() or self._trial is not None or self._pending is None:
+                        return
+                    pending, self._pending = self._pending, None
+                    self._preparing_count += 1
+            finally:
+                self._turn_lock.release()
+
+            requeue = False
+            try:
+                # Fetch manifest and build the candidate host outside _turn_lock so turns do not wait on network I/O.
+                prepared = self.prepare_manifest(pending)
+                if not self._turn_lock.acquire(blocking=False):
+                    if isinstance(prepared, tuple):
+                        shutil.rmtree(prepared[2], ignore_errors=True)
+                    settle_error: str | None = None
+                    with self._state_lock:
+                        if self._stopped.is_set():
+                            settle_error = "server stopped"
+                        elif self._pending is not None:
+                            settle_error = f"superseded by {next(iter(self._pending.identity.values()))}"
+                        elif (
+                            pending.generation < self._next_generation
+                            or pending.generation <= self._mounted_generation
+                        ):
+                            settle_error = "superseded by a newer mount"
+                        else:
+                            self._pending = pending
+                            requeue = True
+                    if settle_error is not None:
+                        pending.settle({"mounted": False, **pending.identity, "error": settle_error})
+                else:
+                    try:
+                        with self._state_lock:
+                            stopped = self._stopped.is_set()
+                            superseded = self._pending
+                            is_stale = (
+                                pending.generation < self._next_generation
+                                or pending.generation <= self._mounted_generation
+                            )
+                        if stopped:
+                            if isinstance(prepared, tuple):
+                                shutil.rmtree(prepared[2], ignore_errors=True)
+                            pending.settle({"mounted": False, **pending.identity, "error": "server stopped"})
+                            return
+                        if self._trial is not None:
+                            if isinstance(prepared, tuple):
+                                shutil.rmtree(prepared[2], ignore_errors=True)
+                            settle_error = None
+                            with self._state_lock:
+                                if self._pending is not None:
+                                    settle_error = f"superseded by {next(iter(self._pending.identity.values()))}"
+                                elif (
+                                    pending.generation < self._next_generation
+                                    or pending.generation <= self._mounted_generation
+                                ):
+                                    settle_error = "superseded by a newer mount"
+                                else:
+                                    self._pending = pending
+                            if settle_error is not None:
+                                pending.settle({"mounted": False, **pending.identity, "error": settle_error})
+                            return
+                        if superseded is not None:
+                            if isinstance(prepared, tuple):
+                                shutil.rmtree(prepared[2], ignore_errors=True)
+                            pending.settle(
+                                {
+                                    "mounted": False,
+                                    **pending.identity,
+                                    "error": f"superseded by {next(iter(superseded.identity.values()))}",
+                                }
+                            )
+                        elif is_stale:
+                            if isinstance(prepared, tuple):
+                                shutil.rmtree(prepared[2], ignore_errors=True)
+                            pending.settle(
+                                {"mounted": False, **pending.identity, "error": "superseded by a newer mount"}
+                            )
+                        elif isinstance(prepared, dict):
+                            pending.settle(prepared)
+                        else:
+                            manifest, tree, directory, host = prepared
+                            parent = manifest.get("parent_artifact_id")
+                            self.activate_host(
+                                host,
+                                directory,
+                                tree,
+                                pending.artifact_id,
+                                None if parent is None else str(parent),
+                                source=pending.source,
+                                manifest=manifest,
+                                generation=pending.generation,
+                            )
+                            pending.settle({"mounted": True, "artifact_id": pending.artifact_id, "error": None})
+                        self._drain_pending()
+                        return
+                    finally:
+                        self._turn_lock.release()
+            finally:
+                with self._prepare_cond:
+                    self._preparing_count -= 1
+                    if self._preparing_count == 0:
+                        self._prepare_cond.notify_all()
+            if not requeue:
                 return
-            with self._state_lock:
-                superseded = self._pending
-            if superseded is not None:
-                if prepared is not None:
-                    shutil.rmtree(prepared[2], ignore_errors=True)
-                pending.settle(
-                    {
-                        "mounted": False,
-                        **pending.identity,
-                        "error": f"superseded by {next(iter(superseded.identity.values()))}",
-                    }
-                )
-            elif isinstance(prepared, dict):
-                pending.settle(prepared)
-            else:
-                manifest, tree, directory, host = prepared
-                parent = manifest.get("parent_artifact_id")
-                self.activate_host(
-                    host,
-                    directory,
-                    tree,
-                    pending.artifact_id,
-                    None if parent is None else str(parent),
-                    source=pending.source,
-                    manifest=manifest,
-                )
-                pending.settle({"mounted": True, "artifact_id": pending.artifact_id, "error": None})
-            self._drain_pending()
-        finally:
-            self._turn_lock.release()
 
     def prepare_manifest(
         self, pending: _Pending
@@ -474,9 +518,17 @@ class Server(ServeState, ArtifactUpdateListener):
         """Land the newest queued mount; the caller holds the turn lock. A trial keeps its tree until the turn ends."""
         while self._trial is None:
             with self._state_lock:
+                stopped = self._stopped.is_set()
                 pending, self._pending = self._pending, None
+                is_stale = pending is not None and pending.generation <= self._mounted_generation
             if pending is None:
                 return
+            if stopped:
+                pending.settle({"mounted": False, **pending.identity, "error": "server stopped"})
+                return
+            if is_stale:
+                pending.settle({"mounted": False, **pending.identity, "error": "superseded by a newer mount"})
+                continue
             pending.settle(self._mount_manifest(pending))
 
     def _mount_manifest(self, pending: _Pending) -> dict[str, Any]:
@@ -500,6 +552,7 @@ class Server(ServeState, ArtifactUpdateListener):
             None if parent is None else str(parent),
             source=pending.source,
             manifest=manifest,
+            generation=pending.generation,
         )
         if failure is not None:
             return {"mounted": False, "artifact_id": pending.artifact_id, "error": failure["error"]}
@@ -516,6 +569,7 @@ class Server(ServeState, ArtifactUpdateListener):
         source: str,
         manifest: Mapping[str, Any] | None = None,
         extra: Mapping[str, Any] | None = None,
+        generation: int | None = None,
     ) -> dict[str, Any] | None:
         """Make ``tree`` the current host's tree; None on success, else the failure, with the current host kept.
 
@@ -537,6 +591,7 @@ class Server(ServeState, ArtifactUpdateListener):
             source=source,
             manifest=manifest,
             extra=extra,
+            generation=generation,
         )
         return None
 
@@ -551,6 +606,7 @@ class Server(ServeState, ArtifactUpdateListener):
         source: str,
         manifest: Mapping[str, Any] | None = None,
         extra: Mapping[str, Any] | None = None,
+        generation: int | None = None,
     ) -> None:
         if source == "try":
             self.mounts.enter_trial(host, directory, tree)
@@ -561,6 +617,8 @@ class Server(ServeState, ArtifactUpdateListener):
                 self._tree = tree
                 self._artifact_id = artifact_id
                 self._parent_artifact_id = parent_artifact_id
+                if generation is not None and generation > self._mounted_generation:
+                    self._mounted_generation = generation
             if artifact_id:
                 self._proxy.tags["artifact_id"] = artifact_id
             else:
@@ -660,7 +718,8 @@ class Server(ServeState, ArtifactUpdateListener):
                 if (self.sessions_dir / session_id / "session.jsonl").exists():
                     # The history is on disk but not in this process; resuming as turn 1 would hide that.
                     raise ServeError(
-                        f"session {session_id!r} predates this process and cannot be continued; start a new session"
+                        f"session {session_id!r} predates this process or was evicted from memory and cannot be "
+                        "continued; start a new session"
                     )
                 conversation = self._conversations[session_id] = _Conversation(
                     session_id, self.sessions_dir / session_id

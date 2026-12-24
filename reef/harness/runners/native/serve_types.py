@@ -191,6 +191,7 @@ class _Pending:
         self.manifest: dict[str, Any] | None = None if manifest is None else dict(manifest)
         self.source = source
         self.artifact_id = artifact_id
+        self.generation: int = 0
         self.result: dict[str, Any] = {}
         self._done = threading.Event()
 

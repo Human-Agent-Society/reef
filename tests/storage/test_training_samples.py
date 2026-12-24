@@ -423,3 +423,25 @@ def test_imported_tasks_skips_materializing_other_split_and_ended_uses_prefix(sc
     monkeypatch.setattr(samples.state, "consumed_record_ids", tracked_consumed)
     assert trainer.ended_record_ids() == frozenset({"rec-1"})
     assert seen_prefixes == ["ended:"]
+
+
+def test_train_counts_rejects_non_string_consumed_ids_entry(tmp_path: Path) -> None:
+    import json
+    from contextlib import closing
+
+    from reef.storage.scenario.commits import RECORD_KIND, CommitHistoryError
+    from reef.storage.sql.scenario.sqlite import SQLiteScenarioDatabase
+
+    with closing(SQLiteScenarioDatabase(tmp_path / "scenario.sqlite3")) as db:
+        state = db.training_state()
+        with db._transaction(write=True) as connection:
+            connection.execute(
+                state.commits.table.insert().values(
+                    commit_number=1,
+                    commit_json=json.dumps(
+                        {"record": RECORD_KIND, "component": "t", "record_progress": {"consumed_ids": ["sample:a", 1]}}
+                    ),
+                )
+            )
+        with pytest.raises(CommitHistoryError):
+            state.train_counts(["a"])

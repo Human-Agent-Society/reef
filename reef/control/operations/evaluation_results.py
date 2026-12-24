@@ -29,7 +29,7 @@ from reef.control.evaluation_progress import (
     settled_state,
 )
 from reef.control.evaluation_reads import EvaluationReads
-from reef.control.operations.evaluation_activations import EvaluationActivations
+from reef.control.operations.evaluation_activations import EvaluationActivations, StorageEvaluationSource
 from reef.control.operations.evaluation_scheduling import queue_waiting_rollouts
 from reef.control.operations.evaluation_settlement import (
     EvaluationFailure,
@@ -40,9 +40,10 @@ from reef.control.operations.evaluation_settlement import (
 from reef.control.recipe.interface.decisions import Activate
 from reef.control.recipe.interface.events import ArtifactEvaluated
 from reef.control.scenario.access import ScenarioAccess
+from reef.control.scenario.registry import ScenarioRegistry
 from reef.control.scenario.scenario import Scenario
 from reef.control.serving import ScenarioServing
-from reef.core.errors import InternalError, ScenarioNotFoundError
+from reef.core.errors import InternalError, ScenarioDeletedError, ScenarioNotFoundError
 from reef.core.evaluation.policy import PolicyEvaluation
 from reef.core.evaluation.requests import ArtifactEvaluationRequest, harness_item
 from reef.core.work.evaluation import (
@@ -221,14 +222,20 @@ class EvaluationResults:
         cancel: a worker parks only a rollout that it holds (``EvaluationRolloutWorker.defer``), and a cancelled one
         is final, so this read finds every rollout that a worker parked before the cancel."""
         items = self.reads.rollouts(evaluation_id, scenario, payload=False)
+        updated: list[WorkItem] = []
         for item in items:
             if item.metadata.get(RETRY_WAIT_METADATA) is not True:
+                updated.append(item)
                 continue
             if item.error == CAPACITY_WAIT_ERROR:
-                self.reads.queue.relabel_failed(EVALUATIONS_QUEUE, item.id, error, {RETRY_WAIT_METADATA: False})
+                changed = self.reads.queue.relabel_failed(
+                    EVALUATIONS_QUEUE, item.id, error, {RETRY_WAIT_METADATA: False}
+                )
             else:
-                self.reads.queue.write_metadata(EVALUATIONS_QUEUE, item.id, RETRY_WAIT_METADATA, False)
-        return items
+                changed = self.reads.queue.write_metadata(EVALUATIONS_QUEUE, item.id, RETRY_WAIT_METADATA, False)
+            if changed is not None:
+                updated.append(changed)
+        return tuple(updated)
 
     def settle_after(self, scenario: str, evaluation_id: str, due_at: float) -> None:
         """Let ``read_results`` settle the evaluation at ``due_at``, or earlier when it has an earlier due time."""
@@ -594,14 +601,25 @@ class EvaluationResults:
         Complete each pending keyed start first. An evaluation without initial work after this step lost its queue.
         Load each known scenario once.
         """
+        startup_source = (
+            StorageEvaluationSource(self.access.registry.storage)
+            if isinstance(self.access.registry, ScenarioRegistry)
+            else None
+        )
         for scenario in self.access.registry.directory.names():
             try:
-                # Inspect the evaluation store directly so idle scenarios are not loaded into ScenarioRegistry.
-                with self.reads.source.evaluation_store(scenario) as evaluations:
-                    has_pending = isinstance(evaluations, KeyedEvaluationStore) and bool(evaluations.pending_starts())
-                    has_active = bool(evaluations.active())
-                if not has_pending and not has_active:
-                    continue
+                if startup_source is not None:
+                    # Inspect storage directly so idle scenarios are not loaded into ScenarioRegistry.
+                    try:
+                        with startup_source.evaluation_store(scenario) as evaluations:
+                            has_pending = isinstance(evaluations, KeyedEvaluationStore) and bool(
+                                evaluations.pending_starts()
+                            )
+                            has_active = bool(evaluations.active())
+                    except ScenarioDeletedError:
+                        continue
+                    if not has_pending and not has_active:
+                        continue
                 with self.access.locked(scenario) as current:
                     evaluations = current.store.evaluations
                     if isinstance(evaluations, KeyedEvaluationStore):
@@ -627,7 +645,7 @@ class EvaluationResults:
                             )
             except Exception:
                 logger.exception("could not fail the stopped evaluations of %s", scenario)
-        self.activations.reconcile_pending_activations(source=self.reads.source)
+        self.activations.reconcile_pending_activations(source=startup_source)
 
     def start_work_expired(self, stored: StoredEvaluation) -> bool:
         """Return whether the queue could already have removed the initial work for this start."""

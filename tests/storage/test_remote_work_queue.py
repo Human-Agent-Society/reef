@@ -802,3 +802,26 @@ def test_remote_work_logs_and_leased_write_metadata_skip_get_and_cancel_batches(
         ("POST", "/internal/v1/training/jobs/cancel-batch"),
         ("POST", "/internal/v1/training/jobs/cancel-batch"),
     ]
+
+
+def test_read_changes_falls_back_when_server_rejects_payload_field():
+    bodies: list[dict[str, object]] = []
+
+    def respond(request):
+        body = json.loads(request.content)
+        bodies.append(body)
+        if "payload" in body:
+            return httpx.Response(400, json={"error": {"code": "bad_request", "message": "unexpected field: payload"}})
+        return httpx.Response(200, json={"items": [task_response(queued_item(1))], "has_more": False})
+
+    with remote_queue(respond) as queue:
+        first = queue.read_changes("jobs", 0, payload=False)
+        second = queue.read_changes("jobs", 0, payload=False)
+
+    assert [item.id for item in first] == ["job-1"]
+    assert [item.id for item in second] == ["job-1"]
+    assert bodies == [
+        {"payload": False, "after_sequence": 0, "limit": 200},
+        {"after_sequence": 0, "limit": 200},
+        {"after_sequence": 0, "limit": 200},
+    ]

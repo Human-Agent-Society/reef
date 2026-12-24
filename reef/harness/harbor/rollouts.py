@@ -297,6 +297,29 @@ def rewards_of(rollouts: tuple[TaskRollout, ...]) -> tuple[float, ...]:
     )
 
 
+def task_directory_stamp(task_path: Path) -> tuple[tuple[str, int, int], ...] | None:
+    """Sorted ``(relative_path, mtime_ns, size)`` entries for all files in ``task_path``, or ``None`` if unreadable."""
+    if not (task_path / "task.toml").is_file():
+        return None
+    entries: list[tuple[str, int, int]] = []
+    pending: list[Path] = [task_path]
+    try:
+        while pending:
+            current = pending.pop()
+            with os.scandir(current) as children:
+                for child in children:
+                    child_path = Path(child.path)
+                    if child.is_dir(follow_symlinks=False):
+                        pending.append(child_path)
+                    else:
+                        info = child.stat(follow_symlinks=False)
+                        entries.append((child_path.relative_to(task_path).as_posix(), info.st_mtime_ns, info.st_size))
+    except OSError:
+        return None
+    entries.sort()
+    return tuple(entries)
+
+
 class TaskRolloutRunner(RolloutRunner[TaskRollout]):
     """Runs rollouts of task directories with one agent against one Reef scenario, and reports every scored rollout.
 
@@ -404,25 +427,20 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
         self.work_dir.mkdir(parents=True, exist_ok=True)
         self.lab: TaskLab = lab if lab is not None else ReefEvalLab(self.work_dir / "lab")
         self.client = ReefClient(self.reef_url, token=token)
-        self.task_identities: dict[Path, tuple[tuple[int, int] | None, dict[str, str]]] = {}
+        self.task_identities: dict[str, tuple[tuple[tuple[str, int, int], ...], dict[str, str]]] = {}
         self.task_identities_lock = threading.Lock()
 
     def cached_task_identity(self, task_path: Path) -> dict[str, str]:
-        resolved = task_path.resolve()
-        toml_path = task_path / "task.toml"
-        try:
-            stat_result = toml_path.stat()
-            stamp: tuple[int, int] | None = (stat_result.st_mtime_ns, stat_result.st_size)
-        except OSError:
-            stamp = None
+        cache_key = os.path.abspath(task_path)
+        stamp = task_directory_stamp(task_path)
         with self.task_identities_lock:
-            cached = self.task_identities.get(resolved)
-            if cached is not None and cached[0] == stamp and stamp is not None:
+            cached = self.task_identities.get(cache_key)
+            if cached is not None and stamp is not None and cached[0] == stamp:
                 return dict(cached[1])
         identity = task_identity(task_path)
         if stamp is not None:
             with self.task_identities_lock:
-                self.task_identities[resolved] = (stamp, identity)
+                self.task_identities[cache_key] = (stamp, identity)
         return dict(identity)
 
     @property

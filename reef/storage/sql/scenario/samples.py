@@ -99,6 +99,7 @@ class SQLTrainingState(TrainingState):
                     isinstance(raw, dict)
                     and isinstance(raw.get("record_progress"), dict)
                     and isinstance(raw["record_progress"].get("consumed_ids"), list)
+                    and all(isinstance(item, str) for item in raw["record_progress"]["consumed_ids"])
                     and (raw.get("component") is None or isinstance(raw.get("component"), str))
                 ):
                     trainer = raw.get("component") or ""

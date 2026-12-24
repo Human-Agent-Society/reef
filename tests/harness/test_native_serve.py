@@ -15,6 +15,7 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -76,7 +77,7 @@ def test_two_turns_in_one_session_keep_the_messages_and_number_the_turns(tmp_pat
         model_reply(tool_calls=[tool_call("shout", {}, "c1")]),
         model_reply("still here"),
     ]
-    with running(pulled_tree(tmp_path, reef, "r1")) as server:
+    with running(pulled_tree(tmp_path, reef, "r1"), follow="pinned") as server:
         first, streamed = run_turn(server, "say hi")
         assert first == {"exit": 0, "session": first["session"], "turn": 1, "text": "hi", "receipts": ["r-1"]}
         assert len(first["session"]) == 12
@@ -792,7 +793,7 @@ def test_a_legacy_install_resolves_its_snapshot_before_writing_artifact_metadata
 
 def test_trial_rollback_reuses_served_host_and_conversations_are_bounded(tmp_path: Path, reef: FakeReef) -> None:
     reef.publish("r1", {**RULES, **tool_files("shout")})
-    with running(pulled_tree(tmp_path, reef, "r1")) as server:
+    with running(pulled_tree(tmp_path, reef, "r1"), follow="pinned") as server:
         served_host = server.host
         served_mounts = server.mounts.mount_count
         trial_host, trial_dir = server.build_host(server.served_tree())
@@ -808,3 +809,89 @@ def test_trial_rollback_reuses_served_host_and_conversations_are_bounded(tmp_pat
         server._conversation("s1")
         server._conversation("s3")
         assert list(server._conversations) == ["s1", "s3"]
+        session_path = server.sessions_dir / "s2" / "session.jsonl"
+        session_path.parent.mkdir(parents=True, exist_ok=True)
+        session_path.write_text("{}\n", encoding="utf-8")
+        with pytest.raises(serve.ServeError, match="evicted from memory"):
+            server._conversation("s2")
+
+
+def test_out_of_order_release_is_discarded_and_stop_waits_for_prepare(tmp_path: Path, reef: FakeReef) -> None:
+    reef.publish("r1", {**RULES, **tool_files("shout")})
+    reef.publish("r2", {**RULES, **tool_files("shout")})
+    reef.publish("r3", {**RULES, **tool_files("shout")})
+    with running(pulled_tree(tmp_path, reef, "r1"), follow="pinned") as server:
+        entered_r2 = threading.Event()
+        release_r2 = threading.Event()
+        real_prepare = server.prepare_manifest
+
+        def controlled_prepare(pending):
+            if pending.artifact_id == "r2":
+                entered_r2.set()
+                release_r2.wait(timeout=5.0)
+            return real_prepare(pending)
+
+        server.prepare_manifest = controlled_prepare
+        pending_r2 = server._enqueue(serve._Pending("r2", "release"))
+        thread_r2 = threading.Thread(target=server._drain_if_idle)
+        thread_r2.start()
+        assert entered_r2.wait(timeout=5.0)
+
+        # r3 arrives and mounts before r2 finishes preparing.
+        pending_r3 = server._enqueue(serve._Pending("r3", "release"))
+        server._drain_if_idle()
+        assert pending_r3.wait(5.0)["mounted"] is True
+        assert server.artifact_id == "r3"
+
+        release_r2.set()
+        thread_r2.join(timeout=5.0)
+        assert pending_r2.wait(5.0)["mounted"] is False
+        assert server.artifact_id == "r3"
+
+        # A failed preparation superseded by a newer mount must not raise KeyError.
+        entered_bad = threading.Event()
+        release_bad = threading.Event()
+
+        def failing_prepare(pending):
+            if pending.artifact_id == "missing":
+                entered_bad.set()
+                release_bad.wait(timeout=5.0)
+                return {"mounted": False, "artifact_id": "missing", "error": "boom"}
+            return real_prepare(pending)
+
+        server.prepare_manifest = failing_prepare
+        pending_bad = server._enqueue(serve._Pending("missing", "release"))
+        thread_bad = threading.Thread(target=server._drain_if_idle)
+        thread_bad.start()
+        assert entered_bad.wait(timeout=5.0)
+        pending_next = server._enqueue(serve._Pending("r2", "release"))
+        release_bad.set()
+        thread_bad.join(timeout=5.0)
+        assert pending_bad.wait(5.0)["mounted"] is False
+        assert pending_next.wait(5.0)["mounted"] is True
+        assert server.artifact_id == "r2"
+
+        # stop() waits for an in-flight preparation and prevents post-stop activation.
+        entered_stop = threading.Event()
+        release_stop = threading.Event()
+
+        def stop_prepare(pending):
+            entered_stop.set()
+            release_stop.wait(timeout=5.0)
+            return real_prepare(pending)
+
+        server.prepare_manifest = stop_prepare
+        pending_stop = server._enqueue(serve._Pending("r3", "release"))
+        thread_stop = threading.Thread(target=server._drain_if_idle)
+        thread_stop.start()
+        assert entered_stop.wait(timeout=5.0)
+        stopper = threading.Thread(target=server.stop)
+        stopper.start()
+        stopper.join(timeout=0.1)
+        assert stopper.is_alive()
+        release_stop.set()
+        thread_stop.join(timeout=5.0)
+        stopper.join(timeout=5.0)
+        assert not stopper.is_alive()
+        assert pending_stop.wait(5.0)["mounted"] is False
+        assert server.artifact_id == "r2"

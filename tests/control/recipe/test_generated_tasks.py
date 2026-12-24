@@ -1018,10 +1018,7 @@ def test_a_round_reads_the_stored_calls_of_each_session_at_once_and_leaves_out_o
     # The round reads the stored calls of each session in one read, in session order and call order. The trainer
     # reads only each report's reference alone, to check that it is stored.
     assert counted.batches == [
-        ("other/x-1", "other/x-2"),
-        ("other/y-1", "other/y-2"),
-        ("a-1", "a-2", "a-3"),
-        ("b-1", "b-2"),
+        ("other/x-1", "other/x-2", "other/y-1", "other/y-2", "a-1", "a-2", "a-3", "b-1", "b-2"),
     ]
     assert counted.reads == ["other/x-2", "other/y-2", "a-3", "b-2"]
     # Session x is left out, and the other sessions go to the generator in order, y with the IDs of its origin.
