@@ -405,11 +405,9 @@ class Server(ServeState, ArtifactUpdateListener):
 
             requeue = False
             try:
-                # Fetch manifest and build the candidate host outside _turn_lock so turns do not wait on network I/O.
+                # Fetch the manifest outside _turn_lock so turns do not wait on network I/O.
                 prepared = self.prepare_manifest(pending)
                 if not self._turn_lock.acquire(blocking=False):
-                    if isinstance(prepared, tuple):
-                        shutil.rmtree(prepared[2], ignore_errors=True)
                     settle_error: str | None = None
                     with self._state_lock:
                         if self._stopped.is_set():
@@ -436,13 +434,9 @@ class Server(ServeState, ArtifactUpdateListener):
                                 or pending.generation <= self._mounted_generation
                             )
                         if stopped:
-                            if isinstance(prepared, tuple):
-                                shutil.rmtree(prepared[2], ignore_errors=True)
                             pending.settle({"mounted": False, **pending.identity, "error": "server stopped"})
                             return
                         if self._trial is not None:
-                            if isinstance(prepared, tuple):
-                                shutil.rmtree(prepared[2], ignore_errors=True)
                             settle_error = None
                             with self._state_lock:
                                 if self._stopped.is_set():
@@ -460,8 +454,6 @@ class Server(ServeState, ArtifactUpdateListener):
                                 pending.settle({"mounted": False, **pending.identity, "error": settle_error})
                             return
                         if superseded is not None:
-                            if isinstance(prepared, tuple):
-                                shutil.rmtree(prepared[2], ignore_errors=True)
                             pending.settle(
                                 {
                                     "mounted": False,
@@ -470,19 +462,17 @@ class Server(ServeState, ArtifactUpdateListener):
                                 }
                             )
                         elif is_stale:
-                            if isinstance(prepared, tuple):
-                                shutil.rmtree(prepared[2], ignore_errors=True)
                             pending.settle(
                                 {"mounted": False, **pending.identity, "error": "superseded by a newer mount"}
                             )
                         elif isinstance(prepared, dict):
                             pending.settle(prepared)
                         else:
-                            manifest, tree, directory, host = prepared
+                            # Build under the turn lock, as a turn's own mount does: loading native modules runs their
+                            # top-level code in this process, so no turn may run while they load.
+                            manifest, tree = prepared
                             parent = manifest.get("parent_artifact_id")
-                            self.activate_host(
-                                host,
-                                directory,
+                            failure = self._mount(
                                 tree,
                                 pending.artifact_id,
                                 None if parent is None else str(parent),
@@ -490,7 +480,12 @@ class Server(ServeState, ArtifactUpdateListener):
                                 manifest=manifest,
                                 generation=pending.generation,
                             )
-                            pending.settle({"mounted": True, "artifact_id": pending.artifact_id, "error": None})
+                            if failure is None:
+                                pending.settle({"mounted": True, "artifact_id": pending.artifact_id, "error": None})
+                            else:
+                                pending.settle(
+                                    {"mounted": False, "artifact_id": pending.artifact_id, "error": failure["error"]}
+                                )
                         self._drain_pending()
                         return
                     finally:
@@ -503,9 +498,8 @@ class Server(ServeState, ArtifactUpdateListener):
             if not requeue:
                 return
 
-    def prepare_manifest(
-        self, pending: _Pending
-    ) -> dict[str, Any] | tuple[dict[str, Any], HarnessTree, Path, NativeHost]:
+    def prepare_manifest(self, pending: _Pending) -> dict[str, Any] | tuple[dict[str, Any], HarnessTree]:
+        """The manifest and the tree of ``pending``, fetched without the turn lock, or the failure to settle it with."""
         try:
             manifest = pending.fetch(self.client)
             tree = tree_of(manifest)
@@ -517,15 +511,7 @@ class Server(ServeState, ArtifactUpdateListener):
             if isinstance(exc, ArtifactClientError) and exc.timed_out and pending.artifact_id is not None:
                 self._watch.forget(pending.artifact_id)
             return {"mounted": False, **pending.identity, "error": str(exc)}
-        try:
-            host, directory = self.build_host(tree)
-        except (RenderError, LoadError, GraphError) as exc:
-            self._log.write(
-                "harness/mount-failed",
-                {"artifact_id": pending.artifact_id, "source": pending.source, "error": str(exc)},
-            )
-            return {"mounted": False, "artifact_id": pending.artifact_id, "error": str(exc)}
-        return manifest, tree, directory, host
+        return manifest, tree
 
     def _drain_pending(self) -> None:
         """Land the newest queued mount; the caller holds the turn lock. A trial keeps its tree until the turn ends."""

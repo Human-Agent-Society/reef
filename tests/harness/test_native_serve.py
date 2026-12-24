@@ -897,6 +897,23 @@ def test_out_of_order_release_is_discarded_and_stop_waits_for_prepare(tmp_path: 
         assert server.artifact_id == "r2"
 
 
+def test_an_idle_mount_loads_the_native_modules_under_the_turn_lock(tmp_path: Path, reef: FakeReef) -> None:
+    reef.publish("r1", {**RULES, **tool_files("shout")})
+    reef.publish("r2", {**RULES, **tool_files("shout")})
+    with running(pulled_tree(tmp_path, reef, "r1"), follow="pinned") as server:
+        lock_held_at_build: list[bool] = []
+        real_build = server.build_host
+
+        def recording_build(tree):
+            lock_held_at_build.append(server._turn_lock.locked())
+            return real_build(tree)
+
+        server.build_host = recording_build
+        assert server.mount("r2")["mounted"] is True
+        assert server.artifact_id == "r2"
+        assert lock_held_at_build == [True]
+
+
 def test_stop_settles_queued_mount_and_rejects_post_stop_enqueue(tmp_path: Path, reef: FakeReef) -> None:
     reef.publish("r1", {**RULES, **tool_files("shout")})
     reef.publish("r2", {**RULES, **tool_files("shout")})
