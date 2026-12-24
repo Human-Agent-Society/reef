@@ -109,6 +109,7 @@ def test_a_new_moved_or_removed_module_runs_the_contracts_only_for_what_it_adds(
         "from io import open as read_file\nDATA = read_file(b'README.md').read()\n",
         "from pathlib import Path as P\nROOT = '.'\nTEXT = P(f'{ROOT}/README.md').read_text()\n",
         "PLUGIN = importlib.import_module(read.__name__)\n",
+        "STORE = 'numpy.lib.format:open_memmap'\n",
         "PLUGIN = __import__(read.__name__)\n",
     ],
 )
@@ -154,6 +155,19 @@ def test_a_module_that_moves_with_a_path_from_its_own_location_runs_every_contra
     assert selection.wheel_suite([change], sources, frozenset(), CHECKOUT).reasons == (
         "reef/core/deeper/example.py: moves code that reads a file location or a package resource",
     )
+
+
+def test_a_new_import_by_an_alias_or_a_changed_form_of_a_path_runs_every_contract(selection: ModuleType) -> None:
+    aliased = BASE_MODULE + "from importlib import import_module as load\n"
+    formatted = BASE_MODULE + "NAME = f'{ROOT}/README.md'\n"
+    for base, head in [
+        (aliased, aliased + "ARRAYS = load('numpy.linalg')\n"),
+        (formatted, formatted.replace("f'{ROOT}/README.md'", "'README.md'")),
+    ]:
+        sources = {"reef/core/example.py": (base, head)}
+        assert selection.wheel_suite(
+            [modified(selection, "reef/core/example.py")], sources, frozenset(), CHECKOUT
+        ).full
 
 
 def test_a_path_that_loses_its_root_runs_every_contract(selection: ModuleType) -> None:

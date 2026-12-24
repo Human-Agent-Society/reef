@@ -40,6 +40,8 @@ FILE_ACCESS = re.compile(
     r"__file__|importlib\.resources|importlib\.metadata|importlib\.util|pkgutil|pkg_resources|entry_points"
     r"|PROJECT_ROOT|sys\.path|site-packages|Path\.cwd|os\.getcwd|chdir|import_module|__import__"
 )
+#: A reference to a class by its module, such as ``reef.plugins.samples:SFTSamples``.
+CLASS_REFERENCE = re.compile(r"[A-Za-z_]\w*(\.[A-Za-z_]\w*)+:[A-Za-z_]\w*(\.[A-Za-z_]\w*)*")
 #: Imports of these top-level modules come from the wheel itself or from its declared protocol client.
 FIRST_PARTY = frozenset({"reef", "reef_client"})
 #: The contracts run from a directory that links ``tests`` and ``recipes`` of the checkout, so their code imports
@@ -89,13 +91,32 @@ class Selection:
 
 
 def top_level_imports(source: str) -> set[str]:
-    """The top-level module of each absolute import in ``source``. Raises ``SyntaxError`` if it does not parse."""
+    """The top-level module of each absolute import in ``source``. Raises ``SyntaxError`` if it does not parse.
+
+    An import is an import statement, a call of ``importlib.import_module`` or ``__import__``, under any name that
+    ``source`` gives it, with a literal module name, or a literal class reference such as ``"package.module:Class"``,
+    which Reef's plugin loader imports."""
+    tree = ast.parse(source)
+    loaders = {"__import__", "import_module", "importlib.import_module"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module == "importlib":
+            loaders.update(alias.asname for alias in node.names if alias.name == "import_module" and alias.asname)
     names = set()
-    for node in ast.walk(ast.parse(source)):
+    for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             names.update(alias.name.partition(".")[0] for alias in node.names)
         elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
             names.add(node.module.partition(".")[0])
+        elif (
+            isinstance(node, ast.Call)
+            and ast.unparse(node.func) in loaders
+            and node.args
+            and isinstance(node.args[0], ast.Constant)
+            and isinstance(node.args[0].value, str)
+        ):
+            names.add(node.args[0].value.partition(".")[0])
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str) and CLASS_REFERENCE.fullmatch(node.value):
+            names.add(node.value.partition(".")[0])
     return names
 
 
@@ -156,10 +177,10 @@ def checkout_names(source: str, fragments: frozenset[str]) -> set[str]:
             text = node.value
         else:
             continue
-        # A part of a formatted path, such as ``f"{ROOT}/README.md"``, starts with its separator.
-        name = text.removeprefix("./").strip("/")
-        if name in fragments:
-            names.add(name)
+        # A part of a formatted path, such as ``f"{ROOT}/README.md"``, starts with its separator. The literal itself
+        # is the name, so that a change from one form to the other is a new name.
+        if text.removeprefix("./").strip("/") in fragments:
+            names.add(text)
     return names
 
 
