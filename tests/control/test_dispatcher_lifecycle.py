@@ -379,20 +379,24 @@ def test_scenario_serving_publishes_once_on_activate_and_set_served(
 
 
 class MarkReads:
-    """The clock of ``registry``, and its reads of the deletion mark in the artifact store.
+    """The clocks of ``registry``, and its reads of the deletion mark in the artifact store.
 
-    ``now`` is the time that the registry sees. ``scenarios`` names the scenario of each read, in order.
+    ``now`` is the wall time that the registry sees, and ``elapsed`` its monotonic time. ``scenarios`` names the
+    scenario of each read, in order.
     ``backends`` is the artifact backend of the registry, and ``has_mark`` its own read, which ``read`` counts.
     Purpose: a test moves ``now``, and learns when the deletes queue answered in place of the artifact store.
     """
 
     def __init__(self, registry: ScenarioRegistry, monkeypatch: pytest.MonkeyPatch) -> None:
         self.now = time.time()
+        self.elapsed = time.monotonic()
         self.scenarios: list[str] = []
         self.backends = registry.factory.backend_factory
         self.has_mark = self.backends.has_archived_registration
         monkeypatch.setattr(self.backends, "has_archived_registration", self.read)
-        monkeypatch.setattr(registry_module, "time", SimpleNamespace(time=lambda: self.now, monotonic=time.monotonic))
+        monkeypatch.setattr(
+            registry_module, "time", SimpleNamespace(time=lambda: self.now, monotonic=lambda: self.elapsed)
+        )
 
     def read(self, scenario: str) -> bool:
         self.scenarios.append(scenario)
@@ -416,6 +420,10 @@ def test_the_deletes_queue_answers_for_a_loaded_scenario_until_it_holds_an_item_
             reads.now += step
             assert not registry.was_deleted("math")
             assert len(reads.scenarios) == read_count, f"after a step of {step} seconds"
+        # 75 seconds pass, and the wall clock steps back by 30 of them.
+        reads.now, reads.elapsed = reads.now + 45.0, reads.elapsed + 75.0
+        assert not registry.was_deleted("math")
+        assert len(reads.scenarios) == 4, "the queue answered after a wall clock that stepped back"
 
         with monkeypatch.context() as patch:
 
@@ -424,12 +432,12 @@ def test_the_deletes_queue_answers_for_a_loaded_scenario_until_it_holds_an_item_
 
             patch.setattr(queue, "items", failed_read)
             assert not registry.was_deleted("math")
-            assert len(reads.scenarios) == 4, "the artifact store did not answer for the queue"
+            assert len(reads.scenarios) == 5, "the artifact store did not answer for the queue"
 
         # The delete of another process stops between its cleanup item and its mark, then goes on.
         request_cleanup(queue, "math")
         assert not registry.was_deleted("math") and not registry.was_deleted("math")
-        assert len(reads.scenarios) == 6
+        assert len(reads.scenarios) == 7
         reads.backends.archive_registration("math")
         assert registry.was_deleted("math")
 

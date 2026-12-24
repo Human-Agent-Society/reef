@@ -189,9 +189,9 @@ class ScenarioRegistry:
         self.admission_lock = Lock()
         #: The ``time.monotonic()`` value of the last request, record or local cycle of each loaded scenario.
         self.last_used_at: dict[str, float] = {}
-        #: The ``time.time()`` value before the last read of the artifact store that found no deletion mark, for each
-        #: loaded scenario that ``was_deleted`` checked.
-        self.unmarked_at: dict[str, float] = {}
+        #: The ``time.time()`` and ``time.monotonic()`` values before the last read of the artifact store that found no
+        #: deletion mark, for each loaded scenario that ``was_deleted`` checked.
+        self.unmarked_at: dict[str, tuple[float, float]] = {}
         #: How long after ``unmarked_at`` the deletes queue answers ``was_deleted``. Half of the retention stays for the
         #: time between a delete's cleanup item and its mark, and for clocks that differ between hosts.
         self.queue_answer_seconds = min(MARK_READ_SECONDS, work_retention_seconds / 2)
@@ -485,11 +485,15 @@ class ScenarioRegistry:
             # The queue only saves a read of the artifact store, which still answers without it.
             with suppress(*self.queue.unavailable_errors):
                 cleanups = self.queue.items(DELETES_QUEUE, scenario=scenario, payload=False)
-                # The clock comes after the queue: a process that slept through the retention before its read must not
-                # trust the empty queue.
-                if not cleanups and 0 <= time.time() - unmarked_at < self.queue_answer_seconds:
+                # The clocks come after the queue: a process that slept through the retention before its read must not
+                # trust the empty queue. The wall clock counts a sleep of the host, and the monotonic clock counts the
+                # time of a wall clock that steps back. The answer is recent only when both say so.
+                wall_seconds = time.time() - unmarked_at[0]
+                monotonic_seconds = time.monotonic() - unmarked_at[1]
+                limit_seconds = self.queue_answer_seconds
+                if not cleanups and 0 <= wall_seconds < limit_seconds and monotonic_seconds < limit_seconds:
                     return False
-        read_at = time.time()
+        read_at = (time.time(), time.monotonic())
         deleted = self.factory.backend_factory.has_archived_registration(scenario)
         with self._lock:
             if deleted or scenario not in self._scenarios:
