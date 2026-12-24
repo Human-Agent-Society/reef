@@ -110,6 +110,31 @@ def test_the_default_batch_lookup_leaves_out_an_id_without_a_binding(tmp_path: P
     assert backend.artifact_snapshots({root.artifact_id, "artifact:missing"}) == {root.artifact_id: stored}
 
 
+@pytest.mark.integration
+def test_materialize_requires_a_resolved_snapshot_and_its_own_cache_entry(tmp_path: Path, fake_git_lfs: None) -> None:
+    cache = tmp_path / "cache"
+    backend = GitLFSRepositoryBackend("math", tmp_path / "artifacts.git", work_dir=tmp_path / "work", cache_dir=cache)
+    root = backend.register(root_tree(tmp_path / "root", {"rules.md": "initial"}), metadata={})
+    repository = Repository(
+        backend, root, current_artifact=root, checkpoint_artifact=root, local_dir=tmp_path / "staging"
+    )
+
+    with pytest.raises(ArtifactNotFoundError, match="full commit ID"):
+        repository.materialize_component_files(SnapshotRef("unresolved", None), None, None)
+
+    unknown = SnapshotRef("1" * 40, None)
+    (cache / unknown.revision).mkdir()
+    with pytest.raises(ArtifactMaterializationError, match="cannot verify cached snapshot"):
+        backend.materialize(unknown)
+
+    checkout = cache / root.revision
+    assert repository.materialize_component_files(root, None, None).local_path == checkout
+    moved = checkout.rename(tmp_path / "moved-checkout")
+    checkout.symlink_to(moved, target_is_directory=True)
+    with pytest.raises(ArtifactMaterializationError, match="invalid snapshot cache entry"):
+        repository.materialize_component_files(root, None, None)
+
+
 @pytest.mark.parametrize("storage", ["memory", "git"])
 def test_artifact_id_binding_is_immutable_and_scoped_to_its_scenario(
     tmp_path: Path, fake_git_lfs: None, storage: str

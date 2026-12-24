@@ -18,6 +18,7 @@ from reef.artifact.artifact import (
     MANIFEST_FILE,
     Artifact,
     ArtifactConflictError,
+    ArtifactMaterializationError,
     ArtifactNotFoundError,
     ArtifactPublicationError,
     ArtifactSourceError,
@@ -40,6 +41,7 @@ from reef.artifact.git_lfs_contents import (
     token_config,
 )
 from reef.artifact.git_lfs_workspace import (
+    COMMIT_SHA,
     HUB_REFS,
     LFS_ATTRIBUTES,
     REEF_REFS,
@@ -338,8 +340,29 @@ class GitLFSRepositoryBackend(RepositoryBackend):
         with self._workspace.lock:
             return self.stored_snapshot(self._workspace.ensure_commit(ref.revision)).storage_metadata
 
+    def snapshot_cache_path(self, revision: str, suffix: str = "") -> Path:
+        # SnapshotRef is backend agnostic. Git selectors must be resolved before they can name cache entries.
+        if not COMMIT_SHA.fullmatch(revision):
+            raise ArtifactNotFoundError("a Git LFS snapshot reference must contain a full commit ID")
+        cache_dir = self._workspace.cache_dir
+        destination = cache_dir / f"{revision}{suffix}"
+        try:
+            # A checkout is a direct child, never an alias for a different cache entry or an outside directory.
+            valid = destination.parent == cache_dir and destination.resolve() == cache_dir.resolve() / destination.name
+        except (OSError, RuntimeError) as exc:
+            raise ArtifactMaterializationError(f"cannot resolve snapshot cache entry {destination}") from exc
+        if not valid:
+            raise ArtifactMaterializationError(f"invalid snapshot cache entry {destination}")
+        return destination
+
     def materialize(self, ref: SnapshotRef) -> Artifact:
-        destination = self._workspace.cache_dir / ref.revision
+        destination = self.snapshot_cache_path(ref.revision)
+        if destination.is_dir():
+            # The checkout fast path does not consult Git. A directory alone cannot establish a commit's identity.
+            try:
+                self._workspace.ensure_commit(ref.revision)
+            except ArtifactPublicationError as exc:
+                raise ArtifactMaterializationError(f"cannot verify cached snapshot {ref.revision}") from exc
         self._workspace.cache_checkout(destination, ref.revision)
         return Artifact(ref, None, local_path=destination, metadata=materialized_metadata(destination))
 
@@ -347,16 +370,17 @@ class GitLFSRepositoryBackend(RepositoryBackend):
         """The component ``name`` of the snapshot ``ref`` from a sparse checkout of its directory: the LFS objects
         of the other components are not fetched. A snapshot that is local as a whole, or that holds one component,
         answers from its whole checkout."""
+        whole = self.snapshot_cache_path(ref.revision)
         snapshot = self.cached_snapshot(ref.revision)
         if snapshot is None:
             with self._workspace.lock:
                 snapshot = self.stored_snapshot(self._workspace.ensure_commit(ref.revision))
         manifest = snapshot.components
-        if (self._workspace.cache_dir / ref.revision).is_dir() or manifest is None or manifest.single:
+        if whole.is_dir() or manifest is None or manifest.single:
             return self.materialize(ref).component(name)
         if name not in manifest.entries:
             raise ArtifactNotFoundError(f"snapshot {ref.revision!r} binds no component {name!r}")
-        destination = self._workspace.cache_dir / f"{ref.revision}.{name}"
+        destination = self.snapshot_cache_path(ref.revision, f".{name}")
         self._workspace.cache_checkout(destination, ref.revision, component=name)
         return Artifact(
             snapshot.ref,
@@ -374,11 +398,12 @@ class GitLFSRepositoryBackend(RepositoryBackend):
         ``materialize_component``. A snapshot that is local as a whole answers from its whole checkout."""
         if paths is None:
             return self.materialize(ref) if name is None else self.materialize_component(ref, name)
+        whole = self.snapshot_cache_path(ref.revision)
         snapshot = self.cached_snapshot(ref.revision)
         if snapshot is None:
             with self._workspace.lock:
                 snapshot = self.stored_snapshot(self._workspace.ensure_commit(ref.revision))
-        if (self._workspace.cache_dir / ref.revision).is_dir():
+        if whole.is_dir():
             return self.materialize(ref) if name is None else self.materialize_component(ref, name)
         manifest = snapshot.components
         component = None if manifest is None or manifest.single else name
@@ -388,7 +413,7 @@ class GitLFSRepositoryBackend(RepositoryBackend):
             raise ArtifactNotFoundError(f"snapshot {ref.revision!r} binds several components: name one")
         prefix = "" if component is None else f"{component}/"
         digest = hashlib.sha256("\0".join((prefix, *paths)).encode()).hexdigest()[:16]
-        destination = self._workspace.cache_dir / f"{ref.revision}.files-{digest}"
+        destination = self.snapshot_cache_path(ref.revision, f".files-{digest}")
         self._workspace.cache_checkout(destination, ref.revision, component=component, paths=paths)
         if manifest is None or component is None:
             return Artifact(snapshot.ref, None, local_path=destination, metadata=snapshot.storage_metadata)
