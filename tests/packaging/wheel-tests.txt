@@ -17,7 +17,6 @@ tests/core/test_policy_tensors.py
 tests/core/test_reef_core_package.py
 tests/core/test_task_split.py
 tests/evaluation/test_activation_rules.py
-tests/evaluation/test_recipe_evaluation_settings.py
 tests/evaluation/test_evaluation_worker_pool.py
 tests/evaluation/test_harness_history.py
 tests/evaluation/test_harness_tasks.py
@@ -86,12 +85,9 @@ tests/control/recipe/test_recipe_config_fields.py
 tests/control/recipe/test_recipe_runtime_model.py
 tests/control/recipe/test_reef_recipes.py
 tests/deploy/test_component_config_arguments.py
-tests/deploy/test_recipe_config_arguments.py
 tests/deploy/test_config_layout.py
-tests/deploy/test_mounted_recipe_layout.py
 tests/deploy/test_deploy_config_validation.py
 tests/deploy/test_deployment_startup.py
-tests/deploy/test_generator_deploy.py
 tests/deploy/test_local_inference_startup.py
 tests/deploy/test_native_runtime_selection.py
 tests/deploy/test_orchestrator_overrides.py
@@ -100,10 +96,8 @@ tests/deploy/test_process_executor_ray.py
 tests/deploy/test_process_executors.py
 tests/deploy/test_provider_startup.py
 tests/deploy/test_queue_transport.py
-tests/deploy/test_recipe_queue_credentials.py
 tests/deploy/test_inference_proxy_deployment.py
 tests/deploy/test_recipe_deployment.py
-tests/deploy/test_recipe_checks.py
 tests/deploy/test_recipe_source_root.py
 tests/deploy/test_service_config_arguments.py
 tests/deploy/test_startup_diagnostics.py
@@ -172,10 +166,8 @@ tests/api/test_recipe_scenario_delete.py
 tests/api/test_step_record_history.py
 tests/api/test_train_admission.py
 tests/api/test_training_backends.py
-tests/api/test_recipe_backend_jobs.py
 tests/api/test_training_request_payload.py
 tests/api/test_training_server.py
-tests/api/test_recipe_settings.py
 tests/control/test_activate_snapshot.py
 tests/control/test_commit_history.py
 tests/control/test_recipe_record_recovery.py

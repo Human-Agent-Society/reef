@@ -451,7 +451,7 @@ underscore-name|reef/artifact/git_lfs_workspace.py|1
 underscore-name|reef/artifact/memory.py|17
 underscore-name|reef/artifact/repository.py|18
 underscore-name|reef/cli.py|2
-underscore-name|reef/config/layout.py|6
+underscore-name|reef/config/layout.py|5
 underscore-name|reef/config/loading.py|4
 underscore-name|reef/config/parsing.py|2
 underscore-name|reef/control/api/request_handling.py|2

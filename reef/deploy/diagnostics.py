@@ -114,7 +114,7 @@ def startup_report(
     arguments = (*service_config_arguments(), *component_config_arguments(resolved))
     supplied = translate_layout(base)
     supplied_source = "file" if from_file else "environment"
-    # Layout translation seeds the record-only recipe and a loopback bind.
+    # Layout translation seeds a loopback bind.
     seeds = translate_layout({})
     service_values, service_arguments = parse_service_arguments(resolved)
     # An empty list is as good as none: nothing derives from it.

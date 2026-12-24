@@ -13,7 +13,7 @@ from sqlalchemy import Connection, create_engine, func, select, text
 from reef.config.layout import translate_layout
 from reef.config.loading import load_config
 from reef.config.parsing import service_config_from_mapping
-from reef.config.settings import ServiceSettings, recipe_owned_config
+from reef.config.settings import ServiceSettings
 from reef.core.errors import ScenarioDeletedError
 from reef.core.snapshot import SnapshotRef
 from reef.deploy.server.startup import build_dispatcher
@@ -165,8 +165,6 @@ def test_config_interpolation_and_credentials(monkeypatch, tmp_path):
     assert settings.record_database_url == "postgresql://user:secret@example.invalid/db"
     assert settings.record_database_schema == "deployment_one"
     assert "secret" not in repr(settings)
-    # The server's settings never reach a recipe's own config.
-    assert recipe_owned_config(config["reef"]) == {}
     assert ServiceSettings().record_backend == "sqlite"
     with pytest.raises(ValueError) as error:
         postgres_url("secret is not a url")

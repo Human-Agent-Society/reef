@@ -60,7 +60,7 @@ reef serve -c recipes/basic/examples/arithmetic/serve.yaml
 | `recipes/<recipe>/examples/<example>/serve.yaml` of a recipe that trains on Slime | Ray + inference component + Reef with Slime training | 2+ | yes |
 
 A deployment file names components (inference, training), not processes. It names no recipe: start one on a scenario
-with `reef recipe run` or `reef scenario mount`. `reef serve` starts each process after the processes that it depends
+with `reef recipe run`. `reef serve` starts each process after the processes that it depends
 on are ready. [Use Reef](https://reefinfra.ai/docs/user-guide/use-reef/) trains a model from start to finish.
 
 The rounds of a recipe directory and the Harbor tasks run in containers of their own, by default on Docker, so the shell

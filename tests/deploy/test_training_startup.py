@@ -1,4 +1,4 @@
-"""Weight recipes assemble their inference component and Reef server process through the shared config path."""
+"""A weight-training deployment assembles its inference component and Reef server process through the shared config path."""
 
 import errno
 import json
@@ -102,7 +102,7 @@ def test_a_slime_deployment_names_no_model_and_each_scenario_names_its_own(tmp_p
     assert not any(argument.startswith("--hf-checkpoint") or "${" in argument for argument in argv)
     component, http = validate_processes(config, "test")
     assert component["name"] == INFERENCE_COMPONENT_PROCESS and http["depends_on"] == [component["name"]]
-    # The Slime options name no model either: each scenario names it in its recipe file.
+    # The Slime options name no model either: each scenario names it.
     with pytest.raises(DeployConfigError, match=r"training\.options\.hf-checkpoint names a model: name each scenario"):
         resolve_deployment_config(modelless, {"training.options.hf-checkpoint": "org/coder"}, tmp_path / "other.yaml")
 
@@ -143,7 +143,7 @@ def test_a_slime_deployment_names_no_model_and_each_scenario_names_its_own(tmp_p
         ({"inference.options.pp-size": "2"}, "managed by Reef"),
         ({"inference.options.sglang-context-length": "1024"}, "without the sglang- prefix"),
         ({"execution.training.backend": "uni"}, "requires execution.training.backend: ray"),
-        ({"recipe.config.max-stalenes": "2"}, "sets a recipe, and the deployment file holds none"),
+        ({"recipe.config.max-stalenes": "2"}, "unknown configuration flag"),
         (
             {"inference.backend": "vllm", "inference.num-gpus": "2", "inference.tensor-parallel-size": "1"},
             "vllm serves one engine",

@@ -77,7 +77,7 @@ def record(record_id, *, scenario="s", references=()):
 
 
 @pytest.mark.parametrize(
-    "component,use_http", (("control", True), ("control", False), ("samples", True), ("data", False))
+    "component,use_http", (("control", True), ("control", False), ("evaluation", True), ("data", False))
 )
 def test_assembly_selects_record_access_for_remote_control_only(tmp_path, monkeypatch, component, use_http):
     settings = ServiceSettings(

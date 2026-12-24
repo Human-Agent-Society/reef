@@ -1,16 +1,15 @@
 """The service contracts of Reef: every service, every work queue between them, and what a recipe adds to each.
 
-A deployment runs seven services (``reef.execution.workers.SERVICE_NAMES``). ``reef serve`` runs all of them in one
+A deployment runs six services (``reef.execution.workers.SERVICE_NAMES``). ``reef serve`` runs all of them in one
 process. ``reef serve --service NAME`` runs one (``reef.deploy.server.services``). Services exchange work through
 shared queues. Split services can send queue operations to Data over HTTP instead of using the local SQL queue.
-With ``data.url``, the recipe code that control runs reads a scenario's task stores through the data
-service's routes, so those reads load the data service, not control. ``SERVICES`` says
+With ``data.url``, control's trainers read a scenario's stores through the data service's routes, so those
+reads load the data service, not control. ``SERVICES`` says
 what each service does, which HTTP routes it answers, which stores it uses and what a recipe adds to it. ``QUEUES``
 comes from ``reef.core.work.catalog``. It lists what each queue carries, who adds items and who runs them.
 
-``reef serve`` also starts processes that are not services (``reef.deploy``): a local inference engine, the
-processes of a training backend, and the generator. The generator uses no store and no queue; the recipe's task
-generator calls its HTTP API (``reef.samples.generator``). So it has no contract here.
+``reef serve`` also starts processes that are not services (``reef.deploy``): a local inference engine and
+the processes of a training backend. They have no contract here.
 
 The services reference of the documentation, ``docs/reference/services.rst``, is generated from this module
 (``.github/scripts/check_service_reference.py``), and ``tests/contributing/test_service_reference.py`` checks that
@@ -120,25 +119,6 @@ SERVICES: tuple[ServiceContract, ...] = (
         scaling=(
             "Any number of replicas answer requests. One of them owns the engines; when it stops, another replica "
             "takes the ``inference-owner`` item and starts the engines of each scenario again."
-        ),
-    ),
-    ServiceContract(
-        name="samples",
-        summary=(
-            "Makes training samples from sets of records and generates tasks, as the items of its queue ask. It "
-            "keeps nothing between items."
-        ),
-        http="None besides ``GET /healthz``.",
-        stores=(
-            "scenario storage: reads the records and the task stores of each item's scenario",
-            "task store: a round writes the candidates and publishes the tasks that it generated",
-            "data store: reads the records that a scenario uses from other scenarios",
-        ),
-        recipe="Nothing. The scripts of a round make their training data through control's round routes.",
-        lease="No control lease.",
-        scaling=(
-            "Any number of replicas. They share the ``make_samples`` and ``generate_tasks`` items; the "
-            "``generate_tasks`` items of one trainer run one at a time."
         ),
     ),
     ServiceContract(

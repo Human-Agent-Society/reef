@@ -332,7 +332,7 @@ Import from ``reef.plugins.recipe_host``.
 
 **Other classes and values**
 
-``Activate``, ``KeepInactive``, ``Plugin``, ``PluginReference``, ``PluginSettings``.
+``Plugin``, ``PluginReference``.
 
 **Constants**
 

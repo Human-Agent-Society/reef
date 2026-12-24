@@ -49,7 +49,7 @@ from reef.data.tasks import (
     task_list,
 )
 from reef.data.wire import RevisionConflictError, claim_for
-from reef.execution.workers import SERVICE_NAMES
+from reef.execution.workers import QUEUE_ROLES
 from reef.protocol.base import JsonValue, ReefError, canonical_json, require_text
 from reef.storage.coordination.served_models import ControlLeaseConflictError
 from reef.storage.coordination.work_queue import WorkConflictError, WorkLeaseLostError, WorkQueue, check_log_page
@@ -415,7 +415,7 @@ def register_internal_routes(
     if not isinstance(queue, SQLWorkQueue):
         raise ValueError("the REST queue requires transactional SQL storage")
     require_text(deployment, "queue deployment")
-    if not tokens or tokens.keys() - set(SERVICE_NAMES) or len(set(tokens.values())) != len(tokens):
+    if not tokens or tokens.keys() - set(QUEUE_ROLES) or len(set(tokens.values())) != len(tokens):
         raise ValueError("queue credentials must map distinct tokens to known roles")
     credentials = {
         role: hashlib.sha256(require_text(token, "queue token").encode()).digest() for role, token in tokens.items()
