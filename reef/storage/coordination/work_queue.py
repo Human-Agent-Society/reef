@@ -646,8 +646,12 @@ class LeasePool:
         self.next_token = 0
 
     @contextmanager
-    def extend(self, item: WorkItem) -> Iterator[threading.Event]:
-        """Keep ``item``'s lease alive until the context exits; yield an event set if the lease is lost."""
+    def extend(self, item: WorkItem, *, wait_on_exit: bool = False) -> Iterator[threading.Event]:
+        """Keep ``item``'s lease alive until the context exits; yield an event set if the lease is lost.
+
+        When ``wait_on_exit`` is True, exiting waits until any in-flight renewal call for ``item`` finishes so
+        a caller cannot release its worker slot while that item's renewal still occupies pool capacity.
+        """
         normal_wait_seconds = self.queue.lease_seconds / 3
         with self.wakeup:
             token = self.next_token
@@ -675,6 +679,9 @@ class LeasePool:
             with self.wakeup:
                 self.entries.pop(token, None)
                 self.wakeup.notify_all()
+                if wait_on_exit:
+                    while entry.in_flight:
+                        self.wakeup.wait()
 
     def close(self, *, timeout: float | None = None) -> bool:
         """Wait for the scheduler thread and any in-flight renewals up to ``timeout`` seconds.
@@ -751,6 +758,7 @@ class LeasePool:
         current = threading.current_thread()
         retry_wait_seconds = min(LEASE_RETRY_MAX_SECONDS, self.queue.lease_seconds / 10)
         detached: ThreadPoolExecutor | None = None
+        own_executor: ThreadPoolExecutor | None = None
         try:
             while True:
                 due: list[LeaseEntry] = []
@@ -806,6 +814,7 @@ class LeasePool:
                     with self.wakeup:
                         if self.executor is None:
                             self.executor = created
+                            own_executor = created
                             executor = created
                         else:
                             executor = self.executor
@@ -834,7 +843,7 @@ class LeasePool:
             with self.wakeup:
                 if self.thread is current:
                     self.thread = None
-                if detached is None and self.executor is not None:
+                if detached is None and own_executor is not None and self.executor is own_executor:
                     detached = self.executor
                     self.executor = None
                 self.wakeup.notify_all()

@@ -561,7 +561,7 @@ class QueueWorker(ServiceWorker):
     def run_taken(self, item: WorkItem) -> None:
         """Run the item that this worker took, and end it."""
         try:
-            with self.lease_pool.extend(item) as lease_lost:
+            with self.lease_pool.extend(item, wait_on_exit=True) as lease_lost:
                 self.queue.start(self.queue_name, item.id, self.worker_id, claim=item)
                 self.last_lease_at = time.monotonic()
                 result = self.run_item(item, lease_lost)

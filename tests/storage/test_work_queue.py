@@ -2522,3 +2522,58 @@ def test_lease_pool_recovers_from_executor_and_submit_failures(open_coordination
     assert pool.close(timeout=2.0) is True
     assert pool.in_flight_count == 0
     assert pool.thread is None
+
+
+@pytest.mark.unit
+def test_one_slot_worker_holds_slot_until_pending_renewal_ends_and_keeps_timed_drain(
+    open_coordination, monkeypatch
+) -> None:
+    from reef.execution.workers import QueueWorker
+
+    queue = open_coordination().queue
+    monkeypatch.setattr(queue, "lease_seconds", 0.25)
+    queue.append_many([NewWork("jobs", "item-a", "s", "job", {}), NewWork("jobs", "item-b", "s", "job", {})])
+
+    a_heartbeat_started = threading.Event()
+    a_handler_done = threading.Event()
+    release_a_heartbeat = threading.Event()
+    b_started = threading.Event()
+    b_renewed = threading.Event()
+    original_extend = queue.extend_lease
+
+    def gated_extend(queue_name, item_id, worker_id, *, claim=None, now=None):
+        if item_id == "item-a":
+            a_heartbeat_started.set()
+            release_a_heartbeat.wait(timeout=5.0)
+        result = original_extend(queue_name, item_id, worker_id, claim=claim, now=now)
+        if item_id == "item-b":
+            b_renewed.set()
+        return result
+
+    monkeypatch.setattr(queue, "extend_lease", gated_extend)
+
+    class TwoStepWorker(QueueWorker):
+        def run_item(self, item, lease_lost):
+            if item.id == "item-a":
+                assert a_heartbeat_started.wait(timeout=2.0)
+                a_handler_done.set()
+                return {"done": "a"}
+            b_started.set()
+            assert b_renewed.wait(timeout=2.0)
+            return {"done": "b"}
+
+    worker = TwoStepWorker(queue, "jobs", ("job",), worker_id="w-1", poll_seconds=0.05, slots=1)
+    first_thread = threading.Thread(target=worker.run_once)
+    first_thread.start()
+    try:
+        assert a_handler_done.wait(timeout=2.0)
+        # Item A's handler returned, but its renewal still blocks: the slot stays held so B cannot start or starve.
+        assert worker.run_once() is False
+        assert not b_started.is_set()
+        assert worker.lease_pool.close(timeout=0.05) is False
+    finally:
+        release_a_heartbeat.set()
+        first_thread.join(timeout=2.0)
+    assert worker.run_once() is True
+    assert b_started.is_set() and b_renewed.is_set()
+    assert worker.drain(grace_seconds=2.0) is True
