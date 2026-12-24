@@ -42,7 +42,7 @@ from tests.support.slime_driver import (
 )
 from tests.support.slime_stack import batch_for, parameters, worker_args
 
-from reef.artifact.artifact import Artifact
+from reef.artifact.artifact import Artifact, ArtifactSourceError
 from reef.artifact.components import ComponentChecks, ScenarioComponents
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.scenario.live_objects import DeploymentChecks
@@ -1032,11 +1032,20 @@ def stop_at(
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("step", ["run", "take_driver_lock", "wait_for_archive"])
+@pytest.mark.parametrize("step", ["run", "prepare_driver_files", "take_driver_lock", "wait_for_archive"])
 def test_a_job_that_is_cancelled_before_it_has_a_driver_writes_nothing_and_keeps_no_lock(stepped, monkeypatch, step):
+    prepare_driver_files, prepared = stepped.prepare_driver_files, []
+
+    def record_then_prepare(job):
+        prepared.append(job.job_id)
+        return prepare_driver_files(job)
+
+    monkeypatch.setattr(stepped, "prepare_driver_files", record_then_prepare)
     stop_at(stepped, monkeypatch, step, lambda: stepped.cancel("job-0"))
     cancelled = ran(stepped, sft_job(stepped))
     assert (cancelled.state, cancelled.error) == ("failed", "cancelled")
+    # A job that already stopped downloads no model.
+    assert prepared == ([] if step == "run" else ["job-0"])
     assert not (stepped.job_directory("job-0") / DRIVER_LOG).exists()
     assert not scenario_save_root(stepped.root, "s").exists() and not (stepped.root / "driver-events").exists()
     assert stepped.driver_lock is None and stepped.driver_request is None
@@ -1050,6 +1059,7 @@ def test_a_job_that_is_cancelled_before_it_has_a_driver_writes_nothing_and_keeps
     [
         # A job of another scenario would replace the idle driver, and a job of its scenario would train in it.
         ("run", "other", True),
+        ("prepare_driver_files", "other", True),
         ("take_driver_lock", "other", True),
         ("write_driver_files", "s", True),
         # The job of another scenario already stopped the idle driver.
@@ -1163,12 +1173,12 @@ def test_a_started_job_keeps_the_idle_driver_and_its_end_hands_the_driver_over(s
     assert ran(stepped, sft_job(stepped)).state == "finished"
     write_driver_files, requests = stepped.write_driver_files, []
 
-    def wait_then_write(job, directory):
-        # Another service starts to wait after this job started and before the job took the idle driver.
+    def wait_then_write(job, directory, files):
+        # Another service starts to wait after this job was ready and before the job took the idle driver.
         with stepped.idle_driver_lock:
             requests.append(slime_component.locked_file(stepped.root / DRIVER_REQUEST_FILE))
         stepped.hand_over_idle_driver()
-        write_driver_files(job, directory)
+        write_driver_files(job, directory, files)
 
     monkeypatch.setattr(stepped, "write_driver_files", wait_then_write)
     try:
@@ -1333,8 +1343,9 @@ def test_a_job_writes_nothing_while_another_service_archives_its_scenario(steppe
         for archive in archives:
             os.close(archive)
     if ending == "the job is cancelled":
+        # The job never needed the workers of the idle driver.
         assert status.error == "cancelled" and not save_root.exists()
-        assert not is_driver_lock_taken(stepped.root)
+        assert stepped.idle_driver.job.job_id == "job-0"
     else:
         assert status.state == "finished" and is_waiting_over and save_root.is_dir(), status.error
 
@@ -1736,7 +1747,7 @@ def test_a_job_whose_result_cannot_be_written_leaves_no_idle_driver(stepped, mon
 
 @pytest.mark.unit
 @pytest.mark.parametrize("archived", [False, True])
-def test_a_job_that_fails_before_it_has_a_driver_stops_the_idle_one(stepped, tmp_path, monkeypatch, archived):
+def test_a_job_that_fails_before_it_has_a_driver_keeps_the_idle_one(stepped, tmp_path, monkeypatch, archived):
     # Reef derives no layout of this model type, so a job of the model fails while the component prepares its driver.
     unknown = tmp_path / "unknown"
     unknown.mkdir()
@@ -1761,8 +1772,236 @@ def test_a_job_that_fails_before_it_has_a_driver_stops_the_idle_one(stepped, tmp
 
     failed = ran(stepped, replace(sft_job(stepped, "job-2", start), scenario="other"))
     assert failed.state == "failed" and "of the type 'gpt_oss'" in failed.error
-    assert stepped.idle_driver is None and stepped.status("job-0").state == "finished"
-    assert [event for _, event in driver_events(stepped)] == ["start", "train job-0", "close"]
+    assert not scenario_save_root(stepped.root, "other").exists()
+    # The next job of the first scenario continues in the same process, with the state of its workers.
+    reused = ran(stepped, continuing_job(stepped, "job-0", "job-3"))
+    assert reused.state == "finished" and "driver_started" not in reused.metrics, reused.error
+    assert [event for _, event in driver_events(stepped)] == ["start", "train job-0", "train job-3"]
+
+
+@pytest.fixture
+def held_download(monkeypatch):
+    """The download of each job's model, which waits until ``can_finish`` is set and then raises ``error``, if any.
+    ``models`` are the models so far, and ``has_started`` is set once there is one."""
+    model_directory = slime_component.model_directory
+    held = types.SimpleNamespace(models=[], has_started=threading.Event(), can_finish=threading.Event(), error=None)
+
+    def download(name):
+        held.models.append(name)
+        held.has_started.set()
+        assert held.can_finish.wait(timeout=60)
+        if held.error is not None:
+            raise held.error
+        return model_directory(name)
+
+    monkeypatch.setattr(slime_component, "model_directory", download)
+    yield held
+    # The component closes after this, and waits for its job.
+    held.can_finish.set()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("ending", ["bad layout", "failed download", "cancel", "close", "valid model"])
+def test_a_service_asks_for_the_driver_of_another_one_only_for_a_ready_job(reusing, held_download, tmp_path, ending):
+    assert ended(reusing, sft_job(reusing)).state == "finished"
+    model = tmp_path / "model"
+    write_json(model / "config.json", {"model_type": "gpt_oss" if ending == "bad layout" else "qwen3"})
+    if ending == "failed download":
+        held_download.error = ArtifactSourceError("the model hub does not answer")
+    other = new_service()
+    other.start_jobs()
+    closing = threading.Thread(target=other.close)
+    directory, save_root = other.job_directory("job-1"), scenario_save_root(other.root, "other")
+    try:
+        other.submit(replace(sft_job(other, "job-1", str(other.model_base_start(str(model)))), scenario="other"))
+        assert held_download.has_started.wait(timeout=60)
+        # The first service looks for a request, as it does each second, and finds none.
+        reusing.hand_over_idle_driver()
+        assert reusing.idle_driver is not None and other.driver_request is None
+        assert [path.name for path in directory.iterdir()] == [JOB_FILE] and not save_root.exists()
+        if ending == "cancel":
+            other.cancel("job-1")
+        elif ending == "close":
+            closing.start()
+            wait_until(lambda: other.closed)
+        # The component has this reference from the start of the job to its end, also before the job is ready.
+        assert other.reusable_job is not None
+        held_download.can_finish.set()
+        wait_until(lambda: other.reusable_job is None)
+
+        status, trained = other.status("job-1"), ["start", "train job-0"]
+        if ending == "valid model":
+            assert status.state == "finished" and reusing.idle_driver is None, status.error
+            assert read_json(directory / DRIVER_FILE)["arguments"][-1] == f"--hf-checkpoint={model.resolve()}"
+            trained += ["close", "start", "train job-1"]
+        else:
+            errors = {
+                "bad layout": "of the type 'gpt_oss'",
+                "failed download": "the model hub does not answer",
+                "cancel": "cancelled",
+            }
+            # A closed service leaves the job to its next start.
+            assert status.state == ("running" if ending == "close" else "failed")
+            assert errors.get(ending, "") in (status.error or "")
+            assert not (directory / DRIVER_FILE).exists() and not save_root.exists()
+            reused = ended(reusing, continuing_job(reusing, "job-0", "job-2"))
+            assert reused.state == "finished" and "driver_started" not in reused.metrics, reused.error
+            trained.append("train job-2")
+        assert [event for _, event in driver_events(reusing)] == trained and held_download.models == [str(model)]
+    finally:
+        held_download.can_finish.set()
+        other.close()
+
+
+@pytest.mark.unit
+def test_a_ready_job_of_another_service_takes_the_idle_driver_during_a_preparation(reusing, held_download, tmp_path):
+    assert ended(reusing, sft_job(reusing)).state == "finished"
+    write_json(tmp_path / "model" / "config.json", {"model_type": "qwen3"})
+    start = str(reusing.model_base_start(str(tmp_path / "model")))
+    other = new_service()
+    other.start_jobs()
+    try:
+        reusing.submit(replace(sft_job(reusing, "job-1", start), scenario="other"))
+        assert held_download.has_started.wait(timeout=60)
+        # The download of the first service does not end before the other service trained.
+        ready = ended(other, replace(sft_job(other, "job-2"), scenario="ready"))
+        assert ready.state == "finished" and reusing.status("job-1").state == "running", ready.error
+        assert (reusing.idle_driver, reusing.driver_lock, reusing.driver_request) == (None, None, None)
+        assert [path.name for path in reusing.job_directory("job-1").iterdir()] == [JOB_FILE]
+        held_download.can_finish.set()
+        wait_until(lambda: reusing.status("job-1").state != "running")
+        assert reusing.status("job-1").state == "finished", reusing.status("job-1").error
+    finally:
+        held_download.can_finish.set()
+        other.close()
+    trained = [event for job_id in ("job-0", "job-2", "job-1") for event in ("start", f"train {job_id}", "close")]
+    # The last driver is still idle.
+    assert [event for _, event in driver_events(reusing)] == trained[:-1]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("waiting", "scenario", "is_kept"),
+    [
+        ("a job", "s", False),
+        ("an archive", "other", False),
+        # The archive would move the checkpoint that the job continues.
+        ("an archive", "s", True),
+    ],
+)
+def test_a_job_that_is_not_ready_keeps_the_idle_driver_only_from_an_archive_of_its_scenario(
+    stepped, monkeypatch, waiting, scenario, is_kept
+):
+    assert ran(stepped, sft_job(stepped)).state == "finished"
+    job = continuing_job(stepped, "job-0", "job-1")
+    if scenario == "other":
+        job = replace(sft_job(stepped, "job-1"), scenario=scenario)
+    path = stepped.root / DRIVER_REQUEST_FILE
+    if waiting == "an archive":
+        path = slime_component.scenario_lock_file(stepped.root, "s")
+    kept = []
+
+    def request():
+        # The thread that looks for requests takes the same lock for a moment.
+        with stepped.idle_driver_lock:
+            lock = slime_component.locked_file(path)
+            stepped.hand_over_idle_driver()
+            kept.append((stepped.idle_driver is not None, stepped.driver_lock is not None))
+        os.close(lock)
+
+    stop_at(stepped, monkeypatch, "prepare_driver_files", request)
+    status = ran(stepped, job)
+    assert status.state == "finished" and kept == [(is_kept, is_kept)], status.error
+    assert ("driver_started" in status.metrics) is not is_kept
+    assert stepped.idle_driver.job.job_id == "job-1"
+
+
+@pytest.mark.unit
+def test_a_service_that_cannot_prepare_a_job_leaves_it_to_the_driver_that_trains_it(reusing, tmp_path, caplog):
+    directory = reusing.job_directory("job-0")
+    directory.mkdir()
+    (directory / "hanging").touch()
+    # The second service resumes the unfinished job of the first one, and its own deployment misses a file.
+    arguments = (*SETTINGS.arguments, f"--megatron-config-path={tmp_path / 'missing.yaml'}")
+    other = ScriptedComponent(replace(SETTINGS, arguments=arguments))
+    try:
+        reusing.submit(sft_job(reusing))
+        wait_until((directory / ROLLOUT_FILE).exists)
+        other.start_jobs()
+        wait_until(lambda: "job job-0 cannot be prepared" in caplog.text)
+        # A result of the second service would cancel the job in the first one.
+        assert other.status("job-0").state == "running" and other.driver_request is None
+        (directory / "hanging").unlink()
+        wait_until(lambda: reusing.status("job-0").state != "running" and other.reusable_job is None)
+        status = reusing.status("job-0")
+        assert status.state == "finished" and len(status.checkpoints) == 1, status.error
+
+        # A driver that trains another job does not delay the failure, and stays.
+        other.submit(replace(sft_job(other, "job-1"), scenario="other"))
+        wait_until(lambda: other.status("job-1").state != "running")
+        assert "missing.yaml" in other.status("job-1").error
+        reused = ended(reusing, continuing_job(reusing, "job-0", "job-2"))
+        assert reused.state == "finished" and "driver_started" not in reused.metrics, reused.error
+    finally:
+        (directory / "hanging").unlink(missing_ok=True)
+        other.close()
+    assert [event for _, event in driver_events(reusing)] == ["start", "train job-0", "train job-2"]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("content", "error"), [(None, "FileNotFoundError"), ("megatron: [", "ParserError")], ids=["missing", "malformed"]
+)
+def test_a_job_with_a_broken_role_config_keeps_the_idle_driver(tmp_path, parsed, monkeypatch, content, error):
+    def read_overrides(args, role):
+        # As Slime's parser, without Slime: it reads the file that ``args`` names.
+        yaml.safe_load(Path(args.megatron_config_path).read_text())
+        return args
+
+    monkeypatch.setattr(slime_component, "role_arguments", read_overrides)
+    role_config = tmp_path / "roles.yaml"
+    role_config.write_text("megatron: []\n")
+    arguments = (*SETTINGS.arguments, f"--megatron-config-path={role_config}")
+    component = ScriptedComponent(replace(SETTINGS, arguments=arguments))
+    try:
+        assert ran(component, sft_job(component)).state == "finished"
+        if content is None:
+            role_config.unlink()
+        else:
+            role_config.write_text(content)
+        failed = ran(component, continuing_job(component, "job-0", "job-1"))
+        assert failed.state == "failed" and error in failed.error
+        assert not (component.job_directory("job-1") / DRIVER_FILE).exists()
+
+        role_config.write_text("megatron: []\n")
+        reused = ran(component, continuing_job(component, "job-0", "job-2"))
+        assert reused.state == "finished" and "driver_started" not in reused.metrics, reused.error
+        assert [event for _, event in driver_events(component)] == ["start", "train job-0", "train job-2"]
+    finally:
+        component.close()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("record", "error"),
+    [
+        ({"scenario": "new"}, "trains scenario 'new', not 's'"),
+        ({"scenario": "s", "model": "org/new"}, "changed from None to 'org/new'"),
+    ],
+)
+def test_a_job_whose_save_root_changed_since_its_preparation_writes_nothing(stepped, monkeypatch, record, error):
+    assert ran(stepped, sft_job(stepped)).state == "finished"
+    path = scenario_save_root(stepped.root, "s") / SCENARIO_FILE
+    earlier = read_json(path)
+    with monkeypatch.context() as patch:
+        stop_at(stepped, patch, "prepare_driver_files", lambda: write_json(path, record))
+        failed = ran(stepped, continuing_job(stepped, "job-0", "job-1"))
+    assert failed.state == "failed" and error in failed.error and read_json(path) == record
+    assert not (stepped.job_directory("job-1") / DRIVER_FILE).exists()
+
+    write_json(path, earlier)
+    reused = ran(stepped, continuing_job(stepped, "job-0", "job-2"))
+    assert reused.state == "finished" and "driver_started" not in reused.metrics, reused.error
 
 
 class RefusingChecks(ComponentChecks):
@@ -2047,7 +2286,7 @@ def test_a_custom_config_can_replace_the_actor_overrides_after_flag_parsing(role
     job = sft_job(component)
     directory = component.job_directory(job.job_id)
     directory.mkdir(parents=True, exist_ok=True)
-    component.write_driver_files(job, directory)
+    component.write_driver_files(job, directory, component.prepare_driver_files(job))
     write_actor_overrides(role_config, {"no_load_optim": True})
     assert not component.can_keep_workers(job)
     assert not (directory / ROLE_CONFIG_FILE).exists()
@@ -2088,7 +2327,7 @@ def test_both_roles_must_save_their_optimizer_state_as_the_deployment_does(
     role_config.write_text(yaml.safe_dump({"megatron": roles}))
     component = Component(replace(SETTINGS, arguments=(*SETTINGS.arguments, f"--megatron-config-path={role_config}")))
     job = replace(sft_job(component), parameters={**parameters("sao"), "load_optimizer_state": requires_optimizer})
-    component.write_driver_files(job, component.job_directory(job.job_id))
+    component.write_driver_files(job, component.job_directory(job.job_id), component.prepare_driver_files(job))
     assert component.can_keep_workers(job) is can_reuse
 
 
@@ -2183,7 +2422,7 @@ def test_a_critics_overrides_can_need_new_workers(role_config, monkeypatch, over
     role_config.write_text(yaml.safe_dump({"megatron": roles}))
     component = Component(replace(SETTINGS, arguments=(*SETTINGS.arguments, f"--megatron-config-path={role_config}")))
     job = replace(sft_job(component), parameters=parameters("sao"))
-    component.write_driver_files(job, component.job_directory(job.job_id))
+    component.write_driver_files(job, component.job_directory(job.job_id), component.prepare_driver_files(job))
     assert component.can_keep_workers(job) is can_reuse
 
 
@@ -2211,7 +2450,7 @@ def test_the_actors_overrides_decide_whether_a_driver_trains_one_job(role_config
         ({"rollout_data_postprocess_path": "deployment.hooks.postprocess"}, False),
     ):
         write_actor_overrides(role_config, overrides)
-        component.write_driver_files(job, component.job_directory(job.job_id))
+        component.write_driver_files(job, component.job_directory(job.job_id), component.prepare_driver_files(job))
         assert component.can_keep_workers(job) is keeps, overrides
     # The deployment's own arguments select neither copy, and they keep what Slime set.
     assert not component.args.keep_old_actor and component.args.ref_update_interval is None
@@ -2297,7 +2536,7 @@ def test_the_actor_and_the_critic_read_the_jobs_copy_of_the_overrides(role_confi
     component = Component(replace(SETTINGS, arguments=(*SETTINGS.arguments, f"--megatron-config-path={role_config}")))
     job, directory = sft_job(component), component.job_directory("job-0")
     component.submit(job)
-    component.write_driver_files(job, directory)
+    component.write_driver_files(job, directory, component.prepare_driver_files(job))
     changed = write_rates(2e-6, 4e-6)
 
     calls: dict[str, Any] = {}
@@ -2313,7 +2552,8 @@ def test_the_actor_and_the_critic_read_the_jobs_copy_of_the_overrides(role_confi
     # Reef changes neither the deployment's file nor the path in the job's settings.
     assert role_config.read_text() == changed and paths[0] == str(role_config)
     # The job runs again after a restart without the option, so its driver must not find the copy.
-    Component(SETTINGS).write_driver_files(job, directory)
+    restarted = Component(SETTINGS)
+    restarted.write_driver_files(job, directory, restarted.prepare_driver_files(job))
     assert not (directory / ROLE_CONFIG_FILE).exists()
 
 
@@ -2432,7 +2672,7 @@ def test_built_in_algorithms_and_those_without_backend_settings_train_with_the_j
     component = Component(replace(SETTINGS, arguments=(*SETTINGS.arguments, f"--megatron-config-path={role_config}")))
     job = replace(sft_job(component), parameters=parameters(objective))
     directory = component.job_directory(job.job_id)
-    component.write_driver_files(job, directory)
+    component.write_driver_files(job, directory, component.prepare_driver_files(job))
     assert (directory / ROLE_CONFIG_FILE).read_text() == role_config.read_text()
     assert component.can_keep_workers(job)
 

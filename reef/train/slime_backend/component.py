@@ -174,6 +174,21 @@ class IdleDriver:
     job: TrainingJob
 
 
+@dataclass(frozen=True)
+class DriverFiles:
+    """The content of the files that a job's driver starts from.
+
+    Values: ``model`` is the scenario's model (``SlimeTrainingComponent.model_of``), ``settings`` are the driver's
+    settings (``DRIVER_FILE``), and ``role_config`` is the text of the job's ``ROLE_CONFIG_FILE``, or None without one.
+    Purpose: ``SlimeTrainingComponent.prepare_driver_files`` makes it before the job needs a driver, and
+    ``write_driver_files`` writes it once no other driver can write to the same files.
+    """
+
+    model: str | None
+    settings: SlimeSettings
+    role_config: str | None
+
+
 class SlimeTrainingComponent(SlimeJobs):
     """The Slime component that Reef calls: it runs its jobs, one at a time, in driver processes.
 
@@ -195,9 +210,10 @@ class SlimeTrainingComponent(SlimeJobs):
 
     A compatible continuation (``continues_job``) keeps the live fp32 master weights, the Adam state and a
     self-distillation teacher, even with weights-only checkpoints. The idle driver keeps its GPUs until the next job
-    is incompatible or fails during setup, its last job's checkpoint is rejected, no attempt continues its last job
-    after a failure or lost lease, its scenario is archived, a job of another component of the save root needs a driver
-    or the component closes.
+    is incompatible, its last job's checkpoint is rejected, no attempt continues its last job after a failure or lost
+    lease, its scenario is archived, a job of another component of the save root needs a driver or the component
+    closes. A job needs a driver only once its model and settings are ready (``prepare_driver_files``), so a job whose
+    preparation fails or is cancelled stops no idle driver.
     A new driver replaces an idle one only after the idle one confirmed the release of its workers, also when it ended
     by itself. If it ended after it accepted a job, that job must also not have started a rollout (``ROLLOUT_FILE``).
     Cancelled jobs, jobs whose scenario was archived during training and jobs whose result cannot be written leave no
@@ -212,8 +228,9 @@ class SlimeTrainingComponent(SlimeJobs):
     component of the save root at a time have a driver. Until the lock is free, a job of another component waits and
     holds the lock of ``DRIVER_REQUEST_FILE``, and ``close`` leaves the serving session. ``archive_scenario`` holds the
     lock of its scenario (``scenario_lock_file``), and waits only for a driver that can train that scenario. The
-    component with the driver looks for both locks when its job ends, and each second while the driver is idle, and
-    then stops the driver. It interrupts no job, and no archive stops the driver of another scenario.
+    component with the driver looks for both locks when its job ends, and each second while the driver is idle, also
+    while it prepares its next job, and then stops the driver. It interrupts no job, and no archive stops the driver
+    of another scenario.
     A finished job reports the metric ``driver_uptime_s``, the seconds from its driver's start to the job's end. A job
     that finished in a new driver also reports ``driver_started`` as 1. A new driver can load the checkpoint's
     optimizer state, so only ``optimizer_restarted`` (``SlimeJobRunner``) says that Adam started again.
@@ -264,7 +281,8 @@ class SlimeTrainingComponent(SlimeJobs):
         #: The descriptor of ``DRIVER_REQUEST_FILE`` with its lock while a job of this component waits for
         #: ``driver_lock``, else None.
         self.driver_request: int | None = None
-        #: Whether ``run_job`` runs a job, which then keeps ``driver_lock`` until its end.
+        #: Whether ``run_job`` runs a job whose files are ready (``prepare_driver_files``). The job then takes
+        #: ``driver_lock`` and keeps it until its end.
         self.is_job_active = False
         #: Whether a driver still ran after its job because no signal could stop it. This component then keeps
         #: ``driver_lock``, so ``close`` still knows the serving session as its own.
@@ -458,8 +476,8 @@ class SlimeTrainingComponent(SlimeJobs):
                 os.close(scenario_lock)
 
     def can_move_save_root(self, scenario: str) -> bool:
-        """Whether no driver of another component can write to the save root of ``scenario``. The caller holds the
-        lock of ``scenario_lock_file``, so the answer stays true until it closes the lock (``wait_for_archive``).
+        """Whether no driver of another component can write to the save root of ``scenario``. The answer stays true
+        while the caller holds the lock of ``scenario_lock_file`` (``wait_for_archive``).
 
         A driver writes only to the save root of its own scenario. While one runs, ``UNRELEASED_DRIVER_FILE`` names its
         job, except before it takes workers and after their release. ``RuntimeError``: as ``check_driver_record``."""
@@ -705,8 +723,8 @@ class SlimeTrainingComponent(SlimeJobs):
             raise RuntimeError(self.release_failure)
 
     def drop_driver_lock(self) -> None:
-        """Close ``driver_lock`` and ``driver_request`` unless a job of this component runs, which can also wait, or a
-        driver of it still runs."""
+        """Close ``driver_lock`` and ``driver_request`` unless a job of this component uses them (``is_job_active``)
+        or a driver of it still runs."""
         with self.idle_driver_lock:
             if self.is_job_active or self.idle_driver is not None or self.has_unstopped_driver:
                 return
@@ -739,24 +757,49 @@ class SlimeTrainingComponent(SlimeJobs):
         return None
 
     def wait_for_archive(self, job: TrainingJob, directory: Path) -> bool:
-        """Stop an idle driver of another scenario than that of ``job``, whose directory is ``directory``, and wait
-        until no component archives the scenario of ``job``. The caller has ``driver_lock``.
+        """Wait until no component archives the scenario of ``job``, whose directory is ``directory``, and stop an idle
+        driver of another scenario. The caller has ``driver_lock``.
 
         An archive can move the save root beside the driver of another scenario (``can_move_save_root``), and holds the
         scenario's lock meanwhile. Without such a driver, a later archive of another component waits for
         ``driver_lock``, so ``job`` can write to the save root. False: the job was cancelled or the component closes.
         """
         while not self.stopping(directory):
-            with self.idle_driver_lock:
-                if self.idle_driver is not None and self.idle_driver.job.scenario != job.scenario:
-                    self.stop_idle_driver()
             scenario_lock = locked_file(scenario_lock_file(self.root, job.scenario))
-            if scenario_lock is not None:
-                os.close(scenario_lock)
-                return True
-            logger.info("job %s waits until the archive of its scenario ends", job.job_id)
-            time.sleep(1)
+            if scenario_lock is None:
+                logger.info("job %s waits until the archive of its scenario ends", job.job_id)
+                time.sleep(1)
+                continue
+            os.close(scenario_lock)
+            with self.idle_driver_lock:
+                if self.idle_driver is None or self.idle_driver.job.scenario == job.scenario:
+                    return True
+                # An archive can start beside this driver until it ended, so the next look at the lock decides.
+                self.stop_idle_driver()
         return False
+
+    def wait_while_trained_elsewhere(self, job: TrainingJob, directory: Path) -> None:
+        """Wait while a driver of another component can still train ``job``, whose directory is ``directory`` and whose
+        preparation failed: the driver of a component that died, or of a second one that resumed the same job.
+
+        That driver takes the result of a failed job as a cancel (``stopping``). The call requests no driver, so an
+        idle one stays. ``RuntimeError``: the driver ended without a release (``check_driver_record``).
+        """
+        is_waiting = False
+        # Another user's driver trains no job whose files this user can read.
+        with suppress(PermissionError):
+            while not self.stopping(directory):
+                record = read_json(self.root / UNRELEASED_DRIVER_FILE)
+                # A driver without a record still starts, or it released its workers, so its job is unknown.
+                if (record is not None and record["job"] != job.job_id) or self.can_move_save_root(job.scenario):
+                    return
+                if not is_waiting:
+                    is_waiting = True
+                    logger.warning(
+                        "job %s cannot be prepared and may still be training on another Slime driver",
+                        job.job_id,
+                    )
+                time.sleep(1)
 
     def continued_driver(self, job: TrainingJob) -> subprocess.Popen[bytes] | None:
         """The idle driver, which now trains ``job``, or None after the idle driver stopped because it cannot.
@@ -815,15 +858,19 @@ class SlimeTrainingComponent(SlimeJobs):
 
     def hand_over_idle_driver(self) -> None:
         """Stop the idle driver when a job of another component waits for ``driver_lock``, or when another component
-        archives the driver's scenario. ``driver_lock`` is then free. A job of this component that already runs can
-        still take the driver. The log has the error of a failed stop. While the driver then still runs, the next call
+        archives the driver's scenario. ``driver_lock`` is then free. A job of this component comes first once its
+        files are ready. An archive also waits for a job of the driver's scenario that still prepares them, as it would
+        move the job's start. The log has the error of a failed stop. While the driver then still runs, the next call
         tries again."""
         with self.idle_driver_lock:
             idle = self.idle_driver
             if idle is None or self.is_job_active:
                 return
+            paths = [self.root / DRIVER_REQUEST_FILE]
+            if self.reusable_job is None or self.reusable_job.scenario != idle.job.scenario:
+                paths.append(scenario_lock_file(self.root, idle.job.scenario))
             try:
-                for path in (self.root / DRIVER_REQUEST_FILE, scenario_lock_file(self.root, idle.job.scenario)):
+                for path in paths:
                     request = locked_file(path)
                     if request is None:
                         logger.info(
@@ -993,15 +1040,23 @@ class SlimeTrainingComponent(SlimeJobs):
                     threading.Thread(target=self.watch_idle_driver, name=name, daemon=True).start()
                     self.is_idle_driver_watched = True
 
-    def write_driver_files(self, job: TrainingJob, directory: Path) -> None:
-        """Prepare the save root and driver files for ``job``. Reject unsupported model layouts before launch."""
+    def save_root_and_model(self, job: TrainingJob) -> tuple[Path, str | None]:
+        """The save root that ``job`` trains in (``save_root_of``) and its model (``model_of``). ``RuntimeError``: the
+        save root trains another scenario."""
         root = self.save_root_of(job)
         owner = save_root_scenario(root)
         if owner is not None and owner != job.scenario:
             raise RuntimeError(f"the save root {root} trains scenario {owner!r}, not {job.scenario!r}")
-        model = self.model_of(job)
-        root.mkdir(parents=True, exist_ok=True)
-        write_json(root / SCENARIO_FILE, {"scenario": job.scenario, **({} if model is None else {"model": model})})
+        return root, self.model_of(job)
+
+    def prepare_driver_files(self, job: TrainingJob) -> DriverFiles:
+        """The files for the driver of ``job``, after a download of its model and each check that needs no driver.
+
+        Another component's driver can run meanwhile, also one that trains ``job``. So the call writes nothing to the
+        save root or the job's directory. It raises for a model that cannot be read, a model layout that Reef does not
+        derive, and options or a role config with which the job's workers cannot start.
+        """
+        root, model = self.save_root_and_model(job)
         # A Hugging Face model downloads into this host's cache before its driver starts.
         model_dir = None if model is None else model_directory(model)
         if model_dir is not None:
@@ -1014,9 +1069,14 @@ class SlimeTrainingComponent(SlimeJobs):
                     f"a scenario trains another model than the deployment's of the types {sorted(LAYOUT_MODEL_TYPES)}, "
                     f"or training.options writes its layout: {', '.join(sorted(LAYOUT_FLAGS))}"
                 )
-        write_json(directory / DRIVER_FILE, settings_to_json(self.save_root_settings(root, model_dir)))
         family = objective_loss_family(job.parameters["objective"])
-        if (
+        # The arguments that ``can_keep_workers`` reads later, so an error in them ends the job here.
+        parameters = SlimeJobParameters.from_parameters(job.parameters, is_submitted=True)
+        args = copy.copy(self.loss_family_args(family, parameters))
+        role_config: str | None = None
+        # A custom config or a provided algorithm can choose another file, also by the path of the deployment's. Its
+        # driver gets the deployment's arguments unchanged.
+        if not (
             self.args.megatron_config_path is None
             or "custom-config-path" in written_flags(self.settings.arguments)
             or (
@@ -1024,36 +1084,60 @@ class SlimeTrainingComponent(SlimeJobs):
                 and type(family).configure_backend_args is not SlimeAlgorithm.configure_backend_args
             )
         ):
-            # A custom config or a provided algorithm can choose another file, also by the path of the deployment's.
-            # Its driver gets the deployment's arguments unchanged, without the copy of an earlier attempt.
+            role_config = Path(self.args.megatron_config_path).read_text(encoding="utf-8")
+            for role in ("actor", "critic") if args.use_critic else ("actor",):
+                role_arguments(args, role)
+        return DriverFiles(model, self.save_root_settings(root, model_dir), role_config)
+
+    def write_driver_files(self, job: TrainingJob, directory: Path, files: DriverFiles) -> None:
+        """Write ``files`` for the driver of ``job`` to ``directory``, and the job's scenario to its save root. The
+        caller has ``driver_lock``, and no archive moves the save root (``wait_for_archive``).
+
+        ``RuntimeError``: the save root has another scenario or model than when ``prepare_driver_files`` read it."""
+        root, model = self.save_root_and_model(job)
+        if model != files.model:
+            raise RuntimeError(
+                f"the model of the save root {root} changed from {files.model!r} to {model!r} while job {job.job_id} "
+                "waited for a driver"
+            )
+        root.mkdir(parents=True, exist_ok=True)
+        write_json(root / SCENARIO_FILE, {"scenario": job.scenario, **({} if model is None else {"model": model})})
+        write_json(directory / DRIVER_FILE, settings_to_json(files.settings))
+        if files.role_config is None:
+            # An earlier attempt can have left a copy.
             (directory / ROLE_CONFIG_FILE).unlink(missing_ok=True)
         else:
-            role_config = Path(self.args.megatron_config_path).read_text(encoding="utf-8")
-            write_text(directory / ROLE_CONFIG_FILE, role_config)
+            write_text(directory / ROLE_CONFIG_FILE, files.role_config)
         (directory / DRIVER_RESULT_FILE).unlink(missing_ok=True)
         # An idle driver can end before it opens the log, whose end the error of a failed driver quotes.
         (directory / DRIVER_LOG).touch()
 
     def run(self, job: TrainingJob, directory: Path) -> Mapping[str, Any]:
         with self.idle_driver_lock:
-            self.reusable_job, self.is_job_active = job, True
+            self.reusable_job = job
+        if self.stopping(directory):
+            return {}
+        # Until the files are ready, the job asks for no driver and stops none. An idle driver can have optimizer state
+        # that no checkpoint has. A ready job of another component can take that driver meanwhile.
         try:
-            # A driver of another component can still write to the save root and to the directory of this job.
-            driver_lock = self.wait_for_driver_lock(job, directory)
-            if driver_lock is None or not self.wait_for_archive(job, directory):
-                return {}
-            # That call can wait for the end of an idle driver, and the job can stop meanwhile.
-            if self.stopping(directory):
-                return {}
-            self.write_driver_files(job, directory)
-            # The download of a model can take long, and a job that stopped meanwhile needs no driver.
-            if self.stopping(directory):
-                return {}
-            continued = self.continued_driver(job)
+            files = self.prepare_driver_files(job)
         except Exception:
-            # Setup failed before the new job could take over the previous driver's GPUs.
-            self.stop_idle_driver()
+            self.wait_while_trained_elsewhere(job, directory)
             raise
+        with self.idle_driver_lock:
+            self.is_job_active = True
+        # A driver of another component can still write to the save root and to the directory of this job. The first
+        # look at the lock is also the look at a stop during the preparation, which can take long.
+        driver_lock = self.wait_for_driver_lock(job, directory)
+        if driver_lock is None or not self.wait_for_archive(job, directory):
+            return {}
+        # That call can wait for the end of an idle driver, and the job can stop meanwhile.
+        if self.stopping(directory):
+            return {}
+        self.write_driver_files(job, directory, files)
+        if self.stopping(directory):
+            return {}
+        continued = self.continued_driver(job)
         if continued is not None:
             try:
                 return self.driver_metrics(continued, job, directory)
