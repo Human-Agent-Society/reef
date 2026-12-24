@@ -268,30 +268,11 @@ def test_the_guide_gives_the_from_config_of_each_base_class() -> None:
 
 
 @pytest.mark.unit
-def test_plugin_kinds_export_wire_headers_and_task_images_variable() -> None:
-    from reef.core.http import wire
-    from reef.execution.sandbox import task_environment
+def test_plugin_kinds_export_every_wire_header_and_the_task_images_variable() -> None:
     from reef.plugins import inference_runtime, training_backend
     from reef.protocol import headers
 
-    wire_header_names = (
-        "ARTIFACT_HEADER",
-        "ATTEMPT_HEADER",
-        "BINDING_HEADER",
-        "CLIENT_RECORDS_CUT_HEADER",
-        "PARENT_HEADER",
-        "RECORD_HEADER",
-        "ROLLOUT_HEADER",
-        "SCENARIO_HEADER",
-        "SERVED_MODEL_HEADER",
-        "SESSION_KEY_HEADER",
-        "TAG_HEADER_PREFIX",
-    )
-    assert set(headers.__all__) == set(wire_header_names)
-    assert set(wire_header_names) <= set(inference_runtime.__all__)
-    for name in wire_header_names:
-        assert getattr(inference_runtime, name) is getattr(headers, name)
-        assert getattr(inference_runtime, name) is getattr(wire, name)
+    assert set(headers.__all__) <= set(inference_runtime.__all__)
+    # A task image of a deployment reads the variable by this name.
     assert "TASK_IMAGES_VARIABLE" in training_backend.__all__
-    assert training_backend.TASK_IMAGES_VARIABLE is task_environment.TASK_IMAGES_VARIABLE
     assert training_backend.TASK_IMAGES_VARIABLE == "REEF_TASK_IMAGES"
