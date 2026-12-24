@@ -161,9 +161,10 @@ class ClassicRecipe(RecipeAlgorithm):
         )
         self.stage = samples.make_stage(context)
         self.served = ServedArtifacts()
-        #: The ``sampling_artifacts`` of each sample that was untrained at the last judgment (``judge``), by ID.
-        #: Reef does not change the content of a recipe's sample after the pipeline stores it, so the IDs stay true.
-        self.sample_artifacts: dict[str, frozenset[str | None]] = {}
+        #: The ``sampling_artifacts`` of each sample that was untrained at the last judgment (``judge``), by ID, with
+        #: the ``SampleSummary.digest`` of the content that they come from. The store can replace the content under
+        #: the same ID, so a judgment reuses them only while the digest is the same.
+        self.sample_artifacts: dict[str, tuple[str, frozenset[str | None]]] = {}
         #: The records that the stage ended and the recipe skipped (``SkipRecords``), until a commit consumes them.
         self.skipped: set[str] = set()
 
@@ -291,25 +292,37 @@ class ClassicRecipe(RecipeAlgorithm):
 
     def judge(self, control: ControlQueries) -> list[RecipeDecision]:
         """``MarkStale`` of each group of the recipe's own untrained samples that lags behind (``lags_behind``). It
-        reads the content of a sample once, and later judgments use its ``sample_artifacts``."""
+        reads the content of a sample once for each ``SampleSummary.digest``, and later judgments use its
+        ``sample_artifacts``. It reads a sample without a digest at each judgment."""
         if self.max_artifact_lag is None or not self.served.artifact_ids:
             return []
         groups: dict[str, list[str]] = {}
+        digests: dict[str, str | None] = {}
         for summary in self.untrained(control):
             if summary.origin == "recipe":
                 groups.setdefault(summary.group or summary.sample_id, []).append(summary.sample_id)
-        sample_ids = [sample_id for members in groups.values() for sample_id in members]
-        unread = [sample_id for sample_id in sample_ids if sample_id not in self.sample_artifacts]
+                digests[summary.sample_id] = summary.digest
+        cached = {
+            sample_id: artifact_ids
+            for sample_id, (digest, artifact_ids) in self.sample_artifacts.items()
+            if digests.get(sample_id) == digest
+        }
+        artifacts: dict[str, frozenset[str | None]] = {}
+        unread = [sample_id for sample_id in digests if sample_id not in cached]
         for batch in batched(unread, SUMMARY_PAGE):
             for sample_id, sample in zip(batch, control.samples(batch), strict=True):
-                self.sample_artifacts[sample_id] = sampling_artifacts((sample,))
-        # The samples that trained or went stale since the last judgment leave.
-        self.sample_artifacts = {sample_id: self.sample_artifacts[sample_id] for sample_id in sample_ids}
+                artifacts[sample_id] = sampling_artifacts((sample,))
+        artifacts.update(cached)
+        # Only the samples that are untrained now stay: those that trained or went stale since the last judgment
+        # leave, and so do those of an unknown digest.
+        self.sample_artifacts = {
+            sample_id: (digest, artifacts[sample_id]) for sample_id, digest in digests.items() if digest is not None
+        }
         stale = tuple(
             sample_id
             for members in groups.values()
             if lags_behind(
-                frozenset().union(*(self.sample_artifacts[member] for member in members)),
+                frozenset().union(*(artifacts[member] for member in members)),
                 self.served,
                 self.max_artifact_lag,
             )

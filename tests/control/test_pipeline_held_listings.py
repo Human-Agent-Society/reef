@@ -270,7 +270,7 @@ def test_untrained_reconciles_deleted_held_samples_and_samples_still_raises_for_
     # Delete s2 from listings without advancing the sequence cursor; untrained() must prune s2 before reading content.
     store.replace_listings([kept])
     summaries = pipeline.queries.untrained()
-    assert [summary.sample_id for summary in summaries] == ["s1"]
+    assert [(summary.sample_id, summary.digest) for summary in summaries] == [("s1", "d1")]
     assert list(pipeline.untrained.held) == ["s1"]
     assert store.read_calls == []
     assert store.listed_calls == [["s1", "s2"]]

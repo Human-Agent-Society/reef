@@ -56,8 +56,8 @@ def sampling_artifacts(samples: Iterable[Sample]) -> frozenset[str | None]:
     (``TrajectorySample.artifact_id``), or None for one that names none.
 
     A trajectory whose turns no model sampled (``TrajectorySample.policy_sampled``), such as a demonstration, adds
-    nothing. Neither does a ``TaskSample``: the algorithm rolls it out with the weights that it trains. The content of
-    a stored sample does not change, so neither does its result: ``ClassicRecipe.judge`` keeps it.
+    nothing. Neither does a ``TaskSample``: the algorithm rolls it out with the weights that it trains. The result
+    depends only on the content, so ``ClassicRecipe.judge`` keeps it until the digest of the content changes.
     """
     return frozenset(
         sample.artifact_id for sample in samples if isinstance(sample, TrajectorySample) and sample.policy_sampled

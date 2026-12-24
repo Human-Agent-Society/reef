@@ -137,8 +137,13 @@ def test_recipe_progress_reads_back_from_its_json_and_refuses_what_its_definitio
 
 @pytest.mark.unit
 def test_a_sample_summary_reads_back_from_its_json_and_refuses_an_unknown_origin():
-    summary = SampleSummary("upload-1", "trajectory", "g", "upload")
-    assert SampleSummary.from_json(json.loads(json.dumps(summary.to_json()))) == summary
+    for summary in (
+        SampleSummary("upload-1", "trajectory", "g", "upload"),
+        SampleSummary("upload-1", "trajectory", "g", "upload", digest="ab" * 32),
+    ):
+        assert SampleSummary.from_json(json.loads(json.dumps(summary.to_json()))) == summary
+    with pytest.raises(ValueError, match="digest is a non-empty string or None"):
+        SampleSummary("s", "task", None, "imported", digest="")
     with pytest.raises(ValueError, match="origin is recipe, upload or imported"):
         SampleSummary("s", "task", None, "elsewhere")
 

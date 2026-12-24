@@ -26,8 +26,11 @@ class SampleSummary:
 
     Values: ``sample_id`` is the non-empty ID. ``kind`` is ``trajectory`` or ``task``. ``group`` is the non-empty
     group that trains together, or None. ``origin`` is a ``SampleOrigin``. ``split`` is ``train`` or ``eval``; only
-    an imported task can be ``eval``. Purpose: ``ControlQueries.untrained_samples`` gives it, so that a recipe can
-    choose the samples of a job without reading their content.
+    an imported task can be ``eval``. ``digest`` is the non-empty digest of the stored content
+    (``ListedSample.digest``), which changes when the store replaces the content under the same ID; or None when the
+    control does not give it, and then a recipe cannot tell whether the content changed. Purpose:
+    ``ControlQueries.untrained_samples`` gives it, so that a recipe can choose the samples of a job without reading
+    their content, and can keep what it read of a content until the digest changes.
     """
 
     sample_id: str
@@ -35,6 +38,7 @@ class SampleSummary:
     group: str | None
     origin: SampleOrigin
     split: Literal["train", "eval"] = "train"
+    digest: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.sample_id, str) or not self.sample_id:
@@ -47,6 +51,8 @@ class SampleSummary:
             raise ValueError(f"origin is recipe, upload or imported, not {self.origin!r}")
         if self.split not in ("train", "eval"):
             raise ValueError(f"split is train or eval, not {self.split!r}")
+        if self.digest is not None and (not isinstance(self.digest, str) or not self.digest):
+            raise ValueError("digest is a non-empty string or None")
 
     def to_json(self) -> dict[str, Any]:
         """This summary as a JSON object, which ``from_json`` reads back."""
@@ -56,12 +62,13 @@ class SampleSummary:
             "group": self.group,
             "origin": self.origin,
             "split": self.split,
+            "digest": self.digest,
         }
 
     @classmethod
     def from_json(cls, value: Mapping[str, Any]) -> SampleSummary:
         """The summary that ``to_json`` wrote. ``KeyError`` or ``ValueError`` for a malformed value."""
-        return cls(value["sample_id"], value["kind"], value["group"], value["origin"], value["split"])
+        return cls(value["sample_id"], value["kind"], value["group"], value["origin"], value["split"], value["digest"])
 
 
 TRAINING_MODES = ("auto", "manual")

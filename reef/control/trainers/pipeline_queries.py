@@ -213,7 +213,12 @@ class PipelineQueries(ControlQueries):
         else:
             origin = "imported"
         return SampleSummary(
-            listed.sample_id, listed.kind, listed.group, origin, "train" if listed.split == "train" else "eval"
+            listed.sample_id,
+            listed.kind,
+            listed.group,
+            origin,
+            "train" if listed.split == "train" else "eval",
+            listed.digest,
         )
 
     def records(self, record_ids: tuple[str, ...]) -> tuple[AgentRecord, ...]:
