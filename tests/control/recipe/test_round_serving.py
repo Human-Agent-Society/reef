@@ -105,7 +105,7 @@ class RoundRun:
         )
         with self.dispatcher.lifecycle.registry.lock_for("s"):
             self.run: RecipeRun = scenario_recipe_runs(self.current).start(
-                source_digest(data), "weights", {}, actions=("register_set", "train")
+                source_digest(data), "weights", {}, actions=("register_set", "train"), objectives=("sft",)
             )
         self.step()
 
@@ -131,7 +131,7 @@ class RoundRun:
         return str(recipe_sets.register_set(self.dispatcher, self.credential(), body)["set"])
 
     def file_training(self, key: str) -> None:
-        body = {"key": key, "sets": [{"name": self.register(key)}]}
+        body = {"key": key, "sets": [{"name": self.register(key)}], "objective": "sft"}
         recipe_actions.train(self.dispatcher, self.credential(), body)
 
     def ended_job(self, request_id: str) -> str:
