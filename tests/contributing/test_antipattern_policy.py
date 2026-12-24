@@ -70,17 +70,15 @@ def test_ruff_version_matches_pre_commit_and_pyproject() -> None:
     assert match.group(1) == expected_version
 
 
-def test_remote_inference_main_enables_handler_cancellation() -> None:
-    target = Path(__file__).parents[2] / "reef" / "inference" / "remote" / "__main__.py"
-    tree = ast.parse(target.read_text(encoding="utf-8"), filename=str(target))
-    calls = [
-        node
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "run_app"
-    ]
-    assert len(calls) == 2
-    for call in calls:
-        values = {kw.arg: kw.value for kw in call.keywords}
-        flag = values.get("handler_cancellation")
-        assert isinstance(flag, ast.Constant)
-        assert flag.value is True
+def test_each_served_app_cancels_the_handler_of_a_client_that_disconnects() -> None:
+    root = Path(__file__).parents[2] / "reef"
+    for path, starts in (("deploy/orchestrator.py", 4), ("inference/remote/__main__.py", 2)):
+        calls = [
+            node
+            for node in ast.walk(ast.parse((root / path).read_text(encoding="utf-8")))
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "run_app"
+        ]
+        assert len(calls) == starts, path
+        for call in calls:
+            flags = [ast.unparse(option.value) for option in call.keywords if option.arg == "handler_cancellation"]
+            assert flags == ["True"], f"{path}:{call.lineno}"
