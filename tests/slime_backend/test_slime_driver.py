@@ -24,6 +24,7 @@ from reef.protocol.samples import TaskSample
 from reef.protocol.training.job_data import JobData
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.durable_files import read_json, write_json
+from reef.train.component import JobFailedWithMetricsError
 from reef.train.local_jobs import CHECKPOINTS_FILE, JOB_FILE
 from reef.train.slime_backend import arguments as argument_module
 from reef.train.slime_backend import component as slime_component
@@ -552,6 +553,46 @@ def test_a_failed_job_still_closes_the_driver(tmp_path, monkeypatch, saved_step)
     assert calls["closed"] and not (directory / DRIVER_RESULT_FILE).exists()
     # The runner recorded no steps, so the job failed before its training loop.
     assert read_json(directory / DRIVER_ERROR_FILE) == {"metrics": {"trained_steps": saved_step}}
+
+
+@pytest.mark.unit
+def test_a_runner_that_does_not_start_records_no_trained_steps(tmp_path, monkeypatch) -> None:
+    def fail_to_start(settings, job, directory, *, serving):
+        raise RuntimeError("no GPUs")
+
+    monkeypatch.setattr(driver, "start_slime_runner", fail_to_start)
+    directory = job_directory(tmp_path, batch_for(0), False)
+    with pytest.raises(RuntimeError, match="no GPUs"):
+        driver.main([str(directory)])
+    assert read_json(directory / DRIVER_ERROR_FILE) == {"metrics": {"trained_steps": 0}}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("failure", [RuntimeError("the workers died"), JobFailedWithMetricsError("no groups", {})])
+def test_an_ordinary_failure_keeps_the_refusal_of_a_surviving_driver(tmp_path, monkeypatch, failure) -> None:
+    refusal = {
+        "error": "too many rollouts failed: 3 of 4 (75%), over the limit of 50%",
+        "error_type": TOO_MANY_ROLLOUTS_FAILED,
+        "metrics": {"failed_rollouts": 3, "trained_steps": 1},
+    }
+
+    class FailingRunner(Runner):
+        def run(self, job, directory):
+            write_json(directory / DRIVER_ERROR_FILE, refusal)
+            raise failure
+
+        def close(self) -> None:
+            raise RuntimeError("the GPUs stayed held")
+
+    monkeypatch.setattr(
+        driver, "start_slime_runner", lambda settings, job, directory, *, serving: FailingRunner(settings, {})
+    )
+    directory = job_directory(tmp_path, batch_for(0), False)
+    with pytest.raises(RuntimeError, match="the GPUs stayed held"):
+        driver.main([str(directory)])
+    # The cleanup failure joins the refusal and does not replace it.
+    cleanup = "; then closing the Slime runner failed: the GPUs stayed held"
+    assert read_json(directory / DRIVER_ERROR_FILE) == {**refusal, "error": refusal["error"] + cleanup}
 
 
 @pytest.mark.unit

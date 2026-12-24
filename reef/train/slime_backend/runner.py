@@ -617,7 +617,7 @@ class SlimeJobRunner(SlimeJobs):
         ``JobFailedWithMetricsError`` (``check_rollout_can_train``). ``metrics["trained_steps"]`` reports the
         completed rollout count of the job, including when the loop raises ``JobFailedWithMetricsError``; on any
         other ``Exception``, the loop writes ``{"metrics": {"trained_steps": trained_steps}}`` to
-        ``DRIVER_ERROR_FILE`` before re-raising.
+        ``DRIVER_ERROR_FILE`` before re-raising, unless that file records a refusal.
 
         If sync or generation raises, attempt engine release before re-raising that failure. Log any release
         failure in this case. After successful generation, a release failure stops the rollout before training.
@@ -709,7 +709,9 @@ class SlimeJobRunner(SlimeJobs):
         except JobFailedWithMetricsError as exc:
             raise JobFailedWithMetricsError(str(exc), {**exc.metrics, "trained_steps": trained_steps}) from exc
         except Exception:
-            write_json(directory / DRIVER_ERROR_FILE, {"metrics": {"trained_steps": trained_steps}})
+            # A refusal that another driver recorded stays the job's result.
+            if recorded_refusal(directory) is None:
+                write_json(directory / DRIVER_ERROR_FILE, {"metrics": {"trained_steps": trained_steps}})
             raise
         metrics["trained_steps"] = trained_steps
         return metrics

@@ -42,6 +42,7 @@ from reef.train.slime_backend.jobs import (
     DRIVER_LOG,
     DRIVER_RESULT_FILE,
     TOO_MANY_ROLLOUTS_FAILED,
+    recorded_refusal,
 )
 from reef.train.slime_backend.rollout_group import SERVING_FILE
 from reef.train.slime_backend.runner import dispose_component_serving, start_slime_runner
@@ -85,28 +86,24 @@ def main(argv: Sequence[str] | None = None) -> None:
 
     # SIGTERM unwinds through ``close``, which releases the workers, the engines and the GPUs.
     signal.signal(signal.SIGTERM, stop)
-    runner = start_slime_runner(settings, job, directory, serving=serving)
+    try:
+        runner = start_slime_runner(settings, job, directory, serving=serving)
+    except Exception as exc:
+        write_json(directory / DRIVER_ERROR_FILE, failure_record(directory, exc))
+        raise
     error_payload: dict[str, object] | None = None
     try:
         while True:
             error_payload = None
             try:
                 run_metrics = runner.run(job, directory)
-            except JobFailedWithMetricsError as exc:
-                error_payload = {"error": str(exc), "metrics": dict(exc.metrics)}
-                if isinstance(exc, TooManyRolloutsFailedError):
-                    error_payload["error_type"] = TOO_MANY_ROLLOUTS_FAILED
+            except Exception as exc:
+                failure = failure_record(directory, exc)
+                if "error" in failure:
+                    error_payload = failure
                 # The error file tells the component why the job failed, so the job's log is complete before it.
                 sys.stdout.flush()
-                write_json(directory / DRIVER_ERROR_FILE, error_payload)
-                raise
-            except Exception:
-                # The runner records the steps of a failed training loop. Without that record the job failed before
-                # its loop, so it trained only what an earlier driver saved.
-                if not (directory / DRIVER_ERROR_FILE).exists():
-                    saved = saved_checkpoints(directory)
-                    trained_steps = saved[-1].step if saved else 0
-                    write_json(directory / DRIVER_ERROR_FILE, {"metrics": {"trained_steps": trained_steps}})
+                write_json(directory / DRIVER_ERROR_FILE, failure)
                 raise
             metrics = {**run_metrics, "driver_uptime_s": time.monotonic() - started_at}
             # The result tells the component that the job ended, so the job's log is complete before it.
@@ -128,6 +125,29 @@ def main(argv: Sequence[str] | None = None) -> None:
                 error_payload["error"] = f"{error_payload['error']}; then closing the Slime runner failed: {cleanup}"
                 write_json(directory / DRIVER_ERROR_FILE, error_payload)
             raise
+
+
+def failure_record(directory: Path, failure: Exception) -> dict[str, object]:
+    """The record of ``DRIVER_ERROR_FILE`` for the job in ``directory``, which failed with ``failure``.
+
+    The first of these that exists:
+
+    - ``error``, ``error_type`` and ``metrics`` of a refusal: ``failure`` itself, or the one that the file records. A
+      refusal that another driver of the job recorded stays the job's result.
+    - ``error`` and ``metrics`` of a ``JobFailedWithMetricsError``.
+    - The record in the file: the runner writes the steps of a failed training loop there.
+    - ``metrics`` with the ``trained_steps`` of the job's last saved checkpoint, or 0: the job failed before its loop.
+    """
+    refusal = failure if isinstance(failure, TooManyRolloutsFailedError) else recorded_refusal(directory)
+    if refusal is not None:
+        return {"error": str(refusal), "error_type": TOO_MANY_ROLLOUTS_FAILED, "metrics": dict(refusal.metrics)}
+    if isinstance(failure, JobFailedWithMetricsError):
+        return {"error": str(failure), "metrics": dict(failure.metrics)}
+    recorded = read_json(directory / DRIVER_ERROR_FILE)
+    if recorded is not None:
+        return recorded
+    saved = saved_checkpoints(directory)
+    return {"metrics": {"trained_steps": saved[-1].step if saved else 0}}
 
 
 def read_job(directory: Path) -> TrainingJob:

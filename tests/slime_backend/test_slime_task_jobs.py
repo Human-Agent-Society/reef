@@ -434,6 +434,24 @@ def test_a_refusal_of_a_surviving_driver_stops_its_replacement(
 
 
 @pytest.mark.unit
+def test_a_failed_generation_keeps_the_refusal_of_a_surviving_driver(tmp_path, task_stack, monkeypatch) -> None:
+    stack, _, group = task_stack
+    job = task_job(stack, tmp_path, count=2)
+    directory = stack.component.job_directory(job.job_id)
+    directory.mkdir(parents=True)
+    refusal = {"error": "3 of 4", "error_type": TOO_MANY_ROLLOUTS_FAILED, "metrics": {"failed_rollouts": 3}}
+
+    def refuse_and_fail(rollout_id: int) -> str:
+        write_json(directory / DRIVER_ERROR_FILE, refusal)
+        raise RuntimeError("the engines died")
+
+    monkeypatch.setattr(group, "generate", refuse_and_fail)
+    with pytest.raises(RuntimeError, match="the engines died"):
+        stack.component.run(job, directory)
+    assert read_json(directory / DRIVER_ERROR_FILE) == refusal
+
+
+@pytest.mark.unit
 def test_a_slime_job_reports_zero_trained_steps_when_stopped_before_training(
     tmp_path, task_stack, monkeypatch
 ) -> None:
