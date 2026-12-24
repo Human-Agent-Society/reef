@@ -51,6 +51,11 @@ SAO_BATCH="$(python3 run_config.py "$SAO_CONFIG_JSON" work/new-config.json)"
 # same config and the same recipe: the drivers count the steps by the rules of this checkout's recipe. work/recipe is
 # the directory that the run was started with.
 if python3 -m reef recipe status sao-smoke 2> /dev/null | grep '"state": "running"' > /dev/null; then
+    if [ ! -f work/config.json ]; then
+        echo "sao-smoke runs a recipe, but the start that began it stopped before it wrote $PWD/work/config.json, so its" \
+            "config is not known. To start anew, move ./work away and set another SAO_CKPT_DIR" >&2
+        exit 1
+    fi
     if ! cmp -s work/new-config.json work/config.json; then
         echo "sao-smoke runs the recipe with another config, $PWD/work/config.json. To start anew, move ./work away" \
             "and set another SAO_CKPT_DIR" >&2

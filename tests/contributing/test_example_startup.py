@@ -216,6 +216,12 @@ raise SystemExit(0 if mode in ('ready', 'workload-error') and Path('work/service
                 assert again.returncode == code, again.stderr
                 refused = "another version of the recipe" in again.stderr and "move ./work away" in again.stderr
                 assert refused == (code != expected)
+            # An earlier start began the run, and stopped before it wrote the config.
+            (tmp_path / "work/config.json").unlink()
+            again = subprocess.run(
+                ["bash", str(script)], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=30
+            )
+            assert again.returncode == 1 and "its config is not known" in again.stderr, again.stderr
             assert (tmp_path / "work/recipe-run").read_text() == "the first start"
         if mode not in ("ready", "workload-error", "signal"):
             assert "Reef failed to start" in stderr

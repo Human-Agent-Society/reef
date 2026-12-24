@@ -11,6 +11,7 @@ import logging
 import subprocess
 import sys
 import time
+from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -279,6 +280,20 @@ def test_waiting_ends_when_the_service_is_gone_or_nothing_new_serves(skills, mon
         skills.wait_for_artifact("v1", -1)
 
 
+@pytest.fixture
+def harness(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """The package ``harness`` of the example under the name ``_skill_stream_harness``, loaded anew for each test."""
+    install_harbor_protocol(monkeypatch)
+    package = EXAMPLE / "harness"
+    spec = importlib.util.spec_from_file_location(
+        "_skill_stream_harness", package / "__init__.py", submodule_search_locations=[str(package)]
+    )
+    monkeypatch.setitem(sys.modules, "_skill_stream_harness", importlib.util.module_from_spec(spec))
+    yield
+    for name in [name for name in sys.modules if name.startswith("_skill_stream_harness.")]:
+        del sys.modules[name]
+
+
 @pytest.mark.unit
 @pytest.mark.parametrize(
     ("state", "training", "message", "stages"),
@@ -289,15 +304,9 @@ def test_waiting_ends_when_the_service_is_gone_or_nothing_new_serves(skills, mon
     ],
 )
 def test_the_harness_ends_a_stage_whose_step_cannot_train(
-    monkeypatch: pytest.MonkeyPatch, state: str, training: dict | None, message: str, stages: int
+    harness, monkeypatch: pytest.MonkeyPatch, state: str, training: dict | None, message: str, stages: int
 ) -> None:
     """The client token does not open the routes of recipe runs, so the harness on the host reads them."""
-    install_harbor_protocol(monkeypatch)
-    package = EXAMPLE / "harness"
-    spec = importlib.util.spec_from_file_location(
-        "_skill_stream_harness", package / "__init__.py", submodule_search_locations=[str(package)]
-    )
-    monkeypatch.setitem(sys.modules, "_skill_stream_harness", importlib.util.module_from_spec(spec))
     for name, value in {
         "REEF_SCENARIO": "s",
         "REEF_TOKEN": "service-token",
@@ -359,7 +368,7 @@ def test_the_task_s_containers_get_the_client_token_and_not_the_service_token(
 
 
 @pytest.mark.unit
-def test_the_last_try_before_the_stage_is_at_the_deadline(stream, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_the_last_try_before_the_stage_is_at_the_deadline(harness, monkeypatch: pytest.MonkeyPatch) -> None:
     recipe_run = importlib.import_module("_skill_stream_harness.recipe_run")
     clock = [0.0]
     tries = []
