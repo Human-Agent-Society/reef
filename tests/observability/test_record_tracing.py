@@ -518,7 +518,7 @@ def test_a_batch_is_exported_in_requests_below_the_size_limit(text: str | tuple[
     from opentelemetry.sdk.trace import ReadableSpan
     from opentelemetry.sdk.trace.export import SpanExporter, SpanExportResult
 
-    from reef.observability.open_telemetry import SPAN_OVERHEAD_BYTES, SizeLimitedSpanExporter
+    from reef.observability.open_telemetry import SizeLimitedSpanExporter, span_bytes
 
     class SecondRequestFails(SpanExporter):
         """Records the span names of each request; the second request fails, or raises when ``raises``."""
@@ -533,14 +533,41 @@ def test_a_batch_is_exported_in_requests_below_the_size_limit(text: str | tuple[
             return SpanExportResult.FAILURE if len(self.requests) == 2 else SpanExportResult.SUCCESS
 
     exporter = SecondRequestFails()
-    limited = SizeLimitedSpanExporter(exporter, max_request_bytes=2 * (SPAN_OVERHEAD_BYTES + 1000))
     small = [ReadableSpan(name=f"small-{index}", attributes={"text": text}) for index in range(5)]
+    # A request holds two small spans.
+    limited = SizeLimitedSpanExporter(exporter, max_request_bytes=2 * span_bytes(small[0]))
     large = ReadableSpan(name="large", attributes={"text": text * 10})
 
     result = limited.export([*small[:3], large, *small[3:]])
 
     assert exporter.requests == [["small-0", "small-1"], ["small-2"], ["large"], ["small-3", "small-4"]]
     assert result is SpanExportResult.FAILURE
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "name, attributes",
+    [
+        ("commit", {f"reef.metrics.{'k' * 1024}-{index}": 0.5 for index in range(64)}),
+        ("chat " + "m" * 4096, {"gen_ai.request.model": "m" * 4096}),
+        ("tags", {"reef.tags": ("",) * 12288}),
+        ("texts", {"text": "é" * 2048, "flag": True, "count": 2**62}),
+    ],
+    ids=["long attribute keys", "a long name", "a list of empty texts", "texts and numbers"],
+)
+def test_the_size_estimate_of_a_span_is_not_below_its_encoded_size(name: str, attributes: dict[str, object]) -> None:
+    # A batch of spans that each fit would otherwise go in one request that a backend refuses.
+    pytest.importorskip("opentelemetry.sdk")
+    from opentelemetry.exporter.otlp.proto.common.trace_encoder import encode_spans
+    from opentelemetry.sdk.trace import ReadableSpan
+
+    from opentelemetry.trace import SpanContext
+
+    from reef.observability.open_telemetry import span_bytes
+
+    context = SpanContext(trace_id=2**128 - 1, span_id=2**64 - 1, is_remote=False)
+    span = ReadableSpan(name=name, context=context, attributes=attributes, start_time=2**63, end_time=2**63)
+    assert span_bytes(span) >= encode_spans([span]).ByteSize()
 
 
 @pytest.mark.unit
@@ -570,7 +597,7 @@ def test_a_batch_waits_for_a_backend_that_is_down_only_once(monkeypatch, caplog)
 
     assert exporter.requests == [["span-0"]]
     assert result is SpanExportResult.FAILURE
-    assert "dropped 3 OpenTelemetry spans" in caplog.text
+    assert "4 OpenTelemetry spans of a batch were not delivered" in caplog.text
 
 
 @pytest.mark.unit
@@ -604,7 +631,7 @@ def test_no_request_of_a_batch_starts_after_the_exporter_is_shut_down(caplog) ->
 
     assert exporter.requests == [["span-0"]] and exporter.shutdown_count == 1
     assert result is SpanExportResult.FAILURE
-    assert "dropped 2 OpenTelemetry spans: the exporter was shut down" in caplog.text
+    assert "2 OpenTelemetry spans of a batch were not delivered: the exporter was shut down" in caplog.text
     with pytest.raises(ValueError, match="max_request_bytes"):
         SizeLimitedSpanExporter(exporter, max_request_bytes=0)
 

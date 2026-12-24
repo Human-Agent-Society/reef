@@ -55,7 +55,8 @@ MAX_EXPORT_REQUEST_BYTES = 8 * 1024 * 1024
 #: The bytes that ``span_bytes`` counts for the names, ids, times and short values of a span, and for each link.
 SPAN_OVERHEAD_BYTES = 1024
 LINK_OVERHEAD_BYTES = 256
-#: The bytes that ``span_bytes`` counts for each text in an attribute, besides the text: its tags and lengths.
+#: The bytes that ``span_bytes`` counts for the name, each attribute key and each attribute value, besides the bytes
+#: of a text: the tags and lengths, or the bytes of a number.
 TEXT_OVERHEAD_BYTES = 16
 #: The seconds of failed requests after which the rest of a batch is dropped. A request to a backend that is down
 #: fails after 6 to 10 seconds, so a batch waits for one such request and not for each of its requests.
@@ -120,15 +121,17 @@ class PlannedIdGenerator(IdGenerator):
 
 
 def span_bytes(span: ReadableSpan) -> int:
-    """About the bytes of ``span`` in an export request: its text attributes, lists of texts included, and a fixed
-    size for the rest."""
-    text_bytes = 0
-    for value in (span.attributes or {}).values():
-        texts = value if isinstance(value, Sequence) and not isinstance(value, str) else (value,)
-        for text in texts:
-            if isinstance(text, str):
-                text_bytes += TEXT_OVERHEAD_BYTES
-                text_bytes += len(text) if text.isascii() else len(text.encode("utf-8", "surrogatepass"))
+    """About the bytes of ``span`` in an export request, not fewer than its encoded bytes: its name, the key of each
+    attribute and each value of it, lists included, and a fixed size for the rest. A text counts its UTF-8 bytes and
+    ``TEXT_OVERHEAD_BYTES``; a number or a boolean counts ``TEXT_OVERHEAD_BYTES``."""
+    texts: list[object] = [span.name]
+    for key, value in (span.attributes or {}).items():
+        texts.append(key)
+        texts.extend(value if isinstance(value, Sequence) and not isinstance(value, str) else (value,))
+    text_bytes = TEXT_OVERHEAD_BYTES * len(texts)
+    for text in texts:
+        if isinstance(text, str):
+            text_bytes += len(text) if text.isascii() else len(text.encode("utf-8", "surrogatepass"))
     return SPAN_OVERHEAD_BYTES + LINK_OVERHEAD_BYTES * len(span.links) + text_bytes
 
 
@@ -162,15 +165,18 @@ class SizeLimitedSpanExporter(SpanExporter):
         """
         result = SpanExportResult.SUCCESS
         failed_seconds = 0.0
-        sent_count = 0
+        delivered_count = 0
         for request in self.requests(spans):
             if self.stopped.is_set():
-                logger.warning("dropped %d OpenTelemetry spans: the exporter was shut down", len(spans) - sent_count)
+                logger.warning(
+                    "%d OpenTelemetry spans of a batch were not delivered: the exporter was shut down",
+                    len(spans) - delivered_count,
+                )
                 return SpanExportResult.FAILURE
             if failed_seconds >= MAX_FAILED_EXPORT_SECONDS:
                 logger.warning(
-                    "dropped %d OpenTelemetry spans: the backend did not accept the spans before them for %.0f s",
-                    len(spans) - sent_count,
+                    "%d OpenTelemetry spans of a batch were not delivered: the backend refused requests for %.0f s",
+                    len(spans) - delivered_count,
                     failed_seconds,
                 )
                 return SpanExportResult.FAILURE
@@ -182,10 +188,11 @@ class SizeLimitedSpanExporter(SpanExporter):
                 # is an ``OSError``. The batch processor logs any other error, and the rest of the batch is lost.
                 logger.exception("could not export %d OpenTelemetry spans", len(request))
                 request_result = SpanExportResult.FAILURE
-            if request_result is not SpanExportResult.SUCCESS:
+            if request_result is SpanExportResult.SUCCESS:
+                delivered_count += len(request)
+            else:
                 result = SpanExportResult.FAILURE
                 failed_seconds += time.monotonic() - started_at
-            sent_count += len(request)
         return result
 
     def requests(self, spans: Sequence[ReadableSpan]) -> Iterator[list[ReadableSpan]]:
