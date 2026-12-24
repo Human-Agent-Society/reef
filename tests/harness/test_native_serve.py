@@ -1002,6 +1002,30 @@ def test_a_mount_queued_while_an_idle_drain_holds_the_turn_lock_lands(tmp_path: 
         assert server.artifact_id == "r2"
 
 
+def test_a_mount_queued_during_a_refused_turn_lands(tmp_path: Path, reef: FakeReef) -> None:
+    reef.publish("r1", {**RULES, **tool_files("shout")})
+    reef.publish("r2", {**RULES, **tool_files("shout")})
+    dest = pulled_tree(tmp_path, reef, "r1")
+    with running(dest, follow="pinned") as server:
+        old_session = server.sessions_dir / "abc123" / "session.jsonl"
+        old_session.parent.mkdir(parents=True)
+        old_session.touch()
+        queued: list[serve._Pending] = []
+        real_conversation = server._conversation
+
+        def queue_then_refuse(session_id: str | None) -> Any:
+            # A preparation puts its mount back while the turn holds the lock; then the turn refuses the session.
+            assert server._turn_lock.locked()
+            queued.append(server._enqueue(serve._Pending("r2", "release")))
+            return real_conversation(session_id)
+
+        server._conversation = queue_then_refuse  # type: ignore[method-assign]
+        with pytest.raises(ServeError, match="predates this process"):
+            server.turn("one", "abc123", dest)
+        assert queued[0].wait(1.0) == {"mounted": True, "artifact_id": "r2", "error": None}
+        assert server.artifact_id == "r2"
+
+
 def test_stop_settles_queued_mount_and_rejects_post_stop_enqueue(tmp_path: Path, reef: FakeReef) -> None:
     reef.publish("r1", {**RULES, **tool_files("shout")})
     reef.publish("r2", {**RULES, **tool_files("shout")})

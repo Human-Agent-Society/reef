@@ -758,48 +758,54 @@ class Server(ServeState, ArtifactUpdateListener):
         """
         if session_id is not None and not _SESSION_NAME.fullmatch(session_id):
             raise ServeError(f"session id {session_id!r} must match {_SESSION_NAME.pattern}")
-        with self._turn_lock:
-            conversation = self._conversation(session_id)
-            session = ServeSession(conversation.dir / "session.jsonl", sink)
-            self._current = conversation
-            self._log.bind(session)
-            self._deadline = time.monotonic() + self.turn_timeout_s
-            run: Run | None = None
-            try:
-                run = self._begin_turn(conversation, prompt, workdir, session)
-                # Read at each turn start: a mount between turns lands on the next one, and a mount inside the turn
-                # (landed by before_step) changes the host under a loop that keeps this module object until the end.
-                module = self.host.loop
-                exit_code = run_graph(run, self.host.graph("main")) if module is None else run_loop_module(run, module)
-                result = {
-                    "exit": exit_code,
-                    "session": conversation.id,
-                    "turn": run.turn,
-                    "text": _last_text(run.messages),
-                }
-            except Exception as exc:
-                # The host changes under a graph pinned at turn start (a mount that dropped an agent the graph
-                # names), so the turn ends in the log with the failure instead of the connection dying on it.
-                failure = {"code": "TURN_ERROR", "message": f"{type(exc).__name__}: {exc}"[:600]}
-                turn_number = run.turn if run is not None else 1
-                session.write("turn/end", {"turn": turn_number, "reason": {"kind": "error", "error": failure}})
-                result = {"exit": 1, "session": conversation.id, "turn": turn_number, "text": ""}
-            finally:
-                self._unmount_trial()
-                if conversation.loop is not None:
-                    conversation.loop.open.clear()
-                self._log.bind(None)
-                self._current = None
-                session.close()
-                self._drain_pending()
-            # The receipts of the model calls this turn made on the served tree, so its caller reports feedback
-            # against them; a trial's calls answered another tree and carry the trial tag.
-            result["receipts"] = [
-                capture["receipt"]
-                for capture in self._proxy.drain()
-                if capture.get("receipt") and "trial" not in capture["tags"]
-            ]
-        self._drain_if_idle()
+        try:
+            with self._turn_lock:
+                conversation = self._conversation(session_id)
+                session = ServeSession(conversation.dir / "session.jsonl", sink)
+                self._current = conversation
+                self._log.bind(session)
+                self._deadline = time.monotonic() + self.turn_timeout_s
+                run: Run | None = None
+                try:
+                    run = self._begin_turn(conversation, prompt, workdir, session)
+                    # Read at each turn start: a mount between turns lands on the next one, and a mount inside the turn
+                    # (landed by before_step) changes the host under a loop that keeps this module object until the end.
+                    module = self.host.loop
+                    exit_code = (
+                        run_graph(run, self.host.graph("main")) if module is None else run_loop_module(run, module)
+                    )
+                    result = {
+                        "exit": exit_code,
+                        "session": conversation.id,
+                        "turn": run.turn,
+                        "text": _last_text(run.messages),
+                    }
+                except Exception as exc:
+                    # The host changes under a graph pinned at turn start (a mount that dropped an agent the graph
+                    # names), so the turn ends in the log with the failure instead of the connection dying on it.
+                    failure = {"code": "TURN_ERROR", "message": f"{type(exc).__name__}: {exc}"[:600]}
+                    turn_number = run.turn if run is not None else 1
+                    session.write("turn/end", {"turn": turn_number, "reason": {"kind": "error", "error": failure}})
+                    result = {"exit": 1, "session": conversation.id, "turn": turn_number, "text": ""}
+                finally:
+                    self._unmount_trial()
+                    if conversation.loop is not None:
+                        conversation.loop.open.clear()
+                    self._log.bind(None)
+                    self._current = None
+                    session.close()
+                    self._drain_pending()
+                # The receipts of the model calls this turn made on the served tree, so its caller reports feedback
+                # against them; a trial's calls answered another tree and carry the trial tag.
+                result["receipts"] = [
+                    capture["receipt"]
+                    for capture in self._proxy.drain()
+                    if capture.get("receipt") and "trial" not in capture["tags"]
+                ]
+        finally:
+            # Also after a refused turn: a mount that a preparation put back while this turn held the lock waits for
+            # this drain.
+            self._drain_if_idle()
         return result
 
     def _begin_turn(self, conversation: _Conversation, prompt: str, workdir: Path, session: ServeSession) -> Run:
