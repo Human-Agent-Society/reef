@@ -38,6 +38,7 @@ from reef.storage.sql.scenario.database import SQLScenarioDatabase
 from reef.storage.sql.scenario.evaluations import (
     SQLEvaluationStore,
     evaluation_digest_table,
+    evaluation_labels_table,
     evaluation_model_table,
     evaluation_pending_activation_table,
     evaluation_progress_table,
@@ -93,6 +94,7 @@ class PostgresRecordDatabase:
         self.evaluation_digest_table = evaluation_digest_table(metadata)
         self.evaluation_progress_table = evaluation_progress_table(metadata)
         self.evaluation_model_table = evaluation_model_table(metadata)
+        self.evaluation_labels_table = evaluation_labels_table(metadata)
         self.evaluation_recipe_call_table = evaluation_recipe_call_table(metadata)
         self.evaluation_stop_reason_table = evaluation_stop_reason_table(metadata)
         self.evaluation_pending_activation_table = evaluation_pending_activation_table(metadata)
@@ -297,6 +299,7 @@ class PostgresScenarioDatabase(SQLScenarioDatabase):
             self._database.evaluation_stop_reason_table,
             self._database.evaluation_pending_activation_table,
             self._database.evaluation_model_table,
+            self._database.evaluation_labels_table,
         )
 
     def commit_history(self) -> SQLCommitHistory:

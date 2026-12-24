@@ -127,6 +127,20 @@ def evaluation_model_table(metadata: MetaData) -> Table:
     )
 
 
+def evaluation_labels_table(metadata: MetaData) -> Table:
+    """The labels that the caller of an evaluation's start gave (``StoredEvaluation.labels``), kept outside its list
+    row: ``labels_json`` is a JSON object of strings. An evaluation without labels has no row. A new table needs no new
+    schema version: each open creates it, and an older Reef reads the evaluation without its labels."""
+    return Table(
+        "artifact_evaluation_labels",
+        metadata,
+        Column(
+            "sequence", BigInteger, ForeignKey("artifact_evaluation.sequence", ondelete="CASCADE"), primary_key=True
+        ),
+        Column("labels_json", Text, nullable=False),
+    )
+
+
 def evaluation_stop_reason_table(metadata: MetaData) -> Table:
     """Why Reef stopped a failed evaluation (``EVALUATION_STOP_REASONS``), kept outside its list row. An evaluation
     with no such reason has no row. ``finished_at`` and ``error`` identify the end that the reason belongs to: a row
@@ -196,10 +210,11 @@ class SQLEvaluationStore(KeyedEvaluationStore):
     """The artifact evaluations of one scenario in its record database.
 
     Values: ``table`` is the ``artifact_evaluation`` table in the scenario's scope, and ``starts`` the start IDs in
-    the same scope. ``digests``, ``progress``, ``recipe_calls``, ``stop_reasons`` and ``models`` are the tables that
-    ``evaluation_digest_table``, ``evaluation_progress_table``, ``evaluation_recipe_call_table``,
-    ``evaluation_stop_reason_table`` and ``evaluation_model_table`` define on the same metadata. Each has at most one
-    row for an evaluation, keyed by the evaluation's ``sequence``. A row of ``stop_reasons`` belongs to one end of the evaluation: the store
+    the same scope. ``digests``, ``progress``, ``recipe_calls``, ``stop_reasons``, ``models`` and ``labels`` are the
+    tables that ``evaluation_digest_table``, ``evaluation_progress_table``, ``evaluation_recipe_call_table``,
+    ``evaluation_stop_reason_table``, ``evaluation_model_table`` and ``evaluation_labels_table`` define on the same
+    metadata. Each has at most one row for an evaluation, keyed by the evaluation's ``sequence``. A row of
+    ``stop_reasons`` belongs to one end of the evaluation: the store
     writes it with the ``finished_at`` and the ``error`` of a failure, deletes it at each change of state, and reads
     it only while the evaluation has that ``finished_at`` and that ``error``. So an evaluation that is not failed,
     or that failed at another time or with another error, has no stop reason.
@@ -219,6 +234,7 @@ class SQLEvaluationStore(KeyedEvaluationStore):
         stop_reasons: Table,
         pending_activations: Table,
         models: Table,
+        labels: Table,
     ) -> None:
         self.database = database
         self.table = table
@@ -229,6 +245,7 @@ class SQLEvaluationStore(KeyedEvaluationStore):
         self.stop_reasons = stop_reasons
         self.pending_activations_table = pending_activations
         self.models = models
+        self.labels = labels
 
     def selection(self, *, include_task_digests: bool = True) -> Select[Any]:
         """Select evaluations with their recipe calls, their stop reasons, the artifacts that served and, when
@@ -241,7 +258,9 @@ class SQLEvaluationStore(KeyedEvaluationStore):
                 calls.c.call_id.label("recipe_call_id"),
                 reasons.c.stop_reason,
                 self.models.c.served_artifact_id,
+                self.labels.c.labels_json,
             )
+            .outerjoin(self.labels, self.labels.c.sequence == table.c.sequence)
             .outerjoin(self.models, self.models.c.sequence == table.c.sequence)
             .outerjoin(calls, calls.c.sequence == table.c.sequence)
             .outerjoin(
@@ -269,6 +288,7 @@ class SQLEvaluationStore(KeyedEvaluationStore):
         state: Literal["queued", "running"] = "running",
         recipe_call: EvaluationRecipeCall | None = None,
         served_artifact_id: str | None = None,
+        labels: Mapping[str, str] | None = None,
         start: EvaluationStart | None = None,
     ) -> StoredEvaluation:
         if state not in ("queued", "running"):
@@ -281,6 +301,7 @@ class SQLEvaluationStore(KeyedEvaluationStore):
             created_at,
             recipe_call=recipe_call,
             served_artifact_id=served_artifact_id,
+            labels={} if labels is None else labels,
         )
         table = self.table.table
         with self.database._transaction(write=True) as connection:
@@ -328,6 +349,12 @@ class SQLEvaluationStore(KeyedEvaluationStore):
             if served_artifact_id is not None:
                 connection.execute(
                     self.models.insert().values(sequence=sequence, served_artifact_id=served_artifact_id)
+                )
+            if stored.labels:
+                connection.execute(
+                    self.labels.insert().values(
+                        sequence=sequence, labels_json=json.dumps(dict(stored.labels), ensure_ascii=False)
+                    )
                 )
         return stored
 
@@ -709,12 +736,14 @@ def stored_evaluation(row: RowMapping | Mapping[str, Any]) -> StoredEvaluation:
         ),
         stop_reason=None if row.get("stop_reason") is None else str(row["stop_reason"]),
         served_artifact_id=None if row.get("served_artifact_id") is None else str(row["served_artifact_id"]),
+        labels={} if row.get("labels_json") is None else json.loads(str(row["labels_json"])),
     )
 
 
 __all__ = [
     "SQLEvaluationStore",
     "evaluation_digest_table",
+    "evaluation_labels_table",
     "evaluation_model_table",
     "evaluation_pending_activation_table",
     "evaluation_progress_table",

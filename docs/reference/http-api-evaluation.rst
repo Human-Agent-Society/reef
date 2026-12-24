@@ -130,10 +130,18 @@ Starts an evaluation and returns at once. `Read an evaluation`_ gives its state 
 
    ``start_id`` : string
        An idempotency key of at most 256 characters. The same body returns the same evaluation, also after a restart.
-       IDs that start with ``recipe:`` are reserved for recipes.
+       IDs that start with ``recipe:`` are reserved for recipes. The ``labels`` are part of the body.
+
+   ``labels`` : object : {}
+       Your own names and values, such as ``{"title": "Nightly math", "team": "evals"}``. At most 16. A name has 1 to 64
+       lowercase letters, digits, ``_``, ``.`` or ``-``, with a letter or a digit first. A value is one line of 1 to 256
+       characters, not all spaces and without a control character such as a tab. Reef returns the labels and does not
+       read them. It does not check that they are true, so do not use a label to decide who may do something. They
+       cannot change after the start.
 
 ``supersede_older`` is a field of automatic evaluations only (``artifact_evaluation`` of `POST .../update
-<http-api-scenarios.rst#post-reef-scenarios-scenario-update>`__). Here, Reef refuses it with 400.
+<http-api-scenarios.rst#post-reef-scenarios-scenario-update>`__). Here, Reef refuses it with 400. An automatic
+evaluation takes no ``labels``.
 
 An evaluation without an artifact takes no ``component``, ``serving_config`` or ``stop_when_decided``. With ``oracle``
 or ``nop``, it takes no ``log_probs`` either.
@@ -172,6 +180,9 @@ or ``nop``, it takes no ``log_probs`` either.
        ``{trainer, call_id}`` when a script of a recipe round started it; null for a client and for an automatic
        evaluation. ``trainer`` is ``round/<component>``, and ``call_id`` the ID of the call. A client cannot set it.
 
+   ``labels`` : object
+       The labels of the request, ``{}`` without any.
+
 **Errors:**
 
 .. container:: errors
@@ -205,7 +216,7 @@ or ``nop``, it takes no ``log_probs`` either.
                    "task_names": ["sum-391"], "rollouts_per_task": 2, "sandbox": "docker", "max_concurrent_rollouts": null,
                    "max_failed_fraction": null, "collection": null, "log_probs": false},
        "created_at": 1767000000.0, "finished_at": null, "policy_evaluation": null, "mean_score": null,
-       "benchmark_scores": [], "error": null, "recipe_call": null}
+       "benchmark_scores": [], "error": null, "recipe_call": null, "labels": {}}
 
 Harnesses
 ~~~~~~~~~
@@ -682,7 +693,7 @@ In progress that an older Reef kept, ``failed_by_cause`` is null, and ``trial_en
                    "task_names": ["sum-391"], "rollouts_per_task": 2, "sandbox": "docker", "max_concurrent_rollouts": null,
                    "max_failed_fraction": null, "collection": null, "log_probs": false},
        "created_at": 1767000000.0, "finished_at": null, "policy_evaluation": null, "mean_score": null,
-       "benchmark_scores": [], "error": null, "recipe_call": null,
+       "benchmark_scores": [], "error": null, "recipe_call": null, "labels": {},
        "progress": {"total": 2, "ended": 1, "scored": 1, "failed": 0, "failed_by_cause": {}, "scored_share": 0.5,
                     "cancelled": 0, "running": 1, "trial_end_known": 1, "timed_out": 0, "truncated": 0, "mean_score": 1.0,
                     "eta_seconds": 340.0, "benchmarks": []}}
