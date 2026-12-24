@@ -431,6 +431,7 @@ def test_a_restarted_job_continues_after_its_last_saved_rollout(tmp_path, stacks
                     "path": str(first),
                     "artifact_path": str(tmp_path / "hf" / "0"),
                     "metrics": {},
+                    "changed_kinds": [],
                 }
             ]
         },
@@ -816,6 +817,7 @@ def test_a_restarted_component_resumes_its_unfinished_job_without_training_a_sav
                         "path": str(saved_start),
                         "artifact_path": str(tmp_path / "hf" / "0"),
                         "metrics": {},
+                        "changed_kinds": [],
                     }
                 ]
             },

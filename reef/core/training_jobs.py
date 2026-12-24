@@ -25,10 +25,11 @@ class SavedCheckpoint:
     - In the value that a component makes, ``artifact_path`` is the local directory that Reef publishes as a
       snapshot: the weights that serving loads, without the training state that only the component reads (for
       example ``path`` itself, or its Hugging Face export). The component does not change the directory after it
-      reports the checkpoint.
+      reports the checkpoint. ``changed_parts`` is empty.
     - In the value that the training service writes into the jobs queue, ``content`` is the name under which
       the training service stored the files of that directory in the artifact store of the job's scenario
-      (``StoredContents.store``).
+      (``StoredContents.store``), and ``changed_parts`` is ``TrainingComponent.changed_parts`` of the
+      checkpoint, a frozenset of non-empty strings.
 
     A component makes the first value; ``TrainingJobWorker`` makes the second of it, and ``JobLoop`` reads the
     second: control commits the checkpoint by ``content`` and reads no path of the training service.
@@ -38,6 +39,7 @@ class SavedCheckpoint:
     path: str
     artifact_path: str | None
     metrics: Mapping[str, Any] = field(default_factory=dict)
+    changed_parts: frozenset[str] = frozenset()
     content: str | None = None
 
     def __post_init__(self) -> None:
@@ -50,6 +52,10 @@ class SavedCheckpoint:
             raise ValueError("SavedCheckpoint names exactly one of artifact_path and content, a non-empty string")
         if not isinstance(self.metrics, Mapping):
             raise TypeError("SavedCheckpoint.metrics must be a mapping")
+        if not isinstance(self.changed_parts, frozenset) or not all(
+            isinstance(part, str) and part for part in self.changed_parts
+        ):
+            raise TypeError("SavedCheckpoint.changed_parts must be a frozenset of non-empty strings")
         json.dumps(dict(self.metrics), allow_nan=False)
 
 

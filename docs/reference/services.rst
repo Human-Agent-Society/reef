@@ -516,6 +516,8 @@ Run one training job on the named training component, and record each checkpoint
        the non-empty name of the stored content that holds the checkpoint's files in the artifact store of the job's scenario.
    ``metrics`` : object
        the training metrics that the component reported for the checkpoint.
+   ``changed_parts`` : list of string
+       the parts of the artifact that the checkpoint changed (``TrainingComponent.changed_parts``), sorted, each non-empty.
 
 Metadata keys:
 

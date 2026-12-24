@@ -38,6 +38,7 @@ from tests.support.slow_model import SLOW_PARTS, slow_model
 
 from reef.artifact.sources import DirectorySource
 from reef.control.api.app import create_app
+from reef.control.operations import recipe_artifacts
 from reef.control.recipe.rounds.loop import RoundLoop
 from reef.control.recipe.rounds.models import MAX_STATE_VALUE_BYTES, RecipeRun, RoundRecord
 from reef.control.recipe.rounds.store import scenario_recipe_rounds, scenario_recipe_runs
@@ -680,6 +681,44 @@ def test_the_base_rules_come_again_after_a_version_that_was_not_put_in_service(
     ace.passed(reflection(), curation("From a."))
     assert ace.rules().startswith(BASE_RULES) and "From a." in ace.rules()
     assert ace.tree().items() >= WITHOUT_RULES.items()
+
+
+def refuse_imports(patch: pytest.MonkeyPatch) -> None:
+    """Reef refuses the files of each imported harness while ``patch`` holds."""
+
+    def refused(*_: object) -> None:
+        raise ValueError("the agent cannot use these files")
+
+    patch.setattr(recipe_artifacts, "import_artifact", refused)
+
+
+@pytest.mark.integration
+def test_a_version_that_does_not_serve_leaves_no_lesson_behind(
+    rounds: Callable[..., AceRounds], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ace = rounds()
+    root = ace.serving()
+    ace.accept(*session("a", "First."))
+    with monkeypatch.context() as patch:
+        refuse_imports(patch)
+        refused = ace.passed(reflection(), curation("From a."))
+    assert refused.candidates == () and "the agent cannot use these files" in ace.notes()["refusal"]
+    assert ace.serving() == root and ace.tree() == {}
+    # A person activates another harness while the round runs, so the version of the round does not serve.
+    ace.accept(*session("b", "Second."))
+    ace.round(reflection(), curation("From b."), meanwhile=lambda: activate_files(ace, WITHOUT_RULES))
+    held = next(row["artifact_id"] for row in ace.current.artifact_catalog.artifacts() if not row["active"])
+    assert "From b." in ace.tree(held)["rules.md"] and ace.tree() == WITHOUT_RULES
+    # The next batch starts from the served harness, with a new number.
+    ace.accept(*session("c", "Third."))
+    ace.passed(reflection(), curation("From c."))
+    assert "From c." in ace.rules() and "From a." not in ace.rules() and "From b." not in ace.rules()
+    # A person activates the version that did not serve: the batch after it goes on from its playbook.
+    ace.dispatcher.serving.activate("s", held, None)
+    ace.accept(*session("d", "Fourth."))
+    ace.passed(reflection(), curation("From d."))
+    assert ace.current.artifact_catalog.artifacts()[0]["parent_artifact_id"] == held
+    assert "From b." in ace.rules() and "From d." in ace.rules() and "From c." not in ace.rules()
 
 
 @pytest.mark.integration

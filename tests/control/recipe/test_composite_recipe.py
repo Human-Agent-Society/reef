@@ -16,15 +16,17 @@ from tests.control.test_deployment_components import (
     composite_live,
     config_facts,
     file_jobs_live,
-    serve,
     tree_facts,
 )
 from tests.support.component_trainers import checked_commit
+from tests.support.coordination import memory_coordination
+from tests.support.fixed_recipe import FixedRecipe
 from tests.support.harness_jobs import TEST_METHOD
 from tests.support.harness_recipes import evolution_config
 from tests.support.polling import wait_until
 from tests.support.recipe_files import recipe_config_from_file_layout
-from tests.support.runtime_stubs import StubTrainingComponent, job_sized_stages
+from tests.support.recipe_stages import job_sized_stages
+from tests.support.runtime_stubs import StubTrainingComponent
 from tests.support.samples_service import make_samples
 from tests.support.serving import wait_for_serving
 from tests.support.slime_builtin_recipe import SLIME_BUILTIN_RECIPE, SlimeBuiltinRecipe
@@ -34,6 +36,9 @@ from tests.support.threshold_pipeline import ThresholdJobData, ThresholdSamples
 from reef.artifact.artifact import Artifact, ArtifactValidator
 from reef.artifact.backend import DefaultStart
 from reef.artifact.composite import compose_snapshot
+from reef.artifact.memory import InMemoryRepositoryBackend
+from reef.control.assembly import assemble_dispatcher
+from reef.control.dispatcher import Dispatcher
 from reef.control.operations.harness import harness_manifest
 from reef.control.recipe.base import Recipe, WeightTrainingRecipe
 from reef.control.recipe.composite import CompositeRecipe
@@ -60,6 +65,26 @@ from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.component import ScenarioRoot
 from reef.train.harness_backend.settings import EvolutionSettings
 from reef.train.types.results import TrainingCommit
+
+
+def serve(
+    recipe: Recipe,
+    tmp_path: Path,
+    *,
+    live: LiveObjects,
+    hold_local_cycles: bool = False,
+) -> Dispatcher:
+    """A dispatcher over ``recipe`` and the objects of ``live``, with a data store of its own."""
+    storage = SQLiteScenarioStorage(tmp_path / "records")
+    return assemble_dispatcher(
+        InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
+        live=replace(live, data_store=storage.data),
+        local_artifact_dir=tmp_path / "staged",
+        scenario_storage=storage,
+        coordination=memory_coordination(),
+        hold_local_cycles=hold_local_cycles,
+        recipes=FixedRecipe(recipe),
+    ).start()
 
 
 @dataclass(frozen=True)

@@ -338,16 +338,16 @@ def batch() -> JobData:
 def test_a_win_names_the_parts_that_it_changes(tmp_path: Path) -> None:
     """A kept tree names the part of a loop or a skill that the step adds, changes or removes."""
 
-    def parts_of(result: TrainingCommit) -> frozenset[str]:
+    def changed_parts(result: TrainingCommit) -> frozenset[str]:
         assert result.metrics["selected"] is True
         return frozenset(result.metrics["patch_parts"].values())
 
     held = loop_backend(tmp_path, "held", lambda workspace, services: TreePatch(LOOP_FILE))
-    with_loop = parts_of(backend_step(held, batch(), HarnessState().to_json()))
+    with_loop = changed_parts(backend_step(held, batch(), HarnessState().to_json()))
     assert with_loop == {"native_loop"}
     skill = TreePatch({"skills/marker/SKILL.md": "# marker"})
     free = loop_backend(tmp_path, "free", lambda workspace, services: skill)
-    with_skill = parts_of(backend_step(free, batch(), HarnessState().to_json()))
+    with_skill = changed_parts(backend_step(free, batch(), HarnessState().to_json()))
     assert with_skill == {"skill"}
     # The step that takes the loop out changes it too.
     without = loop_backend(
@@ -358,7 +358,7 @@ def test_a_win_names_the_parts_that_it_changes(tmp_path: Path) -> None:
         seed={**NATIVE_SEED_FILES, **LOOP_FILE},
     )
     removed = backend_step(without, batch(), HarnessState().to_json())
-    assert parts_of(removed) == {"native_loop"} and removed.metrics["patch"] == {"native/loops/main.py": None}
+    assert changed_parts(removed) == {"native_loop"} and removed.metrics["patch"] == {"native/loops/main.py": None}
 
 
 # -- the context API and the serve form (the interpreter half) --------------------------------------------

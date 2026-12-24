@@ -71,13 +71,12 @@ from tests.smoke.inference_features import (
 from tests.smoke.inference_lifecycle import SeededWeights
 from tests.smoke.inference_recovery import ObservedEngines, ServingLog, ended_checks, first_check, serving_log
 from tests.support.coordination import memory_coordination
-from tests.support.fixed_recipe import FixedRecipe
 from tests.support.inference_app import build_inference_app
 
 from reef.artifact.artifact import Artifact
 from reef.artifact.memory import InMemoryRepositoryBackend
-from reef.control.recipe.base import WEIGHTS_COMPONENT, Recipe
 from reef.control.scenario.live_objects import LiveObjects
+from reef.core.components import WEIGHTS_COMPONENT
 from reef.core.http.remote import ENGINE_GROUPS_PATH, engine_group_url
 from reef.core.http.wire import ARTIFACT_HEADER, RECORD_HEADER, ROLLOUT_HEADER, SCENARIO_HEADER, SESSION_KEY_HEADER
 from reef.core.serving import ServedArtifact
@@ -2609,14 +2608,12 @@ class LifecycleChecks(RequestChecks):
 
 
 @asynccontextmanager
-async def public_app(
-    run: Run, phase: Path, recipe: Recipe, live: LiveObjects, component: str
-) -> AsyncIterator[LifecycleChecks]:
-    """Serve Reef's public app for ``recipe`` and its ``live`` objects during the block; yield the checks against it.
+async def public_app(run: Run, phase: Path, live: LiveObjects, component: str) -> AsyncIterator[LifecycleChecks]:
+    """Serve Reef's public app for the ``live`` objects of a deployment during the block; yield the checks against it.
 
     A real dispatcher with its serving worker backs the app. Its coordination store is in memory; its records, its
     repository and its staged artifacts are under ``phase``, an existing directory. ``component`` is the component
-    of ``recipe`` whose artifacts the checks serve. The end of the block closes the dispatcher, which shuts down
+    whose artifacts the checks serve. The end of the block closes the dispatcher, which shuts down
     the runtime of ``live`` and closes the record store.
     """
     # The dispatcher and the public app load only for the lifecycle profile.
@@ -2630,7 +2627,6 @@ async def public_app(
         scenario_storage=SQLiteScenarioStorage(phase / "records"),
         coordination=coordination,
         local_artifact_dir=phase / "staged",
-        recipes=FixedRecipe(recipe),
     ).start()
     try:
         app = create_app(dispatcher, tokens=run.credentials.service)
@@ -2641,9 +2637,8 @@ async def public_app(
 
 
 async def qualify_lifecycle(run: Run) -> None:
-    # The recipe of the weight scenario and the harness component load only for this profile.
+    # The harness component loads only for this profile.
     from tests.support.harness_jobs import deployed_live
-    from tests.support.policy_recipe import TestPolicyRecipe
 
     from reef.harness.sync import HARNESS_COMPONENT
 
@@ -2659,7 +2654,7 @@ async def qualify_lifecycle(run: Run) -> None:
     trainer = SeededWeights(native.directory)
     # The app runs every service, so its process holds the training component beside the facts of its backend.
     weight_live = LiveObjects(runtime=runtime, training=trainer)
-    async with public_app(run, weight_phase, TestPolicyRecipe(), weight_live, WEIGHTS_COMPONENT) as weight_checks:
+    async with public_app(run, weight_phase, weight_live, WEIGHTS_COMPONENT) as weight_checks:
         weight_ids = await weight_checks.native_weights(runtime, slots, native, provider)
     assert not trainer.submitted, f"the weight scenario submitted {len(trainer.submitted)} training jobs"
     run.report.passed("the weight scenario submitted no training job")
@@ -2687,7 +2682,7 @@ async def qualify_lifecycle(run: Run) -> None:
         live=LiveObjects(runtime=InferenceProxyRuntime(base_url=provider_url, model_path=PROVIDER_MODEL)),
         harness={"state_dir": str(harness_phase / "harness"), "binary": "/bin/false"},
     )
-    async with public_app(run, harness_phase, Recipe(), harness_live, HARNESS_COMPONENT) as harness_checks:
+    async with public_app(run, harness_phase, harness_live, HARNESS_COMPONENT) as harness_checks:
         harness_ids = await harness_checks.harness_artifacts(provider_url, provider, successor_tree)
     harness_records = harness_checks.stored_records(harness_phase)
 

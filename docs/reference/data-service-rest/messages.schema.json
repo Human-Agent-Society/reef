@@ -1657,16 +1657,25 @@
         },
         "metrics": {
           "$ref": "#/$defs/JsonObject"
+        },
+        "changed_parts": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true
         }
       },
       "required": [
         "step",
         "path",
         "content",
-        "metrics"
+        "metrics",
+        "changed_parts"
       ],
       "additionalProperties": false,
-      "description": "Files have been stored before this checkpoint is appended. content is the shared artifact-store content name; path is training-component local. No artifact_path substitute is accepted.",
+      "description": "Files have been stored before this checkpoint is appended. content is the shared artifact-store content name; path is training-component local. changed_parts is sorted. No artifact_path substitute is accepted.",
       "x-source": "reef/core/work/jobs.py"
     },
     "JobResult": {
@@ -4585,7 +4594,10 @@
             "content": "checkpoint-content-1",
             "metrics": {
               "loss": 0.25
-            }
+            },
+            "changed_parts": [
+              "weights"
+            ]
           }
         },
         {

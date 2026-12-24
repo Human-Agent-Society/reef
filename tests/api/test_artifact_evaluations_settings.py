@@ -38,24 +38,15 @@ from reef.control.evaluation_progress import (
 )
 from reef.control.evaluations.activations import ACTIVATION_ATTEMPTS
 from reef.control.evaluations.automatic import NewArtifact, NewArtifacts
-from reef.control.operations.recipe_calls import RecipeCallRunner
-from reef.control.operations.scored_rollouts import ScoredRolloutProcessor
-from reef.control.recipe.base import Recipe
-from reef.control.recipe.interface.decisions import StartEvaluation
-from reef.control.recipe.interface.events import CallFinished
-from reef.control.trainers.recipe_calls import RecipeCall, RecipeCalls
 from reef.control.workers import work_retention
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.errors import CommitPendingError, InternalError
-from reef.core.evaluation.calls import EvaluationCall, EvaluationCallSummary
 from reef.core.evaluation.policy import PolicyModel
 from reef.core.evaluation.requests import ArtifactEvaluationRequest
 from reef.core.work.evaluation import EVALUATION_ROLLOUT_KIND, EVALUATIONS_QUEUE, TASK_TEMPLATE_KIND, rollout_of
-from reef.evaluation.activation import AlwaysActivate, EvaluatedActivation, NeverActivate, activation_reference
+from reef.evaluation.activation import AlwaysActivate, EvaluatedActivation, NeverActivate
 from reef.harness.adapters import get_adapter
-from reef.protocol.base import ReefError
 from reef.protocol.evaluation.scores import RolloutScore
-from reef.storage.data.queries import ItemFilter
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.evaluations import StoredEvaluation
 from reef.train.harness_backend.facts import HarnessFacts
@@ -373,15 +364,14 @@ def test_a_failed_waiting_activation_does_not_stop_the_results_reader(
 
 
 @pytest.mark.integration
-def test_a_scenario_activation_overrides_the_deployment_rule_and_applies_again_after_a_restart(
+def test_a_scenario_activation_overrides_the_default_rule_and_applies_again_after_a_restart(
     tmp_path: Path,
 ) -> None:
-    recipe = Recipe(activation=activation_reference({"module": "never"}))
     live = served_weights_live(ArtifactRuntime())
     (tmp_path / "initial").mkdir()
     # The in-memory repository keeps its registrations in its factory: a restart reuses it.
     factory = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
-    dispatcher = dispatcher_for(tmp_path, recipe, factory, live=live)
+    dispatcher = dispatcher_for(tmp_path, factory=factory, live=live)
 
     async def run() -> None:
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
@@ -392,7 +382,7 @@ def test_a_scenario_activation_overrides_the_deployment_rule_and_applies_again_a
                 "training_mode": "manual",
                 "artifact_evaluation": None,
                 "activation": None,
-                "effective_activation": {"module": "never", "config": {}},
+                "effective_activation": {"module": "always", "config": {}},
                 "serving_config": {},
                 "effective_serving_config": {"weights": {}},
                 "served": {"weights": {active: 100}},
@@ -401,13 +391,13 @@ def test_a_scenario_activation_overrides_the_deployment_rule_and_applies_again_a
                 "model": None,
                 "job_parameters": {"trajectory": {}, "task": {}},
             }
-            rule = {"module": "always", "config": {}}
+            rule = {"module": "never", "config": {}}
             response = await client.post("/reef/scenarios/s/update", headers=AUTH, json={"activation": rule})
             assert response.status == 200, await response.text()
             assert await response.json() == {"scenario": "s", "activation": rule}
             settings = await settings_of(client)
             assert settings["activation"] == rule and settings["effective_activation"] == rule
-            assert isinstance(dispatcher.lifecycle.registry.get_loaded("s").activation_rule, AlwaysActivate)
+            assert isinstance(dispatcher.lifecycle.registry.get_loaded("s").activation_rule, NeverActivate)
             # A client that still sends the setting of an earlier Reef gets a refusal, and the rule stays.
             body = {"activation": {"module": "always", "config": {"review_kinds": ["skill"]}}}
             response = await client.post("/reef/scenarios/s/update", headers=AUTH, json=body)
@@ -418,23 +408,37 @@ def test_a_scenario_activation_overrides_the_deployment_rule_and_applies_again_a
     asyncio.run(run())
     dispatcher.close()
 
-    restarted = dispatcher_for(tmp_path, recipe, factory, live=live)
+    restarted = dispatcher_for(tmp_path, factory=factory, live=live)
 
     async def after_restart() -> None:
         async with TestClient(TestServer(create_app(restarted, tokens=TOKEN))) as client:
-            assert (await settings_of(client))["effective_activation"]["module"] == "always"
-            assert isinstance(restarted.lifecycle.registry.get_loaded("s").activation_rule, AlwaysActivate)
-            # null follows the deployment's rule again.
+            assert (await settings_of(client))["effective_activation"]["module"] == "never"
+            assert isinstance(restarted.lifecycle.registry.get_loaded("s").activation_rule, NeverActivate)
+            # null follows the default rule again.
             response = await client.post("/reef/scenarios/s/update", headers=AUTH, json={"activation": None})
             assert (await response.json())["activation"] is None
             settings = await settings_of(client)
-            assert settings["activation"] is None and settings["effective_activation"]["module"] == "never"
-            assert isinstance(restarted.lifecycle.registry.get_loaded("s").activation_rule, NeverActivate)
+            assert settings["activation"] is None and settings["effective_activation"]["module"] == "always"
+            assert isinstance(restarted.lifecycle.registry.get_loaded("s").activation_rule, AlwaysActivate)
             missing = await client.get("/reef/scenarios/other/settings", headers=AUTH)
             assert missing.status == 404
 
     asyncio.run(after_restart())
     restarted.close()
+
+
+@pytest.mark.unit
+def test_a_stored_evaluated_rule_without_artifact_evaluation_loads_with_a_warning(
+    dispatcher_stack, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
+    evaluated = {"module": "evaluated", "config": {"min_mean_score": 0.5}}
+    dispatcher.lifecycle.create_scenario("s")
+    settings = dispatcher.storage.read_settings("s")
+    dispatcher.storage.write_settings("s", replace(settings, activation=evaluated))
+    with caplog.at_level("WARNING", logger="reef.control.scenario.registry"):
+        dispatcher.lifecycle.registry.reload("s")
+    assert "activates no new artifact" in caplog.text
 
 
 @pytest.mark.integration
@@ -479,140 +483,6 @@ def test_the_evaluated_activation_needs_artifact_evaluation_in_either_order_and_
                 status, _ = await update(client, {"activation": refused})
                 assert status == 400, refused
             assert (await settings_of(client))["activation"] == evaluated
-
-    asyncio.run(run())
-
-
-@pytest.mark.unit
-def test_a_scenario_under_a_deployment_evaluated_rule_without_artifact_evaluation_loads_with_a_warning(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    evaluated = activation_reference({"module": "evaluated", "config": {"min_mean_score": 0.5}})
-    dispatcher = dispatcher_for(
-        tmp_path,
-        Recipe(activation=evaluated),
-        live=served_weights_live(ArtifactRuntime()),
-    )
-    with caplog.at_level("WARNING", logger="reef.control.scenario.registry"):
-        dispatcher.lifecycle.registry.get_or_create("s", allow_implicit_creation=True)
-    assert "activates no new artifact" in caplog.text
-    with pytest.raises(ValueError, match="set artifact_evaluation"):
-        dispatcher.settings.set_evaluation_and_activation("s", {"artifact_evaluation": None, "activation": None})
-    dispatcher.close()
-
-
-@pytest.mark.integration
-def test_an_evaluation_that_a_recipe_asks_for_starts_once_and_gives_its_end_back(
-    dispatcher_stack, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr("reef.control.operations.recipe_calls.POLL_SECONDS", 0.05)
-    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
-    calls = RecipeCalls()
-
-    async def ended(trainer: str = "") -> CallFinished:
-        for _ in range(600):
-            taken = calls.take("s", trainer)
-            if taken:
-                (finished_call,) = taken
-                return finished_call
-            await asyncio.sleep(0.05)
-        raise AssertionError("the call did not end")
-
-    async def run() -> None:
-        server, evaluations = evaluating_server(dispatcher, ModelCallingLab({"add": 1.0, "sort": 0.0}))
-        runner = RecipeCallRunner(dispatcher, calls, evaluations)
-        async with TestClient(server) as client:
-            runner.open()
-            artifact_id = await created(client, tmp_path, "add", "sort")
-            request = {"artifact_id": artifact_id, "harness": {"name": "terminus-2"}}
-            call = RecipeCall("s", "", StartEvaluation("round-1", request))
-            calls.submit(call)
-            first = await ended()
-            assert first.call_id == "round-1" and first.error is None and first.result is not None
-            assert first.result["mean_score"] == 0.5
-            assert [task["task"] for task in first.result["evaluation"]["scores"]] == ["add", "sort"]
-            stored = await finished(client, first.result["evaluation_id"])
-            assert stored["state"] == "finished" and stored["mean_score"] == 0.5
-
-            # The same call again, as after a restart of control, reads the first evaluation and starts no other.
-            calls.submit(call)
-            assert await ended() == first
-            listed = await (await client.get("/reef/scenarios/s/evaluations", headers=AUTH)).json()
-            assert [row["evaluation_id"] for row in listed["evaluations"]] == [first.result["evaluation_id"]]
-            # Each read says which call of which trainer's recipe started it.
-            summaries = await (await client.get("/reef/scenarios/s/evaluations?summary=true", headers=AUTH)).json()
-            assert [row["recipe_call"] for row in summaries["evaluations"]] == [{"trainer": "", "call_id": "round-1"}]
-            assert stored["recipe_call"] == {"trainer": "", "call_id": "round-1"}
-
-            # Control gives a request that it refuses back as the call's error, to the trainer that asked.
-            calls.submit(RecipeCall("s", "weights", StartEvaluation("round-2", {"harness": {"name": "terminus-2"}})))
-            refused = await ended("weights")
-            assert refused.call_id == "round-2" and refused.error is not None and "artifact_id" in refused.error
-            assert runner.open_evaluations == {}
-            await asyncio.to_thread(runner.close)
-
-    asyncio.run(run())
-
-
-@pytest.mark.integration
-def test_reefs_processor_writes_the_rollouts_with_the_score_into_a_trajectory_set(
-    dispatcher_stack, tmp_path: Path
-) -> None:
-    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
-
-    async def run() -> None:
-        server, evaluations = evaluating_server(dispatcher, ModelCallingLab({"add": 1.0, "sort": 0.0}))
-        reads = evaluations.reads
-        processor = ScoredRolloutProcessor(dispatcher.data.store, reads)
-        async with TestClient(server) as client:
-            artifact_id = await created(client, tmp_path, "add", "sort")
-            body = {"artifact_id": artifact_id, "harness": {"name": "terminus-2"}}
-            accepted = await (await client.post("/reef/scenarios/s/evaluations", headers=AUTH, json=body)).json()
-            evaluation_id = accepted["evaluation_id"]
-            request = {"evaluation_id": evaluation_id, "name": "rounds round 1", "min_score": 0.5}
-            with pytest.raises(ValueError, match="is running"):
-                await asyncio.to_thread(processor.start, "s", "s", "run-1", request)
-            assert (await finished(client, evaluation_id))["state"] == "finished"
-
-            # A subagent's conversation is a second trajectory of the same scored rollout.
-            summary = EvaluationCallSummary(0, 0, 1, 1, "/v1/chat/completions", 200, 5.0, 0.1, 3, 1, "stop", 0)
-            question = {"messages": [{"role": "user", "content": "check the sum"}]}
-            reply = {"choices": [{"message": {"role": "assistant", "content": "correct"}}]}
-            call = EvaluationCall(summary, question, reply)
-            dispatcher.lifecycle.candidates.add_evaluation_call("s", evaluation_id, artifact_id, call)
-            await asyncio.to_thread(processor.start, "s", "s", "run-1", request)
-            result = processor.end("s", "s", "run-1")
-            with pytest.raises(ReefError, match="ran in this process"):
-                processor.end("s", "other", "run-1")
-            restarted = ScoredRolloutProcessor(dispatcher.data.store, reads)
-            await asyncio.to_thread(restarted.start, "s", "s", "run-1", request)
-            assert restarted.end("s", "s", "run-1") == result
-            assert result == {"set": result["set"], "read": 2, "kept": 1, "trajectory_count": 2}
-            store = dispatcher.data.store
-            (written,) = store.stored_sets.read("s", "trajectory_set", source_key="recipe-run:s:run-1")
-            assert (written.name, written.attributes["title"]) == (result["set"], "rounds round 1")
-            items = store.query("s", ItemFilter(kind="trajectory", trajectory_set=result["set"]))
-            assert [item.content["extra"]["reef"]["evaluation"]["task"] for item in items] == ["add", "add"]
-            assert len(items) == result["trajectory_count"], "a second start of the run writes no duplicate items"
-
-            # Without min_score, every scored rollout stays; another run writes another set.
-            await asyncio.to_thread(
-                processor.start, "s", "s", "run-2", {"evaluation_id": evaluation_id, "name": "all"}
-            )
-            everything = processor.end("s", "s", "run-2")
-            assert (everything["read"], everything["kept"]) == (2, 2) and everything["set"] != result["set"]
-            assert everything["trajectory_count"] == 3
-
-            for refused, message in (
-                ({"evaluation_id": "none", "name": "x"}, "has no evaluation 'none'"),
-                ({"evaluation_id": evaluation_id}, "name is the non-empty title"),
-                ({"evaluation_id": evaluation_id, "name": "x", "min_score": "high"}, "min_score is a number"),
-                ({"evaluation_id": evaluation_id, "name": "x", "steps": []}, "is {evaluation_id, name, min_score"),
-            ):
-                with pytest.raises(ValueError, match=message):
-                    processor.start("s", "s", "run-3", refused)
-            with pytest.raises(ReefError, match="ran in this process"):
-                processor.end("s", "s", "run-3")
 
     asyncio.run(run())
 
@@ -709,34 +579,6 @@ def test_evaluation_candidate_config_survives_withdrawal_without_changing_live_s
             for invalid in [None, [], {"unknown": 3}]:
                 bad = {**body, "start_id": "refused", "serving_config": invalid}
                 assert (await client.post(path, headers=AUTH, json=bad)).status == 400
-
-    asyncio.run(run())
-
-
-@pytest.mark.integration
-def test_recipe_cancels_only_its_existing_evaluation(dispatcher_stack, tmp_path: Path) -> None:
-    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
-    calls = RecipeCalls()
-    evaluations = assemble_evaluations(dispatcher)
-    runner = RecipeCallRunner(dispatcher, calls, evaluations)
-
-    async def run() -> None:
-        server = TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=evaluations))
-        async with TestClient(server) as client:
-            artifact = await created(client, tmp_path, "add", "sort")
-            request = {"artifact_id": artifact, "harness": {"name": "terminus-2"}}
-            runner.make(RecipeCall("s", "", StartEvaluation("trial", request)))
-            [(scenario, evaluation_id)] = runner.open_evaluations
-            runner.make(RecipeCall("s", "other", StartEvaluation("trial", request, cancel=True)))
-            assert calls.take("s", "other")[0].error == "no evaluation matches this recipe call"
-            assert [(scenario, evaluation_id)] == list(runner.open_evaluations)
-            for _ in range(2):
-                runner.make(RecipeCall("s", "", StartEvaluation("trial", request, cancel=True)))
-                runner.end_evaluations()
-                [end] = calls.take("s", "")
-                assert end.cancelled_id == evaluation_id and end.error == CANCELLED_ERROR
-            listed = await (await client.get("/reef/scenarios/s/evaluations", headers=AUTH)).json()
-            assert [row["evaluation_id"] for row in listed["evaluations"]] == [evaluation_id]
 
     asyncio.run(run())
 

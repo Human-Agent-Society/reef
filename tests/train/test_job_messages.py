@@ -69,7 +69,7 @@ JOB = training_job(
 )
 PLAIN = training_job()
 SUMMARY = {"id": "r1", "text": "prefer tests", "parameters": {"lr": 1e-5}}
-CHECKPOINT = SavedCheckpoint(2, "/jobs/j1/step-2", None, {"loss": 0.5}, "j1:2:1:checkpoint")
+CHECKPOINT = SavedCheckpoint(2, "/jobs/j1/step-2", None, {"loss": 0.5}, frozenset({"b", "a"}), "j1:2:1:checkpoint")
 
 #: Each message, and the JSON that the code wrote for it before it was a message.
 OLD_AND_NEW: list[tuple[dict, Message]] = [
@@ -77,7 +77,8 @@ OLD_AND_NEW: list[tuple[dict, Message]] = [
     (old_job_payload(PLAIN), JobPayload.of(PLAIN)),
     (SUMMARY, JobRequestSummary("r1", "prefer tests", {"lr": 1e-5})),
     (
-        {"step": 2, "path": "/jobs/j1/step-2", "content": "j1:2:1:checkpoint", "metrics": {"loss": 0.5}},
+        {"step": 2, "path": "/jobs/j1/step-2", "content": "j1:2:1:checkpoint", "metrics": {"loss": 0.5}}
+        | {"changed_parts": ["a", "b"]},
         StoredCheckpoint(CHECKPOINT),
     ),
     ({"state": "finished", "metrics": {"loss": 0.1}}, JobResult({"loss": 0.1})),
@@ -122,10 +123,6 @@ def test_items_stored_before_read_with_the_defaults_of_their_readers() -> None:
     assert payload.model is None
     assert JobResult.from_json({"state": "finished"}) == JobResult({})
     assert CheckResult.from_json({}) == CheckResult(None)
-    # A checkpoint that an earlier Reef stored also names the parts that it changed, which nothing reads.
-    assert StoredCheckpoint.from_json(StoredCheckpoint(CHECKPOINT).to_json() | {"changed_parts": ["rules"]}) == (
-        StoredCheckpoint(CHECKPOINT)
-    )
 
 
 @pytest.mark.unit
@@ -135,7 +132,7 @@ def test_items_stored_before_read_with_the_defaults_of_their_readers() -> None:
         (JobPayload, old_job_payload(JOB) | {"backend": ""}, "backend must be a non-empty string"),
         (JobPayload, old_job_payload(JOB) | {"data": {"uri": "u"}}, "must be a non-empty string"),
         (JobPayload, old_job_payload(JOB) | {"request": {"text": "t"}}, "id must be a non-empty string"),
-        (StoredCheckpoint, {"step": 1, "path": "/p", "metrics": {}}, "a checkpoint's content"),
+        (StoredCheckpoint, {"step": 1, "path": "/p", "metrics": {}, "changed_parts": []}, "a checkpoint's content"),
         (JobResult, {"state": "failed", "metrics": {}}, 'state must be "finished"'),
         (CheckPayload, {"check": "weights"}, "a training check is of a job, of an artifact or an archive"),
         (CheckPayload, {"check": "artifact", "names": "known"}, "names must be a JSON object"),
@@ -153,7 +150,7 @@ def test_the_contracts_build_and_read_the_items_of_each_queue() -> None:
     assert JOBS_CONTRACT.work_kind(job_kind("steps")) is JOB_KIND_CONTRACT
     assert CHECKS_CONTRACT.work_kind(check_kind("steps")) is CHECK_KIND_CONTRACT
     work = JOB_KIND_CONTRACT.new_work(JOBS_QUEUE, "j1", "s", job_kind("steps"), JobPayload.of(JOB))
-    old = {"step": 1, "path": "/old/step-1", "artifact_path": "/old/step-1", "metrics": {}}
+    old = {"step": 1, "path": "/old/step-1", "artifact_path": "/old/step-1", "metrics": {}, "changed_parts": []}
     item = WorkItem(
         JOBS_QUEUE, "j1", "s", work.kind, work.payload, progress=(old, StoredCheckpoint(CHECKPOINT).to_json())
     )

@@ -550,6 +550,7 @@ def test_job_submission_progress_and_completion_have_domain_request_bodies():
         "path": "/worker/checkpoint-1",
         "content": "checkpoint-1",
         "metrics": {"loss": 0.5},
+        "changed_parts": ["weights"],
     }
     progressed = replace(assigned, state="running", progress=(progress,))
     result = {"state": "finished", "metrics": {"loss": 0.5}}

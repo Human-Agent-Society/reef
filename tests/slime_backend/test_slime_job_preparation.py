@@ -6,15 +6,20 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from tests.support.chat_templates import CharTemplate
+from tests.support.conversations import conversation
 from tests.support.grouped_pg import GROUPED_PG_OBJECTIVE, PgAlgorithm
 from tests.support.objectives import SLIME_ALGORITHMS
 from tests.support.trajectories import policy_trajectory
 
+from reef.core.trajectory.atif import make_trajectory
+from reef.core.trajectory.rendering import rendered_job_data
 from reef.protocol.samples import TaskSample
 from reef.protocol.training.job_data import JobData, trajectories
 from reef.train.objectives import TrainingSignal
+from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
 from reef.train.slime_backend.objectives.sft import SftAlgorithm
-from reef.train.slime_backend.preparation import prepare_slime_job
+from reef.train.slime_backend.preparation import prepare_slime_job, to_slime_rollout_data
 from reef.train.step_scheduling import StepScheduling
 
 SFT_OBJECTIVE = "tests.slime_backend.test_slime_job_preparation:SampleSftObjective"
@@ -177,3 +182,24 @@ def test_preparation_repeats_every_row_for_each_scheduled_epoch() -> None:
     # Each wire row carries the producing artifact of the batch sample it repeats.
     assert prepared.payload["producing_artifact_ids"] == ["v0", "v1", "v0", "v1"]
     assert prepared.metrics["epochs"] == 2
+
+
+@pytest.mark.unit
+def test_a_recorded_rollout_trains_once_it_is_rendered_and_its_action_mask_is_its_loss_mask() -> None:
+    """A trajectory of recorded calls carries no tensors and no action mask. The training component renders it; every
+    trained token of the ``sao`` row is then an action."""
+    batch = JobData("d", (make_trajectory((conversation("c1", 3),), 1.0),))
+    (sample,) = batch.samples
+    assert not {"tokens", "action_mask"} & set(sample.training)
+    objective = SLIME_ALGORITHMS["sao"]
+    unrendered = prepare_slime_job(batch, objective, {}, StepScheduling(), step_size=1)
+    assert unrendered.payload is not None
+    with pytest.raises(ValueError):
+        to_slime_rollout_data(unrendered.payload, resolve_loss_family(objective))
+
+    rendered, left_out = rendered_job_data(batch, CharTemplate())
+    prepared = prepare_slime_job(rendered, objective, {}, StepScheduling(), step_size=1)
+    assert left_out == () and prepared.payload is not None
+    (row,) = prepared.payload["samples"]
+    loss_mask, action_mask = row[2], row[5]
+    assert action_mask == loss_mask and any(action_mask)

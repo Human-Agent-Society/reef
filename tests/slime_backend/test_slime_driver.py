@@ -76,7 +76,7 @@ megatron = Path(paths["save"]).resolve()
 (megatron / "latest_checkpointed_iteration.txt").write_text("0")
 # The component reads the file while the driver runs, so the driver replaces it whole, as LocalJobComponent.save_checkpoint does.
 write_json(directory / "checkpoints.json", {"checkpoints": [
-    {"step": 2, "path": str(start), "artifact_path": str(start), "metrics": {"train/loss": 0.5}}]})
+    {"step": 2, "path": str(start), "artifact_path": str(start), "metrics": {"train/loss": 0.5}, "changed_kinds": []}]})
 write_json(directory / "driver-result.json", {"metrics": {"arguments": settings["arguments"]}})
 """
 #: A driver that writes ``started`` in the job's directory and then waits until it is stopped.
@@ -716,7 +716,7 @@ while True:
     (megatron / f"iter_{rollout_id:07d}").mkdir(parents=True, exist_ok=True)
     (megatron / "latest_checkpointed_iteration.txt").write_text(str(rollout_id))
     write_json(directory / "checkpoints.json", {"checkpoints": [
-        {"step": 2, "path": str(start), "artifact_path": str(start), "metrics": {}}
+        {"step": 2, "path": str(start), "artifact_path": str(start), "metrics": {}, "changed_kinds": []}
     ]})
     write_json(directory / "driver-result.json", {"metrics": {"pid": os.getpid(), "rollout": rollout_id}})
     line = sys.stdin.readline()

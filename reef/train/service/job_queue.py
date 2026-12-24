@@ -15,7 +15,7 @@ from reef.artifact.backend import ArtifactBackend
 from reef.artifact.repository import Repository
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.errors import InternalError
-from reef.core.training_jobs import JobStatus
+from reef.core.training_jobs import JobStatus, SavedCheckpoint
 from reef.core.training_request import SourceCounts, source_fields, utc_time
 from reef.core.work.jobs import (
     ArchiveCheckPayload,
@@ -184,7 +184,7 @@ def job_json(item: WorkItem) -> dict[str, JsonValue]:
 
     - ``id``, ``state``, ``attempt_count`` and ``error``: the item's fields (``WorkItem``).
     - ``checkpoints``: the saved checkpoints that the job reported, in step order, each as ``StoredCheckpoint``
-      gives it. A progress entry that another release of Reef wrote in another form
+      gives it, with its ``changed_parts``. A progress entry that another release of Reef wrote in another form
       is left out: such a job reads as failed (``JobQueueComponent.status``).
     - ``result``: ``{"state": "finished", "metrics": {...}}`` once the job finished, else None.
     - ``parameters``: the job's parameters, a JSON object: the recipe's parameters for the kind of the job's
@@ -347,6 +347,7 @@ class JobQueueComponent(TrainingComponent):
     - ``check_remote_artifact(names)`` adds a check item and waits for its answer: it returns, raises
       ``ValueError`` with the component's message, raises ``RuntimeError`` when the training service could not run
       the check, or raises ``ArtifactError`` when it gave no answer within ``answer_seconds``.
+    - ``changed_parts(start, checkpoint)`` is ``checkpoint.changed_parts``, which the training worker recorded.
     - ``import_start``, ``check_job`` and ``check_task_jobs`` raise ``InternalError``: control reaches the
       component only through the members above.
 
@@ -380,6 +381,9 @@ class JobQueueComponent(TrainingComponent):
 
     def check_task_jobs(self, parameters: Mapping[str, Any]) -> None:
         raise InternalError("the training service checks the parameters of a task job in check_job")
+
+    def changed_parts(self, start: str, checkpoint: SavedCheckpoint) -> frozenset[str]:
+        return checkpoint.changed_parts
 
     def job_progress(self, job_id: str) -> Mapping[str, JsonValue] | None:
         """The progress that the training worker last wrote into the job's item, or None."""

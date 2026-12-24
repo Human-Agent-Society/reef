@@ -93,7 +93,7 @@ def ended(component: HarnessTrainingComponent, job_id: str, seconds: float = 30.
 
 
 @pytest.mark.unit
-def test_a_kept_tree_is_the_jobs_checkpoint(
+def test_a_kept_tree_is_the_jobs_checkpoint_and_names_the_parts_it_changed(
     tmp_path: Path,
 ) -> None:
     component = component_of(tmp_path, lambda workspace, services: MARKER)
@@ -111,6 +111,9 @@ def test_a_kept_tree_is_the_jobs_checkpoint(
         assert "head_release_id" not in checkpoint.metrics
         assert checkpoint.path == checkpoint.artifact_path
         assert HarnessTree.read(Path(checkpoint.path)) == PI_SEED.apply(MARKER)
+        # The training worker records these parts with the checkpoint.
+        assert component.changed_parts(first.start, checkpoint) == {"rules"}
+        assert component.changed_parts(checkpoint.path, checkpoint) == frozenset()
         # The next job starts from the checkpoint and continues the state after this job.
         component.submit(job(component, "two", start=checkpoint.path, previous="one"))
         second = ended(component, "two")

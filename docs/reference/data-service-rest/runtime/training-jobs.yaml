@@ -693,6 +693,7 @@ components:
           content: checkpoint-content-1
           metrics:
             loss: 0.25
+          changed_parts: [weights]
     CompleteRequest:
       type: object
       properties:

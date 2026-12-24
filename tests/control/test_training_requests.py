@@ -7,10 +7,9 @@ from dataclasses import replace
 import pytest
 from tests.support.component_trainers import advance_job
 from tests.support.coordination import memory_coordination
-from tests.support.request_training import add_trajectories, request_trainer
+from tests.support.request_training import add_trajectories, give_requests, request_trainer
 from tests.support.runtime_stubs import RecordingComponent
 from tests.support.samples import open_sample_store
-from tests.support.trainers import give_requests
 
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.training_requests import ScenarioTrainingRequests, TrainingRequestQueue

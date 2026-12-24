@@ -13,9 +13,9 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from tests.support.harbor_tasks import task_for
 from tests.support.harness_stages import harness_stages
 from tests.support.samples import open_sample_store
-from tests.support.task_service_stubs import task_for
 
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.pipeline_job_data import PipelineStores

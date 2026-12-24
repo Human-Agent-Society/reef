@@ -31,6 +31,7 @@ from tests.support.slow_model import SLOW_PARTS, slow_model
 
 from reef.control.api.app import create_app
 from reef.control.dispatcher import Dispatcher
+from reef.control.operations import recipe_artifacts
 from reef.control.recipe.rounds.loop import RoundLoop
 from reef.control.recipe.rounds.models import RecipeRun
 from reef.control.recipe.rounds.store import scenario_recipe_rounds, scenario_recipe_runs
@@ -720,6 +721,30 @@ def test_a_record_whose_id_the_state_cannot_hold_is_left_out(start: Any) -> None
     finished = rounds.step(judged("success"), extracted("Two"))
     assert "its ID is too long" in finished.stdout
     assert [item["slug"] for item in rounds.bank()] == ["two"]
+
+
+def refuse_imports(patch: pytest.MonkeyPatch) -> None:
+    """Reef refuses the files of each imported harness while ``patch`` holds."""
+
+    def refused(*_: object) -> None:
+        raise ValueError("the agent cannot use these files")
+
+    patch.setattr(recipe_artifacts, "import_artifact", refused)
+
+
+@pytest.mark.integration
+def test_a_refused_harness_leaves_the_bank_with_the_harness_that_serves(
+    start: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rounds = start()
+    rounds.accept(recorded_call("i1", "one"))
+    with monkeypatch.context() as patch:
+        refuse_imports(patch)
+        notes = rounds.notes(judged("success"), extracted("One"))
+    assert "the agent cannot use these files" in notes["refused"]
+    assert rounds.files() == dict(SEED.files) and rounds.banks() == []
+    # The run is spent.
+    assert not rounds.is_due()
 
 
 @pytest.mark.integration
