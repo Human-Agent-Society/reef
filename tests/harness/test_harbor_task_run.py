@@ -577,11 +577,29 @@ def python_builds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> list[tuple
     return builds
 
 
-def test_a_runtime_dependency_is_uploaded_only_to_a_sandbox_without_one(python_builds: list[tuple[str, bool]]) -> None:
+def test_a_runtime_dependency_is_uploaded_only_to_a_sandbox_without_one(
+    tmp_path: Path, python_builds: list[tuple[str, bool]]
+) -> None:
     own = RecordingEnvironment()
     asyncio.run(install_deps(own, ["python3"], ["python3"]))
     assert not python_builds and not own.uploads and not any("ln -sf" in command for command in own.commands)
     assert 'exec python3 "$@"' in own.commands[-1] and f">{PRIVATE_DEP_DIR}/python3" in own.commands[-1]
+    # The launcher finds the image's build also when an agent puts the launcher's directory first on the PATH.
+    launchers, image = tmp_path / "private", tmp_path / "image"
+    launchers.mkdir()
+    image.mkdir()
+    (image / "python3").write_text("#!/bin/sh\necho image build\n")
+    (image / "python3").chmod(0o755)
+    subprocess.run(["sh", "-c", own.commands[-1].replace(PRIVATE_DEP_DIR, str(launchers))], check=True)
+    started = subprocess.run(
+        [str(launchers / "python3")],
+        env={"PATH": f"{launchers}:{image}:/usr/bin:/bin"},
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=True,
+    )
+    assert started.stdout == "image build\n"
 
     # One upload serves the agent's PATH and Reef's own launcher.
     bare = RecordingEnvironment(missing=("python3",), musl=True, platform="aarch64")

@@ -133,7 +133,9 @@ async def install_deps(environment: BaseEnvironment, deps: Sequence[str], privat
                     f"cannot install harness dependency {name}",
                 )
         if name in private:
-            start = f'exec {name} "$@"'
+            # An agent can put the launcher's directory first on the server's PATH, as Hermes does. The launcher would
+            # then find itself, and never start the runtime.
+            start = f'export PATH="${{PATH#{PRIVATE_DEP_DIR}:}}"; exec {name} "$@"'
             if not own:
                 start = f'PATH="{PRIVATE_DEP_DIR}:$PATH" exec {runtime_command(name)} "$@"'
             launcher = f"{PRIVATE_DEP_DIR}/{name}"
