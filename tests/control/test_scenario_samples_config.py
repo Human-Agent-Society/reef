@@ -295,6 +295,7 @@ def test_process_step_cancels_job_only_when_removed_scenario_was_deleted(idle_di
 
     class FakeTrainer:
         trains = True
+        submitted_request_id = None
 
         def job_loop_required(self):
             return FakeJobLoop()
@@ -407,6 +408,7 @@ def test_process_step_retries_pending_delete_cancel_after_transient_lookup_error
 
     class FakeTrainer:
         trains = True
+        submitted_request_id = None
 
         def job_loop_required(self):
             return FakeJobLoop()

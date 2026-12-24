@@ -165,7 +165,8 @@ class TrainerJobs:
         train_from_artifact_id: str | None,
     ) -> TrainingCommit | None:
         """Submit the job of the reserved ``data`` through the job loop, from the trainer state ``observed_state``,
-        and return the job loop's commit. The caller does not hold the lock.
+        and return the job loop's commit. The caller does not hold the lock. When the recorded job trains every sample
+        of the request and ``data`` does not (``JobCommit.trains_whole_request``), the reservation takes them all.
 
         Return None when the training component waits for the check of the job (``JobCheckPendingError``): the
         reservation of ``data`` is released, and ``job_check_waits`` becomes True. Any other failure sets
@@ -173,19 +174,19 @@ class TrainerJobs:
         """
         held = self.trainer._pipeline.job_data.reservation(data.data_id)
         try:
-            return (
-                self.trainer.job_loop_required()
-                .submit(
-                    JobLoopState.from_dict(observed_state),
-                    data,
-                    held.parameters,
-                    start=start,
-                    train_from=None if start is None or data.request is None else data.request.train_from,
-                    train_from_artifact_id=train_from_artifact_id,
-                    directory=held.directory,
-                )
-                .result
+            committed = self.trainer.job_loop_required().submit(
+                JobLoopState.from_dict(observed_state),
+                data,
+                held.parameters,
+                start=start,
+                train_from=None if start is None or data.request is None else data.request.train_from,
+                train_from_artifact_id=train_from_artifact_id,
+                directory=held.directory,
             )
+            if committed.trains_whole_request:
+                with self.trainer._lock:
+                    self.trainer._pipeline.job_data.reserve_whole_request(data.data_id)
+            return committed.result
         except JobCheckPendingError:
             with self.trainer._lock:
                 reservation = self.trainer.pending_commit
