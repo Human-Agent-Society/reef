@@ -219,6 +219,22 @@ jobs:
       # Missing training packages must fail here: pytest would skip the modules that need them.
       - name: Require the training packages
         run: python -c "import ray, slime, torch"
+      # Pytest rewrites the assertions of each test file and keeps the result beside the file. In a fresh checkout,
+      # every worker repeats that for every file before its first test. Pytest 9.2 stores a hash of the source in the
+      # result and ignores a result that does not match, so an old cache costs time but cannot hide a changed test.
+      # Only main saves the cache, at most once an hour: half of the test files can change in a day. A pull request
+      # only reads it.
+      - name: Name this hour's cache of rewritten tests
+        id: rewrite-hour
+        if: matrix.suite == 'source'
+        run: echo "hour=$(date -u +%FT%H)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: rewrite-cache
+        if: matrix.suite == 'source'
+        with:
+          path: tests/**/__pycache__/*-pytest-*.pyc
+          key: pytest-rewrites-${{ matrix.python-version }}-${{ steps.rewrite-hour.outputs.hour }}
+          restore-keys: pytest-rewrites-${{ matrix.python-version }}-
       # The suites use complementary markers so new tests cannot be silently
       # dropped from CI. The source suite collects all of tests/. The sandbox
       # suite collects only the files that write pytest.mark.sandbox: it took a
@@ -254,6 +270,11 @@ jobs:
           SUITE: ${{ matrix.suite }}
           GIT_CONFIG_GLOBAL: /dev/null
           GIT_CONFIG_SYSTEM: /dev/null
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: matrix.suite == 'source' && github.event_name == 'push' && steps.rewrite-cache.outputs.cache-hit != 'true'
+        with:
+          path: tests/**/__pycache__/*-pytest-*.pyc
+          key: ${{ steps.rewrite-cache.outputs.cache-primary-key }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: matrix.python-version == '3.12'
         with:
@@ -543,6 +564,18 @@ jobs:
         run: |
           ln -s "$GITHUB_WORKSPACE/recipes" "$RUNNER_TEMP/recipes"
           ln -s "$GITHUB_WORKSPACE/tests" "$RUNNER_TEMP/tests"
+      # The source suite of main saves this cache; see the test-suites job.
+      - name: Name this hour's cache of rewritten tests
+        id: rewrite-hour
+        if: steps.wheel-suite.outputs.suite != 'skip'
+        run: echo "hour=$(date -u +%FT%H)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: rewrite-cache
+        if: steps.wheel-suite.outputs.suite != 'skip'
+        with:
+          path: tests/**/__pycache__/*-pytest-*.pyc
+          key: pytest-rewrites-${{ matrix.python-version }}-${{ steps.rewrite-hour.outputs.hour }}
+          restore-keys: pytest-rewrites-${{ matrix.python-version }}-
       - name: Run installed-wheel contracts
         if: steps.wheel-suite.outputs.suite != 'skip'
         run: |
