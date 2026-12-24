@@ -329,6 +329,9 @@ class SharedCaptureProxy(BaseCaptureProxy):
     Values: ``routes`` maps active ``trial_id`` strings to ``TrialCaptureRoute`` objects guarded by ``routes_lock``.
     Purpose: ``TaskRolloutRunner`` keeps one server open across a batch of rollouts, registering and draining each
     trial independently so N concurrent trials use one listening socket and zero per-trial server start/stop loops.
+    Each call to a model route lands in the store of its trial: the answer that the upstream gave, before the client
+    has the end of it, or, for an upstream that did not answer or stopped in its stream, status 502 with the body
+    ``{"error": {"message": <why>}}``, just after the client has the error.
     """
 
     def __init__(self, *, listen_host: str = "127.0.0.1") -> None:
@@ -406,7 +409,7 @@ class SharedCaptureProxy(BaseCaptureProxy):
                             )
                         )
 
-                Relay(self, timeout_s=route.timeout_s).forward(
+                exchange = Relay(self, timeout_s=route.timeout_s).forward(
                     self.command,
                     route.upstream_root + forward_path,
                     raw,
@@ -415,6 +418,10 @@ class SharedCaptureProxy(BaseCaptureProxy):
                     include_usage=include_usage,
                     on_exchange=record_exchange,
                 )
+                if exchange.error is not None:
+                    # The relay records only an answer that ended. A call whose upstream did not answer, or stopped
+                    # in its stream, is a failed call of the trial too, and its error names the failure.
+                    record_exchange(replace(exchange, response={"error": {"message": exchange.error}}))
 
             def do_GET(self) -> None:
                 self.handle_request()

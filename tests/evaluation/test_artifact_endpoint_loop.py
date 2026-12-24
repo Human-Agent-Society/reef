@@ -5,6 +5,7 @@ import contextlib
 import http.client
 import json
 import threading
+import time
 import urllib.error
 import urllib.request
 from collections.abc import AsyncIterator, Callable
@@ -17,6 +18,7 @@ from reef.core.serving import ServedArtifact
 from reef.evaluation.service import artifact_endpoint_server
 from reef.evaluation.service.artifact_endpoint import ArtifactEndpoint
 from reef.evaluation.service.artifact_endpoint_server import OpenedStream
+from reef.harness.capture import SharedCaptureProxy
 
 
 def post_json(url: str, payload: dict, route: str = "/v1/chat/completions") -> tuple[int, bytes]:
@@ -332,6 +334,35 @@ def test_an_event_stream_is_complete_only_with_an_event_that_ends_it(route, fina
         # Another content type has no event that ends it.
         answer_chunks(endpoint, chunks, "application/json")
         assert post_json(endpoint.url, {}, route) == (200, start)
+
+
+def test_the_capture_proxy_of_a_trial_keeps_a_cut_stream_as_a_failed_call() -> None:
+    sent = [b'data: {"choices": [{"index": 0, "delta": {"content": "fi"}}]}\n\n']
+
+    async def chunks() -> AsyncIterator[bytes]:
+        for chunk in sent:
+            yield chunk
+
+    endpoint = open_endpoint()
+    proxy = SharedCaptureProxy()
+    proxy.start()
+    try:
+        with endpoint:
+            answer_chunks(endpoint, chunks)
+            store = proxy.register_trial("trial-1", upstream=endpoint.url, scenario="s", is_unrecorded=True)
+            status, body = post_json(f"http://127.0.0.1:{proxy.port}/t/trial-1", {"messages": [], "stream": True})
+            # The failed call lands just after the agent has its error event.
+            deadline = time.monotonic() + 5
+            while not store.tagged and time.monotonic() < deadline:
+                time.sleep(0.01)
+            turns = proxy.unregister_trial("trial-1")
+    finally:
+        proxy.stop()
+    # The agent gets the start of the stream and an error event. The rollout counts the call as a failed call, with
+    # the reason why the stream stopped.
+    assert status == 200 and body.startswith(sent[0]) and b'"error"' in body[len(sent[0]) :]
+    assert [(turn["status"], turn["answered"]) for turn in turns] == [(502, False)]
+    assert "the upstream stopped in its stream" in turns[0]["response"]["error"]["message"]
 
 
 @pytest.mark.parametrize("kind", ["artifact", "served_model"])
