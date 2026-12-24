@@ -22,7 +22,7 @@ import logging
 import math
 import queue
 import time
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextvars import ContextVar
 from numbers import Real
 from threading import Event, Lock, Thread
@@ -33,7 +33,7 @@ from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor, SpanExporter, SpanExportResult
 from opentelemetry.sdk.trace.id_generator import IdGenerator, RandomIdGenerator
 from opentelemetry.trace import Link, NonRecordingSpan, SpanContext, SpanKind, TraceFlags, set_span_in_context
-from opentelemetry.util.types import AttributeValue
+from opentelemetry.util.types import Attributes, AttributeValue
 
 from reef.core.trajectory.atif import exchange_messages
 from reef.core.version import __version__
@@ -120,24 +120,39 @@ class PlannedIdGenerator(IdGenerator):
         return planned.span_id
 
 
+def attribute_bytes(texts: Iterable[object], attributes: Iterable[Attributes]) -> int:
+    """About the encoded bytes of ``texts`` and of the key and each value of each of ``attributes``, lists included,
+    not fewer than their encoded bytes. A text counts its UTF-8 bytes and ``TEXT_OVERHEAD_BYTES``; a number or a
+    boolean counts ``TEXT_OVERHEAD_BYTES``."""
+    parts = list(texts)
+    for mapping in attributes:
+        for key, value in (mapping or {}).items():
+            parts.append(key)
+            parts.extend(value if isinstance(value, Sequence) and not isinstance(value, str) else (value,))
+    total = TEXT_OVERHEAD_BYTES * len(parts)
+    for part in parts:
+        if isinstance(part, str):
+            total += len(part) if part.isascii() else len(part.encode("utf-8", "surrogatepass"))
+    return total
+
+
 def span_bytes(span: ReadableSpan) -> int:
-    """About the bytes of ``span`` in an export request, not fewer than its encoded bytes: its name, the key of each
-    attribute of the span and of its links and each value of it, lists included, and a fixed size for the rest. A text counts its UTF-8 bytes and
-    ``TEXT_OVERHEAD_BYTES``; a number or a boolean counts ``TEXT_OVERHEAD_BYTES``."""
-    texts: list[object] = [span.name]
-    for attributes in (span.attributes, *(link.attributes for link in span.links)):
-        for key, value in (attributes or {}).items():
-            texts.append(key)
-            texts.extend(value if isinstance(value, Sequence) and not isinstance(value, str) else (value,))
-    text_bytes = TEXT_OVERHEAD_BYTES * len(texts)
-    for text in texts:
-        if isinstance(text, str):
-            text_bytes += len(text) if text.isascii() else len(text.encode("utf-8", "surrogatepass"))
-    return SPAN_OVERHEAD_BYTES + LINK_OVERHEAD_BYTES * len(span.links) + text_bytes
+    """About the bytes of ``span`` in an export request, not fewer than its encoded bytes: its name and the
+    attributes of the span and of its links (``attribute_bytes``), and a fixed size for the rest."""
+    attributes = (span.attributes, *(link.attributes for link in span.links))
+    return SPAN_OVERHEAD_BYTES + LINK_OVERHEAD_BYTES * len(span.links) + attribute_bytes((span.name,), attributes)
+
+
+def resource_bytes(resource: Resource) -> int:
+    """About the bytes that a request adds once for the spans of ``resource``, not fewer than its encoded bytes: the
+    attributes of the resource, such as ``service.name`` and those of ``OTEL_RESOURCE_ATTRIBUTES``, and a fixed size
+    for the rest and the instrumentation scope."""
+    return SPAN_OVERHEAD_BYTES + attribute_bytes((), (resource.attributes,))
 
 
 class SizeLimitedSpanExporter(SpanExporter):
-    """Send each batch to ``exporter`` in requests of at most ``max_request_bytes``, by the count of ``span_bytes``.
+    """Send each batch to ``exporter`` in requests of at most ``max_request_bytes``, by the count of ``span_bytes`` and
+    ``resource_bytes``.
 
     ``BatchSpanProcessor`` limits a batch by its number of spans only, and an inference span holds the text of its
     exchange. A backend refuses a request that is too large, and then every span in it is lost. A span that is
@@ -200,13 +215,17 @@ class SizeLimitedSpanExporter(SpanExporter):
         """The spans of each request, in the order of ``spans``."""
         request: list[ReadableSpan] = []
         request_bytes = 0
+        # A request holds each resource of its spans once.
+        resources: set[Resource] = set()
         for span in spans:
-            size = span_bytes(span)
+            size = span_bytes(span) + (0 if span.resource in resources else resource_bytes(span.resource))
             if request and request_bytes + size > self.max_request_bytes:
                 yield request
-                request, request_bytes = [], 0
+                request, request_bytes, resources = [], 0, set()
+                size = span_bytes(span) + resource_bytes(span.resource)
             request.append(span)
             request_bytes += size
+            resources.add(span.resource)
         if request:
             yield request
 

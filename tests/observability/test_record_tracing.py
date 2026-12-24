@@ -518,7 +518,7 @@ def test_a_batch_is_exported_in_requests_below_the_size_limit(text: str | tuple[
     from opentelemetry.sdk.trace import ReadableSpan
     from opentelemetry.sdk.trace.export import SpanExporter, SpanExportResult
 
-    from reef.observability.open_telemetry import SizeLimitedSpanExporter, span_bytes
+    from reef.observability.open_telemetry import SizeLimitedSpanExporter, resource_bytes, span_bytes
 
     class SecondRequestFails(SpanExporter):
         """Records the span names of each request; the second request fails, or raises when ``raises``."""
@@ -534,8 +534,9 @@ def test_a_batch_is_exported_in_requests_below_the_size_limit(text: str | tuple[
 
     exporter = SecondRequestFails()
     small = [ReadableSpan(name=f"small-{index}", attributes={"text": text}) for index in range(5)]
-    # A request holds two small spans.
-    limited = SizeLimitedSpanExporter(exporter, max_request_bytes=2 * span_bytes(small[0]))
+    # A request holds two small spans and their resource.
+    max_request_bytes = 2 * span_bytes(small[0]) + resource_bytes(small[0].resource)
+    limited = SizeLimitedSpanExporter(exporter, max_request_bytes=max_request_bytes)
     large = ReadableSpan(name="large", attributes={"text": text * 10})
 
     result = limited.export([*small[:3], large, *small[3:]])
@@ -574,6 +575,36 @@ def test_the_size_estimate_of_a_span_is_not_below_its_encoded_size(
         name=name, context=context, attributes=attributes, links=links, start_time=2**63, end_time=2**63
     )
     assert span_bytes(span) >= encode_spans([span]).ByteSize()
+
+
+@pytest.mark.unit
+def test_each_request_counts_the_resource_of_its_spans() -> None:
+    # The service name and OTEL_RESOURCE_ATTRIBUTES have no length limit, and each request holds the resource once.
+    pytest.importorskip("opentelemetry.sdk")
+    from opentelemetry.exporter.otlp.proto.common.trace_encoder import encode_spans
+    from opentelemetry.sdk.resources import Resource
+    from opentelemetry.sdk.trace import ReadableSpan
+    from opentelemetry.sdk.trace.export import SpanExporter
+    from opentelemetry.trace import SpanContext
+
+    from reef.observability.open_telemetry import SizeLimitedSpanExporter, span_bytes
+
+    resource = Resource.create({"service.name": "s" * 8192})
+    spans = [
+        ReadableSpan(
+            name=f"span-{index}",
+            context=SpanContext(trace_id=1, span_id=index + 1, is_remote=False),
+            attributes={"text": "x" * 16384},
+            resource=resource,
+            start_time=1,
+            end_time=2,
+        )
+        for index in range(4)
+    ]
+    max_request_bytes = 2 * span_bytes(spans[0])
+    requests = list(SizeLimitedSpanExporter(SpanExporter(), max_request_bytes=max_request_bytes).requests(spans))
+    assert sum(len(request) for request in requests) == 4
+    assert max(encode_spans(request).ByteSize() for request in requests) <= max_request_bytes
 
 
 @pytest.mark.unit
