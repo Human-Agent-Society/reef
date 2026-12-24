@@ -368,6 +368,23 @@ def test_dsh_render_steps_emit_the_patch_layer_the_env_file_and_skill_frontmatte
     }
 
 
+def test_dsh_lists_a_skill_whose_name_it_would_refuse_under_a_name_of_reefs() -> None:
+    def names(name: str, text: str) -> tuple[str, str]:
+        rendered = render({f"skills/{name}/SKILL.md": text}, DSH)[f"dsh/skills/{name}/SKILL.md"]
+        _, header, body = rendered.split("---\n", 2)
+        return yaml.safe_load(header)["name"], body
+
+    upper, body = names("SKILL", "# Triage\n")
+    assert re.fullmatch(r"skill-[0-9a-f]{8}", upper) and body == "# Triage\n"
+    # Two names that differ only in what dsh refuses stay two skills, with or without a header of their own.
+    own, body = names("My_Skill", "---\nname: My_Skill\ndescription: Mine\nx: 1\n---\nBody\n")
+    assert re.fullmatch(r"my-skill-[0-9a-f]{8}", own) and body == "Body\n"
+    assert names("My-Skill", "Body\n")[0] not in (own, "my-skill")
+    # A header that dsh reads, or that Reef cannot, stays as the author wrote it.
+    for text in ("---\nname: notes\ndescription: 1:30\n---\nBody\n", "---\nname: [notes\n---\nBody\n"):
+        assert render({"skills/notes/SKILL.md": text}, DSH)["dsh/skills/notes/SKILL.md"] == text
+
+
 def test_dsh_command_with_its_own_frontmatter_stays_user_only() -> None:
     """A command's frontmatter, read the way dsh reads it, keeps the file's keys, but only the person can run it,
     and a name or description dsh would not accept is filled in; frontmatter that does not parse is refused."""
