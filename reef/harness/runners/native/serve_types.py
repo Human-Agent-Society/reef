@@ -184,13 +184,22 @@ class BuiltinToolEnforcer(Enforcer):
 class _Pending:
     """One queued harness mount and the answer whoever queued it waits for; the manifest is fetched when it lands.
 
-    Values: ``artifact_id`` is the artifact to mount. ``identity`` names the mount in status and logs.
+    Values: ``artifact_id`` is the artifact to mount. ``identity`` names the mount in status and logs. ``watched`` is
+    true for a head that the watch announced, and false for a mount that an operator asked for. ``source`` names who
+    asked, for the log. ``manifest`` is the artifact's manifest, or None until ``Server.prepare_manifest`` fetched it.
+    ``generation`` is 0 until the server first queues the mount; then it is a positive int that does not change, larger
+    than that of each mount queued before. ``result`` is empty until ``settle``, which stores the answer and then sets ``_done``, so a caller
+    of ``wait`` reads a complete answer. A mount is settled once.
     """
 
-    def __init__(self, artifact_id: str, source: str, manifest: Mapping[str, Any] | None = None) -> None:
+    def __init__(
+        self, artifact_id: str, source: str, manifest: Mapping[str, Any] | None = None, *, watched: bool = False
+    ) -> None:
+        self.watched = watched
         self.manifest: dict[str, Any] | None = None if manifest is None else dict(manifest)
         self.source = source
         self.artifact_id = artifact_id
+        self.generation: int = 0
         self.result: dict[str, Any] = {}
         self._done = threading.Event()
 

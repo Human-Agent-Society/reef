@@ -39,6 +39,7 @@ from reef.storage.sql.scenario.database import SQLScenarioDatabase
 from reef.storage.sql.scenario.evaluations import (
     SQLEvaluationStore,
     evaluation_digest_table,
+    evaluation_labels_table,
     evaluation_model_table,
     evaluation_pending_activation_table,
     evaluation_progress_table,
@@ -48,14 +49,16 @@ from reef.storage.sql.scenario.evaluations import (
     evaluation_table,
 )
 from reef.storage.sql.scenario.samples import SQLTrainingState, stage_record_log_table, stage_record_table
-from reef.storage.sql.scenario.schema import SCENARIO_FIRST_VERSION, SCENARIO_SCHEMA_STEPS, SCENARIO_VERSION_TABLE
+from reef.storage.sql.scenario.schema import (
+    SCENARIO_FIRST_VERSION,
+    SCENARIO_SCHEMA_STEPS,
+    SCENARIO_VERSION_TABLE,
+    create_added_indexes,
+)
 from reef.storage.sql.scenario.tasks import SQLTaskStorage, task_tables
 from reef.storage.sql.schema_upgrades import upgrade_schema
 from reef.storage.sql.setup import postgres_url, validate_postgres_schema
-from reef.storage.sql.tables import ScopedTable, batches
-
-#: The most parameters that one PostgreSQL statement takes.
-MAX_PARAMETERS = 65535
+from reef.storage.sql.tables import ScopedTable
 
 
 class PostgresRecordDatabase:
@@ -94,6 +97,7 @@ class PostgresRecordDatabase:
         self.evaluation_digest_table = evaluation_digest_table(metadata)
         self.evaluation_progress_table = evaluation_progress_table(metadata)
         self.evaluation_model_table = evaluation_model_table(metadata)
+        self.evaluation_labels_table = evaluation_labels_table(metadata)
         self.evaluation_recipe_call_table = evaluation_recipe_call_table(metadata)
         self.evaluation_stop_reason_table = evaluation_stop_reason_table(metadata)
         self.evaluation_pending_activation_table = evaluation_pending_activation_table(metadata)
@@ -118,6 +122,7 @@ class PostgresRecordDatabase:
                     first_table=self._stores.name,
                     first_version=SCENARIO_FIRST_VERSION,
                 )
+                create_added_indexes(connection, metadata)
         except BaseException:
             self._engine.dispose()
             raise
@@ -272,13 +277,11 @@ class PostgresScenarioDatabase(SQLScenarioDatabase):
         self, connection: Connection, table: Table, values: Mapping[str, object] | Sequence[Mapping[str, object]]
     ) -> bool:
         rows = [dict(values)] if isinstance(values, Mapping) else [dict(row) for row in values]
-        inserted = False
-        # One statement takes at most MAX_PARAMETERS parameters, and each row gives one for each of its columns.
-        for batch in batches(rows, MAX_PARAMETERS // len(rows[0]) if rows else 1):
-            statement = insert(table).values(batch).on_conflict_do_nothing().returning(next(iter(table.primary_key)))
-            if connection.execute(statement).first() is not None:
-                inserted = True
-        return inserted
+        if not rows:
+            return False
+        # SQLAlchemy sends the rows in as many statements as the limit of one statement's parameters needs.
+        statement = insert(table).on_conflict_do_nothing().returning(next(iter(table.primary_key)))
+        return connection.execute(statement, rows).first() is not None
 
     def task_storage(self, files: TaskFileStore, scenario: str) -> SQLTaskStorage:
         """Open the task stores of this store generation, with their task files in ``files``."""
@@ -308,6 +311,7 @@ class PostgresScenarioDatabase(SQLScenarioDatabase):
             self._database.evaluation_stop_reason_table,
             self._database.evaluation_pending_activation_table,
             self._database.evaluation_model_table,
+            self._database.evaluation_labels_table,
         )
 
     def commit_history(self) -> SQLCommitHistory:

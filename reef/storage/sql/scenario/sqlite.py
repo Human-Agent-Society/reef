@@ -39,6 +39,7 @@ from reef.storage.sql.scenario.database import SQLScenarioDatabase
 from reef.storage.sql.scenario.evaluations import (
     SQLEvaluationStore,
     evaluation_digest_table,
+    evaluation_labels_table,
     evaluation_model_table,
     evaluation_pending_activation_table,
     evaluation_progress_table,
@@ -48,7 +49,13 @@ from reef.storage.sql.scenario.evaluations import (
     evaluation_table,
 )
 from reef.storage.sql.scenario.samples import SQLTrainingState, stage_record_log_table, stage_record_table
-from reef.storage.sql.scenario.schema import SCENARIO_FIRST_VERSION, SCENARIO_SCHEMA_STEPS, SCENARIO_VERSION_TABLE
+from reef.storage.sql.scenario.schema import (
+    SCENARIO_ADDED_INDEXES,
+    SCENARIO_FIRST_VERSION,
+    SCENARIO_SCHEMA_STEPS,
+    SCENARIO_VERSION_TABLE,
+    create_added_indexes,
+)
 from reef.storage.sql.scenario.tasks import SQLTaskStorage, task_tables
 from reef.storage.sql.schema_upgrades import upgrade_schema
 from reef.storage.sql.setup import configure_sqlite_wal
@@ -73,10 +80,20 @@ EVALUATION_START_TABLE = ScopedTable(evaluation_start_table(_METADATA))
 EVALUATION_DIGEST_TABLE = evaluation_digest_table(_METADATA)
 EVALUATION_PROGRESS_TABLE = evaluation_progress_table(_METADATA)
 EVALUATION_MODEL_TABLE = evaluation_model_table(_METADATA)
+EVALUATION_LABELS_TABLE = evaluation_labels_table(_METADATA)
 EVALUATION_RECIPE_CALL_TABLE = evaluation_recipe_call_table(_METADATA)
 EVALUATION_STOP_REASON_TABLE = evaluation_stop_reason_table(_METADATA)
 EVALUATION_PENDING_ACTIVATION_TABLE = evaluation_pending_activation_table(_METADATA)
 COMMIT_TABLE = ScopedTable(commit_table(_METADATA))
+# The added indexes of this layout, which ``is_current`` looks for.
+ADDED_INDEX_NAMES = tuple(
+    sorted(
+        str(index.name)
+        for table in _METADATA.tables.values()
+        for index in table.indexes
+        if index.name in SCENARIO_ADDED_INDEXES
+    )
+)
 
 
 class SQLiteScenarioDatabase(SQLScenarioDatabase):
@@ -164,19 +181,21 @@ class SQLiteScenarioDatabase(SQLScenarioDatabase):
         )
 
     def is_current(self) -> bool:
-        """Whether ``upgrade_schema`` has nothing to do: every table of this Reef exists, and the stored version is the
-        current one. The database answers this at each open, since another process can replace the file or upgrade it.
-        It takes no write lock.
+        """Whether ``upgrade_schema`` and ``create_added_indexes`` have nothing to do: every table of this Reef and every
+        index in ``SCENARIO_ADDED_INDEXES`` exists, and the stored version is the current one. The database answers this
+        at each open, since another process can replace the file or upgrade it. It takes no write lock.
 
-        A table that exists is taken to have the columns and the indexes of the stored version: a change of a table
-        needs a ``SchemaStep``, and only a new table comes without one."""
-        names = (*_METADATA.tables, SCENARIO_VERSION_TABLE)
+        A table that exists is taken to have the columns and the other indexes of the stored version: a change of a
+        table needs a ``SchemaStep``, and only a new table or an added index comes without one."""
+        names = (*_METADATA.tables, SCENARIO_VERSION_TABLE, *ADDED_INDEX_NAMES)
         placeholders = ", ".join("?" * len(names))
         with self._transaction(write=False) as connection:
-            table_count = connection.exec_driver_sql(
-                f"SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name IN ({placeholders})", names
+            # Tables and indexes share one namespace in sqlite_master, so one count checks both.
+            present_count = connection.exec_driver_sql(
+                f"SELECT count(*) FROM sqlite_master WHERE type IN ('table', 'index') AND name IN ({placeholders})",
+                names,
             ).scalar_one()
-            if table_count < len(names):
+            if present_count < len(names):
                 return False
             stored = connection.exec_driver_sql(f"SELECT version FROM {SCENARIO_VERSION_TABLE}").scalar_one_or_none()
             return stored == SCENARIO_FIRST_VERSION + len(SCENARIO_SCHEMA_STEPS)
@@ -201,6 +220,7 @@ class SQLiteScenarioDatabase(SQLScenarioDatabase):
                     first_table=_SCENARIO_SETTING.name,
                     first_version=SCENARIO_FIRST_VERSION,
                 )
+                create_added_indexes(self._connection, _METADATA)
 
     def _initialize(self) -> None:
         with self.transaction_lock:
@@ -249,6 +269,7 @@ class SQLiteScenarioDatabase(SQLScenarioDatabase):
             EVALUATION_STOP_REASON_TABLE,
             EVALUATION_PENDING_ACTIVATION_TABLE,
             EVALUATION_MODEL_TABLE,
+            EVALUATION_LABELS_TABLE,
         )
 
     def commit_history(self) -> SQLCommitHistory:

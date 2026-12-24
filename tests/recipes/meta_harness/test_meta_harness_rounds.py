@@ -232,7 +232,6 @@ class MetaHarnessRounds:
         seed: HarnessTree = SEED,
         split: str = "train",
         instructions: tuple[str, ...] = TASKS,
-        review: bool = False,
         **config: Any,
     ) -> None:
         tmp_path.mkdir()
@@ -258,9 +257,6 @@ class MetaHarnessRounds:
         app = create_app(self.dispatcher, tokens=TOKEN, evaluations=assemble_evaluations(self.dispatcher))
         self.served = Served(app)
         self.request("POST", "/reef/scenarios", {"name": "s"})
-        if review:
-            rule = {"module": "always", "config": {"review_kinds": ["extension"]}}
-            self.dispatcher.settings.set_evaluation_and_activation("s", artifact_evaluation=None, activation=rule)
         self.current = self.registry.require("s")
         wait_for_serving(self.dispatcher, "s")
         if seed.files:
@@ -898,26 +894,6 @@ def test_a_harness_without_scores_ends_the_run(rounds) -> None:
             run.request("POST", f"/reef/scenarios/s/evaluations/{evaluation.evaluation_id}/cancel", {})
         assert run.round() is not None
     assert "the harness that serves cannot be scored" in run.finished()
-
-
-@pytest.mark.integration
-def test_a_tree_that_waits_for_a_person_does_not_serve_and_the_search_goes_on(rounds, endpoint: Endpoint) -> None:
-    run = rounds(review=True)
-    better = tree(1, **EXTENSION)
-    run.passed(proposal_reply(SEED, better))
-    record = run.passed(proposal_reply(better, tree(2, **EXTENSION)))
-    assert record.candidates == () and "waits for a person's review" in run.output.stdout
-    assert run.serving() == SEED
-    assert [each["outcome"] for each in endpoint.states()[1]["population"]] == ["served", "selected"]
-    # A person serves the tree of the search: the next proposal is compared with it, and serves.
-    run.dispatcher.serving.activate("s", run.state("member-1")["artifact"], "harness")
-    run.passed(proposal_reply(better, tree(3, **EXTENSION)))
-    state = endpoint.states()[2]
-    assert state["served_candidate_id"] == better.checksum() == state["population"][1]["candidate_id"]
-    run.passed()
-    assert run.serving() == tree(3, **EXTENSION)
-    # Each tree ran once, also the one that a person activated.
-    assert len(run.lab.runs) == 4 * len(TASKS) == len(run.members()) * len(TASKS)
 
 
 @pytest.mark.integration

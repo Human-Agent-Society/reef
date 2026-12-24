@@ -10,14 +10,19 @@ from tests.support.conversations import conversation, turn
 
 from reef.core.trajectory.atif import make_trajectory
 from reef.core.trajectory.index import (
+    REQUEST_VALUE_BYTES,
     CallKey,
+    IndexedCall,
+    RecentRequestValues,
     RequestValues,
     TrajectoryIndex,
     call_key,
     conversations,
     sha256_text,
     trajectory_calls,
+    value_bytes,
 )
+from reef.core.trajectory.payloads import OPENAI_CHAT
 from reef.protocol.records import AgentRecord, RequestType
 from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.scenario.record_items import record_item
@@ -98,6 +103,48 @@ def test_a_key_checks_its_hashes() -> None:
         CallKey(key.trajectory_sha256, key.request, key.prefix_sha256, 1, None)
     with pytest.raises(TypeError, match="JSON-serializable"):
         call_key({"messages": [object()]})
+
+
+def test_recent_request_values_keep_the_values_used_last_within_their_limit() -> None:
+    """A store keeps the request values of its writes for its lifetime, so the memory of them has a limit."""
+    messages = [{"role": "user", "content": f"message {index}"} for index in range(4)]
+    sizes = [len(value_bytes(message)) + REQUEST_VALUE_BYTES for message in messages]
+    values = RecentRequestValues(max_bytes=sum(sizes[:3]))
+    grown = [{"messages": messages[:count]} for count in (2, 3, 4)]
+    keys = [call_key(payload, values) for payload in grown]
+    assert keys == [call_key(payload) for payload in grown], "the limit changes the work, not a key"
+    assert keys[1] is not None and keys[2] is not None
+    assert keys[1].request[1] is keys[2].request[1], "a resent message has one request value"
+    # The fourth message passed the limit, so the value used longest ago left.
+    assert values.held_bytes == sum(sizes[1:]) <= values.max_bytes
+    assert [name[2] for name in values.made] == [value_bytes(message) for message in messages[1:]]
+
+    # The form of a tool call holds the nested values of its arguments. A caller that changes one after the write does
+    # not change the kept form.
+    paths = ["a.py"]
+    function = {"name": "read", "arguments": {"paths": paths}}
+    call = {"role": "assistant", "content": None, "tool_calls": [{"id": "call", "function": function}]}
+    kept = values.value(call, OPENAI_CHAT)
+    paths.append("b.py")
+    assert kept.form[0]["tool_calls"][0]["arguments"] == {"paths": ["a.py"]}
+
+    # Arguments that JSON can encode have a key, also when they are too deep for ``copy.deepcopy`` or for pickle.
+    nested: dict[str, object] = {}
+    for _ in range(6000):
+        nested = {"a": nested}
+    for arguments in ('{"a":' * 900 + "1" + "}" * 900, nested):
+        function = {"name": "read", "arguments": arguments}
+        deep = {"messages": [{"role": "assistant", "tool_calls": [{"id": "call", "function": function}]}]}
+        limited, unlimited = call_key(deep, values), call_key(deep)
+        assert limited is not None and unlimited is not None
+        assert limited.list_sha256 == unlimited.list_sha256
+
+    # A value that alone passes the limit is made, and not kept.
+    large = RecentRequestValues(max_bytes=1)
+    assert large.value(messages[0], OPENAI_CHAT).sha256 == RequestValues().value(messages[0], OPENAI_CHAT).sha256
+    assert not large.made and large.held_bytes == 0
+    with pytest.raises(ValueError, match="max_bytes is a positive int"):
+        RecentRequestValues(max_bytes=0)
 
 
 def test_kept_request_values_change_the_work_and_not_the_keys() -> None:
@@ -199,3 +246,18 @@ def test_forgetting_a_call_keeps_it_while_a_later_call_links_to_it() -> None:
     assert index.trajectory("call-2") == ("call-1", "call-2")
     assert index.trajectory("call-3") == ()
     assert index.trajectory("plain") == ()
+    # The release of its last later call leaves nothing that needs it.
+    index.forget(["call-2"])
+    assert index.trajectory("call-2") == () and index.trajectory("call-1") == ("call-1",)
+    index.forget(["call-1", "call-1", "missing"])
+    assert index.trajectory("call-1") == ()
+    assert all(index.by_list.values())
+    # Each call that the index still holds stays under its own list hash, and no released call does.
+    assert sorted(
+        (list_sha256, record_id) for list_sha256, ids in index.by_list.items() for record_id in ids
+    ) == sorted((call.list_sha256, record_id) for record_id, call in index.calls.items())
+
+
+def test_an_indexed_call_has_no_negative_child_count() -> None:
+    with pytest.raises(ValueError, match="child_count"):
+        IndexedCall(0, None, 0, "", 0, None, child_count=-1)

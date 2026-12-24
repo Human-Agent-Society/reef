@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import batched
 from typing import Any
 
@@ -383,6 +383,15 @@ class PipelineJobData:
         if self.pending is None or self.pending.data.data_id != data_id:
             raise ValueError(f"unknown data_id {data_id!r}")
         return self.pending
+
+    def reserve_whole_request(self, data_id: str) -> None:
+        """Reserve every sample that the request of the handed out data names, so that ``acknowledge`` consumes them.
+        ``ValueError``: ``data_id`` is not the handed out data, or it trains no request."""
+        held = self.reservation(data_id)
+        request = held.data.request
+        if not isinstance(request, TrainingRequest):
+            raise ValueError(f"job data {data_id!r} trains no queued request")
+        self.pending = replace(held, reserved_sample_ids=request.samples)
 
     def acknowledge(self, data_id: str) -> frozenset[str]:
         """The commit that submits the job data's job consumed it: return the consumed IDs, ``sample:<id>`` for each

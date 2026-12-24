@@ -119,12 +119,10 @@ class NamedModelHandler(HttpInferenceHandler):
             timeout_s=entry.timeout_s,
             error_label=label,
             native_apis=(entry.api,),
+            allow_redirects=False,
         )
         self.label = label
         self.redaction = KeyRedaction(entry.api_key)
-
-    def post_arguments(self, artifact: InferenceArtifact | None, path: str, payload: dict[str, Any]) -> dict[str, Any]:
-        return {**super().post_arguments(artifact, path, payload), "allow_redirects": False}
 
     def status_error(self, status: int, body: str, retry_after: str | None = None) -> UpstreamStatusError:
         if status < 400:

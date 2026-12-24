@@ -32,16 +32,9 @@ from reef.control.operations import recipe_evaluations, recipe_tasks
 from reef.control.operations.recipe_actions import ActionConflictError
 from reef.control.scenario.scenario import Scenario
 from reef.core.errors import CommitPendingError
-from reef.core.tasks.harbor import write_harbor_task
 from reef.core.work.evaluation import RECIPE_ROUND_KIND_CONTRACT
 from reef.harness.harbor.rollouts import RolloutRow
 from reef.inference.startup import StartupFailedError
-from reef.protocol.samples.generator import DesignerRequest, TaskGenerationRequest
-from reef.samples.generator import designer as reef_designer
-from reef.samples.generator import harbor
-from reef.samples.generator.designer import Designer, DesignerAnswer
-from reef.samples.generator.server import ProposalJob
-from reef.samples.generator.wire import task_from_document
 from reef.storage.data.queries import ItemFilter
 
 EXAMPLE = RECIPE.parent / "examples" / "tinker"
@@ -91,43 +84,33 @@ def designer_module(monkeypatch: pytest.MonkeyPatch) -> Iterator[ModuleType]:
 # --------------------------------------------------------------------------------------------- the prompts and replies
 
 
-class ScriptedDesigner(Designer):
-    """The Designer of Reef's generator, which answers each call with ``text``."""
-
-    def __init__(self, text: str) -> None:
-        self.text = text
-
-    def answer(self, messages, *, scenario, model, tags) -> DesignerAnswer:
-        return DesignerAnswer(self.text, "designer-1")
-
-    def report(self, record_id, *, scenario, score, metadata) -> str:
-        raise AssertionError("no test reports a proposal")
-
-
-def without_nonces(prompt: str) -> str:
-    return re.sub(r"\[(BEGIN|END) (.*?) [0-9a-f]{8}", r"[\1 \2", prompt)
-
-
 @pytest.mark.unit
 @pytest.mark.parametrize("skill", [None, "repair"])
 @pytest.mark.parametrize("grounding", ["", "how a cron table works", "how a cron table works " * 300])
-def test_a_prompt_is_the_one_of_reefs_generator_with_the_experience(
+def test_a_prompt_holds_the_target_the_limits_the_experience_and_the_grounding(
     skill: str | None, grounding: str, designer_module: ModuleType
 ) -> None:
-    fields = {"skill": skill, "difficulty": "hard", "turn_limit": 9}
-    prompt = designer_module.designer_prompt(DESCRIPTION, experience="LAST TIME: ok", grounding=grounding, **fields)
-    request = DesignerRequest(
-        TaskGenerationRequest((), DESCRIPTION),
-        experience_text="LAST TIME: ok",
-        grounding=grounding or None,
-        **fields,
+    prompt = designer_module.designer_prompt(
+        DESCRIPTION, skill=skill, difficulty="hard", turn_limit=9, experience="LAST TIME: ok", grounding=grounding
     )
-    system, user = reef_designer.designer_messages(request)
-    assert system["content"] == designer_module.SYSTEM_PROMPT
-    assert without_nonces(prompt) == without_nonces(user["content"])
+    target = DESCRIPTION if skill is None else f"repair ({DESCRIPTION})"
+    first, limits, experience, *rest = prompt.split("\n\n")
+    assert first.endswith(f"that tests: {target}.")
+    assert limits.startswith("DIFFICULTY: hard. The agent has at most 9 turns;")
+    assert experience == "LAST TIME: ok"
+    assert rest[0].startswith("GROUNDING: ") == bool(grounding)
+    # The prompt holds the first characters of a long document and says how many it cut.
+    kept, limit = grounding.strip(), designer_module.GROUNDING_CHARS
+    assert kept[:limit] in prompt and (len(kept) <= limit or kept[: limit + 1] not in prompt)
+    assert ("were cut" in prompt) == (len(kept) > limit)
+    assert prompt.endswith(designer_module.OUTPUT_TEXT)
 
 
 SOUND = json.loads(reply(1).split("```json\n")[1].split("\n```")[0])
+
+
+def with_key(key: str, value: object) -> str:
+    return f"```json\n{json.dumps({**SOUND, key: value})}\n```\n"
 
 
 def with_file(section: str, path: str, text: object) -> str:
@@ -139,68 +122,102 @@ def with_dockerfile(text: str) -> str:
 
 
 TMUX = "FROM python:3.12-slim\nRUN apt-get install -y tmux\n"
-REPLIES = {
-    "sound": reply(1),
-    "without a hint": reply(1, hint=False),
-    "a hint over lines": reply(1, hint="look\n  under /var"),
-    "windows line ends": with_file("tests", "check.py", "a\r\nb\r\n"),
-    "more files": with_file("environment", "conf/app/a.conf", "x = 1\n"),
-    "a real line break in a string": reply(1).replace("\\nRUN", "\nRUN"),
-    "a file that a glob copies": reply(
-        1, environment={"Dockerfile": TMUX + 'COPY *.conf /etc/\nCOPY ["a.conf", "/etc/"]\n', "a.conf": "x"}
+#: Each reply that holds a task, with the text of some of the task's files.
+SOUND_REPLIES: dict[str, tuple[str, dict[str, str]]] = {
+    "sound": (reply(1), {"solution/hint.txt": SOUND["hint"] + "\n"}),
+    "a hint over lines": (with_key("hint", "look\n  under /var"), {"solution/hint.txt": "look under /var\n"}),
+    "windows line ends": (with_file("tests", "check.py", "a\r\nb\r\n"), {"tests/check.py": "a\nb\n"}),
+    "more files": (
+        with_file("environment", "conf/app/a.conf", "x = 1\n"),
+        {"environment/conf/app/a.conf": "x = 1\n"},
     ),
-    "flags before the words": with_dockerfile(TMUX + "COPY --chown=1:1 --chmod=755 a.conf /etc/\n"),
-    "a stage and a URL": with_dockerfile(TMUX + "COPY --from=other /a /a\nADD https://x.test/a /a\n"),
-    "a continued line": with_dockerfile(
-        "FROM ubuntu:24.04\nRUN apt-get update && \\\n  # why\n  apt-get install tmux\n"
+    "a real line break in a string": (
+        reply(1).replace("\\nRUN", "\nRUN"),
+        {"environment/Dockerfile": SOUND["environment"]["Dockerfile"]},
     ),
-    "empty": "  ",
-    "no json": "I cannot do this.",
-    "not valid json": '```json\n{"instruction": }\n```',
-    "an unknown key": reply(1, notes="x"),
-    "no instruction": reply(1, instruction=" "),
-    "a short instruction": reply(1, instruction="do it"),
-    "an instruction that is no text": reply(1, instruction=3),
-    "no verifier": reply(1, tests={}),
-    "a verifier without a reward": reply(1, tests={"test.sh": "exit 0\n"}),
-    "a solution without a command": reply(1, solution={"solve.sh": "# nothing\n"}),
-    "files that are no object": reply(1, environment=["Dockerfile"]),
-    "a file that is no text": with_file("tests", "a.json", {"a": 1}),
-    "a path above the task": with_file("tests", "../a", "x"),
-    "a path of five levels": with_file("tests", "a/b/c/d/e", "x"),
-    "a hint among the files": with_file("solution", "hint.txt", "x"),
-    "a hint that is no text": reply(1, hint=["x"]),
-    "a lone surrogate": reply(1, hint="\ud83d"),
-    "a heredoc": with_dockerfile(TMUX + "RUN cat <<EOF > /a\nhello\nEOF\n"),
-    "a Dockerfile without FROM": with_dockerfile("RUN install tmux\n"),
-    "a Dockerfile without tmux": with_dockerfile("FROM ubuntu:24.04\nRUN true\n"),
-    "a missing source": with_dockerfile(TMUX + "COPY ./a.conf environment/b.conf /etc/\n"),
-    "a scaffold line": with_dockerfile(TMUX + "# Install or copy over any environment dependencies here\n"),
+    "a file that a glob copies": (
+        reply(1, environment={"Dockerfile": TMUX + 'COPY *.conf /etc/\nCOPY ["a.conf", "/etc/"]\n', "a.conf": "x"}),
+        {"environment/a.conf": "x"},
+    ),
+    "a stage and a URL": (with_dockerfile(TMUX + "COPY --from=other /a /a\nADD https://x.test/a /a\n"), {}),
+    "a continued line": (
+        with_dockerfile("FROM ubuntu:24.04\nRUN apt-get update && \\\n  # why\n  apt-get install tmux\n"),
+        {},
+    ),
+}
+#: Each reply that holds no task, with a part of its refusal.
+REFUSED_REPLIES = {
+    "flags before the words": (
+        with_dockerfile(TMUX + "COPY --chown=1:1 --chmod=755 a.conf /etc/\n"),
+        "COPY 'a.conf' names no file under environment/",
+    ),
+    "empty": ("  ", "the reply is empty"),
+    "no json": ("I cannot do this.", "holds no ```json block with an object"),
+    "not valid json": ('```json\n{"instruction": }\n```', "is not valid JSON"),
+    "an unknown key": (with_key("notes", "x"), "keys the task has no place for: notes"),
+    "no instruction": (with_key("instruction", " "), "instruction must be non-empty text"),
+    "a short instruction": (with_key("instruction", "do it"), "the instruction has fewer than 80 characters"),
+    "an instruction that is no text": (with_key("instruction", 3), "instruction must be non-empty text"),
+    "no verifier": (with_key("tests", {}), "tests must hold a non-empty test.sh"),
+    "a verifier without a reward": (with_key("tests", {"test.sh": "exit 0\n"}), "no file under tests/ names"),
+    "a solution without a command": (
+        with_key("solution", {"solve.sh": "# nothing\n"}),
+        "solution/solve.sh has no command",
+    ),
+    "files that are no object": (with_key("environment", ["Dockerfile"]), "must be an object of file paths to text"),
+    "a file that is no text": (with_file("tests", "a.json", {"a": 1}), "tests/a.json must be text"),
+    "a path above the task": (with_file("tests", "../a", "x"), "a file the task cannot hold: '../a'"),
+    "a path of five levels": (with_file("tests", "a/b/c/d/e", "x"), "a file the task cannot hold: 'a/b/c/d/e'"),
+    "a hint among the files": (with_file("solution", "hint.txt", "x"), "must not name hint.txt"),
+    "a hint that is no text": (with_key("hint", ["x"]), "hint must be non-empty text"),
+    "a lone surrogate": (with_key("hint", "\ud83d"), "hint is not valid text"),
+    "a heredoc": (with_dockerfile(TMUX + "RUN cat <<EOF > /a\nhello\nEOF\n"), "a heredoc body"),
+    "a Dockerfile without FROM": (with_dockerfile("RUN install tmux\n"), "the Dockerfile needs FROM"),
+    "a Dockerfile without tmux": (with_dockerfile("FROM ubuntu:24.04\nRUN true\n"), "does not install tmux"),
+    "a missing source": (
+        with_dockerfile(TMUX + "COPY ./a.conf environment/b.conf /etc/\n"),
+        "COPY './a.conf' names no file under environment/",
+    ),
+    "a scaffold line": (
+        with_dockerfile(TMUX + "# Install or copy over any environment dependencies here\n"),
+        "an untouched scaffold line in Dockerfile",
+    ),
 }
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("text", REPLIES.values(), ids=REPLIES)
-def test_a_reply_becomes_the_task_or_the_refusal_of_reefs_generator(
-    text: str, designer_module: ModuleType, tmp_path: Path
+@pytest.mark.parametrize(("text", "holds"), SOUND_REPLIES.values(), ids=SOUND_REPLIES)
+def test_a_sound_reply_becomes_a_harbor_task(
+    text: str, holds: dict[str, str], designer_module: ModuleType, tmp_path: Path
 ) -> None:
-    request = DesignerRequest(TaskGenerationRequest((), DESCRIPTION), skill="repair", difficulty="easy")
-    job = ProposalJob(ScriptedDesigner(text), request, scenario="s", model="active", generation=3, index=7, tags={})
-    former = asyncio.run(job.run())
-    try:
-        files = designer_module.task_files(text)
-    except designer_module.ReplyRefusedError as exc:
-        assert former["task"] is None and former["refusal"] == f"reply refused: {exc}"
-        return
-    assert former["task"] is not None, former["refusal"]
-    task = task_from_document(former["task"])
+    files = designer_module.task_files(text)
+    assert files.items() >= holds.items()
     path = designer_module.write_task(files, tmp_path, generation=3, index=7, skill="repair", difficulty="easy")
-    written = write_harbor_task(task, tmp_path / "former")
-    made, expected = (tomllib.loads((task_path / "task.toml").read_text()) for task_path in (path, written))
-    # Reef's own table names the Designer's record, which the calls of a round do not leave.
-    expected["metadata"].pop("reef")
-    assert path.name == written.name and made == expected
-    assert files == task.files and designer_module.content_hash(files) == harbor.content_hash(task)
+    assert path.name == "harbor-00003-007-repair"
+    assert {name: (path / name).read_text(encoding="utf-8") for name in files} == files
+    assert tomllib.loads((path / "task.toml").read_text(encoding="utf-8")) == {
+        "version": "1.0",
+        "metadata": {"generation": 3, "step": 0, "index": 7, "skill": "repair", "difficulty": "easy"},
+        "agent": {"timeout_sec": 900},
+        "verifier": {"timeout_sec": 300, "user": "root"},
+        "environment": {"cpus": 1, "memory_mb": 2048, "storage_mb": 2048, "gpus": 0, "network_mode": "no-network"},
+    }
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("text", "refusal"), REFUSED_REPLIES.values(), ids=REFUSED_REPLIES)
+def test_a_reply_without_a_sound_task_is_refused_with_the_reason(
+    text: str, refusal: str, designer_module: ModuleType
+) -> None:
+    with pytest.raises(designer_module.ReplyRefusedError, match=re.escape(refusal)):
+        designer_module.task_files(text)
+
+
+@pytest.mark.unit
+def test_two_tasks_with_one_content_hash_differ_only_in_the_hint(designer_module: ModuleType) -> None:
+    texts = (reply(1), reply(1, hint=False), reply(2))
+    same, without_hint, other = (designer_module.content_hash(designer_module.task_files(text)) for text in texts)
+    assert same == without_hint != other
 
 
 @pytest.mark.unit
@@ -268,14 +285,17 @@ def test_a_comment_or_a_continued_line_is_no_instruction(designer_module: Module
 
 
 @pytest.mark.unit
-def test_the_block_of_a_reply_is_the_one_that_reefs_generator_finds(designer_module: ModuleType) -> None:
-    # Reef's pattern finds the block in one search, whose time grows with the square of the reply.
+def test_the_block_of_a_reply_is_the_one_that_a_single_pattern_finds(designer_module: ModuleType) -> None:
+    # One pattern can find the block in one search, but its time grows with the square of the reply.
+    block = re.compile(
+        r"^[ \t]*```[^\n{]*(?:\r?\n)?[ \t]*(\{.*?\})[ \t]*(?:\r?\n)?[ \t]*```", re.DOTALL | re.MULTILINE
+    )
     pieces = ("```", "```json", "{", "}", "\n", "\r\n", " ", "\t", "a", "`")
     draw = random.Random(7)
     found = 0
     for _ in range(20_000):
         text = "".join(draw.choices(pieces, k=draw.randrange(4, 16)))
-        expected = reef_designer.JSON_BLOCK.search(text)
+        expected = block.search(text)
         start = designer_module.BLOCK_START.search(text)
         end = None if start is None else designer_module.BLOCK_END.search(text, start.end())
         assert (None if end is None else text[start.end() - 1 : end.start() + 1]) == (
@@ -323,9 +343,6 @@ def test_paths_that_one_file_system_folds_together_are_refused(
     paths: tuple[str, str], designer_module: ModuleType
 ) -> None:
     text = reply(1, tests={**SOUND["tests"], **dict.fromkeys(paths, "x")})
-    request = DesignerRequest(TaskGenerationRequest((), DESCRIPTION))
-    job = ProposalJob(ScriptedDesigner(text), request, scenario="s", model="active", generation=0, index=0, tags={})
-    assert asyncio.run(job.run())["task"] is None
     with pytest.raises(designer_module.ReplyRefusedError, match="twice"):
         designer_module.task_files(text)
 

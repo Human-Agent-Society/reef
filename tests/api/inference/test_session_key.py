@@ -1,10 +1,12 @@
-"""The session key of a model call: the inference service sets ``REQUEST_SESSION_KEY`` from the request's
-``x-reef-session-key`` header while the handler answers, and resets it afterwards."""
+"""What a handler reads of the request that it answers: ``REQUEST_SESSION_KEY``, which the inference service sets from
+the ``x-reef-session-key`` header and resets afterwards, and a context variable of the deployment's own authorizer."""
 
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
+import json
+from collections.abc import AsyncIterator, Mapping, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -12,14 +14,17 @@ from typing import Any
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
+from aiohttp.typedefs import Middleware
 from tests.support.coordination import memory_coordination
 
+from reef.core.http.auth import Caller, PublicRoute, RequestAuthorizer, RouteTarget, create_authentication_middleware
 from reef.core.serving import ServedArtifact
 from reef.core.work.inference import ACTIVE, ScenarioModel
 from reef.inference.api.served_models import ServedModelsCache
 from reef.inference.api.service import InferenceReplica
 from reef.inference.contracts import InferenceHandler
 from reef.inference.engine_contracts import FixedEngineClients
+from reef.inference.http import HttpInferenceHandler, UpstreamRequestHeaders
 from reef.inference.types import REQUEST_SESSION_KEY, InferenceArtifact, InferenceStream
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
@@ -68,9 +73,11 @@ class SessionKeyHandler(InferenceHandler):
         return InferenceStream(status=200, headers={"Content-Type": "text/event-stream"}, chunks=chunks(), close=close)
 
 
-def replica_client(tmp_path: Path, handler: InferenceHandler, after: list[str | None]) -> TestClient:
-    """A client of one route that answers through an ``InferenceReplica`` with ``handler``. The route keeps in
-    ``after`` the session key that its task sees after ``answer`` returns or raises."""
+def replica_client(
+    tmp_path: Path, handler: InferenceHandler, after: list[str | None], *, middlewares: Sequence[Middleware] = ()
+) -> TestClient:
+    """A client of one route that answers through an ``InferenceReplica`` with ``handler``, behind ``middlewares``.
+    The route keeps in ``after`` the session key that its task sees after ``answer`` returns or raises."""
     coordination = memory_coordination()
     number = coordination.control_lease.acquire("control-1").number
     coordination.served_models.write(
@@ -91,7 +98,7 @@ def replica_client(tmp_path: Path, handler: InferenceHandler, after: list[str | 
         finally:
             after.append(REQUEST_SESSION_KEY.get())
 
-    app = web.Application()
+    app = web.Application(middlewares=middlewares)
     app.cleanup_ctx.append(replica.connections.while_app_runs)
     app.router.add_post("/v1/chat/completions", chat)
     return TestClient(TestServer(app))
@@ -138,3 +145,62 @@ def test_the_session_key_is_reset_after_a_call_that_fails(tmp_path: Path) -> Non
     reply = call(tmp_path, handler, {"x-reef-session-key": "session-1"}, BODY)
     assert reply == CallResult(502, [None])
     assert handler.session_keys == ["session-1"]
+
+
+#: The tenant of the request that runs in this context, or None: a context variable of the deployment, not of Reef.
+TENANT: ContextVar[str | None] = ContextVar("TENANT", default=None)
+
+
+class TenantAuthorizer(RequestAuthorizer):
+    """Read each bearer token as the name of its tenant."""
+
+    async def authorize(self, request: web.Request, route: PublicRoute | None, target: RouteTarget) -> Caller:
+        tenant = request.headers["Authorization"].removeprefix("Bearer ")
+        TENANT.set(tenant)
+        return Caller(tenant)
+
+
+class TenantHeaders(UpstreamRequestHeaders):
+    """Name the tenant of the request to the provider."""
+
+    def headers(self, artifact: InferenceArtifact, path: str) -> Mapping[str, str]:
+        return {"x-tenant": TENANT.get() or "none"}
+
+
+@pytest.mark.unit
+def test_the_upstream_headers_read_what_the_authorizer_set_for_their_own_request(tmp_path: Path) -> None:
+    tenants = {"tenant-0": False, "tenant-1": True, "tenant-2": False, "tenant-3": True}
+
+    async def run() -> None:
+        all_arrived = asyncio.Barrier(len(tenants))
+
+        async def complete(request: web.Request) -> web.Response:
+            await all_arrived.wait()
+            message = {"role": "assistant", "content": request.headers["x-tenant"]}
+            if (await request.json()).get("stream"):
+                chunk = {"choices": [{"index": 0, "delta": message, "finish_reason": "stop"}]}
+                body = f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n"
+                return web.Response(text=body, content_type="text/event-stream")
+            return web.json_response({"choices": [{"index": 0, "message": message}]})
+
+        provider = web.Application()
+        provider.router.add_post("/v1/chat/completions", complete)
+        async with TestServer(provider) as server:
+            handler = HttpInferenceHandler(str(server.make_url("")), request_headers=TenantHeaders(), timeout_s=10)
+            authentication = create_authentication_middleware(None, authorizer=TenantAuthorizer())
+            async with replica_client(tmp_path, handler, [], middlewares=[authentication]) as client:
+
+                async def ask(tenant: str, stream: bool) -> str:
+                    response = await client.post(
+                        "/v1/chat/completions",
+                        json={**BODY, "stream": stream},
+                        headers={"x-reef-scenario": SCENARIO, "Authorization": f"Bearer {tenant}"},
+                    )
+                    assert response.status == 200
+                    return await response.text()
+
+                answers = await asyncio.gather(*(ask(tenant, stream) for tenant, stream in tenants.items()))
+        for tenant, answer in zip(tenants, answers, strict=True):
+            assert [name for name in tenants if name in answer] == [tenant]
+
+    asyncio.run(run())

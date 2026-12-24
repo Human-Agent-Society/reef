@@ -4,7 +4,6 @@ from contextlib import closing
 
 import pytest
 from tests.support.coordination import memory_coordination
-from tests.support.fixed_recipe import FixedRecipe
 from tests.support.harness_jobs import deployed_live
 from tests.support.runtime_stubs import DeclaredFacts
 
@@ -15,7 +14,6 @@ from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.harness import harness_manifest
-from reef.control.recipe.base import Recipe
 from reef.control.scenario.live_objects import LiveObjects, harness_adapter
 from reef.core.errors import ScenarioNotFoundError
 from reef.harness.adapters import get_adapter
@@ -37,21 +35,20 @@ def pull_delivery(rules: str | None) -> LiveObjects:
     return LiveObjects(harness=DeclaredFacts(PI_FACTS.component_spec(), start, name="harness"))
 
 
-def _dispatcher(tmp_path, *, recipe, live: LiveObjects | None = None) -> Dispatcher:
+def _dispatcher(tmp_path, *, live: LiveObjects | None = None) -> Dispatcher:
     dispatcher = assemble_dispatcher(
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         live=live,
         local_artifact_dir=tmp_path / "local",
         scenario_storage=SQLiteScenarioStorage(None),
         coordination=memory_coordination(),
-        recipes=FixedRecipe(recipe),
     ).start()
     dispatcher.lifecycle.registry.get_or_create("delivery")
     return dispatcher
 
 
 def test_the_manifest_serves_the_artifact_rendered_or_as_its_source_tree(tmp_path) -> None:
-    with closing(_dispatcher(tmp_path, recipe=Recipe(), live=pull_delivery("rule"))) as dispatcher:
+    with closing(_dispatcher(tmp_path, live=pull_delivery("rule"))) as dispatcher:
         rendered = harness_manifest(dispatcher, "delivery")
         assert rendered["files"] == PI_RULES_RENDER
         assert rendered["artifact_id"]
@@ -66,7 +63,7 @@ def test_the_manifest_serves_the_artifact_rendered_or_as_its_source_tree(tmp_pat
 
 
 def test_current_files_rejects_a_weights_scenario_without_materializing(tmp_path, monkeypatch) -> None:
-    with closing(_dispatcher(tmp_path, recipe=Recipe())) as dispatcher:
+    with closing(_dispatcher(tmp_path)) as dispatcher:
 
         def fail_materialize(ref):
             raise AssertionError("weights artifact must not be materialized for a files read")
@@ -82,7 +79,7 @@ def test_manifest_error_distinguishes_a_scenario_without_a_published_tree(tmp_pa
     # A scenario exists and its recipe has a harness components, but its snapshot holds no tree yet. The message must
     # tell the operator that nothing has been published, not that the components is missing.
     with (
-        closing(_dispatcher(tmp_path, recipe=Recipe(), live=pull_delivery(None))) as dispatcher,
+        closing(_dispatcher(tmp_path, live=pull_delivery(None))) as dispatcher,
         pytest.raises(ArtifactNotFoundError, match="holds no harness tree"),
     ):
         harness_manifest(dispatcher, "delivery")
@@ -121,9 +118,9 @@ def test_scenario_list_names_the_harness_adapter(dispatcher_stack, tmp_path) -> 
     (tmp_path / "harness").mkdir()
     (tmp_path / "weights").mkdir()
     harness = dispatcher_stack.enter_context(
-        _dispatcher(tmp_path / "harness", recipe=Recipe(), live=deployed_live(harness={"adapter": "claude"}))
+        _dispatcher(tmp_path / "harness", live=deployed_live(harness={"adapter": "claude"}))
     )
-    weights = dispatcher_stack.enter_context(_dispatcher(tmp_path / "weights", recipe=Recipe()))
+    weights = dispatcher_stack.enter_context(_dispatcher(tmp_path / "weights"))
     assert [(row["scenario"], row["adapter"]) for row in harness.scenarios.list()] == [("delivery", "claude")]
     assert all("adapter" not in row for row in weights.scenarios.list())
     # A registered scenario that is not in memory, as while it loads or after its preload failed, names it too.

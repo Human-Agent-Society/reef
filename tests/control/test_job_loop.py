@@ -11,35 +11,27 @@ from pathlib import Path
 
 import pytest
 from tests.support.component_trainers import advance_job
+from tests.support.harbor_tasks import task_for
 from tests.support.records import memory_records
 from tests.support.request_training import queue_trainer_request, request_trainer
 from tests.support.runtime_stubs import STUB_ROOT
 from tests.support.samples import open_sample_store
-from tests.support.samples_service import make_samples
-from tests.support.task_service_stubs import task_for
-from tests.support.threshold_pipeline import ThresholdJobData, ThresholdSamples
 from tests.support.training_deployment import LocalFacts
 from tests.support.trajectories import policy_trajectory
 
 from reef.artifact.artifact import Artifact
 from reef.control.trainers.job_loop import JobLoop, JobLoopState, RunningJob
 from reef.control.trainers.pipeline import TrainingPipeline
-from reef.control.trainers.pipeline_job_data import PipelineStores
 from reef.control.trainers.trainer import Trainer
 from reef.core.errors import CommitPendingError, TrainingStartRefusedError
 from reef.core.tasks.harbor import write_harbor_task
 from reef.core.training_jobs import JobStatus, SavedCheckpoint
 from reef.core.training_request import TrainingRequest
 from reef.protocol.base import ReefError
-from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.training.job_data import JobData, JobOutcome
-from reef.samples.base import SampleStage
-from reef.samples.context import PipelineContext
-from reef.samples.reports import ReportStage
 from reef.storage.data.items import NewItem
 from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.data.training_job import TrainingJob
-from reef.storage.scenario.record_items import ItemRecordStore
 from reef.storage.sql.data.store import SQLiteDataStore
 from reef.train.component import ScenarioRoot, TrainingComponent
 from reef.train.jobs.base import Jobs
@@ -152,6 +144,24 @@ def test_a_ready_batch_is_one_submitted_job_whose_commit_consumes_it(component):
     # The next job of the same trainer is another job, even with the same data from the same start.
     later = loop.submit(JobLoopState("fake:base", finished_jobs=1, last_job=FINISHED), batch(), PARAMETERS)
     assert later.result.training_job_id != job.job_id
+
+
+@pytest.mark.unit
+def test_a_request_names_one_job_whatever_changes_between_two_submissions(component):
+    loop = loop_with(component)
+    state = JobLoopState("fake:base")
+
+    def job_id(request_id: str, state: JobLoopState, name: str = "one", parameters=PARAMETERS) -> str:
+        request = TrainingRequest("prefer tests", "session-1", "artifact-1", id=request_id)
+        return loop.job_id(state, state.start, replace(batch(name), request=request), parameters)
+
+    first = job_id("r1", state)
+    assert first == job_id("r1", JobLoopState("fake:base", finished_jobs=1, last_job=FINISHED))
+    assert first == job_id("r1", JobLoopState("fake:other"), "two", {"learning_rate": 0.5})
+    assert first != job_id("r2", state)
+    beside = JobLoop(component, scenario=loop.scenario, scenario_component="harness")
+    request = TrainingRequest("prefer tests", "session-1", "artifact-1", id="r1")
+    assert first != beside.job_id(state, "fake:base", replace(batch(), request=request), PARAMETERS)
 
 
 @pytest.mark.unit
@@ -634,100 +644,6 @@ def test_a_job_loop_closes_only_the_data_store_that_it_made(component):
 
 
 # Automatic training: these tests end with the ``auto`` training mode.
-
-
-def scored_records() -> ItemRecordStore:
-    """A record store with one inference and its report: one ready batch for the threshold pipeline."""
-    records = memory_records("math")
-    records.append(
-        AgentRecord.create(
-            scenario="math",
-            request_type=RequestType.INFERENCE,
-            payload={"tokens": [1, 2], "loss_mask": [0, 1], "rollout_log_probs": [-0.2]},
-            agent_record_id="i1",
-        )
-    )
-    records.append(
-        AgentRecord.create(
-            scenario="math",
-            request_type=RequestType.REPORT,
-            payload={"score": 1.0, "references": ["i1"]},
-            agent_record_id="r1",
-            references=("i1",),
-        )
-    )
-    return records
-
-
-class EndedJobs(ThresholdSamples):
-    """Threshold samples whose stage keeps each job outcome the pipeline gives it, in order (``outcomes``)."""
-
-    def __init__(self, context: PipelineContext) -> None:
-        super().__init__(context)
-        self.outcomes: list[JobOutcome] = []
-
-    def make_stage(self, context: PipelineContext) -> SampleStage:
-        return EndedJobsStage(self, context)
-
-
-class EndedJobsStage(ReportStage):
-    samples: EndedJobs
-
-    def job_ended(self, outcome: JobOutcome) -> None:
-        self.samples.outcomes.append(outcome)
-
-
-@pytest.mark.unit
-def test_the_pipeline_learns_a_jobs_outcome_exactly_when_the_commit_of_its_end_settles(component, tmp_path):
-    stages: list[EndedJobs] = []
-
-    def pipeline(context: PipelineContext, stores: PipelineStores) -> TrainingPipeline:
-        stages.append(EndedJobs(context))
-        return TrainingPipeline(
-            context,
-            stores=stores,
-            samples=stages[-1],
-            jobs=ThresholdJobData(context, None, 1),
-        )
-
-    trainer = Trainer.build(
-        "math", scored_records(), pipeline_factory=pipeline, job_loop=loop_with(component), root=STUB_ROOT
-    )
-    [ended] = stages
-    make_samples(trainer)
-    submitted = advance_job(trainer.jobs)
-    trainer.jobs.settle_commit(trainer.jobs.prepare_commit(submitted))
-    [job] = component.jobs
-    saved = SavedCheckpoint(0, str(tmp_path / "0"), None, content="stored:0")
-    component.statuses[job.job_id] = JobStatus(job.job_id, "running", (saved,))
-    published = advance_job(trainer.jobs)
-    trainer.jobs.settle_commit(trainer.jobs.prepare_commit(published))
-    assert ended.outcomes == [], "neither the submission nor a checkpoint publication ends the job"
-
-    metrics = {"rollout_rewards": {"task-a": [1.0, 0.0]}}
-    component.statuses[job.job_id] = JobStatus(job.job_id, "finished", (saved,), metrics)
-    finished = advance_job(trainer.jobs)
-    prepared = trainer.jobs.prepare_commit(finished)
-    assert ended.outcomes == [], "the end is not durable before its commit settles"
-    trainer.jobs.settle_commit(prepared)
-    assert ended.outcomes == [], "the samples service reads the end, not the commit"
-    make_samples(trainer)
-    assert ended.outcomes == [JobOutcome(job.job_id, "fake", "finished", metrics)]
-    trainer.jobs.settle_commit(prepared)
-    make_samples(trainer)
-    assert len(ended.outcomes) == 1, "a settled commit is not applied again"
-
-    # A restart can fall between the end's commit and the stage taking it: the next trainer gives it again.
-    restarted = Trainer.build(
-        "math",
-        scored_records(),
-        pipeline_factory=pipeline,
-        job_loop=loop_with(component),
-        algorithm_state=trainer.algorithm_state_dict(),
-    )
-    assert stages[-1].outcomes == [], "a control process that makes no samples never feeds the stage"
-    make_samples(restarted)
-    assert stages[-1].outcomes == ended.outcomes
 
 
 class TrajectoryAndTaskJobData(Jobs):

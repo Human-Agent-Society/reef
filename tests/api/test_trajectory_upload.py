@@ -12,8 +12,6 @@ from tests.support.trajectory_uploads import (
     DATA,
     HEADERS,
     TOKEN,
-    RenderingSamples,
-    UploadRecipe,
     atif,
     dispatcher_for,
     served,
@@ -160,24 +158,6 @@ def test_an_invalid_upload_is_refused_and_stores_nothing(tmp_path):
         assert dispatcher.data.store.query("s", ItemFilter(kind="trajectory")) == ()
 
     served(dispatcher, check)
-
-
-def test_a_trajectory_that_cannot_train_is_skipped_and_jobs_get_the_rendered_samples(tmp_path):
-    recipe = UploadRecipe(task_stage=RenderingSamples)
-    dispatcher = dispatcher_for(tmp_path, recipe)
-
-    async def check(client: TestClient) -> None:
-        await create_scenario(client)
-        # The write does not render the trajectories: the pipeline skips "bad" when it reads it.
-        response = await upload_trajectories(client, AUTH, "t1", "bad", "t2")
-        assert response.status == 201, await response.text()
-        await wait_for_batches(recipe.batches, 1)
-
-    served(dispatcher, check)
-    (batch,) = recipe.batches
-    assert [sample.trajectory["session_id"] for sample in batch.samples] == ["t1", "t2"]
-    training = {"tokens": [1, 2], "loss_mask": [1], "rollout_log_probs": []}
-    assert [sample.training for sample in batch.samples] == [training, training]
 
 
 def test_an_item_that_leaves_a_scenario_leaves_its_samples_and_the_item_stays(tmp_path):

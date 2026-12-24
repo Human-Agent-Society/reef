@@ -13,9 +13,9 @@ from types import SimpleNamespace
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from tests.support.artifact_evaluations import AUTH, TOKEN, ArtifactRuntime, created, finished, taken
+from tests.support.harbor_tasks import task_for
 from tests.support.polling import WAIT_SECONDS
 from tests.support.runtime_stubs import served_weights_live
-from tests.support.task_service_stubs import task_for
 from tests.support.trajectory_uploads import dispatcher_for
 
 from reef.control.api.app import assemble_evaluations, create_app
@@ -639,8 +639,17 @@ def test_retention_keeps_the_items_of_an_evaluation_until_the_retention_after_it
     sweeper.retention_seconds = 100.0
 
     def sweep_at(now: float) -> set[str]:
-        monkeypatch.setattr(work_retention, "time", SimpleNamespace(time=lambda: now))
-        sweeper.sweep()
+        # The queue's clock is an hour ahead of this process's clock, which gives an evaluation its end.
+        with monkeypatch.context() as patched:
+            patched.setattr(work_retention, "time", SimpleNamespace(time=lambda: now))
+            # Only the sweep sees that time: a worker would find its lease expired.
+            sweeping = threading.get_ident()
+            patched.setattr(
+                queue.database,
+                "current_time",
+                lambda: now + 3600 if threading.get_ident() == sweeping else time.time(),
+            )
+            sweeper.sweep()
         return {item.id for item in queue.items(EVALUATIONS_QUEUE, scenario="s")}
 
     async def run() -> None:

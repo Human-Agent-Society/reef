@@ -33,6 +33,9 @@ logger = logging.getLogger(__name__)
 #: Bound on one control call other than an engine start; a full-weight upload legitimately takes hours.
 CONTROL_TIMEOUT_S = 14_400
 HEALTH_TIMEOUT_S = 30
+#: How long a pause may take beyond the drain of the running requests: the wait for an earlier control call, and the
+#: pause of the engines themselves. Two health checks of ``HEALTH_TIMEOUT_S`` come before it.
+PAUSE_MARGIN_S = 300
 UPLOAD_STREAM_CHUNK_BYTES = 1024 * 1024
 
 
@@ -392,6 +395,9 @@ class RemoteInferenceBackend(InferenceBackend):
             health = self.control.call(*remote.HEALTH, timeout_s=HEALTH_TIMEOUT_S)
             if health.get("binding_uncertain") is True:
                 return
+            # The component bounds its drain, so a later answer is lost. The caller must not wait for it as for an upload.
+            self.control.call(*remote.PAUSE, timeout_s=self.service.drain_timeout_s + PAUSE_MARGIN_S)
+            return
         self.control.call(*remote.PAUSE)
 
     def resume(self) -> None:

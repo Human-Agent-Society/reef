@@ -16,9 +16,9 @@ from typing import Any
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
+from tests.support.harbor_tasks import task_for
 from tests.support.job_data import job_data_ref
 from tests.support.polling import async_wait_for_value
-from tests.support.task_service_stubs import task_for
 from tests.support.trajectory_uploads import (
     TOKEN,
     atif,

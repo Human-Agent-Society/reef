@@ -183,7 +183,7 @@ To improve a harness on fixed tasks with a scorer, use [GEPA](../../gepa/README.
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `trial_timeout_s` | number | 300 | The seconds of each trial of the agent |
-| `review_parts` | `all` or list of strings | `all` | A person activates each tree that changes a file of these parts of the adapter. `all` is every part. Name fewer only when you [trust every reporter](#who-can-change-the-harness). The parts that Reef always reviews need no entry. `[]` lets a tree with a new extension serve by itself |
+| `review_parts` | `all` or list of strings | `all` | A person activates each tree that changes a file of these parts of the adapter. `all` is every part. Name fewer only when you [trust every reporter](#who-can-change-the-harness). `[]` lets a tree with a new extension serve by itself |
 | `first_request_age_s` | number | 300 | The first round of a run leaves out older requests, so that a new run does not answer the requests of an earlier one again |
 
 Deployment file ([`configs/serve.yaml`](examples/configs/serve.yaml),
