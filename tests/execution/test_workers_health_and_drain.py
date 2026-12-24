@@ -5,7 +5,8 @@ from __future__ import annotations
 import asyncio
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
@@ -199,38 +200,51 @@ def test_service_application_healthz_reflects_worker_health(tmp_path) -> None:
     asyncio.run(run())
 
 
-def start_with_both_slots_busy(tmp_path, *, items: int) -> _NoopQueueWorker:
-    """A running worker whose two slots are busy, and that looks at the queue by itself only every minute."""
+class SlotEvent(threading.Event):
+    """The event of a freed slot; ``waited`` is set when the worker begins to wait for it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.waited = threading.Event()
+
+    def wait(self, timeout: float | None = None) -> bool:
+        self.waited.set()
+        return super().wait(timeout)
+
+
+@contextmanager
+def worker_with_busy_slots(tmp_path, *, items: int) -> Iterator[_NoopQueueWorker]:
+    """A running worker that waits for one of its two busy slots, and looks at the queue by itself only every minute."""
     worker = _make_worker(tmp_path, slots=2)
     worker.poll_seconds = 60.0
+    worker.slot_freed = SlotEvent()
     for number in range(items):
         worker.queue.append(NewWork("evaluations", f"item-{number}", "scenario-1", "rollout", {}))
-    worker.start()
-    wait_until(lambda: len(worker.queue.items("evaluations", states=("running",))) == 2)
-    return worker
-
-
-def test_a_worker_takes_the_next_item_as_soon_as_a_slot_is_free(tmp_path) -> None:
-    worker = start_with_both_slots_busy(tmp_path, items=3)
     try:
-        worker.release_item.set()
-        wait_until(lambda: len(worker.finished_items) == 3, timeout_seconds=10.0)
+        # Both items run before the thread starts, so its first look finds each slot busy.
+        assert worker.run_once() and worker.run_once()
+        wait_until(lambda: len(worker.queue.items("evaluations", states=("running",))) == 2)
+        worker.start()
+        assert worker.slot_freed.waited.wait(5.0)
+        yield worker
     finally:
         worker.release_item.set()
         worker.stop()
 
 
+def test_a_worker_takes_the_next_item_as_soon_as_a_slot_is_free(tmp_path) -> None:
+    with worker_with_busy_slots(tmp_path, items=3) as worker:
+        worker.release_item.set()
+        wait_until(lambda: len(worker.finished_items) == 3, timeout_seconds=10.0)
+
+
 def test_a_stop_ends_the_polls_of_a_worker_whose_slots_are_busy(tmp_path) -> None:
-    worker = start_with_both_slots_busy(tmp_path, items=2)
-    polls = worker.thread
-    try:
+    with worker_with_busy_slots(tmp_path, items=2) as worker:
+        polls = worker.thread
         worker.begin_stop()
         polls.join(timeout=4.0)
         assert not polls.is_alive()
         assert worker.finished_items == []
-    finally:
-        worker.release_item.set()
-        worker.stop()
 
 
 class PlainWorker(ServiceWorker):
