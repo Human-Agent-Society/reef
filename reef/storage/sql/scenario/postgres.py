@@ -68,7 +68,8 @@ class PostgresRecordDatabase:
 
     def __init__(self, database_url: str, *, schema: str = "reef_records") -> None:
         validate_postgres_schema(schema)
-        self._closed = False
+        #: True after ``close``; a transaction then raises ``RuntimeError``.
+        self.closed = False
         self._schema = schema
         metadata = MetaData(schema=schema)
         self._stores = Table(
@@ -208,7 +209,7 @@ class PostgresRecordDatabase:
     @contextmanager
     def transaction(self, *, read_only: bool = False) -> Iterator[Connection]:
         """Borrow a connection; readers get a consistent multi-query snapshot."""
-        if self._closed:
+        if self.closed:
             raise RuntimeError("PostgreSQL record database is closed")
         isolation = "REPEATABLE READ" if read_only else "READ COMMITTED"
         with (
@@ -239,8 +240,8 @@ class PostgresRecordDatabase:
             return storage_id
 
     def close(self) -> None:
-        if not self._closed:
-            self._closed = True
+        if not self.closed:
+            self.closed = True
             self._engine.dispose()
 
 
