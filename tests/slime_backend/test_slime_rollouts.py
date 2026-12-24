@@ -11,6 +11,7 @@ import dataclasses
 import fcntl
 import json
 import math
+import os
 import re
 import threading
 import urllib.error
@@ -847,6 +848,17 @@ def test_the_rollout_reader_skips_only_a_last_row_without_its_newline(tmp_path: 
 
 
 @pytest.mark.unit
+def test_the_repair_does_not_write_a_file_whose_last_row_is_complete(tmp_path: Path) -> None:
+    """The session of an earlier Reef appends without the lock, so a truncation could remove its new row."""
+    path = tmp_path / TASK_ROLLOUTS_FILE
+    path.write_text('{"task": "a"}\n', encoding="utf-8")
+    os.utime(path, ns=(1, 1))
+
+    remove_unfinished_rollout_row(tmp_path)
+
+    assert path.stat().st_mtime_ns == 1
+
+
 def test_the_repair_of_a_torn_row_keeps_a_row_that_a_surviving_session_appends(tmp_path: Path) -> None:
     """The rollout manager can outlive a driver and still append rows while the next driver repairs the file."""
     row = {"token": "t", "task": "add", "group_index": 0, "reward": 1.0, "assembled": True, "error": ""}

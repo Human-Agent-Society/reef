@@ -547,13 +547,17 @@ def remove_unfinished_rollout_row(directory: Path) -> None:
     the job calls this, before it generates rollouts. The rollout manager of the serving session can outlive a driver
     and still append the rows of its rollouts. It writes each row under the lock of the file (``append_rollout_row``),
     so this repair, which takes the same lock, never removes a complete row.
+    A session that an earlier Reef started writes without the lock, so the repair changes nothing in a file whose last
+    line is complete.
     """
     path = directory / TASK_ROLLOUTS_FILE
     if not path.exists():
         return
     with path.open("r+b") as handle:
         fcntl.flock(handle, fcntl.LOCK_EX)
-        handle.truncate(handle.read().rfind(b"\n") + 1)
+        content = handle.read()
+        if content and not content.endswith(b"\n"):
+            handle.truncate(content.rfind(b"\n") + 1)
 
 
 def append_rollout_row(directory: Path, row: Mapping[str, Any]) -> None:
