@@ -286,6 +286,10 @@ Restart and recovery
 Keep the `stores and checkpoints <production.rst#back-up-a-deployment>`__ on persistent storage. After a restart,
 training resumes from the last save, and unsaved work runs again. Read ``/reef/status`` to check recovery.
 
+If the training process dies in the middle of a Slime job, the job's driver process goes on. The restarted training
+service waits until that driver ends, and then resumes the job. The log says ``the Slime driver of an earlier component
+still trains it``. To stop waiting, stop that driver with SIGTERM.
+
 In ``/reef/status``, each scenario's ``artifact_head_sync`` says whether the artifact repository holds the latest
 commit: ``synchronized``, ``pending`` (the next commit tries again), or ``conflict`` (the repository head moved, for
 example because another process wrote to it).

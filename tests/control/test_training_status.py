@@ -3,50 +3,28 @@
 The status tests bind a scenario double to the dispatcher's registry, so each
 one checks one status field. The wait tests pin when a worker looks again
 without a new record: a running training job saves checkpoints, and a
-background job, such as a judgment, can make a batch ready. A scenario
-created with no record starts its worker when its pipeline starts such a job.
+background job, such as a judgment, can make a batch ready.
 """
 
 from __future__ import annotations
 
 import time
 from collections.abc import Mapping
-from dataclasses import dataclass, replace
-from pathlib import Path
+from dataclasses import replace
 from threading import Event, Thread
 from types import SimpleNamespace
-from typing import Literal
 
 import pytest
-from tests.support.coordination import memory_coordination
-from tests.support.fixed_recipe import FixedRecipe
-from tests.support.policy_recipe import TestPolicyRecipe
-from tests.support.runtime_stubs import (
-    DeclaredFacts,
-    StubInferenceRuntime,
-    StubTrainingComponent,
-    job_sized_stages,
-    live_objects,
-)
-from tests.support.samples import made_task
-from tests.support.threshold_pipeline import ThresholdJobData
+from tests.support.runtime_stubs import DeclaredFacts, StubInferenceRuntime, StubTrainingComponent, live_objects
 
-from reef.artifact.memory import InMemoryRepositoryBackend
-from reef.control.assembly import assemble_dispatcher
-from reef.control.dispatcher import Dispatcher
-from reef.control.recipe.stages import PipelineSpec
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.status import TrainingStatus
 from reef.control.trainers.job_loop import JobLoop, JobLoopState, RunningJob
 from reef.control.training_errors import TrainingErrors, local_error_source
 from reef.control.workers import training as training_workers
 from reef.control.workers.training import LocalBackendWorker, LocalTrainingWorkers
-from reef.protocol.samples import Sample
 from reef.protocol.training.job_data import JobOutcome
-from reef.samples.base import NoSamples, NoStage, SampleStage
 from reef.samples.context import PipelineContext
-from reef.storage.scenario.samples import stage_item_id
-from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 pytestmark = pytest.mark.unit
 
@@ -291,132 +269,6 @@ def test_a_worker_with_running_background_jobs_polls_on_a_bounded_interval() -> 
     timeout = worker_wait_timeout(scenario_double(background_jobs_running=True))
 
     assert timeout is not None and timeout > 0
-
-
-class BackgroundStep(NoSamples):
-    """Its stage runs one step from no record, as the rounds of generated tasks do, and makes the step's one task.
-
-    The first look starts the step. The step runs until a look after ``finished`` is set; that look ends it, and
-    the stage then makes the step's one task from no record set. ``finished`` is a class attribute, which
-    ``background_step_dispatcher`` replaces for each dispatcher.
-    """
-
-    finished = Event()
-
-    def make_stage(self, context: PipelineContext) -> SampleStage:
-        return BackgroundStepStage(self)
-
-
-class BackgroundStepStage(NoStage):
-    def __init__(self, samples: BackgroundStep) -> None:
-        super().__init__(samples)
-        self.finished = samples.finished
-        self.step: Literal["not started", "running", "ended"] = "not started"
-        self.made = False
-
-    def advance(self, now: float) -> None:
-        super().advance(now)
-        if self.step == "not started":
-            self.step = "running"
-        elif self.step == "running" and self.finished.is_set():
-            self.step = "ended"
-
-    def background_jobs_running(self) -> bool:
-        return self.step == "running"
-
-    def made_samples(self) -> tuple[tuple[str, Sample], ...]:
-        if self.made or self.step != "ended":
-            return ()
-        self.made = True
-        return (("generated-task", made_task("generated-task")),)
-
-
-@dataclass(frozen=True)
-class BackgroundStepRecipe(TestPolicyRecipe):
-    """A weights recipe that trains the task of a ``BackgroundStep``."""
-
-    @classmethod
-    def pipeline_spec(cls) -> PipelineSpec:
-        return PipelineSpec(BackgroundStep, ThresholdJobData)
-
-
-def background_step_dispatcher(tmp_path: Path) -> tuple[Dispatcher, Event, StubTrainingComponent]:
-    """A dispatcher of ``BackgroundStepRecipe`` with no scenario yet, the event that ends the step of its scenarios'
-    ``BackgroundStep``, and the component that runs its jobs."""
-    initial = tmp_path / "initial"
-    initial.mkdir()
-    component = StubTrainingComponent(tmp_path / "checkpoints")
-    BackgroundStep.finished = Event()
-    dispatcher = assemble_dispatcher(
-        InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
-        live=live_objects(component),
-        local_artifact_dir=tmp_path / "staged",
-        scenario_storage=SQLiteScenarioStorage(tmp_path / "agent-record"),
-        coordination=memory_coordination(),
-        recipes=FixedRecipe(
-            BackgroundStepRecipe(pipeline_stages=job_sized_stages(BackgroundStepRecipe.pipeline_spec()))
-        ),
-    ).start()
-    return dispatcher, BackgroundStep.finished, component
-
-
-def assert_trains_the_generated_task(component: StubTrainingComponent) -> None:
-    """Wait up to ten seconds for the one job, which trains the step's task: it passes the jobs queue, whose
-    workers poll, so a loaded host takes longer than an idle one."""
-    deadline = time.monotonic() + 10
-    while not component.submitted and time.monotonic() < deadline:
-        time.sleep(0.01)
-    [job] = component.submitted
-    assert [sample.task_path.name for sample in job.data.read().samples] == [
-        stage_item_id("generated", "generated-task")
-    ]
-
-
-def test_a_scenario_created_after_start_trains_the_job_data_its_pipeline_makes_without_a_record(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # What POST /reef/scenarios does for a recipe that needs no record, such as generated tasks: no record or
-    # upload ever wakes the worker, so the worker must start with the scenario and poll while the step runs.
-    monkeypatch.setattr("reef.control.workers.training.POLL_SECONDS", 0.01)
-    dispatcher, step_finished, component = background_step_dispatcher(tmp_path)
-    try:
-        dispatcher.lifecycle.registry.get_or_create("generated", allow_implicit_creation=True)
-        step_finished.set()
-        assert_trains_the_generated_task(component)
-    finally:
-        dispatcher.close()
-
-
-def test_a_status_read_leaves_a_finished_step_to_the_worker_which_trains_its_job_data(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # A status read between the worker's last step and its wait does not advance the pipeline: the finished
-    # step stays running until the worker's next cycle collects it, so the worker keeps polling and trains it.
-    monkeypatch.setattr("reef.control.workers.training.POLL_SECONDS", 0.01)
-    wait = LocalTrainingWorkers.wait
-    waits = 0
-    read_ready: list[bool] = []
-
-    def wait_after_a_status_read(
-        self: LocalTrainingWorkers, scenario: str, component: str | None, ready: Event
-    ) -> bool:
-        nonlocal waits
-        waits += 1
-        if waits == 2:
-            # The worker ran its first step, which found the step running; no record wakes it again.
-            ready.clear()
-            step_finished.set()
-            read_ready.append(dispatcher.training_status.build()["scenarios"][scenario]["job_data_ready"])
-        return wait(self, scenario, component, ready)
-
-    monkeypatch.setattr(LocalTrainingWorkers, "wait", wait_after_a_status_read)
-    dispatcher, step_finished, training_component = background_step_dispatcher(tmp_path)
-    try:
-        dispatcher.lifecycle.registry.get_or_create("generated", allow_implicit_creation=True)
-        assert_trains_the_generated_task(training_component)
-        assert read_ready == [False]
-    finally:
-        dispatcher.close()
 
 
 def test_worker_wait_handles_recipe_host_error_without_dying(

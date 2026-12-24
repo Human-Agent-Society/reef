@@ -17,7 +17,7 @@ from pathlib import Path
 from types import ModuleType
 
 import pytest
-from tests.support.harness_jobs import TEST_METHOD, build_harness_backend, head_of, with_harness_component
+from tests.support.harness_jobs import TEST_METHOD, HarnessJobs, build_harness_backend, harness_live, head_of
 from tests.support.harness_render import (
     NATIVE_SEED_FILES,
     NATIVE_SEED_TOOLS,
@@ -38,7 +38,6 @@ from tests.support.native_harness import (
 )
 from tests.support.trajectories import recorded_trajectory
 
-from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.control.scenario.live_objects import LiveObjects
 from reef.evaluation.harness.policy import ComparePolicy, NoEvaluationPolicy
 from reef.evaluation.harness.settings import EvaluationSettings
@@ -70,7 +69,7 @@ from reef.harness.tree.validate import validate_tree
 from reef.inference.http import InferenceProxyRuntime
 from reef.protocol.training.job_data import JobData
 from reef.train.harness_backend.backend import HarnessBackend
-from reef.train.harness_backend.settings import EvolutionSettings, HarnessDeploymentSettings
+from reef.train.harness_backend.settings import HarnessDeploymentSettings, HarnessJobSettings
 from reef.train.harness_backend.state import HarnessState
 
 NATIVE = get_adapter("native")
@@ -203,14 +202,11 @@ PASS_THROUGH_BWRAP = "import os, sys\nargv = sys.argv[sys.argv.index('--') + 1:]
 
 def native_backend(tmp_path: Path, model, method, score, tasks: tuple[str, ...]) -> HarnessBackend:
     """A native backend over the launcher, bound to ``model``, whose head is the seed's native files."""
-    recipe = HarnessEvolutionRecipe(
-        evolution=EvolutionSettings(method=TEST_METHOD),
-        evaluation_settings=EvaluationSettings(tasks=tasks),
-        seed=HarnessTree(NATIVE_SEED_FILES),
-        adapter="native",
+    jobs = HarnessJobs(
+        HarnessJobSettings(TEST_METHOD, EvaluationSettings(tasks=tasks)), HarnessTree(NATIVE_SEED_FILES)
     )
-    live = with_harness_component(
-        recipe,
+    live = harness_live(
+        jobs.settings,
         method,
         score=score,
         live=LiveObjects(runtime=InferenceProxyRuntime(model_path="fake", base_url=model.base_url, api_key="dummy")),
@@ -218,7 +214,7 @@ def native_backend(tmp_path: Path, model, method, score, tasks: tuple[str, ...])
             adapter="native", binary=_launcher(tmp_path), state_dir=str(tmp_path / "harness")
         ),
     )
-    return build_harness_backend(recipe, live, "demo")
+    return build_harness_backend(jobs, live, "demo")
 
 
 def _events(trajectory, type_):

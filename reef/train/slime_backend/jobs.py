@@ -3,12 +3,10 @@
 from __future__ import annotations
 
 import fcntl
-import logging
 from abc import abstractmethod
-from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 
 from reef.artifact.base_root import MODEL_INPUT
 from reef.protocol.samples import TaskSample
@@ -29,13 +27,10 @@ from reef.train.slime_backend.objectives.loss_families import (
 from reef.train.slime_backend.parameters import SlimeJobParameters
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 from reef.train.slime_backend.reef_adapters.training_job.storage import latest_megatron_iteration
-from reef.train.slime_backend.rollout_state import read_task_rollout_results, untrained_rollout_metrics
 from reef.train.slime_backend.rollouts import check_task_job_options
 from reef.train.slime_backend.single_job import BASE_START, JOBS_DIRECTORY, STARTS_DIRECTORY
 from reef.train.step_scheduling import StepScheduling
 from reef.train.task_rollouts import TooManyRolloutsFailedError, task_name
-
-logger = logging.getLogger(__name__)
 
 #: The rollout a job trains and the job's steps through it, written before the workers train it. Slime's own loop
 #: writes it before it generates the rollout, and again before the save with the checkpoint's retention reward.
@@ -55,47 +50,41 @@ DRIVER_ERROR_FILE = "driver-error.json"
 DRIVER_REFUSAL_FILE = "driver-refusal.json"
 #: The output of a job's drivers, in the job's directory.
 DRIVER_LOG = "driver.log"
+#: The empty file whose ``flock`` the driver of a job holds, in the job's directory. A driver can outlive the component
+#: that started it, and the kernel ends the lock only when the driver ends.
+DRIVER_LOCK_FILE = "driver.lock"
 #: The loss family that leaves the training signal to Slime (``reef.train.slime_backend.objectives.native``).
 SLIME_NATIVE_FAMILY = "slime"
 
 
-@contextmanager
-def refusal_lock(directory: Path) -> Iterator[None]:
-    """Exclude the other drivers of the job in ``directory`` while one reads and then replaces ``DRIVER_REFUSAL_FILE``.
-
-    A reader that does not write needs no lock, because ``write_json`` replaces the file in one step.
-    """
-    with (directory / f".{DRIVER_REFUSAL_FILE}.lock").open("a") as lock:
-        # Closing the file releases the lock, also when the driver dies.
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        yield
-
-
 def recorded_refusal(directory: Path) -> TooManyRolloutsFailedError | None:
-    """The refusal that a driver of the job in ``directory`` recorded, or None when no driver refused the job.
-
-    The message is that of ``DRIVER_REFUSAL_FILE``. The metrics cover the work of every driver of the job:
-
-    - The rollout metrics count all rollouts that the job recorded, also those that ended after the refusal. When the
-      rollouts cannot be read, they are the metrics of the refusal, and the log keeps the error.
-    - ``trained_steps`` is the larger count of the refusal and ``DRIVER_ERROR_FILE``. The drivers of a job continue
-      from the same checkpoints, so the counts overlap.
-    """
+    """The refusal in ``DRIVER_REFUSAL_FILE`` of the job in ``directory``, or None when no driver refused the job."""
     refusal = read_json(directory / DRIVER_REFUSAL_FILE)
-    if refusal is None:
-        return None
-    metrics = refusal["metrics"]
+    return None if refusal is None else TooManyRolloutsFailedError(refusal["error"], refusal["metrics"])
+
+
+def hold_job(directory: Path) -> TextIO:
+    """Wait until no other driver trains the job in ``directory``, and take the job's lock (``DRIVER_LOCK_FILE``).
+
+    The lock lasts until the caller closes the returned file or its process ends.
+    """
+    lock = (directory / DRIVER_LOCK_FILE).open("a")
     try:
-        results = read_task_rollout_results(directory)
-        if results:
-            # The refusal names each task of the job, also one without a reward.
-            metrics.update(untrained_rollout_metrics(list(metrics["rollout_rewards"]), results))
-    except (OSError, ValueError, TypeError, KeyError):
-        logger.exception("could not read the rollouts of the refused job %s", directory.name)
-    failure = read_json(directory / DRIVER_ERROR_FILE)
-    if failure is not None:
-        metrics["trained_steps"] = max(metrics["trained_steps"], failure["metrics"]["trained_steps"])
-    return TooManyRolloutsFailedError(refusal["error"], metrics)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+    except BaseException:
+        lock.close()
+        raise
+    return lock
+
+
+def has_running_driver(directory: Path) -> bool:
+    """Whether a driver holds the lock of the job in ``directory`` (``hold_job``)."""
+    with (directory / DRIVER_LOCK_FILE).open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        return False
 
 
 class SlimeJobs(LocalJobComponent):

@@ -17,7 +17,6 @@ from tests.support.task_service_stubs import task_for
 from tests.support.trajectory_uploads import dispatcher_for, served
 
 from reef.control.operations.recipe_rounds import ANSWERED_ROUNDS
-from reef.control.recipe.base import Recipe
 from reef.control.recipe.rounds.store import scenario_recipe_rounds, scenario_recipe_runs
 from reef.control.recipe.rounds.training import TrainingProgress
 from reef.core.recipe_rounds.round_values import RoundSummary
@@ -92,7 +91,7 @@ async def running_job(client: TestClient, component: HeldComponent, headers: dic
 def test_a_round_trains_the_train_tasks_of_a_benchmark_and_reads_their_rewards(tmp_path: Path) -> None:
     component = HeldComponent()
     runtime = StubInferenceRuntime(shared_by_training_scenarios=True)
-    dispatcher = dispatcher_for(tmp_path, Recipe(), live=live_objects(component, runtime))
+    dispatcher = dispatcher_for(tmp_path, live=live_objects(component, runtime))
     dispatcher.lifecycle.round_loop.stop()
 
     async def check(client: TestClient) -> None:

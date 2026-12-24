@@ -287,12 +287,12 @@ def test_json_schema_agrees_with_control_for_each_shipped_report_type() -> None:
 # ------------------------------------------------------------ ingress (mandatory)
 
 
-def _dispatcher(recipe: Recipe) -> Dispatcher:
+def _dispatcher(recipe: Recipe | None = None) -> Dispatcher:
     return assemble_dispatcher(
         InMemoryRepositoryBackend.factory(),
         scenario_storage=SQLiteScenarioStorage(),
         coordination=memory_coordination(),
-        recipes=FixedRecipe(recipe),
+        recipes=None if recipe is None else FixedRecipe(recipe),
     ).start()
 
 
@@ -358,7 +358,7 @@ def test_a_pipeline_refuses_a_report_that_breaks_the_recipes_schema() -> None:
 
 
 def test_a_refused_report_is_not_stored_and_its_id_stays_free(dispatcher_stack) -> None:
-    dispatcher = dispatcher_stack.enter_context(_dispatcher(Recipe()))
+    dispatcher = dispatcher_stack.enter_context(_dispatcher())
     for scenario_name, record_id, request_type in (
         ("other", "foreign", RequestType.INFERENCE),
         ("workload", "report-source", RequestType.REPORT),

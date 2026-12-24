@@ -12,10 +12,11 @@ of the job's objective and trains the job with ``SlimeJobRunner``
 ``driver-result.json``, with the seconds since the driver started (``driver_uptime_s``).
 
 The component can send another job ID as a JSON string on one line of standard input. The driver switches to
-that job's directory and log and trains on the same workers. On EOF or SIGTERM it releases its workers and
-placement or detaches from the serving session. A failed job exits with a non-zero status, writes its failure
-details to ``driver-error.json``, or to ``driver-refusal.json`` when too many of its rollouts failed, and logs the
-error.
+that job's directory and log and trains on the same workers. One driver at a time trains a job: it holds the
+lock of the job's directory until it ends, and a second driver of the job waits (``hold_job``). On EOF or
+SIGTERM it releases its workers and placement or detaches from the serving session. A failed job exits with a
+non-zero status, writes its failure details to ``driver-error.json``, or to ``driver-refusal.json`` when too many of
+its rollouts failed, and logs the error.
 
 ``--dispose SAVE_ROOT RAY_ADDRESS NAMESPACE`` disposes the session that the
 save root records: the component runs it when it closes.
@@ -23,6 +24,7 @@ save root records: the component runs it when it closes.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import signal
@@ -43,8 +45,7 @@ from reef.train.slime_backend.jobs import (
     DRIVER_LOG,
     DRIVER_REFUSAL_FILE,
     DRIVER_RESULT_FILE,
-    recorded_refusal,
-    refusal_lock,
+    hold_job,
 )
 from reef.train.slime_backend.rollout_group import SERVING_FILE
 from reef.train.slime_backend.runner import dispose_component_serving, start_slime_runner
@@ -70,6 +71,18 @@ def main(argv: Sequence[str] | None = None) -> None:
             "       python -m reef.train.slime_backend.driver --dispose SAVE_ROOT RAY_ADDRESS NAMESPACE"
         )
     directory = Path(arguments[0])
+    # A driver whose component died can still train the job, so this one waits before it reads or writes anything.
+    with contextlib.ExitStack() as held:
+        held.callback(hold_job(directory).close)
+        train_jobs(directory, held, started_at)
+
+
+def train_jobs(directory: Path, held: contextlib.ExitStack, started_at: float) -> None:
+    """Train the job in ``directory``, whose lock ``held`` closes, and then each job that the component sends.
+
+    ``started_at`` is the ``time.monotonic()`` of the driver's start. The driver takes the lock of each next job before
+    it reads or writes the job's directory, and keeps every lock until it released its workers.
+    """
     job = read_job(directory)
     settings_value = read_json(directory / DRIVER_FILE)
     if settings_value is None:
@@ -112,6 +125,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             if not request:
                 break
             directory = directory.with_name(json.loads(request))
+            held.callback(hold_job(directory).close)
             enter_job_directory(directory)
             job = read_job(directory)
             runner.prepare_next_job()
@@ -121,20 +135,18 @@ def main(argv: Sequence[str] | None = None) -> None:
         except Exception as cleanup:
             # The component reports a recorded error in place of the end of the log, so the error names the failure.
             if failed:
-                with refusal_lock(directory):
-                    for path in (directory / DRIVER_REFUSAL_FILE, directory / DRIVER_ERROR_FILE):
-                        recorded = read_json(path)
-                        if recorded is not None and "error" in recorded:
-                            error = f"{recorded['error']}; then closing the Slime runner failed: {cleanup}"
-                            write_json(path, {**recorded, "error": error})
+                for path in (directory / DRIVER_REFUSAL_FILE, directory / DRIVER_ERROR_FILE):
+                    recorded = read_json(path)
+                    if recorded is not None and "error" in recorded:
+                        error = f"{recorded['error']}; then closing the Slime runner failed: {cleanup}"
+                        write_json(path, {**recorded, "error": error})
             raise
 
 
 def record_failure(directory: Path, failure: Exception) -> None:
     """Record that the job in ``directory`` failed with ``failure``.
 
-    A ``TooManyRolloutsFailedError`` goes to ``DRIVER_REFUSAL_FILE``. Its ``trained_steps`` is at least that of a refusal
-    that another driver of the job recorded. Every other failure goes to ``DRIVER_ERROR_FILE``:
+    A ``TooManyRolloutsFailedError`` goes to ``DRIVER_REFUSAL_FILE``. Every other failure goes to ``DRIVER_ERROR_FILE``:
 
     - ``error`` and ``metrics`` of a ``JobFailedWithMetricsError``.
     - ``metrics`` that the runner wrote there when its training loop failed.
@@ -148,11 +160,7 @@ def record_failure(directory: Path, failure: Exception) -> None:
     if isinstance(failure, JobFailedWithMetricsError):
         metrics.update(failure.metrics)
     if isinstance(failure, TooManyRolloutsFailedError):
-        with refusal_lock(directory):
-            recorded = recorded_refusal(directory)
-            if recorded is not None:
-                metrics["trained_steps"] = max(metrics["trained_steps"], recorded.metrics["trained_steps"])
-            write_json(directory / DRIVER_REFUSAL_FILE, {"error": str(failure), "metrics": metrics})
+        write_json(directory / DRIVER_REFUSAL_FILE, {"error": str(failure), "metrics": metrics})
     elif isinstance(failure, JobFailedWithMetricsError):
         write_json(directory / DRIVER_ERROR_FILE, {"error": str(failure), "metrics": metrics})
     elif not (directory / DRIVER_ERROR_FILE).exists():

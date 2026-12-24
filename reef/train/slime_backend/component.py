@@ -88,6 +88,7 @@ from reef.train.slime_backend.jobs import (
     ROLLOUT_FILE,
     SlimeJobs,
     continued_rollout_id,
+    has_running_driver,
     objective_loss_family,
     recorded_refusal,
 )
@@ -167,7 +168,8 @@ class SlimeTrainingComponent(SlimeJobs):
     cancel or
     ``close`` stops the driver (SIGTERM, then SIGKILL after
     ``DRIVER_STOP_TIMEOUT_S``); a closed job resumes in a new driver after a
-    restart.
+    restart. When the component's process dies, its driver goes on with the job. The next component then waits until
+    that driver ends (``wait_for_driver``), and resumes the job from the last checkpoint.
 
     The component's save root, ``root``, holds the jobs, the start of the startup weights and the serving session.
     A job trains in the save root of its start (``save_root_of``): its scenario's save root under
@@ -584,19 +586,30 @@ class SlimeTrainingComponent(SlimeJobs):
         if self.args.megatron_config_path is not None:
             role_config = Path(self.args.megatron_config_path).read_bytes()
             write_json(directory / ROLE_CONFIG_FILE, {"sha256": hashlib.sha256(role_config).hexdigest()})
-        # A driver of an earlier component can still run, and refuse the job during the download.
-        refusal = recorded_refusal(directory)
-        if refusal is not None:
-            raise refusal
         (directory / DRIVER_RESULT_FILE).unlink(missing_ok=True)
         (directory / DRIVER_ERROR_FILE).unlink(missing_ok=True)
         # An idle driver can end before it opens the log, whose end the error of a failed driver quotes.
         (directory / DRIVER_LOG).touch()
 
+    def wait_for_driver(self, job: TrainingJob, directory: Path) -> bool:
+        """Wait until no driver of an earlier component trains ``job``, whose directory is ``directory``.
+
+        Return False when the job was cancelled or the component closes before that.
+        """
+        if has_running_driver(directory):
+            logger.warning("job %s waits: the Slime driver of an earlier component still trains it", job.job_id)
+            while has_running_driver(directory):
+                if self.stopping(directory):
+                    return False
+                time.sleep(1)
+        return True
+
     def run(self, job: TrainingJob, directory: Path) -> Mapping[str, Any]:
         with self.idle_driver_lock:
             self.reusable_job = job
         try:
+            if not self.wait_for_driver(job, directory):
+                return {}
             self.write_driver_files(job, directory)
             continued = self.continued_driver(job)
         except Exception:
@@ -616,9 +629,6 @@ class SlimeTrainingComponent(SlimeJobs):
                     return {}
                 if (directory / ROLLOUT_FILE).exists() or (directory / DRIVER_RESULT_FILE).exists():
                     raise
-                refusal = recorded_refusal(directory)
-                if refusal is not None:
-                    raise refusal from exc
                 failure = read_json(directory / DRIVER_ERROR_FILE)
                 if failure is not None and "error" in failure:
                     raise

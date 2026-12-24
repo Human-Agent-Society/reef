@@ -830,6 +830,20 @@ def test_the_jobs_metrics_report_each_tasks_rewards_and_the_removed_rollouts() -
 
 
 @pytest.mark.unit
+def test_the_rollout_reader_skips_only_a_last_row_without_its_newline(tmp_path: Path) -> None:
+    """A driver that ended during a write leaves such a row. Any other row must be a rollout."""
+    row = {"token": "t", "task": "add", "group_index": 0, "reward": 1.0, "assembled": True, "error": ""}
+    path = tmp_path / TASK_ROLLOUTS_FILE
+    path.write_text(json.dumps(row) + '\n{"token": "t", "ta')
+    (result,) = read_task_rollout_results(tmp_path)
+    assert result.task == "add"
+    for damaged in ('{"token": "t", "ta\n', "null\n"):
+        path.write_text(json.dumps(row) + "\n" + damaged)
+        with pytest.raises(ValueError):
+            read_task_rollout_results(tmp_path)
+
+
+@pytest.mark.unit
 def test_read_task_rollout_results_accepts_lines_without_cause(tmp_path: Path) -> None:
     legacy_line = {
         "token": "t",

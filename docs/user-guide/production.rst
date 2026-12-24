@@ -169,6 +169,76 @@ Reef's workers take no new work, and the call waits at most 60 seconds for the w
 first part of a stop: the workers do not take work again.
 ``get_dispatcher`` works with the combined app and with the control app.
 
+Authorize requests with your own users
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+By default a request needs a token of ``reef.tokens``. To let your own users in, pass a ``RequestAuthorizer`` to
+``build_app``. Reef calls ``authorize`` with the request, its route and the scenario or owner that it acts on. Return
+a ``Caller`` to accept the request. Raise ``RequestStatusError`` with status 401, 403 or 503 to refuse it.
+
+Reef checks the credentials that it signs itself, such as `client tokens <../reference/http-api.rst#client-tokens>`__
+and page links, before it calls ``authorize``. A valid one opens its own routes without your authorizer. So a user whom
+your authorizer refuses can still use a client token until the token ends.
+
+.. code-block:: python
+
+   from aiohttp import web
+   from reef.assembly import (
+       BearerTokenAuthorizer,
+       Caller,
+       PublicRoute,
+       RequestAuthorizer,
+       RouteTarget,
+       ServiceSettings,
+       build_app,
+   )
+
+
+   class UserAuthorizer(RequestAuthorizer):
+       def __init__(self, user_scenarios: dict[str, str], service_tokens: tuple[str, ...]) -> None:
+           self.user_scenarios = user_scenarios  # The scenario that each user key may read.
+           self.services = BearerTokenAuthorizer(service_tokens)
+
+       async def authorize(self, request: web.Request, route: PublicRoute | None, target: RouteTarget) -> Caller:
+           user_key = request.headers.get("x-user-key")
+           # Without this check, an empty key in user_scenarios would accept an empty header.
+           scenario = self.user_scenarios.get(user_key) if user_key else None
+           if scenario is not None and route is not None and route.access == "read" and target.scenario == scenario:
+               return Caller(principal=f"user:{scenario}")
+           return await self.services.authorize(request, route, target)
+
+
+   def data_service(settings: ServiceSettings, user_scenarios: dict[str, str]) -> web.Application:
+       if not any(settings.tokens):
+           raise ValueError("Set reef.tokens: without tokens, BearerTokenAuthorizer accepts every request.")
+       authorizer = UserAuthorizer(user_scenarios, settings.tokens)
+       return build_app(settings, service="data", authorizer=authorizer)
+
+Your authorizer also decides about the tokens of ``reef.tokens``. The example accepts them with
+``BearerTokenAuthorizer``, which accepts every request when it has no token. So the example refuses to start without
+one. Reef also needs ``reef.tokens`` to sign page links and download URLs.
+
+In a split deployment that sets ``data.url``, the other services read the data service with the first token of
+``reef.tokens``, or with the token that the ``data.credentials`` plugin gives for the scenario. Your authorizer must
+accept that token on each route that they read. If it refuses a read, that read fails with ``TaskStoreError``.
+
+Before you send traffic to the new data service, check these routes with the token that the other services send. Use
+the HTTPS address of ``data.url``, because the request carries the token:
+
+.. code:: bash
+
+   # DATA_URL: the value of data.url. DATA_TOKEN: the token that the other services send for this scenario.
+   for route in "task-store?name=generated-tasks" "task-store/documents?name=generated-tasks" \
+       "task-store/state-documents?name=generated-tasks&prefix=" "samples" "record-reads?record_id=none"; do
+     printf 'Authorization: Bearer %s' "$DATA_TOKEN" |
+       curl -q -sS -o /dev/null -w "%{http_code} $route\n" -H @- "${DATA_URL%/}/reef/scenarios/<scenario>/$route"
+   done
+
+``curl`` reads the header from its standard input, so the token is not in the list of processes. ``-q`` skips your
+``curl`` configuration file, which could write the header to a trace file. Each line must start with 200. A 401 or a
+403 means that your authorizer refused the read. If ``data.credentials`` gives a different token for each scenario,
+repeat the check for a scenario of each kind that your authorizer treats differently.
+
 Route the requests
 ~~~~~~~~~~~~~~~~~~
 

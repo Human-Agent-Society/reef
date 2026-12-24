@@ -2,11 +2,8 @@
 
 from __future__ import annotations
 
-from tests.support import records
+from tests.support import records, request_training
 from tests.support.coordination import memory_coordination
-from tests.support.fixed_recipe import FixedRecipe
-from tests.support.policy_recipe import TestPolicyRecipe
-from tests.support.polling import became_true
 from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent, live_objects
 
 from reef.artifact.memory import InMemoryRepositoryBackend
@@ -103,28 +100,19 @@ def dispatcher(tmp_path, *, experiment_tracker=None, job_defaults=None):
         experiment_tracker=experiment_tracker,
         scenario_storage=SQLiteScenarioStorage(tmp_path / "agent-record"),
         coordination=memory_coordination(),
-        recipes=FixedRecipe(TestPolicyRecipe()),
     ).start()
     return value, runtime, backend_factory
 
 
 def finished_jobs(dispatcher: Dispatcher) -> int:
     """The number of training jobs that scenario ``math`` finished, as ``GET /reef/status`` reports it."""
-    dispatcher.lifecycle.registry.get_or_create("math")
-    return dispatcher.training_status.build()["scenarios"]["math"]["finished_jobs"]
+    return request_training.finished_jobs(dispatcher, "math")
 
 
 def train(dispatcher: Dispatcher, index: int) -> None:
-    """Accept job ``index``'s records, answered by the artifact that scenario ``math`` serves, and wait until the
-    job it submits ends.
+    """File the training request of job ``index`` on one uploaded trajectory of scenario ``math``, and wait until the
+    job ends.
 
     A job commits three times: its submission, the decision on its checkpoint, and its end.
     """
-    finished = finished_jobs(dispatcher)
-    dispatcher.records.accept_record(
-        inference(index, dispatcher.lifecycle.registry.get_or_create("math").serving_artifact_id())
-    )
-    dispatcher.records.accept_record(report(index))
-    # Each check builds the whole status, so a shorter interval mostly takes processor time from the job.
-    if not became_true(lambda: finished_jobs(dispatcher) > finished, timeout_seconds=10.0, interval_seconds=0.02):
-        raise AssertionError("async training did not finish its job")
+    request_training.train_on_request(dispatcher, "math", f"t{index}")

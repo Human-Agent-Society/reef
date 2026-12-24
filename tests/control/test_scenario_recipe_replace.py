@@ -252,3 +252,21 @@ def test_set_recipe_on_unloaded_scenario_unloads_published_instance_when_scenari
     assert dispatcher.settings.set_recipe("math", mounted) == {"recipe": mounted}
     assert dispatcher.storage.read_settings("math").recipe == mounted
     assert dispatcher.lifecycle.registry.require("math").recipe_setting == mounted
+
+
+def test_the_settings_report_the_recipes_job_parameters_over_the_components_defaults(tmp_path: Path) -> None:
+    with closing(
+        assemble_dispatcher(
+            InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
+            live=live_objects(StubTrainingComponent(tmp_path / "checkpoints", job_defaults={"batch_size": 4})),
+            local_artifact_dir=tmp_path / "staged",
+            scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
+            coordination=memory_coordination(),
+            recipes=PolicyRecipes(),
+        ).start()
+    ) as dispatcher:
+        dispatcher.lifecycle.registry.get_or_create("math")
+        # What a job of each kind trains with: the recipe names the objective, and the component the batch size.
+        assert dispatcher.settings.scenario_settings("math")["job_parameters"] == {
+            kind: {"objective": "sft", "batch_size": 4} for kind in ("trajectory", "task")
+        }

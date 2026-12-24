@@ -12,8 +12,15 @@ from urllib.parse import urlencode
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
-from tests.support.harness_jobs import IdleMethod, configured_live, evolution_config, harness_recipe
-from tests.support.harness_service import harness_dispatcher, mode_mount
+from tests.support.harness_jobs import IdleMethod, harness_jobs
+from tests.support.harness_recipes import (
+    configured_live,
+    evolution_config,
+    harness_dispatcher,
+    harness_recipe,
+    mode_mount,
+)
+from tests.support.harness_service import harness_dispatcher as harness_jobs_dispatcher
 from tests.support.task_service_stubs import task_for
 from tests.support.trajectory_uploads import TOKEN, dispatcher_for, served
 
@@ -162,6 +169,29 @@ def test_a_task_items_files_are_replaced_in_place_and_a_bad_replace_changes_noth
             assert (await client.put(target, headers=GZIP, data=body)).status == status
         assert (await client.put(url, headers=AUTH, data=b"{}")).status == 415
         assert dispatcher.data.store.read("s", "task-a").digest == replaced.digest
+
+    served(dispatcher, check)
+
+
+def test_a_scenario_without_a_recipe_takes_train_tasks_and_trains_nothing_on_its_own(tmp_path: Path) -> None:
+    dispatcher = harness_jobs_dispatcher(tmp_path, harness_jobs(tmp_path, IdleMethod())[1])
+    benchmarks = "/reef/namespaces/s/scenarios/s/benchmarks"
+
+    async def check(client: TestClient) -> None:
+        await create_scenario(client)
+        stored = await client.post(tasks_url(None, benchmarks=["practice"]), headers=GZIP, data=archive(tmp_path, "p"))
+        assert stored.status == 201, await stored.text()
+
+        # The scripts of a recipe run use the tasks, and nothing trains without a request.
+        held = await client.put(f"{benchmarks}/practice", headers=AUTH, json={"split": "train"})
+        assert held.status == 200, await held.text()
+        direct = await client.post(tasks_url("train"), headers=GZIP, data=archive(tmp_path, "t"))
+        assert direct.status == 201, await direct.text()
+        current = dispatcher.lifecycle.registry.require("s")
+        samples = dispatcher.storage.sample_store("s", current.store)
+        assert [task.sample_id for task in samples.imported_tasks(split="train")] == ["p", "t"]
+        assert [each.trainer.pipeline.context.training_mode for each in current.trainers] == ["manual"]
+        assert dispatcher.coordination.work_queue.items(JOBS_QUEUE, scenario="s") == ()
 
     served(dispatcher, check)
 

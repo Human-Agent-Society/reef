@@ -9,13 +9,11 @@ from pathlib import Path
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
-from tests.support.harness_jobs import changed_rules, harness_recipe, rebuilt_recipe
-from tests.support.harness_service import EchoInference, harness_dispatcher
+from tests.support.harness_jobs import HarnessJobs, changed_rules, harness_jobs
+from tests.support.harness_service import EchoInference, create_harness_scenario, harness_dispatcher, train_request
 
 from reef.control.api.app import create_app
 from reef.control.dispatcher import Dispatcher
-from reef.control.recipe.harness import HarnessEvolutionRecipe
-from reef.control.recipe.stages import PipelineSettings
 from reef.harness.runs.run import TaskResult
 from reef.harness.tree.tree import HarnessTree, TreePatch
 
@@ -23,6 +21,8 @@ from reef.harness.tree.tree import HarnessTree, TreePatch
 PATCHES = (TreePatch(changed_rules("marker rules\n")), TreePatch(changed_rules("marker marker rules\n")))
 #: The default seed: no files, so nothing is served before the first publish.
 EMPTY_SEED = HarnessTree({})
+#: The jobs of the scenario's training requests: a candidate that scores higher on one task wins.
+JOBS = HarnessJobs()
 HEADERS = {"x-reef-scenario": "delivery"}
 UPDATE_TIMEOUT_S = 10.0
 UPDATE_POLL_S = 0.01
@@ -32,36 +32,12 @@ def evaluate(task: str, result: TaskResult) -> float:
     return float(result.trajectory[-1]["rules"].count("marker"))
 
 
-def channel_dispatcher(
-    tmp_path: Path,
-    patches,
-    *,
-    seed: HarnessTree = EMPTY_SEED,
-    inference_stages: bool = False,
-    job_samples: int = 1,
-) -> Dispatcher:
-    """A ``delivery`` scenario whose method makes ``patches`` in order, then nothing; its root snapshot is
-    ``seed``, and each step takes ``job_samples`` traces."""
+def channel_dispatcher(tmp_path: Path, patches, *, seed: HarnessTree = EMPTY_SEED) -> Dispatcher:
+    """A ``delivery`` scenario whose method makes ``patches`` in order, then nothing; its root snapshot is ``seed``."""
     candidates = iter(patches)
-    stages: dict = (
-        {
-            "samples": {"module": "reef.samples.traces:InferenceSamples"},
-        }
-        if inference_stages
-        else {}
-    )
-    stages["jobs"] = {"config": {"job_samples": job_samples}}
-    recipe, live = rebuilt_recipe(
-        *harness_recipe(
-            tmp_path,
-            lambda workspace, services: next(candidates, None),
-            seed=seed,
-            score=evaluate,
-        ),
-        pipeline_stages=PipelineSettings.from_setting(stages, spec=HarnessEvolutionRecipe.pipeline_spec(), environ={}),
-    )
-    dispatcher = harness_dispatcher(tmp_path, recipe, live)
-    dispatcher.lifecycle.registry.get_or_create("delivery")
+    _, live = harness_jobs(tmp_path, lambda workspace, services: next(candidates, None), score=evaluate)
+    dispatcher = harness_dispatcher(tmp_path, live)
+    create_harness_scenario(dispatcher, "delivery", seed)
     return dispatcher
 
 
@@ -86,21 +62,17 @@ async def served(dispatcher: Dispatcher) -> AsyncIterator[TestClient]:
         dispatcher.close()
 
 
-async def scored_exchange(client: TestClient) -> None:
-    """One inference and its failing report: a batch of one, which wakes one step."""
-    body = {"messages": [{"role": "user", "content": "hi"}]}
-    response = await client.post("/v1/chat/completions", headers=HEADERS, json=body)
-    assert response.status == 200
-    receipt = response.headers["x-reef-agent-record-id"]
-    response = await client.post("/reef/report", headers=HEADERS, json={"score": 0.0, "references": [receipt]})
-    assert response.status == 200
+async def request_step(client: TestClient) -> None:
+    """One training request, which wakes one step."""
+    response = await client.post("/reef/train", headers=HEADERS, json=train_request("improve the rules", JOBS))
+    assert response.status == 200, await response.text()
 
 
 async def evaluated_step(client: TestClient) -> dict:
     """Drive one evaluated step through the wire; the manifest of the snapshot it published."""
     response = await client.get("/reef/harness", headers=HEADERS)
     previous = (await response.json())["artifact_id"] if response.status == 200 else None
-    await scored_exchange(client)
+    await request_step(client)
     deadline = asyncio.get_running_loop().time() + UPDATE_TIMEOUT_S
     while True:
         response = await client.get("/reef/harness", headers=HEADERS)
