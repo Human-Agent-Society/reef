@@ -272,16 +272,17 @@ class JobLoop:
         parameters: Mapping[str, Any],
         directory: JobDataRef | None = None,
     ) -> str:
-        """The ID of the job that ``state``'s trainer submits next: a hash of the scenario, the job's ordinal
-        (``state.finished_jobs``), the component, the start, the key of the data's rows, its request, and the
-        parameters that the recipe and the request give.
+        """The ID of the job that ``state``'s trainer submits next: a hash of the scenario, the component, the start,
+        the key of the data's rows, its request, and the parameters that the recipe and the request give. The ID of
+        an automatic job also hashes the job's ordinal (``state.finished_jobs``).
 
         The backend's own defaults (``TrainingBackendFacts.job_defaults``) are not in the hash, although ``submit``
         sends them with the job: a change of the deployment's defaults must not make a resubmission a second job.
 
-        Two jobs of one trainer never share an ID, even with the same data from the same start: their ordinals
-        differ, or they run at the same time for two requests. A resubmission after the service restarts names the
-        same job, so the component does not run it twice.
+        Two jobs of one trainer never share an ID, even with the same data from the same start: their requests
+        differ, or their ordinals when they have no request. A repeated submission names the same job, also after the
+        service restarts, so the component does not run it twice. The ID of a request's job leaves the ordinal out,
+        since another job can end between two submissions of the request.
 
         ``job_data_key`` stands for the rows: it is their content hash, so data with equal rows keeps one ID. It
         reads one row at a time, and the rows themselves never enter the hashed string. A request can name tens of
@@ -293,7 +294,7 @@ class JobLoop:
         # The data's number is process-local, so the key of its rows names the data.
         identity = {
             "scenario": self.scenario,
-            "job": state.finished_jobs,
+            "job": state.finished_jobs if data.request is None else None,
             "samples": job_data_key(data) if directory is None else directory.key,
             "request": data.request_to_dict(),
         }

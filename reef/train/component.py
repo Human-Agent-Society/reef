@@ -557,7 +557,8 @@ class TrainingComponent(ABC):
         start it cannot continue from, or parameters it does not accept), and
         ``RuntimeError`` after ``close``; nothing is recorded then. A component that asks another process to check
         the job raises ``JobCheckPendingError`` while the answer is not there; nothing is recorded then either, and
-        the trainer submits the same job again later.
+        the trainer submits the same job again later. The trainer also does so after any error but ``ValueError``,
+        since it cannot know whether the component recorded the job.
         """
 
     @abstractmethod

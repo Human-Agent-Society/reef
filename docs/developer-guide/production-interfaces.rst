@@ -820,6 +820,10 @@ A finished job without checkpoints makes no version.
    * - ``submit``
      - ``RuntimeError``
      - The component is closed
+   * - ``submit``
+     - Any other error
+     - The component may have the job or not. Reef submits the same job again. A training request fails when the
+       error still occurs after 10 minutes.
    * - ``status``
      - ``KeyError``
      - The component never got this job

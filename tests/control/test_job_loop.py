@@ -155,6 +155,19 @@ def test_a_ready_batch_is_one_submitted_job_whose_commit_consumes_it(component):
 
 
 @pytest.mark.unit
+def test_the_job_of_a_request_keeps_its_id_when_another_job_ends_before_a_repeated_submission(component):
+    """A trainer with concurrent jobs commits the end of one job between two submissions of a request."""
+    loop = loop_with(component)
+
+    def job_id(request_id: str, state: JobLoopState) -> str:
+        request = TrainingRequest("prefer tests", "session-1", "artifact-1", id=request_id)
+        return loop.job_id(state, "fake:base", replace(batch(), request=request), PARAMETERS)
+
+    first, later = JobLoopState("fake:base"), JobLoopState("fake:base", finished_jobs=1, last_job=FINISHED)
+    assert job_id("r1", first) == job_id("r1", later) != job_id("r2", later)
+
+
+@pytest.mark.unit
 def test_naming_a_job_hashes_the_key_of_its_rows_and_holds_no_row(component):
     """A request can name tens of thousands of trajectories, whose content is gigabytes, and the control process
     names the job. So the identity hashes the rows' key, and no string of the rows is ever built."""

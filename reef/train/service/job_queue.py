@@ -172,6 +172,9 @@ def status_from_item(item: WorkItem) -> JobStatus:
     return JobStatus(item.id, "running", checkpoints)
 
 
+#: The error of a job that another job of the same request replaced (``JobQueueComponent.submit``).
+REPLACED_JOB_ERROR = "another job of the same training request replaced it"
+
 #: The error of a job whose scenario was deleted.
 SCENARIO_DELETED_ERROR = "the scenario was deleted"
 
@@ -479,7 +482,11 @@ class JobQueueComponent(TrainingComponent):
 
         A job of a request that failed meanwhile, such as one that a client cancelled while control built the job's
         data, is cancelled as soon as it is in the queue. A cancel marks the request first and cancels its jobs
-        second, so one of the two finds the job."""
+        second, so one of the two finds the job.
+
+        A second call with the same job ID changes nothing, so control repeats a submission whose answer it lost. When
+        the start or the parameters changed before the repeat, the request has another job: the earlier job of the
+        request and component, which no commit recorded, is cancelled first."""
         if job.backend != self.facts.name:
             raise ValueError(f"the job is for {job.backend!r}, not the {self.facts.name!r} training component")
         if self.queue.read(JOBS_QUEUE, job.job_id) is not None:
@@ -494,6 +501,14 @@ class JobQueueComponent(TrainingComponent):
                 sources = filed.source_counts
             text, parameters = ("", {}) if filed is None else (filed.text, dict(filed.parameters))
             request = JobRequestSummary(job.request_id, text, parameters)
+            for item, earlier in unended_jobs(self.queue, job.scenario):
+                if (
+                    item.kind == job_kind(self.facts.name)
+                    and earlier.component == job.component
+                    and earlier.request is not None
+                    and earlier.request.id == job.request_id
+                ):
+                    self.queue.cancel(JOBS_QUEUE, item.id, REPLACED_JOB_ERROR)
         payload = JobPayload.of(job, request, sources)
         self.queue.append(
             JOB_KIND_CONTRACT.new_work(JOBS_QUEUE, job.job_id, job.scenario, job_kind(self.facts.name), payload)
@@ -580,6 +595,7 @@ class JobExperimentRecorder(ExperimentTracker):
 
 
 __all__ = [
+    "REPLACED_JOB_ERROR",
     "SCENARIO_DELETED_ERROR",
     "UNASKED_CHECK_ERROR",
     "UNASKED_CHECK_SECONDS",

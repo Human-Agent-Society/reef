@@ -142,7 +142,12 @@ Each entry of ``requires`` has:
 **When a request is done.** The training commit that uses it has ``training_request`` in its metrics.
 
 **When a request fails.** A failed request does not run again. Its commit has ``skipped: "request failed"`` and
-``error``, and the samples stay untrained.
+``error``, and the samples stay untrained. Reef cancels a job that the training service holds for it.
+
+**When Reef cannot submit the job.** A lost connection does not fail the request. The request stays ``queued``, and Reef
+submits the same job again, so the request trains once. ``error`` of `GET /reef/status <http-api-status.rst>`__ says so
+meanwhile. The request fails when the error still occurs after 10 minutes. A restart of control starts this time again.
+A job that the training backend refuses fails the request at once.
 
 Choose the data
 ~~~~~~~~~~~~~~~
@@ -414,9 +419,9 @@ the job's data, so use this list to show a request that waits.
        What the person asked for.
 
    ``state`` : string
-       ``queued`` until a commit takes the request. ``failed`` when its step failed or a person cancelled it. Else
-       ``consumed``: `List jobs`_ has the job whose ``request.id`` is this ID. The queue keeps a consumed request for
-       its retention time.
+       ``queued`` until a commit takes the request, also while Reef submits its job again. ``failed`` when its
+       step failed or a person cancelled it. Else ``consumed``: `List jobs`_ has the job whose ``request.id`` is this
+       ID. The queue keeps a consumed request for its retention time.
 
    ``error`` : string or null
        Why it failed; ``cancelled by request`` for a cancel.

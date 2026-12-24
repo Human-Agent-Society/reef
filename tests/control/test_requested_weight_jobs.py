@@ -30,7 +30,10 @@ from reef.control.trainers.job_loop import JobLoopState
 from reef.control.workers.work_retention import EndedWorkSweeper
 from reef.core.errors import CommitPendingError, TrainingStartRefusedError
 from reef.core.training_jobs import JobStatus
+from reef.core.work.queue import NewWork, WorkItem
 from reef.core.work.training import CHECKS_QUEUE, JOBS_QUEUE
+from reef.core.work.training_requests import TRAINING_REQUESTS_QUEUE
+from reef.data.http_client import RemoteQueueUnavailableError
 from reef.execution.listener import bind_listener
 from reef.execution.workers import SERVICE_NAMES
 from reef.storage.data.training_job import TrainingJob
@@ -39,7 +42,12 @@ from reef.storage.scenario.samples import consumed_sample_id
 from reef.storage.sql.coordination.store import open_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.component import SnapshotStart
-from reef.train.service.job_queue import SCENARIO_DELETED_ERROR, job_records_content
+from reef.train.service.job_queue import (
+    REPLACED_JOB_ERROR,
+    SCENARIO_DELETED_ERROR,
+    job_records_content,
+    scenario_requests,
+)
 from reef.train.service.worker import TrainingCheckWorker, TrainingJobWorker
 from reef.train.types.results import TrainingCommit
 
@@ -572,6 +580,170 @@ def test_a_submission_whose_record_fails_leaves_the_request_to_the_reloaded_trai
     assert job_events(rebuilt) == ["submitted", "checkpoint", "finished"]
 
 
+def lose_submission_answers(dispatcher: Dispatcher, monkeypatch: pytest.MonkeyPatch, *, count: int = 1) -> list[str]:
+    """Lose the answer of the next ``count`` submissions: the jobs queue stores the job, and the caller gets a
+    connection error. Return the list that gets the ID of each such job."""
+    queue = dispatcher.coordination.work_queue
+    append, lost = queue.append, []
+
+    def append_and_lose_the_answer(work: NewWork, *, now: float | None = None) -> WorkItem:
+        item = append(work, now=now)
+        if work.queue == JOBS_QUEUE and len(lost) < count:
+            lost.append(item.id)
+            raise RemoteQueueUnavailableError("the Data Service did not answer the queue request")
+        return item
+
+    monkeypatch.setattr(queue, "append", append_and_lose_the_answer)
+    return lost
+
+
+@pytest.mark.unit
+def test_a_submission_whose_answer_is_lost_is_repeated_and_records_the_same_job(
+    tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The jobs queue took the job, and the connection broke before its answer. The trainer submits the request again,
+    finds its job in the queue, and commits the result of that one job."""
+    monkeypatch.setattr("reef.control.workers.training.FIRST_RETRY_SECONDS", 0.05)
+    training = StubTrainingComponent(tmp_path / "checkpoints")
+    dispatcher = deployment.open(training, hold_local_cycles=False)
+    loaded(dispatcher)
+    lost = lose_submission_answers(dispatcher, monkeypatch)
+    request = file_request(dispatcher, "math", "t1")
+
+    def history() -> list[CommitRecord]:
+        return list(dispatcher.lifecycle.registry.get_or_create("math").store.history())
+
+    assert became_true(lambda: len(history()) == 3 or any("skipped" in (row.metrics or {}) for row in history()))
+    assert [(row.metrics or {}).get("training_job", {}).get("event") for row in history()] == [
+        "submitted",
+        "checkpoint",
+        "finished",
+    ], [row.metrics for row in history()]
+    assert history()[0].consumed_ids == {request, consumed_sample_id("t1")}
+    assert [job.job_id for job in training.submitted] == lost == [history()[0].training_job_id]
+
+
+@pytest.mark.unit
+def test_a_restart_after_a_lost_answer_records_the_job_that_the_queue_took(
+    tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Control stops between the submission and its record. The restarted control submits the request again."""
+    training = StubTrainingComponent(tmp_path / "checkpoints")
+    dispatcher = deployment.open(training)
+    scenario = loaded(dispatcher)
+    request = queue_request(scenario, "t1")
+    lost = lose_submission_answers(dispatcher, monkeypatch)
+    with pytest.raises(RemoteQueueUnavailableError):
+        checked_commit(scenario)
+    submitted_jobs(training, 1)
+    dispatcher.close()
+
+    scenario = loaded(deployment.open(training))
+    assert scenario.commit_number == 0
+    submit_job(scenario)
+    settle_job(scenario)
+    assert job_events(scenario) == ["submitted", "checkpoint", "finished"]
+    assert [(job.job_id, job.request_id) for job in training.submitted] == [(lost[0], request)]
+
+
+@pytest.mark.unit
+def test_a_new_start_after_a_lost_answer_replaces_the_job_that_the_queue_took(
+    tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The training start changes before the submission is repeated, so the request has another job. The first job is
+    in no commit, so it must not train beside the second one."""
+    training = StubTrainingComponent(tmp_path / "checkpoints")
+    dispatcher = deployment.open(training, components=WITHOUT_TRAINING)
+    scenario = loaded(dispatcher)
+    queue_request(scenario, "t1")
+    lost = lose_submission_answers(dispatcher, monkeypatch)
+    checks = deployment.check_worker(dispatcher, training)
+    checks.start()
+    try:
+        with pytest.raises(RemoteQueueUnavailableError):
+            checked_commit(scenario)
+        scenario = dispatcher.lifecycle.registry.reload("math")
+        scenario.artifact_changes.train_from(root_artifact(scenario))
+        submit_job(scenario)
+    finally:
+        checks.stop()
+    first, second = dispatcher.coordination.work_queue.items(JOBS_QUEUE)
+    assert (first.id, first.state, first.error) == (lost[0], "failed", REPLACED_JOB_ERROR)
+    assert second.state == "queued" and [job.job_id for job in loop_state(scenario).jobs] == [second.id]
+
+
+@pytest.mark.unit
+def test_a_request_whose_submissions_keep_failing_fails_and_leaves_no_job(
+    tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The time for repeated submissions is over. The request fails, the job that the queue took is cancelled before
+    the commit that consumes the request, and the next request trains."""
+    monkeypatch.setattr("reef.control.workers.training.FIRST_RETRY_SECONDS", 0.05)
+    monkeypatch.setattr("reef.control.workers.training.SUBMISSION_RETRY_SECONDS", 0.0)
+    training = StubTrainingComponent(tmp_path / "checkpoints")
+    dispatcher = deployment.open(training, hold_local_cycles=False, components=WITHOUT_TRAINING)
+    loaded(dispatcher)
+    lost = lose_submission_answers(dispatcher, monkeypatch)
+    queue = dispatcher.coordination.work_queue
+    checks = deployment.check_worker(dispatcher, training)
+    checks.start()
+    try:
+        request = file_request(dispatcher, "math", "t1")
+        file_request(dispatcher, "math", "t2")
+        assert became_true(lambda: len(queue.items(JOBS_QUEUE)) == 2)
+    finally:
+        checks.stop()
+    skipped = dispatcher.lifecycle.registry.get_or_create("math").store.history()[0]
+    assert skipped.consumed_ids == {request} and skipped.metrics is not None
+    assert skipped.metrics["skipped"] == "request failed"
+    assert "RemoteQueueUnavailableError" in skipped.metrics["error"]
+    first, second = queue.items(JOBS_QUEUE)
+    assert (first.id, first.state) == (lost[0], "failed") and second.state == "queued"
+
+
+@pytest.mark.unit
+def test_a_request_stays_queued_while_its_submission_is_repeated(
+    tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The training status says that the request is submitted again. The queue that cannot store the request's failure
+    does not lose the request either."""
+    monkeypatch.setattr("reef.control.workers.training.FIRST_RETRY_SECONDS", 0.05)
+    dispatcher = deployment.open(StubTrainingComponent(tmp_path / "checkpoints"), hold_local_cycles=False)
+    loaded(dispatcher)
+    queue = dispatcher.coordination.work_queue
+    read, write_metadata, away = queue.read, queue.write_metadata, threading.Event()
+
+    def read_or_fail(name: str, item_id: str) -> WorkItem | None:
+        if name == JOBS_QUEUE and away.is_set():
+            raise RemoteQueueUnavailableError("the Data Service did not answer the queue request")
+        return read(name, item_id)
+
+    def write_or_fail(name: str, *args: object, **fields: object) -> object:
+        if name == TRAINING_REQUESTS_QUEUE and away.is_set():
+            raise RemoteQueueUnavailableError("the Data Service did not answer the queue request")
+        return write_metadata(name, *args, **fields)
+
+    monkeypatch.setattr(queue, "read", read_or_fail)
+    monkeypatch.setattr(queue, "write_metadata", write_or_fail)
+    away.set()
+    file_request(dispatcher, "math", "t1")
+    errors = dispatcher.lifecycle.errors
+    assert became_true(
+        lambda: any("SubmissionRepeatedError: training request" in error for error in errors.snapshot()[0].values())
+    )
+    [listed] = scenario_requests(queue, "math")
+    assert (listed["state"], listed["error"]) == ("queued", None)
+
+    monkeypatch.setattr("reef.control.workers.training.SUBMISSION_RETRY_SECONDS", 0.0)
+    failures = errors.failure_count("math")
+    assert became_true(lambda: errors.failure_count("math") > failures + 1)
+    away.clear()
+    assert became_true(
+        lambda: job_events(dispatcher.lifecycle.registry.get_or_create("math"))
+        == ["submitted", "checkpoint", "finished"]
+    )
+
+
 @pytest.mark.unit
 def test_held_local_cycles_train_no_request_until_the_service_answers(tmp_path: Path, deployment: Deployment) -> None:
     training = StubTrainingComponent(tmp_path / "checkpoints")
@@ -663,7 +835,7 @@ def test_a_failed_request_of_a_scenario_that_is_gone_starts_no_worker(
     old = loaded(dispatcher)
     stop_workers(dispatcher, "math")
     dispatcher.lifecycle.delete_scenario("math")
-    monkeypatch.setattr(old.trainer, "fail_pending_request", lambda error: True)
+    monkeypatch.setattr(old, "fail_pending_request", lambda error, component: True)
     dispatcher.lifecycle.local_workers.fail_request(old, RuntimeError("rollout failed"), None)
     # A record selection that read the instance before the delete wakes its workers after it, without the lock.
     dispatcher.lifecycle.local_workers.wake(old)
