@@ -501,12 +501,23 @@ class TaskRolloutResult:
             raise ValueError("a sample that does not train needs its error")
 
 
-def read_task_rollout_results(directory: Path) -> tuple[TaskRolloutResult, ...]:
-    """The results in the job directory's ``TASK_ROLLOUTS_FILE``, in the order the rollouts ended."""
+def read_task_rollout_results_since(directory: Path, offset: int) -> tuple[tuple[TaskRolloutResult, ...], int]:
+    """The results appended to ``TASK_ROLLOUTS_FILE`` at or after byte ``offset``, and the new byte offset."""
     path = directory / TASK_ROLLOUTS_FILE
     if not path.exists():
-        return ()
-    return tuple(TaskRolloutResult(**json.loads(line)) for line in path.read_text(encoding="utf-8").splitlines())
+        return (), offset
+    with path.open("rb") as handle:
+        handle.seek(offset)
+        chunk = handle.read()
+    if not chunk:
+        return (), offset
+    results = tuple(TaskRolloutResult(**json.loads(line)) for line in chunk.decode("utf-8").splitlines() if line)
+    return results, offset + len(chunk)
+
+
+def read_task_rollout_results(directory: Path) -> tuple[TaskRolloutResult, ...]:
+    """The results in the job directory's ``TASK_ROLLOUTS_FILE``, in the order the rollouts ended."""
+    return read_task_rollout_results_since(directory, 0)[0]
 
 
 def check_rollout_can_train(results: Sequence[TaskRolloutResult], *, group_size: int) -> None:

@@ -36,9 +36,9 @@ def export_lora_adapter_tensors(
     collectives. ``save_lora_adapter_to_path`` checks the result.
     """
     return [
-        named_tensor
+        (name, _cpu_tensor(tensor))
         for chunk in weight_iterator.get_hf_weight_chunks(actor_weights, weight_type="lora")
-        for named_tensor in chunk
+        for name, tensor in chunk
     ]
 
 

@@ -384,6 +384,36 @@ def test_a_binary_scratch_file_and_the_links_of_an_install_leave_the_change_read
 
 
 @pytest.mark.unit
+def test_agent_run_read_prunes_excluded_directories(tmp_path, monkeypatch) -> None:
+    import os
+
+    workspace, services = agent_step(tmp_path, ModelBindings(served=ModelBinding(base_url="http://m", model="m")))
+    run = AgentRun(workspace, services, TREE, agent_of(tmp_path / "pi"))
+    harness = workspace.harness
+    (harness / "node_modules" / "pkg" / "deep").mkdir(parents=True)
+    (harness / "node_modules" / "pkg" / "deep" / "index.js").write_text("module.exports = {};\n")
+    (harness / ".git" / "objects" / "aa").mkdir(parents=True)
+    (harness / ".git" / "objects" / "aa" / "deadbeef").write_bytes(b"\x00\x01")
+    (harness / "empty_excluded" / "nested").mkdir(parents=True)
+    visited: list[str] = []
+    original_walk = os.walk
+
+    def recording_walk(top, *args, **kwargs):
+        for directory, subdirectories, names in original_walk(top, *args, **kwargs):
+            visited.append(Path(directory).relative_to(harness).as_posix())
+            yield directory, subdirectories, names
+
+    monkeypatch.setattr(os, "walk", recording_walk)
+    _candidate, unread = run.read()
+
+    assert unread == [
+        "harness/.git/ holds no file of the harness tree, so nothing in it is read",
+        "harness/node_modules/ holds no file of the harness tree, so nothing in it is read",
+    ]
+    assert not any(path.startswith(("node_modules", ".git", "empty_excluded")) for path in visited)
+
+
+@pytest.mark.unit
 def test_concurrent_tool_calls_pull_the_sandbox_tree_one_at_a_time(tmp_path) -> None:
     """pi runs the tool calls of one turn at once, and each pull replaces the tree's directory: they take turns, and
     every one answers from a whole copy."""
@@ -695,3 +725,54 @@ def test_gateway_validates_scripted_trials_and_preserves_online_tasks(upstream) 
         assert post(f"{gateway.base_url}/trial", {"task": "hello"}) == (200, b'{"task": "hello"}')
     finally:
         gateway.stop()
+
+
+@pytest.mark.unit
+def test_first_entry_in_directory_skips_unreadable_subdirectory(tmp_path: Path) -> None:
+    import os
+
+    if os.geteuid() == 0:
+        pytest.skip("root can still scan mode-000 directories")
+    blocked = tmp_path / "a_blocked"
+    blocked.mkdir()
+    readable = tmp_path / "b_readable"
+    readable.mkdir()
+    kept_file = readable / "item.txt"
+    kept_file.write_text("ok", encoding="utf-8")
+    blocked.chmod(0o000)
+    try:
+        assert reefine_agent.first_entry_in_directory(tmp_path) == kept_file
+    finally:
+        blocked.chmod(0o755)
+
+
+@pytest.mark.unit
+def test_agent_run_trial_rechecks_budget_after_workspace_lock(tmp_path: Path, upstream) -> None:
+    workspace, services = agent_step(tmp_path, served_of(upstream))
+    agent = agent_of(fake_pi(tmp_path), timeout_s=60.0)
+    gateway = ReefineGateway(
+        ModelBinding(base_url=upstream.url, model="m"), services.calls, no_tools(), provider_of(upstream)
+    )
+    run = AgentRun(workspace, services, TREE, agent)
+    run.gateway = gateway
+    run.deadline = time.monotonic() + 120.0
+    run.finish_seconds = 10.0
+    run.workspace_lock.acquire()
+    result: list[dict] = []
+
+    def invoke_trial() -> None:
+        result.append(run.trial(task="say hi"))
+
+    thread = threading.Thread(target=invoke_trial)
+    thread.start()
+    time.sleep(0.05)
+    # Simulate a snapshot consuming the remaining trial budget while holding workspace_lock.
+    run.deadline = time.monotonic() + 5.0
+    run.workspace_lock.release()
+    thread.join(timeout=5.0)
+
+    assert not thread.is_alive()
+    assert len(result) == 1
+    assert result[0]["ran"] is False
+    assert "budget exhausted" in result[0]["refusal"]
+    assert run.trials == 0

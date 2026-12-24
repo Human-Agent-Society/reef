@@ -36,7 +36,7 @@ from reef.control.api.app import create_app
 from reef.control.assembly import assemble_dispatcher
 from reef.control.recipe.base import Recipe
 from reef.control.recipe.composite import CompositeRecipe
-from reef.control.scenario.live_objects import LiveObjects, RuntimeLifecycle, close_runtimes
+from reef.control.scenario.live_objects import LiveObjects, close_runtimes
 from reef.control.scenario.registration import ModelStart
 from reef.control.workers import serving
 from reef.control.workers.serving import ServingWorker
@@ -64,6 +64,7 @@ from reef.inference.engine_clients import DeploymentEngineClients
 from reef.inference.engine_contracts import FixedEngineClients
 from reef.inference.engine_groups import EngineGroupLauncher, EngineGroupsRuntime, GroupBinding, engine_group_name
 from reef.inference.http import InferenceProxyRuntime
+from reef.inference.lifecycle import RuntimeLifecycle
 from reef.inference.null import NullInferenceRuntime
 from reef.inference.serving import FullWeightServingRuntime, OpenedEngines
 from reef.inference.startup import StartupFailedError, StartupStoppedError, redeploying, report_startup, stopping
