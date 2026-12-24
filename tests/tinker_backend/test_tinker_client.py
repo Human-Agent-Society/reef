@@ -20,8 +20,8 @@ from reef.integration.tinker.sampling import (
 )
 from reef.train.tinker_backend.checkpoints import TinkerCheckpoint
 from reef.train.tinker_backend.client import TinkerSDKClient
-from reef.train.tinker_backend.objectives.base import TinkerCustomLoss, TokenRow
-from reef.train.tinker_backend.objectives.losses import ImportanceSamplingLoss
+from reef.train.tinker_backend.objectives.base import MatrixInput, TinkerCustomLoss, TokenRow
+from reef.train.tinker_backend.objectives.losses import CrossEntropyLoss, ImportanceSamplingLoss
 from reef.train.tinker_backend.settings import TinkerSettings
 
 
@@ -74,6 +74,55 @@ class Trainer:
         return Future(SimpleNamespace(path="tinker://next/sampler"))
 
 
+class TrackedFuture(Future):
+    """A future that appends ``wait:<label>`` to ``order`` when its result is read; ``failing`` raises instead."""
+
+    def __init__(self, order, label, value, *, failing=False):
+        super().__init__(value)
+        self.order, self.label, self.failing = order, label, failing
+
+    def result(self, timeout=None):
+        self.order.append(f"wait:{self.label}")
+        if self.failing:
+            raise TimeoutError(f"{self.label} did not end in {timeout} s")
+        return self.value
+
+
+class TrackedTrainer(Trainer):
+    """A trainer whose ``order`` lists each request, as ``submit:<label>``, and each wait for its result.
+
+    A label is the request's name and its number among the requests of that name. ``failing`` is the label of the
+    request whose result is an error.
+    """
+
+    def __init__(self, events, order, *, failing=None):
+        super().__init__(events)
+        self.order, self.failing = order, failing
+
+    def track(self, name, future):
+        label = f"{name} {sum(entry.startswith(f'submit:{name} ') for entry in self.order) + 1}"
+        self.order.append(f"submit:{label}")
+        return TrackedFuture(self.order, label, future.value, failing=label == self.failing)
+
+    def forward(self, data, loss_fn):
+        return self.track("forward", super().forward(data, loss_fn))
+
+    def forward_backward(self, data, loss_fn, loss_fn_config=None):
+        return self.track("forward_backward", super().forward_backward(data, loss_fn, loss_fn_config))
+
+    def forward_backward_custom(self, data, loss_fn):
+        return self.track("forward_backward", super().forward_backward_custom(data, loss_fn))
+
+    def optim_step(self, adam_params):
+        return self.track("optim_step", super().optim_step(adam_params))
+
+    def save_state(self, name, ttl_seconds):
+        return self.track("save_state", super().save_state(name, ttl_seconds))
+
+    def save_weights_for_sampler(self, name, ttl_seconds):
+        return self.track("save_weights_for_sampler", super().save_weights_for_sampler(name, ttl_seconds))
+
+
 class Sampler:
     def __init__(self, events):
         self.events = events
@@ -100,9 +149,10 @@ class Sampler:
 class Service:
     close_refusal: Exception | None = None
 
-    def __init__(self, events, *, fail=False):
+    def __init__(self, events, *, fail=False, trainer=None):
         self.events = events
         self.fail = fail
+        self.trainer = trainer
         self.sampler = Sampler(events)
         self.weights_info_paths: list[str] = []
 
@@ -126,7 +176,7 @@ class Service:
 
     def create_training_client_from_state_with_optimizer(self, path):
         self.events.append(("restore_with_optimizer", path))
-        return Trainer(self.events, fail=self.fail)
+        return self.trainer or Trainer(self.events, fail=self.fail)
 
     def create_lora_training_client(self, *, base_model, rank, seed):
         self.events.append(("initialize", base_model, rank, seed))
@@ -169,10 +219,11 @@ class SDK:
     def __init__(self):
         self.events = []
         self.fail = False
+        self.trainer = None
 
     def ServiceClient(self, **kwargs):  # noqa: N802
         self.events.append(("session",))
-        return Service(self.events, fail=self.fail)
+        return Service(self.events, fail=self.fail, trainer=self.trainer)
 
 
 @pytest.fixture
@@ -250,7 +301,7 @@ def test_each_slice_scores_its_missing_log_probabilities_at_its_own_start(client
     second_score = [index for index, kind in enumerate(kinds) if kind == "forward"][1]
     assert kinds.index("optim_step") < kinds.index("save_state") < second_score
     (scored,) = client._sdk.events[second_score][1]
-    assert scored.loss_fn_inputs["target_tokens"].data == [12, 21]
+    assert scored.loss_fn_inputs["target_tokens"] == [12, 21]
 
 
 def test_rows_without_log_probabilities_take_those_of_the_starts_weights(client):
@@ -262,10 +313,32 @@ def test_rows_without_log_probabilities_take_those_of_the_starts_weights(client)
     # The start's weights score every row without log probabilities before the first optimizer step.
     assert [event[0] for event in events][1:5] == ["restore_with_optimizer", "forward", "forward", "forward_backward"]
     (scored,) = events[2][1]
-    assert scored.loss_fn_inputs["target_tokens"].data == [11, 20, 21] and events[2][2] == "cross_entropy"
+    assert scored.loss_fn_inputs == {"target_tokens": [11, 20, 21], "weights": [1.0, 1.0, 1.0]}
+    assert events[2][2] == "cross_entropy"
     first_step = next(event for event in events if event[0] == "forward_backward")[1]
     assert first_step[0].loss_fn_inputs["logprobs"] == pytest.approx([0.0, -0.2, -0.3])
     assert first_step[1].loss_fn_inputs["logprobs"] == pytest.approx([-0.25]), "a recorded row keeps its own"
+
+
+@pytest.mark.unit
+def test_a_loss_that_reads_no_log_probabilities_scores_no_row(client):
+    base = TinkerCheckpoint(client._model, 32, "tinker://base/state", "tinker://base/sampler")
+    rendered = TokenRow((10, 11, 20, 21), (1, 1), (), 0)
+    client.train(base, [[rendered]], CrossEntropyLoss(), [1e-4], kl_coef=0.0)
+    kinds = [event[0] for event in client._sdk.events]
+    assert "forward_backward" in kinds and "forward" not in kinds
+
+
+@pytest.mark.unit
+def test_a_datum_holds_a_matrix_input_as_a_tensor_of_its_shape_and_a_list_as_it_is(client):
+    row = TokenRow((10, 20, 21), (1, 1), (-0.25, -0.5), 1)
+    heads = MatrixInput(((7, 3, 1), (9, 5, 2)), "int64")
+    datum = client.datum(row, {"weights": [0.0, 1.0], "sampler_topk_token_ids": heads})
+    assert datum.model_input == (10, 20)
+    assert datum.loss_fn_inputs == {
+        "weights": [0.0, 1.0],
+        "sampler_topk_token_ids": SimpleNamespace(data=[7, 3, 1, 9, 5, 2], dtype="int64", shape=[2, 3]),
+    }
 
 
 @pytest.mark.unit
@@ -293,13 +366,18 @@ def test_custom_loss_routes_to_forward_backward_custom(client):
 
     base = TinkerCheckpoint(client._model, 32, "tinker://base/state", "tinker://base/sampler")
     row = TokenRow((10, 11, 20, 21), (1, 1), (-0.25, -0.5), 2)
-    _, metrics = client.train(base, [[row]], Custom(), [1e-4], kl_coef=0.0)
+    order: list[str] = []
+    client._sdk.trainer = TrackedTrainer(client._sdk.events, order)
+    _, metrics = client.train(base, [[row], [row]], Custom(), [1e-4, 1e-4], kl_coef=0.0)
     names = [event[0] for event in client._sdk.events]
     assert "forward_backward_custom" in names and "forward_backward" not in names
     assert next(event for event in client._sdk.events if event[0] == "forward_backward_custom")[2] == pytest.approx(
         -0.3
     )
     assert metrics["custom:samples"] == 1.0
+    # A step of a custom loss ends before the next one starts: each request follows the result of the one before.
+    requests = [f"{name} {step}" for step in (1, 2) for name in ("forward_backward", "optim_step")]
+    assert order[:8] == [f"{action}:{request}" for request in requests for action in ("submit", "wait")]
 
 
 def test_initial_checkpoint_failure_closes_session_as_errored(client, monkeypatch):
@@ -513,6 +591,14 @@ def test_installed_sdk_call_signatures_and_datum_without_network():
     assert datum.model_input.length == 3
     assert datum.loss_fn_inputs["target_tokens"].data == [11, 20, 21]
     assert datum.loss_fn_inputs["advantages"].data == [0, 2, 0]
+    scored = tinker.Datum(
+        model_input=tinker.ModelInput.from_ints([10, 11]),
+        loss_fn_inputs={"target_tokens": [11, 20], "weights": [1.0, 1.0]},
+    )
+    assert [(value.dtype, value.shape) for value in scored.loss_fn_inputs.values()] == [
+        ("int64", [2]),
+        ("float32", [2]),
+    ]
 
 
 def test_an_imported_manifest_is_checked_by_its_state_path_alone(client):
@@ -742,59 +828,54 @@ def test_tinker_keeps_a_closing_tag_that_opened_no_reasoning_in_the_answer_with_
 
 
 @pytest.mark.unit
+def test_the_next_step_is_submitted_while_a_step_runs_and_none_runs_at_a_save(client):
+    order: list[str] = []
+    client._sdk.trainer = TrackedTrainer(client._sdk.events, order)
+    base = TinkerCheckpoint(client._model, 32, "tinker://base/state", "tinker://base/sampler")
+    row = TokenRow((10, 20), (1,), (-0.25,), 1)
+    steps, rates = [[row]] * 3, [1e-4, 2e-4, 3e-4]
+    checkpoints = client.train_slices(
+        base, [steps, steps[:1]], ImportanceSamplingLoss(), [rates, rates[:1]], kl_coef=0.0
+    )
+    _, metrics = next(checkpoints)
+    assert order == [
+        *("submit:forward_backward 1", "submit:optim_step 1"),
+        *("submit:forward_backward 2", "submit:optim_step 2", "wait:forward_backward 1", "wait:optim_step 1"),
+        *("submit:forward_backward 3", "submit:optim_step 3", "wait:forward_backward 2", "wait:optim_step 2"),
+        *("wait:forward_backward 3", "wait:optim_step 3"),
+        *("submit:save_state 1", "submit:save_weights_for_sampler 1"),
+        *("wait:save_state 1", "wait:save_weights_for_sampler 1"),
+    ]
+    assert metrics == {"loss:sum": -6.0}
+    assert [event[1].learning_rate for event in client._sdk.events if event[0] == "optim_step"] == rates
+    checkpoints.close()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("failing", ["forward_backward 2", "optim_step 2"])
+def test_a_failed_step_saves_no_checkpoint_and_stops_the_steps_after_the_next_one(client, failing):
+    order: list[str] = []
+    client._sdk.trainer = TrackedTrainer(client._sdk.events, order, failing=failing)
+    base = TinkerCheckpoint(client._model, 32, "tinker://base/state", "tinker://base/sampler")
+    row = TokenRow((10, 20), (1,), (-0.25,), 1)
+    with pytest.raises(TimeoutError, match=f"{failing} did not end in 10 s"):
+        client.train(base, [[row]] * 5, ImportanceSamplingLoss(), [1e-4] * 5, kl_coef=0.0)
+    # The step after the failed one was already submitted. Its weights are lost with the attempt's own trainer.
+    assert [entry for entry in order if entry.startswith("submit:")][-1] == "submit:optim_step 3"
+    assert not any("save" in entry for entry in order)
+    assert client._sdk.events[-1] == ("close", "errored")
+
+
+@pytest.mark.unit
 def test_sdk_client_submits_futures_before_waiting_and_reuses_lora_session(client):
     order: list[str] = []
-
-    class TrackedFuture:
-        def __init__(self, label, value):
-            self.label = label
-            self.value = value
-
-        def result(self, timeout=None):
-            order.append(f"wait:{self.label}")
-            return self.value
-
-    class PipelinedTrainer(Trainer):
-        def forward(self, data, loss_fn):
-            order.append("submit:forward")
-            return TrackedFuture(
-                "forward",
-                SimpleNamespace(
-                    loss_fn_outputs=[
-                        {"logprobs": SimpleNamespace(data=[-0.1] * len(datum.model_input))} for datum in data
-                    ]
-                ),
-            )
-
-        def forward_backward(self, data, loss_fn, loss_fn_config=None):
-            order.append("submit:forward_backward")
-            return TrackedFuture("forward_backward", SimpleNamespace(metrics={"loss:sum": -1.0}))
-
-        def optim_step(self, adam_params):
-            order.append("submit:optim_step")
-            return TrackedFuture("optim_step", None)
-
-        def save_state(self, name, ttl_seconds):
-            order.append("submit:save_state")
-            return TrackedFuture("save_state", SimpleNamespace(path="tinker://next/state"))
-
-        def save_weights_for_sampler(self, name, ttl_seconds):
-            order.append("submit:save_weights_for_sampler")
-            return TrackedFuture("save_weights_for_sampler", SimpleNamespace(path="tinker://next/sampler"))
+    client._sdk.trainer = TrackedTrainer(client._sdk.events, order)
 
     class PipelinedSampler(Sampler):
         def compute_logprobs(self, prompt):
             order.append("submit:base_logprobs")
-            return TrackedFuture("base_logprobs", [None, *([-0.2] * (len(prompt) - 1))])
+            return TrackedFuture(order, "base_logprobs", [None, *([-0.2] * (len(prompt) - 1))])
 
-    class PipelinedService(Service):
-        def create_training_client_from_state_with_optimizer(self, path):
-            self.events.append(("restore_with_optimizer", path))
-            return PipelinedTrainer(self.events)
-
-    client._sdk.ServiceClient = lambda **kwargs: (  # type: ignore[method-assign]
-        client._sdk.events.append(("session",)) or PipelinedService(client._sdk.events)
-    )
     client.base_client = PipelinedSampler(client._sdk.events)
 
     class KlLoss(ImportanceSamplingLoss):
@@ -820,12 +901,12 @@ def test_sdk_client_submits_futures_before_waiting_and_reuses_lora_session(clien
         "session",
         "restore_with_optimizer",
     ]
-    assert order.index("submit:forward") < order.index("wait:forward")
+    assert order.index("submit:forward 1") < order.index("wait:forward 1")
     # Both base_logprobs in slice 1 submit before the first result wait.
     first_wait_base = order.index("wait:base_logprobs")
     assert order[:first_wait_base].count("submit:base_logprobs") == 2
-    assert order.index("submit:optim_step") < order.index("wait:forward_backward")
-    assert order.index("submit:save_weights_for_sampler") < order.index("wait:save_state")
+    assert order.index("submit:optim_step 1") < order.index("wait:forward_backward 1")
+    assert order.index("submit:save_weights_for_sampler 1") < order.index("wait:save_state 1")
 
     # Full-parameter clients keep one train() session per slice.
     full_calls: list[list[TokenRow]] = []
