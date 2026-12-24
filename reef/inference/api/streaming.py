@@ -8,11 +8,13 @@ from collections.abc import Iterable, Mapping
 from typing import Any
 
 from aiohttp import web
-from reef_client.provider_protocol import SSE_DONE, SSEFrameDecoder, frame_data, stream_events
+from reef_client.provider_protocol import SSE_DONE, SSEFrameDecoder, frame_data, frame_payloads, stream_events
 
 from reef.core.errors import INFERENCE_ABORT_ERROR
-from reef.inference.chat_streaming import sse_failure_from_payload
+from reef.inference.chat_streaming import is_error_event, payload_failure
 from reef.inference.types import InferenceStream
+
+UNSET_AGGREGATED_TEXT = object()
 
 #: Responses events that end a stream the model finished; ``incomplete`` is a normal stop at a token limit.
 RESPONSES_TERMINAL_EVENTS = frozenset({"response.completed", "response.incomplete"})
@@ -24,7 +26,7 @@ WEB_SEARCH_CALL_ITEM = "web_search_call"
 
 
 def parse_sse_payload(data: str) -> dict[str, Any] | None:
-    """Parse SSE ``data`` as a JSON object once, returning None for ``[DONE]``, empty data, or non-objects."""
+    """Parse SSE ``data`` as a JSON object once; None for empty data, ``[DONE]``, or non-objects."""
     if not data or data == SSE_DONE:
         return None
     try:
@@ -48,23 +50,7 @@ def is_terminal_sse_payload(path: str, data: str, payload: Mapping[str, Any] | N
 
 
 def frame_for_codex_from_payload(frame: bytes, payload: dict[str, Any] | None) -> bytes:
-    """Rewrite one Responses SSE ``frame`` using its already-parsed ``payload``.
-
-    OpenRouter streams its web search server tool as an output item of type
-    ``openrouter:web_search``; Codex only parses ``web_search_call`` and drops
-    an item of an unknown type, so the search never shows in the TUI, never
-    lands in the session rollout, and never replays on the next turn. The two
-    item shapes share the OpenAI action object, so the rewrite renames the
-    item's type on ``response.output_item.added`` and ``response.output_item.done``,
-    and inside the ``response.completed`` output. A frame without the item,
-    including a frame of any other protocol, comes back unchanged.
-
-    Scope note (follow-up, #621): this rewrite covers the client-facing frames
-    only, and only within one turn. Whether OpenRouter accepts the replayed
-    ``web_search_call`` item on the *next* turn's input is unverified offline —
-    it needs a live OpenRouter key and Codex — so the replay leg stays an open
-    follow-up, not something this function settles.
-    """
+    """Rewrite one Responses SSE ``frame`` using its already-parsed ``payload``."""
     if payload is None or OPENROUTER_WEB_SEARCH_ITEM.encode("ascii") not in frame:
         return frame
     kind = payload.get("type")
@@ -93,17 +79,6 @@ def frame_for_codex_from_payload(frame: bytes, payload: dict[str, Any] | None) -
     return _rewritten_sse_frame(frame, payload)
 
 
-def _rewritten_sse_frame(frame: bytes, payload: dict[str, Any]) -> bytes:
-    """The frame with its data lines replaced by one line carrying ``payload``; every other line kept."""
-
-    lines = frame.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n").split("\n")
-    head = [line for line in lines if not line.startswith("data:")]
-    while head and not head[-1]:
-        head.pop()
-    data = f"data: {json.dumps(payload, ensure_ascii=False, separators=(',', ':'))}"
-    return ("\n".join([*head, data]) + "\n\n").encode()
-
-
 def chat_completion_chunk_identity_from_payload(payload: Mapping[str, Any] | None) -> dict[str, Any]:
     """Return the stable wire identity fields from one parsed OpenAI chunk."""
     if payload is None or payload.get("object") != "chat.completion.chunk":
@@ -113,6 +88,17 @@ def chat_completion_chunk_identity_from_payload(payload: Mapping[str, Any] | Non
         for key in ("id", "object", "created", "model", "system_fingerprint", "service_tier")
         if key in payload
     }
+
+
+def _rewritten_sse_frame(frame: bytes, payload: dict[str, Any]) -> bytes:
+    """The frame with its data lines replaced by one line carrying ``payload``; every other line kept."""
+
+    lines = frame.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    head = [line for line in lines if not line.startswith("data:")]
+    while head and not head[-1]:
+        head.pop()
+    data = f"data: {json.dumps(payload, ensure_ascii=False, separators=(',', ':'))}"
+    return ("\n".join([*head, data]) + "\n\n").encode()
 
 
 def receipt_sse_events(
@@ -170,6 +156,7 @@ def stream_record(
     *,
     complete: bool,
     error: str | None = None,
+    aggregated_text: str | object | None = UNSET_AGGREGATED_TEXT,
 ) -> dict[str, Any]:
     record_response = stream.record_response
     if record_response is not None:
@@ -194,7 +181,12 @@ def stream_record(
     else:
         response["body"] = text
         if complete:
-            aggregated = aggregate_sse_text(text)
+            if aggregated_text is UNSET_AGGREGATED_TEXT:
+                aggregated = aggregate_sse_text(text)
+            elif isinstance(aggregated_text, str):
+                aggregated = aggregated_text
+            else:
+                aggregated = None
             if aggregated is not None:
                 response["message"] = {"role": "assistant", "content": aggregated}
     if error is not None:
@@ -266,6 +258,52 @@ class SSERelay:
         self.terminal: bytes | None = None
         self.error: str | None = None
         self.stream_error: str | None = None
+        self.text_parts: list[str] = []
+        self.text_disqualified = False
+        self.text_done = False
+
+    @property
+    def aggregated_text(self) -> str | None:
+        """Primary choice's concatenated text deltas from parsed frames, or None for tool turns / empty output."""
+        if self.text_disqualified or not self.text_parts:
+            return None
+        return "".join(self.text_parts)
+
+    def record_text_delta(self, event: Mapping[str, Any]) -> None:
+        if self.text_disqualified:
+            return
+        choices = event.get("choices")
+        if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+            choice = choices[0]
+            if choice.get("index") not in (None, 0):
+                return
+            delta = choice.get("delta")
+            if isinstance(delta, dict):
+                if delta.get("tool_calls"):
+                    self.text_disqualified = True
+                    return
+                if isinstance(delta.get("content"), str):
+                    self.text_parts.append(delta["content"])
+            return
+        kind = event.get("type")
+        if kind == "response.output_item.added":
+            item = event.get("item")
+            if isinstance(item, dict) and item.get("type") not in ("message", "reasoning"):
+                self.text_disqualified = True
+        elif kind == "response.output_text.delta":
+            if isinstance(event.get("delta"), str):
+                self.text_parts.append(event["delta"])
+        elif kind == "content_block_start":
+            block = event.get("content_block")
+            if isinstance(block, dict) and block.get("type") == "tool_use":
+                self.text_disqualified = True
+        elif kind == "content_block_delta":
+            delta = event.get("delta")
+            if isinstance(delta, dict):
+                if delta.get("type") == "input_json_delta":
+                    self.text_disqualified = True
+                elif isinstance(delta.get("text"), str):
+                    self.text_parts.append(delta["text"])
 
     async def feed(self, chunk: bytes) -> bool:
         """Write the frames that ``chunk`` completes; return whether the terminal event arrived."""
@@ -290,8 +328,21 @@ class SSERelay:
                 if data == SSE_DONE or all(not line or line.startswith(b":") for line in frame.splitlines()):
                     continue
                 raise ValueError("the engine sent data after its terminal event")
+            # A sender that leaves out the empty lines between events puts several payloads in one frame
+            # (``frame_payloads``). Each one counts for the failure; the text stops at the first ``[DONE]``, as
+            # ``stream_events`` reads it. The frame's event line is read once.
             payload = parse_sse_payload(data)
-            failure = sse_failure_from_payload(frame, payload)
+            failure = "the provider reported a stream error" if is_error_event(frame) else None
+            for part in frame_payloads(frame):
+                if part == SSE_DONE:
+                    self.text_done = True
+                    continue
+                parsed = payload if part == data else parse_sse_payload(part)
+                if parsed is None:
+                    continue
+                failure = failure or payload_failure(parsed)
+                if not self.text_done:
+                    self.record_text_delta(parsed)
             if failure is not None:
                 self.error = self.error or failure
                 if failure != INFERENCE_ABORT_ERROR:

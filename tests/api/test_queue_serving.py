@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import time
-from contextlib import AbstractContextManager, closing, nullcontext
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -368,8 +369,10 @@ def test_steady_state_publisher_round_writes_no_work_request_receipts(tmp_path: 
         def get_optional(self, name: str) -> SimpleNamespace | None:
             return scenario if name == "demo" else None
 
-        def lock_for(self, name: str) -> AbstractContextManager[None]:
-            return nullcontext()
+        @contextmanager
+        def lock_for(self, name: str, *, blocking: bool = True) -> Iterator[bool]:
+            # The publisher takes the scenario's registry lock before its own; one scenario, one thread here.
+            yield True
 
     async def run() -> None:
         async with queue_server(tmp_path / "coordination") as (server, queue):

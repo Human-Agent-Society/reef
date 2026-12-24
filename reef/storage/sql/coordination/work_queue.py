@@ -255,6 +255,7 @@ class SQLWorkQueue(SQLWorkQueueBase):
         now: float | None = None,
     ) -> WorkItem:
         moment = clock(now)
+        wanted = moment if available_at is None else available_at
         waiting = (
             select(self.table)
             .where(
@@ -268,9 +269,24 @@ class SQLWorkQueue(SQLWorkQueueBase):
             .order_by(self.table.c.created_sequence)
             .limit(1)
         )
+        owner = read_text(payload, "owner") if kind == DATA_SYNC_KIND else None
+        # Check for an already-queued matching item without taking the global WORK_SEQUENCE write lock.
+        with self.database.read() as connection:
+            read_waiting = waiting
+            if owner is not None:
+                if connection.dialect.name == "sqlite":
+                    read_waiting = read_waiting.where(func.json_extract(self.table.c.payload_json, "$.owner") == owner)
+                else:
+                    read_waiting = read_waiting.where(
+                        sqlalchemy.cast(self.table.c.payload_json, JSONB).contains({"owner": owner})
+                    )
+            found_read = connection.execute(read_waiting).mappings().first()
+            if found_read is not None:
+                queued_read = item_from_row(found_read)
+                if queued_read.available_at <= wanted:
+                    return queued_read
         with self.database.write(WORK_SEQUENCE) as (connection, counter):
-            if kind == DATA_SYNC_KIND:
-                owner = read_text(payload, "owner")
+            if owner is not None:
                 if connection.dialect.name == "sqlite":
                     waiting = waiting.where(func.json_extract(self.table.c.payload_json, "$.owner") == owner)
                 else:
@@ -280,7 +296,6 @@ class SQLWorkQueue(SQLWorkQueueBase):
             found = connection.execute(waiting).mappings().first()
             if found is not None:
                 queued = item_from_row(found)
-                wanted = moment if available_at is None else available_at
                 if queued.available_at <= wanted:
                     return queued
                 return self.write_item(connection, counter, queued, moment, available_at=wanted)

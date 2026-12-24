@@ -305,19 +305,24 @@ class RoutedInference:
             measurement.finish(succeeded=False)
             raise
 
-    def record_routed_stream(self, pending: RoutedAttempt, response: Mapping[str, Any]) -> AgentRecord:
+    def record_routed_stream(
+        self, pending: RoutedAttempt, response: Mapping[str, Any], *, aborted: bool | None = None
+    ) -> AgentRecord:
         """Store the relayed stream once, tracking model aborts separately from interrupted delivery."""
         succeeded = False
         try:
             delivery = response.get("stream_delivery", response)
             complete = isinstance(delivery, Mapping) and delivery.get("complete") is True and not delivery.get("error")
             body = response.get("body")
-            aborted = inference_aborted(response) or (
-                isinstance(body, str) and any(inference_aborted(event) for event in stream_events([body.encode()]))
-            )
+            if aborted is None:
+                is_aborted = inference_aborted(response) or (
+                    isinstance(body, str) and any(inference_aborted(event) for event in stream_events([body.encode()]))
+                )
+            else:
+                is_aborted = inference_aborted(response) or aborted
             item = pending.result(
                 response,
-                execution="aborted" if aborted else "completed" if complete else "unknown",
+                execution="aborted" if is_aborted else "completed" if complete else "unknown",
                 delivery="unconfirmed" if complete else "incomplete",
                 client_visible=bool(body) or complete,
             )

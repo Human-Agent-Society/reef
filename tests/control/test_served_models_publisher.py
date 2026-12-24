@@ -5,8 +5,8 @@ from __future__ import annotations
 import time
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
-from threading import Event, Thread
+from contextlib import contextmanager, nullcontext
+from threading import Event, RLock, Thread
 from types import SimpleNamespace
 
 import pytest
@@ -57,6 +57,8 @@ class Runtime:
 class Registry:
     def __init__(self, runtime: Runtime) -> None:
         self.runtime = runtime
+        self._locks_guard = RLock()
+        self._locks: dict[str, RLock] = {}
         self.scenario = SimpleNamespace(
             name="math",
             runtime=runtime,
@@ -76,14 +78,22 @@ class Registry:
             named_model=None,
         )
 
+    @contextmanager
+    def lock_for(self, scenario: str, *, blocking: bool = True) -> Iterator[bool]:
+        with self._locks_guard:
+            lock = self._locks.setdefault(scenario, RLock())
+        acquired = lock.acquire(blocking=blocking)
+        try:
+            yield acquired
+        finally:
+            if acquired:
+                lock.release()
+
     def loaded_scenarios(self) -> tuple[SimpleNamespace, ...]:
         return (self.scenario,)
 
     def get_optional(self, scenario: str) -> SimpleNamespace | None:
         return self.scenario if scenario == "math" else None
-
-    def lock_for(self, scenario: str):
-        return nullcontext()
 
 
 class EmptyRegistry(Registry):
@@ -607,6 +617,54 @@ def test_concurrent_publish_under_registry_lock_and_round_publish_do_not_deadloc
         assert not thread.is_alive(), "deadlock between registry.lock_for and scenario_locks"
     publisher.stop()
     assert errors == []
+
+
+def test_publish_under_registry_lock_matches_lock_order_without_deadlock() -> None:
+    store = coordination()
+    registry = Registry(Runtime())
+    publisher = ServedModelsPublisher(registry, store, Instance(), instance_id="control-1", stop_delay_seconds=60)
+    publisher.acquire(now=0.0)
+    entered_desired = Event()
+    release_desired = Event()
+    original_desired = publisher.desired
+
+    def blocked_desired(scenario: str):
+        entered_desired.set()
+        assert release_desired.wait(5.0)
+        # The first publish needs the registry lock while it holds its scenario lock, as a caller of
+        # ``scenario_committed`` does: with the inverted order, it would wait for the second publish forever.
+        with registry.lock_for(scenario):
+            return original_desired(scenario)
+
+    second_tried = Event()
+    second_got_the_lock_at_once: list[bool] = []
+
+    def publish_under_registry_lock() -> None:
+        # Try the registry lock without waiting first, so the test sees whether the first publish holds it.
+        with registry.lock_for("math", blocking=False) as acquired:
+            second_got_the_lock_at_once.append(acquired)
+            second_tried.set()
+            if acquired:
+                publisher.publish(registry.scenario, now=2.0)
+                return
+        with registry.lock_for("math"):
+            publisher.publish(registry.scenario, now=2.0)
+
+    publisher.desired = blocked_desired  # type: ignore[method-assign]
+    # Daemon threads, so that a deadlock fails the test instead of holding the interpreter at exit.
+    first = Thread(target=publisher.publish, args=(registry.scenario,), kwargs={"now": 1.0}, daemon=True)
+    second = Thread(target=publish_under_registry_lock, daemon=True)
+    first.start()
+    assert entered_desired.wait(5.0)
+    second.start()
+    assert second_tried.wait(5.0)
+    # The first publish took the registry lock before its scenario lock, so the second one waits for it.
+    assert second_got_the_lock_at_once == [False]
+    release_desired.set()
+    first.join(5.0)
+    second.join(5.0)
+    assert not first.is_alive() and not second.is_alive(), "the publishes deadlocked on the lock order"
+    assert store.serving_requests.current_request("math") is not None
 
 
 @pytest.mark.unit

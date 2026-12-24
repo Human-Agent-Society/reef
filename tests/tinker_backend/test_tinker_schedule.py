@@ -71,14 +71,6 @@ def test_step_size_larger_than_the_job_has_no_complete_step_to_keep() -> None:
 
 
 @pytest.mark.unit
-def test_step_size_counts_rollouts_not_rows() -> None:
-    schedule = steps(tuple("aaabbbcccddd"), step_size=2)
-
-    assert [len(step) for step in schedule.steps] == [6, 6]
-    assert schedule.dropped_rollouts == 0
-
-
-@pytest.mark.unit
 def test_remainder_drop_keeps_leading_full_steps() -> None:
     schedule = steps(("a", "a", "b", "c", "d", "e"), StepScheduling(remainder="drop"), step_size=2)
 

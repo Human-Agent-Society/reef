@@ -133,9 +133,9 @@ def test_a_large_terminal_sse_frame_decodes_whole_and_its_receipt_comes_first() 
     assert not remainder
     assert frames == [first, terminal_frame(size)]
     first_data = frame_data(frames[0])
-    terminal_data = frame_data(frames[1])
+    second_data = frame_data(frames[1])
     assert not is_terminal_sse_payload(CHAT_PATH, first_data, parse_sse_payload(first_data))
-    assert is_terminal_sse_payload(CHAT_PATH, terminal_data, parse_sse_payload(terminal_data))
+    assert is_terminal_sse_payload(CHAT_PATH, second_data, parse_sse_payload(second_data))
     emitted = receipt_sse_events(CHAT_PATH, {}, frames[1], "stored-record")
     # The terminal event is sent unchanged and last, after the frame that carries the receipt.
     assert emitted[-1] == frames[1]

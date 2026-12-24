@@ -1422,3 +1422,22 @@ def test_the_job_of_a_request_that_was_cancelled_meanwhile_is_cancelled_when_it_
     assert [view.status(job_id).state for job_id in ("kept", "automatic")] == ["running", "running"]
     assert cancel_request_jobs(queue, "s", "r2")["error"] == REQUEST_CANCELLED_ERROR
     assert requests.cancel("missing") is None
+
+
+@pytest.mark.unit
+def test_discard_ended_content_filters_final_states_without_payloads(tmp_path, monkeypatch):
+    from reef.core.work.queue import FINAL_STATES
+
+    queue = memory_coordination().work_queue
+    calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
+    original_items = queue.items
+
+    def recorded_items(*args, **kwargs):
+        calls.append((args, kwargs))
+        return original_items(*args, **kwargs)
+
+    monkeypatch.setattr(queue, "items", recorded_items)
+    backends = registered_backends(tmp_path / "artifacts")
+    now = time.time()
+    assert discard_ended_content(queue, backends, ended_before=now, give_up_before=now) == ()
+    assert calls == [((JOBS_QUEUE,), {"states": FINAL_STATES, "payload": False})]

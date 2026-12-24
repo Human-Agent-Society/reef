@@ -2211,3 +2211,20 @@ def test_take_fair_group_cte_handles_idle_and_active_groups(open_coordination):
     second = queue.take("jobs", "w1", ["job"], now=3, fair_group="id_prefix")
     third = queue.take("jobs", "w1", ["job"], now=4, fair_group="id_prefix")
     assert [first.id, second.id, third.id] == ["a:1", "b:1", "solo"]
+
+
+@pytest.mark.unit
+def test_request_skips_write_transaction_when_matching_queued_item_covers_time(open_coordination, monkeypatch):
+    queue = open_coordination().queue
+    first = queue.request("data", "s", "record_copy", "record_copy:s", {}, available_at=10.0, now=0.0)
+
+    def forbid_write(*args, **kwargs):
+        raise AssertionError("request() must not enter database.write when a queued item already covers wanted")
+
+    monkeypatch.setattr(queue.database, "write", forbid_write)
+    reused = queue.request("data", "s", "record_copy", "record_copy:s", {}, available_at=12.0, now=1.0)
+    assert reused == first
+
+    monkeypatch.undo()
+    earlier = queue.request("data", "s", "record_copy", "record_copy:s", {}, available_at=5.0, now=2.0)
+    assert earlier.id == first.id and earlier.available_at == 5.0

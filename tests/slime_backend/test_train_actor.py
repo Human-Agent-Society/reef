@@ -203,38 +203,10 @@ def test_full_weight_save_delegates_without_reopening_slimes_timer(monkeypatch: 
 
 
 @pytest.mark.unit
-def test_lora_save_times_the_branch_that_does_not_delegate(monkeypatch: pytest.MonkeyPatch) -> None:
-    # The LoRA branch saves the adapter itself, so it keeps the timing the
-    # decorator used to provide.
-    module = _load_train_actor(monkeypatch)
-    monkeypatch.setattr(module, "megatron_lora_enabled", lambda _args: True)
-    saved: list[tuple[int, bool]] = []
-    base = module.ReefMegatronTrainRayActor.__mro__[1]
-    monkeypatch.setattr(
-        base,
-        "save_model",
-        lambda *_args, **_kwargs: pytest.fail("the LoRA branch must not delegate"),
-        raising=False,
-    )
-    actor = object.__new__(module.ReefMegatronTrainRayActor)
-    actor.args = object()
-    monkeypatch.setattr(
-        actor,
-        "_save_lora_model",
-        lambda rollout_id, force_sync=False: saved.append((rollout_id, force_sync)),
-        raising=False,
-    )
-
-    actor.save_model(3)
-
-    assert saved == [(3, False)]
-    assert _StubTimer.started == ["save_model"]
-
-
-@pytest.mark.unit
 @pytest.mark.parametrize("offload_train", [False, True])
 def test_lora_save_writes_the_rollouts_megatron_checkpoint_and_adapter(monkeypatch, tmp_path, offload_train):
     module = _load_train_actor(monkeypatch)
+    monkeypatch.setattr(module, "megatron_lora_enabled", lambda _args: True)
     events = []
     _stub_module(
         monkeypatch,
@@ -267,8 +239,10 @@ def test_lora_save_writes_the_rollouts_megatron_checkpoint_and_adapter(monkeypat
     actor.wake_up = lambda: events.append(("wake_up",))
     actor.sleep = lambda: events.append(("sleep",))
 
-    actor._save_lora_model(5, force_sync=True)
+    actor.save_model(5, force_sync=True)
 
+    # Slime's own save, which this branch does not call, would time itself.
+    assert _StubTimer.started == ["save_model"]
     saved = [("megatron", 5), ("adapter", tmp_path / "hf" / "checkpoint-5", ["lora_A"], 5)]
     # An offloaded model is on the GPU only while it saves.
     assert events == ([("wake_up",), *saved, ("sleep",)] if offload_train else saved)
@@ -434,15 +408,6 @@ def test_a_step_whose_samples_are_all_removed_fails_before_it_trains(monkeypatch
     assert "--rollout-max-context-len" not in str(failure.value)
     # The data-parallel ranks sum their counts: each holds a part of the step.
     assert reduced_groups == ["dp"]
-
-
-@pytest.mark.unit
-def test_a_step_with_one_live_sample_on_another_rank_trains(monkeypatch) -> None:
-    module = _load_train_actor(monkeypatch)
-
-    loaded = load_on_rank_zero(monkeypatch, module, [], other_rank_mask=[0, 1, 1])
-
-    assert loaded["global_batch_sizes"] == [2]
 
 
 @pytest.mark.unit

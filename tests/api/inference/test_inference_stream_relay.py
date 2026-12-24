@@ -99,18 +99,15 @@ def _frames(body: str) -> list[dict[str, Any]]:
     return parsed
 
 
-def codex_frame(frame: bytes) -> bytes:
-    return frame_for_codex_from_payload(frame, parse_sse_payload(frame_data(frame)))
-
-
 def test_frame_for_codex_renames_the_search_item_on_all_three_event_points() -> None:
-    added = codex_frame(
+    def rewrite(raw: bytes) -> bytes:
+        return frame_for_codex_from_payload(raw, parse_sse_payload(frame_data(raw)))
+
+    added = rewrite(
         _frame({"type": "response.output_item.added", "output_index": 0, "item": WEB_SEARCH_ITEM}).encode()
     )
-    done = codex_frame(
-        _frame({"type": "response.output_item.done", "output_index": 0, "item": WEB_SEARCH_ITEM}).encode()
-    )
-    completed = codex_frame(
+    done = rewrite(_frame({"type": "response.output_item.done", "output_index": 0, "item": WEB_SEARCH_ITEM}).encode())
+    completed = rewrite(
         _frame(
             {"type": "response.completed", "response": {"id": "resp_1", "output": [WEB_SEARCH_ITEM, MESSAGE_ITEM]}}
         ).encode()
@@ -136,14 +133,17 @@ def test_frame_for_codex_renames_the_search_item_on_all_three_event_points() -> 
 
 
 def test_frame_for_codex_leaves_every_other_frame_untouched() -> None:
+    def rewrite(raw: bytes) -> bytes:
+        return frame_for_codex_from_payload(raw, parse_sse_payload(frame_data(raw)))
+
     delta = b'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"hi"}\n\n'
     terminal = b'event: response.completed\ndata: {"type":"response.completed","response":{"id":"r1"}}\n\n'
     message = b'data: {"type":"response.output_item.done","item":{"type":"message","content":[]}}\n\n'
     broken = b"data: {broken json openrouter:web_search}\n\n"
-    assert codex_frame(delta) == delta
-    assert codex_frame(terminal) == terminal
-    assert codex_frame(message) == message
-    assert codex_frame(broken) == broken
+    assert rewrite(delta) == delta
+    assert rewrite(terminal) == terminal
+    assert rewrite(message) == message
+    assert rewrite(broken) == broken
 
 
 class ScriptedStreamHandler(InferenceHandler):
