@@ -5,7 +5,7 @@ A rollout runs its agent and its task in sandboxes of a provider. A trial of a H
 its docstring names, and tags its sandboxes with ``trial_sandbox_metadata`` as the base class does. ``SandboxHandoff``
 lets a deployment follow the sandboxes of each attempt of a rollout (``AttemptSandboxes``) and stop or recover them
 when the worker that ran the attempt is gone.
-The run of a harness recipe, or its coding agent, runs in the ``RemoteSession`` that ``RemoteExecutor.open`` starts.
+The run of a harness job, or its coding agent, runs in the ``RemoteSession`` that ``RemoteExecutor.open`` starts.
 ``sandbox.harness-runs.provider`` and ``sandbox.harness-agent.provider`` name a ``RemoteExecutor`` class. A session's
 ``launch`` runs the process in a jail: the command of ``protected_command`` for the result of ``remote_command``.
 On E2B, the session is an ``E2BSession`` that ``E2BExecutor.open`` starts. A deployment on another E2B-compatible

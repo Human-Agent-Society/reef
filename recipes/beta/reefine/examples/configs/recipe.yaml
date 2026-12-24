@@ -8,17 +8,10 @@ recipe:
 
   config:
     evolution:
-      # The method's own settings. trial_timeout_s bounds each trial of the agent.
-      # multimodal is the gateway for images, embeddings, speech and decisions: the agent's trials reach it with
-      # its key, unrecorded. The key is the variable REEF_MULTIMODAL_API_KEY of reef serve's environment
-      # (api_key_env), else the upstream's when the upstream is this gateway; without one those routes answer 501.
-      # For another gateway: preset: openai-compatible and its url.
+      # The method's own setting: trial_timeout_s bounds each trial of the agent.
       method:
         config:
           trial_timeout_s: 300
-          multimodal:
-            preset: openrouter
-            api_key_env: REEF_MULTIMODAL_API_KEY
       # serve.yaml sets no harness.binary: at the first job reef installs the descriptor's pinned pi under
       # ~/.local/share/reef-harness/pi. Set harness.binary to a path to use an install of your own instead.
       evaluation:

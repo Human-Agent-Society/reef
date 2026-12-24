@@ -33,7 +33,7 @@ In the shell of the image, or on any host with the dependencies installed, start
 
 ```bash
 export REEF_TOKEN=$(openssl rand -hex 16)
-reef serve -c recipes/basic/local-sglang.yaml
+reef serve -c recipes/basic/examples/arithmetic/serve-sglang.yaml
 ```
 
 In a second shell with the same `REEF_TOKEN`, create a scenario. The engine starts with the model of the first
@@ -48,15 +48,15 @@ To run only the Reef server against an already-running provider, use a config wi
 
 ```bash
 export REEF_UPSTREAM_API_KEY=sk-...    # the key of the provider that the file names
-reef serve -c recipes/basic/external-provider.yaml
+reef serve -c recipes/basic/examples/arithmetic/serve.yaml
 ```
 
 ### Example configs
 
 | Config | Processes started | GPUs | Changes weights |
 |---|---|---:|---:|
-| `recipes/basic/local-sglang.yaml` | local SGLang + Reef | 1+ | no |
-| `recipes/basic/external-provider.yaml` | Reef proxying to an HTTP provider | none | no |
+| `recipes/basic/examples/arithmetic/serve-sglang.yaml` | local SGLang + Reef | 1+ | no |
+| `recipes/basic/examples/arithmetic/serve.yaml` | Reef proxying to an HTTP provider | none | no |
 | `recipes/<recipe>/examples/<example>/serve.yaml` of a recipe that trains on Slime | Ray + inference component + Reef with Slime training | 2+ | yes |
 
 A deployment file names components (inference, training), not processes. It names no recipe: start one on a scenario

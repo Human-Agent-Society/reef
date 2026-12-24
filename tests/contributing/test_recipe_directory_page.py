@@ -1,4 +1,4 @@
-"""The page of the recipe directory lists what the code reads and gives, and its examples run."""
+"""The pages of the recipe directory list what the code reads and gives, and their examples run."""
 
 from __future__ import annotations
 
@@ -25,7 +25,9 @@ from reef.core.recipe_rounds.round_task import RoundContext, RoundNetwork, task_
 from reef.core.recipe_rounds.round_values import RoundSummary
 from reef.protocol.reports import ReportValidationError
 
-PAGE = Path(__file__).resolve().parents[2] / "docs" / "user-guide" / "recipes" / "recipe-directory.rst"
+PAGES = Path(__file__).resolve().parents[2] / "docs" / "user-guide" / "recipes"
+#: The page of ``recipe.yml``, and the page of the scripts and their container.
+MANIFEST, SCRIPTS = PAGES / "recipe-manifest.rst", PAGES / "recipe-scripts.rst"
 #: Every key of the manifest; the test below gives this document to the parser, which refuses an unknown key.
 EVERY_KEY = {
     "schema": "reef.recipe/1",
@@ -44,8 +46,8 @@ EVERY_KEY = {
 SECTIONS = ("environment", "src", "tests", "permissions", "budget")
 
 
-def page() -> str:
-    return PAGE.read_text(encoding="utf-8")
+def page(path: Path = MANIFEST) -> str:
+    return path.read_text(encoding="utf-8")
 
 
 def example_manifest(root: Path, text: str) -> RecipeManifest:
@@ -109,13 +111,13 @@ def test_the_page_names_what_a_script_finds(tmp_path: Path) -> None:
     variables = {*task["solution"]["env"], *task["verifier"]["env"]} - set(manifest.src.secrets)
     document = context.document(for_tests=True)
     names = variables | set(document) | set(document["history"][0])
-    assert [name for name in sorted(names) if f"``{name}``" not in page()] == []
+    assert [name for name in sorted(names) if f"``{name}``" not in page(SCRIPTS)] == []
     paths = {
         task[phase]["env"][name]
         for phase in ("solution", "verifier")
         for name in ("REEF_RECIPE_DIR", "REEF_ROUND_FILE")
     }
-    assert [path for path in sorted(paths) if f"``{path}``" not in page()] == []
+    assert [path for path in sorted(paths) if f"``{path}``" not in page(SCRIPTS)] == []
 
 
 class StandInRound:
@@ -136,7 +138,7 @@ class StandInRound:
 @pytest.mark.unit
 @pytest.mark.parametrize("score, activate", [(0.7, "new"), (0.6, None), (None, None)])
 def test_the_tests_of_the_page_serve_only_a_better_candidate(monkeypatch, tmp_path: Path, score, activate) -> None:
-    script = code_blocks(page(), "python")[1]
+    script = code_blocks(page(SCRIPTS), "python")[1]
     past = (
         RoundSummary(0, "served", ("old",), "old", metrics={"reward": 0.6}),
         RoundSummary(1, "kept", ("worse",), metrics={"reward": 0.2}),
@@ -150,6 +152,6 @@ def test_the_tests_of_the_page_serve_only_a_better_candidate(monkeypatch, tmp_pa
     routes = StandInRound(score)
     monkeypatch.setattr(Reef, "request", lambda self, method, path, body=None: routes.request(method, path, body))
     monkeypatch.setitem(Reef.decide.__kwdefaults__, "logs_dir", tmp_path / "logs")
-    exec(compile(script, str(PAGE), "exec"), {})
+    exec(compile(script, str(SCRIPTS), "exec"), {})
     assert json.loads((tmp_path / "logs" / "decision.json").read_text())["activate"] == activate
     assert json.loads((tmp_path / "logs" / "reward.json").read_text()) == {"reward": score or 0.0}

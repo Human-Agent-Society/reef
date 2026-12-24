@@ -139,7 +139,9 @@ def recipe_file_for(config_path: Path) -> Path:
     recipe = {
         "recipe": {
             "implementation": "reef.plugins.samples:WeightTrainingRecipe",
-            "config": {"job-parameters": {**config["job_parameters"], "objective": objective}},
+            "config": {
+                "job-parameters": {**config["job_parameters"], "objective": config.get("objective", objective)}
+            },
         }
     }
     path = Path(RECIPE_FILES.name) / f"{_config_id(config_path).replace('/', '-')}.recipe.yaml"
@@ -240,6 +242,7 @@ _MEGATRON_ONLY_FLAGS = frozenset(
 # example's ``run.sh`` normally supplies these before invoking ``reef serve``;
 # setting them here makes the generated command testable without a GPU stack.
 _CONFIG_ENV = {
+    "REEF_CORAL_STATE_DIR": "/tmp/reef-config-test/coral",
     "GUIDANCE_MODEL_PATH": "/root/models/Qwen3-8B",
     "OPD_MODEL_PATH": "/root/models/Qwen3-8B-Base-SFT",
     "REEF_AUTOENVSCALING_MODEL_PATH": "/root/models/Qwen3.5-9B",
@@ -247,20 +250,23 @@ _CONFIG_ENV = {
     "OPD_RECIPE_API_URL": "http://host.docker.internal:8900",
     "OPD_RUN_DIR": "/tmp/reef-opd-config-test",
     "OPD_TEACHER_PATH": "/root/models/Qwen3-32B",
+    "PROPOSER_MODEL": "config-test-proposer",
+    "PROPOSER_URL": "http://127.0.0.1:8001",
     "REEF_INFERENCE_HOST": "127.0.0.1",
     "REEF_TOKEN": "config-test-token",
     "REEF_MINIMAL_STATE_DIR": "/tmp/reef-config-test/minimal",
     "SDPO_MODEL_PATH": "/root/models/Qwen3-8B",
     "SDPO_RECIPE_API_URL": "http://host.docker.internal:28902",
     "SDPO_RUN_DIR": "/tmp/reef-config-test/sdpo",
-    "SDFT_LR_DECAY_ITERS": "252",
-    "SDFT_MODEL_PATH": "/root/models/Qwen2.5-7B-Instruct",
+    "SDFT_RECIPE_API_URL": "http://172.17.0.1:28902",
+    "SDFT_STAGE_DIR": "/tmp/reef-config-test/sdft",
     # Tinker deployments check their API key's variable when they resolve.
     "TINKER_API_KEY": "config-test-key",
     "REEF_UPSTREAM_URL": "http://127.0.0.1:8000/v1",
     "REEFINE_MODEL": "config-test-model",
     "REEF_MODEL": "config-test-model",
-    "SAO_BATCH": "128",
+    "REEF_SERVICE_URL": "http://10.0.0.7:28900",
+    "RUN_DIR": "/tmp/reef-config-test/ceobench",
     "SAO_CKPT_DIR": "/tmp/reef-config-test/sao-checkpoints",
     "SAO_ROLLOUT_GPUS": "8",
     "SAO_TRAIN_NODES": "4",
@@ -511,19 +517,20 @@ def test_cookbook_training_configs_are_discovered() -> None:
 def test_user_facing_example_deployments_are_discovered() -> None:
     paths = {_config_id(path) for path in EXAMPLE_DEPLOYMENTS}
     assert paths == {
-        "recipes/basic/external-provider.yaml",
-        "recipes/beta/autoenvscaling/examples/recorded_sessions/serve-tinker.yaml",
+        "recipes/basic/examples/arithmetic/serve.yaml",
         "recipes/beta/autoenvscaling/examples/tmax_seeds/serve-tinker.yaml",
         "recipes/beta/autoenvscaling/examples/tmax_seeds/serve.yaml",
         "recipes/beta/continual_envs/examples/terminalworld/serve.yaml",
+        "recipes/beta/coral/examples/serve.yaml",
         "recipes/beta/spade/examples/tinker/serve.yaml",
-        "recipes/basic/local-sglang.yaml",
+        "recipes/basic/examples/arithmetic/serve-sglang.yaml",
         "recipes/minimal/examples/slime/serve.yaml",
         "recipes/minimal/examples/tinker/serve.yaml",
         "recipes/openclawrl/examples/openclawrl/serve.yaml",
         "recipes/tttd/examples/guidance_ttt/serve.yaml",
         "recipes/ace/examples/serve.yaml",
-        "recipes/gepa/examples/aime/rounds/serve.yaml",
+        "recipes/gepa/examples/aime/serve.yaml",
+        "recipes/meta_harness/examples/pi/serve.yaml",
         "recipes/beta/reefine/examples/configs/serve-demo.yaml",
         "recipes/beta/reefine/examples/configs/serve.yaml",
         "recipes/reasoning_bank/examples/serve.yaml",

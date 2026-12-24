@@ -51,12 +51,14 @@ class FakeHTTP:
 
 
 @pytest.fixture
-def engine(monkeypatch):
+def engine():
     http = FakeHTTP()
-    monkeypatch.setattr(engine_module.requests, "get", http.get)
-    monkeypatch.setattr(engine_module.requests, "post", http.post)
     config = VLLMSettings("model", 2, 2, 8, options={"max-model-len": 4096, "enable_lora": True})
     engine = ReefVLLMEngine(config, rank=0, gpu_ids=(6, 7))
+    closed = []
+    http.close = lambda: closed.append(True)
+    http.closed = closed
+    engine.http_session = http  # type: ignore[assignment]
     engine.server_host, engine.server_port = "10.0.0.5", 18900
     return engine, http
 
@@ -211,3 +213,56 @@ def test_init_launches_the_server_and_waits_for_its_health_route(monkeypatch):
     assert launched[0][0] == "model" and launched[0][2]["CUDA_VISIBLE_DEVICES"] == "0"
     assert waited == [("http://10.0.0.5:18900", process, 7, "/health"), ("10.0.0.5", 18900, 4321)]
     assert engine.process is process
+
+
+def test_engine_shutdown_and_wait_ready_reuse_and_close_http_session(engine, monkeypatch):
+    from reef.inference.engines import process as shared_process
+    from reef.inference.engines.sglang.config import SGLangSettings
+    from reef.inference.engines.sglang.engine import ReefSGLangEngine
+
+    vllm_engine, vllm_http = engine
+    vllm_engine.shutdown()
+    assert vllm_http.closed == [True]
+
+    sglang_http = FakeHTTP()
+    sglang_closed = []
+    sglang_http.close = lambda: sglang_closed.append(True)
+    sglang_engine = ReefSGLangEngine(SGLangSettings("model", 1, 1, 1), rank=0)
+    sglang_engine.http_session = sglang_http  # type: ignore[assignment]
+    sglang_engine.server_host, sglang_engine.server_port = "10.0.0.5", 18901
+    sglang_http.answer({"weight_version": "default"})
+    assert sglang_engine.get_runtime_load_id() == "default"
+    assert sglang_http.calls == [("GET", "model_info", None, None)]
+
+    def fail_connect(url, **kwargs):
+        raise engine_module.requests.ConnectionError("refused")
+
+    sglang_http.get = fail_connect
+    with pytest.raises(engine_module.requests.ConnectionError, match="refused"):
+        sglang_engine.flush_cache()
+    sglang_engine.shutdown()
+    assert sglang_closed == [True]
+
+    wait_calls = []
+
+    class FakeSession:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            self.closed = True
+
+        def get(self, url, **kwargs):
+            wait_calls.append((url, self.closed))
+            status = 503 if len(wait_calls) == 1 else 200
+            return SimpleNamespace(status_code=status)
+
+    created: list[FakeSession] = []
+    monkeypatch.setattr(shared_process.requests, "Session", lambda: created.append(FakeSession()) or created[-1])
+    monkeypatch.setattr(shared_process.time, "sleep", lambda _: None)
+    shared_process.wait_ready("http://10.0.0.5:18901", SimpleNamespace(is_alive=lambda: True), 10)
+    assert len(created) == 1 and created[0].closed is True
+    assert wait_calls == [("http://10.0.0.5:18901/health_generate", False)] * 2

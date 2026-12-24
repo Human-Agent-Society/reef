@@ -27,7 +27,7 @@ What you need
   When a person activates a harness that the search did not make, its validation pass adds 45 more.
 
 The commands below are for macOS. On Linux, start Reef as `the README of the example
-<../../recipes/gepa/examples/aime/rounds/README.md#run-it>`__ says.
+<../../recipes/gepa/examples/aime/README.md#run-it>`__ says.
 
 Run it
 ------
@@ -38,16 +38,16 @@ training and 45 validation problems as Harbor tasks:
 .. code:: bash
 
    uv pip install datasets
-   PYTHONPATH="$PWD" python recipes/gepa/examples/aime/rounds/tasks.py recipes/gepa/work/aime
+   PYTHONPATH="$PWD" python recipes/gepa/examples/aime/tasks.py recipes/gepa/work/aime
 
 **2. Start Reef.** Replace each ``...`` with the address and the key of your endpoint, and with the model's name:
 
 .. code:: bash
 
    export REEF_TOKEN=reef-local REEF_UPSTREAM_URL=... REEF_UPSTREAM_API_KEY=... GEPA_MODEL=...
-   reef serve -c recipes/gepa/examples/aime/rounds/serve.yaml
+   reef serve -c recipes/gepa/examples/aime/serve.yaml
 
-The deployment file (`serve.yaml <../../recipes/gepa/examples/aime/rounds/serve.yaml>`__) declares the harness that the
+The deployment file (`serve.yaml <../../recipes/gepa/examples/aime/serve.yaml>`__) declares the harness that the
 scenario serves:
 
 .. code:: yaml
@@ -78,13 +78,13 @@ Reef is ready when ``http://127.0.0.1:8900/healthz`` answers ``{"ok": true}``.
 .. code:: bash
 
    cp -R recipes/gepa/recipe recipes/gepa/work/recipe
-   cp recipes/gepa/examples/aime/rounds/feedback.py recipes/gepa/work/recipe/src/feedback.py
+   cp recipes/gepa/examples/aime/feedback.py recipes/gepa/work/recipe/src/feedback.py
 
 **5. Start the run:**
 
 .. code:: bash
 
-   reef recipe run aime recipes/gepa/work/recipe --config @recipes/gepa/examples/aime/rounds/config.json
+   reef recipe run aime recipes/gepa/work/recipe --config @recipes/gepa/examples/aime/config.json
 
 The command prints the run as JSON, with its ``run_id`` and ``"state": "running"``.
 
@@ -279,7 +279,7 @@ Before you use it
 -----------------
 
 - A child that is better serves at once. To review it first, list the kinds of file in ``review_kinds`` of the
-  scenario's `activation rule <recipes/recipe-file.rst#the-activation-section>`__: a child that changes one of them
+  scenario's `activation rule <operate.rst#hold-new-versions-back>`__: a child that changes one of them
   stays in the artifact list until a person activates it, and the search goes on from the harness that serves. The
   version that adds ``base_rules`` to a harness without rules waits too, and the run then ends. Activate that version,
   then start the run again.
@@ -290,6 +290,4 @@ Before you use it
 `GEPA's page <../../recipes/gepa/README.md>`__ has its configuration and its results. Other harness recipes learn in
 another way: `Meta-Harness <../../recipes/meta_harness/README.md>`__ also changes code, and
 `ACE <../../recipes/ace/README.md>`__ and `ReasoningBank <../../recipes/reasoning_bank/README.md>`__ learn from live
-sessions. To write a method that runs as a training job of Reef, see
-`HarnessAlgorithm <recipes/recipe-classes.rst#harness-algorithm>`__. Next, `Evolve a model <evolve-your-model.rst>`__
-trains weights with SDFT.
+sessions. Next, `Evolve a model <evolve-your-model.rst>`__ trains weights with SDFT.

@@ -27,6 +27,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Literal
 
+from reef.harness.adapters.descriptor import with_extras
 from reef.harness.harbor.node_runtime import host_node, node_cache_directory
 from reef.harness.harbor.uv_runtime import PYTHON_MINOR, PYTHON_VERSION, host_uv, uv_cache_directory
 from reef.protocol.base import ReefError
@@ -198,10 +199,12 @@ def rewrite_editable_paths(site_packages: Path, host_source: Path, container_sou
             target.write_text(updated, encoding="utf-8")
 
 
-def git_agent_bundle(repository: str, ref: str, binary: str, pip_platform: str, cache: Path) -> Path:
+def git_agent_bundle(
+    repository: str, ref: str, binary: str, pip_platform: str, cache: Path, *, extras: Sequence[str] = ()
+) -> Path:
     """The ``.tar.gz`` archive in ``cache`` of the git repository ``repository`` at ``ref``, installed editable for
     Linux ``pip_platform`` (such as ``x86_64-manylinux_2_39`` or ``aarch64-unknown-linux-musl``); built on the first
-    call for these inputs.
+    call for these inputs. ``extras`` are the optional dependency groups to install with it.
 
     The archive holds ``GIT_BUNDLE_PREFIX`` (``git/src`` without ``.git``, and ``git/venv`` wired to the standalone
     Python at ``CONTAINER_AGENT_ROOT/python/bin/python3.12``). ``AgentBundleError`` when git or uv fails, runs past
@@ -210,7 +213,9 @@ def git_agent_bundle(repository: str, ref: str, binary: str, pip_platform: str, 
     """
     repo_slug = re.sub(r"[^A-Za-z0-9._-]+", "-", repository.rstrip("/").rsplit("/", 1)[-1]).strip("-") or "agent"
     ref_slug = re.sub(r"[^A-Za-z0-9._-]+", "-", ref).strip("-") or "ref"
-    digest = hashlib.sha256(f"{repository}\0{ref}\0{pip_platform}\0{PYTHON_VERSION}".encode()).hexdigest()[:12]
+    digest = hashlib.sha256(
+        f"{with_extras(repository, extras)}\0{ref}\0{pip_platform}\0{PYTHON_VERSION}".encode()
+    ).hexdigest()[:12]
     archive = cache / f"{repo_slug}@{ref_slug}-{pip_platform}-{digest}.tar.gz"
     with build_locks.setdefault(archive, threading.Lock()):
         if archive.is_file():
@@ -260,7 +265,7 @@ def git_agent_bundle(repository: str, ref: str, binary: str, pip_platform: str, 
                 "--cache-dir",
                 str(cache / "uv-cache"),
                 "--editable",
-                str(source),
+                with_extras(str(source), extras),
             ]
             try:
                 subprocess.run(

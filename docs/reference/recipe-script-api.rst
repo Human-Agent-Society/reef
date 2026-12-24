@@ -368,8 +368,8 @@ Make a trajectory set, the data of a training job, from records.
    ``title`` : ``str | None`` : the key
        A title that people see.
 
-**Returns:** a `TrajectorySet`_. Records that Reef no longer keeps are in ``skipped``, so check ``trajectory_count``
-before you train.
+**Returns:** a `TrajectorySet`_. A record is in ``skipped`` when Reef no longer keeps it or one of its calls. So check
+``trajectory_count`` before you train.
 
 .. code:: python
 
@@ -390,7 +390,8 @@ before you train.
    * - ``ValueError``
      - A record that the script wrote itself has an unknown key
    * - 400
-     - Two records are the same, or a value below is not valid
+     - Two records are the same, ``calls`` are not calls of the scenario with the same tools, or another value below is
+       not valid
 
 A model call gives the conversation that it ends. A report gives the conversation of each call that it names, with its
 score as the reward. To set more, add keys to a row, such as ``{**row, "weight": 0.5}``:
@@ -413,14 +414,18 @@ score as the reward. To set more, add keys to a row, such as ``{**row, "weight":
      - The group whose rewards a grouped algorithm, such as ``tttd``, compares
    * - ``calls``
      - ``list[str]``
-     - For a report: exactly these model calls, in this order, as one trajectory
+     - For a report: exactly these model calls, in this order, as one trajectory. They must have the same tools. All
+       records together name at most 10,000 calls
    * - ``teacher``
      - ``dict``
      - What a distillation teacher reads before the reply: ``messages`` (None for the student's own), and optional
        ``tools``, ``max_prompt_tokens`` and ``max_tokens``
    * - ``teachers``
      - ``list[dict]``, 1 to 16
-     - Several ``teacher`` values, each with a ``hint``. Not together with ``teacher``
+     - Several ``teacher`` values, each with a ``hint``, the text that it adds. Not together with ``teacher``
+
+A teacher reads one reply. So with ``teacher`` or ``teachers``, a trajectory holds one call: the model call itself, or
+each call that the report names, without the calls before it. ``calls`` then names one call.
 
 registered_set
 ~~~~~~~~~~~~~~
@@ -482,7 +487,8 @@ Add Harbor tasks to the scenario as a new benchmark.
        Harbor task directories. Each becomes a new task with the directory's name.
 
    ``tasks`` : ``Sequence[str] | None`` : ``None``
-       IDs of tasks that exist. Give this or ``directories``, not both.
+       IDs of tasks that exist and that ``src`` may read (`download_task`_). They stay in their other benchmarks. Give
+       this or ``directories``, not both.
 
    ``split`` : ``str | None`` : ``None``
        ``train`` to train on them, ``eval`` to evaluate with them. None only stores them.
@@ -511,10 +517,13 @@ Add Harbor tasks to the scenario as a new benchmark.
      - Both or neither of ``directories`` and ``tasks``, two directories of one name, or a link in a directory
    * - 400
      - Harbor cannot load a task, or the scenario uses a task in the other split
+   * - 404
+     - ``src`` may not read a task of ``tasks``
    * - 413
      - The packed directories are larger than 32 MiB
 
-One call takes at most 1000 tasks.
+One call takes at most 1000 tasks. To test new tasks before they train, register them without ``split``. Then register
+the good ones by ID with a split, under another key.
 
 tasks
 ~~~~~
@@ -532,7 +541,8 @@ Go through the tasks of a benchmark.
 .. container:: config
 
    ``benchmark`` : ``str`` : required
-       A benchmark that the scenario uses or that this run registered.
+       A benchmark that the scenario uses or that this run registered. ``src`` can list a held-out one too, but not
+       download its tasks.
 
 **Returns:** an iterator of ``dict``, each with ``id``, ``name`` and ``splits``.
 
@@ -595,7 +605,8 @@ Write the files of a task to disk.
    * - ``FileExistsError``
      - ``target`` holds the task already
    * - 404
-     - The script may not read the task: ``src`` reads the tasks of the run and those that the scenario only trains on
+     - The script may not read the task. ``src`` reads the tasks of the run and those that the scenario only trains on.
+       The tests also read every other task that the scenario uses
 
 Train
 -----
@@ -627,11 +638,14 @@ Start a training job. It returns at once, and the job goes on when the round end
        The name of this action in the run (`Keys`_).
 
    ``sets`` : ``Sequence[str | TrajectorySet | TaskSet | Mapping[str, Any]]`` : required
-       What to train on: a `TrajectorySet`_ or its name, or a `TaskSet`_ of the ``train`` split.
+       What to train on: `TrajectorySet`_ values or their names, or `TaskSet`_ values of the ``train`` split. A
+       ``dict`` selects one by its name: ``{"benchmark": name}`` for the scenario's train tasks of a benchmark, or
+       ``{"name": name, "repeat": 2}`` to train a trajectory set twice. ``repeat`` is a number above 0: ``0.5`` trains
+       half of the set.
 
    ``objective`` : ``str | None`` : ``None``
        The built-in `algorithm <../user-guide/recipes.rst#algorithms>`__, such as ``sft``. ``permissions.objectives``
-       must list it.
+       must list it. A name in ``parameters["objective"]`` must be the same.
 
    ``parameters`` : ``Mapping[str, Any] | None`` : ``None``
        `Job parameters <configuration-training.rst>`__ of the training backend.
@@ -801,8 +815,8 @@ Run an artifact on tasks. It returns at once, and never changes what serves.
        ``active`` for the model that serves: with a harness artifact, or with ``terminus-2`` and no artifact.
 
    ``benchmark`` : ``str | TaskSet | None`` : ``None``
-       The tasks. ``src`` must give one, and may read each of its tasks. The tests use the scenario's ``eval`` split
-       without it.
+       The tasks, at most 1000. ``src`` must give a benchmark, and must be able to read each of its tasks
+       (`download_task`_). The tests use the scenario's ``eval`` split without it.
 
    ``collection`` : ``str | None`` : ``None``
        Tests only: a named list of benchmarks.
@@ -844,9 +858,9 @@ Here ``arithmetic`` is a benchmark whose tasks the scenario trains on:
    * - ``ValueError``
      - ``harness_kwargs`` without ``harness``
    * - 400
-     - ``src`` gave no ``benchmark``, or gave a ``collection``
+     - ``src`` gave no ``benchmark``, or gave a ``collection``; or the benchmark does not hold a task of ``task_names``
    * - 404
-     - ``src`` may not read a task of the benchmark
+     - The script may not read a task of the benchmark
    * - 409 ``model_not_ready``
      - The served model still loads. End the round with ``reef.resume_when(at=...)`` and try again in the next one
 
@@ -892,6 +906,8 @@ Read where an evaluation stands.
 
    * - Error
      - When
+   * - 403 ``round_forbidden``
+     - ``src`` asks for an evaluation of the tests
    * - 404
      - The script started no evaluation with this key
 
@@ -985,8 +1001,9 @@ Read what the agent and the verifier wrote in one rollout, for example to write 
        True also gives the conversation of the agent.
 
 **Returns:** a ``dict`` with ``task``, ``task_index``, ``repeat``, ``state``, ``score``, ``rewards``, ``error``,
-``reply`` (the agent's last reply with text, or None) and ``verifier_calls`` (each ``label`` and ``reply``, where either
-can be None). The texts can come some seconds after the rollout ended.
+``reply`` (the agent's last reply with text, or None) and ``verifier_calls``. These are the first 16 model calls that
+the task's verifier wrote to ``/logs/verifier/judge/calls.jsonl``, each with ``label`` and ``reply``, where either can
+be None. The texts can come some seconds after the rollout ended.
 
 With ``messages=True``, it also has ``messages`` and ``messages_left_out``. ``messages`` is the conversation of the
 agent's last answered call, oldest message first and its reply last, or None without such a call.
@@ -1000,6 +1017,20 @@ agent's last answered call, oldest message first and its reply last, or None wit
 .. code:: text
 
    0.0 The answer is 41.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 34 66
+
+   * - Error
+     - When
+   * - 403 ``round_forbidden``
+     - ``src`` asks for an evaluation of the tests
+   * - 404
+     - The script started no evaluation with this key, or the evaluation has no such rollout
+
+Reef shortens long texts and replaces what looks like a credential (`limits
+<http-api-recipe-runs.rst#read-a-rollout-of-an-evaluation>`__).
 
 Harness artifacts
 -----------------
@@ -1090,8 +1121,11 @@ Store edited harness files as a new artifact. It serves only after `propose`_ an
    * - Error
      - When
    * - 400
-     - The harness adapter refuses the files; ``message`` names each problem
-   * - 409
+     - The harness adapter refuses the files, and ``message`` names each problem; or the recipe's ``target`` is not
+       ``harness``
+   * - 404
+     - The scenario has no such parent artifact
+   * - 409, without ``action_conflict``
      - A training result waits for its commit: call again later
    * - 413
      - The files are larger than 16 MiB
@@ -1136,7 +1170,8 @@ Make an artifact a candidate of the round. Without tests, the last candidate ser
    * - Error
      - When
    * - 400
-     - The artifact changes a part of the harness that needs a person's review, or the round has 64 candidates
+     - The artifact is of another component than the recipe's ``target``, it changes a part of the harness that needs a
+       person's review, or the round has 64 candidates
    * - 404
      - The scenario has no such artifact
 
@@ -1219,7 +1254,8 @@ and ``done``.
        Open at this Unix time, in seconds.
 
    ``done`` : ``str | None`` : ``None``
-       Open when the training or the evaluation with this key ended.
+       Open when the training, or the evaluation of this script, with this key ended, also in failure. When both have
+       the key, the round waits for both.
 
    ``after_sequence`` : ``int | None`` : the newest record now
        With ``new_records``: count from this ``sequence``.
@@ -1308,6 +1344,19 @@ The JSON values that ``src`` keeps for the whole run. A property. The tests can 
    * - ``keys()``
      - All keys, in increasing order
 
+.. list-table::
+   :header-rows: 1
+   :widths: 36 64
+
+   * - Error
+     - When
+   * - 400
+     - The key has not the form of `Keys`_
+   * - 403 ``round_forbidden``
+     - The tests write the state of ``src``, or ``src`` reads the state of the tests
+   * - 413
+     - The value is larger than 1 MiB
+
 tests_state
 ~~~~~~~~~~~
 
@@ -1341,8 +1390,8 @@ The base URL of the model that the scenario serves. An attribute.
    messages = [{"role": "user", "content": "What is 6 x 7?"}]
    answer = client.chat.completions.create(model="active", messages=messages)
 
-An Anthropic client takes ``reef.model_url`` without ``/v1``. Reef does not record these calls, and they do not stream
-(`limits <http-api-recipe-runs.rst#call-the-served-model>`__).
+An Anthropic client takes ``reef.model_url`` without ``/v1``. While the model starts, a call returns 503. Reef does not
+record these calls, and they do not stream (`limits <http-api-recipe-runs.rst#call-the-served-model>`__).
 
 model_token
 ~~~~~~~~~~~
@@ -1472,7 +1521,7 @@ What `register_set`_ gives.
        How many trajectories it holds.
 
    ``skipped`` : ``tuple[str, ...]``
-       Records that gave none, because Reef no longer keeps them.
+       Records that gave none, because Reef no longer keeps them or one of their calls.
 
 TaskSet
 ~~~~~~~
@@ -1485,7 +1534,7 @@ What `register_tasks`_ gives.
        The name of the benchmark, for `train`_, `evaluate`_ and `tasks`_.
 
    ``tasks`` : ``dict[str, str]``
-       The ID of each task by the name of its directory.
+       The ID of each task by the name of its directory, or by its ID for a task that was given by ID.
 
 Training
 ~~~~~~~~
@@ -1514,7 +1563,8 @@ What `train`_, `training`_ and `wait`_ give.
        Why it failed.
 
    ``metrics`` : ``dict[str, Any] | None``
-       What the backend reported, once the job ended, such as ``rollout_rewards``.
+       What the backend reported, once the job ended. A job on tasks has ``rollout_rewards``: a list of rewards for the
+       ID of each task. None for a request that failed without a job.
 
    ``ended`` : ``bool``
        A property: ``finished`` or ``failed``.
@@ -1533,7 +1583,7 @@ What `evaluate`_, `evaluation`_ and `wait_evaluation`_ give.
        The ID of the evaluation.
 
    ``state`` : ``str``
-       ``running``, ``finished`` or ``failed``.
+       ``queued``, ``running``, ``finished`` or ``failed``.
 
    ``error`` : ``str | None``
        Why it failed.
@@ -1586,4 +1636,4 @@ Next
 ----
 
 Read a complete script in `Write a recipe <../developer-guide/write-a-recipe.rst#the-round-script>`__, or look up a
-file or key in `The recipe directory <../user-guide/recipes/recipe-directory.rst>`__.
+file or key in `The recipe format <../user-guide/recipes/recipe-directory.rst>`__.

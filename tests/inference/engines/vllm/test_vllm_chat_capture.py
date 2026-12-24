@@ -1083,3 +1083,167 @@ def test_vllm_stream_emits_error_frame_on_upstream_read_failure(
     assert any(
         payload.get("error") == {"type": expected_type, "message": expected_message} for payload in error_payloads
     )
+
+
+@pytest.mark.unit
+def test_incremental_token_decoder_bounds_window_on_long_whitespace_runs() -> None:
+    from reef.inference.engines.vllm.chat import MAX_DECODE_WINDOW_TOKENS
+
+    class TrackingSentencePieceTokenizer:
+        def __init__(self) -> None:
+            self.max_len = 0
+            self.pieces = {1: "a", 2: "▁", 3: "b"}
+
+        def decode(self, token_ids, *, skip_special_tokens=False):
+            self.max_len = max(self.max_len, len(token_ids))
+            return "".join(self.pieces[token] for token in token_ids).replace("▁", " ").lstrip(" ")
+
+    sp_tokenizer = TrackingSentencePieceTokenizer()
+    sp_decoder = IncrementalTokenDecoder(sp_tokenizer, threading.Lock())
+    sp_tokens = [1, *([2] * 200), 3]
+    sp_out = "".join(sp_decoder.push([token]) for token in sp_tokens)
+    assert sp_out == "a" + (" " * 200) + "b"
+    assert sp_tokenizer.max_len <= 2 + MAX_DECODE_WINDOW_TOKENS
+
+    # Without a first anchor, a long run that decodes to empty text still trims its window.
+    unanchored_tokenizer = TrackingSentencePieceTokenizer()
+    unanchored_decoder = IncrementalTokenDecoder(unanchored_tokenizer, threading.Lock())
+    unanchored_out = "".join(unanchored_decoder.push([token]) for token in [*([2] * 200), 3])
+    assert unanchored_out == "b"
+    assert unanchored_tokenizer.max_len <= 1 + MAX_DECODE_WINDOW_TOKENS
+
+    class TrackingByteTokenizer:
+        def __init__(self) -> None:
+            self.max_len = 0
+
+        def decode(self, token_ids, *, skip_special_tokens=False):
+            self.max_len = max(self.max_len, len(token_ids))
+            return bytes(token_ids).decode("utf-8", errors="replace")
+
+    byte_tokenizer = TrackingByteTokenizer()
+    byte_decoder = IncrementalTokenDecoder(byte_tokenizer, threading.Lock())
+    byte_tokens = [ord(" ")] * 200 + list(b"ok")
+    byte_out = "".join(byte_decoder.push([token]) for token in byte_tokens)
+    assert byte_out == (" " * 200) + "ok"
+    assert byte_tokenizer.max_len <= 1 + MAX_DECODE_WINDOW_TOKENS
+
+    utf8_tokenizer = TrackingByteTokenizer()
+    utf8_decoder = IncrementalTokenDecoder(utf8_tokenizer, threading.Lock())
+    utf8_text = "\u0800" * 1000
+    utf8_out = "".join(utf8_decoder.push([byte]) for byte in utf8_text.encode("utf-8"))
+    assert utf8_out == utf8_text
+    assert utf8_tokenizer.max_len <= 2 + MAX_DECODE_WINDOW_TOKENS
+
+
+@pytest.mark.unit
+def test_vllm_inference_stream_runs_tokenizer_and_chat_call_off_event_loop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    loop_threads: set[int] = set()
+    decode_threads: set[int] = set()
+    call_threads: set[int] = set()
+
+    class ThreadRecordingTokenizer(FakeTokenizer):
+        def decode(self, token_ids, *, skip_special_tokens=False):
+            decode_threads.add(threading.get_ident())
+            return super().decode(token_ids, skip_special_tokens=skip_special_tokens)
+
+    async def fake_chunks():
+        event = {
+            "request_id": "r1",
+            "output_mode": "tokens",
+            "choices": [
+                {
+                    "index": 0,
+                    "token_ids": [20],
+                    "logprobs": {"content": [{"token_id": 20, "logprob": -0.25}]},
+                    "finish_reason": "stop",
+                }
+            ],
+        }
+        yield f"data: {json.dumps(event)}\n\n".encode()
+
+    async def noop_close() -> None:
+        return
+
+    async def fake_inference_stream(self, artifact, target_path, payload):
+        return InferenceStream(
+            status=200,
+            headers={"Content-Type": "text/event-stream; charset=utf-8"},
+            chunks=fake_chunks(),
+            close=noop_close,
+        )
+
+    real_chat_call = VLLMInferenceHandler._chat_call
+
+    def wrapped_chat_call(self, path, payload):
+        call_threads.add(threading.get_ident())
+        return real_chat_call(self, path, payload)
+
+    monkeypatch.setattr(HttpInferenceHandler, "inference_stream", fake_inference_stream)
+    monkeypatch.setattr(VLLMInferenceHandler, "_chat_call", wrapped_chat_call)
+
+    async def run() -> None:
+        loop_threads.add(threading.get_ident())
+        backend = VLLMInferenceHandler("http://127.0.0.1:1", model_path="model", tokenizer=ThreadRecordingTokenizer())
+        stream = await backend.inference_stream(
+            live_artifact(),
+            "/v1/chat/completions",
+            {"model": "served-model", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 2},
+        )
+        async for _ in stream.chunks:
+            pass
+        assert stream.record_response is not None
+
+    asyncio.run(run())
+    assert call_threads and call_threads.isdisjoint(loop_threads)
+    assert decode_threads and decode_threads.isdisjoint(loop_threads)
+
+
+@pytest.mark.unit
+def test_vllm_stream_cancellation_during_reasoning_detection_closes_upstream(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    closed: list[bool] = []
+    started = threading.Event()
+    release = threading.Event()
+
+    async def empty_chunks():
+        if False:
+            yield b""
+
+    async def close_upstream() -> None:
+        closed.append(True)
+
+    async def fake_inference_stream(self, artifact, target_path, payload):
+        return InferenceStream(
+            status=200,
+            headers={"Content-Type": "text/event-stream; charset=utf-8"},
+            chunks=empty_chunks(),
+            close=close_upstream,
+        )
+
+    def blocking_pre_opened(self, prompt_ids):
+        started.set()
+        release.wait(timeout=5.0)
+        return False
+
+    monkeypatch.setattr(HttpInferenceHandler, "inference_stream", fake_inference_stream)
+    monkeypatch.setattr(VLLMInferenceHandler, "reasoning_is_pre_opened", blocking_pre_opened)
+
+    async def run() -> None:
+        backend = VLLMInferenceHandler("http://127.0.0.1:1", model_path="model", tokenizer=FakeTokenizer())
+        stream = await backend.inference_stream(
+            live_artifact(),
+            "/v1/chat/completions",
+            {"model": "served-model", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 2},
+        )
+        task = asyncio.create_task(anext(stream.chunks))
+        assert await asyncio.to_thread(started.wait, 5.0)
+        task.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(run())
+    assert closed == [True]

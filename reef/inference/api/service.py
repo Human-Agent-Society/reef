@@ -76,7 +76,6 @@ from typing import Any
 
 import aiohttp
 from aiohttp import web
-from reef_client.provider_protocol import MODEL_CALL_ROUTES
 from sqlalchemy.exc import SQLAlchemyError
 
 from reef.artifact.backend import ArtifactBackend
@@ -89,6 +88,7 @@ from reef.core.errors import (
     inference_aborted,
 )
 from reef.core.http.errors import raised_answer, translate_model_error
+from reef.core.http.public import ROUTES
 from reef.core.http.wire import (
     ARTIFACT_HEADER,
     ATTEMPT_HEADER,
@@ -138,8 +138,16 @@ logger = logging.getLogger(__name__)
 CLIENT_CHECK_SECONDS = 1.0
 #: The status of a call whose client disconnected before the engine answered. No client reads it; the access log does.
 CLIENT_CLOSED_REQUEST_STATUS = 499
-#: The model routes that an inference replica answers: the model calls, and Anthropic's token count.
-INFERENCE_PATHS = (*MODEL_CALL_ROUTES, "/v1/messages/count_tokens")
+#: The operations of the model routes that an inference replica answers: the model calls, and Anthropic's token count.
+INFERENCE_OPERATIONS = (
+    "inference.post_chat_completions",
+    "inference.post_responses",
+    "inference.post_messages",
+    "inference.post_count_tokens",
+)
+#: The paths of ``INFERENCE_OPERATIONS``: the model call routes of a client (``MODEL_CALL_ROUTES`` of
+#: ``reef_client.provider_protocol``), and the token count.
+INFERENCE_PATHS = tuple(ROUTES[operation].path for operation in INFERENCE_OPERATIONS)
 
 
 async def answer_while_connected(
@@ -583,7 +591,11 @@ class InferenceReplica:
         """Answer one model request; see the module rules. ``scenario`` overrides the scenario header (a route
         names it), ``name`` the row; ``record`` keeps a record; ``rollout`` marks a call of Reef's own rollouts, which
         does not stream."""
-        headers = dict(request.headers) if scenario is None else {**dict(request.headers), "x-reef-scenario": scenario}
+        headers = {name.lower(): value for name, value in request.headers.items()}
+        if scenario is not None:
+            if scenario != scenario.strip():
+                raise web.HTTPBadRequest(text="scenario path parameter must not have leading or trailing whitespace")
+            headers["x-reef-scenario"] = scenario
         try:
             parsed = parse_request_headers(headers, RequestType.INFERENCE)
         except HeaderError as exc:
@@ -762,7 +774,7 @@ class InferenceReplica:
             )
             async with asyncio.timeout_at(deadline):
                 async for chunk in upstream.chunks:
-                    if record:
+                    if record and upstream.record_response is None:
                         body.extend(chunk)
                     if relay is None:
                         await response.write(chunk)
@@ -942,4 +954,4 @@ class InferenceReplica:
         return response
 
 
-__all__ = ["INFERENCE_PATHS", "InferenceReplica", "KnownScenarios", "RegisteredScenarios"]
+__all__ = ["INFERENCE_OPERATIONS", "INFERENCE_PATHS", "InferenceReplica", "KnownScenarios", "RegisteredScenarios"]

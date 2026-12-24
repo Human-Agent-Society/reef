@@ -197,8 +197,8 @@ minimal/recipe/
     run.py         the script of each round: reads reports, trains, proposes versions
 ```
 
-[The recipe directory](docs/user-guide/recipes/recipe-directory.rst) defines the format. A few recipes still have the
-older form, a [recipe file](docs/user-guide/recipes/recipe-file.rst) (`recipe.yaml`) that a scenario mounts.
+[The recipe format](docs/user-guide/recipes/recipe-directory.rst) explains each file.
+The catalog of the recipes is further down on this page.
 
 To run `minimal`, you need two GPUs and the
 [Reef GPU image](docs/getting-started/installation.rst#build-the-gpu-image-for-weight-training), with
@@ -245,13 +245,13 @@ a pi agent on AIME problems. Set `REEF_UPSTREAM_URL` to the address of your mode
 
 ```bash
 uv pip install datasets
-PYTHONPATH="$PWD" python recipes/gepa/examples/aime/rounds/tasks.py recipes/gepa/work/aime
+PYTHONPATH="$PWD" python recipes/gepa/examples/aime/tasks.py recipes/gepa/work/aime
 export REEF_TOKEN=reef-local REEF_UPSTREAM_URL=https://api.openai.com REEF_UPSTREAM_API_KEY=sk-... GEPA_MODEL=gpt-4o-mini
-reef serve -c recipes/gepa/examples/aime/rounds/serve.yaml
+reef serve -c recipes/gepa/examples/aime/serve.yaml
 ```
 
 The second command downloads the problems and writes them as tasks. The
-[example's README](recipes/gepa/examples/aime/rounds/README.md) gives the change for Linux and the other commands: create
+[example's README](recipes/gepa/examples/aime/README.md) gives the change for Linux and the other commands: create
 the scenario, upload the tasks, and start the recipe.
 
 `GET /reef/harness` serves the published tree for the deployment's adapter. The files hold no endpoint, key or model: a
@@ -268,17 +268,16 @@ when a job starts, and which version serves. The algorithm is the loss that trai
 built-in of its training backend and ships with `reef-infra`. The recipe names it, such as `sft`.
 
 - Weight recipes need the GPU training stack or Tinker. Harness recipes need a model endpoint and no GPU. The rounds of
-  a recipe directory run in Docker by default.
+  a recipe run in Docker by default.
 - The recipes and the examples are in the [`recipes/`](recipes/) cookbook of this repository, and do not ship in the
   wheel. The [full catalog](https://reefinfra.ai/docs/user-guide/recipes/) lists every recipe and algorithm, the beta
   ones included.
-- Start with [Python protocols](docs/reference/python-protocols.rst) to try `reef.protocol` without a server.
-  To [write a recipe](docs/developer-guide/write-a-recipe.rst), copy [`recipes/minimal/`](recipes/minimal/). You can
-  also [write an algorithm](docs/developer-guide/write-an-algorithm.rst).
+- To [write a recipe](docs/developer-guide/write-a-recipe.rst), copy [`recipes/minimal/`](recipes/minimal/).
+  You can also [write an algorithm](docs/developer-guide/write-an-algorithm.rst).
 
 **Recipes**
 
-Each one is a recipe directory. `sao`, `sdft`, `sdpo` and `opd` of the algorithms below have one too.
+Each one is a recipe directory. The algorithms `sao`, `sdft`, `sdpo` and `opd` below each have a recipe of the same name.
 
 | Recipe | Task type | What the recipe decides | Algorithm |
 |---|---|---|---|
@@ -294,7 +293,7 @@ Each one is a recipe directory. `sao`, `sdft`, `sdpo` and `opd` of the algorithm
 
 | Algorithm | Backend | Task type | Trains | Example and measured results |
 |---|---|---|---|---|
-| `sft` | Slime, Tinker | Every task type | Weights, on demonstrations, imported examples or runs that passed a check | [SFT](https://reefinfra.ai/docs/user-guide/recipes/sft/) |
+| `sft` | Slime, Tinker | Every task type | Weights, on runs that passed a check, target responses or whole conversations | [minimal](recipes/minimal/README.md) |
 | `tttd` | Slime, Tinker | Open-ended discovery | Weights (LoRA) | [TTT-Discover](recipes/tttd/README.md): [circle packing and Erdős minimum overlap](recipes/tttd/examples/tttd/README.md#formal-8x64-results); [Guidance-TTT](recipes/tttd/examples/guidance_ttt/README.md): [TriMul](recipes/tttd/examples/guidance_ttt/results/README.md) |
 | `sao` | Slime | Offline tasks with a known answer | Weights | [SAO](https://reefinfra.ai/docs/user-guide/recipes/sao/): [IMOAnswerBench](recipes/sao/examples/imo_answerbench/README.md#results) |
 | `sdft` | Slime | Offline tasks with a known answer | Weights | [SDFT](https://reefinfra.ai/docs/user-guide/recipes/sdft/): [ToolAlpaca](recipes/sdft/examples/skill_stream/README.md#results) |
@@ -308,7 +307,7 @@ The task types:
 - **Offline tasks with a known answer**: independent tasks from a fixed set, each with a reference answer.
 - **Online learning from usage**: sessions with a user, where the interaction itself is the signal.
 
-[`recipes/basic/`](recipes/basic/) is the record-only starting stack, outside the catalog. Each results page gives
+[`recipes/basic/`](recipes/basic/) is the simplest recipe: it reads reports and trains nothing. Each results page gives
 its task, evaluation setup, measurements and limits.
 
 ## 📐 Architecture
@@ -316,12 +315,12 @@ its task, evaluation setup, measurements and limits.
 <div align="center">
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-dark.svg">
-  <img src="docs/assets/architecture-light.svg" alt="Reef architecture: your harness calls the model through Reef inference, which records each call, and reports each run. The four parts of a recipe learn from them: the report type checks each report, the samples class turns reports and calls into samples and a job, the algorithm, a built-in of the training backend, trains the job, and the evaluation accepts the candidate as the new version or keeps the current one serving." width="1200">
+  <img src="docs/assets/architecture-light.svg" alt="Reef architecture: your agent calls the model through Reef inference, which records each call, and reports each run. A recipe learns from these records in rounds: its script picks runs and starts a job, or edits the harness; the algorithm, a built-in of the training backend, trains the job; and its tests pick the candidate that serves, or none." width="1200">
 </picture>
 </div>
 
-The figure names the four parts of a recipe. In a recipe directory, the script picks the reports, makes the samples and
-starts the job. Its tests, when it has them, are the evaluation.
+The figure shows one round of a recipe. A recipe is a directory: its script `src` picks the runs and starts the job, and
+its optional `tests` pick the candidate that serves. Without tests, the last candidate of the round serves.
 
 ## 📖 Learn more
 

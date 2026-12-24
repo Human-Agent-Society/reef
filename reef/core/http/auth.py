@@ -1,4 +1,4 @@
-"""Shared HTTP authentication and scoped credentials for pages, downloads and evaluations."""
+"""Shared HTTP authentication, and the scoped credentials of clients, pages, downloads, evaluations and rounds."""
 
 from __future__ import annotations
 
@@ -19,6 +19,9 @@ from aiohttp import web
 from aiohttp.typedefs import Handler
 
 from reef.core.http.errors import translate_http_error
+from reef.core.http.public import ROUTES
+from reef.core.http.routes import ScopedCredential, routes_pattern
+from reef.core.http.wire import CLIENT_RECORDS_CUT_HEADER, ROLLOUT_HEADER, SCENARIO_HEADER
 from reef.protocol.base import canonical_json
 
 #: The most seconds that a signed download URL stays valid.
@@ -104,13 +107,14 @@ SIGNED_DOWNLOADS = web.AppKey("signed_downloads", set[str])
 QUEUE_ROUTES = web.AppKey("queue_routes", set[web.AbstractRoute])
 
 
-def add_signed_download(app: web.Application, path: str, handler: Handler) -> None:
+def add_signed_download(app: web.Application, path: str, handler: Handler) -> web.AbstractRoute:
     """Add the GET route ``path`` to ``app`` as a download that a signed URL opens (``signed_download_url``), as
-    well as a request with a token."""
+    well as a request with a token, and return its route."""
     route = app.router.add_get(path, handler)
     if SIGNED_DOWNLOADS not in app:
         app[SIGNED_DOWNLOADS] = set()
     app[SIGNED_DOWNLOADS].add(route.resource.canonical if route.resource is not None else path)
+    return route
 
 
 def is_signed_download(request: web.Request) -> bool:
@@ -166,6 +170,31 @@ def evaluation_token_for(tokens: str | Iterable[str] | None) -> str | None:
     if not accepted:
         return None
     return hmac.new(token_digest(accepted[0]), EVALUATION_TOKEN_CONTEXT, hashlib.sha256).hexdigest()
+
+
+def signed_claims(prefix: str, context: bytes, claims: bytes, service_token: str) -> str:
+    """The token ``<prefix><claims>.<signature>``: the base64url ``claims``, and an HMAC of ``context`` and them keyed
+    by the digest of ``service_token``, as hex. ``read_signed_claims`` reads it back."""
+    signature = hmac.new(token_digest(service_token), context + claims, hashlib.sha256).hexdigest()
+    return f"{prefix}{base64.urlsafe_b64encode(claims).decode().rstrip('=')}.{signature}"
+
+
+def read_signed_claims(prefix: str, context: bytes, credential: str, accepted: tuple[bytes, ...]) -> bytes | None:
+    """The claims of a ``signed_claims`` token, or None when ``credential`` is no such token of ``prefix`` and
+    ``context`` for one of the ``accepted`` digests. It raises nothing."""
+    if not credential.startswith(prefix):
+        return None
+    encoded, separator, signature = credential.removeprefix(prefix).partition(".")
+    if not separator:
+        return None
+    try:
+        claims = base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4))
+    except (binascii.Error, ValueError):
+        return None
+    expected_signatures = (
+        hmac.new(digest, context + claims, hashlib.sha256).hexdigest().encode("utf-8") for digest in accepted
+    )
+    return claims if constant_time_match(signature.encode("utf-8"), expected_signatures) else None
 
 
 #: What a round token's HMAC covers before its claims, so the token is good only for what ``round_token_opens`` allows.
@@ -225,9 +254,7 @@ def round_token_for(tokens: str | Iterable[str] | None, credential: RoundCredent
     accepted = sorted(normalize_tokens(tokens))
     if not accepted:
         return None
-    claims = credential.claims()
-    signature = hmac.new(token_digest(accepted[0]), ROUND_TOKEN_CONTEXT + claims, hashlib.sha256).hexdigest()
-    return f"{ROUND_TOKEN_PREFIX}{base64.urlsafe_b64encode(claims).decode().rstrip('=')}.{signature}"
+    return signed_claims(ROUND_TOKEN_PREFIX, ROUND_TOKEN_CONTEXT, credential.claims(), accepted[0])
 
 
 #: Where the middleware keeps the credential of a request that presented a valid round token (``round_credential``).
@@ -239,21 +266,85 @@ def round_credential(request: web.Request) -> RoundCredential | None:
     return request.get(ROUND_CREDENTIAL)
 
 
+def routes_opened_by(credential: ScopedCredential) -> re.Pattern[str]:
+    """The anchored regular expression of the raw paths of the public routes (``reef.core.http.public.ROUTES``) that
+    ``credential`` opens (``PublicRoute.credentials``). Each route's method is checked apart from it."""
+    return routes_pattern(route for route in ROUTES.values() if credential in route.credentials)
+
+
+#: What a client token's HMAC covers before its claims, so the token is good only for what ``client_refusal`` allows.
+CLIENT_TOKEN_CONTEXT = b"reef-client\n"
+CLIENT_TOKEN_PREFIX = "reef-client."
+
+
+@dataclass(frozen=True)
+class ClientCredential:
+    """What a client token claims: a client of one scenario, until a time (RFC #2797).
+
+    Values: ``scenario`` is a non-empty scenario name without spaces around it. ``expires_at`` is a positive Unix time
+    in whole seconds, after which the token opens nothing. Purpose: ``reef token create`` makes one
+    (``client_token_for``); the authentication middleware reads it back from a valid token, and a route that would
+    create a missing scenario reads it (``client_credential``) to refuse that.
+    """
+
+    scenario: str
+    expires_at: int
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.scenario, str) or not self.scenario or self.scenario != self.scenario.strip():
+            raise ValueError("a client credential names a scenario, without spaces around the name")
+        if isinstance(self.expires_at, bool) or not isinstance(self.expires_at, int) or self.expires_at < 1:
+            raise ValueError("the expires_at of a client credential is an integer from 1")
+
+    def claims(self) -> bytes:
+        """The canonical JSON of the two values, in order: what the token carries and its HMAC covers."""
+        return canonical_json([self.scenario, self.expires_at]).encode()
+
+
+def client_token_for(service_token: str, credential: ClientCredential) -> str:
+    """The client token of ``credential``, signed with ``service_token``: ``reef-client.<claims>.<signature>``.
+
+    Every service that accepts ``service_token`` can check the token without storing it, and the service token cannot
+    be read back from it. The token ends when it expires, or when the services no longer accept ``service_token``.
+    Raise ``ValueError`` for an empty ``service_token``.
+    """
+    if not service_token:
+        raise ValueError("a client token needs a service token that signs it")
+    return signed_claims(CLIENT_TOKEN_PREFIX, CLIENT_TOKEN_CONTEXT, credential.claims(), service_token)
+
+
+#: Where the middleware keeps the credential of a request that a client token opened (``client_credential``).
+CLIENT_CREDENTIAL = web.RequestKey("reef_client_credential", ClientCredential)
+
+
+def client_credential(request: web.Request) -> ClientCredential | None:
+    """The credential of the client token that ``request`` presented, or None when it presented no client token."""
+    return request.get(CLIENT_CREDENTIAL)
+
+
+#: The method and the canonical path of each public route that a client token opens.
+CLIENT_ROUTES = frozenset(
+    (route.method, route.canonical()) for route in ROUTES.values() if "client_token" in route.credentials
+)
+
 #: The harness pages a person opens by a link: the only routes that read a credential from the query string.
-PAGE_ROUTES = re.compile(r"^/reef/harness/(requests/[^/]+|artifacts/\d{1,9})/page$")
+PAGE_ROUTES = routes_opened_by("page_key")
 
 #: The routes a recipe's own evaluation calls reach, matched on the raw path so an escaped scenario name stays one
 #: segment: the only routes an evaluation token opens.
-EVALUATION_ROUTES = re.compile(r"^/reef/scenarios/[^/]+(/components/[^/]+|/artifacts/[^/]+)?/evaluation/v1/.+$")
+EVALUATION_ROUTES = routes_opened_by("evaluation_token")
 
 #: The routes of the scripts of a recipe's rounds, matched on the raw path: a round token opens them for the scenario
 #: that the router reads from the path.
-ROUND_ROUTES = re.compile(r"^/reef/scenarios/[^/]+/rounds/v1/.+$")
+ROUND_ROUTES = routes_opened_by("round_token")
 
 #: The unrecorded calls to the model that a scenario serves, and those to a model that ``inference.models`` names,
 #: matched on the raw path: the only other routes that a round token opens, for ``src`` alone. The evaluation routes
 #: that name an artifact or a component stay closed.
-ROUND_MODEL_ROUTES = re.compile(r"^/reef/scenarios/[^/]+/(evaluation|models/[^/]+)/v1/.+$")
+ROUND_MODEL_ROUTES = routes_opened_by("src_round_token")
+
+#: The routes that need no credential: probes, such as the bundled configs' ready checks and orchestrators, call them.
+PUBLIC_PATHS = frozenset(route.path for route in ROUTES.values() if route.access == "public")
 
 
 def constant_time_match(presented: bytes, expected_values: Iterable[bytes]) -> bool:
@@ -301,15 +392,19 @@ def page_key_opens(request: web.Request, accepted: tuple[bytes, ...]) -> bool:
     of the query's non-empty ``scenario`` for one accepted digest. An ``x-reef-scenario`` header that names another
     scenario gives False. It raises nothing.
     """
-    if "Authorization" in request.headers or request.method != "GET" or not PAGE_ROUTES.match(request.path):
+    if (
+        "Authorization" in request.headers
+        or request.method != "GET"
+        or not PAGE_ROUTES.match(request.rel_url.raw_path)
+    ):
         return False
     key = request.query.get("key") or ""
     scenario = request.query.get("scenario", "").strip()
     if not key or not scenario:
         return False
-    # The page renders the header's scenario when both are present: a key opens only the scenario it names.
-    header = request.headers.get("x-reef-scenario")
-    if header is not None and header.strip() != scenario:
+    # The page renders the header's scenario when present; refuse if any x-reef-scenario header names another
+    # scenario, so repeated headers cannot bypass the page key's scenario check.
+    if any(value.strip() != scenario for key, value in request.headers.items() if key.lower() == "x-reef-scenario"):
         return False
     expected_keys = (page_key_for_digest(digest, scenario).encode("utf-8") for digest in accepted)
     return constant_time_match(key.encode("utf-8"), expected_keys)
@@ -359,20 +454,8 @@ def round_token_opens(request: web.Request, credential: str, accepted: tuple[byt
     calls_model = request.method == "POST" and ROUND_MODEL_ROUTES.match(raw_path) is not None
     if not calls_model and ROUND_ROUTES.match(raw_path) is None:
         return False
-    if not credential.startswith(ROUND_TOKEN_PREFIX):
-        return False
-    encoded, separator, signature = credential.removeprefix(ROUND_TOKEN_PREFIX).partition(".")
-    if not separator:
-        return False
-    try:
-        claims = base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4))
-    except (binascii.Error, ValueError):
-        return False
-    expected_signatures = (
-        hmac.new(digest, ROUND_TOKEN_CONTEXT + claims, hashlib.sha256).hexdigest().encode("utf-8")
-        for digest in accepted
-    )
-    if not constant_time_match(signature.encode("utf-8"), expected_signatures):
+    claims = read_signed_claims(ROUND_TOKEN_PREFIX, ROUND_TOKEN_CONTEXT, credential, accepted)
+    if claims is None:
         return False
     # The signature holds, so Reef made the claims: they parse.
     round_token = RoundCredential(*json.loads(claims))
@@ -385,34 +468,79 @@ def round_token_opens(request: web.Request, credential: str, accepted: tuple[byt
     return True
 
 
-def request_authorized(
-    request: web.Request, accepted: tuple[bytes, ...], evaluation_accepted: tuple[bytes, ...]
-) -> bool:
-    """Whether a credential of ``request`` opens its route, with the checks in the order of
-    ``create_authentication_middleware``.
+def client_refusal(request: web.Request, credential: ClientCredential) -> str | None:
+    """Why the valid client token of ``credential`` does not open ``request``, or None when it does.
 
-    Input: a request, the digests of the accepted service tokens and the digests of the evaluation tokens. Output:
-    True when a page key or a download signature in the query opens the request, or when the header credential
-    (``presented_credential``) is a service token, an evaluation token on a POST of an ``EVALUATION_ROUTES`` path, or
-    a round token that ``round_token_opens`` accepts. For a service token, the function stores the token's digest in
-    the request under ``TOKEN_DIGEST``. It raises nothing.
+    The token opens a request when all of these hold:
+
+    - Its route is one of ``CLIENT_ROUTES``.
+    - It names the token's scenario: in the path that the router matched, or, without one there, in exactly one
+      ``x-reef-scenario`` header. A header beside the path names the same scenario.
+    - It asks for no call without a record (``x-reef-rollout``, ``x-reef-client-records-cut``).
     """
+    resource = request.match_info.route.resource
+    path = "" if resource is None else resource.canonical
+    method = "GET" if request.method == "HEAD" else request.method
+    if (method, path) not in CLIENT_ROUTES:
+        return f"a client token does not open {request.method} {request.path}"
+    named = [name.strip() for name in request.headers.getall(SCENARIO_HEADER, ())]
+    if len(named) > 1:
+        return f"a client token takes one {SCENARIO_HEADER} header"
+    if "scenario" in request.match_info:
+        named.append(request.match_info["scenario"])
+    if not named:
+        return f"a client token needs the {SCENARIO_HEADER} header on this route"
+    if any(name != credential.scenario for name in named):
+        return f"the client token is for the scenario {credential.scenario!r} only"
+    for header in (ROLLOUT_HEADER, CLIENT_RECORDS_CUT_HEADER):
+        if any(value.strip().lower() in ("1", "true") for value in request.headers.getall(header, ())):
+            return f"a client token does not take the header {header}: Reef records each of its calls"
+    return None
+
+
+def request_refusal(
+    request: web.Request, accepted: tuple[bytes, ...], evaluation_accepted: tuple[bytes, ...]
+) -> web.HTTPException | None:
+    """None when a credential of ``request`` opens its route, else the 401 or 403 that refuses it, with the checks in
+    the order of ``create_authentication_middleware``.
+
+    Input: a request, the digests of the accepted service tokens and the digests of the evaluation tokens. A page key
+    or a download signature in the query can open the request, or the header credential (``presented_credential``): a
+    service token, an evaluation token on a POST of an ``EVALUATION_ROUTES`` path, a round token that
+    ``round_token_opens`` accepts, or a client token that ``client_refusal`` accepts. For a service token, the
+    function stores the token's digest in the request under ``TOKEN_DIGEST``, and for a client token that opens the
+    request its claims under ``CLIENT_CREDENTIAL``. Only a valid client token gets a 403. It raises nothing.
+    """
+    invalid = web.HTTPUnauthorized(text="invalid service token")
     if page_key_opens(request, accepted) or download_signature_opens(request, accepted):
-        return True
+        return None
     credential = presented_credential(request)
     if credential is None:
-        return False
+        return invalid
     presented = token_digest(credential)
-    service_token = constant_time_match(presented, accepted)
-    if service_token:
+    if constant_time_match(presented, accepted):
         # A service token, not an evaluation one: the routes that hand out page links derive their key from it.
         request[TOKEN_DIGEST] = presented
+        return None
     evaluation_token = (
         request.method == "POST"
         and EVALUATION_ROUTES.match(request.rel_url.raw_path) is not None
         and constant_time_match(presented, evaluation_accepted)
     )
-    return service_token or evaluation_token or round_token_opens(request, credential, accepted)
+    if evaluation_token or round_token_opens(request, credential, accepted):
+        return None
+    claims = read_signed_claims(CLIENT_TOKEN_PREFIX, CLIENT_TOKEN_CONTEXT, credential, accepted)
+    if claims is None:
+        return invalid
+    # The signature holds, so a holder of the service token made the claims: they parse.
+    client = ClientCredential(*json.loads(claims))
+    if client.expires_at < time.time():
+        return web.HTTPUnauthorized(text="the client token expired")
+    reason = client_refusal(request, client)
+    if reason is not None:
+        return web.HTTPForbidden(text=reason)
+    request[CLIENT_CREDENTIAL] = client
+    return None
 
 
 def create_authentication_middleware(
@@ -429,11 +557,12 @@ def create_authentication_middleware(
 
     The middleware judges a request in this order. The first check that opens
     the request lets it through; a request that no check opens gets 401
-    ``invalid service token``.
+    ``invalid service token``, or 403 when it presented a valid client token.
 
     1. A queue route (``QUEUE_ROUTES``) skips this middleware: its handler
        authenticates the deployment's queue credentials itself.
-    2. Without tokens, and on ``/healthz`` and ``/readyz``, every request opens.
+    2. Without tokens, and on the paths of the ``public`` routes
+       (``PUBLIC_PATHS``: ``/healthz`` and ``/readyz``), every request opens.
     3. A page key (``page_key_opens``). The two harness pages
        (``PAGE_ROUTES``) accept a credential in the query on a GET that carries
        no Authorization header: they are links a person opens in a browser,
@@ -467,7 +596,10 @@ def create_authentication_middleware(
          call to the model that its own scenario serves, or to a model that
          ``inference.models`` names, under the path of its own scenario
          (``ROUND_MODEL_ROUTES``). Each of these routes reads its claims
-         (``round_credential``) and checks that its round is open.
+         (``round_credential``) and checks that its round is open;
+       - a client token (``client_token_for``, ``client_refusal``), until it
+         expires, on the routes of a client of its own scenario: recorded model
+         calls, reports and reads. The operator makes one for each client.
 
     After the checks, the middleware stores under ``SERVICE_CREDENTIAL`` whether
     the request holds the service's credential (``holds_service_token``).
@@ -482,15 +614,12 @@ def create_authentication_middleware(
     async def authenticate(request: web.Request, handler):
         if request.match_info.route in request.app.get(QUEUE_ROUTES, ()):
             return await handler(request)
-        # /healthz and /readyz stay reachable without credentials: probes (the
-        # bundled configs' ready checks, orchestrators) cannot authenticate.
-        if (
-            accepted
-            and request.path not in ("/healthz", "/readyz")
-            and not request_authorized(request, accepted, evaluation_accepted)
-        ):
+        # The public routes stay reachable without credentials: probes cannot authenticate.
+        refusal = None
+        if accepted and request.path not in PUBLIC_PATHS:
+            refusal = request_refusal(request, accepted, evaluation_accepted)
+        if refusal is not None:
             # This middleware runs outside error translation, so it answers in the same form.
-            refusal = web.HTTPUnauthorized(text="invalid service token")
             answer = translate_http_error(request, refusal)
             if answer is None:
                 raise refusal
@@ -511,8 +640,11 @@ __all__ = [
     "ROUND_ROUTES",
     "SERVICE_CREDENTIAL",
     "SIGNED_DOWNLOADS",
+    "ClientCredential",
     "RoundCredential",
     "add_signed_download",
+    "client_credential",
+    "client_token_for",
     "create_authentication_middleware",
     "download_signature",
     "evaluation_token_for",

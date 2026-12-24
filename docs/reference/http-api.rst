@@ -39,13 +39,14 @@ Authentication
 Send ``Authorization: Bearer <token>``. A client that cannot send this header sends the token in ``x-api-key``.
 ``reef.tokens`` sets the accepted **service tokens** (`Server settings <configuration-settings.rst#server>`__); without
 one, authentication is off. A service token opens every route except the `round routes
-<http-api-recipe-runs.rst#the-round-routes>`__, which take a round token. Put a gateway in front of Reef for permissions
-of single users.
+<http-api-recipe-runs.rst#the-round-routes>`__, which take a round token. Give a client a **client token** instead, which
+opens one scenario. Put a gateway in front of Reef for permissions of single users.
 
 ``/healthz``, ``/readyz`` and CORS preflights need no token. A missing or wrong token returns 401 ``invalid service
-token``, and so does a credential on a route that it does not open. Reef never reads a token from a query.
+token``, and so does a credential on a route that it does not open. A client token gets 403 there, with the reason. Reef
+never reads a token from a query.
 
-Four other credentials open fewer routes:
+Five other credentials open fewer routes:
 
 .. list-table::
    :header-rows: 1
@@ -54,6 +55,9 @@ Four other credentials open fewer routes:
    * - Credential
      - Who gets it
      - What it opens
+   * - Client token
+     - A client, from ``reef token create`` (`reef token create <cli.rst#reef-token-create>`__)
+     - The `client routes <#client-tokens>`__ of one scenario, until the token expires
    * - Evaluation token
      - Reef's own evaluation calls
      - The ``POST`` `evaluation calls <http-api-inference.rst#post-reef-scenarios-scenario-evaluation-v1-route>`__:
@@ -73,6 +77,44 @@ Four other credentials open fewer routes:
      - A download with ``?signed=1`` returns it
      - That download, until the URL expires (`archive
        <http-api-data-items.rst#get-reef-namespaces-owner-data-item-id-archive>`__)
+
+Client tokens
+~~~~~~~~~~~~~
+
+A client token names one scenario and the time at which it expires. It opens these routes for that scenario:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 26 74
+
+   * - Use
+     - Routes
+   * - Call the model
+     - ``POST /v1/*``, ``POST /reef/scenarios/{scenario}/v1/*``,
+       ``POST /reef/scenarios/{scenario}/artifacts/{artifact_id}/v1/*``
+   * - Report
+     - ``POST /reef/report``
+   * - Read the scenario
+     - ``GET /reef/scenarios/{scenario}/records``, ``/records/{record_id}``, ``/artifacts``, ``/operations``,
+       ``/commits``, ``/contract`` and ``/inference/status``
+
+- **Scenario.** ``/v1/*`` and ``/reef/report`` need one ``x-reef-scenario`` header with the token's scenario. A missing,
+  repeated or other scenario returns 403.
+- **Records.** The token cannot turn recording off: a call with ``x-reef-rollout`` or ``x-reef-client-records-cut``
+  returns 403. As with a service token, a call that is not streamed may have no record when the client disconnects before the
+  answer, though the engine may have done work.
+- **Reads.** The token reads every record of its scenario, also those of other clients. Clients that must not read each other's calls
+  need separate scenarios.
+- **Bound calls.** The call with a binding, ``.../v1/chat/completions/attempt``, needs a service token, as the read of
+  the binding does.
+- **Creation.** The token never creates a scenario: a report to a scenario that does not exist returns 404. An
+  inference replica beside an external router reads the scenario's registration in the artifact store before each call
+  with a client token. It returns 503 when it cannot read it. ``/readyz`` does not check that read.
+- **End.** An expired token returns 401 ``the client token expired``. To end a token earlier, remove the service token
+  that signed it from ``reef.tokens`` (`Give a client a token
+  <../user-guide/production.rst#give-a-client-a-token>`__).
+- **Name.** The token names the scenario, not its creation. It also opens a scenario that is created again with the same
+  name.
 
 Headers
 -------
@@ -174,15 +216,15 @@ These statuses mean the same on every route. The code is the one of the table wh
      - When
      - What to do
    * - 400 ``invalid_request``
-     - An invalid body, query or header, or a value that the recipe or store refuses.
+     - An invalid body, query or header, or a value that Reef or its store refuses.
      - Correct the request.
    * - 401 ``unauthenticated``
      - A missing or wrong credential, or one that does not open the route.
      - Check the token.
    * - 403 ``forbidden``
      - An origin that ``reef.console-origins`` does not list, a round route without a round token, or a round token
-       whose round is over or that does not allow the call.
-     - Use an allowed origin. For a round route, see `Round errors <http-api-recipe-runs.rst#round-errors>`__.
+       whose round is over or that does not allow the call. Also a client token on another route or scenario.
+     - Use an allowed origin. For a client token, see `Client tokens`_. For a round route, see `Round errors <http-api-recipe-runs.rst#round-errors>`__.
    * - 404 ``not_found``
      - An unknown scenario, artifact, item, evaluation or route.
      - Check the ID.
@@ -229,8 +271,8 @@ Browser consoles
 ----------------
 
 ``reef.console-origins`` lists the exact origins that may call Reef from a browser, with ``GET``, ``POST`` and
-``DELETE`` and the headers ``Authorization``, ``Content-Type`` and ``x-reef-scenario``. They can read
-``x-reef-agent-record-id`` and ``x-reef-artifact-id``. Without the setting, Reef sends no CORS headers; other origins
+``DELETE`` and the headers ``Authorization``, ``Content-Type``, ``If-Match`` and ``x-reef-scenario``. They can read
+``ETag``, ``x-reef-agent-record-id`` and ``x-reef-artifact-id``. Without the setting, Reef sends no CORS headers; other origins
 get 403.
 
 Routes
@@ -370,6 +412,8 @@ Training requests, jobs, the training start, samples and sample processing.
      - Request training
    * - `GET /reef/scenarios/{scenario}/jobs <http-api-training.rst#get-reef-scenarios-scenario-jobs>`__
      - List jobs
+   * - `GET /reef/scenarios/{scenario}/jobs/{job_id} <http-api-training.rst#get-reef-scenarios-scenario-jobs-job-id>`__
+     - Read a job
    * - `GET /reef/scenarios/{scenario}/requests <http-api-training.rst#get-reef-scenarios-scenario-requests>`__
      - List training requests
    * - `POST /reef/scenarios/{scenario}/jobs/{job_id}/cancel <http-api-training.rst#post-reef-scenarios-scenario-jobs-job-id-cancel>`__

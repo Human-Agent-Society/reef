@@ -72,9 +72,9 @@ def native_engine(monkeypatch):
         ReefSGLangEngine, "_sync_scheduler_runtime_load_id", lambda self, version: events.append(version)
     )
     monkeypatch.setattr(
-        module.requests,
+        module.requests.Session,
         "post",
-        lambda *args, **kwargs: events.append("register") or SimpleNamespace(raise_for_status=lambda: None),
+        lambda self, *args, **kwargs: events.append("register") or SimpleNamespace(raise_for_status=lambda: None),
     )
     return module, launched, events
 

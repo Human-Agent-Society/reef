@@ -62,6 +62,7 @@ HTTP_STATUS_CODES: Mapping[int, str] = {
     409: "conflict",
     410: "gone",
     411: "length_required",
+    412: "precondition_failed",
     413: "limit_exceeded",
     415: "unsupported_media_type",
     416: "range_not_satisfiable",

@@ -588,6 +588,7 @@ def build_app(
             f"http://127.0.0.1:{policy.sr_management_port}",
             lifecycle.selection_token,
             policy.selection_timeout_seconds,
+            policy.preview_max_concurrency,
         )
         retry_policy = InferenceRetryPolicy(
             initial_s=settings.inference_retry_initial_s,

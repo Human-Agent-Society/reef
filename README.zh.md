@@ -187,8 +187,7 @@ minimal/recipe/
     run.py         the script of each round: reads reports, trains, proposes versions
 ```
 
-[recipe 目录](docs/user-guide/recipes/recipe-directory.rst)一页定义了这个格式。少数 recipe 仍使用较早的形式：由 scenario 挂载的
-[recipe 文件](docs/user-guide/recipes/recipe-file.rst)（`recipe.yaml`）。
+[recipe 目录](docs/user-guide/recipes/recipe-directory.rst)一页说明了每个文件。下文有 recipe 的目录表。
 
 运行 `minimal` 需要两张 GPU，以及
 [Reef GPU 镜像](docs/getting-started/installation.rst#build-the-gpu-image-for-weight-training)，并且镜像内要能
@@ -230,12 +229,12 @@ harness recipe 根据 agent 的运行写出一个新的 tree，并且可以让�
 
 ```bash
 uv pip install datasets
-PYTHONPATH="$PWD" python recipes/gepa/examples/aime/rounds/tasks.py recipes/gepa/work/aime
+PYTHONPATH="$PWD" python recipes/gepa/examples/aime/tasks.py recipes/gepa/work/aime
 export REEF_TOKEN=reef-local REEF_UPSTREAM_URL=https://api.openai.com REEF_UPSTREAM_API_KEY=sk-... GEPA_MODEL=gpt-4o-mini
-reef serve -c recipes/gepa/examples/aime/rounds/serve.yaml
+reef serve -c recipes/gepa/examples/aime/serve.yaml
 ```
 
-第二条命令下载题目并把它们写成任务。[示例的 README](recipes/gepa/examples/aime/rounds/README.md) 给出 Linux 上要做的改动和其余的命令：创建
+第二条命令下载题目并把它们写成任务。[示例的 README](recipes/gepa/examples/aime/README.md) 给出 Linux 上要做的改动和其余的命令：创建
 scenario、上传任务，并启动 recipe。
 
 `GET /reef/harness` 提供按部署的 adapter 渲染的已发布 tree。这些文件不含端点、密钥或模型：客户端把它们写到 agent
@@ -251,9 +250,8 @@ scenario、上传任务，并启动 recipe。
 - 权重 recipe 需要 GPU 训练栈或 Tinker。harness recipe 需要一个模型端点，不需要 GPU。recipe 目录的每一轮默认在 Docker 中运行。
 - recipe 和示例位于本仓库的 [`recipes/`](recipes/) cookbook 中，不随 wheel 发布。
   [完整目录](https://reefinfra.ai/docs/user-guide/recipes/)列出了全部 recipe 和算法，包括 beta 版本。
-- 从 [Python 协议](docs/reference/python-protocols.rst)开始，无需启动服务即可试用 `reef.protocol`。
-  如需[编写 recipe](docs/developer-guide/write-a-recipe.rst)，请复制 [`recipes/minimal/`](recipes/minimal/)。你也可以
-  [编写算法](docs/developer-guide/write-an-algorithm.rst)。
+- 如需[编写 recipe](docs/developer-guide/write-a-recipe.rst)，请复制 [`recipes/minimal/`](recipes/minimal/)。
+  你也可以[编写算法](docs/developer-guide/write-an-algorithm.rst)。
 
 **Recipes**
 
@@ -273,7 +271,7 @@ scenario、上传任务，并启动 recipe。
 
 | 算法 | 后端 | 任务类型 | 训练对象 | 示例与已测结果 |
 |---|---|---|---|---|
-| `sft` | Slime、Tinker | 所有任务类型 | 权重，在 demonstration、导入的样例或通过检查的运行上训练 | [SFT](https://reefinfra.ai/docs/user-guide/recipes/sft/) |
+| `sft` | Slime、Tinker | 所有任务类型 | 权重，在通过检查的运行、目标回复或整段对话上训练 | [minimal](recipes/minimal/README.md) |
 | `tttd` | Slime、Tinker | 开放式发现 | 权重（LoRA） | [TTT-Discover](recipes/tttd/README.md)：[圆填充与 Erdős 最小重叠](recipes/tttd/examples/tttd/README.md#formal-8x64-results)；[Guidance-TTT](recipes/tttd/examples/guidance_ttt/README.md)：[TriMul](recipes/tttd/examples/guidance_ttt/results/README.md) |
 | `sao` | Slime | 有已知答案的离线任务 | 权重 | [SAO](https://reefinfra.ai/docs/user-guide/recipes/sao/)：[IMOAnswerBench](recipes/sao/examples/imo_answerbench/README.md#results) |
 | `sdft` | Slime | 有已知答案的离线任务 | 权重 | [SDFT](https://reefinfra.ai/docs/user-guide/recipes/sdft/)：[ToolAlpaca](recipes/sdft/examples/skill_stream/README.md#results) |
@@ -287,18 +285,18 @@ scenario、上传任务，并启动 recipe。
 - **有已知答案的离线任务**：来自固定集合的独立任务，每个都有参考答案。
 - **从使用中在线学习**：与用户的会话，交互本身就是信号。
 
-[`recipes/basic/`](recipes/basic/) 是只记录、不学习的起始栈，不在目录之内。每个结果页面都会说明任务、评估设置、测量结果和局限性。
+[`recipes/basic/`](recipes/basic/) 是最简单的 recipe：只读取 report，不训练。每个结果页面都会说明任务、评估设置、测量结果和局限性。
 
 ## 📐 架构
 
 <div align="center">
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-dark.svg">
-  <img src="docs/assets/architecture-light.svg" alt="Reef 架构：你的 harness 通过 Reef 的推理服务调用模型，推理服务记录每次调用；harness 为每次运行发送 report。recipe 的四个部分从中学习：report 类型检查每条 report，samples 类把 report 和调用变成样本和一个 job，algorithm（训练后端的内置算法）训练这个 job，evaluation 决定候选成为新版本，或者让当前版本继续服务。" width="1200">
+  <img src="docs/assets/architecture-light.svg" alt="Reef 架构：你的 agent 通过 Reef 的推理服务调用模型，推理服务记录每次调用；agent 为每次运行发送 report。recipe 按轮次从这些记录中学习：脚本挑选运行并启动 job，或者修改 harness；algorithm（训练后端的内置算法）训练这个 job；tests 选出上线的候选，或者一个也不选。" width="1200">
 </picture>
 </div>
 
-图中列出了 recipe 的四个部分。在 recipe 目录中，脚本挑选 report、生成样本并启动 job；如果有 tests，它就是其中的 evaluation。
+图中是 recipe 的一轮。recipe 是一个目录：脚本 `src` 挑选运行并启动 job，可选的 `tests` 选出上线的候选。没有 tests 时，本轮最后一个候选上线。
 
 ## 📖 进一步了解
 

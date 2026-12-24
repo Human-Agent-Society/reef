@@ -822,6 +822,13 @@ class GitWorkspace:
         output = self.client.git("ls-remote", "origin", f"{prefix}*")
         return {name: commit for commit, name in (line.split() for line in output.splitlines())}
 
+    def ls_remote_many(self, ref_names: Sequence[str]) -> dict[str, str]:
+        """Return ``{ref_name: object_id}`` for every existing remote ref in ``ref_names`` using one call."""
+        if not ref_names:
+            return {}
+        output = self.client.git("ls-remote", "origin", *ref_names)
+        return {name: commit for commit, name in (line.split() for line in output.splitlines())}
+
     def fetch_commits(self, commits: Collection[str]) -> None:
         """Fetch ``commits``, in groups that fit on a command line."""
         ordered = sorted(commits)

@@ -42,6 +42,7 @@ def adapter_agent_kwargs(
         "install_kind": install.kind,
         "repository": install.repository,
         "ref": install.ref,
+        "extras": list(install.extras),
         "package": install.package,
         "version": install.version,
         "binary": descriptor.binary,

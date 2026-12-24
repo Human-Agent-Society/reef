@@ -8,6 +8,7 @@ under ``/reef/namespaces/{owner}/deleted-items``, and of its collections (RFC #1
 from __future__ import annotations
 
 import asyncio
+import re
 import tempfile
 import threading
 from collections.abc import Callable
@@ -23,6 +24,7 @@ from reef.control.operations.collections import (
     delete_collection,
     hold_set,
     list_collections,
+    list_holders,
     list_holds,
     read_collection,
     release_set,
@@ -47,10 +49,10 @@ from reef.control.operations.data import (
 )
 from reef.control.operations.data_sets import (
     create_stored_set,
+    delete_stored_set,
     deleted_listing,
     purge_item,
     read_stored_set,
-    read_stored_sets,
     restore_items,
     set_listing,
     update_stored_set,
@@ -63,11 +65,12 @@ from reef.control.operations.data_tasks import (
 )
 from reef.control.operations.data_transfer import item_archive, start_transfer, transfer_status
 from reef.control.operations.tasks import DEFAULT_MAX_TASK_ARCHIVE_BYTES
-from reef.core.http.auth import add_signed_download, signed_download_url
+from reef.core.http.auth import signed_download_url
 from reef.core.http.payload import read_object
-from reef.core.http.public import HOLD_ROUTES, ROUTES
+from reef.core.http.public import HOLD_ROUTES
 from reef.core.http.web import add_public_route
 from reef.core.work.data import MAX_QUERY_LIMIT
+from reef.storage.data.sets import INSTANCE_ID_PATTERN
 
 #: The content types of a task archive.
 TASK_ARCHIVE_TYPES = frozenset({"application/gzip", "application/x-gzip"})
@@ -79,6 +82,23 @@ TRAJECTORY_LINES_TYPES = frozenset({"application/x-ndjson", "application/jsonl"}
 CHUNK_BYTES = 1024 * 1024
 #: The most bytes of a create body, JSON or JSON Lines: 1000 trajectories of an ATIF upload before RFC #1028.
 MAX_CREATE_BYTES = 10 * 1024 * 1024
+#: A strong quoted validator binding a stored set incarnation ID and positive integer revision.
+VALIDATOR_ETAG_PATTERN = re.compile(r'"([^":]+):([1-9][0-9]*)"')
+
+
+def parse_if_match_validator(header: str | None) -> tuple[str, int] | None:
+    """Parse an ``If-Match`` header holding one strong quoted ``"<instance_id>:<revision>"`` validator.
+
+    Return None when ``header`` is None, or ``(instance_id, revision)`` when ``instance_id`` matches
+    ``INSTANCE_ID_PATTERN`` and ``revision`` is a positive integer without a leading zero. Raise ``ValueError`` for
+    weak tags, unquoted values, revision-only tags, zero, negative numbers, leading zeros, empty strings, wildcards,
+    or multiple tokens."""
+    if header is None:
+        return None
+    match = VALIDATOR_ETAG_PATTERN.fullmatch(header.strip())
+    if match is None or not INSTANCE_ID_PATTERN.fullmatch(match.group(1)):
+        raise ValueError('If-Match must be a single strong quoted "<instance_id>:<revision>" validator')
+    return match.group(1), int(match.group(2))
 
 
 def query_int(request: web.Request, name: str, default: int) -> int:
@@ -357,37 +377,62 @@ def register_set_routes(app: web.Application, data: DataAccess) -> None:
         owner, kind = request.match_info["owner"], request.match_info["kind"]
         if request.method == "POST":
             body = await read_object(request)
-            made, created = await asyncio.to_thread(create_stored_set, data, owner, kind, body)
-            return web.json_response(made, status=201 if created else 200)
-        source_key, names = request.query.get("source_key") or None, request.query.getall("name", [])
-        if source_key or names:
-            found = await asyncio.to_thread(read_stored_sets, data, owner, kind, source_key=source_key, names=names)
-            return web.json_response(found)
+            made, created, etag = await asyncio.to_thread(create_stored_set, data, owner, kind, body)
+            return web.json_response(made, status=201 if created else 200, headers={"ETag": etag})
+        if "before" in request.query or "before_name" in request.query:
+            raise web.HTTPBadRequest(
+                text="the set listing is in name order: give the next_name of a page as after_name"
+            )
         listing = await asyncio.to_thread(
             set_listing,
             data,
             owner,
             kind=kind,
             scenario=request.query.get("scenario") or None,
-            before=query_int(request, "before", 0) or None,
-            before_name=request.query.get("before_name") or None,
+            names=request.query.getall("name", []),
+            source_key=request.query.get("source_key") or None,
+            after_name=request.query.get("after_name") or None,
             limit=query_int(request, "limit", MAX_QUERY_LIMIT),
         )
         return web.json_response(listing)
 
     async def stored_set(request: web.Request) -> web.Response:
-        """Read one stored set, or replace its attributes, by the method."""
+        """Read, update, or delete one stored set, by the method."""
         names = (request.match_info["owner"], request.match_info["kind"], request.match_info["name"])
-        if request.method == "PUT":
-            body = await read_object(request)
-            return web.json_response(await asyncio.to_thread(update_stored_set, data, *names, body))
-        return web.json_response(await asyncio.to_thread(read_stored_set, data, *names))
+        if request.method in ("PUT", "DELETE"):
+            headers = request.headers.getall("If-Match", ())
+            if len(headers) > 1:
+                raise ValueError('If-Match must be a single strong quoted "<instance_id>:<revision>" validator')
+            validator = parse_if_match_validator(headers[0] if headers else None)
+            expected_instance_id, expected_revision = (None, None) if validator is None else validator
+            if request.method == "PUT":
+                body = await read_object(request)
+                result, etag = await asyncio.to_thread(
+                    update_stored_set,
+                    data,
+                    *names,
+                    body,
+                    expected_revision=expected_revision,
+                    expected_instance_id=expected_instance_id,
+                )
+                return web.json_response(result, headers={"ETag": etag})
+            result = await asyncio.to_thread(
+                delete_stored_set,
+                data,
+                *names,
+                expected_revision=expected_revision,
+                expected_instance_id=expected_instance_id,
+            )
+            return web.json_response(result)
+        result, etag = await asyncio.to_thread(read_stored_set, data, *names)
+        return web.json_response(result, headers={"ETag": etag})
 
     add_public_route(app, "data.get_groups", groups)
     add_public_route(app, "data.get_sets", sets)
     add_public_route(app, "data.post_sets", sets)
     add_public_route(app, "data.get_stored_set", stored_set, head=False)
     add_public_route(app, "data.put_stored_set", stored_set)
+    add_public_route(app, "data.delete_stored_set", stored_set)
 
 
 def register_one_item_routes(app: web.Application, data: DataAccess) -> None:
@@ -411,7 +456,7 @@ def register_one_item_routes(app: web.Application, data: DataAccess) -> None:
         )
         return web.json_response(receipt)
 
-    add_signed_download(app, ROUTES["data.get_archive"].path, archive)
+    add_public_route(app, "data.get_archive", archive)
     add_public_route(app, "data.get_item", read)
     add_public_route(app, "data.delete_item", delete)
 
@@ -477,8 +522,9 @@ def register_collection_routes(app: web.Application, data: DataAccess) -> None:
 
 
 def register_hold_routes(app: web.Application, data: DataAccess) -> None:
-    """The routes of the benchmarks and trajectory sets that a scenario holds: list the holds, hold a set, and end a
-    hold."""
+    """The routes of the benchmarks, trajectory sets and collections that a scenario holds: list the holds, hold a
+    set or a collection, and end a hold. One more route lists the holds of one set or collection by all scenarios
+    of the owner."""
 
     async def holds(request: web.Request) -> web.Response:
         owner, scenario = request.match_info["owner"], request.match_info["scenario"]
@@ -486,7 +532,7 @@ def register_hold_routes(app: web.Application, data: DataAccess) -> None:
         return web.json_response(await asyncio.to_thread(list_holds, data, owner, scenario, kind))
 
     async def hold(request: web.Request) -> web.Response:
-        """Hold one benchmark or trajectory set, or end its hold, by the method."""
+        """Hold one benchmark, trajectory set or collection, or end its hold, by the method."""
         names = (
             request.match_info["owner"],
             request.match_info["scenario"],
@@ -499,9 +545,15 @@ def register_hold_routes(app: web.Application, data: DataAccess) -> None:
         split = request.query.get("split")
         return web.json_response(await asyncio.to_thread(release_set, data, *names, split))
 
+    async def set_holds(request: web.Request) -> web.Response:
+        """The holds of one set or collection by the scenarios of the owner, from the query ``kind`` and ``name``."""
+        kind, name = request.query.get("kind", ""), request.query.get("name", "")
+        return web.json_response(await asyncio.to_thread(list_holders, data, request.match_info["owner"], kind, name))
+
     add_public_route(app, "data.get_holds", holds)
     add_public_route(app, "data.put_hold", hold)
     add_public_route(app, "data.delete_hold", hold)
+    add_public_route(app, "data.get_set_holds", set_holds)
 
 
 __all__ = ["download_seconds", "register_data_routes"]

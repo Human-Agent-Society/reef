@@ -81,15 +81,14 @@ CONTROL = (
     "control",
     "one active + N standby · control lease",
     [
-        "runs record_selection → make_samples,",
-        "generate_tasks",
-        "trainers: samples → a job → jobs",
-        "checkpoints → commits",
-        "candidates → evaluations",
-        "the activation rule → serving",
-        "takes data_sync, harness_sync,",
-        "training_requests and scenario_deletes",
         "the round loop → recipe_rounds",
+        "a decided round → serving",
+        "trainers: a job → jobs",
+        "checkpoints → commits",
+        "versions to score → evaluations",
+        "takes training_requests,",
+        "data_sync, harness_sync",
+        "and scenario_deletes",
     ],
     268,
 )
@@ -98,7 +97,7 @@ RIGHT = [
         "data",
         "data",
         "N replicas · no lease",
-        ["data routes · scenario reads", "record and artifact copies", "imports, exports and recipe commands"],
+        ["data routes · scenario reads", "record and artifact copies", "imports and exports"],
         132,
     ),
     ("harness", "harness", "N replicas · no lease", ["routes of harness clients", "control commits each import"], 112),
@@ -106,7 +105,7 @@ RIGHT = [
         "samples",
         "samples",
         "N workers · no state",
-        ["takes make_samples, generate_tasks", "runs the samples class"],
+        ["takes make_samples", "makes samples of records"],
         112,
     ),
     (
@@ -116,7 +115,7 @@ RIGHT = [
         ["takes training_job, training_check", "Slime · Tinker · Spindle · harness"],
         112,
     ),
-    ("evaluation", "evaluation", "N workers", ["takes evaluation_rollout", "serve_artifact → serving"], 112),
+    ("evaluation", "evaluation", "N workers", ["takes recipe_rounds, evaluations", "serve_artifact → serving"], 112),
 ]
 # The label of each right-hand service's edge to the store.
 RIGHT_EDGES = ["items", "imports", "samples", "checkpoints", "scores"]
@@ -130,9 +129,9 @@ STORE_ROWS = [
     ("artifact repository", "Git LFS · S3 · Hugging Face"),
     ("serving · inference-owner", "control, evaluation, inference → inference"),
     ("samples", "control, samples → control, samples"),
-    ("jobs · training_checks · evaluations · recipe_rounds", "control → training, evaluation"),
-    ("data", "control, data → data"),
-    ("data_sync · harness_sync", "data, harness → control"),
+    ("jobs · training_checks", "control → training"),
+    ("evaluations · recipe_rounds", "control → evaluation"),
+    ("data · data_sync · harness_sync", "control, data, harness → data, control"),
     ("training_requests · scenario_deletes", "control → control"),
 ]
 ROW_HEIGHT, ROW_GAP, ROWS_TOP = 54, 8, 174
@@ -204,10 +203,10 @@ def render(theme: str, fonts: list[tuple[str, int, bytes]]) -> str:
             f'<svg xmlns="http://www.w3.org/2000/svg" width="{WIDTH}" height="{HEIGHT}" viewBox="0 0 {WIDTH} {HEIGHT}" role="img" '
             'aria-label="The seven services of a Reef deployment around the shared store. Inference reads '
             "served_models, forwards each request to the engine and appends its record; one inference worker owns "
-            "the engines and takes the serving queue. Control, one active instance with standbys, runs the trainers, "
-            "commits and queues work for the other services, and takes record_selection, data_sync, harness_sync, "
-            "training_requests and scenario_deletes; its round loop queues recipe_rounds, which evaluation takes. The samples service takes make_samples "
-            "and generate_tasks: it makes the samples of the record sets that control formed, and runs task generation rounds. Data, "
+            "the engines and takes the serving queue. Control, one active instance with standbys, runs the round loop "
+            "and the trainers, commits versions and queues work for the other services. It takes training_requests, "
+            "data_sync, harness_sync and scenario_deletes. Evaluation takes the recipe_rounds and the evaluations. "
+            "The samples service takes make_samples: it makes samples of records. Data, "
             "harness, samples, training and evaluation take work from their queues and write their results back "
             'to the store. No service calls another.">'
         ),

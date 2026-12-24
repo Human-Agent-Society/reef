@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 import yaml
+from tests.support.proposing_generator import GENERATOR_URL, generated_task_recipe, tinker_deployment
 
 from reef.config.parsing import mounted_recipe_settings, service_config_from_mapping
 from reef.core.errors import DeployConfigError
@@ -131,17 +132,16 @@ def test_the_generator_carries_the_designer_model_when_the_section_names_one(
     assert built.designer_model is None
 
 
-def test_the_spade_example_selects_the_generated_task_recipe_and_the_spade_generator(
+def test_a_generator_section_and_a_mounted_recipe_select_the_task_generator(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("REEF_TOKEN", "t")
     monkeypatch.setenv("TINKER_API_KEY", "tinker-test")
-    monkeypatch.setenv("REEF_SPADE_STATE_DIR", str(tmp_path))
-    example = Path(__file__).parents[2] / "recipes/beta/spade/examples/tinker/serve.yaml"
-    resolved, _ = resolve_deployment_config(yaml.safe_load(example.read_text()), None, example)
+    resolved, _ = resolve_deployment_config(tinker_deployment(tmp_path), None, tmp_path / "serve.yaml")
     assert [service["name"] for service in resolved["processes"]] == ["generator", "reef"]
     # The scenario that trains mounts the recipe file beside the deployment file.
-    settings = mounted_recipe_settings(recipe_object(example.with_name("recipe.yaml")))
+    recipe_file = tmp_path / "recipe.yaml"
+    recipe_file.write_text(yaml.safe_dump(generated_task_recipe()))
+    settings = mounted_recipe_settings(recipe_object(recipe_file))
     assert settings.recipe == "reef.plugins.samples:WeightTrainingRecipe"
     pipeline = settings.pipeline_settings
     assert pipeline is not None
@@ -149,9 +149,10 @@ def test_the_spade_example_selects_the_generated_task_recipe_and_the_spade_gener
     # Tinker rolls each task job out itself, with the recipe's rollout job parameter.
     assert settings.recipe_config["job_parameters"]["rollout"]["rollouts_per_task"] == 4
     assert pipeline["samples"]["config"]["rounds"] == 20
-    generator = pipeline["samples"]["config"]["generator"]
-    assert generator["module"] == "recipes.beta.spade:SpadeTaskGenerator"
-    assert "state_dir" not in generator["config"], "the generator keeps its state in the task store"
+    assert pipeline["samples"]["config"]["generator"] == {
+        "module": "tests.support.proposing_generator:ProposingGenerator",
+        "config": {"generator_url": GENERATOR_URL, "count": 1},
+    }
 
 
 @pytest.mark.parametrize(

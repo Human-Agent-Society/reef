@@ -137,14 +137,14 @@ def render() -> str:
         ".. figure:: ../assets/services-light.svg",
         (
             "   :alt: The seven services around the shared store and the queues between them. Clients call inference, "
-            "which forwards each call to the engine and appends its record. Control runs the trainers, commits versions "
-            "and adds the work of the other services to their queues. Samples, training and evaluation take work from "
+            "which forwards each call to the engine and appends its record. Control runs the recipe rounds, commits "
+            "versions and adds the work of the other services to their queues. Samples, training and evaluation take work from "
             "their queues. Data and harness answer their routes and ask control to commit."
         ),
         "",
         (
-            "``reef serve`` also starts processes that are not services: a local inference engine, the processes of a "
-            "training backend, and the generator of a ``generator`` section. They have no contract here."
+            "``reef serve`` also starts processes that are not services: a local inference engine and the processes "
+            "of a training backend. They have no contract here."
         ),
         "",
         "This page is generated from ``reef/deploy/server/service_contracts.py`` and ``reef/core/work/catalog.py`` (``"
@@ -194,9 +194,16 @@ def undocumented() -> list[str]:
 
 
 def http_routes() -> str:
-    """List every Reef-owned operation in the notation used by the HTTP documentation."""
+    """List every Reef-owned operation in the notation used by the HTTP documentation, with who may call it and the
+    credentials other than a service token that open it."""
     endpoints = [
-        {"operation": name, "method": route.method, "path": path}
+        {
+            "operation": name,
+            "method": route.method,
+            "path": path,
+            "access": route.access,
+            "credentials": sorted(route.credentials),
+        }
         for name, route in ROUTES.items()
         for path in route.paths()
     ]

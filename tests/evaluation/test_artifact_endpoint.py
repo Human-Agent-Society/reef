@@ -1096,4 +1096,5 @@ def test_endpoint_rejects_invalid_content_length_with_400(header_lines: bytes) -
                 response += chunk
     status_line = response.split(b"\r\n", 1)[0]
     assert b" 400 " in status_line, f"unexpected response: {response!r}"
-    assert json.loads(response.split(b"\r\n\r\n", 1)[1])["error"]["message"]
+    body = response.split(b"\r\n\r\n", 1)[1]
+    assert body.strip() and b"Content-Length" in body

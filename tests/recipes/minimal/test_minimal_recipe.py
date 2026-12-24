@@ -36,15 +36,15 @@ GUIDES = (
     REPO_ROOT / "docs" / "user-guide" / "evolve-your-model.rst",
     REPO_ROOT / "docs" / "user-guide" / "evolve-your-harness.rst",
 )
-# The files whose lines the YAML blocks of the guides show: the deployment files, the recipe files and the manifests
-# of the recipe directories.
+# The files whose lines the YAML blocks of the guides show: the deployment files and the manifests of the
+# recipe directories.
 DEPLOYMENT_FILES = (
     EXAMPLE,
     SLIME_EXAMPLE,
     RECIPE / "recipe.yml",
     REPO_ROOT / "recipes" / "sdft" / "examples" / "quickstart" / "serve.yaml",
     REPO_ROOT / "recipes" / "sdft" / "recipe" / "recipe.yml",
-    REPO_ROOT / "recipes" / "gepa" / "examples" / "aime" / "rounds" / "serve.yaml",
+    REPO_ROOT / "recipes" / "gepa" / "examples" / "aime" / "serve.yaml",
     REPO_ROOT / "recipes" / "gepa" / "recipe" / "recipe.yml",
 )
 ENVIRONMENT = {"REEF_TOKEN": "test-token", "TINKER_API_KEY": "test-key", "REEF_MINIMAL_STATE_DIR": "/tmp/reef-minimal"}
@@ -58,7 +58,7 @@ def environment(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.mark.unit
 def test_each_code_block_of_the_guides_is_code_of_the_repository() -> None:
-    """A Python block is a run of lines of a module, a YAML block a run of lines of a deployment or recipe file, and
+    """A Python block is a run of lines of a module, a YAML block a run of lines of a deployment file or manifest, and
     a Dockerfile block a run of lines of the recipe's Dockerfile."""
     modules = [
         path

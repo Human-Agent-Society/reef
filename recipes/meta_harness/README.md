@@ -4,55 +4,71 @@ Meta-Harness searches over complete harness trees, code included, for a fixed mo
 model reads the whole search so far and writes one new tree; the tree serves when its mean score on fixed tasks beats
 that of the harness that serves. The method follows [Meta-Harness](https://github.com/stanford-iris-lab/meta-harness)
 (Lee et al., [arXiv:2603.28052](https://arxiv.org/abs/2603.28052)). It is a recipe directory, `recipe/`, whose script runs
-the search in rounds. Reef's earlier built-in method `meta_harness` is gone
-([Move from the built-in method](#move-from-the-built-in-method)).
+the search in rounds.
 
-- **You will:** search for a better pi or opencode harness on your own tasks.
-- **You need:** a Reef checkout, the model under test and a separate proposer model, Docker, and a benchmark of Harbor
-  tasks. No GPU.
+- **You will:** search for a better pi harness on your own tasks.
+- **You need:**
+  - Reef, [installed from a checkout](../../docs/getting-started/installation.rst#install-reef-on-a-laptop).
+  - Docker on the host of Reef, for the rounds and the tasks. No GPU.
+  - An endpoint of the model under test, and one of a separate proposer model.
+  - Harbor task directories. The search runs each tree on all of them.
 
 ## Run the example
 
-The recipe directory runs the search as a script in rounds, each in a Docker container. It evolves a harness that runs
-in the task's container, such as pi or opencode. The deployment file has a `harness.adapter`, and the two keys that run
-recipe directories, as in [Write a recipe](../../docs/developer-guide/write-a-recipe.rst#run-the-recipe).
+[`examples/pi/`](examples/pi/) holds the deployment file and the config of a search over a pi harness. The script runs
+in rounds, each in a Docker container on the host of Reef.
 
-The AIME example of GEPA has [a complete deployment file](../gepa/examples/aime/rounds/serve.yaml) for pi, and
-[the commands](../gepa/examples/aime/rounds/README.md#run-it) that create a scenario and upload benchmarks.
-
-First create the scenario with its model, and give it a benchmark to search on. The scenario mounts no recipe file and
-uses the benchmark in `train`.
-Upload the Harbor tasks as a benchmark
-([Upload tasks](../../docs/reference/http-api-data-upload.rst#upload-tasks)), then hold it in `train` with
-`PUT /reef/namespaces/{owner}/scenarios/{scenario}/benchmarks/{name}` and the body `{"split": "train"}`.
-
-The proposer is a model outside Reef. Its `api` is `openai` (the default), `responses` or `anthropic`: the recipe always
-sends Chat Completions to Reef, which converts the call. Give the model a name under `inference.models` in the deployment
-file. A name starts with a letter or a digit, has only
-letters, digits, `_` and `-`, and is not `active` or `served`. A deployment with `reef.routing-manifest` serves none of
-these models. For example:
-
-```yaml
-inference:
-  models:
-    proposer:
-      url: https://api.example.com   # without /v1
-      model: big-model
-      api-key-env: PROPOSER_API_KEY
-      timeout-s: 1800
-```
-
-`reef serve` needs `PROPOSER_API_KEY` in its environment. Reef adds the address and the key to each call. The rounds of
-every scenario of the deployment can call the model. Then start the search with the name:
+From the repository root, make a token, set your two models and start Reef. Give each endpoint without `/v1`. The two
+flags are for Linux: with Docker Desktop, leave them out. With them, other machines may reach Reef
+([Run the example](../minimal/README.md#run-the-example) of `minimal` explains them).
 
 ```bash
-reef recipe run my-agent recipes/meta_harness/recipe --config '{"benchmark": "my-tasks", "model": "proposer"}'
+touch ~/.reef-token && chmod 600 ~/.reef-token
+[ -s ~/.reef-token ] || openssl rand -hex 32 > ~/.reef-token
+export REEF_TOKEN=$(cat ~/.reef-token)
+export REEF_UPSTREAM_URL=https://api.example.com REEF_UPSTREAM_API_KEY=sk-your-key
+export PROPOSER_URL=https://api.example.com PROPOSER_MODEL=big-model PROPOSER_API_KEY=sk-your-key
+reef serve -c recipes/meta_harness/examples/pi/serve.yaml \
+  --reef.host 0.0.0.0 --reef.recipe-api-url http://172.17.0.1:8900
 ```
 
-`reef recipe status my-agent` shows the run, and its reason when it ended; `reef recipe stop my-agent RUN_ID` stops it.
-On Linux, start Reef with the two flags and the random token of [Run the example](../minimal/README.md#run-the-example) of `minimal`.
+In a second terminal, create the scenario with the model under test. Upload your Harbor tasks as the benchmark
+`my-tasks`, the name in [`config.json`](examples/pi/config.json), and let the scenario use it in `train`:
+
+```bash
+export REEF_TOKEN=$(cat ~/.reef-token)
+api=http://127.0.0.1:8900/reef auth="Authorization: Bearer $REEF_TOKEN" json="Content-Type: application/json"
+curl -f -X POST "$api/scenarios" -H "$auth" -H "$json" -d '{"name": "my-agent", "model": "small-model"}'
+COPYFILE_DISABLE=1 tar czf tasks.tar.gz task-a task-b   # COPYFILE_DISABLE: no macOS ._ files
+metadata="%7B%22benchmarks%22%3A%5B%22my-tasks%22%5D%7D"  # {"benchmarks":["my-tasks"]}
+curl -f -X POST "$api/namespaces/my-agent/data/tasks?metadata=$metadata" \
+  -H "$auth" -H "Content-Type: application/gzip" --data-binary @tasks.tar.gz
+curl -f -X PUT "$api/namespaces/my-agent/scenarios/my-agent/benchmarks/my-tasks" -H "$auth" -H "$json" \
+  -d '{"split": "train"}'
+```
+
+Then start the search:
+
+```bash
+reef recipe run my-agent recipes/meta_harness/recipe --config @recipes/meta_harness/examples/pi/config.json
+```
+
+`reef recipe status my-agent` shows the run, and its reason when it ended. `reef recipe stop my-agent RUN_ID` stops it.
 
 The search starts from the harness that serves. To start from another one, import and serve it first.
+
+### The proposer
+
+The proposer is a model outside Reef. The entry `proposer` of `inference.models` in
+[`serve.yaml`](examples/pi/serve.yaml) names its endpoint, and `model` of the config names the entry. Reef adds the
+address and the key to each call. The rounds of every scenario of the deployment can call the model.
+
+- `api` of the entry is `openai` (the default), `responses` or `anthropic`. The recipe always sends Chat Completions
+  to Reef, which converts the call.
+- A name starts with a letter or a digit, has only letters, digits, `_` and `-`, and is not `active` or `served`.
+- A deployment with `reef.routing-manifest` serves none of these models.
+- An `http` address of the proposer sends the key and the search unencrypted: use one only in a network that you
+  trust.
 
 ## What it trains
 
@@ -80,7 +96,7 @@ To learn from live sessions, use [ACE](../ace/README.md) or [ReasoningBank](../r
 
 ## Configuration
 
-Recipe directory: the keys of `config` in [`recipe.yml`](recipe/recipe.yml), which `--config` of `reef recipe run` changes
+Recipe config: the keys of `config` in [`recipe.yml`](recipe/recipe.yml), which `--config` of `reef recipe run` changes
 key by key:
 
 | Key | Type | Default | Meaning |
@@ -97,10 +113,11 @@ key by key:
 | `model` | string | required | The proposer, a name of `inference.models` in the deployment file. The served model, `active`, never proposes |
 | `model_timeout_s` | number | 1800 | The seconds that one proposal may take, at most 3000. The `timeout-s` of the model's entry also ends a call |
 
-An `http` address of the proposer sends the key and the search unencrypted: use one only in a network that you trust.
+Deployment file ([`serve.yaml`](examples/pi/serve.yaml), [the deployment file](../../docs/reference/configuration.rst)):
 
-Deployment file ([the deployment file](../../docs/reference/configuration.rst)): `harness.adapter`, the harness that the
-search evolves, `inference.models` with the proposer, and `reef.recipe-sources` and `reef.recipe-api-url`.
+- `harness.adapter`: the harness that the search evolves.
+- `inference.models`: the proposer.
+- `reef.recipe-sources` and `reef.recipe-api-url`: the two keys that run recipe directories.
 
 ## Results
 
@@ -109,8 +126,7 @@ No measured results.
 ## Differences from upstream
 
 Upstream's proposer is a coding agent that reads the search as files. The recipe directory makes one model call for each
-proposal, with an excerpt of the history. [`agent/`](agent/README.md) runs the upstream form on the deployment's coding
-agent, as a folder of prompts for Reef's `AgentMethod`.
+proposal, with an excerpt of the history.
 
 ## How a search goes on
 
@@ -132,8 +148,9 @@ agent, as a folder of prompts for Reef's `AgentMethod`.
 - A tree replaces only the harness that it was compared with. When a person activates another harness before the round
   that proposes the tree is decided, that harness stays. The next iteration goes on from it, and the search keeps the
   tree.
-- When a change of the tree waits for a person's review, such as with `review_kinds: [extension]`, the tree does not
-  serve. It stays in the artifact list, where a person can activate it, and in the search.
+- When a change of the tree needs a person's review
+  ([Propose a candidate](../../docs/reference/http-api-recipe-runs.rst#propose-a-candidate)), the tree does not serve.
+  It stays in the artifact list, where a person can activate it, and in the search.
 - A proposer that does not answer loses no iteration: the next round asks again after five minutes. After 12 rounds in a
   row without an answer, the iteration ends without a tree.
 - A proposer that refuses the request ends the run with the reason: a wrong key or model name, or a prompt that it
@@ -141,49 +158,6 @@ agent, as a folder of prompts for Reef's `AgentMethod`.
 - While the scenario loads its model, an evaluation waits, and the next round asks again after five minutes. This loses
   no try. After 12 rounds in a row, the run ends with the reason.
 - The state keeps at most 4000 characters of a hypothesis, of the changes and of an error.
-
-## Move from the built-in method
-
-Reef's built-in harness method `meta_harness` is gone. A scenario whose recipe file names it does not load after the
-upgrade: each request to the scenario returns 400 with `unknown evolution.method 'meta_harness'`. The other scenarios of
-the deployment are not affected. A training request with the objective `meta_harness`, and a job of the method that waited
-for the upgrade, fail with the same error.
-
-1. Unmount the recipe from each such scenario, before or after the upgrade. The scenario keeps its records and its
-   artifacts, and serves the same harness:
-
-   ```bash
-   export REEF_URL=http://127.0.0.1:8900    # the address of the deployment
-   export REEF_TOKEN=reef-local             # its token
-   curl -sS -f -X POST -H "Authorization: Bearer $REEF_TOKEN" -H "Content-Type: application/json" \
-     -d '{"recipe": null}' "$REEF_URL/reef/scenarios/SCENARIO/update"
-   ```
-
-2. Give the deployment file `reef.recipe-sources` and `reef.recipe-api-url`, and Docker on the host of Reef. Keep its
-   `harness.adapter`.
-3. Make each evaluation task a Harbor task whose verifier gives the score of your `scorer`, and upload the tasks as a
-   benchmark ([Run the example](#run-the-example)).
-4. Move the settings to `config` of the recipe directory, and start it on the same scenario:
-
-   | Recipe file and deployment file | Recipe directory |
-   |---|---|
-   | `evolution.method.config.mode`, `components`, `max_files`, `max_runs`, `run_chars` | the same names, with the same defaults |
-   | `evolution.method.config.model`, and its `harness.models` entry | `model`, the same entry under `inference.models` of the deployment file, with a name that is valid there, and `model_timeout_s` (at most 3000) |
-   | `evolution.evaluation.tasks`, `scorer` | `benchmark`: Harbor tasks with their own verifiers |
-   | `evolution.evaluation.repeats` | `rollouts_per_task` |
-   | `evolution.evaluation.policy: compare` with `statistic: mean` | no setting: the script always compares means |
-   | the text of a training request | `instruction` |
-   | the number of training requests | `iterations` |
-   | `evolution.seed` | import the harness and serve it before the run |
-
-The new search starts from the harness that serves. It does not read the earlier candidates of the built-in method, which
-stay in the directory `harness.state_dir`. The proposer reads other texts of a run than before:
-the conversation and the verifier's texts ([How a search goes on](#how-a-search-goes-on)), and not all files that the run
-left. A failed run of a new tree now counts against it.
-
-**Terminal-Bench with Terminus 2 has no replacement.** The example that evolved the code of Terminus 2 on
-Terminal-Bench 2 ran on the built-in method, and is gone with it. The recipe directory cannot evolve Terminus 2, because
-this agent does not run in the task's container. The adapter stays in [`terminus/`](terminus/README.md), for other methods.
 
 ## Files
 
@@ -199,8 +173,14 @@ meta_harness/
     src/evaluations.py  the evaluations of an iteration
     src/models.py      the calls to the proposer
     src/system_prompt.md, src/proposal_prompt.md  the prompts
-  agent/               the same search with a coding agent as the proposer (AgentMethod prompts)
-  terminus/            the terminus adapter: Harbor's Terminus 2 as a Reef harness, a Python package of its own
+  examples/pi/         a search over a pi harness
+    serve.yaml         the deployment: the model under test, the proposer and the pi adapter
+    config.json        the config of the run
+  examples/terminus/   an example of a harness adapter in a Python package of its own. The recipe does not use it
 ```
 
 The tests are in [`tests/recipes/meta_harness/`](../../tests/recipes/meta_harness/).
+
+[`examples/terminus/`](examples/terminus/README.md) shows how to add a harness that Reef does not bundle: it registers
+Harbor's Terminus 2 as the adapter `terminus`. This recipe cannot evolve that harness, since Terminus 2 does not run in
+the task's container.

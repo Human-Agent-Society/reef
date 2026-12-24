@@ -54,9 +54,10 @@ from reef.storage.data.item_kinds import TaskFilesReference
 from reef.storage.data.items import ItemGroup, NewItem, StoredItem
 from reef.storage.data.job_directories import JOB_DATA_WRITERS, JOB_DIRECTORY_TTL_SECONDS, JobDirectories
 from reef.storage.data.metadata import ListChange
-from reef.storage.data.queries import ItemFilter
+from reef.storage.data.queries import ItemFilter, check_sets
 from reef.storage.data.segments import DirectoryStore, LocalDirectoryStore, SegmentStore
-from reef.storage.data.store import DataStore
+from reef.storage.data.sets import ListedSet
+from reef.storage.data.store import DataStore, listed_sets
 from reef.storage.data.tasks import TaskFileStore
 from reef.storage.sql.data.call_totals import CallTotals
 from reef.storage.sql.data.collections import SQLTaskCollections
@@ -142,8 +143,8 @@ class SQLDataStore(DataStore, SQLDataDatabase):
         self.item_writes = ItemWrites(self, self.uses, self.holds, self.call_totals, self.deleted_items)
         self.record_retention: RecordRetention = RecordRetention(self)
         self.segment_compaction = SegmentCompaction(self)
-        self.task_collections = SQLTaskCollections(self)
-        self.stored_sets = SQLStoredSets(self)
+        self.task_collections = SQLTaskCollections(self, self.holds)
+        self.stored_sets: SQLStoredSets = SQLStoredSets(self, self.holds)
 
     def groups(
         self,
@@ -163,11 +164,33 @@ class SQLDataStore(DataStore, SQLDataDatabase):
         kind: str,
         *,
         scenario: str | None = None,
-        before: int | None = None,
-        before_name: str | None = None,
+        names: Sequence[str] | None = None,
+        source_key: str | None = None,
+        after_name: str | None = None,
         limit: int = MAX_QUERY_LIMIT,
-    ) -> tuple[ItemGroup, ...]:
-        return self.holds.sets(owner, kind, scenario=scenario, before=before, before_name=before_name, limit=limit)
+    ) -> tuple[ListedSet, ...]:
+        check_sets(owner, kind, scenario, names, source_key, after_name, limit)
+        with self.transaction(read_only=True) as connection:
+            if source_key is not None:
+                # The source key names at most one stored set: the listing is that set, with its items.
+                keyed = self.stored_sets.rows(connection, owner, kind, names=names, source_key=source_key)
+                if not keyed:
+                    return ()
+                names = [keyed[0].name]
+            groups = self.holds.set_groups(
+                connection, owner, kind, scenario=scenario, names=names, after_name=after_name, limit=limit
+            )
+            if scenario is None:
+                # Each source gives its first sets after the cursor; the first of their union are among them.
+                found = self.stored_sets.rows(
+                    connection, owner, kind, names=names, source_key=None, after_name=after_name, limit=limit
+                )
+            elif groups:
+                # A set without an item that the scenario uses is left out, also a stored set.
+                found = self.stored_sets.rows(connection, owner, kind, names=list(groups), source_key=None)
+            else:
+                found = ()
+        return listed_sets(kind, groups, {each.name: each for each in found}, limit)
 
     def create(self, owner: str, items: Sequence[NewItem], *, generation: str | None = None) -> tuple[StoredItem, ...]:
         return self.item_writes.create(owner, items, generation=generation)
@@ -196,7 +219,7 @@ class SQLDataStore(DataStore, SQLDataDatabase):
     def last_sequence(self, owner: str, item_filter: ItemFilter) -> int:
         return self.item_reads.last_sequence(owner, item_filter)
 
-    def benchmark_item_ids(self, owner: str, benchmarks: Sequence[str]) -> dict[str, set[str]]:
+    def benchmark_item_ids(self, owner: str, benchmarks: Sequence[str]) -> dict[str, tuple[str, ...]]:
         return self.holds.benchmark_item_ids(owner, benchmarks)
 
     def update(self, owner: str, item_ids: Sequence[str], patch: Mapping[str, Any]) -> tuple[StoredItem, ...]:

@@ -22,7 +22,7 @@ REEF_EVAL_EXAMPLE_DIRS = (
     ROOT / "recipes" / "openclawrl" / "examples" / "openclawrl",
     ROOT / "recipes" / "sdpo" / "examples" / "sciknoweval",
     # The terminus adapter, whose runner calls reef-eval beside Reef.
-    ROOT / "recipes" / "meta_harness" / "terminus",
+    ROOT / "recipes" / "meta_harness" / "examples" / "terminus",
 )
 
 
@@ -157,10 +157,27 @@ def test_reef_eval_entrypoint_dispatches_the_documented_workload(
         # The entrypoint waits for training after each mocked rollout; keep that
         # query local too, regardless of what is listening on the example port.
         def _training_steps(request, timeout):
-            assert request.full_url.endswith("/reef/status")
-            status = {"scenarios": {"sao-smoke": {"commit_number": len(calls) * 6}}}
-            return io.BytesIO(json.dumps(status).encode())
+            _, route = request.full_url.split("/reef/scenarios/sao-smoke/")
+            served = len(calls) * 6
+            answers = {
+                "artifacts": {
+                    "artifacts": [
+                        {
+                            "artifact_id": f"a{step}",
+                            "operation": "training" if step else "creation",
+                            "active": step == served,
+                            "activated": True,
+                        }
+                        for step in range(served, -1, -1)
+                    ]
+                },
+                "inference/status": {"state": "ready", "artifact_id": f"a{served}"},
+                "recipe-runs": {"runs": [{"run_id": "r1", "state": "running", "reason": None}]},
+                "recipe-runs/r1": {"rounds": []},
+            }
+            return io.BytesIO(json.dumps(answers[route]).encode())
 
+        monkeypatch.setenv("REEF_TOKEN", "test-token")
         monkeypatch.setattr(urllib.request, "urlopen", _training_steps)
 
     # Match a fresh script process while restoring other examples' modules

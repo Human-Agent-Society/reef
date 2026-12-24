@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import logging
 import time
+import uuid
 from typing import Any
 
 from sqlalchemy import (
@@ -161,7 +162,8 @@ def data_tables(
     ``data_scenario``, ``data_record_loss``, ``data_collection``, ``data_scenario_hold``, ``data_item_set``,
     ``data_deleted_item``, ``data_evaluation_call_total``, ``data_evaluation_call_total_fill``, ``data_set`` and
     ``data_segment_reclaim`` in ``metadata``. ``data_set`` has one row for each stored set of an owner (``StoredSet``): its kind and name, its
-    source key or null, its attributes as JSON, and the time of its create. An owner has at most one set of a kind
+    source key or null, its attributes as JSON, the time of its create, its revision starting at 1, and its
+    incarnation ``instance_id``. An owner has at most one set of a kind
     with a given source key.
     ``data_evaluation_call_total`` has one row for each attempt and ``Caller`` of an evaluation rollout with a counted
     call: the key ``CALL_TOTAL_KEY``, where ``scenario`` is the origin of the calls, and the ``EvaluationCallTotals``
@@ -173,8 +175,9 @@ def data_tables(
     delete in seconds since the epoch. Its ``sequence`` is the item's, not a new one. ``data_item_set`` has one row
     for each set that an item is in (``held_sets``): the owner, the
     set's kind and name, and the item's sequence and ID. It changes with the item's metadata in one transaction.
-    ``data_scenario_hold`` has one row per hold of a set by a scenario of an owner, with the set's kind and name and
-    the hold's split (``ScenarioHolds.hold``); a scenario can hold one benchmark in both splits. ``data_collection`` has one row
+    ``data_scenario_hold`` has one row per hold of a set or a collection by a scenario of an owner, with the kind
+    (``HOLD_KINDS``) and the name of the set or collection and the hold's split (``ScenarioHolds.hold``); a scenario
+    can hold one benchmark or collection in both splits. ``data_collection`` has one row
     per ``TaskCollection`` of an owner, with its JSON. ``data_scenario`` has the current generation of each
     scenario of an owner (``DataStore.scenario_generation``). ``data_record_loss`` has the ``RecordLoss`` of each
     origin scenario of an owner whose record items ``RecordRetention.prune`` deleted. ``data_job_directory`` has the key of each job data directory and the time that a job last used it.
@@ -332,9 +335,9 @@ def data_tables(
         PrimaryKeyConstraint("owner", "kind", "name", "sequence"),
         Index("data_item_set_by_item", "owner", "item_id"),
     )
-    # A stored set (``StoredSet``, RFC #2047). A unique index allows many rows without a source key. The table has
-    # no step and no version of its own: ``upgrade_schema`` makes it in a database of this version that lacks it, and
-    # an earlier Reef reads the other tables as before, so a deployment can mix the two.
+    # A stored set (``StoredSet``, RFC #2047). A unique index allows many rows without a source key. ``revision``
+    # starts at 1 and increases by 1 on each accepted update (RFC #2676). ``instance_id`` distinguishes incarnations
+    # across delete and recreate.
     stored_sets = Table(
         "data_set",
         metadata,
@@ -344,6 +347,8 @@ def data_tables(
         Column("source_key", Text),
         Column("attributes_json", Text, nullable=False),
         Column("created_at", Float, nullable=False),
+        Column("revision", Integer, nullable=False, server_default="1"),
+        Column("instance_id", String, nullable=False, server_default="1"),
         PrimaryKeyConstraint("owner", "kind", "name"),
         UniqueConstraint("owner", "kind", "source_key", name="data_set_by_source_key"),
     )
@@ -812,6 +817,59 @@ class CurrentNames(SchemaStep):
         )
 
 
+class CollectionHolds(SchemaStep):
+    """Version 10 to 11 of the data tables: a row of ``data_scenario_hold`` can have the kind ``collection`` (RFC
+    #2658). The step moves no row: each earlier hold stays a hold of its benchmark or trajectory set. The version
+    changes all the same, so that an earlier Reef refuses the tables: it would refuse a collection hold when it lists
+    the holds of its scenario, and its writes of items and collections would not follow the hold."""
+
+    def apply(self, connection: Connection, schema: str | None) -> None:
+        return None
+
+
+class StoredSetRevisions(SchemaStep):
+    """Version 11 to 12 of the data tables (RFC #2676): ``data_set`` gets ``revision`` and ``instance_id``.
+
+    ``revision`` is a positive integer that starts at 1 and increases by 1 on each accepted update. ``instance_id``
+    identifies one row incarnation so a recreated set with the same name never matches a prior validator.
+
+    The step idempotently adds ``revision INTEGER NOT NULL DEFAULT 1`` and ``instance_id TEXT NOT NULL DEFAULT '1'``
+    when either column is absent. It then assigns each row whose ``instance_id`` is ``'1'`` or empty a distinct UUID
+    hex string. Existing rows created by newer code already carry UUID hex IDs and stay unchanged. The version
+    changes so that an earlier Reef refuses the tables."""
+
+    def apply(self, connection: Connection, schema: str | None) -> None:
+        columns = {column["name"] for column in inspect(connection).get_columns("data_set", schema)}
+        stored_sets = Table(
+            "data_set",
+            MetaData(schema=schema),
+            Column("owner", Text),
+            Column("kind", String(16)),
+            Column("name", Text),
+            Column("instance_id", String),
+        )
+        name = connection.dialect.identifier_preparer.format_table(stored_sets)
+        if "revision" not in columns:
+            connection.exec_driver_sql(f"ALTER TABLE {name} ADD COLUMN revision INTEGER NOT NULL DEFAULT 1")
+        if "instance_id" not in columns:
+            connection.exec_driver_sql(f"ALTER TABLE {name} ADD COLUMN instance_id TEXT NOT NULL DEFAULT '1'")
+        rows = connection.execute(
+            select(stored_sets.c.owner, stored_sets.c.kind, stored_sets.c.name).where(
+                or_(stored_sets.c.instance_id == "1", stored_sets.c.instance_id == "")
+            )
+        ).all()
+        for row in rows:
+            connection.execute(
+                update(stored_sets)
+                .where(
+                    stored_sets.c.owner == row.owner,
+                    stored_sets.c.kind == row.kind,
+                    stored_sets.c.name == row.name,
+                )
+                .values(instance_id=uuid.uuid4().hex)
+            )
+
+
 #: The steps of the data tables, in the order of their versions: step ``n`` upgrades version ``n``.
 DATA_SCHEMA_STEPS: tuple[SchemaStep, ...] = (
     UsesWithHeldSets(),
@@ -823,6 +881,8 @@ DATA_SCHEMA_STEPS: tuple[SchemaStep, ...] = (
     TaskDigestMoves(),
     DropTaskDigestMoves(),
     CurrentNames(),
+    CollectionHolds(),
+    StoredSetRevisions(),
 )
 
 

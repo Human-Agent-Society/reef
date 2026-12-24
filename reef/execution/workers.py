@@ -12,6 +12,7 @@ import logging
 import math
 import threading
 import time
+import weakref
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -21,9 +22,50 @@ from reef.core.plugins import PluginConfigError
 from reef.core.work.queue import RUN_SCOPE, WorkItem
 from reef.execution.work_logs import capture_log
 from reef.protocol.base import JsonValue
-from reef.storage.coordination.work_queue import FairGroup, LeaseExtender, WorkLeaseLostError, WorkQueue
+from reef.storage.coordination.work_queue import FairGroup, LeasePool, WorkLeaseLostError, WorkMaintenance, WorkQueue
 
 logger = logging.getLogger(__name__)
+
+
+class RequeueSchedule:
+    """Shared cooldown for ``requeue_expired()`` across workers using the same ``WorkMaintenance``.
+
+    Values: ``lock`` serializes reads and updates of ``next_at`` (monotonic seconds).
+    Purpose: ``QueueWorker.run_once`` checks and advances ``next_at`` so sibling workers do not run duplicate scans.
+    """
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.next_at = 0.0
+
+
+#: Reentrant: the cyclic garbage collector can run ``forget_requeue_schedule`` on a thread that holds the lock.
+REQUEUE_SCHEDULES_LOCK = threading.RLock()
+#: ``id(maintenance)`` to a weak reference to that object and its schedule. The key is the identity, not the hash:
+#: a ``WorkMaintenance`` plugin can define ``__eq__`` without ``__hash__``, and two equal objects keep two schedules.
+REQUEUE_SCHEDULES: dict[int, tuple[weakref.ref[WorkMaintenance], RequeueSchedule]] = {}
+
+
+def requeue_schedule_for(maintenance: WorkMaintenance) -> RequeueSchedule:
+    """Return the shared ``RequeueSchedule`` for the object ``maintenance``. The entry goes when the object goes."""
+    key = id(maintenance)
+    with REQUEUE_SCHEDULES_LOCK:
+        entry = REQUEUE_SCHEDULES.get(key)
+        if entry is not None and entry[0]() is maintenance:
+            return entry[1]
+        schedule = RequeueSchedule()
+        REQUEUE_SCHEDULES[key] = (weakref.ref(maintenance), schedule)
+    weakref.finalize(maintenance, forget_requeue_schedule, key, schedule)
+    return schedule
+
+
+def forget_requeue_schedule(key: int, schedule: RequeueSchedule) -> None:
+    """Remove the entry ``key`` of ``REQUEUE_SCHEDULES`` if it still holds ``schedule``."""
+    with REQUEUE_SCHEDULES_LOCK:
+        entry = REQUEUE_SCHEDULES.get(key)
+        if entry is not None and entry[1] is schedule:
+            REQUEUE_SCHEDULES.pop(key)
+
 
 #: The services of a deployment. ``reef serve --service NAME`` runs one in a process; the one-process layout runs
 #: all of them in one process, on the same interfaces.
@@ -325,7 +367,7 @@ class QueueWorker(ServiceWorker):
         self.thread: threading.Thread | None = None
         self.last_poll_at: float | None = None
         self.last_lease_at: float | None = None
-        self.next_requeue_at: float = 0.0
+        self.lease_pool = LeasePool(self.queue, self.worker_id, max_concurrency=self.slots)
         self._active_items = 0
         self._active_items_lock = threading.Lock()
 
@@ -412,7 +454,9 @@ class QueueWorker(ServiceWorker):
         with self._item_threads_lock:
             self.item_threads = [thread for thread in self.item_threads if thread.is_alive()]
             has_running_items = bool(self.item_threads)
-        return self.thread is None and not has_running_items
+        if self.thread is not None or has_running_items:
+            return False
+        return self.lease_pool.close(timeout=max(0.0, deadline - time.monotonic()))
 
     def stop(self) -> None:
         self.begin_stop()
@@ -429,6 +473,7 @@ class QueueWorker(ServiceWorker):
                 thread.join()
             with self._item_threads_lock:
                 self.item_threads = [thread for thread in self.item_threads if thread.is_alive()]
+        self.lease_pool.close()
 
     def run(self) -> None:
         while not self.stopped.is_set():
@@ -462,9 +507,24 @@ class QueueWorker(ServiceWorker):
         now = time.monotonic()
         self.last_poll_at = now
         try:
-            if now >= self.next_requeue_at:
-                self.requeue_expired()
-                self.next_requeue_at = now + max(self.poll_seconds, min(self.queue.lease_seconds / 4.0, 5.0))
+            # The schedule is shared, so its interval does not depend on the poll interval of one worker: a slow
+            # worker must not delay the scans of a fast sibling.
+            interval = min(self.queue.lease_seconds / 4.0, 5.0)
+            schedule = requeue_schedule_for(self.queue.maintenance)
+            with schedule.lock:
+                if now >= schedule.next_at:
+                    schedule.next_at = now + interval
+                    should_requeue = True
+                else:
+                    should_requeue = False
+            if should_requeue:
+                try:
+                    self.requeue_expired()
+                except Exception:
+                    # A scan that failed did not recover anything: let this worker and its siblings retry it.
+                    with schedule.lock:
+                        schedule.next_at = 0.0
+                    raise
             item = self.queue.take(
                 self.queue_name,
                 self.worker_id,
@@ -517,10 +577,10 @@ class QueueWorker(ServiceWorker):
     def run_taken(self, item: WorkItem) -> None:
         """Run the item that this worker took, and end it."""
         try:
-            with LeaseExtender(self.queue, item, self.worker_id) as extender:
+            with self.lease_pool.extend(item, wait_on_exit=True) as lease_lost:
                 self.queue.start(self.queue_name, item.id, self.worker_id, claim=item)
                 self.last_lease_at = time.monotonic()
-                result = self.run_item(item, extender.lease_lost)
+                result = self.run_item(item, lease_lost)
             self.finish_item(item, result)
         except WorkLeaseLostError:
             logger.warning("worker %s lost %s", self.worker_id, item.id)

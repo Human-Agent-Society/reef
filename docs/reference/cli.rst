@@ -1,8 +1,8 @@
 Reef CLI
 ========
 
-The ``reef`` command starts a Reef server, mounts a recipe on a scenario, and runs recipe directories. This page gives
-the usage, the arguments, the output and the errors of each command.
+The ``reef`` command starts a Reef server, runs recipe directories on scenarios, and makes client tokens. This
+page gives the usage, the arguments, the output and the errors of each command.
 
 .. code:: text
 
@@ -22,8 +22,8 @@ the usage, the arguments, the output and the errors of each command.
      - Prints the recipe runs of a scenario, or one run.
    * - `reef recipe stop <#reef-recipe-stop>`__
      - Stops a recipe run.
-   * - `reef scenario mount <#reef-scenario-mount>`__
-     - Mounts a recipe file on a scenario of a running Reef.
+   * - `reef token create <#reef-token-create>`__
+     - Makes a token for a client of one scenario.
 
 ``reef --version`` (``-V``) prints the installed version, and ``reef --help`` (``-h``) lists the commands. Both exit with
 status 0. ``reef`` without a command, or with an unknown one, prints the help and exits with status 2. Each command
@@ -32,7 +32,7 @@ takes ``--help``.
 Common options
 --------------
 
-``reef recipe`` and ``reef scenario mount`` call a running Reef over HTTP. They take these options:
+The ``reef recipe`` commands call a running Reef over HTTP. They take these options:
 
 .. list-table::
    :header-rows: 1
@@ -95,8 +95,7 @@ deployment file <configuration.rst>`__).
    * - ``--<section>.<key> VALUE``
      - The file's value
      - Sets one deployment key, such as ``--inference.backend`` or ``--reef.port``. ``--no-<section>.<key>`` sets a
-       boolean key to false. Recipe keys are refused (`How Reef reads values
-       <configuration.rst#how-reef-reads-values>`__).
+       boolean key to false (`How Reef reads values <configuration.rst#how-reef-reads-values>`__).
    * - ``--provider {ollama,openai}``
      - None
      - Proxies to a known provider: ``ollama`` is ``http://127.0.0.1:11434``, and ``openai`` is
@@ -148,13 +147,13 @@ files go to ``reef.run-dir`` (default ``.reef/run``).
 
    export REEF_TOKEN="$(openssl rand -hex 16)"
    export REEF_UPSTREAM_API_KEY=sk-...
-   reef serve -c recipes/basic/external-provider.yaml
+   reef serve -c recipes/basic/examples/arithmetic/serve.yaml
 
 Output (shortened):
 
 .. code:: text
 
-   [reef] config: /home/me/reef/recipes/basic/external-provider.yaml
+   [reef] config: /home/me/reef/recipes/basic/examples/arithmetic/serve.yaml
    [reef] resolved settings:
    [reef]   reef.host = 0.0.0.0  (file)
    [reef]   reef.port = 8900  (file)
@@ -186,8 +185,8 @@ Output (shortened):
        ``[reef] ERROR:`` and the reason.
      - Correct the file or the flag, and check it with ``--print-config``.
 
-``reef serve`` has no ``--model``: each scenario names its model when it is created (`The model
-<../user-guide/recipes/recipe-file.rst#the-model>`__).
+``reef serve`` has no ``--model``: each scenario names its model when it is created (`The model of a scenario
+<http-api-scenarios.rst#the-model-of-a-scenario>`__).
 
 ``reef recipe``
 ---------------
@@ -253,7 +252,7 @@ The command does three steps:
    * - ``source``
      - The SHA-256 digest of the uploaded directory.
    * - ``target``
-     - What the recipe changes: ``weights`` or ``harness``.
+     - What the recipe changes: ``weights``, ``harness`` or ``none``.
    * - ``config``
      - The ``config`` of ``recipe.yml`` with the keys of ``--config``.
    * - ``state``
@@ -303,8 +302,6 @@ For a recipe that you can run as it is, see the `minimal recipe <../../recipes/m
      - What to do
    * - ``my-recipe holds no recipe.yml: it is no recipe directory``
      - Give the directory that holds ``recipe.yml``.
-   * - ``... To mount a recipe file, run: reef scenario mount SCENARIO recipe.yaml``
-     - Run that command: ``recipe.yaml`` is a recipe file, the other form of a recipe.
    * - ``my-recipe/recipe.yml: ...``
      - Correct the key or value that the message names.
    * - ``--config is a JSON object or @PATH of a JSON file: ...``
@@ -441,70 +438,52 @@ Output (shortened):
    * - ``(409): run_conflict: recipe run <run_id> does not run``
      - Nothing: the run ended already.
 
-``reef scenario mount``
------------------------
+``reef token create``
+---------------------
 
-Mounts a recipe file on a scenario, and creates the scenario when it does not exist. Use it for a recipe that names
-Python classes (`Mount a recipe on a scenario
-<../user-guide/recipes/recipe-file.rst#mount-a-recipe-on-a-scenario>`__). For a recipe directory, use `reef recipe run
-<#reef-recipe-run>`__.
+Makes a client token, which opens the client routes of one scenario until it expires (`Client tokens
+<http-api.rst#client-tokens>`__). Give it to an agent or an application in place of the service token.
 
 .. code:: text
 
-   reef scenario mount SCENARIO RECIPE_FILE [--model MODEL] [--url URL] [--token TOKEN]
+   reef token create SCENARIO --expires-in DURATION [--token TOKEN]
 
 .. list-table::
    :header-rows: 1
-   :widths: 20 20 60
+   :widths: 25 20 55
 
    * - Argument or option
      - Default
      - Meaning
    * - ``SCENARIO``
      - Required
-     - The scenario's name.
-   * - ``RECIPE_FILE``
+     - The scenario's name. The command does not check that the scenario exists.
+   * - ``--expires-in DURATION``
      - Required
-     - A YAML file with a ``recipe`` section and, optionally, ``activation`` and ``pipeline`` sections and a
-       ``model`` key (`The recipe file <../user-guide/recipes/recipe-file.rst>`__). The command expands its
-       ``${VAR}`` references from the environment.
-   * - ``--model MODEL``
-     - The file's ``model``
-     - The model that a new scenario serves, such as a provider's model name (`The model
-       <../user-guide/recipes/recipe-file.rst#the-model>`__). Without a model, Reef refuses a new scenario unless the
-       deployment names its own model. An existing scenario must serve the model already. A deployment that trains
-       only its own model, such as Spindle, refuses another model.
-   * - ``--url URL``, ``--token TOKEN``
-     - `Common options`_
-     - The Reef server and the service token.
+     - How long the token is valid: a whole number from 1 to 999999 and ``m``, ``h`` or ``d``, such as ``30d``.
+   * - ``--token TOKEN``
+     - ``$REEF_TOKEN``
+     - The service token that signs the client token. The command cannot check that Reef accepts it.
 
-The command sends the recipe to ``POST /reef/scenarios`` (`Create a scenario
-<http-api-scenarios.rst#post-reef-scenarios>`__).
+The command calls no Reef server, and Reef does not store the token. The token ends when it expires, or when you remove
+the service token that signed it (`Give a client a token <../user-guide/production.rst#give-a-client-a-token>`__).
 
-**Result.** The scenario, and ``recipe``, the recipe object as Reef stores it.
+**Result.** The token on standard output, and its scenario and expiry on standard error.
 
-**Example.** Mount the recipe file of `SFT <../user-guide/recipes/sft.rst>`__:
+**Example.** Make a token for the scenario ``demo``:
 
 .. code:: bash
 
-   reef scenario mount my-scenario recipe.yaml
+   reef token create demo --expires-in 30d
 
 Output (shortened):
 
-.. code:: json
+.. code:: text
 
-   {
-     "scenario": "my-scenario",
-     "recipe": {
-       "implementation": "reef.plugins.samples:WeightTrainingRecipe",
-       "report": "reef.plugins.samples:TeacherContextReport",
-       "config": {"job-parameter-kinds": ["trajectory"], "job-parameters": {"objective": "sft"}},
-       "jobs": {"job-samples": 64},
-       "pipeline": {"jobs": {"module": "reef.plugins.samples:SFTJobData"}}
-     }
-   }
+   reef-client.WyJkZW1v...Q.8f400f7b...7a3e
+   [reef] The token opens the client routes of 'demo' until 2027-01-23 01:13 UTC.
 
-**Errors** (exit status 2), beside those of `Common options`_:
+**Errors** (exit status 2):
 
 .. list-table::
    :header-rows: 1
@@ -512,16 +491,9 @@ Output (shortened):
 
    * - Message
      - What to do
-   * - ``recipe file serve.yaml holds inference, reef, storage: a recipe file holds recipe, activation, pipeline
-       and model``
-     - Give the recipe file, not the deployment file.
-   * - ``recipe file recipe.yaml needs a recipe section``
-     - Add the ``recipe`` section.
-   * - ``... To run a recipe directory, run: reef recipe run SCENARIO my-recipe``
-     - Run that command: the path is a recipe directory or its ``recipe.yml``, the other form of a recipe.
-   * - ``Reef refused ... (400): ...: scenario 'demo' refused the recipe: cannot import recipe reference
-       'recipes.missing.recipe:MissingRecipe': No module named 'recipes.missing'``
-     - Correct what the message names. Reef checked the recipe and mounted nothing.
-   * - ``Reef refused ... (409): conflict: scenario 'demo' serves the model ...; a scenario's model is set when it is
-       created: ...``
-     - Leave out ``--model``, or use another scenario.
+   * - ``reef token create needs the service token: set REEF_TOKEN or --token``
+     - Set ``REEF_TOKEN`` to a token of ``reef.tokens``.
+   * - ``REEF_TOKEN or --token holds a client or round token; a service token must sign``
+     - Use a token of ``reef.tokens``.
+   * - ``argument --expires-in: '30' is no duration: ...``
+     - Add the unit, such as ``30d``.

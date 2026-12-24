@@ -228,7 +228,8 @@ plan = reef.state.get(f"round-{number}")
 if plan is None:
     plan = make_plan()
     if plan["train"] is not None:
-        # One state value holds the calls of one set, and not those of every job. The plan comes last, with their number.
+        # One state value holds the calls of one set, and not those of every job. The plan comes last, with their
+        # number.
         planned = sets_of(plan["train"])
         for index, records in enumerate(planned):
             reef.state.set(f"round-{number}-set-{index}", records)

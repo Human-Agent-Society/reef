@@ -43,6 +43,7 @@ from reef.core.work.training_requests import REQUEST_CANCELLED_ERROR
 from reef.data.worker import DataImport
 from reef.protocol.training.job_data import JobData
 from reef.storage.data.training_job import TrainingJob
+from reef.train.service.job_queue import job_json
 
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
 DATA = "/reef/namespaces/acme/data"
@@ -128,6 +129,110 @@ def test_an_import_from_a_uri_stores_tasks_and_trajectories_and_an_export_writes
         # An export's scenario is a string or null: another value is refused before the export is queued.
         refused = await client.post(f"{DATA}/exports", headers=AUTH, json={"uri": exported.as_uri(), "scenario": 5})
         assert refused.status == 400 and "scenario is a string or null" in await refused.text()
+
+    served(dispatcher, check)
+
+
+def test_an_export_by_set_writes_only_the_owners_benchmark_or_trajectory_set_items(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Force pagination so set exports page with ``after`` and ``MAX_QUERY_LIMIT``.
+    monkeypatch.setattr(data_transfer, "MAX_QUERY_LIMIT", 1)
+
+    def task_archive(*names: str) -> bytes:
+        buffer = io.BytesIO()
+        with tarfile.open(fileobj=buffer, mode="w:gz") as tar:
+            for port, name in enumerate(names, start=9000):
+                tar.add(write_harbor_task(task_for(name, "record-1", port), tmp_path / name), arcname=name)
+        return buffer.getvalue()
+
+    bench_export = tmp_path / "out" / "bench.tar.gz"
+    traj_export = tmp_path / "out" / "traj.tar.gz"
+    empty_export = tmp_path / "out" / "empty.tar.gz"
+    bench_export.parent.mkdir()
+    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+
+    async def check(client: TestClient) -> None:
+        other = "/reef/namespaces/globex/data"
+        # Upload tasks into acme and globex benchmarks.
+        for base, names, benchmarks in (
+            (DATA, ("task-a", "task-b"), ["bench-a"]),
+            (DATA, ("task-c",), ["bench-b"]),
+            (other, ("globex-task",), ["bench-a"]),
+        ):
+            response = await client.post(
+                f"{base}/tasks",
+                params={"metadata": json.dumps({"benchmarks": benchmarks})},
+                headers={**AUTH, "Content-Type": "application/gzip"},
+                data=task_archive(*names),
+            )
+            assert response.status == 201, await response.text()
+
+        # Upload trajectories into acme and globex trajectory sets.
+        assert (await upload_trajectories(client, AUTH, "t1", "t2", "t3", scenario=None, base=DATA)).status == 201
+        assert (await upload_trajectories(client, AUTH, "g1", scenario=None, base=other)).status == 201
+        for base, ids, set_name in (
+            (DATA, ["t1", "t2"], "day/1"),
+            (DATA, ["t3"], "day/2"),
+            (other, ["g1"], "day/1"),
+        ):
+            patched = await client.post(
+                f"{base}/metadata", headers=AUTH, json={"ids": ids, "patch": {"trajectory_sets": [set_name]}}
+            )
+            assert patched.status == 200, await patched.text()
+
+        # Export acme's benchmark.
+        bench_body = {"uri": bench_export.as_uri(), "set": {"kind": "benchmark", "name": "bench-a"}}
+        response = await client.post(f"{DATA}/exports", headers=AUTH, json=bench_body)
+        assert response.status == 202, await response.text()
+        status = await finished(client, f"{DATA}/exports/{(await response.json())['id']}")
+        assert status["state"] == "finished", status
+        assert status["request"] == bench_body
+        assert status["result"]["items"] == 2 and status["result"]["bytes"] > 0
+        with tarfile.open(bench_export) as tar:
+            manifest = [json.loads(line) for line in tar.extractfile("manifest.jsonl").read().splitlines()]
+            assert [entry["id"] for entry in manifest] == ["task-a", "task-b"]
+            for entry in manifest:
+                assert entry["kind"] == "task"
+                assert entry["metadata"]["owner"] == "acme"
+                assert entry["metadata"]["benchmarks"] == ["bench-a"]
+                assert f"{entry['path']}/task.toml" in tar.getnames()
+
+        # Export acme's trajectory set.
+        traj_body = {"uri": traj_export.as_uri(), "set": {"kind": "trajectory_set", "name": "day/1"}}
+        response = await client.post(f"{DATA}/exports", headers=AUTH, json=traj_body)
+        assert response.status == 202, await response.text()
+        status = await finished(client, f"{DATA}/exports/{(await response.json())['id']}")
+        assert status["state"] == "finished", status
+        assert status["request"] == traj_body
+        assert status["result"]["items"] == 2 and status["result"]["bytes"] > 0
+        with tarfile.open(traj_export) as tar:
+            manifest = [json.loads(line) for line in tar.extractfile("manifest.jsonl").read().splitlines()]
+            assert [entry["id"] for entry in manifest] == ["t1", "t2"]
+            for entry in manifest:
+                assert entry["kind"] == "trajectory"
+                assert entry["metadata"]["owner"] == "acme"
+                assert entry["metadata"]["trajectory_sets"] == ["day/1"]
+                assert json.loads(tar.extractfile(entry["path"]).read()) == atif(entry["id"])
+
+        # Export a set with no matching items for acme.
+        empty_body = {"uri": empty_export.as_uri(), "set": {"kind": "benchmark", "name": "missing"}}
+        response = await client.post(f"{DATA}/exports", headers=AUTH, json=empty_body)
+        assert response.status == 202, await response.text()
+        status = await finished(client, f"{DATA}/exports/{(await response.json())['id']}")
+        assert status["state"] == "finished" and status["result"]["items"] == 0, status
+        with tarfile.open(empty_export) as tar:
+            assert tar.extractfile("manifest.jsonl").read() == b""
+
+        # Invalid or conflicting set requests are refused before queuing.
+        for bad_body in (
+            {"uri": empty_export.as_uri(), "ids": ["t1"], "set": {"kind": "trajectory_set", "name": "day/1"}},
+            {"uri": empty_export.as_uri(), "set": {"kind": "benchmark", "name": "bench-a"}, "kind": "task"},
+            {"uri": empty_export.as_uri(), "set": {"kind": "benchmark", "name": "bench-a"}, "scenario": "math"},
+            {"uri": empty_export.as_uri(), "set": {"kind": "unknown", "name": "bench-a"}},
+            {"uri": empty_export.as_uri(), "set": None},
+        ):
+            assert (await client.post(f"{DATA}/exports", headers=AUTH, json=bad_body)).status == 400, bad_body
 
     served(dispatcher, check)
 
@@ -364,5 +469,33 @@ def test_a_client_cancels_a_training_job_of_its_scenario_and_an_ended_job_stays_
         assert (await client.post("/reef/scenarios/s/jobs/missing/cancel", headers=AUTH)).status == 404
         assert (await client.post("/reef/scenarios/nothing/jobs/job-1/cancel", headers=AUTH)).status == 404
         assert dispatcher.coordination.work_queue.read(JOBS_QUEUE, "job-t").state == "queued"
+
+    served(dispatcher, check)
+
+
+def test_a_client_reads_a_single_training_job_of_its_scenario(tmp_path: Path) -> None:
+    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    dispatcher.coordination.work_queue.append(queued_job("job-1", "s"))
+    dispatcher.coordination.work_queue.append(queued_job("job-t", "t"))
+
+    async def check(client: TestClient) -> None:
+        for name in ("s", "t"):
+            assert (await client.post("/reef/scenarios", headers=AUTH, json={"name": name})).status == 201
+        response = await client.get("/reef/scenarios/s/jobs/job-1", headers=AUTH)
+        assert response.status == 200
+        assert response.headers["Cache-Control"] == "no-store"
+        expected = job_json(dispatcher.coordination.work_queue.read(JOBS_QUEUE, "job-1"))
+        assert await response.json() == expected
+        for path, code in (
+            ("/reef/scenarios/nothing/jobs/job-1", "scenario_not_found"),
+            ("/reef/scenarios/s/jobs/missing", "not_found"),
+            ("/reef/scenarios/s/jobs/job-t", "not_found"),
+        ):
+            missing = await client.get(path, headers=AUTH)
+            assert missing.status == 404, path
+            body = await missing.json()
+            assert body["error"]["code"] == code
+            assert body["error"]["retryable"] is False
+            assert body["request_id"]
 
     served(dispatcher, check)
