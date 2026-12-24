@@ -18,7 +18,7 @@ from reef.inference.api.streaming import (
     receipt_sse_events,
     stream_record,
 )
-from reef.inference.chat_streaming import is_terminal_sse_payload, parse_sse_payload
+from reef.inference.chat_streaming import frame_ends_stream, is_terminal_sse_payload, parse_sse_payload
 
 ANTHROPIC_SSE = (
     'data: {"type":"message_start","message":{}}\n\n'
@@ -305,7 +305,7 @@ def test_a_captured_stream_is_relayed_without_reading_the_frames_that_change_not
     assert asyncio.run(relay.feed(b"".join(frames) + b"data: [DONE]\n\n")) is True
     assert asyncio.run(relay.finish()) is True
 
-    assert sink.written == frames
+    assert sink.written == [b"".join(frames)], "the frames of one chunk go out in one write"
     assert relay.terminal == b"data: [DONE]\n\n"
     assert relay.chat_identity == {"id": "chat-1", "object": "chat.completion.chunk", "created": 1, "model": "m"}
     assert relay.error is None and relay.aggregated_text is None
@@ -367,6 +367,7 @@ def test_a_captured_stream_ends_at_a_terminal_event_with_an_escaped_letter() -> 
     assert relay.terminal == terminal and sink.written == []
 
 
+@pytest.mark.parametrize("captured_stream", [False, True])
 @pytest.mark.parametrize(
     ("path", "frame"),
     [
@@ -385,20 +386,30 @@ def test_a_captured_stream_ends_at_a_terminal_event_with_an_escaped_letter() -> 
     ],
 )
 def test_the_checked_bytes_cover_each_failure_and_terminal_check_of_the_relay(
-    monkeypatch: pytest.MonkeyPatch, path: str, frame: bytes
+    monkeypatch: pytest.MonkeyPatch, path: str, frame: bytes, captured_stream: bool
 ) -> None:
-    """A captured relay gives the values of a relay that reads every frame. A check that the relay gets later needs
+    """A relay with the shortcut gives the values of a relay that checks every frame. A check that the relay gets later needs
     its bytes in ``CHECKED_FRAME_BYTES``: add its frame here."""
     plain = chat_chunk(index=0, delta={"content": "partial"})
 
-    def relayed() -> tuple[str | None, str | None, bytes | None, list[bytes]]:
+    def relayed() -> tuple[str | None, str | None, bytes | None, list[bytes], str | None]:
         sink = WrittenFrames()
-        relay = SSERelay(path, sink, for_codex=False, captured_stream=True)
+        relay = SSERelay(path, sink, for_codex=False, captured_stream=captured_stream)
         asyncio.run(relay.feed(plain + plain + frame))
-        return relay.error, relay.stream_error, relay.terminal, sink.written
+        return relay.error, relay.stream_error, relay.terminal, sink.written, relay.aggregated_text
 
     with_shortcut = relayed()
     # A pattern that matches every frame: the relay reads each one.
     monkeypatch.setattr(streaming, "CHECKED_FRAME_BYTES", re.compile(b""))
     assert with_shortcut == relayed()
     assert with_shortcut[0] is not None or with_shortcut[2] is not None
+    assert frame_ends_stream(path, frame) and not frame_ends_stream(path, plain)
+
+
+def test_the_frames_before_data_after_the_terminal_event_reach_the_client() -> None:
+    plain = chat_chunk(index=0, delta={"content": "partial"})
+    sink = WrittenFrames()
+    relay = SSERelay("/v1/chat/completions", sink, for_codex=False, captured_stream=True)
+    with pytest.raises(ValueError, match="after its terminal event"):
+        asyncio.run(relay.feed(plain + plain + b"data: [DONE]\n\n" + plain))
+    assert sink.written == [plain + plain]
