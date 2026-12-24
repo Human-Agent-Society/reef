@@ -37,6 +37,10 @@ def test_a_host_clock_follows_its_last_good_sample(monkeypatch):
     assert host.due and host.current_time() == 5070.0
     host.record(169.8, 170.0, 5080.0)
     assert not host.due and host.current_time() == pytest.approx(5080.1)
+    # A slow first sample counts as read at its end, so the estimate is not ahead of the host.
+    slow = HostClock()
+    slow.record(148.0, 170.0, 5080.0)
+    assert slow.current_time() == 5080.0
 
 
 @pytest.mark.parametrize("skew_seconds", [-3600.0, 3600.0])
