@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import re
+import runpy
 import subprocess
 import threading
 import time
@@ -16,6 +17,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -25,6 +27,7 @@ from tests.support.records import recorded_call, report
 from tests.support.script_process import run_script
 from tests.support.served_app import Served
 from tests.support.serving import wait_for_serving
+from tests.support.slow_model import SLOW_PARTS, slow_model
 
 from reef.control.api.app import create_app
 from reef.control.dispatcher import Dispatcher
@@ -55,13 +58,13 @@ PI = get_adapter("pi")
 SEED = PI_SEED.apply(TreePatch({"skills/review/SKILL.md": "Review the diff before you commit.\n"}))
 
 
-#: The replies of a ``ScriptedModel`` that never end (``ScriptedHandler.trickle``).
-TRICKLING_HEADERS, TRICKLING_BODY = "trickling headers", "trickling body"
+#: The reply of a ``ScriptedModel`` that never ends (``ScriptedHandler.trickle``).
+TRICKLING = "trickling"
 
 
 class ScriptedModel(ThreadingHTTPServer):
     """A chat completions endpoint on a free port of this host. It answers ``replies`` in order, each a reply text, an
-    HTTP status to refuse with, or ``TRICKLING_HEADERS`` or ``TRICKLING_BODY``. ``prompts`` keeps the prompt of each
+    HTTP status to refuse with, or ``TRICKLING``. ``prompts`` keeps the prompt of each
     request, and ``calls`` its path and its model."""
 
     def __init__(self) -> None:
@@ -81,19 +84,15 @@ class ScriptedHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:
         """Keep the requests out of the test output."""
 
-    def trickle(self, part: str) -> None:
-        """Send a reply that never ends, in small pieces: its ``part`` is ``headers`` or ``body``."""
+    def trickle(self) -> None:
+        """Send a body that never ends, in small pieces."""
         self.send_response(200)
-        piece = b"X-Piece: 1\r\n"
-        if part == "body":
-            self.send_header("Content-Length", "1000000")
-            self.end_headers()
-            piece = b" "
+        self.send_header("Content-Length", "1000000")
         self.close_connection = True
         try:
-            self.flush_headers()
+            self.end_headers()
             for _ in range(80):
-                self.wfile.write(piece)
+                self.wfile.write(b" ")
                 time.sleep(0.25)
         except OSError:
             # The client left.
@@ -104,8 +103,8 @@ class ScriptedHandler(BaseHTTPRequestHandler):
         self.server.calls.append((self.path, body["model"]))
         self.server.prompts.append(body["messages"][-1]["content"])
         reply = self.server.replies.pop(0) if self.server.replies else 418
-        if reply in (TRICKLING_HEADERS, TRICKLING_BODY):
-            self.trickle(reply.split()[-1])
+        if reply == TRICKLING:
+            self.trickle()
             return
         status = reply if isinstance(reply, int) else 200
         message = {"role": "assistant", "content": reply}
@@ -546,14 +545,13 @@ def test_a_long_job_goes_on_in_the_next_round_and_loses_no_attempt(start: Any, t
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("trickling", [TRICKLING_HEADERS, TRICKLING_BODY])
 def test_a_reply_that_trickles_ends_in_the_time_of_a_call_and_the_round_keeps_its_progress(
-    start: Any, model: ScriptedModel, trickling: str
+    start: Any, model: ScriptedModel
 ) -> None:
     rounds = start({"job_samples": 2, "judge_model": "big", "extract_model": "big", "model_timeout_s": 2})
     rounds.accept(recorded_call("i1", "one"), recorded_call("i2", "two"))
     began = time.monotonic()
-    finished = rounds.step(judged("success"), extracted("One"), judged("success"), trickling)
+    finished = rounds.step(judged("success"), extracted("One"), judged("success"), TRICKLING)
     # The reply sends for 20 seconds, with a piece every quarter of a second.
     assert 2 <= time.monotonic() - began < 12
     assert finished.returncode == 0 and "no whole reply in 2 seconds" in finished.stdout
@@ -562,45 +560,14 @@ def test_a_reply_that_trickles_ends_in_the_time_of_a_call_and_the_round_keeps_it
     assert rounds.notes(judged("success"), extracted("Two"))["added"] == ["one", "two"]
 
 
-#: Gives the host ``two.test`` two addresses, as a ``sitecustomize`` module. A connection to each takes 5 seconds and
-#: then fails.
-TWO_ADDRESSES = """\
-import select, socket
-
-look_up = socket.getaddrinfo
-
-
-def getaddrinfo(host, port, *arguments, **named):
-    if host != "two.test":
-        return look_up(host, port, *arguments, **named)
-    return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (address, port)) for address in ("192.0.2.1", "192.0.2.2")]
-
-
-class Socket(socket.socket):
-    def connect(self, address):
-        if address[0].startswith("192.0.2."):
-            select.select([], [], [], 5)
-            raise OSError("no route to the host")
-        return super().connect(address)
-
-
-socket.getaddrinfo, socket.socket = getaddrinfo, Socket
-"""
-
-
-@pytest.mark.integration
-def test_the_time_of_a_call_covers_every_address_of_the_host(start: Any, tmp_path: Path) -> None:
-    (tmp_path / "patched").mkdir()
-    (tmp_path / "patched" / "sitecustomize.py").write_text(TWO_ADDRESSES)
-    path = f"{tmp_path / 'patched'}{os.pathsep}{os.environ.get('PYTHONPATH', '')}"
-    # A proxy of the developer would take the call.
-    extra = {"PYTHONPATH": path, "no_proxy": "*", "NO_PROXY": "*", "REEF_MODELS_URL": "http://two.test"}
-    rounds = start({"judge_model": "big", "model_timeout_s": 2}, extra=extra)
-    rounds.accept(recorded_call("i1", "one"))
-    finished = rounds.step()
-    # A call that went on to the second address would say that there is no route.
-    assert finished.returncode == 0 and "no whole reply in 2 seconds" in finished.stdout, finished.stderr
-    assert rounds.record()["resume"]["at"] > 0
+@pytest.mark.parametrize("part", SLOW_PARTS)
+def test_the_time_of_a_call_covers_each_part_of_it(monkeypatch: pytest.MonkeyPatch, part: str) -> None:
+    models = SimpleNamespace(**runpy.run_path(str(RECIPE / "src" / "models.py")))
+    with slow_model(part, monkeypatch) as url:
+        monkeypatch.setenv("REEF_MODELS_URL", url)
+        model = models.Model(SimpleNamespace(token="round-token"), "big", 0.3)
+        with pytest.raises(models.ModelUnavailableError, match=r"no whole reply in 0\.3 seconds"):
+            model.ask("Extract.")
 
 
 @pytest.mark.unit

@@ -7,15 +7,15 @@ import asyncio
 import contextlib
 import importlib
 import json
-import os
 import random
 import re
+import runpy
 import threading
 import time
 import tomllib
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from typing import Any
 
 import pytest
@@ -26,6 +26,7 @@ from tests.support.polling import wait_until
 from tests.support.script_stops import Stop
 from tests.support.served_app import Served
 from tests.support.serving import wait_for_serving
+from tests.support.slow_model import SLOW_PARTS, slow_model
 
 from reef.control.operations import recipe_evaluations, recipe_tasks
 from reef.control.operations.recipe_actions import ActionConflictError
@@ -875,44 +876,14 @@ def test_a_reply_that_trickles_ends_in_the_time_of_a_call_and_the_round_keeps_it
         assert [proposal["refusal"] for proposal in proposals] == ["", ""] and len(model.bodies) == 3
 
 
-#: Gives the host ``two.test`` two addresses, as a ``sitecustomize`` module. A connection to each takes 5 seconds and
-#: then fails.
-TWO_ADDRESSES = """\
-import select, socket
-
-look_up = socket.getaddrinfo
-
-
-def getaddrinfo(host, port, *arguments, **named):
-    if host != "two.test":
-        return look_up(host, port, *arguments, **named)
-    return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (address, port)) for address in ("192.0.2.1", "192.0.2.2")]
-
-
-class Socket(socket.socket):
-    def connect(self, address):
-        if address[0].startswith("192.0.2."):
-            select.select([], [], [], 5)
-            raise OSError("no route to the host")
-        return super().connect(address)
-
-
-socket.getaddrinfo, socket.socket = getaddrinfo, Socket
-"""
-
-
-@pytest.mark.integration
-def test_the_time_of_a_call_covers_every_address_of_the_host(start: Callable[..., Rounds], tmp_path: Path) -> None:
-    (tmp_path / "patched").mkdir()
-    (tmp_path / "patched" / "sitecustomize.py").write_text(TWO_ADDRESSES)
-    path = f"{tmp_path / 'patched'}{os.pathsep}{os.environ.get('PYTHONPATH', '')}"
-    # A proxy of the developer would take the call in place of the host.
-    environ = {"PYTHONPATH": path, "no_proxy": "*", "NO_PROXY": "*", "REEF_MODELS_URL": "http://two.test"}
-    rounds = start(environ=environ, model="writer", model_timeout_s=2, count=1)
-    finished = rounds.step()
-    # A call that went on to the second address would say that there is no route.
-    assert finished.returncode == 0 and "no whole reply in 2 seconds" in finished.stdout
-    assert set(rounds.resume() or {}) == {"at"}
+@pytest.mark.parametrize("part", SLOW_PARTS)
+def test_the_time_of_a_call_covers_each_part_of_it(monkeypatch: pytest.MonkeyPatch, part: str) -> None:
+    models = SimpleNamespace(**runpy.run_path(str(RECIPE / "src" / "model.py")))
+    with slow_model(part, monkeypatch) as url:
+        monkeypatch.setenv("REEF_MODELS_URL", url)
+        model = models.Model(SimpleNamespace(token="round-token"), "big", {}, 0.3)
+        with pytest.raises(models.ModelUnavailableError, match=r"no whole reply in 0\.3 seconds"):
+            model.chat("Be brief.", "Propose.")
 
 
 @pytest.mark.integration
