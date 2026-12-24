@@ -206,6 +206,14 @@ class WorkQueue(ABC):
         ended otherwise than by ``give_back``. The attempt that holds a held item counts."""
         return item.attempt_count - item.stopped_attempt_count < self.attempts_allowed(item.queue)
 
+    def current_time(self) -> float:
+        """The time that this queue compares ``available_at`` and the leases with, in seconds since the epoch.
+
+        A caller that delays an item adds the delay to this time, not to its own clock: the clocks of two hosts can
+        differ. Each operation uses it when its ``now`` is None. The default is this process's clock.
+        """
+        return time.time()
+
     @abstractmethod
     def append(self, work: NewWork, *, now: float | None = None) -> WorkItem:
         """Add ``work`` as a queued item and return it. When an item with the same queue and ID exists, return it
@@ -213,7 +221,7 @@ class WorkQueue(ABC):
 
     def append_many(self, works: Sequence[NewWork], *, now: float | None = None) -> tuple[WorkItem, ...]:
         """Add each item of ``works`` as ``append`` does and return the stored items in the same order."""
-        moment = clock(now)
+        moment = self.current_time() if now is None else float(now)
         return tuple(self.append(work, now=moment) for work in works)
 
     @abstractmethod
@@ -529,7 +537,7 @@ class WorkQueue(ABC):
         with one query.
         """
         check_kinds(kinds)
-        moment = clock(now)
+        moment = self.current_time() if now is None else float(now)
         ready = waiting = held = 0
         ages: list[float] = []
         open_serial_keys: set[str] = set()

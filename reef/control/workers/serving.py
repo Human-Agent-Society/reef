@@ -320,7 +320,7 @@ class ServingWorker(QueueWorker):
                 len(kept),
                 len(previous),
             )
-        due_stops = self.routes.due_stops(time.time())
+        due_stops = self.routes.due_stops(self.queue.current_time())
         if due_stops:
             candidates = [
                 (f"stop:{hashlib.sha256(json.dumps(stop.to_json(), sort_keys=True).encode()).hexdigest()}", stop)
@@ -445,7 +445,7 @@ class ServingWorker(QueueWorker):
             # The payload is parsed before the comparison, so that a stop_after of another type fails the item.
             asked = STOP_SERVING_KIND_CONTRACT.payload_of(item)
             served = asked.served
-            due = any(stop == asked for stop in self.routes.due_stops(time.time()))
+            due = any(stop == asked for stop in self.routes.due_stops(self.queue.current_time()))
             refreshed = (served.url, served.model_name) in self.endpoints_served_during_retirement
             if due and not refreshed and not self.routes.is_referenced(served):
                 # A scenario that this endpoint served must activate the same artifact again to serve it again.

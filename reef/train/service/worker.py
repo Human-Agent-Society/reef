@@ -385,7 +385,7 @@ class TrainingJobWorker(QueueWorker):
             or current.worker_id != self.worker_id
             or (current.created_sequence, current.attempt_count) != (item.created_sequence, item.attempt_count)
             or current.lease_expires_at is None
-            or current.lease_expires_at < time.time()
+            or current.lease_expires_at < self.queue.current_time()
         ):
             raise WorkLeaseLostError(f"job {item.id} is no longer held by {self.worker_id}")
 

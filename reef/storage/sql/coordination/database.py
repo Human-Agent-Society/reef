@@ -13,6 +13,7 @@ of a SQLite database, or for a row that a numbered write holds in PostgreSQL.
 from __future__ import annotations
 
 import hashlib
+import time
 from abc import abstractmethod
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -26,6 +27,7 @@ from sqlalchemy.pool import NullPool
 from sqlalchemy.schema import CreateSchema
 
 from reef.protocol.base import ReefError
+from reef.storage.coordination.clock import HostClock
 from reef.storage.coordination.store import CoordinationResource
 from reef.storage.sql.coordination.schema import ADDED_INDEXES, CoordinationTables, coordination_tables
 from reef.storage.sql.setup import configure_sqlite_wal, postgres_url, validate_postgres_schema
@@ -64,6 +66,15 @@ class CoordinationDatabase(CoordinationResource):
     @abstractmethod
     def locks_rows(self) -> bool:
         """Whether ``SELECT ... FOR UPDATE`` is needed to serialize transactions (it is for PostgreSQL)."""
+
+    def current_time(self) -> float:
+        """The time that the work items of this database are compared with, in seconds since the epoch. The default is
+        this process's clock, for a database that one host uses."""
+        return time.time()
+
+    def moment(self, now: float | None) -> float:
+        """``now``, or ``current_time`` when it is None."""
+        return self.current_time() if now is None else float(now)
 
     @contextmanager
     def write(self, sequence: int) -> Iterator[tuple[Connection, SequenceCounter]]:
@@ -206,6 +217,9 @@ class TransactionCoordinationDatabase(CoordinationDatabase):
                 finally:
                     self.served_counter = None
 
+    def current_time(self) -> float:
+        return self.parent.current_time()
+
     def code_point_order(self, column: ColumnElement[str]) -> ColumnElement[str]:
         return self.parent.code_point_order(column)
 
@@ -243,6 +257,9 @@ class ReadTransactionCoordinationDatabase(CoordinationDatabase):
     @contextmanager
     def counter(self, connection: Connection, sequence: int) -> Iterator[SequenceCounter]:
         raise ReefError("cannot acquire a coordination counter inside a read-only queue transaction")
+
+    def current_time(self) -> float:
+        return self.parent.current_time()
 
     def code_point_order(self, column: ColumnElement[str]) -> ColumnElement[str]:
         return self.parent.code_point_order(column)
@@ -315,10 +332,15 @@ class SQLiteCoordinationDatabase(CoordinationDatabase):
 
 
 class PostgresCoordinationDatabase(CoordinationDatabase):
-    """The coordination tables in a PostgreSQL schema. All services of a deployment name the same schema."""
+    """The coordination tables in a PostgreSQL schema. All services of a deployment name the same schema.
+
+    ``clock`` estimates the database server's clock, so the services on every host use the same time for the work items
+    (``current_time``). A transaction samples it when the last sample is due, with one more query.
+    """
 
     def __init__(self, database_url: str, *, schema: str = "reef_coordination") -> None:
         validate_postgres_schema(schema)
+        self.clock = HostClock()
         metadata = MetaData(schema=schema)
         super().__init__(coordination_tables(metadata, sqlite=False))
         try:
@@ -336,6 +358,7 @@ class PostgresCoordinationDatabase(CoordinationDatabase):
                 connection.execute(select(func.pg_advisory_xact_lock(key)))
                 connection.execute(CreateSchema(schema, if_not_exists=True))
                 self.create(connection, metadata)
+                self.sample_clock(connection)
         except BaseException:
             self.close()
             raise
@@ -343,6 +366,15 @@ class PostgresCoordinationDatabase(CoordinationDatabase):
     @property
     def locks_rows(self) -> bool:
         return True
+
+    def current_time(self) -> float:
+        return self.clock.current_time()
+
+    def sample_clock(self, connection: Connection) -> None:
+        """Read the database server's time over ``connection`` into ``clock``."""
+        asked = time.monotonic()
+        host_time = connection.execute(select(func.extract("epoch", func.clock_timestamp()))).scalar_one()
+        self.clock.record(asked, time.monotonic(), float(host_time))
 
     @contextmanager
     def connection(self, *, write: bool = False, repeatable_read: bool = False) -> Iterator[Connection]:
@@ -357,6 +389,8 @@ class PostgresCoordinationDatabase(CoordinationDatabase):
                 yield conn
             return
         with self.engine.begin() as connection:
+            if self.clock.due:
+                self.sample_clock(connection)
             yield connection
 
     def code_point_order(self, column: ColumnElement[str]) -> ColumnElement[str]:

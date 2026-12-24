@@ -7,7 +7,6 @@ Responses contain no lease secret; the wrapper signs committed claim receipts.
 
 from __future__ import annotations
 
-import time
 from collections.abc import Collection
 from itertools import pairwise
 from typing import Any, cast
@@ -181,7 +180,7 @@ def worker_operation(
     if action == "logs":
         return append_worker_logs(queue, item, body, secret)
 
-    worker = held_claim_worker(item, action, body, secret)
+    worker = held_claim_worker(item, action, body, secret, now=queue.current_time())
     if action == "complete" and name == SERVING_QUEUE and item.kind in {SERVING_KIND, STOP_SERVING_KIND}:
         raise PermissionError("serving routes and stops require their atomic publication operation")
     if action == "start":
@@ -311,14 +310,14 @@ def claim_work(
         excluded.add(taken.id)
     return {
         "assignments": assignments,
-        "server_time": utc_time(time.time()),
+        "server_time": utc_time(queue.current_time()),
         "poll_after_seconds": 0 if assignments else 0.2,
     }
 
 
-def held_claim_worker(item: WorkItem, action: str, body: dict[str, Any], secret: str) -> str:
+def held_claim_worker(item: WorkItem, action: str, body: dict[str, Any], secret: str, *, now: float) -> str:
     """The worker ID of the signed claim in ``body``, a request of ``action`` on ``item``, after checking that the
-    claim still holds the task's current lease. Raise ``ValueError`` for an unknown action or an unsupported field,
+    claim still holds the task's current lease at ``now``, a time of the queue. Raise ``ValueError`` for an unknown action or an unsupported field,
     ``WorkLeaseLostError`` for a claim that is not valid, a lease that expired, or another attempt,
     and ``WorkConflictError`` for another ``expected_revision``."""
     fields = {
@@ -334,7 +333,7 @@ def held_claim_worker(item: WorkItem, action: str, body: dict[str, Any], secret:
         raise ValueError(f"unknown worker operation {action!r}")
     closed_fields(body, {"claim"}, {"expected_revision", "attempt"} | fields[action])
     verify_claim(item, body.get("claim"), secret)
-    if item.lease_expires_at is None or item.lease_expires_at <= time.time():
+    if item.lease_expires_at is None or item.lease_expires_at <= now:
         raise WorkLeaseLostError("task lease expired")
     worker = read_text(object_value(body["claim"], "claim"), "worker_id")
     if "attempt" in body and read_int(body, "attempt", minimum=1) != item.attempt_count:

@@ -83,7 +83,7 @@ class EvaluationResults:
     may have removed completed work. Below it, recovery appends the missing work.
 
     The optional thread runs read_results until the stopped event is set. The due_settles map holds
-    Unix times in seconds by scenario and evaluation ID. Its lock, due_settles_lock, also guards
+    times of the queue (``WorkQueue.current_time``) by scenario and evaluation ID. Its lock, due_settles_lock, also guards
     the EvaluationActivations instance (activations), which uses access and the dispatcher's serving service.
 
     Purpose: ``ArtifactEvaluations`` holds one: it ends an
@@ -142,7 +142,9 @@ class EvaluationResults:
                     replay_preparations_at = time.time() + DUE_SETTLE_RETRY_SECONDS
                 else:
                     for start in starts:
-                        self.settle_after(start.scenario, start.id.removeprefix(PREPARATION_PREFIX), time.time())
+                        self.settle_after(
+                            start.scenario, start.id.removeprefix(PREPARATION_PREFIX), self.reads.queue.current_time()
+                        )
                     replay_preparations_at = None
             try:
                 changes = self.reads.queue.read_changes(EVALUATIONS_QUEUE, sequence)
@@ -167,13 +169,15 @@ class EvaluationResults:
                 if self.settle_changed(scenario, evaluation_id):
                     settled.update(states[evaluation_id])
                 else:
-                    self.settle_after(scenario, evaluation_id, time.time() + DUE_SETTLE_RETRY_SECONDS)
-            now = time.time()
+                    self.settle_after(
+                        scenario, evaluation_id, self.reads.queue.current_time() + DUE_SETTLE_RETRY_SECONDS
+                    )
+            now = self.reads.queue.current_time()
             with self.due_settles_lock:
                 due = [key for key, due_at in self.due_settles.items() if due_at <= now]
                 for key in due:
                     self.due_settles.pop(key)
-                activations = self.activations.pop_due(now)
+                activations = self.activations.pop_due(time.time())
             for scenario, evaluation_id in due:
                 if not self.settle_changed(scenario, evaluation_id):
                     self.settle_after(scenario, evaluation_id, now + DUE_SETTLE_RETRY_SECONDS)
@@ -239,7 +243,9 @@ class EvaluationResults:
                 progress = self.reads.progress(ended, items, time.time())
                 store.keep_ended_progress(ended.evaluation_id, ended.finished_at, progress)
         except (ReefError, OSError, ValueError):
-            self.settle_after(scenario, ended.evaluation_id, time.time() + DUE_SETTLE_RETRY_SECONDS)
+            self.settle_after(
+                scenario, ended.evaluation_id, self.reads.queue.current_time() + DUE_SETTLE_RETRY_SECONDS
+            )
             raise
 
     def settle_changed(self, scenario: str, evaluation_id: str) -> bool:
@@ -261,7 +267,7 @@ class EvaluationResults:
         item = self.reads.preparation(evaluation_id)
         if item is None or item.state == "finished":
             return False
-        now = time.time()
+        now = self.reads.queue.current_time()
         # A retry resets available_at, so a resume gets the full startup window.
         if not item.final:
             if now < item.available_at + SERVE_WAIT_S:
@@ -427,7 +433,7 @@ class EvaluationResults:
                 return
             if isinstance(plan, PendingRollouts):
                 if plan.missing or plan.retries:
-                    now = time.time()
+                    now = self.reads.queue.current_time()
                     waits = [
                         item.available_at for item in plan.retries if rollout_parked(item) and item.available_at > now
                     ]

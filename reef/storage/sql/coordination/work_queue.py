@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import time
 from collections.abc import Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import replace
@@ -51,7 +50,6 @@ from reef.storage.coordination.work_queue import (
     WorkLeaseLostError,
     WorkQueue,
     check_kinds,
-    clock,
 )
 from reef.storage.sql.coordination.database import (
     WORK_SEQUENCE,
@@ -159,6 +157,9 @@ class SQLWorkQueue(SQLWorkQueueBase):
             raise WorkLeaseLostError(f"a later attempt holds {queue}/{item_id}")
         return item
 
+    def current_time(self) -> float:
+        return self.database.current_time()
+
     def append(self, work: NewWork, *, now: float | None = None) -> WorkItem:
         return self.append_many((work,), now=now)[0]
 
@@ -166,7 +167,7 @@ class SQLWorkQueue(SQLWorkQueueBase):
     def append_many(self, works: Sequence[NewWork], *, now: float | None = None) -> tuple[WorkItem, ...]:
         if not works:
             return ()
-        moment = clock(now)
+        moment = self.database.moment(now)
         encoded = [canonical_json(dict(work.payload)) for work in works]
         by_queue: dict[str, list[str]] = {}
         for work in works:
@@ -263,7 +264,7 @@ class SQLWorkQueue(SQLWorkQueueBase):
         available_at: float | None = None,
         now: float | None = None,
     ) -> WorkItem:
-        moment = clock(now)
+        moment = self.database.moment(now)
         wanted = moment if available_at is None else available_at
         waiting = (
             select(self.table)
@@ -415,14 +416,14 @@ class SQLWorkQueue(SQLWorkQueueBase):
         any_takeable = self.any_takeable
         if exclude_item_ids:
             any_takeable = any_takeable.where(self.table.c.item_id.not_in(sorted(exclude_item_ids)))
-        look = {"look_queue": queue, "look_kinds": list(kinds), "look_moment": clock(now)}
+        look = {"look_queue": queue, "look_kinds": list(kinds), "look_moment": self.database.moment(now)}
         with self.database.read() as connection:
             return connection.execute(any_takeable, look).first() is not None
 
     @queue_operation
     def backlog(self, queue: str, *, kinds: Sequence[str] | None = None, now: float | None = None) -> WorkBacklog:
         check_kinds(kinds)
-        moment = clock(now)
+        moment = self.database.moment(now)
         item = self.table
         # Equality on the queue and the open states: the index by queue and state skips the ended items.
         conditions = [item.c.queue == queue, item.c.state.in_(sorted(OPEN_STATES))]
@@ -464,7 +465,7 @@ class SQLWorkQueue(SQLWorkQueueBase):
             raise ValueError(f"unknown fair_group {fair_group!r}")
         if not kinds:
             return None
-        moment = clock(now)
+        moment = self.database.moment(now)
         item = self.table
         conditions = list(self.takeable)
         any_takeable = self.any_takeable
@@ -543,7 +544,7 @@ class SQLWorkQueue(SQLWorkQueueBase):
     def extend_lease(
         self, queue: str, item_id: str, worker_id: str, *, claim: WorkItem | None = None, now: float | None = None
     ) -> WorkItem:
-        moment = clock(now)
+        moment = self.database.moment(now)
         lease_expires_at = moment + self.lease_seconds
         # A lease extension numbers no change, so it takes no counter. ``held`` locks the item's row (PostgreSQL) or
         # the database (SQLite), so no other write changes the item between the check and the update.
@@ -558,7 +559,7 @@ class SQLWorkQueue(SQLWorkQueueBase):
     def start(
         self, queue: str, item_id: str, worker_id: str, *, claim: WorkItem | None = None, now: float | None = None
     ) -> WorkItem:
-        moment = clock(now)
+        moment = self.database.moment(now)
         with self.database.write(WORK_SEQUENCE) as (connection, counter):
             item = self.held(connection, queue, item_id, worker_id, moment, claim=claim)
             return (
@@ -580,7 +581,7 @@ class SQLWorkQueue(SQLWorkQueueBase):
         claim: WorkItem | None = None,
         now: float | None = None,
     ) -> WorkItem:
-        moment = clock(now)
+        moment = self.database.moment(now)
         with self.database.write(WORK_SEQUENCE) as (connection, counter):
             item = self.held(connection, queue, item_id, worker_id, moment, attempt, claim)
             if number < len(item.progress):
@@ -600,7 +601,7 @@ class SQLWorkQueue(SQLWorkQueueBase):
         claim: WorkItem | None = None,
         now: float | None = None,
     ) -> WorkItem:
-        moment = clock(now)
+        moment = self.database.moment(now)
         with self.database.write(WORK_SEQUENCE) as (connection, counter):
             item = self.held(connection, queue, item_id, worker_id, moment, claim=claim)
             return self.finish_item(connection, counter, item, moment, result)
@@ -647,7 +648,7 @@ class SQLWorkQueue(SQLWorkQueueBase):
             raise ValueError(f"{RUN_SCOPE} is reserved for queue assignments")
         if available_at is not None and not is_finite_time(available_at):
             raise ValueError("available_at is a finite time or None")
-        moment = clock(now)
+        moment = self.database.moment(now)
         with self.database.write(WORK_SEQUENCE) as (connection, counter):
             item = self.held(connection, queue, item_id, worker_id, moment, attempt, claim)
             again = retryable and self.has_attempts_left(item)
@@ -684,7 +685,7 @@ class SQLWorkQueue(SQLWorkQueueBase):
         require_text(error, "error")
         if available_at is not None and not is_finite_time(available_at):
             raise ValueError("available_at is a finite time or None")
-        moment = clock(now)
+        moment = self.database.moment(now)
         with self.database.write(WORK_SEQUENCE) as (connection, counter):
             item = self.held(connection, queue, item_id, worker_id, moment, attempt, claim)
             # The count grows from the stored row in the give-back's own change, so a deferral counts once, and an
@@ -717,7 +718,7 @@ class SQLWorkQueue(SQLWorkQueueBase):
         keep_deferrals: bool = False,
         metadata: Mapping[str, JsonValue] | None = None,
     ) -> WorkItem | None:
-        moment = clock(now)
+        moment = self.database.moment(now)
         with self.database.write(WORK_SEQUENCE) as (connection, counter):
             item = self.row(connection, queue, item_id, lock=True)
             if item is None or not item.final:
@@ -756,7 +757,7 @@ class SQLWorkQueue(SQLWorkQueueBase):
                 connection,
                 counter,
                 item,
-                time.time(),
+                self.database.current_time(),
                 error=error,
                 metadata_json=canonical_json({**item.metadata, **metadata}),
             )
@@ -764,7 +765,7 @@ class SQLWorkQueue(SQLWorkQueueBase):
     @queue_operation
     def cancel(self, queue: str, item_id: str, error: str) -> WorkItem | None:
         require_text(error, "error")
-        moment = time.time()
+        moment = self.database.current_time()
         with self.database.write(WORK_SEQUENCE) as (connection, counter):
             item = self.row(connection, queue, item_id, lock=True)
             if item is None or item.final:
@@ -808,7 +809,7 @@ class SQLWorkQueue(SQLWorkQueueBase):
         # One transaction for each batch: the counter row, which every numbered change waits for, is held for one
         # batch of items and not for all of them.
         for batch in batches(dict.fromkeys(item_ids)):
-            moment = time.time()
+            moment = self.database.current_time()
             with self.database.write(WORK_SEQUENCE) as (connection, counter):
                 found = set(connection.execute(open_items.where(self.table.c.item_id.in_(batch))).scalars())
                 changes = [
@@ -829,7 +830,7 @@ class SQLWorkQueue(SQLWorkQueueBase):
         if name == RUN_SCOPE:
             raise ValueError(f"{name} is reserved for queue assignments")
         with self.database.write(WORK_SEQUENCE) as (connection, counter):
-            moment = time.time()
+            moment = self.database.current_time()
             if lease is None:
                 item = self.row(connection, queue, item_id, lock=True)
             elif isinstance(lease, WorkItem):
