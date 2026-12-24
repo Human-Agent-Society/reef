@@ -182,7 +182,7 @@ a ``Caller`` to accept the request. Raise ``RequestStatusError`` with status 401
 
 
    def data_service(settings: ServiceSettings, user_scenarios: dict[str, str]) -> web.Application:
-       if not settings.tokens:
+       if not any(settings.tokens):
            raise ValueError("Set reef.tokens: without tokens, BearerTokenAuthorizer accepts every request.")
        authorizer = UserAuthorizer(user_scenarios, settings.tokens)
        return build_app(settings, service="data", authorizer=authorizer)
@@ -203,11 +203,12 @@ the HTTPS address of ``data.url``, because the request carries the token:
    # DATA_URL: the value of data.url. DATA_TOKEN: the token that the other services send for this scenario.
    for route in "task-store?name=generated-tasks" "task-store/documents?name=generated-tasks" \
        "task-store/state-documents?name=generated-tasks&prefix=" "samples" "record-reads?record_id=none"; do
-     curl -sS -o /dev/null -w "%{http_code} $route\n" -H "Authorization: Bearer $DATA_TOKEN" \
-       "$DATA_URL/reef/scenarios/<scenario>/$route"
+     printf 'Authorization: Bearer %s' "$DATA_TOKEN" |
+       curl -sS -o /dev/null -w "%{http_code} $route\n" -H @- "${DATA_URL%/}/reef/scenarios/<scenario>/$route"
    done
 
-Each line must start with 200. A 401 or a 403 means that your authorizer refused the read. If ``data.credentials``
+``curl`` reads the header from its standard input, so the token is not in the list of processes. Each line must start
+with 200. A 401 or a 403 means that your authorizer refused the read. If ``data.credentials``
 gives a different token for each scenario, repeat the check for a scenario of each kind that your authorizer treats
 differently.
 
