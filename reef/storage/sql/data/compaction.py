@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import time
 
-from sqlalchemy import Table, and_, bindparam, delete, exists, func, or_, select, update
+from sqlalchemy import Table, and_, bindparam, delete, exists, func, insert, select, update
 from sqlalchemy.engine import RowMapping
 from sqlalchemy.sql.elements import ColumnElement
 
@@ -232,44 +232,48 @@ class SegmentCompaction:
         self.delete_unused_segments()
 
     def delete_unused_segments(self) -> int:
-        """Delete each unused segment older than ``UNUSED_SEGMENT_SECONDS`` (or already marked ``reclaiming_at``)
-        in three phases so storage deletion never holds database locks.
+        """Delete each segment older than ``UNUSED_SEGMENT_SECONDS`` that no item, deleted item or node uses, and
+        finish each delete that started earlier; return the count.
 
-        Phase 1 takes ``segment_access="reclaim"``, rechecks references, and sets ``reclaiming_at``.
-        Phase 2 deletes the object outside every database transaction.
-        Phase 3 removes the ``data_segment`` catalog row.
+        A delete has three steps, so that no database lock is held while the segment store deletes the bytes:
+
+        1. Under the cleanup lock (``segment_access="reclaim"``), recheck that no row uses the segment, then move its
+           row from ``data_segment`` to ``data_segment_reclaim``. From this commit, ``check_segments`` refuses the
+           segment, in this Reef and in a Reef before ``data_segment_reclaim``, so no new row can use it.
+        2. Delete the bytes, outside every transaction.
+        3. Delete the ``data_segment_reclaim`` row. A delete that stops before this step continues in the next call.
         """
         if self.database.segments is None:
             return 0
-        segment, items, nodes, deleted = (
+        segment, reclaims, items, nodes, deleted = (
             self.database.segment_table,
+            self.database.segment_reclaim_table,
             self.database.items_table,
             self.database.nodes_table,
             self.database.deleted_table,
         )
         now = time.time()
-        candidates = select(segment.c.owner, segment.c.segment_id, segment.c.reclaiming_at).where(
-            or_(
-                and_(segment.c.reclaiming_at.is_(None), segment.c.created_at < now - UNUSED_SEGMENT_SECONDS),
-                segment.c.reclaiming_at.is_not(None),
-            ),
+        candidates = select(segment.c.owner, segment.c.segment_id).where(
+            segment.c.created_at < now - UNUSED_SEGMENT_SECONDS,
             ~exists().where(items.c.owner == segment.c.owner, items.c.segment_id == segment.c.segment_id),
             ~exists().where(deleted.c.owner == segment.c.owner, deleted.c.segment_id == segment.c.segment_id),
             ~exists().where(nodes.c.owner == segment.c.owner, nodes.c.segment_id == segment.c.segment_id),
         )
         with self.database.transaction(read_only=True) as connection:
             unused = [(row.owner, row.segment_id) for row in connection.execute(candidates).all()]
-        removed = 0
+            started = [(row.owner, row.segment_id) for row in connection.execute(select(reclaims)).all()]
         for owner, segment_id in unused:
             key = and_(segment.c.owner == owner, segment.c.segment_id == segment_id)
             with self.database.transaction(segment_access="reclaim") as connection:
-                row = connection.execute(candidates.where(key)).first()
-                if row is None:
+                if connection.execute(candidates.where(key)).first() is None:
                     continue
-                if row.reclaiming_at is None:
-                    connection.execute(update(segment).where(key).values(reclaiming_at=now))
+                connection.execute(delete(segment).where(key))
+                connection.execute(insert(reclaims).values(owner=owner, segment_id=segment_id, reclaiming_at=now))
+            started.append((owner, segment_id))
+        for owner, segment_id in started:
             self.database.segments.delete(owner, segment_id)
             with self.database.transaction() as connection:
-                connection.execute(delete(segment).where(key, segment.c.reclaiming_at.is_not(None)))
-            removed += 1
-        return removed
+                connection.execute(
+                    delete(reclaims).where(reclaims.c.owner == owner, reclaims.c.segment_id == segment_id)
+                )
+        return len(started)

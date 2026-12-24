@@ -156,11 +156,11 @@ def item_columns() -> list[Column[Any]]:
 
 def data_tables(
     metadata: MetaData, *, sqlite: bool
-) -> tuple[Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table]:
+) -> tuple[Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table]:
     """Define ``data_item``, ``data_item_use``, ``data_record_node``, ``data_segment``, ``data_job_directory``,
     ``data_scenario``, ``data_record_loss``, ``data_collection``, ``data_scenario_hold``, ``data_item_set``,
-    ``data_deleted_item``, ``data_evaluation_call_total``, ``data_evaluation_call_total_fill`` and ``data_set`` in
-    ``metadata``. ``data_set`` has one row for each stored set of an owner (``StoredSet``): its kind and name, its
+    ``data_deleted_item``, ``data_evaluation_call_total``, ``data_evaluation_call_total_fill``, ``data_set`` and
+    ``data_segment_reclaim`` in ``metadata``. ``data_set`` has one row for each stored set of an owner (``StoredSet``): its kind and name, its
     source key or null, its attributes as JSON, and the time of its create. An owner has at most one set of a kind
     with a given source key.
     ``data_evaluation_call_total`` has one row for each attempt and ``Caller`` of an evaluation rollout with a counted
@@ -195,7 +195,10 @@ def data_tables(
     The ``SEGMENT_COLUMNS`` of ``data_item`` and ``data_record_node`` are NULL, or the segment line that holds the
     content of the row: then ``content_json`` of the item, or the JSON columns of the node, are NULL.
     ``data_segment`` has one row per segment that the store wrote: its owner, ID, creation time in seconds since the
-    epoch and size.
+    epoch and size. Only a segment with this row can get a reference (``check_segments``).
+    ``data_segment_reclaim`` has one row per segment whose delete started (``delete_unused_segments``): its owner, ID
+    and the time of the start. The delete moves the segment's row from ``data_segment`` to this table in one
+    transaction, so a segment is in at most one of the two tables.
     """
     sequence = (
         Column("sequence", Integer, primary_key=True)
@@ -251,7 +254,17 @@ def data_tables(
         Column("segment_id", Text, nullable=False),
         Column("created_at", Float, nullable=False),
         Column("byte_count", BigInteger, nullable=False),
-        Column("reclaiming_at", Float, nullable=True),
+        PrimaryKeyConstraint("owner", "segment_id"),
+    )
+    # The table has no step and no version of its own, as ``data_set``: a Reef before it checks that the row of a
+    # segment is in ``data_segment`` before it refers to the segment, and that check also refuses a segment whose
+    # delete started here. So a deployment can mix the two.
+    segment_reclaims = Table(
+        "data_segment_reclaim",
+        metadata,
+        Column("owner", Text, nullable=False),
+        Column("segment_id", Text, nullable=False),
+        Column("reclaiming_at", Float, nullable=False),
         PrimaryKeyConstraint("owner", "segment_id"),
     )
     job_directories = Table(
@@ -380,6 +393,7 @@ def data_tables(
         call_totals,
         call_total_fill,
         stored_sets,
+        segment_reclaims,
     )
 
 
@@ -798,19 +812,6 @@ class CurrentNames(SchemaStep):
         )
 
 
-class ReclaimingSegments(SchemaStep):
-    """Version 10 to 11 of the data tables: add nullable ``reclaiming_at`` to ``data_segment`` for two-phase
-    segment reclamation outside database locks."""
-
-    def apply(self, connection: Connection, schema: str | None) -> None:
-        columns = inspect(connection).get_columns("data_segment", schema=schema)
-        if not any(column["name"] == "reclaiming_at" for column in columns):
-            table = Table("data_segment", MetaData(schema=schema))
-            table_name = connection.dialect.identifier_preparer.format_table(table)
-            column_type = "REAL" if connection.dialect.name == "sqlite" else "DOUBLE PRECISION"
-            connection.exec_driver_sql(f"ALTER TABLE {table_name} ADD COLUMN reclaiming_at {column_type}")
-
-
 #: The steps of the data tables, in the order of their versions: step ``n`` upgrades version ``n``.
 DATA_SCHEMA_STEPS: tuple[SchemaStep, ...] = (
     UsesWithHeldSets(),
@@ -822,7 +823,6 @@ DATA_SCHEMA_STEPS: tuple[SchemaStep, ...] = (
     TaskDigestMoves(),
     DropTaskDigestMoves(),
     CurrentNames(),
-    ReclaimingSegments(),
 )
 
 

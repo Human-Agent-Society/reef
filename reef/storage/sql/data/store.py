@@ -118,7 +118,7 @@ class SQLDataStore(DataStore, SQLDataDatabase):
     def __init__(
         self,
         tables: tuple[
-            Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table
+            Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table
         ],
         task_files: TaskFileStore,
         segments: SegmentStore | None,

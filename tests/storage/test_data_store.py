@@ -2524,7 +2524,7 @@ def test_a_store_upgrades_the_uses_of_version_4_to_the_order_of_their_items(open
             nodes = {index["name"] for index in tables.get_indexes("data_record_node", schema=schema)}
             assert "data_record_node_scenario_bytes" in nodes
             versions = connection.exec_driver_sql(f"SELECT version FROM {prefix}data_schema_version")
-            assert versions.fetchall() == [(11,)]
+            assert versions.fetchall() == [(10,)]
         # A new use after the upgrade has its item's sequence too.
         store.create("acme", calls(3))
         assert read(store)[1] == ["coding/call-1", "coding/call-2", "coding/call-3"]
@@ -2740,7 +2740,21 @@ def test_a_store_makes_the_table_of_the_stored_sets_in_a_database_that_lacks_it(
         assert store.stored_sets.create("acme", "trajectory_set", name="day-1")[1]
         with store.transaction(read_only=True) as connection:
             versions = connection.exec_driver_sql(f"SELECT version FROM {prefix}data_schema_version")
-            assert versions.fetchall() == [(11,)]
+            assert versions.fetchall() == [(10,)]
+
+
+def test_a_store_makes_the_table_of_the_segment_reclaims_in_a_database_that_lacks_it(open_durable_store):
+    # A Reef before ``data_segment_reclaim`` made the tables of this version without it. The version does not change,
+    # so that Reef still opens the database beside this one.
+    with closing(open_durable_store()) as store:
+        schema = getattr(store, "schema", None)
+        prefix = f'"{schema}".' if schema else ""
+        with store.transaction() as connection:
+            connection.exec_driver_sql(f"DROP TABLE {prefix}data_segment_reclaim")
+    with closing(open_durable_store()) as store, store.transaction(read_only=True) as connection:
+        assert sqlalchemy.inspect(connection).has_table("data_segment_reclaim", schema=schema)
+        versions = connection.exec_driver_sql(f"SELECT version FROM {prefix}data_schema_version")
+        assert versions.fetchall() == [(10,)]
 
 
 def test_a_store_upgrades_the_tables_of_the_version_before_holds(open_durable_store, tmp_path):
@@ -2810,9 +2824,9 @@ def test_a_store_upgrades_the_tables_of_the_version_before_holds(open_durable_st
                 assert ("data_item_by_item_id" in indexes) == (connection.dialect.name == "postgresql")
                 assert "data_item_task_by_sequence" not in indexes
                 versions = connection.exec_driver_sql(f"SELECT version FROM {prefix}data_schema_version")
-                assert versions.fetchall() == [(11,)]
+                assert versions.fetchall() == [(10,)]
     with closing(open_durable_store()) as store, store.transaction() as connection:
-        connection.exec_driver_sql(f"UPDATE {prefix}data_schema_version SET version = 12")
+        connection.exec_driver_sql(f"UPDATE {prefix}data_schema_version SET version = 11")
     with pytest.raises(ReefError, match="a later Reef wrote them"):
         open_durable_store()
 
@@ -2844,21 +2858,7 @@ def test_a_store_drops_the_tables_of_the_task_digest_move(open_durable_store):
             indexes = {index["name"] for index in tables.get_indexes("data_item", schema=schema)}
             assert "data_item_task_by_sequence" not in indexes
             versions = connection.exec_driver_sql(f"SELECT version FROM {prefix}data_schema_version")
-            assert versions.fetchall() == [(11,)]
-
-
-def test_a_store_upgrades_version_10_to_add_reclaiming_at(open_durable_store):
-    with closing(open_durable_store()) as store:
-        schema = store.segment_table.schema
-        prefix = "" if schema is None else f"{schema}."
-        with store.transaction() as connection:
-            connection.exec_driver_sql(f"ALTER TABLE {prefix}data_segment DROP COLUMN reclaiming_at")
-            connection.exec_driver_sql(f"UPDATE {prefix}data_schema_version SET version = 10")
-    with closing(open_durable_store()) as store, store.transaction(read_only=True) as connection:
-        columns = {col["name"] for col in sqlalchemy.inspect(connection).get_columns("data_segment", schema=schema)}
-        assert "reclaiming_at" in columns
-        versions = connection.exec_driver_sql(f"SELECT version FROM {prefix}data_schema_version")
-        assert versions.fetchall() == [(11,)]
+            assert versions.fetchall() == [(10,)]
 
 
 def test_a_store_upgrades_the_older_names_of_version_9_to_the_current_ones(open_durable_store):
@@ -2899,7 +2899,7 @@ def test_a_store_upgrades_the_older_names_of_version_9_to_the_current_ones(open_
             assert store.delete("acme", "gone")
             with store.transaction(read_only=True) as connection:
                 versions = connection.exec_driver_sql(f"SELECT version FROM {prefix}data_schema_version")
-                assert versions.fetchall() == [(11,)]
+                assert versions.fetchall() == [(10,)]
             sets = {found.name: found for found in store.stored_sets.read("acme", "trajectory_set")}
             assert sets.keys() == {"samples:math", "samples:code", "samples:eval"}
             assert sets["samples:eval"].source_key == "samples:eval"

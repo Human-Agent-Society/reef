@@ -519,10 +519,8 @@ def test_a_local_directory_delete_moves_the_whole_directory_out_of_its_key_or_ra
     assert list((tmp_path / "directories" / ".deleted").iterdir()) == []
 
 
-def test_segment_write_and_delete_release_sqlite_lock_and_recover_reclaiming_at(tmp_path, monkeypatch):
+def test_segment_write_and_delete_release_sqlite_lock(tmp_path, monkeypatch):
     import threading
-
-    from sqlalchemy import update
 
     class LockCheckingStore(LocalSegmentStore):
         def __init__(self, directory, db_lock):
@@ -564,18 +562,85 @@ def test_segment_write_and_delete_release_sqlite_lock_and_recover_reclaiming_at(
         monkeypatch.setattr(compaction, "UNUSED_SEGMENT_SECONDS", -1)
         assert store.segment_compaction.delete_unused_segments() == 1
         assert checked.delete_lock_held == [False]
-        # A segment left with reclaiming_at set after a crash is picked up and finished.
-        (stuck,) = store.write_segment(SegmentPartition(checked, "acme"), ['{"k":2}'])
-        with store.transaction() as connection:
-            connection.execute(
-                update(store.segment_table)
-                .where(store.segment_table.c.owner == "acme", store.segment_table.c.segment_id == stuck.segment_id)
-                .values(reclaiming_at=1.0)
-            )
-        assert store.segment_compaction.delete_unused_segments() == 1
     finally:
         store.close()
         task_files.close()
+
+
+def test_a_delete_that_stopped_after_its_first_step_ends_in_the_next_call(open_store, monkeypatch, tmp_path):
+    monkeypatch.setattr(compaction, "UNUSED_SEGMENT_SECONDS", -1)
+    with closing(open_store()) as store:
+        segments = store.segments
+        (place,) = store.write_segment(SegmentPartition(segments, "acme"), ['{"k":1}'])
+        delete = segments.delete
+
+        def stop(partition, segment_id):
+            raise OSError("the process stopped before the bytes were deleted")
+
+        monkeypatch.setattr(segments, "delete", stop)
+        with pytest.raises(OSError, match="stopped"):
+            store.segment_compaction.delete_unused_segments()
+        assert len(segment_files(tmp_path)) == 1
+        with store.transaction(read_only=True) as connection:
+            assert connection.scalar(select(func.count()).select_from(store.segment_table)) == 0
+            assert connection.scalar(select(func.count()).select_from(store.segment_reclaim_table)) == 1
+            with pytest.raises(SegmentNotFoundError):
+                store.check_segments(connection, "acme", [place.segment_id])
+        monkeypatch.setattr(segments, "delete", delete)
+        assert store.segment_compaction.delete_unused_segments() == 1
+        assert segment_files(tmp_path) == []
+        with store.transaction(read_only=True) as connection:
+            assert connection.scalar(select(func.count()).select_from(store.segment_reclaim_table)) == 0
+
+
+def test_an_older_reefs_publication_check_refuses_a_segment_once_its_delete_started(open_store, monkeypatch):
+    """A Reef before ``data_segment_reclaim`` still runs beside this one in a rolling upgrade. Its publication check
+    is the row of the segment in ``data_segment``. While the bytes are deleted, that row must be gone."""
+    monkeypatch.setattr(compaction, "UNUSED_SEGMENT_SECONDS", -1)
+    with closing(open_store()) as store:
+        segments = store.segments
+        (place,) = store.write_segment(SegmentPartition(segments, "acme"), ['{"k":1}'])
+        segment = store.segment_table
+        delete = segments.delete
+        rows_while_deleting: list[int] = []
+
+        def delete_with_an_older_check(partition, segment_id):
+            # The query of the check of a Reef before the reclaim table (``check_segments`` at version 10).
+            with store.transaction() as connection:
+                held = connection.scalars(
+                    select(segment.c.segment_id)
+                    .where(segment.c.owner == partition, segment.c.segment_id == segment_id)
+                    .with_for_update(read=True)
+                ).all()
+            rows_while_deleting.append(len(held))
+            delete(partition, segment_id)
+
+        monkeypatch.setattr(segments, "delete", delete_with_an_older_check)
+        assert store.segment_compaction.delete_unused_segments() == 1
+        assert rows_while_deleting == [0]
+        with pytest.raises(SegmentNotFoundError):
+            segments.read("acme", [place])
+
+
+def test_a_write_that_a_delete_overtakes_deletes_its_bytes(open_store, monkeypatch, tmp_path):
+    """A write that stalls past ``UNUSED_SEGMENT_SECONDS`` can find its row deleted when it ends. It deletes the bytes
+    that no row names any more, and fails."""
+    with closing(open_store()) as store:
+        segments = store.segments
+        write = segments.write
+
+        def stalled_write(partition, segment_id, data):
+            monkeypatch.setattr(compaction, "UNUSED_SEGMENT_SECONDS", -1)
+            assert store.segment_compaction.delete_unused_segments() == 1
+            write(partition, segment_id, data)
+
+        monkeypatch.setattr(segments, "write", stalled_write)
+        with pytest.raises(SegmentNotFoundError, match="reclaimed during its write"):
+            store.write_segment(SegmentPartition(segments, "acme"), ['{"k":1}'])
+        assert segment_files(tmp_path) == []
+        with store.transaction(read_only=True) as connection:
+            assert connection.scalar(select(func.count()).select_from(store.segment_table)) == 0
+            assert connection.scalar(select(func.count()).select_from(store.segment_reclaim_table)) == 0
 
 
 def test_local_segment_store_read_opens_each_segment_file_once(tmp_path, monkeypatch):

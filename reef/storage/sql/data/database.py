@@ -53,7 +53,7 @@ class SQLDataDatabase(ABC):
     def __init__(
         self,
         tables: tuple[
-            Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table
+            Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table
         ],
         task_files: TaskFileStore,
         segments: SegmentStore | None,
@@ -74,6 +74,7 @@ class SQLDataDatabase(ABC):
             self.call_totals_table,
             self.call_total_fill_table,
             self.stored_sets_table,
+            self.segment_reclaim_table,
         ) = tables
         self.task_files = task_files
         self.segments = segments
@@ -269,11 +270,7 @@ class SQLDataDatabase(ABC):
         for batch in batches(sorted(set(segment_ids))):
             held = connection.scalars(
                 select(segment.c.segment_id)
-                .where(
-                    segment.c.owner == owner,
-                    segment.c.segment_id.in_(batch),
-                    segment.c.reclaiming_at.is_(None),
-                )
+                .where(segment.c.owner == owner, segment.c.segment_id.in_(batch))
                 .order_by(segment.c.segment_id)
                 .with_for_update(read=True)
             )
@@ -287,20 +284,29 @@ class SQLDataDatabase(ABC):
     def write_segment(self, partition: SegmentPartition, lines: Sequence[str]) -> tuple[SegmentLine, ...]:
         """Write ``lines`` as a new segment of ``partition``, and return the place of each line.
 
-        The ``data_segment`` row commits before the segment is written, and the segment upload itself runs outside
-        any database transaction or lock so ``maintain`` deletes it later when no row comes to use it.
+        The ``data_segment`` row commits before the segment is written, so ``maintain`` deletes the segment later
+        when no row comes to use it. The write holds no database transaction or lock. After it, the row must still be
+        in ``data_segment``: then a later delete of the segment finds the written bytes. Without the row, a delete
+        started while the write ran and can have ended before the bytes were there, so this call deletes them and
+        raises ``SegmentNotFoundError``.
         """
         segment_id = uuid.uuid4().hex
         data, places = segment_lines(segment_id, lines)
+        segment = self.segment_table
         with self.transaction() as connection:
             connection.execute(
-                insert(self.segment_table).values(
-                    owner=partition.partition,
-                    segment_id=segment_id,
-                    created_at=time.time(),
-                    byte_count=len(data),
-                    reclaiming_at=None,
+                insert(segment).values(
+                    owner=partition.partition, segment_id=segment_id, created_at=time.time(), byte_count=len(data)
                 )
             )
         partition.store.write(partition.partition, segment_id, data)
+        with self.transaction(read_only=True) as connection:
+            staged = connection.scalar(
+                select(segment.c.segment_id).where(
+                    segment.c.owner == partition.partition, segment.c.segment_id == segment_id
+                )
+            )
+        if staged is None:
+            partition.store.delete(partition.partition, segment_id)
+            raise SegmentNotFoundError(f"segment {segment_id!r} was reclaimed during its write")
         return places
