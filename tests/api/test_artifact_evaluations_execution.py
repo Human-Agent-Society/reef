@@ -13,6 +13,7 @@ from types import SimpleNamespace
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from tests.support.artifact_evaluations import AUTH, TOKEN, ArtifactRuntime, created, finished, taken
+from tests.support.polling import WAIT_SECONDS
 from tests.support.runtime_stubs import served_weights_live
 from tests.support.task_service_stubs import task_for
 from tests.support.trajectory_uploads import dispatcher_for
@@ -698,12 +699,13 @@ def test_a_rollout_refused_for_capacity_lets_a_ready_sibling_run_and_runs_after_
             assert queue.take(EVALUATIONS_QUEUE, "competing", [EVALUATION_ROLLOUT_KIND]) is None
             queue.finish(EVALUATIONS_QUEUE, small.id, "refused", {"score": RolloutScore(0.0).to_json()})
             evaluations.results.settle("s", evaluation_id)
-            # On a slow machine, the wait can be over here. Whoever takes the rollout gets it after its wait, as below.
-            early = queue.take(EVALUATIONS_QUEUE, "placed", [EVALUATION_ROLLOUT_KIND])
-            # No rollout changes when the wait ends: the results thread settles at that time by itself.
-            if early is None:
-                await asyncio.sleep(max(0.0, wait_ends - time.time()))
-            again = early or await taken(queue, "placed")
+            # No rollout changes when the wait ends: the results thread settles at that time by itself. The polls go on
+            # during the wait, so that a take before its end fails here.
+            again = queue.take(EVALUATIONS_QUEUE, "placed", [EVALUATION_ROLLOUT_KIND])
+            while again is None:
+                assert time.time() < wait_ends + WAIT_SECONDS, "the refused rollout does not come back"
+                await asyncio.sleep(0.05)
+                again = queue.take(EVALUATIONS_QUEUE, "placed", [EVALUATION_ROLLOUT_KIND])
             assert time.time() >= wait_ends
             assert (again.id, again.attempt_count, again.stopped_attempt_count) == (
                 large.id,
