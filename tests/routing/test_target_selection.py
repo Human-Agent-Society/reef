@@ -49,6 +49,9 @@ class NoRecords(RoutedRecords):
     def open_scenario(self, name: str, model: str, *, create: bool) -> RoutedScenario:
         raise NotImplementedError
 
+    def has_scenario(self, name: str) -> bool:
+        raise NotImplementedError
+
     def accept_record(self, item: AgentRecord) -> AgentRecord:
         raise NotImplementedError
 

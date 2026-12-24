@@ -2068,3 +2068,18 @@ def test_publish_returns_snapshot_when_dropping_clone_objects_fails(
     monkeypatch.setattr(GitWorkspace, "drop_objects", fail_drop)
     published = backend.publish(Artifact.local(next_dir), expected_parent=head)
     assert backend.current() == published
+
+
+def test_a_git_command_over_its_time_ends_with_the_processes_that_it_started(tmp_path: Path) -> None:
+    client = GitClient(tmp_path)
+    marker = tmp_path / "late"
+    started = time.monotonic()
+    # The child holds the output pipe open, as the transport process of a stalled remote does.
+    with pytest.raises(ArtifactSourceError, match="no answer in 0"):
+        client.run(("sh", "-c", f"(sleep 2; touch '{marker}') & wait"), source_error=True, timeout_s=0.3)
+    assert time.monotonic() - started < 1.5
+    time.sleep(2.2)
+    assert not marker.exists()
+    assert client.run(("echo", "ref"), timeout_s=5) == "ref"
+    with pytest.raises(ArtifactSourceError, match="broken"):
+        client.run(("sh", "-c", "echo broken >&2; exit 3"), source_error=True, timeout_s=5)

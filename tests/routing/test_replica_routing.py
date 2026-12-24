@@ -38,6 +38,7 @@ from reef.deploy import orchestrator
 from reef.deploy.routing.cli import main as routing_cli
 from reef.deploy.server.services import LazyRegisteredScenarios, build_service_app
 from reef.inference.api import routed as routed_replica
+from reef.inference.api.service import KnownScenarios
 from reef.routing.managed.renderer import EXTERNAL_IMAGE_MESSAGE, MANAGEMENT_TOKEN_ENV, SELECTION_TOKEN_ENV
 from reef.routing.managed.settings import RoutingDeploymentSettings
 from reef.routing.manifest import RoutingSnapshot
@@ -161,20 +162,21 @@ def test_a_manifest_scenario_is_routed_and_recorded_and_others_keep_the_ordinary
 def test_a_client_token_calls_a_manifest_scenario_only_when_it_is_registered(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stream: bool
 ) -> None:
-    """A manifest can name a scenario that nobody registered or that was deleted. A client token's call to it reaches no
-    provider and leaves no record, because it must create nothing."""
+    """A manifest can name a scenario that nobody registered or that was deleted. A client token's call to it reaches
+    neither the router nor a provider, and leaves no record."""
     registered: set[str] = set()
+    monkeypatch.setattr(routed_replica, "REGISTRATION_CACHE_SECONDS", 0.0)
     monkeypatch.setattr(LazyRegisteredScenarios, "has", lambda self, scenario: scenario in registered)
     token = client_token_for(SERVICE_TOKEN, ClientCredential("coding", int(time.time()) + 600))
     headers = {"Authorization": f"Bearer {token}", "x-reef-scenario": "coding"}
 
     async def run() -> None:
-        async with replica(tmp_path, monkeypatch) as (client, _):
+        async with replica(tmp_path, monkeypatch) as (client, router):
             await wait_for_ready_status(client, 200)
             call = {**CHAT, "stream": stream}
             refused = await client.post("/v1/chat/completions", headers=headers, json=call)
             assert refused.status == 404, await refused.text()
-            assert stored_records(tmp_path) == []
+            assert router.selections == [] and stored_records(tmp_path) == []
             registered.add("coding")
             answer = await client.post("/v1/chat/completions", headers=headers, json=call)
             assert answer.status == 200 and await answer.read()
@@ -343,3 +345,29 @@ def test_render_writes_a_router_config_bound_to_the_replica_loopback(
         False,
     )
     assert "test-token" not in output.read_text(encoding="utf-8")
+
+
+@pytest.mark.unit
+def test_a_replica_reads_a_registration_again_after_a_while(monkeypatch: pytest.MonkeyPatch) -> None:
+    reads: list[str] = []
+
+    class Scenarios(KnownScenarios):
+        registered = False
+
+        def has(self, scenario: str) -> bool:
+            reads.append(scenario)
+            return self.registered
+
+    scenarios = Scenarios()
+    records = routed_replica.ReplicaRecords(None, None, scenarios)  # type: ignore[arg-type]
+    now = 100.0
+    monkeypatch.setattr(routed_replica.time, "monotonic", lambda: now)
+    # Only a registered scenario is remembered, so a new one works at once.
+    assert not records.has_scenario("coding")
+    scenarios.registered = True
+    assert records.has_scenario("coding") and records.has_scenario("coding")
+    assert len(reads) == 2
+    scenarios.registered = False
+    now += routed_replica.REGISTRATION_CACHE_SECONDS
+    assert not records.has_scenario("coding") and not records.has_scenario("coding")
+    assert len(reads) == 4

@@ -7,7 +7,13 @@ import logging
 
 from aiohttp import web
 
-from reef.core.errors import INFERENCE_ABORT_ERROR, ROUTED_CANCELLED_ERROR, ROUTED_DISCONNECT_ERROR, inference_aborted
+from reef.core.errors import (
+    INFERENCE_ABORT_ERROR,
+    ROUTED_CANCELLED_ERROR,
+    ROUTED_DISCONNECT_ERROR,
+    ScenarioNotFoundError,
+    inference_aborted,
+)
 from reef.core.http.auth import client_credential
 from reef.core.http.payload import read_object
 from reef.core.http.wire import ARTIFACT_HEADER, RECORD_HEADER, ROLLOUT_HEADER
@@ -143,6 +149,11 @@ async def serve_routed_chat(
             raise RoutingRequestError("routed deployments do not serve rollout calls", code="unsupported_rollout")
         scenario = routing.check_request(request.headers.items(), request.path)
         client_payload = await read_object(request, strict=True)
+        # A client token creates no Scenario. A manifest can name one that does not exist: neither the router nor a
+        # provider gets a client's messages for it.
+        create = client_credential(request) is None
+        if not create and not await asyncio.to_thread(routed.records.has_scenario, scenario.name):
+            raise ScenarioNotFoundError(f"unknown scenario {scenario.name!r}")
         decision = await routed.select_route(routing, scenario, client_payload)
         handler = routing.handler_for(decision)
     finally:
@@ -154,8 +165,6 @@ async def serve_routed_chat(
     payload = {**client_payload, "model": decision.target.provider_model}
     # A Scenario that this request creates serves the model of its default target.
     scenario_model = routing.snapshot.targets[scenario.default_target].provider_model
-    # A client token creates no Scenario.
-    create = client_credential(request) is None
     if payload.get("stream") is True:
         stream, pending = await routed.start_routed_stream(
             request.headers,

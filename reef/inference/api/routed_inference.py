@@ -120,7 +120,7 @@ class RoutedRecords(ABC):
     """Where routed requests read their Scenario and store their records.
 
     Control supplies its dispatcher-backed implementation. ``ReplicaRecords`` serves the inference service, which
-    has no dispatcher. Both operations can block, so ``RoutedInference`` calls them on a worker thread.
+    has no dispatcher. Each operation can block, so ``RoutedInference`` calls them on a worker thread.
     """
 
     @abstractmethod
@@ -128,6 +128,11 @@ class RoutedRecords(ABC):
         """The Scenario ``name``. ``model`` is the provider model of the Scenario's default target, which a Scenario
         that this call creates serves. When ``create`` is false, the call creates none. Raise
         ``ScenarioNotFoundError`` when the deployment cannot serve the Scenario."""
+
+    @abstractmethod
+    def has_scenario(self, name: str) -> bool:
+        """Whether the Scenario ``name`` exists. The read creates nothing. Raise ``ServiceUnavailableError`` when it
+        cannot tell."""
 
     @abstractmethod
     def accept_record(self, item: AgentRecord) -> AgentRecord:

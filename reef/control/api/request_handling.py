@@ -44,6 +44,9 @@ class DispatcherRecords(RoutedRecords):
             raise ScenarioNotFoundError(f"unknown scenario {name!r}")
         return RoutedScenario(scenario.operations, scenario.served_serving_config())
 
+    def has_scenario(self, name: str) -> bool:
+        return self.dispatcher.lifecycle.registry.directory.has(name)
+
     def accept_record(self, item: AgentRecord) -> AgentRecord:
         return self.dispatcher.records.accept_record(item)
 

@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import time
 from collections.abc import AsyncIterator, Mapping
 from dataclasses import replace
 
@@ -17,7 +18,7 @@ from aiohttp import web
 from aiohttp.typedefs import Handler
 
 from reef.config.settings import ServiceSettings
-from reef.core.errors import ScenarioNotFoundError, ServiceUnavailableError
+from reef.core.errors import ServiceUnavailableError
 from reef.core.http.web import add_public_route
 from reef.core.http.wire import SCENARIO_HEADER
 from reef.inference.api.routed_chat import serve_routed_chat
@@ -41,6 +42,8 @@ logger = logging.getLogger(__name__)
 
 #: How often a replica reads its router's health and runtime hash.
 ROUTER_CHECK_INTERVAL_SECONDS = 5.0
+#: How long a replica keeps the answer that a Scenario is registered. The read can call a remote Git server.
+REGISTRATION_CACHE_SECONDS = 10.0
 
 
 class ReplicaRecords(RoutedRecords):
@@ -49,26 +52,35 @@ class ReplicaRecords(RoutedRecords):
     The replica registers no Scenario, as for its ordinary records. ``scenarios`` tells which Scenarios are registered:
     a manifest can name one that is not, or that was deleted. ``operations`` measures the replica's routed requests over
     all Scenarios.
+
+    ``open_scenario`` ignores ``create``: a request that must create nothing asks ``has_scenario`` first, because the
+    append of a record opens the storage of any name.
     """
 
     def __init__(self, cache: ServedModelsCache, storage: ScenarioStorage, scenarios: KnownScenarios) -> None:
         self.cache = cache
         self.storage = storage
         self.scenarios = scenarios
+        # When the registration of each Scenario is read again. It holds names of the manifest only.
+        self.registered_until: dict[str, float] = {}
         self.operations = OperationMetrics(("serve/request",))
 
     def open_scenario(self, name: str, model: str, *, create: bool) -> RoutedScenario:
-        # The append of a record opens the storage of any name, so a request that must create nothing stops here,
-        # before its provider call.
-        if not create:
-            try:
-                known = self.scenarios.has(name)
-            except (ReefError, OSError) as exc:
-                logger.warning("Could not check scenario registration for %s: %s", name, type(exc).__name__)
-                raise ServiceUnavailableError("The registration of the scenario could not be read.") from exc
-            if not known:
-                raise ScenarioNotFoundError(f"unknown scenario {name!r}")
         return RoutedScenario(self.operations, self.cache.serving_config(name))
+
+    def has_scenario(self, name: str) -> bool:
+        if self.registered_until.get(name, 0.0) > time.monotonic():
+            return True
+        try:
+            registered = self.scenarios.has(name)
+        except (ReefError, OSError) as exc:
+            logger.warning("Could not check scenario registration for %s: %s", name, type(exc).__name__)
+            raise ServiceUnavailableError("The registration of the scenario could not be read.") from exc
+        if registered:
+            self.registered_until[name] = time.monotonic() + REGISTRATION_CACHE_SECONDS
+        else:
+            self.registered_until.pop(name, None)
+        return registered
 
     def accept_record(self, item: AgentRecord) -> AgentRecord:
         store = self.storage.open(item.scenario)
