@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -123,7 +124,7 @@ def test_a_duplicate_is_invalid_and_a_rerun_replaces_the_task_its_earlier_attemp
 def test_a_history_task_never_replaces_a_conflicting_name(tmp_path: Path) -> None:
     service = StandInGenerator(tmp_path / "tasks", taken=("harbor-history-1",))
     task = task_for("harbor-history-1", "designer-1", 1)
-    history = type(task)(**{**task.__dict__, "metadata": {"designer_record_id": "designer-1"}})
+    history = replace(task, metadata={"designer_record_id": "designer-1"})
     with pytest.raises(TaskNameConflictError):
         asyncio.run(spade(tmp_path, service).write(history))
     assert service.deleted == []
