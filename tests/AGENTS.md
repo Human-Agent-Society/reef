@@ -76,7 +76,9 @@ during a directory-only migration.
 `packaging/wheel-tests.txt` lists the modules run against installed wheels.
 Update it when moving a listed module or adding a wheel-compatible contract.
 These tests run outside the checkout and must not import Reef from source.
-The source and sandbox jobs still collect all of `tests/`.
+The source job still collects all of `tests/`. The sandbox job collects only the
+files that write `pytest.mark.sandbox`; the source job fails when a test gets
+that marker in another way.
 A pull request runs these contracts when a change can make the wheel differ
 from the source tree, or can make the listed modules, their helpers, or recipes
 need a package outside the wheel; `.github/scripts/select_wheel_suite.py`

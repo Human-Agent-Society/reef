@@ -219,8 +219,12 @@ jobs:
       # Missing training packages must fail here: pytest would skip the modules that need them.
       - name: Require the training packages
         run: python -c "import ray, slime, torch"
-      # Both suites collect tests/ and use complementary markers so new tests
-      # cannot be silently dropped from CI. Nothing is ignored today — what
+      # The suites use complementary markers so new tests cannot be silently
+      # dropped from CI. The source suite collects all of tests/. The sandbox
+      # suite collects only the files that write pytest.mark.sandbox: it took a
+      # minute to collect every test for the few that it runs. The source suite
+      # fails when a test gets the marker in another way (tests/conftest.py).
+      # Nothing is ignored today — what
       # genuinely needs Megatron carries its own importorskip and reports as
       # skipped; any future exception must be an explicit --ignore here with a
       # comment saying why.
@@ -236,12 +240,18 @@ jobs:
       # one slow file cannot hold the run. The two sandbox tests run serially,
       # avoiding unnecessary worker startup.
       - name: Run tests with coverage
-        run: >
-          python -m pytest tests
-          -m "${{ matrix.suite == 'sandbox' && 'sandbox' || 'not sandbox' }}"
-          -n ${{ matrix.suite == 'sandbox' && '0' || '8' }} --dist worksteal
-          --cov --cov-report= --cov-fail-under=0
+        run: |
+          if [ "$SUITE" = sandbox ]; then
+            sandbox_files=$(grep -rl --include='*.py' 'mark\.sandbox' tests)
+            mapfile -t test_paths <<< "$sandbox_files"
+            selection=(-m sandbox -n 0)
+          else
+            test_paths=(tests)
+            selection=(-m "not sandbox" -n 8 --dist worksteal)
+          fi
+          python -m pytest "${test_paths[@]}" "${selection[@]}" --cov --cov-report= --cov-fail-under=0
         env:
+          SUITE: ${{ matrix.suite }}
           GIT_CONFIG_GLOBAL: /dev/null
           GIT_CONFIG_SYSTEM: /dev/null
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
