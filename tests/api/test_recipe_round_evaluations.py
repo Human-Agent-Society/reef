@@ -29,10 +29,10 @@ from tests.support.artifact_evaluations import (
     evaluating_server,
     imported_weights,
 )
+from tests.support.harbor_tasks import packed
 from tests.support.polling import wait_until
 from tests.support.runtime_stubs import StubTrainingComponent, live_objects, served_weights_live
 from tests.support.serving import wait_for_serving
-from tests.support.task_service_stubs import packed
 from tests.support.trajectory_uploads import dispatcher_for
 
 from reef.control.api.app import assemble_evaluations, create_app

@@ -11,8 +11,9 @@ from __future__ import annotations
 from reef.artifact.artifact import Artifact, ArtifactNotFoundError
 from reef.artifact.components import ScenarioComponents, TextFileTree
 from reef.artifact.repository import Repository
+from reef.control.trainers.trainer_types import record_component
 from reef.core.snapshot import SnapshotRef
-from reef.storage.scenario.commits import CommitRecord
+from reef.core.trainer_stores import TrainerStores
 from reef.storage.scenario.store import ScenarioStore
 from reef.train.harness_backend.job_values import ArtifactTextFiles, CommittedArtifacts
 
@@ -27,21 +28,31 @@ class ScenarioArtifactFiles(CommittedArtifacts):
     the latest tree it made even when the activation rule held that tree.
     Before any such record, and without a durable history, the head is the
     repository's current snapshot: the snapshot the scenario was created on, as
-    the catalog lists it.
+    the catalog lists it. ``stores`` says which component owns the records that name none; it is None in a scenario of
+    one component.
     """
 
     def __init__(
-        self, *, name: str, store: ScenarioStore, repository: Repository, components: ScenarioComponents
+        self,
+        *,
+        name: str,
+        store: ScenarioStore,
+        repository: Repository,
+        components: ScenarioComponents,
+        stores: TrainerStores | None = None,
     ) -> None:
         self.name = name
         self.store = store
         self.repository = repository
         self.components = components
+        self.stores = stores
 
     def head(self, component: str) -> ArtifactTextFiles:
         history = self.store.history() if self.store.durable else ()
-        records = [record for record in history if moves_head(record, component)]
-        ref = records[-1].snapshot if records else self.repository.require_current_artifact()
+        starts = [record for record in history if record.sets_training_start]
+        if self.stores is not None:
+            starts = [record for record in starts if record_component(record, self.stores) == component]
+        ref = starts[-1].snapshot if starts else self.repository.require_current_artifact()
         return self.files(ref, component)
 
     def artifact(self, artifact_id: str, component: str) -> ArtifactTextFiles:
@@ -68,12 +79,4 @@ def component_files(components: ScenarioComponents, artifact: Artifact, componen
     return dict(TextFileTree().read_files(components.component_artifact(artifact, component)) or {})
 
 
-def moves_head(record: CommitRecord, component: str) -> bool:
-    """Whether ``record`` makes its snapshot ``component``'s head: a ``"train_from"`` or ``"sync"`` record for it, or
-    a training commit that made an artifact for it (``CommitRecord.sets_training_start``)."""
-    if record.component not in (None, component):
-        return False
-    return record.sets_training_start
-
-
-__all__ = ["ScenarioArtifactFiles", "component_files", "moves_head"]
+__all__ = ["ScenarioArtifactFiles", "component_files"]

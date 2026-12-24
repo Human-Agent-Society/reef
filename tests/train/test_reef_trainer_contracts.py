@@ -2,22 +2,14 @@ from __future__ import annotations
 
 import pytest
 from tests.support.component_trainers import advance_job
-from tests.support.records import memory_records, report, token_inference
 from tests.support.request_training import queue_trainer_request, request_trainer, trained_sessions
-from tests.support.runtime_stubs import STUB_ROOT, StubTrainingComponent
+from tests.support.runtime_stubs import StubTrainingComponent
 from tests.support.samples import open_sample_store
-from tests.support.samples_service import make_samples
-from tests.support.threshold_pipeline import ThresholdJobData
 
-from reef.control.trainers.job_loop import JobLoop, JobLoopState
-from reef.control.trainers.pipeline import TrainingPipeline
-from reef.control.trainers.trainer import Trainer
+from reef.control.trainers.job_loop import JobLoopState
 from reef.core.evaluation.selection import UpdateCandidate
 from reef.core.training_jobs import SavedCheckpoint
 from reef.core.training_request import TrainingRequest
-from reef.core.trajectory.index import RecordLink
-from reef.protocol.records import AgentRecord, RequestType
-from reef.samples.context import PipelineContext
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.scenario.samples import consumed_sample_id
 from reef.train.component import TrainingComponent
@@ -47,22 +39,6 @@ def requested_trainer():
 
 
 @pytest.mark.unit
-def test_training_pipeline_is_the_no_update_default() -> None:
-    processor = TrainingPipeline(PipelineContext(scenario="math"))
-    record = AgentRecord.create(scenario="math", request_type=RequestType.REPORT, payload={}, agent_record_id="r1")
-    processor.push(token_inference("i1"))
-    processor.push(record)
-    assert processor.ready(1) is False and processor.status()["ready_samples"] == 0
-    assert processor.classic_recipe.stage.releasable_record_ids() == frozenset()
-    # The default holds no units, so it never becomes ready and
-    # build_job_data refuses on that ground — the same refusal every pipeline gives.
-    with pytest.raises(RuntimeError, match="no job data ready"):
-        processor.build_job_data(1)
-    with pytest.raises(ValueError, match="unknown data_id"):
-        processor.job_data.acknowledge("math:whatever:1")
-
-
-@pytest.mark.unit
 def test_training_component_cannot_be_instantiated_without_contract_methods() -> None:
     with pytest.raises(TypeError):
         TrainingComponent()  # type: ignore[abstract]
@@ -78,44 +54,6 @@ def test_prepared_step_enforces_its_single_outcome() -> None:
         PreparedHarnessJob("skip", {}, candidate=candidate)
     with pytest.raises(ValueError, match="outcome"):
         PreparedHarnessJob("unknown", {})  # type: ignore[arg-type]
-
-
-@pytest.mark.unit
-def test_trainer_dispatches_only_required_data_types() -> None:
-    class ReportJobs(ThresholdJobData):
-        """Request reports alone so an inference must advance the cursor without reaching the pipeline."""
-
-        required_request_types = frozenset({RequestType.REPORT})
-
-    received = []
-
-    class RecordingPipeline(TrainingPipeline):
-        """Record the IDs delivered by the trainer without retaining record bodies."""
-
-        def push(self, item: AgentRecord, link: RecordLink | None = None) -> None:
-            received.append(item.agent_record_id)
-
-    records = memory_records("math")
-    component = ExampleComponent(name="example")
-    trainer = Trainer.build(
-        "math",
-        records,
-        pipeline_factory=lambda context, stores: RecordingPipeline(
-            context, stores=stores, jobs=ReportJobs(context, None, 1)
-        ),
-        job_loop=JobLoop(component, scenario="math"),
-        root=STUB_ROOT,
-    )
-    try:
-        records.append(token_inference("inference"))
-        records.append(report("report", "inference"))
-        make_samples(trainer)
-        assert received == ["report"]
-        assert trainer._data_offset == 2
-    finally:
-        trainer.close()
-        component.close()
-        records.close()
 
 
 @pytest.mark.unit

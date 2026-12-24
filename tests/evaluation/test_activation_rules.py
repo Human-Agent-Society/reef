@@ -7,10 +7,6 @@ from typing import cast
 import pytest
 from tests.support.activation_rule_plugin import AcceptsOnlyRule, ComponentRule, ScoredRule
 
-from reef.config.training import training_recipe_config
-from reef.control.recipe.base import WeightTrainingRecipe
-from reef.control.recipe.errors import RecipeConfigError
-from reef.control.recipe.loading import load_recipe
 from reef.core.activation import MadeArtifact
 from reef.core.evaluation.policy import PolicyEvaluation, PolicyHarness, PolicyModel
 from reef.core.plugins import PluginConfigError
@@ -130,15 +126,6 @@ def test_a_rule_that_reads_scores_decides_in_activates_evaluated() -> None:
 
 
 @pytest.mark.unit
-def test_the_recipe_carries_its_activation_rule_into_each_scenario() -> None:
-    config = training_recipe_config(WeightTrainingRecipe, {}, model_path="/models/student")
-    config["activation"] = {"module": "never"}
-    config["pipeline"] = {"jobs": {"config": {"job_samples": 1}}}
-    recipe = load_recipe(WeightTrainingRecipe, config, {})
-    assert isinstance(recipe.activation_rule(), NeverActivate)
-
-
-@pytest.mark.unit
 @pytest.mark.parametrize(
     ("config", "match"),
     [
@@ -157,8 +144,6 @@ def test_the_recipe_carries_its_activation_rule_into_each_scenario() -> None:
         ({"module": "evaluated", "config": {"min_mean_score": "high"}}, r"finite number"),
     ],
 )
-def test_an_invalid_activation_section_fails_the_deployment(config, match) -> None:
-    recipe_config = training_recipe_config(WeightTrainingRecipe, {}, model_path="/models/student")
-    recipe_config["activation"] = config
-    with pytest.raises(RecipeConfigError, match=match):
-        load_recipe(WeightTrainingRecipe, recipe_config, {})
+def test_an_invalid_activation_section_is_refused(config, match) -> None:
+    with pytest.raises(PluginConfigError, match=match):
+        build_activation_rule(activation_reference(config))

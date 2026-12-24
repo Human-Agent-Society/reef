@@ -1641,6 +1641,17 @@ def test_dsh_turns_its_own_sandbox_off_in_a_tasks_container_and_not_on_the_reef_
     assert "DSH_PERMISSION_MODE" not in headless_env(dsh, tmp_path)
 
 
+def test_codex_turns_its_own_sandbox_off_in_a_tasks_container_and_not_on_the_reef_host(tmp_path: Path) -> None:
+    codex = get_adapter("codex")
+    (tmp_path / "tree").mkdir()
+    spec = tree_agent(codex, api="responses", tree_dir=tmp_path / "tree", files_dir=tmp_path / "files", timeout=60.0)
+    argv = list(codex.argv)
+    mode = argv.index("--sandbox") + 1
+    assert argv[mode] == "workspace-write"
+    # The two commands differ only in the sandbox.
+    assert spec["kwargs"]["argv"] == [*argv[:mode], "danger-full-access", *argv[mode + 1 :]]
+
+
 def test_a_container_reaches_a_loopback_model_route_at_the_agent_host() -> None:
     route = ModelBinding(base_url="http://127.0.0.1:8901/reef/scenarios/s/evaluation", model="m")
     assert container_binding(route, "host.docker.internal").base_url == (

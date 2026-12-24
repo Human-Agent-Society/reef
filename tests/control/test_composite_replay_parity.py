@@ -19,22 +19,18 @@ from pathlib import Path
 from typing import Any, Self
 
 import pytest
-from tests.support.component_trainers import (
-    HARNESS,
+from tests.support.component_recipes import (
     MAX_ARTIFACT_LAG,
-    WEIGHTS,
     JudgedAtOnce,
     TextHarnessRecipe,
     WeightsRecipe,
-    _dispatcher,
-    _scenario,
-    checked_commit,
     component_stages,
-    finish_job,
     harness_recipe,
-    seeded_start,
+    recipe_dispatcher,
+    recipe_scenario,
     two_trainer_recipe,
 )
+from tests.support.component_trainers import HARNESS, WEIGHTS, checked_commit, finish_job, seeded_start
 from tests.support.harness_jobs import TEST_METHOD
 from tests.support.record_stages import JudgedTurns
 from tests.support.records import report, token_inference
@@ -54,7 +50,8 @@ from reef.protocol.reports import Report
 from reef.protocol.samples import Sample
 from reef.protocol.training.job_data import JobData
 from reef.samples.context import PipelineContext
-from reef.samples.reports import GroupDecision, ReportContext, ReportGrouping
+from reef.samples.report_context import ReportContext
+from reef.samples.reports import GroupDecision, ReportGrouping
 from reef.train.harness_backend.settings import EvolutionSettings
 
 
@@ -167,7 +164,7 @@ def composite_dispatcher(
     recipe is ``harness``; each default runs the threshold stages. Each trainer reads the stored samples of its
     component, so a rebuilt trainer finds the samples made live."""
     recipe = two_trainer_recipe(weights=WeightsRecipe(pipeline_stages=weights), harness=harness)
-    dispatcher, _ = _dispatcher(
+    dispatcher, _ = recipe_dispatcher(
         tmp_path,
         recipe=recipe,
         # Loading a scenario wakes its workers: held, they leave every step to the test.
@@ -179,7 +176,7 @@ def composite_dispatcher(
 
 def opened_scenario(dispatcher: Dispatcher) -> Scenario:
     """Scenario ``agent``, created, once its start artifact serves: an automatic job waits for it."""
-    scenario = _scenario(dispatcher)
+    scenario = recipe_scenario(dispatcher)
     wait_for_serving(dispatcher, "agent")
     return scenario
 

@@ -14,7 +14,7 @@ import logging
 import math
 import time
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from threading import Lock
 from typing import Any
 
@@ -51,6 +51,9 @@ class ComponentTrainer:
     """One trainer and the snapshot component that it evolves.
 
     Values: ``component`` is a non-empty component name, and ``trainer`` is a ``Trainer``; the constructor checks both.
+    ``key`` is the trainer's key in the scenario's stores (``TrainerStores.key_of``), and the component that its
+    training commits name: the component's name, or ``""`` for a trainer whose commits name none. The constructor
+    refuses any other key.
 
     Purpose: ``reef.control.trainers.builder.build_trainers`` makes them, and the scenario's committer reads the
     trainer of each component.
@@ -58,12 +61,15 @@ class ComponentTrainer:
 
     component: str
     trainer: Trainer
+    key: str = ""
 
     def __post_init__(self) -> None:
         if not isinstance(self.component, str) or not self.component:
             raise ValueError("component must be a non-empty string")
         if not isinstance(self.trainer, Trainer):
             raise TypeError("trainer must be a Trainer")
+        if self.key not in ("", self.component):
+            raise ValueError(f"the key of the trainer of {self.component!r} must be empty or that name")
 
 
 class Trainer(TrainerJobsBase, TrainerDataHost):
@@ -95,6 +101,7 @@ class Trainer(TrainerJobsBase, TrainerDataHost):
         record_reader: RecordReader | None = None,
         samples: TrainerSamples | None = None,
         job_parameters: Mapping[SampleKind, Mapping[str, Any]] | None = None,
+        needs_root_start: bool = True,
     ) -> Trainer:
         """Build a trainer and its pipeline.
 
@@ -122,7 +129,7 @@ class Trainer(TrainerJobsBase, TrainerDataHost):
         starts its first job from ``root``, its scenario's root snapshot
         (``TrainingComponent.root_start``); ``root`` is then required, and a
         root that the component cannot start from raises
-        ``TrainingStartRefusedError``. A root with no weights waits for a training artifact.
+        ``TrainingStartRefusedError``, or gives the trainer no start without ``needs_root_start``. A root with no weights waits for a training artifact.
         """
         trains = job_loop is not None
         memory_store = None
@@ -171,7 +178,9 @@ class Trainer(TrainerJobsBase, TrainerDataHost):
                     records=records,
                     pipeline=pipeline,
                     job_loop=job_loop,
-                    state=cls.initial_state(scenario, job_loop, root, algorithm_state),
+                    state=cls.initial_state(
+                        scenario, job_loop, root, algorithm_state, needs_root_start=needs_root_start
+                    ),
                     record_links=stored_records,
                     memory_store=memory_store,
                 )
@@ -187,30 +196,41 @@ class Trainer(TrainerJobsBase, TrainerDataHost):
 
     @staticmethod
     def initial_state(
-        scenario: str, job_loop: JobLoop | None, root: ScenarioRoot | None, algorithm_state: Mapping[str, Any] | None
+        scenario: str,
+        job_loop: JobLoop | None,
+        root: ScenarioRoot | None,
+        algorithm_state: Mapping[str, Any] | None,
+        *,
+        needs_root_start: bool = True,
     ) -> dict[str, Any]:
         """The state that a new trainer object of ``scenario`` starts with.
 
         It is ``algorithm_state``, the trainer's committed state, when one is given. Else a trainer without a
         ``job_loop`` starts with no state, and a trainer that trains starts its first job from ``root``
         (``TrainingComponent.root_start``). Raise ``ValueError`` when such a trainer has no ``root``, and
-        ``TrainingStartRefusedError`` when its component cannot start from ``root``.
+        ``TrainingStartRefusedError`` when its component cannot start from ``root``. Without ``needs_root_start``, such
+        a trainer has no start: its jobs start from the artifacts that their requests name.
         """
         if algorithm_state is not None:
-            return dict(algorithm_state)
+            state = dict(algorithm_state)
+            if job_loop is not None and state.get("component") != job_loop.state_component:
+                state = replace(JobLoopState.from_dict(state), component=job_loop.state_component).to_dict()
+            return state
         if job_loop is None:
             return {}
         if root is None:
             raise ValueError(f"a new trainer of scenario {scenario!r} starts from the scenario's root: give root")
         if root.source.empty_weights:
-            return JobLoopState(None).to_dict()
+            return JobLoopState(None, component=job_loop.state_component).to_dict()
         try:
             start = job_loop.component.root_start(root)
         except ValueError as exc:
+            if not needs_root_start:
+                return JobLoopState(None, component=job_loop.state_component).to_dict()
             raise TrainingStartRefusedError(
                 f"scenario {scenario!r} cannot train from its root snapshot {root.artifact.ref.revision}: {exc}"
             ) from exc
-        return JobLoopState(start).to_dict()
+        return JobLoopState(start, component=job_loop.state_component).to_dict()
 
     def __init__(
         self,
@@ -262,6 +282,8 @@ class Trainer(TrainerJobsBase, TrainerDataHost):
         #: Whether the last job that the trainer tried to submit waits for the training component's check
         #: (``JobCheckPendingError``): the worker then polls, and the next poll submits the job again.
         self.job_check_waits = False
+        #: False while the scenario changes its recipe, and after it: the next instance takes the jobs (``stop_jobs``).
+        self.takes_jobs = True
         # The result of the last pending commit that went on record: committing it again is a second commit.
         self.recorded_result: TrainingCommit | None = None
         self._lock = Lock()
@@ -365,13 +387,34 @@ class Trainer(TrainerJobsBase, TrainerDataHost):
             return self._job_loop is not None and bool(JobLoopState.from_dict(self._state).jobs)
 
     def accepts_job(self) -> bool:
-        """Whether the trainer submits its next job now (``JobLoop.accepts_job``). The next job continues the
-        training start unless it is the job of a request that names ``train_from``. The caller holds the lock."""
-        if self._job_loop is None:
+        """Whether the trainer takes its next job data now. The next job continues the training start unless it is the
+        job of a request that names ``train_from`` (``JobLoop.accepts_job``). A failed request submits no job
+        (``TrainerJobs.skip_failed_request``): it needs no start and waits for no job. The caller holds the lock."""
+        if self._job_loop is None or not self.takes_jobs:
             return False
         request = self._pipeline.sample_reads.next_request()
+        if request is not None and self._pipeline.requests.failure(request.id) is not None:
+            return True
         continues = request is None or request.train_from is None
         return self._job_loop.accepts_job(JobLoopState.from_dict(self._state), continues=continues)
+
+    def stop_jobs(self, *, jobs_continue: bool) -> bool:
+        """Take no job any more, and return True. Return False and change nothing while a job is being submitted, up to
+        its commit: another instance of the scenario would not know the job. Do so too while a job runs, unless
+        ``jobs_continue``: the next instance of the scenario polls the jobs of this trainer's component."""
+        with self._lock:
+            pending = self.pending_commit
+            if pending is not None and pending.data is not None:
+                return False
+            if self._job_loop is not None and JobLoopState.from_dict(self._state).jobs and not jobs_continue:
+                return False
+            self.takes_jobs = False
+            return True
+
+    def take_jobs(self) -> None:
+        """Take jobs again after ``stop_jobs``."""
+        with self._lock:
+            self.takes_jobs = True
 
     def job_slot_free(self) -> bool:
         """Whether ``reserve_job`` can give job data now: data is reserved, or the trainer accepts a job."""

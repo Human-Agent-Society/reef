@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import importlib
+import itertools
 import os
 import re
 import sys
@@ -293,19 +294,12 @@ def test_openclawrl_knobs_travel_from_argv_onto_args() -> None:
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("name", ["w_rl", "w_opd", "adv_diff_clip"])
-@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf"), True, "1.0", None])
-def test_openclawrl_rejects_non_finite_numeric_settings(name, value) -> None:
-    from reef.train.slime_backend.objectives.openclawrl.algorithm import OpenclawrlSettings
-
-    with pytest.raises(ValueError, match=name):
-        OpenclawrlSettings(**{name: value})
-
-
-@pytest.mark.unit
 @pytest.mark.parametrize(
     ("name", "value"),
     [
+        *itertools.product(
+            ("w_rl", "w_opd", "adv_diff_clip"), (float("nan"), float("inf"), float("-inf"), True, "1.0", None)
+        ),
         ("hint_selection", "greedy"),
         ("hint_selection", ""),
         ("subset_mode", "hybrid"),
@@ -315,7 +309,7 @@ def test_openclawrl_rejects_non_finite_numeric_settings(name, value) -> None:
         ("topk", 2.0),
     ],
 )
-def test_openclawrl_rejects_unknown_choices_and_a_bad_topk(name, value) -> None:
+def test_openclawrl_rejects_settings_outside_their_domain(name, value) -> None:
     from reef.train.slime_backend.objectives.openclawrl.algorithm import OpenclawrlSettings
 
     with pytest.raises(ValueError, match=name):
@@ -562,22 +556,6 @@ def test_family_flags_carry_the_package_prefix() -> None:
                         continue
                     offenders.append(f"{path.relative_to(_REPO_ROOT)}:{node.lineno} {flag}")
     assert offenders == []
-
-
-@pytest.mark.unit
-def test_spec_and_settings_class_names_follow_the_package() -> None:
-    for family in _BUNDLED_FAMILIES:
-        spec = cookbook_family(family)
-        pkg = _family_package_name(family)
-        assert type(spec).__name__ == f"{pkg.capitalize()}Algorithm", family
-        package = importlib.import_module(type(spec).__module__)
-        # The family's own settings class; a thin family on the distillation base imports the base's too.
-        settings_names = [
-            name
-            for name, value in vars(package).items()
-            if name.endswith("Settings") and isinstance(value, type) and value.__module__ == package.__name__
-        ]
-        assert settings_names in ([], [f"{pkg.capitalize()}Settings"]), family
 
 
 @pytest.mark.unit

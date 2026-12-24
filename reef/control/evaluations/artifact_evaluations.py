@@ -43,6 +43,7 @@ from reef.control.evaluations.admission import EvaluationAdmission
 from reef.control.evaluations.automatic import AutomaticEvaluations, NewArtifacts
 from reef.control.evaluations.retries import RolloutAdmission, plan_rerun
 from reef.control.evaluations.scheduling import apply_admission
+from reef.control.scenario.scenario import Scenario
 from reef.core.evaluation.requests import (
     ArtifactEvaluationSettings,
     harness_item,
@@ -60,6 +61,7 @@ from reef.storage.scenario.evaluations import (
     EvaluationStateConflictError,
     KeyedEvaluationStore,
     StoredEvaluation,
+    check_evaluation_labels,
     check_evaluation_start_id,
 )
 
@@ -140,6 +142,8 @@ class ArtifactEvaluations:
         """Check the request ``body`` against ``scenario``, store it, and queue its rollouts. ``recipe_call`` is the
         call of the recipe that asks for the evaluation, or None for a client's request.
         With ``existing_only``, find that recipe call for cancellation. Never start or publish work.
+        The ``labels`` of ``body`` are stored with the evaluation and change nothing in it. They are part of the body
+        that a start ID identifies.
 
         Raise ``ValueError`` or ``ReefError`` for a request that the scenario cannot run, ``ScenarioNotFoundError``
         for an unknown scenario, and ``ArtifactNotFoundError`` for an unknown artifact.
@@ -154,18 +158,32 @@ class ArtifactEvaluations:
                 raise ValueError("serving_config must be an object on a manual evaluation")
             body = dict(body)
             body.pop("serving_config")
+        labels = None
+        if isinstance(body, Mapping) and "labels" in body:
+            labels = check_evaluation_labels(body["labels"])
+            body = {key: value for key, value in body.items() if key != "labels"}
         if not isinstance(body, Mapping) or "start_id" not in body:
             artifact_id, settings = request_settings(body)
             # The digests of a benchmark's tasks belong to the scenario's owner, which must not change before the
             # evaluation is stored: from then on, ``set_scenario_owner`` refuses a change.
             with self.access.locked(scenario) if settings.benchmark is not None else nullcontext():
                 return self.admission.accept(
-                    scenario, artifact_id, settings, state="running", recipe_call=recipe_call, override=override
+                    scenario,
+                    artifact_id,
+                    settings,
+                    state="running",
+                    recipe_call=recipe_call,
+                    override=override,
+                    labels=labels,
                 )
 
         start_id = check_evaluation_start_id(body["start_id"])
         payload = {key: value for key, value in body.items() if key != "start_id"}
-        identity = payload if override is None else {**payload, "serving_config": override}
+        identity: dict[str, object] = dict(payload)
+        if override is not None:
+            identity["serving_config"] = override
+        if labels is not None:
+            identity["labels"] = labels
         canonical = json.dumps(identity, sort_keys=True, ensure_ascii=True, allow_nan=False, separators=(",", ":"))
         fingerprint = hashlib.sha256(canonical.encode()).hexdigest()
         with self.access.locked(scenario) as current:
@@ -194,6 +212,7 @@ class ArtifactEvaluations:
                         recipe_call=recipe_call,
                         start=(start_id, fingerprint),
                         override=override,
+                        labels=labels,
                     )
                 except EvaluationStartConflictError:
                     previous = evaluations.read_started(start_id, fingerprint)
@@ -426,22 +445,42 @@ class ArtifactEvaluations:
         with self.access.locked(scenario) as current:
             stored = self.access.registry.storage.read_settings(scenario)
             artifact_evaluation = stored.artifact_evaluation
-            value = changes.get("artifact_evaluation")
-            if value is not None:
-                refuse_legacy_sandbox_key(value)
-                settings = ArtifactEvaluationSettings.from_json(value)
-                if harness_item(settings.harness) is not None:
-                    raise ValueError("an automatic evaluation's harness is a Harbor agent, not an artifact item")
-                if settings.benchmark is not None:
-                    raise ValueError("an automatic evaluation runs the eval split, so it names no benchmark")
-                self.admission.checked(current, None, settings)
-                artifact_evaluation = settings.to_json()
-            elif "artifact_evaluation" in changes:
-                artifact_evaluation = None
+            if "artifact_evaluation" in changes:
+                artifact_evaluation = self.checked_automatic(current, changes["artifact_evaluation"])
             activation = self.settings.set_evaluation_and_activation(
                 scenario,
                 artifact_evaluation=artifact_evaluation,
                 activation=changes.get("activation", stored.activation),
+                from_recipe=stored.activation_from_recipe and "activation" not in changes,
             )
         changed = {"artifact_evaluation": artifact_evaluation, "activation": activation}
         return {key: changed[key] for key in changed if key in changes}
+
+    def remove_recipe(self, scenario: str, changes: Mapping[str, object]) -> dict[str, object]:
+        """Unmount the recipe of ``scenario`` and apply ``changes``, which ``configure`` describes, in one stored
+        change (``DispatcherSettings.remove_recipe``). Return ``recipe`` and each setting of ``changes`` as stored. Raise
+        as ``configure`` and ``DispatcherSettings.remove_recipe`` do; then nothing changes.
+
+        The check of an ``artifact_evaluation`` loads the scenario with its recipe. When that recipe no longer loads,
+        remove it with ``activation`` first, then send ``artifact_evaluation``."""
+        with self.access.registry.lock_for(scenario):
+            checked = dict(changes)
+            if changes.get("artifact_evaluation") is not None:
+                with self.access.locked(scenario) as current:
+                    checked["artifact_evaluation"] = self.checked_automatic(current, changes["artifact_evaluation"])
+            return self.settings.remove_recipe(scenario, checked)
+
+    def checked_automatic(self, current: Scenario, value: object) -> Mapping[str, object] | None:
+        """``value``, the ``artifact_evaluation`` of a request, as ``ScenarioSettings`` stores it; None evaluates none.
+        Raise ``ValueError`` or ``ReefError`` for settings with which ``current`` cannot evaluate its active artifact.
+        """
+        if value is None:
+            return None
+        refuse_legacy_sandbox_key(value)
+        settings = ArtifactEvaluationSettings.from_json(value)
+        if harness_item(settings.harness) is not None:
+            raise ValueError("an automatic evaluation's harness is a Harbor agent, not an artifact item")
+        if settings.benchmark is not None:
+            raise ValueError("an automatic evaluation runs the eval split, so it names no benchmark")
+        self.admission.checked(current, None, settings)
+        return settings.to_json()

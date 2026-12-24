@@ -24,7 +24,7 @@ from tests.support.component_trainers import advance_job
 from tests.support.coordination import memory_coordination
 from tests.support.harness_jobs import PI_SEED, TEST_METHOD, HarnessJobs, TreeArtifacts
 from tests.support.harness_jobs import build_harness_backend as request_harness_backend
-from tests.support.harness_jobs import deployed_live, harness_component, harness_deployment, harness_live, marker_score
+from tests.support.harness_jobs import deployed_live, harness_deployment, harness_live, marker_score
 from tests.support.harness_service import drive_job, harness_repository
 from tests.support.samples_service import make_samples
 
@@ -171,18 +171,6 @@ def configured_live(
                 component.close()
                 raise ConfigError(str(exc)) from exc
     return built
-
-
-def configured_component(
-    recipe: Recipe,
-    live: LiveObjects | None = None,
-    environ: Mapping[str, str] | None = None,
-    harness: Mapping[str, Any] | None = None,
-    execution: Mapping[str, Any] | None = None,
-    sandbox: Mapping[str, Any] | None = None,
-) -> HarnessTrainingComponent:
-    """The harness training component of ``configured_live(recipe, live, environ, harness, execution, sandbox)``."""
-    return harness_component(configured_live(recipe, live, environ, harness, execution, sandbox))
 
 
 def build_harness_backend(

@@ -23,7 +23,7 @@ from reef.control.recipe.rounds.store import scenario_recipe_rounds, scenario_re
 from reef.control.recipe.rounds.training import round_request_id
 from reef.core.work.training_requests import TRAINING_REQUESTS_QUEUE
 from reef.samples.context import PipelineContext
-from reef.samples.reports import ReportContext
+from reef.samples.report_context import ReportContext
 from reef.samples.scored_rollout import ScoredRolloutSamples
 from reef.storage.data.queries import ItemFilter
 
@@ -140,9 +140,12 @@ def test_an_action_refuses_a_bad_request_and_keeps_no_result(tmp_path: Path) -> 
             ("sets", {"key": "k", "records": [{"record": "a"}]}),
             ("sets", {"key": "k", "records": [{"record": "a", "group": ""}]}),
             ("sets", {"key": "k", "records": ["a", {"record": "a", "group": "g"}]}),
-            ("train", {"key": "k", "sets": [{"name": "no-such-set"}]}),
-            ("train", {"key": "k", "sets": []}),
-            ("train", {"key": "k", "sets": None}),
+            ("train", {"key": "k", "objective": "sft", "sets": [{"name": "no-such-set"}]}),
+            ("train", {"key": "k", "objective": "sft", "sets": []}),
+            ("train", {"key": "k", "objective": "sft", "sets": None}),
+            # A backend would choose the algorithm of these itself, past the objectives that the recipe may train.
+            ("train", {"key": "k", "sets": [{"name": "picked"}]}),
+            ("train", {"key": "k", "objective": "sft", "parameters": {"harness": {"method": "a.b:C"}}}),
             ("train", {"key": "k", "objective": "sft", "parameters": {"objective": "opd"}}),
             ("resume", {"new_records": 0}),
             ("resume", {"new_records": 1, "at": 5}),
@@ -182,12 +185,12 @@ def test_the_run_keeps_the_identity_of_a_train_request_after_its_queue_item_is_g
         with dispatcher.lifecycle.access.locked("s") as current:
             rounds = scenario_recipe_rounds(current, run_id)
             # The key filed a request whose queue item the work retention deleted since.
-            train = {"key": "t", "sets": [{"name": "picked"}]}
+            train = {"key": "t", "sets": [{"name": "picked"}], "objective": "sft"}
             request = {
                 "session": "",
                 "artifact_id": "",
                 "sets": [{"name": "picked"}],
-                "parameters": {},
+                "parameters": {"objective": "sft"},
                 "text": f"recipe run {run_id}: t",
             }
             rounds.write_filed_request("t", fingerprint_of({"key": "t", **request}))
@@ -199,7 +202,7 @@ def test_the_run_keeps_the_identity_of_a_train_request_after_its_queue_item_is_g
         # Nothing is filed again.
         assert dispatcher.coordination.work_queue.read(TRAINING_REQUESTS_QUEUE, round_request_id(run_id, "t")) is None
 
-    in_round(dispatcher, check, actions=("train",))
+    in_round(dispatcher, check, actions=("train",), objectives=("sft",))
 
 
 @pytest.mark.integration

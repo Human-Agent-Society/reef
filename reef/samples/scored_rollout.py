@@ -18,7 +18,8 @@ import math
 
 from reef.protocol.samples import TrajectorySample
 from reef.samples.recorded import SampleAssembly, SampleAssemblySettings
-from reef.samples.reports import ReportContext, ReportSamples, SkippedReport
+from reef.samples.report_context import ReportContext
+from reef.samples.reports import ReportSamples, SkippedReport
 
 
 class ScoredRolloutSamples(ReportSamples):

@@ -18,7 +18,6 @@ from tests.support.trajectory_uploads import UploadComponent, dispatcher_for
 from reef.artifact.backend import DefaultStart
 from reef.control.evaluations.results import EvaluationResults
 from reef.control.operations import recipe_actions, recipe_sets
-from reef.control.recipe.base import Recipe
 from reef.control.recipe.rounds.loop import RoundLoop
 from reef.control.recipe.rounds.models import RecipeRun, RoundRecord
 from reef.control.recipe.rounds.store import ScenarioRounds, scenario_recipe_rounds, scenario_recipe_runs
@@ -30,10 +29,8 @@ from reef.control.trainers.trainer_types import CommittedJob, committed_jobs
 from reef.core.evaluation.policy import PolicyEvaluation, PolicyHarness, PolicyModel
 from reef.core.evaluation.requests import ArtifactEvaluationRequest
 from reef.core.http.auth import RoundCredential
-from reef.core.plugins import PluginReference
 from reef.core.recipe_rounds.round_values import RoundCheckResult, RoundSummary
 from reef.core.work.recipe_rounds import RECIPE_ROUND_KIND, RECIPE_ROUNDS_QUEUE, RoundTrialResult
-from reef.evaluation.activation import activation_reference
 from reef.protocol.base import ReefError
 from reef.protocol.evaluation.scores import RolloutScore, RolloutScores
 from reef.storage.data.training_job import TrainingJob
@@ -72,7 +69,7 @@ class RoundRun:
         self,
         tmp_path: Path,
         manifest: bytes,
-        activation: PluginReference | None = None,
+        activation: dict[str, object] | None = None,
         *,
         keeps_history: bool = True,
     ) -> None:
@@ -80,12 +77,11 @@ class RoundRun:
         runtime = StubInferenceRuntime(shared_by_training_scenarios=True)
         self.dispatcher = dispatcher_for(
             tmp_path,
-            Recipe(activation=activation),
             live=live_objects(self.component, runtime),
             keeps_history=keeps_history,
         )
         self.dispatcher.lifecycle.round_loop.stop()
-        self.current = self.dispatcher.lifecycle.registry.get_or_create("s")
+        self.current = self.dispatcher.lifecycle.create_scenario("s", activation=activation)[0]
         self.root = self.active()
         files = {
             "recipe.yml": manifest,
@@ -105,7 +101,7 @@ class RoundRun:
         )
         with self.dispatcher.lifecycle.registry.lock_for("s"):
             self.run: RecipeRun = scenario_recipe_runs(self.current).start(
-                source_digest(data), "weights", {}, actions=("register_set", "train")
+                source_digest(data), "weights", {}, actions=("register_set", "train"), objectives=("sft",)
             )
         self.step()
 
@@ -131,7 +127,7 @@ class RoundRun:
         return str(recipe_sets.register_set(self.dispatcher, self.credential(), body)["set"])
 
     def file_training(self, key: str) -> None:
-        body = {"key": key, "sets": [{"name": self.register(key)}]}
+        body = {"key": key, "sets": [{"name": self.register(key)}], "objective": "sft"}
         recipe_actions.train(self.dispatcher, self.credential(), body)
 
     def ended_job(self, request_id: str) -> str:
@@ -372,7 +368,7 @@ def test_a_job_that_ends_after_its_run_stopped_serves_nothing(tmp_path: Path) ->
 
 @pytest.mark.integration
 def test_an_evaluation_activates_no_artifact_of_a_round(tmp_path: Path) -> None:
-    rule = activation_reference({"module": "evaluated", "config": {"min_mean_score": 0.5}})
+    rule = {"module": "evaluated", "config": {"min_mean_score": 0.5}}
     run = RoundRun(tmp_path, SRC_ONLY, rule)
     try:
         of_round = run.trained("job")

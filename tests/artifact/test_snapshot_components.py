@@ -12,8 +12,7 @@ from typing import Any
 
 import pytest
 from tests.support.coordination import memory_coordination
-from tests.support.fixed_recipe import FixedRecipe
-from tests.support.runtime_stubs import DeclaredFacts, StubInferenceRuntime
+from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent
 from tests.support.serving import wait_for_serving
 
 from reef.artifact.artifact import Artifact, ArtifactNotFoundError, ArtifactPublicationError, ArtifactValidator
@@ -24,24 +23,24 @@ from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.artifact.repository import Repository
 from reef.control.assembly import assemble_dispatcher
 from reef.control.operations.harness import harness_artifacts, harness_manifest
-from reef.control.recipe.base import Recipe
-from reef.control.recipe.composite import CompositeRecipe
 from reef.control.scenario.binding import activate_snapshot
 from reef.control.scenario.factory import ScenarioFactory
 from reef.control.scenario.live_objects import LiveObjects
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.components import COMPONENTS_METADATA_KEY, ComponentEntry, SnapshotComponents, snapshot_components
 from reef.core.snapshot import SnapshotRef
-from reef.evaluation.activation import activation_reference
 from reef.observability.base import NullExperimentTracker
 from reef.protocol.base import ReefError
+from reef.storage.scenario.store import ScenarioSettings
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.types.results import TrainingCommit
 
 WEIGHTS = "weights"
 HARNESS = "harness"
-#: The changed kinds of a step held for review: the test recipe's activation rule does not activate it.
+#: The changed kinds of a step held for review: ``HOLDING_RULE`` does not activate it.
 HELD = frozenset({"held"})
+#: The activation rule of the scenarios of ``two_component_live``.
+HOLDING_RULE = {"module": "always", "config": {"review_kinds": sorted(HELD)}}
 
 
 def tree(root: Path, files: Mapping[str, str]) -> Path:
@@ -237,20 +236,21 @@ def test_components_reject_ambiguous_component_sets() -> None:
         ScenarioComponents(components={"a": ComponentSpec(), "b": ComponentSpec()}, validator=_RecordingValidator())
 
 
-def two_component_recipe() -> CompositeRecipe:
-    """A composite whose scenario serves the weights and the harness of the deployment (``two_component_live``).
-    Each component has one trainer that only reads records. The activation rule holds a step that changes a
-    ``held`` kind for review."""
-    return CompositeRecipe(
-        components={WEIGHTS: Recipe(), HARNESS: Recipe()},
-        activation=activation_reference({"module": "always", "config": {"review_kinds": sorted(HELD)}}),
-    )
+class SeededComponent(StubTrainingComponent):
+    """A training component whose scenarios start from ``files``. The tests commit each training result themselves."""
+
+    def __init__(self, name: str, spec: ComponentSpec, files: Mapping[str, str]) -> None:
+        super().__init__(name=name, spec=spec)
+        self.files = files
+
+    def stub_default_start(self) -> DefaultStart:
+        return DefaultStart(files=self.files)
 
 
 def two_component_live(
     runtime: StubInferenceRuntime | None = None, weights: ComponentSpec | None = None
 ) -> LiveObjects:
-    """The live objects of a deployment that declares weights and a harness tree, which no job trains: ``runtime``
+    """The live objects of a deployment with weights and a harness tree, which have one trainer each: ``runtime``
     (by default a stub that answers from each artifact) serves the weights. ``weights`` declares the weights component; None is an adapter with no
     check. The weights start from an adapter config, and the harness from ``AGENTS.md``."""
     if runtime is None:
@@ -259,32 +259,25 @@ def two_component_live(
         runtime.answers_each_artifact = True
     return LiveObjects(
         runtime=runtime,
-        training=DeclaredFacts(
-            ComponentSpec() if weights is None else weights,
-            DefaultStart(files={"adapter_config.json": "{}"}),
-            name="weights",
+        training=SeededComponent(
+            WEIGHTS, ComponentSpec() if weights is None else weights, {"adapter_config.json": "{}"}
         ),
-        harness=DeclaredFacts(
-            ComponentSpec(files=TextFileTree()), DefaultStart(files={"AGENTS.md": "seed"}), name="harness"
-        ),
+        harness=SeededComponent(HARNESS, ComponentSpec(files=TextFileTree()), {"AGENTS.md": "seed"}),
     )
 
 
 @pytest.mark.unit
 def test_multi_component_scenario_commits_one_component_and_carries_the_rest(tmp_path: Path) -> None:
     runtime = StubInferenceRuntime()
-    recipe = two_component_recipe()
     dispatcher = assemble_dispatcher(
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         live=two_component_live(runtime),
         local_artifact_dir=tmp_path / "staged",
         scenario_storage=SQLiteScenarioStorage(tmp_path / "store"),
         coordination=memory_coordination(),
-        recipes=FixedRecipe(recipe),
     ).start()
     try:
-        scenario = dispatcher.lifecycle.registry.get_or_create("agent")
-        assert scenario is not None
+        scenario, _ = dispatcher.lifecycle.create_scenario("agent", activation=HOLDING_RULE)
         components = scenario.components
         base = scenario.repository.materialize(scenario.repository.require_current_artifact())
         assert base.components is not None
@@ -443,8 +436,8 @@ def test_selections_restore_and_recover_without_publishing_artifacts(tmp_path: P
             local_artifact_dir=tmp_path / "staged",
             scenario_storage=storage,
             experiment_tracker=NullExperimentTracker(),
-            recipes=FixedRecipe(two_component_recipe()),
         )
+        storage.write_settings("agent", ScenarioSettings(activation=HOLDING_RULE))
         with closing(factory.load_or_create("agent")) as scenario:
             initial = {name: state["active"] for name, state in scenario.artifact_status().items()}
             scenario.training_commits.commit(
@@ -527,7 +520,6 @@ def test_selections_restore_and_recover_without_publishing_artifacts(tmp_path: P
                 live=two_component_live(),
                 scenario_storage=empty_storage,
                 experiment_tracker=NullExperimentTracker(),
-                recipes=FixedRecipe(two_component_recipe()),
             )
             with closing(checkpoint_factory.load_or_create("agent")) as recovered:
                 assert recovered.repository.require_current_artifact() == active
@@ -603,8 +595,8 @@ def test_restoring_a_selection_does_not_readmit_unchanged_component_artifacts(tm
             live=two_component_live(weights=ComponentSpec(validator=TrainedWeights())),
             scenario_storage=storage,
             experiment_tracker=NullExperimentTracker(),
-            recipes=FixedRecipe(two_component_recipe()),
         )
+        storage.write_settings("agent", ScenarioSettings(activation=HOLDING_RULE))
         with closing(factory.load_or_create("agent")) as scenario:
             for step in (1, 2):
                 scenario.training_commits.commit(
@@ -630,8 +622,8 @@ def test_selection_recovers_after_record_append_before_head_movement(tmp_path: P
             live=two_component_live(),
             scenario_storage=storage,
             experiment_tracker=NullExperimentTracker(),
-            recipes=FixedRecipe(two_component_recipe()),
         )
+        storage.write_settings("agent", ScenarioSettings(activation=HOLDING_RULE))
         with closing(factory.load_or_create("agent")) as scenario:
             scenario.training_commits.commit(
                 TrainingCommit(
@@ -675,11 +667,9 @@ def test_a_held_artifact_activates_without_the_manifest_of_its_parent(tmp_path: 
         local_artifact_dir=tmp_path / "staged",
         scenario_storage=SQLiteScenarioStorage(tmp_path / "store"),
         coordination=memory_coordination(),
-        recipes=FixedRecipe(two_component_recipe()),
     ).start()
     try:
-        scenario = dispatcher.lifecycle.registry.get_or_create("agent")
-        assert scenario is not None
+        scenario, _ = dispatcher.lifecycle.create_scenario("agent", activation=HOLDING_RULE)
         components = scenario.components
         assert components.files_component is not None
         creation = scenario.repository.materialize(scenario.repository.require_current_artifact())
@@ -714,11 +704,9 @@ def test_an_activation_after_a_rejected_harness_step_adds_no_harness_artifact(tm
         local_artifact_dir=tmp_path / "staged",
         scenario_storage=SQLiteScenarioStorage(tmp_path / "store"),
         coordination=memory_coordination(),
-        recipes=FixedRecipe(two_component_recipe()),
     ).start()
     try:
-        scenario = dispatcher.lifecycle.registry.get_or_create("agent")
-        assert scenario is not None
+        scenario, _ = dispatcher.lifecycle.create_scenario("agent", activation=HOLDING_RULE)
         scenario.training_commits.commit(
             TrainingCommit(
                 state={}, artifact=Artifact.local(tree(tmp_path / "h1", {"AGENTS.md": "one"})), component=HARNESS
@@ -760,11 +748,9 @@ def test_an_activation_and_a_restore_run_no_check(tmp_path: Path, monkeypatch: A
         local_artifact_dir=tmp_path / "staged",
         scenario_storage=SQLiteScenarioStorage(tmp_path / "store"),
         coordination=memory_coordination(),
-        recipes=FixedRecipe(two_component_recipe()),
     ).start()
     try:
-        scenario = dispatcher.lifecycle.registry.get_or_create("agent")
-        assert scenario is not None
+        scenario, _ = dispatcher.lifecycle.create_scenario("agent", activation=HOLDING_RULE)
         held = Artifact.local(tree(tmp_path / "h1", {"AGENTS.md": "held"}))
         scenario.training_commits.commit(
             TrainingCommit(state={}, artifact=held, component=HARNESS, changed_kinds=HELD), component=HARNESS
