@@ -32,7 +32,13 @@ def trajectory(*steps: dict[str, Any], tools: list[dict[str, Any]] | None = None
 
 
 class NumberedTemplate(training_backend.ChatTemplate):
-    """A template of a training backend outside Reef: 1 or 2 for the role of a message, then one token per letter."""
+    """A template of a training backend outside Reef, imported from ``reef.plugins`` alone.
+
+    ``render`` maps each message to one role token, 2 for the role ``assistant`` and 1 for every other role, and
+    then to the code point of each character of its string ``content``. With ``prompt``, it adds the token 2 at the
+    end, the prompt of the next assistant turn. It ignores ``tools``, and ``with_arguments`` returns the same
+    template. The template has no state, so the same messages always give the same tokens.
+    """
 
     def render(
         self, messages: Sequence[Mapping[str, Any]], tools: Sequence[Mapping[str, Any]] | None, *, prompt: bool
