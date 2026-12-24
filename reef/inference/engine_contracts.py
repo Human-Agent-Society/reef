@@ -49,6 +49,22 @@ class FixedEngineClients(EngineClients):
         return self.fixed
 
 
+class StagedWeightLoad(ABC):
+    """One full-weight load whose files may already be at the engines' host, before the engines pause.
+
+    Values: a staged load is open until ``load`` or ``discard`` ends it. ``load`` runs at most once, on an open staged
+    load. Purpose: ``InferenceBackend.stage_weight_files`` makes one, and ``FullWeightServingRuntime`` ends it.
+    """
+
+    @abstractmethod
+    def load(self) -> None:
+        """Load the files into every paused engine, as ``InferenceBackend.load_weight_files`` does."""
+
+    @abstractmethod
+    def discard(self) -> None:
+        """Drop the files that were sent and change no engine; after ``load`` or another ``discard``, do nothing."""
+
+
 class InferenceBackend(ABC):
     """Receiver operations with acknowledged completion and no commit policy.
 
@@ -70,6 +86,15 @@ class InferenceBackend(ABC):
         that left the old ID on the engine. Successful return acknowledges the load, not an inspection of weights.
         """
         raise ReefError(f"{type(self).__name__} does not load weight files")
+
+    def stage_weight_files(self, files: WeightFiles, *, runtime_load_id: str) -> StagedWeightLoad:
+        """Do the part of a full-weight load of ``files`` that needs no pause, and return the rest of the load.
+
+        The engines can generate during this call, and it changes none of them. The default does nothing before the
+        pause: the returned load calls ``load_weight_files``. A receiver that copies the files to another host sends
+        them here.
+        """
+        return UnstagedWeightLoad(self, files, runtime_load_id)
 
     @abstractmethod
     def initialize_version(self, runtime_load_id: str) -> None:
@@ -109,6 +134,26 @@ class InferenceBackend(ABC):
     @abstractmethod
     def unload_adapter(self, name: str) -> None:
         """Remove the adapter ``name`` from every engine; raise when an engine may still hold it."""
+
+
+class UnstagedWeightLoad(StagedWeightLoad):
+    """A full-weight load with no work before the pause.
+
+    Values: ``load`` calls ``backend.load_weight_files`` with ``files``, of the ``"full"`` layout, and
+    ``runtime_load_id``. Purpose: ``InferenceBackend.stage_weight_files`` returns it for engines that read the files
+    where they are.
+    """
+
+    def __init__(self, backend: InferenceBackend, files: WeightFiles, runtime_load_id: str) -> None:
+        self.backend = backend
+        self.files = files
+        self.runtime_load_id = runtime_load_id
+
+    def load(self) -> None:
+        self.backend.load_weight_files(self.files, adapter_name=None, runtime_load_id=self.runtime_load_id)
+
+    def discard(self) -> None:
+        return
 
 
 class AdapterEngine(ABC):

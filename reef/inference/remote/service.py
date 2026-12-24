@@ -5,6 +5,7 @@ from __future__ import annotations
 import atexit
 import io
 import json
+import logging
 import math
 import os
 import queue
@@ -17,14 +18,17 @@ from urllib.parse import urlencode
 
 import httpx
 
+from reef.core.errors import InternalError
 from reef.core.http import remote
 from reef.core.http.remote import CONTROL_PATH, DEFAULT_ENGINE_GROUP, OWNER_SEQUENCE_HEADER, engine_group_url
 from reef.core.weight_layout import WEIGHT_LAYOUTS, WeightFiles, WeightLayout
 from reef.inference.deployment import InferenceConnection, InferenceResources, InferenceService
-from reef.inference.engine_contracts import InferenceBackend
+from reef.inference.engine_contracts import InferenceBackend, StagedWeightLoad
 from reef.inference.remote.config import RemoteInferenceSettings
 from reef.inference.types import InferenceOwnerLostError
 from reef.protocol.base import ReefError
+
+logger = logging.getLogger(__name__)
 
 #: Bound on one control call other than an engine start; a full-weight upload legitimately takes hours.
 CONTROL_TIMEOUT_S = 14_400
@@ -155,6 +159,10 @@ class TarUploadStream:
             self.producer = None
 
 
+class ComponentUnreachableError(InternalError, RuntimeError):
+    """A control request ended without an answer from the component, so its result is unknown."""
+
+
 class RemoteControl:
     """Blocking calls to the control routes of one engine group, or of the component itself.
 
@@ -248,13 +256,82 @@ class RemoteControl:
                 timeout=timeout_s,
             )
         except httpx.HTTPError as exc:
-            raise RuntimeError(f"remote inference component at {self.url} is unreachable: {exc}") from exc
+            raise ComponentUnreachableError(f"remote inference component at {self.url} is unreachable: {exc}") from exc
         if response.status_code >= 400:
             detail = response.text[:1000]
             if response.status_code == 412:
                 raise InferenceOwnerLostError(f"remote inference owner was superseded: {detail}")
             raise RuntimeError(f"remote inference {method} {route} returned {response.status_code}: {detail}")
         return json.loads(response.content or b"null")
+
+
+class StagedUpload(StagedWeightLoad):
+    """A full-weight upload that has sent every file and holds back the end of its request.
+
+    The component unpacks the archive while it arrives, and takes its engines only after the end of the request. So
+    the engines can serve while the files travel, and the end of the request starts the load. A request that stops
+    before its end changes no engine, and the component deletes the files that it unpacked.
+
+    Values: ``files`` have the ``"full"`` layout and become ``runtime_load_id``. ``thread`` runs the request.
+    ``sent`` is set once every byte was sent, or the request ended. ``decided`` is set by ``load`` and by
+    ``discard``; ``loading`` is True only after ``load``. ``error`` is the failure of an ended request, or None.
+    Purpose: ``RemoteInferenceBackend.stage_weight_files`` returns it.
+    """
+
+    def __init__(self, backend: RemoteInferenceBackend, files: WeightFiles, runtime_load_id: str) -> None:
+        self.backend = backend
+        self.files = files
+        self.runtime_load_id = runtime_load_id
+        self.stream = TarUploadStream(files.path)
+        self.sent = threading.Event()
+        self.decided = threading.Event()
+        self.loading = False
+        self.error: Exception | None = None
+        self.thread = threading.Thread(target=self.run, name="reef-weight-upload", daemon=True)
+
+    def start(self) -> None:
+        """Send the files, and return once they are sent or the request failed."""
+        self.thread.start()
+        self.sent.wait()
+
+    def body(self) -> Iterator[bytes]:
+        yield from self.stream.iter_chunks()
+        self.sent.set()
+        self.decided.wait()
+        if not self.loading:
+            raise UploadAbortedError("the staged weights were discarded")
+
+    def run(self) -> None:
+        query = remote.weight_query("full", None, self.runtime_load_id)
+        try:
+            self.backend.control.call(*remote.WEIGHTS, upload_stream=self.body(), query=query)
+        except Exception as exc:
+            self.error = exc
+        finally:
+            self.stream.close()
+            self.sent.set()
+
+    def load(self) -> None:
+        if self.decided.is_set():
+            raise ReefError("a staged load ends once")
+        # ``run`` stores the failure before it sets ``sent``, which ``start`` waited for.
+        failed_before_load = self.error is not None
+        self.loading = True
+        self.decided.set()
+        self.thread.join()
+        if self.error is None:
+            return
+        if not failed_before_load and not isinstance(self.error, ComponentUnreachableError):
+            raise self.error
+        # The upload was lost, such as with a component that restarted or a proxy that closed the idle connection.
+        # A load can repeat, so send the files again while the engines are paused.
+        logger.warning("the staged weight upload failed; uploading the files again: %s", self.error)
+        self.backend.load_weight_files(self.files, adapter_name=None, runtime_load_id=self.runtime_load_id)
+
+    def discard(self) -> None:
+        self.decided.set()
+        self.stream.close()
+        self.thread.join()
 
 
 class RemoteInferenceBackend(InferenceBackend):
@@ -346,6 +423,17 @@ class RemoteInferenceBackend(InferenceBackend):
             self.control.call(*remote.WEIGHTS, upload_stream=stream.iter_chunks(), query=query)
         finally:
             stream.close()
+
+    def stage_weight_files(self, files: WeightFiles, *, runtime_load_id: str) -> StagedWeightLoad:
+        if files.layout != "full":
+            raise ValueError("only full weights are staged")
+        if self.service.settings.shared_filesystem:
+            return super().stage_weight_files(files, runtime_load_id=runtime_load_id)
+        if not files.path.is_dir():
+            raise RuntimeError(f"weight files directory does not exist: {files.path}")
+        staged = StagedUpload(self, files, runtime_load_id)
+        staged.start()
+        return staged
 
 
 class RemoteInferenceService(InferenceService):

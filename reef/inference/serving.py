@@ -653,6 +653,8 @@ class FullWeightServingRuntime(SavedWeightServingRuntime):
     ) -> None:
         self.served_artifact_id: str | None = None
         self.served_files: WeightFiles | None = None
+        # One activation at a time, also while it sends files outside ``lock``; taken before ``lock``.
+        self.activation_lock = threading.Lock()
         super().__init__(
             engines,
             handler,
@@ -708,23 +710,30 @@ class FullWeightServingRuntime(SavedWeightServingRuntime):
         if path is None:
             raise ReefError("serving a snapshot requires a materialized artifact")
         files = self.base_weight_files() if holds_base_root(path) else self._weights.weight_files(path, "full")
-        with self.lock:
-            if self.served_artifact_id == artifact_id and not self.recovery_pending:
-                return self.loaded_version
-            version = self.next_version()
-            backend = self.backend
-            self.recovery_pending = True
-            backend.pause()
-            # The load writes every engine, so an engine that recovery replaced serves the snapshot too.
-            backend.recover()
-            backend.load_weight_files(files, adapter_name=None, runtime_load_id=version)
-            check_engines_serve(backend, version)
-            backend.resume()
-            self.served_artifact_id = artifact_id
-            self.served_files = files
-            self.loaded_version = version
-            self.recovery_pending = False
-            return version
+        with self.activation_lock:
+            with self.lock:
+                if self.served_artifact_id == artifact_id and not self.recovery_pending:
+                    return self.loaded_version
+                version = self.next_version()
+                backend = self.backend
+            # The engines serve the previous weights while the files travel; only the load itself needs the pause.
+            staged = backend.stage_weight_files(files, runtime_load_id=version)
+            try:
+                with self.lock:
+                    self.recovery_pending = True
+                    backend.pause()
+                    # The load writes every engine, so an engine that recovery replaced serves the snapshot too.
+                    backend.recover()
+                    staged.load()
+                    check_engines_serve(backend, version)
+                    backend.resume()
+                    self.served_artifact_id = artifact_id
+                    self.served_files = files
+                    self.loaded_version = version
+                    self.recovery_pending = False
+                    return version
+            finally:
+                staged.discard()
 
     def base_weight_files(self) -> WeightFiles:
         """The base model's files, which a base root loads: the directory of ``model_path`` on this host, or the
