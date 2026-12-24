@@ -11,10 +11,11 @@ import asyncio
 import contextlib
 import hashlib
 import json
+import socket
 import stat
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -862,23 +863,23 @@ def test_time_spent_encoding_or_decoding_counts_against_the_call_deadline(
 
     management = case.controller.management
     assert management is not None
-
-    def delayed(function: Callable[..., object]) -> Callable[..., object]:
-        def slow(*arguments: object, **options: object) -> object:
-            time.sleep(0.1)
-            return function(*arguments, **options)
-
-        return slow
-
-    # Only the client's own JSON step is slowed, not the test server's.
-    codec: dict[str, Callable[..., object]] = {"dumps": json.dumps, "loads": json.loads}
+    now, deadline = 0.0, 30.0
+    management = replace(management, timeout_seconds=deadline)
+    codec = {"dumps": json.dumps, "loads": json.loads}
     step = "dumps" if slow_step == "encode" else "loads"
-    codec[step] = delayed(codec[step])
-    monkeypatch.setattr(policy_module, "json", SimpleNamespace(**codec))
-    current = case.router.document
-    candidate = current + "# candidate\n"
+    original = codec[step]
+
+    def finish_after_deadline(*arguments: object, **options: object) -> object:
+        nonlocal now
+        now = deadline + 1
+        return original(*arguments, **options)
+
+    # Only the client's clock advances during its JSON step.
+    monkeypatch.setattr(policy_module, "json", SimpleNamespace(**{**codec, step: finish_after_deadline}))
+    monkeypatch.setattr(policy_module, "time", SimpleNamespace(monotonic=lambda: now))
+    candidate = case.router.document + "# candidate\n"
     with pytest.raises(RouterPolicyError, match="not sent" if slow_step == "encode" else "after its deadline"):
-        management.replace(candidate, etag(current), deadline=time.monotonic() + 0.05)
+        management.replace(candidate, etag(case.router.document), deadline=deadline)
     # A PUT encoded past its deadline is never sent. One whose reply is decoded too late was still applied.
     assert case.router.puts == ([] if slow_step == "encode" else [candidate])
 
@@ -1550,3 +1551,41 @@ def test_a_management_client_needs_a_port_a_header_safe_token_and_a_bounded_time
 ) -> None:
     with pytest.raises(ValueError):
         RouterManagementClient(port, token, timeout_seconds)
+
+
+@contextlib.contextmanager
+def raw_management_reply(reply: bytes, *, body_after_headers: bytes = b"") -> Iterator[int]:
+    """A loopback port whose one connection gets ``reply``, then, after a pause, ``body_after_headers``, then EOF."""
+    listener = socket.create_server(("127.0.0.1", 0))
+
+    def answer() -> None:
+        connection, _ = listener.accept()
+        with connection:
+            connection.recv(65536)
+            connection.sendall(reply)
+            if body_after_headers:
+                time.sleep(0.05)
+                connection.sendall(body_after_headers)
+
+    thread = threading.Thread(target=answer, daemon=True)
+    thread.start()
+    try:
+        yield listener.getsockname()[1]
+    finally:
+        thread.join(timeout=5)
+        listener.close()
+
+
+@pytest.mark.unit
+def test_a_management_reply_that_closes_its_connection_still_gives_its_body() -> None:
+    # http.client closes a connection that the reply ends right after its headers; its reader still reads the body.
+    with raw_management_reply(b"HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\n", body_after_headers=b"{}") as port:
+        status, body, _ = RouterManagementClient(port, "token").call("GET", "/ready")
+    assert (status, body) == (200, {})
+
+
+@pytest.mark.unit
+def test_a_management_reply_whose_body_ends_early_is_lost() -> None:
+    reply = b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\n{}"
+    with raw_management_reply(reply) as port, pytest.raises(RouterPolicyError):
+        RouterManagementClient(port, "token").call("GET", "/ready")

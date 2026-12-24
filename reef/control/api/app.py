@@ -10,6 +10,7 @@ import os
 import tempfile
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -21,22 +22,26 @@ from reef.control.api.routes import register_routes
 from reef.control.api.routes.harness import register_harness_routes
 from reef.control.api.routes.records import register_record_routes
 from reef.control.dispatcher import Dispatcher
-from reef.control.operations.artifact_evaluations import ArtifactEvaluations
+from reef.control.evaluations.admission import EvaluationAdmission
+from reef.control.evaluations.artifact_evaluations import ArtifactEvaluations
+from reef.control.evaluations.automatic import NewArtifacts
+from reef.control.evaluations.results import EvaluationResults
 from reef.control.operations.artifact_imports import ArtifactImports
-from reef.control.operations.automatic_evaluations import NewArtifacts
-from reef.control.operations.evaluation_admission import EvaluationAdmission
-from reef.control.operations.evaluation_results import EvaluationResults
 from reef.control.operations.harness_imports import QueuedImports
 from reef.control.operations.recipe_calls import RecipeCallRunner
 from reef.control.operations.tasks import DEFAULT_MAX_TASK_ARCHIVE_BYTES
 from reef.control.scenario.live_objects import harness_adapter
+from reef.control.scenario.registry import ScenarioDirectory
 from reef.core.http.auth import normalize_tokens
 from reef.core.http.cors import configure_browser_access
-from reef.core.http.web import service_application
+from reef.core.http.errors import MODEL_ROUTES, error_response, raised_answer
+from reef.core.http.web import add_public_route, service_application
 from reef.inference.api.app import deployment_replica
 from reef.inference.api.routed_chat import serve_routed_chat
 from reef.inference.api.routed_inference import InferenceRetryPolicy
+from reef.inference.api.service import KnownScenarios
 from reef.inference.contracts import InferenceHandler
+from reef.inference.named_models import NamedModels
 from reef.routing.adapter import RoutingAdapter
 from reef.routing.lifecycle import (
     ADMITTED_ROUTING,
@@ -101,9 +106,16 @@ def own_dispatcher(app: web.Application, dispatcher: Dispatcher) -> None:
 async def routed_routes_only(
     request: web.Request, handler: Callable[[web.Request], Awaitable[web.StreamResponse]]
 ) -> web.StreamResponse:
-    """Answer 404 for every route a routed deployment does not serve, before the route runs."""
+    """Answer 404 in the JSON error body for every route a routed deployment does not serve, before acceptance."""
     if (request.method, request.path) not in ROUTED_PUBLIC_ROUTES:
-        raise web.HTTPNotFound(text=f"{request.method} {request.path} is not served by a routed deployment")
+        raise raised_answer(
+            error_response(
+                404,
+                "not_found",
+                f"{request.method} {request.path} is not served by a routed deployment",
+                retryable=False,
+            )
+        )
     return await handler(request)
 
 
@@ -222,6 +234,20 @@ def create_harness_app(
     return app
 
 
+@dataclass(frozen=True)
+class DirectoryScenarios(KnownScenarios):
+    """The scenarios that control's registry has loaded or registered (``ScenarioDirectory.has``).
+
+    Values: ``directory`` is the dispatcher's scenario directory. Purpose: the ``KnownScenarios`` of the inference
+    replica that control's own process runs.
+    """
+
+    directory: ScenarioDirectory
+
+    def has(self, scenario: str) -> bool:
+        return self.directory.has(scenario)
+
+
 def register_routed_chat(app: web.Application, *, request_handling: RequestHandling) -> None:
     async def chat(request: web.Request) -> web.StreamResponse:
         return await serve_routed_chat(
@@ -232,7 +258,8 @@ def register_routed_chat(app: web.Application, *, request_handling: RequestHandl
             for_codex=harness_adapter(request_handling.dispatcher.live) == "codex",
         )
 
-    app.router.add_post("/v1/chat/completions", chat)
+    # A routed chat is a model call: its client reads a provider's error bodies (``MODEL_ROUTES``).
+    app.setdefault(MODEL_ROUTES, set()).add(add_public_route(app, "inference.post_chat_completions", chat))
 
 
 def check_routing_settings(
@@ -446,6 +473,7 @@ def create_app(
     upstream_api_key: str | None = None,
     inference_timeout_s: float = 300.0,
     inference_connection_limit: int | None = None,
+    named_models: NamedModels | None = None,
 ) -> web.Application:
     """Build the HTTP app around an existing dispatcher; close it only when requested.
 
@@ -482,6 +510,7 @@ def create_app(
     ``inference.timeout_s``), or through ``inference_handler`` when the caller gives one. The replica, and routed calls
     with routing, share provider connections while the app runs; each pool opens at most
     ``inference_connection_limit`` connections at once (``inference.connection_limit``), or any number when it is None.
+    ``named_models`` are the models of ``inference.models``, which the replica answers by name.
     """
     # Read ``tokens`` once: an iterator is empty after one pass, and no tokens would turn authentication off.
     accepted_tokens = normalize_tokens(tokens)
@@ -510,6 +539,8 @@ def create_app(
 
         app.on_shutdown.append(stop_taking_work)
     if routing is not None:
+        # Before managed acceptance so unsupported writes still answer 404 JSON while stopping,
+        # while model error translation stays inside the managed root lease.
         app.middlewares.insert(1, routed_routes_only)
         app.cleanup_ctx.append(request_handling.routed.connections.while_app_runs)
     if lifecycle is not None and writes is not None:
@@ -522,13 +553,15 @@ def create_app(
         if dispatcher.services.runs_inference:
             replica = deployment_replica(
                 dispatcher.coordination,
-                dispatcher.record_storage,
+                dispatcher.storage,
                 dispatcher.live.runtime,
                 upstream_api_key=upstream_api_key,
                 inference_timeout_s=inference_timeout_s,
                 for_codex=harness_adapter(dispatcher.live) == "codex",
                 inference_handler=inference_handler,
                 connection_limit=inference_connection_limit,
+                scenarios=DirectoryScenarios(dispatcher.scenarios),
+                named_models=named_models,
             )
         else:
             replica = None

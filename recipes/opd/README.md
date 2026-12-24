@@ -1,16 +1,19 @@
 # OPD
 
 On-policy distillation ([Thinking Machines Lab](https://thinkingmachines.ai/blog/on-policy-distillation/)) trains a
-student model on its own responses. A frozen teacher scores each token of each response, so the student moves toward
-the teacher without answer labels. The OPD recipe is a recipe directory, `recipe/`: each round trains Slime's built-in
-`opd` algorithm on the reports that came since the last job. The reference implementation is the
-[tinker-cookbook distillation recipe](https://github.com/thinking-machines-lab/tinker-cookbook/tree/dfe4d77e8e8c/tinker_cookbook/recipes/distillation)
+student model on its own responses. A frozen teacher scores each token of each response, so the student moves toward the
+teacher without answer labels. The OPD recipe is a recipe directory, `recipe/`: each round trains Slime's built-in `opd`
+algorithm on the reports that came since the last job. The reference implementation is the [tinker-cookbook distillation
+recipe](https://github.com/thinking-machines-lab/tinker-cookbook/tree/dfe4d77e8e8c/tinker_cookbook/recipes/distillation)
 at `dfe4d77e8e8c`; Reef runs it on Slime.
 
 - **You will:** distil Qwen3-32B into a Qwen3-8B-Base SFT student on math prompts for 55 updates, and score AIME'24.
 - **You need:**
-  - The Slime GPU environment of [Train model weights](../../docs/user-guide/evolve-your-model.rst).
+  - The [Reef GPU image](../../docs/getting-started/installation.rst#build-the-gpu-image-for-weight-training),
+  started with the [command for recipe rounds](../../docs/getting-started/installation.rst#run-recipe-rounds-from-the-image), with
+    Slime.
   - Eight 80 GB GPUs for the example.
+  - Docker on the host of Reef: each round of the recipe runs in a container.
   - One of two teachers:
     - a teacher engine: the `teacher` section starts a frozen SGLang model on its own GPUs. It must use the student's
       tokenizer, and Slime's `rollout-temperature` must be 1;
@@ -18,11 +21,25 @@ at `dfe4d77e8e8c`; Reef runs it on Slime.
       layout and token ids.
   - Sequences that fit the teacher's context. A scoring failure stops training before the step.
 
-## Run the recipe directory
+## Run the example
 
-The deployment needs a teacher: a teacher engine (the `teacher` section), or a teacher checkpoint (the algorithm
-option `teacher-checkpoint` in `job_parameters.algorithm_options` of the run's config). It also needs Docker on the
-host of Reef for the rounds, and the two keys that run recipe directories:
+Download the models, write the chat template and prepare the data as
+[OPD on mathematical reasoning](examples/math/README.md#setup-once) says. Then:
+
+```bash
+export OPD_MODEL_PATH=/work/models/Qwen3-8B-Base-SFT
+export OPD_TEACHER_PATH=/work/models/Qwen3-32B
+export OPD_RUN_DIR=/work/opd
+recipes/opd/examples/math/run.sh
+```
+
+`run.sh` starts Reef, runs the recipe directory with `examples/math/config.json`, and starts the client. The example
+writes the AIME'24 scores to `$OPD_RUN_DIR/results`. To check the stack first, set
+`OPD_STEPS=1 OPD_EVAL_REPEATS=1`.
+
+### Run it on your own deployment
+
+The deployment needs one of the two teachers, Docker on the host of Reef for the rounds, and two keys:
 
 ```yaml
 reef:
@@ -35,60 +52,70 @@ reef:
   recipe-api-url: http://host.docker.internal:8900
 ```
 
+On Linux, Docker does not give the host this name. Start Reef with the two flags and the random token of the
+[minimal recipe](../minimal/README.md#run-the-example), and export the same `REEF_TOKEN` for the commands below.
+
 Start the recipe directory on a scenario:
 
 ```bash
 reef recipe run opd-math recipes/opd/recipe --model "$OPD_MODEL_PATH" --config @opd-config.json
 ```
 
-`opd-config.json` holds the keys of the recipe's `config` to replace, and Slime's job options, such as the
-`options` of the math example's `recipe.yaml`:
-`{"max_teacher_tokens": 32768, "job_parameters": {"options": {"global-batch-size": 256, ...}}}`.
-
-Each round takes the next `job_samples` reports, registers them as samples whose teacher reads the student's own
-sequence, and trains `opd` on them. The next round proposes the trained artifact, and the recipe, which has no
-tests, serves it. Without enough reports, a round waits for the missing ones. `reef recipe status opd-math` shows the
-runs, and `reef recipe stop opd-math RUN_ID` stops one. [Evolve a model](../../docs/user-guide/evolve-your-model.rst)
-explains the rounds with SDFT's recipe, which works the same way.
-
-## Run the example
-
-The math example still mounts a recipe file that makes the same samples (`examples/math/recipe.yaml`) with
-`reef scenario mount`: its driver checks each training commit as the recipe file makes it. Download the models, write the chat template and prepare the data as
-[OPD on mathematical reasoning](examples/math/README.md#setup-once) says. Then:
+`opd-config.json` holds the keys of the recipe's `config` to change, with Slime's job options, as the math example's
+[`config.json`](examples/math/config.json) does. Read the runs of the scenario, and stop one:
 
 ```bash
-export OPD_MODEL_PATH=/work/models/Qwen3-8B-Base-SFT
-export OPD_TEACHER_PATH=/work/models/Qwen3-32B
-export OPD_RUN_DIR=/work/opd
-recipes/opd/examples/math/run.sh
+reef recipe status opd-math
+reef recipe stop opd-math RUN_ID
 ```
-
-The example writes the AIME'24 scores to `$OPD_RUN_DIR/results`. To check the stack first, set
-`OPD_STEPS=1 OPD_EVAL_REPEATS=1`.
 
 ## What it trains
 
-The student's weights. Each report references one receipt with an empty `teacher_context`:
+The student's weights. The student is the served model; the teacher reads the student's own sequence and scores each
+token of the reply. The `opd` loss is the sampled-token reverse KL between student and teacher, with one optimizer step
+per batch.
+
+### The report
+
+The client sends one report for each model call, to `POST /reef/report` or with `ReefClient.report`:
 
 ```json
 {"references": ["<inference receipt>"], "metadata": {"teacher_context": ""}}
 ```
+
+| Field | Type | Required | Meaning |
+| --- | --- | --- | --- |
+| `references` | list of one string | yes | The receipt of the call whose reply trains. A report without exactly one trains nothing. |
+| `metadata.teacher_context` | string | no | Empty, or left out. A report with a text here trains nothing. |
+| `score` | number | no | It does not enter the loss. |
+
+[Report feedback](../../docs/reference/http-api-records.rst#report-feedback) gives the whole request and its errors.
 
 Set `return_token_ids: true` on the student's training requests, as the math example does. The teacher then scores
 the exact prompt and reply IDs, including any sampled stop token. A reply cut short by the token limit trains on
 the sampled prefix. Reef skips samples with missing or invalid IDs and counts them in `unrenderable_samples`.
 Calls that omit this option still use the model's chat template.
 
-The `opd` loss is the sampled-token reverse KL between student and teacher, with one optimizer step per batch.
-A reported score does not enter the loss.
+### How a round goes
 
-Each round of the recipe directory registers its reports. Each report is one sample, whose teacher reads the student's
-own sequence (`teacher` with null `messages` in `register_set`), and Slime's built-in `opd` algorithm trains each job. A
-report trains nothing when its `teacher_context` is not empty, or when it does not reference exactly one call.
+Each round of `recipe/src/run.py` does one of these:
 
-The math example's recipe file makes the same samples with Reef's `WeightTrainingRecipe`, the report type
-`reef.plugins.samples:TeacherContextReport` and the samples class [`StudentSequenceSamples`](samples.py).
+1. When the round before started a training job, and the job finished, it proposes the job's artifact and starts no job.
+   The recipe has no `tests/`, so the last candidate of a round serves. The round after it finds the new version as
+   the serving one, and reads on.
+2. Else it takes the next `job_samples` reports since the last job, oldest first, without the stale ones: a report is
+   stale when none of the last `max_artifact_lag + 1` versions that served answered its call. It registers them as a
+   trajectory set, in which each report is one sample, and trains the built-in `opd` algorithm on the set. The next
+   round opens when the job ends.
+
+Without enough reports, the round starts no job. The next round opens when as many new reports came as are missing. It
+then reads all reports since the last job again.
+
+A round that fails runs again, up to three attempts, and repeats the same calls with the same keys. When a job fails,
+its reports do not train again: the next round reads the reports after them.
+
+[Evolve a model](../../docs/user-guide/evolve-your-model.rst) explains the rounds with SDFT's recipe, which works the
+same way.
 
 ## When to use it
 
@@ -98,37 +125,51 @@ To learn from demonstrations, use [SDFT](../sdft/README.md).
 
 ## Configuration
 
-Recipe directory (`recipe/recipe.yml`, `config`; `--config` of `reef recipe run` replaces its keys):
+### Recipe config
 
-- `job_samples`: the reports of one job (256). Set Slime's `global-batch-size` to the same number, so that one job is
-  one optimizer step. A job of more than 1000 reports registers several sets, as `register_set` takes at most 1000
-  records.
-- `max_teacher_tokens`: the longest student sequence that trains (0, no limit).
-- `job_parameters`: the parameters of each job. `options` holds Slime's training hyperparameters, and
-  `algorithm_options` the options of the `opd` algorithm, as below. Without `algorithm_options`, the algorithm's
-  defaults apply.
+The keys of `config` in [`recipe/recipe.yml`](recipe/recipe.yml):
 
-The math example's recipe file (`recipe.yaml`, [mounted on a scenario](../../docs/user-guide/recipes/recipe-file.rst#mount-a-recipe-on-a-scenario)):
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `job_samples` | integer | `256` | The reports of one job. Set Slime's `global-batch-size` to the same number, so that one job is one optimizer step. |
+| `max_teacher_tokens` | integer | `0` | The longest student sequence that trains, in tokens; `0` is no limit. |
+| `max_artifact_lag` | integer | `0` | How many versions older than the serving one the version that answered a report's call may be. An older one makes the report stale: it does not train, and does not count for `job_samples`. |
+| `job_parameters.options` | object | none | Slime's training hyperparameters of each job. |
+| `job_parameters.algorithm_options` | object | none | The options of the `opd` algorithm, in the next table. |
 
-- `recipe.config.job-parameters.algorithm_options.teacher`: `separate` with a teacher engine (the deployment file's
-  `teacher` section). The engine takes the place of the `teacher-checkpoint` option: set only one of the two.
-- `recipe.jobs.job-samples`: set it to Slime's `global-batch-size`. Sample the next batch after the
-  new artifact serves.
-- `recipe.samples.max-teacher-tokens`: the longest teacher sequence that trains (0, no limit, by
-  default).
-- `recipe.config.job-parameters.options`: Slime's training hyperparameters of each job. `global-batch-size` is the
-  samples of one optimizer step (256 in the example).
-- `recipe.config.job-parameters.algorithm_options`: the options of the `opd` algorithm and its
-  [distillation base](../../reef/train/slime_backend/objectives/distill/algorithm.py). Each is the Slime flag
-  `opd-<name>`. The defaults are the method's
-  ([`OpdSettings`](../../reef/train/slime_backend/objectives/opd/algorithm.py)). Another divergence changes the
-  method, and the workers then run the general hooks of the distillation base.
-  - `advantage-clip: 1.0` bounds the teacher-student log-prob difference in the gradient to `[-1, 1]`. It needs the
-    default `top-k-distribution: renormalized`.
+`reef recipe run --config` takes a JSON object, or `@PATH` of a JSON file, and merges it into these keys. Nested
+objects merge key by key too.
 
-Deployment file (`serve.yaml`, [the deployment file](../../docs/reference/configuration.rst)):
+Sample the next batch after the new artifact serves. A job of more than 1000 reports registers several sets, as
+`register_set` takes at most 1000 records.
 
-- `teacher.model-path` and `teacher.num-gpus`: the teacher engine.
+The versions that a round of this run found serving count for `max_artifact_lag`. A version that served only between two
+rounds does not count.
+
+The keys of `algorithm_options`. Each is the Slime flag `opd-<name>`, and
+[`DistillAlgorithmSettings`](../../reef/train/slime_backend/objectives/distill/algorithm.py) describes them all. The
+defaults are the method's ([`OpdSettings`](../../reef/train/slime_backend/objectives/opd/algorithm.py)):
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `teacher-checkpoint` | string | empty | The directory of a teacher checkpoint. A teacher engine (the deployment file's `teacher` section) takes its place: set only one of the two. |
+| `divergence` | string | `reverse` | The loss at each token: `KL(student \|\| teacher)`. |
+| `top-k` | integer | `1` | A value above 0 estimates the loss at the token that the student sampled. |
+| `importance-sampling-cap` | number | `0` | The largest importance weight; `0` uses none. |
+| `advantage-clip` | number | `0` | The bound on the teacher-student log-probability difference in the gradient: `1.0` keeps it in `[-1, 1]`, `0` sets no bound. It needs the default `top-k-distribution: renormalized`. |
+
+Another divergence changes the method, and the workers then run the general functions of the distillation base.
+
+### Deployment file
+
+The keys of `serve.yaml` ([the deployment file](../../docs/reference/configuration.rst)) that the recipe needs:
+
+| Key | Meaning |
+| --- | --- |
+| `reef.recipe-sources` | Where Reef keeps the recipe directories that `reef recipe run` uploads. |
+| `reef.recipe-api-url` | The address at which a round's container reaches Reef. |
+| `teacher.model-path` | The model of the teacher engine. |
+| `teacher.num-gpus` | The GPUs of the teacher engine. |
 
 The [settings reference](../../docs/reference/configuration-settings.rst) describes the `teacher` section and the
 other keys.
@@ -148,9 +189,8 @@ opd/
       Dockerfile         the image of each round: Python and reef-client
     src/
       run.py             one round: propose the finished job's artifact, then train opd on the next reports
-  samples.py             StudentSequenceSamples: the samples class of the math example's recipe file
   examples/              deployment files and clients, which Reef does not upload
-    math/                DeepMath prompts and AIME'24 evaluation through a reef_client driver (a recipe file)
+    math/                DeepMath prompts and AIME'24 evaluation through a reef_client driver
 ```
 
 The algorithm ships with Reef, one file for each service that runs a part:
@@ -162,5 +202,4 @@ The algorithm ships with Reef, one file for each service that runs a part:
 
 The tests are in [`tests/slime_backend/test_opd_pipeline.py`](../../tests/slime_backend/test_opd_pipeline.py),
 [`tests/slime_backend/test_opd_worker.py`](../../tests/slime_backend/test_opd_worker.py) and, for the recipe directory
-and the example, [`tests/recipes/opd/`](../../tests/recipes/opd/). They check that a round makes the samples that the
-example's recipe file makes.
+and the example, [`tests/recipes/opd/`](../../tests/recipes/opd/).

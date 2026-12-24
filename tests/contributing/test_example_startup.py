@@ -46,6 +46,10 @@ if sys.argv[1:4] == ['-m', 'reef', 'scenario']:
     raise SystemExit(0)
 Path('work/service.pid').write_text(str(os.getpid()))
 print('example startup output', flush=True)
+if mode in ('stale-ready', 'hanging-probe'):
+    Path('work/service-started').touch()
+    while not Path('work/probe-started').exists():
+        time.sleep(0.01)
 if mode in ('exit', 'exit-success', 'stale-ready', 'hanging-probe'):
     raise SystemExit(0 if mode == 'exit-success' else 7)
 def stop(signum, frame):
@@ -64,17 +68,19 @@ while True:
 from pathlib import Path
 
 mode = os.environ['REEF_TEST_MODE']
+if mode in ('stale-ready', 'hanging-probe'):
+    # Keep the owned service alive until the launcher reaches this probe.
+    while not Path('work/service-started').exists():
+        time.sleep(0.01)
+    Path('work/probe-started').touch()
 if mode == 'hanging-probe':
     # A probe without a short --max-time hangs past the test's timeout; a bounded one times out at once.
-    timeout = float(sys.argv[sys.argv.index('--max-time') + 1]) if '--max-time' in sys.argv else 120
-    if timeout > 5:
-        time.sleep(timeout)
+    timeout = float(sys.argv[sys.argv.index('--max-time') + 1]) if '--max-time' in sys.argv else 0
+    if not 0 < timeout <= 5:
+        time.sleep(120)
     raise SystemExit(28)
 if mode == 'stale-ready':
     # Answer only after Reef has exited, independent of process scheduling.
-    # The file can exist before it holds the PID: wait for the text.
-    while not (Path('work/service.pid').exists() and Path('work/service.pid').read_text()):
-        time.sleep(0.01)
     pid = int(Path('work/service.pid').read_text())
     while True:
         try:
@@ -105,14 +111,17 @@ raise SystemExit(0 if mode in ('ready', 'workload-error') and Path('work/service
         start_new_session=True,
     )
     try:
-        if mode == "signal":
-            deadline = time.monotonic() + 5
-            while not (tmp_path / "work/service-started").exists():
-                assert process.poll() is None
-                assert time.monotonic() < deadline
+        markers = {"signal": "service-started", "stale-ready": "probe-started", "hanging-probe": "probe-started"}
+        if mode in markers:
+            reached = tmp_path / "work" / markers[mode]
+            deadline = time.monotonic() + 30
+            while not reached.exists() and process.poll() is None:
+                assert time.monotonic() < deadline, f"launcher did not reach {reached.name}"
                 time.sleep(0.01)
+            assert reached.exists(), f"launcher exited before {reached.name}"
+        if mode == "signal":
             process.send_signal(signal.SIGTERM)
-        _, stderr = process.communicate(timeout=8)
+        _, stderr = process.communicate(timeout=30)
         expected = {"ready": 0, "workload-error": 9, "signal": 143}.get(mode, 1)
         assert process.returncode == expected, stderr
         assert (tmp_path / "work/workload-started").exists() == (mode in ("ready", "workload-error"))

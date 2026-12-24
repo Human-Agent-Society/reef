@@ -41,6 +41,7 @@ from reef.core.training_jobs import JobStatus, SavedCheckpoint
 from reef.core.weight_layout import ADAPTER_DIR, ArtifactFormat
 from reef.protocol.base import JsonValue, ReefError
 from reef.protocol.samples import SampleKind
+from reef.protocol.training.modalities import TEXT_ONLY, check_modalities
 from reef.storage.data.training_job import TrainingJob
 
 
@@ -206,6 +207,11 @@ class TrainingBackendFacts(ABC):
       backend runs, or None, the default, for a backend that runs only its built-in algorithms.
     - ``trains_scenario_models``: whether the backend trains each scenario from the model that the scenario names
       (``model_start``). False, the default: every scenario starts from the model of the backend's configuration.
+    - ``modalities``: what the backend's jobs can train on (``reef.protocol.training.modalities``), ``text`` alone by
+      default. Control refuses a trajectory with another modality at its upload, and Reef refuses a job with one
+      before the component gets it (``TrainingComponent.check_modalities``). A backend whose jobs name a training
+      image states every modality that an image can train on, and refuses in ``check_job`` a job with one that its
+      own image does not state.
 
     Relation to the component: let ``component`` be the backend's ``TrainingComponent`` of the same settings. It
     holds a value equal to these facts as ``component.facts``, and states the backend's name, its snapshots'
@@ -247,6 +253,7 @@ class TrainingBackendFacts(ABC):
     start_files: tuple[str, ...] | None
     algorithm_backend: str | None = None
     trains_scenario_models: bool = False
+    modalities: frozenset[str] = TEXT_ONLY
 
     def check_data(self) -> None:
         """Raise ``TypeError`` naming the type and the member when a data member is missing or outside its domain.
@@ -257,12 +264,13 @@ class TrainingBackendFacts(ABC):
         """
         owner = type(self).__name__
         try:
-            name, artifact_format, builtin_algorithms, start_files, algorithm_backend = (
+            name, artifact_format, builtin_algorithms, start_files, algorithm_backend, modalities = (
                 self.name,
                 self.artifact_format,
                 self.builtin_algorithms,
                 self.start_files,
                 self.algorithm_backend,
+                self.modalities,
             )
             flags = {
                 "shares_scenarios": self.shares_scenarios,
@@ -292,6 +300,10 @@ class TrainingBackendFacts(ABC):
             raise TypeError(f"{owner}.start_files must be None or a tuple of non-empty paths, got {start_files!r}")
         if algorithm_backend is not None and (not isinstance(algorithm_backend, str) or not algorithm_backend):
             raise TypeError(f"{owner}.algorithm_backend must be None or a non-empty string, got {algorithm_backend!r}")
+        try:
+            check_modalities(modalities, f"{owner}.modalities")
+        except ValueError as exc:
+            raise TypeError(str(exc)) from exc
 
     @property
     @abstractmethod
@@ -492,6 +504,16 @@ class TrainingComponent(ABC):
         """
         return
 
+    def check_modalities(self, job: TrainingJob) -> None:
+        """Raise ``ValueError`` for a job whose data has a modality that the backend does not train on. Reef calls it
+        before ``check_job``."""
+        refused = sorted(job.data.modalities - self.facts.modalities)
+        if refused:
+            raise ValueError(
+                f"the job's trajectories hold {refused}, and the {self.facts.name} backend trains on "
+                f"{sorted(self.facts.modalities)}"
+            )
+
     def check_task_jobs(self, parameters: Mapping[str, Any]) -> None:
         """Raise ``ValueError`` unless the component can train jobs whose data are ``TaskSample`` values, with ``parameters``.
 
@@ -545,6 +567,25 @@ class TrainingComponent(ABC):
     @abstractmethod
     def cancel(self, job_id: str) -> None:
         """Stop the job, which then reports ``failed``; nothing for an unknown or ended job."""
+
+    def job_resources(self, job_id: str) -> object | None:
+        """The resources now retained for a continuation of ``job_id``, or None when there are none, the default.
+
+        The value identifies one allocation for one attempt. Resources that the component retains later for the same
+        job ID are another value, and so are the same resources after a repeated ``submit`` of the job. The worker
+        calls this after ``cancel`` when a checkpoint is rejected or no attempt continues a failed or lost one, even if
+        the job already finished. The worker holds the job's queue row, so the call must not wait for a release.
+        """
+        return None
+
+    def release_job_resources(self, resources: object) -> None:
+        """Release ``resources``, a value that ``job_resources`` returned. The default does nothing.
+
+        The worker calls this after it left the queue row. Do nothing if the component no longer retains exactly these
+        resources, for example because another job took them over. Preserve the job's status and files. Repeated calls
+        must be safe.
+        """
+        return
 
     def job_progress(self, job_id: str) -> Mapping[str, JsonValue] | None:
         """Where the running job ``job_id`` stands now: a JSON object whose keys the component defines, or None

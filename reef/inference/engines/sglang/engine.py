@@ -11,7 +11,7 @@ from typing import Any
 import requests
 from urllib3.exceptions import NewConnectionError
 
-from reef.inference.contracts import InferenceEngine
+from reef.inference.engine_contracts import InferenceEngine
 from reef.inference.engines.process import (
     check_server_owner,
     local_gpu_id,

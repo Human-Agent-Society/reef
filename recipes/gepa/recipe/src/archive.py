@@ -1,7 +1,6 @@
 """GEPA's candidate pool: the scores and the lineage of each candidate, the Pareto fronts, the draws and the budget.
 
-The rules are those of Reef's built-in method ``gepa`` (``methods/gepa/archive.py``), which reproduces
-``gepa.optimize`` 0.1.2, draw for draw:
+The rules reproduce those of upstream's ``gepa.optimize`` 0.1.2, draw for draw:
 
 - A strictly better score on a validation task takes that task's front, and an equal score joins it.
 - The parent is sampled from the candidates whose fronts no other candidate covers, weighted by the number of their

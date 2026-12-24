@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 from typing import Any
 
 import pytest
@@ -14,12 +13,14 @@ from reef.core.work.data import (
     DATA_IMPORT_KIND,
     DATA_SYNC_CONTRACT,
     DATA_SYNC_KIND,
+    EXPORT_SET_KINDS,
     ITEM_KINDS,
     MAX_QUERY_LIMIT,
     DataExportRequest,
     DataImportRequest,
     DataSyncRequest,
     ExportResult,
+    ExportSet,
     ItemCount,
 )
 from reef.core.work.queue import WorkItem
@@ -28,74 +29,59 @@ from reef.protocol.base import MessageError
 URI = "s3://bucket/prefix"
 
 
-def old_check(kind: str, body: Mapping[str, Any]) -> str | None:
-    """The checks of ``start_transfer`` before the messages, which raised ``ValueError``: its message, or None."""
-    uri = body.get("uri")
-    if not isinstance(uri, str) or "://" not in uri:
-        return "a transfer names a uri such as s3://bucket/prefix or file:///path"
-    if kind == DATA_IMPORT_KIND:
-        if body.keys() != {"uri", "metadata"} or not isinstance(body["metadata"], Mapping):
-            return "an import holds only 'uri' and 'metadata', an object"
-        if body["metadata"].get("kind") not in ("task", "trajectory"):
-            return "an import's metadata.kind is one of task, trajectory"
-        return None
-    if not body.keys() <= {"uri", "ids", "kind", "scenario"}:
-        return "an export holds 'uri', and 'ids' or the query fields 'kind' and 'scenario'"
-    ids = body.get("ids")
-    if ids is not None and (
-        not isinstance(ids, list)
-        or not 1 <= len(ids) <= MAX_QUERY_LIMIT
-        or not all(isinstance(item_id, str) and item_id for item_id in ids)
-        or body.keys() & {"kind", "scenario"}
-    ):
-        return f"an export's ids are 1 to {MAX_QUERY_LIMIT} item IDs, without query fields"
-    if body.get("kind") is not None and body["kind"] not in ITEM_KINDS:
-        return f"an export's kind is one of {', '.join(ITEM_KINDS)}"
-    return None
-
-
-IMPORT_BODIES = [
-    {"uri": URI, "metadata": {"kind": "task"}},
-    {"uri": URI, "metadata": {"kind": "trajectory", "scenarios": {"math": "train"}, "tags": ["a"]}},
-    {"uri": "x", "metadata": {"kind": "task"}},
-    {"metadata": {"kind": "task"}},
-    {"uri": URI},
-    {"uri": URI, "metadata": {"kind": "task"}, "owner": "other"},
-    {"uri": URI, "metadata": ["task"]},
-    {"uri": URI, "metadata": {"kind": "record"}},
-    {"uri": URI, "metadata": {}},
+URI_ERROR = "a transfer names a uri such as s3://bucket/prefix or file:///path"
+IMPORT_ERROR = "an import holds only 'uri' and 'metadata', an object"
+IMPORT_KIND_ERROR = "an import's metadata.kind is one of task, trajectory"
+EXPORT_ERROR = "an export holds 'uri', and 'ids', 'set', or the query fields 'kind' and 'scenario'"
+IDS_ERROR = f"an export's ids are 1 to {MAX_QUERY_LIMIT} item IDs, without query fields or 'set'"
+EXPORT_KIND_ERROR = f"an export's kind is one of {', '.join(ITEM_KINDS)}"
+#: The body of each request, and its error, or None for a valid body.
+IMPORT_BODIES: list[tuple[dict[str, Any], str | None]] = [
+    ({"uri": URI, "metadata": {"kind": "task"}}, None),
+    ({"uri": URI, "metadata": {"kind": "trajectory", "scenarios": {"math": "train"}, "tags": ["a"]}}, None),
+    ({"uri": "x", "metadata": {"kind": "task"}}, URI_ERROR),
+    ({"metadata": {"kind": "task"}}, URI_ERROR),
+    ({"uri": URI}, IMPORT_ERROR),
+    ({"uri": URI, "metadata": {"kind": "task"}, "owner": "other"}, IMPORT_ERROR),
+    ({"uri": URI, "metadata": ["task"]}, IMPORT_ERROR),
+    ({"uri": URI, "metadata": {"kind": "record"}}, IMPORT_KIND_ERROR),
+    ({"uri": URI, "metadata": {}}, IMPORT_KIND_ERROR),
 ]
-EXPORT_BODIES = [
-    {"uri": URI},
-    {"uri": URI, "ids": ["t1", "t2"]},
-    {"uri": URI, "ids": None},
-    {"uri": URI, "ids": None, "kind": "task"},
-    {"uri": URI, "kind": "trajectory", "scenario": "math"},
-    {"uri": URI, "kind": None, "scenario": None},
-    {"uri": URI, "scenario": ""},
-    {"uri": 5},
-    {"uri": URI, "owner": "other"},
-    {"uri": URI, "ids": []},
-    {"uri": URI, "ids": [""]},
-    {"uri": URI, "ids": "t1"},
-    {"uri": URI, "ids": ["t"] * (MAX_QUERY_LIMIT + 1)},
-    {"uri": URI, "ids": ["t1"], "kind": None},
-    {"uri": URI, "ids": ["t1"], "scenario": "math"},
-    {"uri": URI, "kind": "model"},
-    {"uri": URI, "kind": 5},
+EXPORT_BODIES: list[tuple[dict[str, Any], str | None]] = [
+    ({"uri": URI}, None),
+    ({"uri": URI, "ids": ["t1", "t2"]}, None),
+    ({"uri": URI, "ids": None}, None),
+    ({"uri": URI, "ids": None, "kind": "task"}, None),
+    ({"uri": URI, "kind": "trajectory", "scenario": "math"}, None),
+    ({"uri": URI, "kind": None, "scenario": None}, None),
+    ({"uri": URI, "scenario": ""}, None),
+    ({"uri": 5}, URI_ERROR),
+    ({"uri": URI, "owner": "other"}, EXPORT_ERROR),
+    ({"uri": URI, "ids": []}, IDS_ERROR),
+    ({"uri": URI, "ids": [""]}, IDS_ERROR),
+    ({"uri": URI, "ids": "t1"}, IDS_ERROR),
+    ({"uri": URI, "ids": ["t"] * (MAX_QUERY_LIMIT + 1)}, IDS_ERROR),
+    ({"uri": URI, "ids": ["t1"], "kind": None}, IDS_ERROR),
+    ({"uri": URI, "ids": ["t1"], "scenario": "math"}, IDS_ERROR),
+    ({"uri": URI, "kind": "model"}, EXPORT_KIND_ERROR),
+    ({"uri": URI, "kind": 5}, EXPORT_KIND_ERROR),
+    # An unhashable kind is no kind either.
+    ({"uri": URI, "kind": ["task"]}, EXPORT_KIND_ERROR),
 ]
 
 
 @pytest.mark.unit
 @pytest.mark.parametrize(
-    ("kind", "message_type", "body"),
-    [(DATA_IMPORT_KIND, DataImportRequest, body) for body in IMPORT_BODIES]
-    + [(DATA_EXPORT_KIND, DataExportRequest, body) for body in EXPORT_BODIES],
+    ("kind", "message_type", "body", "expected"),
+    [(DATA_IMPORT_KIND, DataImportRequest, *case) for case in IMPORT_BODIES]
+    + [(DATA_EXPORT_KIND, DataExportRequest, *case) for case in EXPORT_BODIES],
 )
-def test_a_transfer_request_checks_the_body_as_the_route_did_and_stores_the_same_payload(
-    kind: str, message_type: type[DataImportRequest] | type[DataExportRequest], body: dict[str, Any]
+def test_a_transfer_request_checks_the_body_and_stores_the_payload_of_earlier_releases(
+    kind: str,
+    message_type: type[DataImportRequest] | type[DataExportRequest],
+    body: dict[str, Any],
+    expected: str | None,
 ) -> None:
-    expected = old_check(kind, body)
     if expected is not None:
         with pytest.raises(MessageError) as raised:
             message_type.of_body("acme", body)
@@ -116,13 +102,6 @@ def test_an_export_refuses_a_scenario_that_is_not_a_string(scenario: object) -> 
     # The route stored such a request; the data store then refused the scenario as an owner name when the export ran.
     with pytest.raises(MessageError, match="an export's scenario is a string or null"):
         DataExportRequest.of_body("acme", {"uri": URI, "scenario": scenario})
-
-
-@pytest.mark.unit
-def test_an_export_refuses_a_kind_that_the_old_check_could_not_compare() -> None:
-    # The old check raised TypeError for an unhashable kind: ``[...] in KINDS``, a dict.
-    with pytest.raises(MessageError, match="an export's kind is one of"):
-        DataExportRequest.of_body("acme", {"uri": URI, "kind": ["task"]})
 
 
 @pytest.mark.unit
@@ -189,3 +168,113 @@ def test_an_export_request_refuses_an_owner_that_is_no_owner_name(owner: object)
     with pytest.raises(MessageError, match="owner") as raised:
         DataExportRequest(owner, URI)  # type: ignore[arg-type]
     assert raised.value.key == "owner"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("kind", "name"), [("benchmark", "bench-a"), ("trajectory_set", "day/1")])
+def test_an_export_set_and_request_round_trip(kind: str, name: str) -> None:
+    export_set = ExportSet.from_json({"kind": kind, "name": name})
+    assert export_set.kind in EXPORT_SET_KINDS
+    assert export_set.to_json() == {"kind": kind, "name": name}
+    body: dict[str, Any] = {"uri": URI, "set": {"kind": kind, "name": name}}
+    request = DataExportRequest.of_body("acme", body)
+    stored = {"owner": "acme", **body}
+    assert request.set == export_set
+    assert request.to_json() == stored and request.body() == body
+    assert DataExportRequest.from_json(stored) == request
+    item = WorkItem("data", f"{DATA_EXPORT_KIND}:1", "acme", DATA_EXPORT_KIND, stored)
+    assert DATA_CONTRACT.work_kind(DATA_EXPORT_KIND).payload_of(item) == request
+
+
+@pytest.mark.unit
+def test_an_export_request_refuses_null_set_and_keeps_backwards_compatibility() -> None:
+    without_set = {"owner": "acme", "uri": URI, "kind": "task", "scenario": "math"}
+    parsed = DataExportRequest.from_json(without_set)
+    assert parsed.set is None and parsed.null_keys == ()
+    assert "set" not in parsed.to_json()
+    assert parsed.to_json() == without_set
+
+    with pytest.raises(MessageError, match="an export's set is an object"):
+        DataExportRequest.of_body("acme", {"uri": URI, "set": None})
+
+    with pytest.raises(MessageError, match="an export's set cannot be combined"):
+        DataExportRequest.of_body("acme", {"uri": URI, "set": None, "kind": "task"})
+
+    with pytest.raises(MessageError, match="null_keys are sorted keys"):
+        DataExportRequest("acme", URI, null_keys=("set",))
+
+    with pytest.raises(MessageError, match="an export's set cannot be combined"):
+        DataExportRequest("acme", URI, set=ExportSet("benchmark", "math"), null_keys=("kind",))
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "raw_set",
+    [
+        "bench-a",
+        ["benchmark", "bench-a"],
+        {},
+        {"kind": "benchmark"},
+        {"name": "bench-a"},
+        {"kind": "benchmark", "name": "bench-a", "extra": 1},
+        {"kind": "collection", "name": "bench-a"},
+        {"kind": ["benchmark"], "name": "bench-a"},
+        {"kind": "benchmark", "name": ""},
+        {"kind": "benchmark", "name": 5},
+    ],
+)
+def test_an_export_refuses_an_invalid_set(raw_set: object) -> None:
+    with pytest.raises(MessageError, match="an export's set is an object"):
+        DataExportRequest.of_body("acme", {"uri": URI, "set": raw_set})
+
+
+@pytest.mark.unit
+def test_direct_export_set_refuses_invalid_values() -> None:
+    with pytest.raises(MessageError, match="an export's set is an object"):
+        ExportSet("collection", "bench-a")  # type: ignore[arg-type]
+    with pytest.raises(MessageError, match="an export's set is an object"):
+        ExportSet(["benchmark"], "bench-a")  # type: ignore[arg-type]
+    with pytest.raises(MessageError, match="an export's set is an object"):
+        ExportSet("benchmark", "")
+    with pytest.raises(MessageError, match="an export's set is an object"):
+        ExportSet("benchmark", 5)  # type: ignore[arg-type]
+    with pytest.raises(MessageError, match="an export's set is an object"):
+        DataExportRequest("acme", URI, set={"kind": "benchmark", "name": "bench-a"})  # type: ignore[arg-type]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("body", "pattern"),
+    [
+        ({"uri": URI, "ids": ["t1"], "set": {"kind": "benchmark", "name": "b"}}, "without query fields or 'set'"),
+        ({"uri": URI, "ids": ["t1"], "set": None}, "without query fields or 'set'"),
+        ({"uri": URI, "set": {"kind": "benchmark", "name": "b"}, "ids": None}, "cannot be combined"),
+        ({"uri": URI, "set": {"kind": "benchmark", "name": "b"}, "kind": "task"}, "cannot be combined"),
+        ({"uri": URI, "set": {"kind": "benchmark", "name": "b"}, "kind": None}, "cannot be combined"),
+        ({"uri": URI, "set": {"kind": "benchmark", "name": "b"}, "scenario": "math"}, "cannot be combined"),
+        ({"uri": URI, "set": {"kind": "benchmark", "name": "b"}, "scenario": None}, "cannot be combined"),
+    ],
+)
+def test_an_export_body_refuses_set_combined_with_other_selectors(body: dict[str, Any], pattern: str) -> None:
+    with pytest.raises(MessageError, match=pattern):
+        DataExportRequest.of_body("acme", body)
+
+
+@pytest.mark.unit
+def test_direct_export_request_refuses_set_combined_with_other_selectors() -> None:
+    export_set = ExportSet("benchmark", "bench-a")
+    with pytest.raises(MessageError, match="without query fields or 'set'"):
+        DataExportRequest("acme", URI, ids=("t1",), set=export_set)
+    with pytest.raises(MessageError, match="null_keys are sorted keys among ids, kind, scenario"):
+        DataExportRequest("acme", URI, ids=("t1",), null_keys=("set",))
+    with pytest.raises(MessageError, match="cannot be combined"):
+        DataExportRequest("acme", URI, kind="task", set=export_set)
+    with pytest.raises(MessageError, match="cannot be combined"):
+        DataExportRequest("acme", URI, scenario="math", set=export_set)
+    for key in ("ids", "kind", "scenario"):
+        with pytest.raises(MessageError, match="cannot be combined"):
+            DataExportRequest("acme", URI, null_keys=(key,), set=export_set)
+    with pytest.raises(MessageError, match="null_keys are sorted keys among ids, kind, scenario"):
+        DataExportRequest("acme", URI, null_keys=("set",), set=export_set)
+    with pytest.raises(MessageError, match="an export's set is an object"):
+        DataExportRequest("acme", URI, set={"kind": "benchmark", "name": "b"}, null_keys=("scenario",))  # type: ignore[arg-type]

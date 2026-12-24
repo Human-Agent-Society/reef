@@ -14,6 +14,7 @@ from typing import cast
 from unittest.mock import Mock
 
 import pytest
+from tests.support.coordination import memory_coordination
 from tests.support.polling import wait_until
 from tests.support.rollout_worker import (
     PREPARED_ENTRY,
@@ -68,6 +69,7 @@ from reef.core.work.evaluation import (
     rollout_of,
     template_item_id,
 )
+from reef.core.work.images import PreparedImage
 from reef.core.work.queue import NewWork
 from reef.evaluation.service.calls import PendingCalls, RolloutCalls
 from reef.evaluation.service.harnesses import TREE_AGENT_TIMEOUT_S, TreeHarness
@@ -85,7 +87,6 @@ from reef.protocol.base import JsonValue, MessageError, ReefError
 from reef.protocol.evaluation.scores import FAILED, RolloutScore
 from reef.storage.coordination.work_queue import WorkLeaseLostError
 from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
-from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 
 
@@ -133,7 +134,9 @@ def test_a_trial_starts_the_prepared_images_that_its_template_item_made_for_its_
     item_id = template_item_id(value.evaluation_id, value.task_index)
     queue.append(NewWork(EVALUATIONS_QUEUE, item_id, "s", TASK_TEMPLATE_KIND, value.to_json()))
     endpoints = DigestEndpoints(tmp_path / "tasks", TASK_DIGEST)
-    assert TaskTemplateWorker(queue, endpoints, ImageBuilder([PREPARED_ENTRY]), worker_id="t").run_once()
+    assert TaskTemplateWorker(
+        queue, endpoints, ImageBuilder((PreparedImage.from_json(PREPARED_ENTRY),)), worker_id="t"
+    ).run_once()
     template = queue.read(EVALUATIONS_QUEUE, item_id)
     # The item keeps the images with the task files that they were verified for.
     assert template.state == "finished"
@@ -174,16 +177,27 @@ def test_a_trial_starts_no_prepared_image_of_other_or_unknown_task_files(tmp_pat
 
 
 @pytest.mark.unit
-def test_a_template_item_whose_builder_gives_forged_images_fails_as_retryable(tmp_path):
+@pytest.mark.parametrize(
+    ("images", "error"),
+    [
+        # A builder written for the JSON objects that an older Reef took.
+        ([PREPARED_ENTRY], "a tuple of PreparedImage values"),
+        (
+            (PreparedImage.from_json(PREPARED_ENTRY), PreparedImage.from_json(PREPARED_ENTRY)),
+            "same directory and source image",
+        ),
+    ],
+    ids=["json-objects", "same-environment"],
+)
+def test_a_template_item_whose_builder_gives_invalid_images_fails_as_retryable(tmp_path, images, error):
     queue = memory_coordination().work_queue
     value = e2b_rollout()
     item_id = template_item_id(value.evaluation_id, value.task_index)
     queue.append(NewWork(EVALUATIONS_QUEUE, item_id, "s", TASK_TEMPLATE_KIND, value.to_json()))
-    forged = [{**PREPARED_ENTRY, "image": "registry.example/tasks/add:latest"}]
     endpoints = DigestEndpoints(tmp_path / "tasks", TASK_DIGEST)
-    assert TaskTemplateWorker(queue, endpoints, ImageBuilder(forged), worker_id="t").run_once()
+    assert TaskTemplateWorker(queue, endpoints, ImageBuilder(images), worker_id="t").run_once()
     item = queue.read(EVALUATIONS_QUEUE, item_id)
-    assert item.state == "queued" and "host/repository@sha256" in str(item.error)
+    assert item.state == "queued" and error in str(item.error)
 
 
 @pytest.mark.unit
@@ -542,10 +556,6 @@ def test_a_worker_refuses_an_unknown_stop_and_a_timeout_that_it_cannot_keep(on_s
 
 @pytest.mark.unit
 def test_the_longest_finish_timeout_is_a_wait_that_the_timer_can_keep():
-    # ``threading.Timer`` waits on a timed lock, which takes ``TIMEOUT_MAX`` and refuses a much longer timeout.
-    assert threading.Lock().acquire(timeout=threading.TIMEOUT_MAX)
-    with pytest.raises(OverflowError):
-        threading.Lock().acquire(timeout=2 * threading.TIMEOUT_MAX)
     check_finish_timeout("finish", threading.TIMEOUT_MAX)
 
 
@@ -631,7 +641,8 @@ def test_tree_harness_agent_timeout_multiplier_scales_task_timeout(tmp_path: Pat
     assert scaled["override_timeout_sec"] == 3000.0
     assert cast(Mapping[str, object], scaled["kwargs"])["timeout_s"] == 3000.0
     scaled_lifetime = environment_config("e2b", task, scaled)["kwargs"]["sandbox_timeout_secs"]
-    task_lifetime = environment_config("e2b", task, {})["kwargs"]["sandbox_timeout_secs"]
+    unscaled = {"override_setup_timeout_sec": scaled["override_setup_timeout_sec"]}
+    task_lifetime = environment_config("e2b", task, unscaled)["kwargs"]["sandbox_timeout_secs"]
     assert isinstance(scaled_lifetime, int) and isinstance(task_lifetime, int)
     assert scaled_lifetime == task_lifetime + 1800
 
@@ -688,8 +699,9 @@ def test_rollout_worker_applies_agent_timeout_cap_with_task_directory(tmp_path: 
     env_override = cast(Mapping[str, object], recorded_overrides["environment"])
     env_kwargs = cast(Mapping[str, object], env_override["kwargs"])
     task_dir = tmp_path / "tasks" / capped_rollout.task_name
-    uncapped_timeout = environment_config("e2b", task_dir, {})["kwargs"]["sandbox_timeout_secs"]
-    expected_timeout = environment_config("e2b", task_dir, {"override_timeout_sec": 1200.0})["kwargs"][
+    setup_limit = {"override_setup_timeout_sec": recorded_agent["override_setup_timeout_sec"]}
+    uncapped_timeout = environment_config("e2b", task_dir, setup_limit)["kwargs"]["sandbox_timeout_secs"]
+    expected_timeout = environment_config("e2b", task_dir, {**setup_limit, "override_timeout_sec": 1200.0})["kwargs"][
         "sandbox_timeout_secs"
     ]
     assert env_kwargs["sandbox_timeout_secs"] == expected_timeout

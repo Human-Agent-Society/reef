@@ -7,26 +7,25 @@ import asyncio
 import io
 import json
 import tarfile
-import time
 from pathlib import Path
 
 import pytest
-from aiohttp.test_utils import TestClient, TestServer
+from aiohttp.test_utils import TestClient
+from tests.support.round_scripts import TOKEN, bearer
 from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent, live_objects
 from tests.support.task_service_stubs import task_for
-from tests.support.trajectory_uploads import dispatcher_for
+from tests.support.trajectory_uploads import dispatcher_for, served
 
-from reef.control.api.app import create_app
+from reef.control.operations.recipe_rounds import ANSWERED_ROUNDS
 from reef.control.recipe.base import Recipe
-from reef.control.recipe.round_store import scenario_recipe_rounds, scenario_recipe_runs
-from reef.control.recipe.round_training import TrainingProgress
-from reef.core.http.auth import RoundCredential, round_token_for
+from reef.control.recipe.rounds.store import scenario_recipe_rounds, scenario_recipe_runs
+from reef.control.recipe.rounds.training import TrainingProgress
+from reef.core.recipe_rounds.round_values import RoundSummary
 from reef.core.tasks.harbor import write_harbor_task
 from reef.core.training_jobs import JobStatus
 from reef.protocol.samples import TaskSample
 from reef.storage.data.training_job import TrainingJob
 
-TOKEN = "service-token"
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
 DATA = "/reef/namespaces/s/data"
 HOLDS = "/reef/namespaces/s/scenarios/s/benchmarks"
@@ -50,11 +49,6 @@ class HeldComponent(StubTrainingComponent):
         assert all(isinstance(sample, TaskSample) for sample in samples)
         self.tasks.append([sample.metadata["task"]["name"] for sample in samples])
         self.statuses[job.job_id] = JobStatus(job.job_id, "running")
-
-
-def bearer(run_id: str, phase: str) -> dict[str, str]:
-    credential = RoundCredential("s", run_id, 0, 1, phase, int(time.time()) + 600)  # type: ignore[arg-type]
-    return {"Authorization": f"Bearer {round_token_for(TOKEN, credential)}"}
 
 
 async def upload_tasks(client: TestClient, root: Path, benchmarks: list[str], *names: str) -> None:
@@ -101,63 +95,81 @@ def test_a_round_trains_the_train_tasks_of_a_benchmark_and_reads_their_rewards(t
     dispatcher = dispatcher_for(tmp_path, Recipe(), live=live_objects(component, runtime))
     dispatcher.lifecycle.round_loop.stop()
 
-    async def run() -> None:
-        async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
-            assert (await client.post("/reef/scenarios", headers=AUTH, json={"name": "s"})).status in (200, 201)
-            await upload_tasks(client, tmp_path / "tasks", ["coding"], "task-a", "task-b")
-            await upload_tasks(client, tmp_path / "tasks", ["other"], "task-c")
-            await upload_tasks(client, tmp_path / "tasks", ["held-out"], "task-d")
-            for benchmark, split in (("coding", "train"), ("other", "train"), ("held-out", "eval")):
-                held = await client.put(f"{HOLDS}/{benchmark}", headers=AUTH, json={"split": split})
-                assert held.status == 200, await held.text()
-            artifacts = await (await client.get("/reef/scenarios/s/artifacts", headers=AUTH)).json()
-            target = next(row["component"] for row in artifacts["artifacts"] if row["active"])
-            with dispatcher.lifecycle.access.locked("s") as scenario:
-                started = scenario_recipe_runs(scenario).start("0" * 64, target, {}, actions=("train",))
-                scenario_recipe_rounds(scenario, started.run_id).open(0, 1, None, None)
-            src, tests = bearer(started.run_id, "src"), bearer(started.run_id, "tests")
+    async def check(client: TestClient) -> None:
+        assert (await client.post("/reef/scenarios", headers=AUTH, json={"name": "s"})).status in (200, 201)
+        await upload_tasks(client, tmp_path / "tasks", ["coding"], "task-a", "task-b")
+        await upload_tasks(client, tmp_path / "tasks", ["other"], "task-c")
+        await upload_tasks(client, tmp_path / "tasks", ["held-out"], "task-d")
+        for benchmark, split in (("coding", "train"), ("other", "train"), ("held-out", "eval")):
+            held = await client.put(f"{HOLDS}/{benchmark}", headers=AUTH, json={"split": split})
+            assert held.status == 200, await held.text()
+        artifacts = await (await client.get("/reef/scenarios/s/artifacts", headers=AUTH)).json()
+        target = next(row["component"] for row in artifacts["artifacts"] if row["active"])
+        with dispatcher.lifecycle.access.locked("s") as scenario:
+            started = scenario_recipe_runs(scenario).start("0" * 64, target, {}, actions=("train",))
+            scenario_recipe_rounds(scenario, started.run_id).open(0, 1, None, None)
+        src, tests = bearer(started.run_id, "src"), bearer(started.run_id, "tests")
 
-            train = {"key": "tasks-0", "sets": [{"benchmark": "coding"}], "parameters": {"rollout": ROLLOUT}}
-            for key, benchmark in (("eval-0", "held-out"), ("none-0", "unknown")):
-                refused = await client.post(
-                    f"{ROUND}/train", headers=src, json={**train, "key": key, "sets": [{"benchmark": benchmark}]}
-                )
-                assert refused.status == 400 and "no training samples" in await refused.text()
-            filed = await client.post(f"{ROUND}/train", headers=src, json=train)
-            assert filed.status == 200, await filed.text()
-            job_id = await running_job(client, component, src, "tasks-0")
-            assert (await training_in_state(client, src, "tasks-0", "running"))["metrics"] is None
-            assert component.tasks == [["task-a", "task-b"]]
-            assert component.submitted[0].parameters["rollout"] == ROLLOUT
+        train = {"key": "tasks-0", "sets": [{"benchmark": "coding"}], "parameters": {"rollout": ROLLOUT}}
+        for key, benchmark in (("eval-0", "held-out"), ("none-0", "unknown")):
+            refused = await client.post(
+                f"{ROUND}/train", headers=src, json={**train, "key": key, "sets": [{"benchmark": benchmark}]}
+            )
+            assert refused.status == 400 and "no training samples" in await refused.text()
+        filed = await client.post(f"{ROUND}/train", headers=src, json=train)
+        assert filed.status == 200, await filed.text()
+        job_id = await running_job(client, component, src, "tasks-0")
+        assert (await training_in_state(client, src, "tasks-0", "running"))["metrics"] is None
+        assert component.tasks == [["task-a", "task-b"]]
+        assert component.submitted[0].parameters["rollout"] == ROLLOUT
 
-            # The scripts read the numbers, the texts and the rewards of the job, and not its other lists and objects.
-            reported = {
-                "rollout_rewards": {"task-a": [1.0, 0.0], "task-b": []},
-                "scored_share": 0.5,
-                "skipped": "every group is constant",
-                "rollout_tokens": {"task-a": [{"response_tokens": 3, "trained_tokens": 3}] * 2},
-                "advantages": [0.5, -0.5],
-            }
-            read = {name: reported[name] for name in ("rollout_rewards", "scored_share", "skipped")}
-            component.statuses[job_id] = JobStatus(job_id, "finished", metrics=reported)
-            finished = await training_in_state(client, src, "tasks-0", "finished")
-            assert (finished["metrics"], finished["error"]) == (read, None)
+        # The scripts read the numbers, the texts and the rewards of the job, and not its other lists and objects.
+        reported = {
+            "rollout_rewards": {"task-a": [1.0, 0.0], "task-b": []},
+            "scored_share": 0.5,
+            "skipped": "every group is constant",
+            "rollout_tokens": {"task-a": [{"response_tokens": 3, "trained_tokens": 3}] * 2},
+            "advantages": [0.5, -0.5],
+        }
+        read = {name: reported[name] for name in ("rollout_rewards", "scored_share", "skipped")}
+        component.statuses[job_id] = JobStatus(job_id, "finished", metrics=reported)
+        finished = await training_in_state(client, src, "tasks-0", "finished")
+        assert (finished["metrics"], finished["error"]) == (read, None)
 
-            # A failed job has the metrics that it reported, and a later job leaves those of the first one.
-            assert (await client.post(f"{ROUND}/train", headers=src, json={**train, "key": "tasks-1"})).status == 200
-            job_id = await running_job(client, component, src, "tasks-1")
-            rewards = {"rollout_rewards": {"task-a": [1.0], "task-b": []}}
-            component.statuses[job_id] = JobStatus(job_id, "failed", metrics=rewards, error="too many rollouts failed")
-            failed = await training_in_state(client, src, "tasks-1", "failed")
-            assert (failed["metrics"], failed["error"]) == (rewards, "too many rollouts failed")
-            # The tests script reads the same answers.
-            assert await training_in_state(client, tests, "tasks-0", "finished") == finished
-            assert await training_in_state(client, tests, "tasks-1", "failed") == failed
+        # A failed job has the metrics that it reported, and a later job leaves those of the first one.
+        assert (await client.post(f"{ROUND}/train", headers=src, json={**train, "key": "tasks-1"})).status == 200
+        job_id = await running_job(client, component, src, "tasks-1")
+        rewards = {"rollout_rewards": {"task-a": [1.0], "task-b": []}}
+        component.statuses[job_id] = JobStatus(job_id, "failed", metrics=rewards, error="too many rollouts failed")
+        failed = await training_in_state(client, src, "tasks-1", "failed")
+        assert (failed["metrics"], failed["error"]) == (rewards, "too many rollouts failed")
+        # The tests script reads the same answers.
+        assert await training_in_state(client, tests, "tasks-0", "finished") == finished
+        assert await training_in_state(client, tests, "tasks-1", "failed") == failed
 
-    try:
-        asyncio.run(run())
-    finally:
-        dispatcher.close()
+        # A person reads in the run why the training failed for which the next round waits.
+        assert (await client.post(f"{ROUND}/resume", headers=tests, json={"done": "tasks-1"})).status == 200
+        run_path = f"/reef/scenarios/s/recipe-runs/{started.run_id}"
+        (waiting,) = (await (await client.get(run_path, headers=AUTH)).json())["rounds"]
+        assert (waiting["round"], waiting["stage"], waiting["decision"]) == (0, "tests", None)
+        assert waiting["training"] == failed
+        # The answer holds the newest rounds alone, each with its own decision.
+        with dispatcher.lifecycle.access.locked("s") as scenario:
+            rounds = scenario_recipe_rounds(scenario, started.run_id)
+            for number in range(ANSWERED_ROUNDS + 1):
+                if number:
+                    rounds.open(number, 1, None, None)
+                rounds.write_summary(RoundSummary(number, "kept", reason=f"round {number}"))
+                if number < ANSWERED_ROUNDS:
+                    rounds.advance(rounds.current(), "decided")
+        answered = (await (await client.get(run_path, headers=AUTH)).json())["rounds"]
+        assert [item["round"] for item in answered] == list(range(1, ANSWERED_ROUNDS + 1))
+        assert answered[-2]["decision"]["reason"] == "round 19"
+        # Control stored the summary of the newest round, and did not mark the round decided yet.
+        assert (answered[-1]["stage"], answered[-1]["decision"]) == ("src", None)
+        assert all(item["training"] is None for item in answered)
+
+    served(dispatcher, check, token=TOKEN)
 
 
 @pytest.mark.unit

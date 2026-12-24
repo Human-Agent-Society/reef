@@ -9,8 +9,8 @@ from threading import Event, Lock
 from typing import Any
 
 from reef.control.candidates import ScenarioCandidates
-from reef.control.recipe.round_loop import RoundLoop
-from reef.control.recipe.round_store import scenario_recipe_runs
+from reef.control.recipe.rounds.loop import RoundLoop
+from reef.control.recipe.rounds.store import scenario_recipe_runs
 from reef.control.scenario.access import ScenarioAccess
 from reef.control.scenario.admission import ScenarioAdmission
 from reef.control.scenario.factory import ScenarioFactory
@@ -101,6 +101,7 @@ class DispatcherLifecycle(ScenarioLifecycle, ControlInstance):
         *,
         serves: bool = True,
         recipe: Mapping[str, Any] | None = None,
+        owner: str | None = None,
     ) -> tuple[Scenario, bool]:
         """The scenario ``scenario``, and True exactly when this call created it.
 
@@ -109,7 +110,8 @@ class DispatcherLifecycle(ScenarioLifecycle, ControlInstance):
         ignores ``start``. A new
         scenario serves its start when ``serves`` is true, and nothing when it is false, until ``ScenarioServing.set_served``
         changes that; an existing scenario ignores ``serves``. A new scenario mounts ``recipe`` before its root is
-        written (``ScenarioRegistry.get_or_create``), which the caller checks first (``DispatcherSettings.check_recipe``). The check
+        written (``ScenarioRegistry.get_or_create``), which the caller checks first (``DispatcherSettings.check_recipe``), and
+        has the owner ``owner``, checked under the lock (``ScenarioRegistry.check_owner_change``). The check
         and the creation hold the scenario's lock, so of several calls for one new name only one gets True. Raise as
         ``ScenarioRegistry.get_or_create`` does when the creation is refused, and ``ValueError`` when the item's layout or
         admission check refuses it; no scenario is registered then.
@@ -117,7 +119,7 @@ class DispatcherLifecycle(ScenarioLifecycle, ControlInstance):
         with self.registry.lock_for(scenario):
             created = not self.registry.directory.has(scenario)
             current = self.registry.get_or_create(
-                scenario, start, allow_implicit_creation=True, serves=serves, recipe=recipe
+                scenario, start, allow_implicit_creation=True, serves=serves, recipe=recipe, owner=owner
             )
         if current is None:
             raise RuntimeError("scenario creation returned no scenario")
@@ -188,30 +190,33 @@ class DispatcherLifecycle(ScenarioLifecycle, ControlInstance):
         self.work.copy_for_owner(instance.name, just_loaded=True)
         self.local_workers.wake(instance)
 
-    def scenario_committed(self, instance: Scenario) -> None:
-        """Write what ``instance`` serves now to ``served_models``, in the step of the commit that changed it, ask
-        the data service to copy the scenario's artifacts to artifact items, queue a record selection that reads the
-        commit, and finish the items of the requests that the commit consumed.
+    def scenario_committed(self, instance: Scenario, *, publish_served: bool = True) -> None:
+        """Write what ``instance`` serves now to ``served_models`` when ``publish_served`` is true, ask the data
+        service to copy the scenario's artifacts to artifact items, queue a record selection that reads the commit,
+        and finish the items of the requests that the commit consumed.
 
+        Pass ``publish_served=False`` when the caller already published the serving request under the same scenario lock.
         The commit is durable already, so a failed write does not undo it: the publisher's next round writes the rows
         again, and the next commit asks again. The record selection reads job ends and train counts from the commits,
         and a stage can act on them without a new record, such as the next round of generated tasks.
         """
-        self.publish_and_select(instance)
+        self.publish_and_select(instance, publish_served=publish_served)
         try:
             self.work.request_artifact_copy(instance.name)
         except Exception:
             logger.exception("scenario %r: could not request the committed artifacts", instance.name)
 
-    def publish_and_select(self, instance: Scenario) -> None:
-        """Publish routes and resume selection independently of the data service's artifact copy."""
-        try:
-            if self.publisher is not None:
-                self.publisher.publish(instance)
-        except Exception:
-            logger.exception(
-                "scenario %r: the commit is durable, but its served models were not written", instance.name
-            )
+    def publish_and_select(self, instance: Scenario, *, publish_served: bool = True) -> None:
+        """Publish routes when ``publish_served`` is true, and resume selection independently of the data service's
+        artifact copy."""
+        if publish_served:
+            try:
+                if self.publisher is not None:
+                    self.publisher.publish(instance)
+            except Exception:
+                logger.exception(
+                    "scenario %r: the commit is durable, but its served models were not written", instance.name
+                )
         try:
             self.work.request_samples(instance, "commit")
             instance.refresh_requests()

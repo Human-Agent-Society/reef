@@ -3,7 +3,8 @@ trainer, without Harbor or Docker.
 
 ``ServedReef`` serves the app on a port of this host. ``run_round`` starts a run of a recipe directory on the
 scenario ``s`` and runs ``src/run.py`` of its round 0 as a process, with the round's environment variables and
-``round.json``. ``registered_trajectories`` reads the set that a round registered.
+``round.json``. ``registered_trajectories`` reads the set that a round registered. ``bearer`` is the header of a
+round token that the app accepts.
 """
 
 from __future__ import annotations
@@ -12,6 +13,8 @@ import json
 import os
 import shutil
 import time
+from collections.abc import Sequence
+from dataclasses import replace
 from pathlib import Path
 
 from tests.support.records import inference, report
@@ -22,18 +25,27 @@ from tests.support.trajectory_uploads import UploadComponent, dispatcher_for
 
 from reef.artifact.backend import DefaultStart
 from reef.control.api.app import create_app
-from reef.control.operations.recipe_actions import MAX_SET_RECORDS
+from reef.control.operations.recipe_sets import MAX_SET_RECORDS
 from reef.control.recipe.base import Recipe
-from reef.control.recipe.round_store import scenario_recipe_rounds, scenario_recipe_runs
-from reef.control.recipe.round_worker import RoundTrialWorker, round_routes_url, served_model_url
+from reef.control.recipe.rounds.store import scenario_recipe_rounds, scenario_recipe_runs
+from reef.control.recipe.rounds.worker import RoundTrialWorker, named_models_url, round_routes_url, served_model_url
 from reef.core.http.auth import RoundCredential, round_token_for
 from reef.core.recipe_rounds.manifest import read_recipe_manifest
+from reef.core.recipe_rounds.report_schema import read_report_schema
 from reef.core.work.recipe_rounds import RoundWork
+from reef.inference.named_models import NamedModels
+from reef.storage.data.queries import ItemFilter
 from reef.storage.data.training_job import TrainingJob
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 TOKEN = "service-token"
 REPLY = {"choices": [{"message": {"role": "assistant", "content": "It is 4."}, "finish_reason": "stop"}]}
+
+
+def bearer(run_id: str, phase: str, *, round: int = 0, attempt: int = 1) -> dict[str, str]:
+    """The header of the round token of ``phase`` for ``attempt`` of ``round`` of the run ``run_id`` of ``s``."""
+    credential = RoundCredential("s", run_id, round, attempt, phase, int(time.time()) + 600)  # type: ignore[arg-type]
+    return {"Authorization": f"Bearer {round_token_for(TOKEN, credential)}"}
 
 
 class SavingComponent(UploadComponent):
@@ -47,16 +59,18 @@ class SavingComponent(UploadComponent):
 class ServedReef:
     """A Reef app with a stub trainer, served on a port of this host: its ``dispatcher``, and the jobs that its
     trainer ran, in ``batches``. The engine at ``model_url`` answers the calls to the served model; the default is an
-    address that no engine answers at."""
+    address that no engine answers at. ``named_models`` are the models of ``inference.models``."""
 
-    def __init__(self, tmp_path: Path, *, model_url: str = "http://inference-runtime") -> None:
+    def __init__(
+        self, tmp_path: Path, *, model_url: str = "http://inference-runtime", named_models: NamedModels | None = None
+    ) -> None:
         self.batches: list[RecordedJob] = []
         component = SavingComponent(self.batches, DefaultStart())
         component.checkpoint_root = tmp_path / "checkpoints"
         runtime = StubInferenceRuntime(model_url, shared_by_training_scenarios=True)
         self.dispatcher = dispatcher_for(tmp_path, Recipe(), live=live_objects(component, runtime))
         self.dispatcher.lifecycle.round_loop.stop()
-        self.served = Served(create_app(self.dispatcher, tokens=TOKEN))
+        self.served = Served(create_app(self.dispatcher, tokens=TOKEN, named_models=named_models))
 
     def close(self) -> None:
         self.served.close()
@@ -79,12 +93,13 @@ def run_round(
     config: dict,
     *,
     serving_artifact: str | None = None,
+    served_before: Sequence[str] = (),
     run_id: str | None = None,
 ) -> str:
     """Start a run of ``recipe`` with ``config`` on the scenario ``s``, and run its round 0 as Reef runs it, with
-    ``serving_artifact`` as the artifact that serves when the round starts; return the run's ID. ``recipe`` is the
-    name of a recipe of ``recipes/``, or a recipe directory. With ``run_id``, run the script of round 0 of that run
-    again."""
+    ``serving_artifact`` as the artifact that serves when the round starts; return the run's ID. ``served_before``
+    are the versions that the rounds before kept in the script's state, oldest first. ``recipe`` is the name of a
+    recipe of ``recipes/``, or a recipe directory. With ``run_id``, run the script of round 0 of that run again."""
     dispatcher, served = reef.dispatcher, reef.served
     directory = recipe if isinstance(recipe, Path) else REPO_ROOT / "recipes" / recipe / "recipe"
     manifest = read_recipe_manifest(directory)
@@ -98,9 +113,13 @@ def run_round(
                 {**manifest.config, **config},
                 actions=manifest.permissions.actions,
                 objectives=manifest.permissions.objectives,
+                report_schema=read_report_schema(directory, manifest),
             )
             run_id = run.run_id
-            scenario_recipe_rounds(current, run_id).open(0, 1, None, None)
+            rounds = scenario_recipe_rounds(current, run_id)
+            rounds.open(0, 1, None, None)
+            if served_before:
+                rounds.write_state("state", "versions", list(served_before))
     work = RoundWork(
         run_id=run_id,
         round=0,
@@ -119,6 +138,7 @@ def run_round(
     environ = {
         **os.environ,
         "REEF_RECIPE_API_URL": round_routes_url(f"http://127.0.0.1:{served.port}", "s"),
+        "REEF_MODELS_URL": named_models_url(f"http://127.0.0.1:{served.port}", "s"),
         "REEF_MODEL_GATEWAY_URL": served_model_url(f"http://127.0.0.1:{served.port}", "s"),
         "REEF_RECIPE_TOKEN": round_token_for(TOKEN, credential),
         "REEF_ROUND_FILE": str(round_file),
@@ -143,11 +163,13 @@ def recipe_with_small_sets(tmp_path: Path, recipe: str, set_records: int) -> Pat
     return directory
 
 
-def accept_reports(dispatcher, count: int, **payload: object) -> None:
-    """``count`` calls of the served model, each with a report of ``payload``, such as its ``metadata``."""
+def accept_reports(dispatcher, count: int, *, artifact_id: str | None = None, **payload: object) -> None:
+    """``count`` calls that the version ``artifact_id`` of the served model answered, each with a report of
+    ``payload``, such as its ``metadata``."""
     for number in range(count):
         messages = [{"role": "user", "content": f"What is {number} + 4?"}]
-        dispatcher.records.accept_record(inference(f"i{number}", scenario="s", messages=messages, response=REPLY))
+        called = inference(f"i{number}", scenario="s", messages=messages, response=REPLY)
+        dispatcher.records.accept_record(replace(called, artifact_id=artifact_id))
         dispatcher.records.accept_record(report(f"r{number}", f"i{number}", scenario="s", **payload))
 
 
@@ -166,8 +188,14 @@ def registered_trajectories(reef: ServedReef, run_id: str, key: str) -> list[dic
         plan = scenario_recipe_rounds(current, run_id).set_plan(key)
     if plan is None:
         raise LookupError(f"the run registered no set {key!r}")
-    items = reef.dispatcher.data.store.query("s", kind="trajectory", trajectory_set=plan.set_name)
+    items = reef.dispatcher.data.store.query("s", ItemFilter(kind="trajectory", trajectory_set=plan.set_name))
     return [dict(item.content) for item in items]
+
+
+def finish_reason(reef: ServedReef, run_id: str) -> str | None:
+    """The reason with which the round of the run ``run_id`` that is open now finished the run, or None."""
+    with reef.dispatcher.lifecycle.access.locked("s") as current:
+        return scenario_recipe_rounds(current, run_id).current().finish_reason
 
 
 def current_resume(reef: ServedReef, run_id: str):

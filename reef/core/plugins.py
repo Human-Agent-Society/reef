@@ -18,8 +18,10 @@ the reference. ``import_plugin_class`` reads the reference.
 
 from __future__ import annotations
 
+import functools
 import importlib
 import inspect
+import logging
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from importlib.metadata import entry_points
@@ -43,15 +45,27 @@ OLDER_PLUGIN_CLASSES = {
     "reef.samples:NoSamples": "reef.samples.base:NoSamples",
     "reef.samples:ReportSamples": "reef.samples.reports:ReportSamples",
     "reef.samples:TrajectorySamples": "reef.samples.trajectories:TrajectorySamples",
-    "reef.train.harness_backend.methods.ace:ACE": "reef.train.harness_backend.methods.ace.algorithm:ACE",
-    "reef.train.harness_backend.methods.gepa:GEPA": "reef.train.harness_backend.methods.gepa.algorithm:GEPA",
-    "reef.train.harness_backend.methods.gepa:ScoreFeedback": "reef.train.harness_backend.methods.gepa.feedback:ScoreFeedback",
-    "reef.train.harness_backend.methods.reasoning_bank:ReasoningBank": "reef.train.harness_backend.methods.reasoning_bank.algorithm:ReasoningBank",
     "reef.train.harness_backend.methods.reefine:ReefineMethod": "reef.train.harness_backend.methods.reefine.algorithm:ReefineMethod",
     "reef.train.harness_backend:AgentMethod": "reef.train.harness_backend.agent.method:AgentMethod",
     "reef.train.jobs:DistillJobData": "reef.train.jobs.distill:DistillJobData",
     "reef.train.jobs:NoJobData": "reef.train.jobs.base:NoJobData",
 }
+
+
+@functools.cache
+def warn_older_plugin_class(reference: str) -> None:
+    """Log once per process that configuration names an older plugin class reference.
+
+    ``reference`` must be a key of ``OLDER_PLUGIN_CLASSES``. The first call for a given
+    ``reference`` emits a ``WARNING`` that names both ``reference`` and its replacement.
+    """
+    replacement = OLDER_PLUGIN_CLASSES[reference]
+    logging.getLogger(__name__).warning(
+        "plugin reference %s moved to %s; update configuration to use %s",
+        reference,
+        replacement,
+        replacement,
+    )
 
 
 BaseT = TypeVar("BaseT")
@@ -118,7 +132,13 @@ def import_plugin_class(reference: str, base: type[BaseT] | tuple[type[BaseT], .
     Raise ``PluginConfigError``, which names ``setting``, for another syntax, a failed import, and a value that is
     not such a class.
     """
-    module_name, separator, attribute = OLDER_PLUGIN_CLASSES.get(reference, reference).partition(":")
+    replacement = OLDER_PLUGIN_CLASSES.get(reference)
+    if replacement is not None:
+        warn_older_plugin_class(reference)
+        resolved_reference = replacement
+    else:
+        resolved_reference = reference
+    module_name, separator, attribute = resolved_reference.partition(":")
     if not separator or not module_name or not attribute:
         raise PluginConfigError(f"{setting} {reference!r} must be 'package.module:ClassName'")
     try:

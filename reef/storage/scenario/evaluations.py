@@ -39,11 +39,21 @@ ROUND_TRAINER_PREFIX = "round/"
 
 
 class EvaluationStateConflictError(ResourceConflictError):
-    """An evaluation is not in the state that a change of state needs, or does not exist."""
+    """An evaluation is not in the state that a change of state needs, or does not exist.
+
+    Its code is ``evaluation_state_conflict``.
+    """
+
+    code = "evaluation_state_conflict"
 
 
 class EvaluationStartConflictError(ResourceConflictError):
-    """A start ID is already in use, or its evaluation has a different request."""
+    """A start ID is already in use, or its evaluation has a different request.
+
+    Its code is ``evaluation_start_conflict``.
+    """
+
+    code = "evaluation_start_conflict"
 
 
 @dataclass(frozen=True)

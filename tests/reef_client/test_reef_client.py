@@ -82,7 +82,12 @@ def test_post_sends_protocol_headers_and_returns_receipt() -> None:
         "scen",
         {"model": "m", "messages": []},
         recipe="recipe",
-        extra_headers={"x-example-extra": "1"},
+        extra_headers={
+            "x-example-extra": "1",
+            "X-Reef-Scenario": "scen-extra",
+            "x-reef-recipe": "recipe-extra",
+            "content-type": "text/plain",
+        },
     )
     stub.close()
 
@@ -94,30 +99,8 @@ def test_post_sends_protocol_headers_and_returns_receipt() -> None:
     assert sent["headers"]["x-reef-recipe"] == "recipe"
     assert sent["headers"]["authorization"] == "Bearer tok"
     assert sent["headers"]["x-example-extra"] == "1"
+    assert sent["headers"]["content-type"] == "application/json"
     assert sent["body"]["model"] == "m"
-
-
-@pytest.mark.unit
-def test_explicit_arguments_win_over_extra_headers() -> None:
-    stub = _Stub()
-    client = ReefClient(stub.url(), timeout_s=5)
-    client.post(
-        "/reef/report",
-        "scen-arg",
-        {"score": 1.0},
-        recipe="recipe-arg",
-        extra_headers={
-            "X-Reef-Scenario": "scen-extra",
-            "x-reef-recipe": "recipe-extra",
-            "content-type": "text/plain",
-        },
-    )
-    stub.close()
-
-    sent = stub.requests[0]["headers"]
-    assert sent["x-reef-scenario"] == "scen-arg"
-    assert sent["x-reef-recipe"] == "recipe-arg"
-    assert sent["content-type"] == "application/json"  # not duplicated or replaced
 
 
 @pytest.mark.unit
@@ -131,16 +114,6 @@ def test_http_error_carries_status_body_and_content_type() -> None:
     assert caught.value.status == 409
     assert "scenario bound" in caught.value.body
     assert caught.value.content_type == "application/json"
-
-
-@pytest.mark.unit
-def test_report_hits_its_path() -> None:
-    stub = _Stub()
-    client = ReefClient(stub.url(), timeout_s=5)
-    client.report("scen", {"score": 0.5})
-    stub.close()
-
-    assert [request["path"] for request in stub.requests] == ["/reef/report"]
 
 
 @pytest.mark.unit
@@ -167,19 +140,24 @@ def test_report_merges_references_into_plain_dict_payloads() -> None:
     client.report("scen", {"score": 0.5}, references=["receipt-1"])
     stub.close()
 
-    assert stub.requests[0]["body"] == {"references": ["receipt-1"], "score": 0.5}
+    (sent,) = stub.requests
+    assert sent["path"] == "/reef/report"
+    assert sent["body"] == {"references": ["receipt-1"], "score": 0.5}
 
 
 @pytest.mark.unit
-def test_inference_with_record_requires_receipt() -> None:
+def test_inference_leaves_the_recipe_out_and_only_the_record_call_requires_a_receipt() -> None:
     stub = _Stub()  # no x-reef-agent-record-id header
     client = ReefClient(stub.url(), timeout_s=5)
+    assert client.inference("scen", "/v1/messages", {"messages": []}) == {"ok": True}
     with pytest.raises(ReefClientError) as caught:
         client.inference_with_record("scen", "/v1/chat/completions", {"messages": []})
     stub.close()
 
     assert caught.value.status == 502
     assert "agent-record-id" in str(caught.value)
+    assert [request["path"] for request in stub.requests] == ["/v1/messages", "/v1/chat/completions"]
+    assert all("x-reef-recipe" not in request["headers"] for request in stub.requests)
 
 
 @pytest.mark.unit

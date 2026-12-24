@@ -16,10 +16,12 @@ from types import SimpleNamespace
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from tests.support.artifact_versions import ImportingComponent
+from tests.support.coordination import memory_coordination
+from tests.support.fixed_recipe import FixedRecipe
 from tests.support.harness_jobs import runtime
 from tests.support.policy_recipe import TestPolicyRecipe
-from tests.support.polling import became_true
-from tests.support.recipe_files import SDPO_MOUNT
+from tests.support.polling import async_wait_until, became_true
+from tests.support.recipe_files import SDFT_MOUNT
 from tests.support.runtime_stubs import (
     VERSION_FILE,
     DeclaredFacts,
@@ -27,6 +29,7 @@ from tests.support.runtime_stubs import (
     StubTrainingComponent,
     live_objects,
 )
+from tests.support.slime_builtin_recipe import SLIME_BUILTIN_RECIPE
 from tests.support.training_deployment import LocalFacts, LocalServingFactory, facts_component_factory
 from tests.support.trajectories import policy_trajectory
 
@@ -42,9 +45,8 @@ from reef.control.dispatcher import Dispatcher
 from reef.control.operations.data_transfer import ArchiveWriters
 from reef.control.operations.scenario_files import artifact_directory
 from reef.control.recipe.errors import RecipeConfigError
-from reef.control.recipe.round_loop import RoundLoop
-from reef.control.recipe.round_worker import RoundTrialWorker
-from reef.control.scenario.factory import FixedRecipe
+from reef.control.recipe.rounds.loop import RoundLoop
+from reef.control.recipe.rounds.worker import RoundTrialWorker
 from reef.control.scenario.live_objects import (
     LiveObjects,
     check_recipe_components,
@@ -88,7 +90,7 @@ from reef.inference.engine_groups import AdapterGroupsRuntime
 from reef.protocol.training.job_data import JobData
 from reef.samples.service.worker import SamplesWorker, request_selection
 from reef.storage.data.training_job import TrainingJob
-from reef.storage.sql.coordination.store import memory_coordination, open_coordination
+from reef.storage.sql.coordination.store import open_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.component import JobCheckPendingError, SnapshotStart, TrainingArtifactLayout
 from reef.train.harness_backend.component import HarnessTrainingComponent
@@ -186,7 +188,7 @@ def test_a_refused_service_connection_closes_the_coordination_store_and_the_runt
     monkeypatch.setattr(assembly, failing_step, refuse)
 
     with pytest.raises(ValueError, match="the setting is refused"):
-        assembly.build_dispatcher(replace(settings(tmp_path), data_url="http://data"), environ={})
+        assembly.build_dispatcher(replace(settings(tmp_path), data_url="https://data"), environ={})
     assert closed == ["coordination"]
     assert deployment_runtime.shut_down
 
@@ -251,15 +253,16 @@ def test_the_training_service_runs_queued_jobs_without_opening_scenario_stores(
         app = build_service_app("training", config, environ={})
         async with TestClient(TestServer(app)) as client:
             assert (await client.get("/healthz")).status == 200
-            deadline = asyncio.get_running_loop().time() + 5
-            while coordination.work_queue.read(JOBS_QUEUE, "one") is None:
-                assert asyncio.get_running_loop().time() < deadline, "the training service did not check the job"
+
+            def submitted() -> bool:
                 with suppress(JobCheckPendingError):
                     view.submit(job)
-                await asyncio.sleep(0.01)
-            while view.status("one").state != "finished":
-                assert asyncio.get_running_loop().time() < deadline, "the training service did not finish its job"
-                await asyncio.sleep(0.01)
+                return coordination.work_queue.read(JOBS_QUEUE, "one") is not None
+
+            await async_wait_until(submitted, message="the training service did not check the job")
+            await async_wait_until(
+                lambda: view.status("one").state == "finished", message="the training service did not finish its job"
+            )
             # The service stored the checkpoint's files in the artifact store, and names that content.
             (checkpoint,) = view.status("one").checkpoints
             assert checkpoint.content and checkpoint.artifact_path is None
@@ -343,6 +346,42 @@ def test_the_training_service_keeps_composite_harness_evaluation_on_the_served_e
     assert len(bindings) == 1
     assert bindings[0].base_url == "http://reef-inference:8000/reef/scenarios/math/components/harness/evaluation"
     assert bindings[0].api_key is None
+
+
+def test_the_process_that_trains_reads_the_key_of_the_multimodal_gateway(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = replace(
+        settings(tmp_path),
+        upstream_url="http://127.0.0.1:9",
+        harness_settings={"state_dir": str(tmp_path / "state"), "multimodal": {"api-key-env": "MM_KEY"}},
+    )
+    keys: list[str | None] = []
+    start = TrainingJobWorker.start
+
+    def observe_start(worker: TrainingJobWorker) -> None:
+        component = worker.component
+        assert isinstance(component, HarnessTrainingComponent)
+        keys.append(None if component.multimodal is None else component.multimodal.api_key)
+        start(worker)
+
+    monkeypatch.setattr(TrainingJobWorker, "start", observe_start)
+
+    async def run() -> None:
+        async with TestClient(TestServer(build_service_app("training", config, environ={"MM_KEY": "sk-mm"}))):
+            pass
+
+    asyncio.run(run())
+    missing = r"harness\.multimodal\.api-key-env names MM_KEY, which has no value"
+    with pytest.raises(ValueError, match=missing):
+        build_service_app("training", config, environ={})
+    # The one-process layout runs the training service too; the other services start without the variable.
+    dispatcher = assembly.build_dispatcher(config, environ={"MM_KEY": "sk-mm"})
+    dispatcher.close()
+    assert keys == ["sk-mm", "sk-mm"]
+    with pytest.raises(ValueError, match=missing):
+        assembly.build_dispatcher(config, environ={})
+    assembly.build_dispatcher(config, environ={}, components=frozenset(SERVICE_NAMES) - {"training"}).close()
 
 
 @pytest.mark.parametrize("failure_stage", ["jobs", "start"])
@@ -502,6 +541,34 @@ def test_the_inference_component_answers_from_served_models_alone(tmp_path: Path
                 "/v1/chat/completions", headers={**auth, "x-reef-scenario": "math"}, json={"model": "m"}
             )
             assert missing.status == 404
+
+    asyncio.run(run())
+
+
+@pytest.mark.unit
+def test_the_inference_service_without_a_serving_runtime_still_checks_scenario_registration(
+    tmp_path: Path, monkeypatch
+) -> None:
+    deployment = settings(tmp_path)
+    repository = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
+    monkeypatch.setattr(service_apps, "build_artifact_backend", lambda _: repository)
+    workers: list[object] = []
+    monkeypatch.setattr(service_apps, "ServingWorker", lambda *args, **kwargs: workers.append((args, kwargs)))
+
+    async def run() -> None:
+        app = build_service_app("inference", deployment, environ={})
+        assert workers == []
+        async with TestClient(TestServer(app)) as client:
+            auth = {"Authorization": f"Bearer {TOKEN}"}
+            missing = await client.get("/reef/scenarios/missing/inference/status", headers=auth)
+            assert missing.status == 404
+            assert (await missing.json())["error"]["code"] == "scenario_not_found"
+            root = tmp_path / "root"
+            root.mkdir()
+            repository("math").register(Artifact.local(root), metadata={})
+            known = await client.get("/reef/scenarios/math/inference/status", headers=auth)
+            assert known.status == 200
+            assert (await known.json())["state"] == "not_serving"
 
     asyncio.run(run())
 
@@ -668,18 +735,18 @@ def test_the_inference_service_of_a_tinker_deployment_builds_its_engines_from_th
     live = startup_recipes.deployment_objects(deployment, {}, runs_training=False)
     try:
         # A recipe whose algorithm has a Slime class only cannot train on Tinker, nor can a recipe that names an
-        # algorithm that only Slime has. TTTD's built-in algorithm can, and so can a class that a job names.
+        # algorithm that only Slime has. The built-in tttd can, and so can a class that a job names.
         recipes = startup_recipes.DeploymentRecipes(deployment, {})
         with pytest.raises(RecipeConfigError, match=r"SlimeOnlyRecipe cannot train on the tinker training backend"):
             check_recipe_objects(recipes.load({"implementation": "tests.support.grouped_pg:SlimeOnlyRecipe"}), live)
         unknown = "cannot train on the tinker training backend: unknown tinker objective '{}': the built-in ones are group_mean_baseline, sft"
-        with pytest.raises(RecipeConfigError, match="OpenClawRLRecipe " + unknown.format("openclawrl")):
-            check_recipe_objects(recipes.load({"implementation": "recipes.openclawrl.recipe:OpenClawRLRecipe"}), live)
-        with pytest.raises(RecipeConfigError, match="WeightTrainingRecipe " + unknown.format("sdpo")):
-            check_recipe_objects(recipes.load(SDPO_MOUNT), live)
-        check_recipe_objects(recipes.load({"implementation": "recipes.tttd.recipe:TTTDRecipe"}), live)
+        with pytest.raises(RecipeConfigError, match="SlimeBuiltinRecipe " + unknown.format("openclawrl")):
+            check_recipe_objects(recipes.load({"implementation": SLIME_BUILTIN_RECIPE}), live)
+        with pytest.raises(RecipeConfigError, match="WeightTrainingRecipe " + unknown.format("sdft")):
+            check_recipe_objects(recipes.load(SDFT_MOUNT), live)
+        check_recipe_objects(recipes.load({"implementation": "tests.support.step_recipe:StepRecipe"}), live)
         reference = {"job_parameters": {"objective": "my_methods.losses:MyLoss"}}
-        check_recipe_objects(recipes.load({**SDPO_MOUNT, "config": reference}), live)
+        check_recipe_objects(recipes.load({**SDFT_MOUNT, "config": reference}), live)
         assert built == [] and live.training_component is None
         assert isinstance(live.training_facts, TinkerFacts)
         # Tinker's snapshots hold no weight files, so the engines load what the deployment's weights plugin fetches.
@@ -803,6 +870,7 @@ def test_reef_serve_names_one_service_with_service() -> None:
 
 
 @pytest.mark.unit
+@pytest.mark.usefixtures("clean_environment")
 def test_one_service_on_port_zero_builds_its_app_for_the_port_it_serves_on(monkeypatch) -> None:
     from aiohttp import web
 
@@ -811,8 +879,6 @@ def test_one_service_on_port_zero_builds_its_app_for_the_port_it_serves_on(monke
     built: dict[str, object] = {}
     monkeypatch.setattr(service_apps, "build_service_app", lambda service, settings: built.update(settings=settings))
     monkeypatch.setattr(web, "run_app", lambda app, **options: built.update(options))
-    for key in [key for key in os.environ if key.startswith("REEF_")]:
-        monkeypatch.delenv(key)
     overrides = {
         "inference.upstream-url": "http://127.0.0.1:9",
         "reef.host": "127.0.0.1",
@@ -825,42 +891,6 @@ def test_one_service_on_port_zero_builds_its_app_for_the_port_it_serves_on(monke
         assert port != 0 and built["settings"].port == port
         with socket.create_connection(("127.0.0.1", port), timeout=5):
             pass
-
-
-@pytest.mark.unit
-def test_control_and_data_load_a_scenario_without_activating_its_engine(dispatcher_stack, tmp_path: Path) -> None:
-    initial = tmp_path / "initial"
-    initial.mkdir()
-    (initial / "model.txt").write_text("w0")
-    component = ImportingComponent(tmp_path / "checkpoints")
-    # Both processes reach the same artifact repository.
-    repository = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
-
-    def dispatcher(components: frozenset[str]) -> Dispatcher:
-        return dispatcher_stack.enter_context(
-            assemble_dispatcher(
-                repository,
-                live=live_objects(component, component.inference),
-                scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
-                coordination=open_coordination("sqlite", agent_record_dir=str(tmp_path), record_database_url=None),
-                components=components,
-                recipes=FixedRecipe(TestPolicyRecipe()),
-            ).start()
-        )
-
-    control = dispatcher(frozenset({"control"}))
-    try:
-        control.lifecycle.registry.get_or_create("math")
-    finally:
-        control.close()
-    assert component.inference.activated == []
-    data = dispatcher(frozenset({"data"}))
-    try:
-        with data.lifecycle.access.locked("math") as current:
-            assert current.name == "math"
-    finally:
-        data.close()
-    assert component.inference.activated == []
 
 
 def _control_and_data(tmp_path: Path) -> tuple[Dispatcher, Dispatcher]:
@@ -1105,6 +1135,59 @@ def test_a_control_dispatcher_refuses_a_lease_that_another_instance_holds(dispat
 
 
 @pytest.mark.unit
+def test_non_control_services_start_with_a_non_loopback_http_data_url(tmp_path: Path) -> None:
+    config = replace(settings(tmp_path), data_url="http://data.example:8080")
+    dispatcher = assembly.build_dispatcher(config, environ={}, components=frozenset({"data"}))
+    try:
+        assert dispatcher.live.data_service is None
+    finally:
+        dispatcher.close()
+    with pytest.raises(ValueError, match="requires HTTPS outside loopback"):
+        assembly.build_dispatcher(config, environ={}, components=frozenset({"control"}))
+
+
+@pytest.mark.unit
+def test_control_starts_with_a_plain_http_data_url_only_for_a_host_that_the_deployment_names(tmp_path: Path) -> None:
+    config = replace(settings(tmp_path), data_url="http://cell-data.reef.svc:8080")
+    named = replace(config, data_plain_http_hosts=["cell-data.reef.svc"])
+    dispatcher = assembly.build_dispatcher(named, environ={}, components=frozenset({"control"}))
+    try:
+        reads = dispatcher.live.data_service
+        assert reads is not None and reads.url == "http://cell-data.reef.svc:8080"
+        assert reads.task_reads("math").open("generated-tasks").url == reads.sample_listing("math").url == reads.url
+    finally:
+        dispatcher.close()
+    other = replace(config, data_plain_http_hosts=["other-data.reef.svc"])
+    with pytest.raises(ValueError, match="requires HTTPS outside loopback"):
+        assembly.build_dispatcher(other, environ={}, components=frozenset({"control"}))
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "hosts",
+    [
+        "cell-data",
+        ["*"],
+        ["*.svc"],
+        ["http://cell-data"],
+        ["cell-data:80"],
+        ["cell-data/path"],
+        ["user@cell-data"],
+        ["cell-data#frag"],
+        ["cell..svc"],
+        ["cell-.svc"],
+        ["a" * 64],
+        [".".join(["a" * 63] * 4)],
+        [""],
+        [1],
+    ],
+)
+def test_a_plain_http_host_is_exact(tmp_path: Path, hosts: object) -> None:
+    with pytest.raises(ValueError, match=r"data\.plain-http-hosts"):
+        replace(settings(tmp_path), data_plain_http_hosts=hosts)
+
+
+@pytest.mark.unit
 def test_a_lost_lease_stops_the_local_cycles_and_the_app_owner_ends_the_process(monkeypatch) -> None:
     dispatcher = assemble_dispatcher(
         scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination()
@@ -1123,3 +1206,35 @@ def test_a_lost_lease_stops_the_local_cycles_and_the_app_owner_ends_the_process(
         assert signals == [signal.SIGTERM]
     finally:
         dispatcher.close()
+
+
+@pytest.mark.unit
+def test_non_serving_inference_app_initializes_artifact_backend_lazily(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[ServiceSettings] = []
+
+    class RecordingBackend:
+        def has_registration(self, scenario: str, *, fresh: bool = False) -> bool:
+            return scenario == "math" and fresh
+
+    def fake_build_backend(config: ServiceSettings) -> RecordingBackend:
+        calls.append(config)
+        return RecordingBackend()
+
+    config = settings(tmp_path)
+    monkeypatch.setattr(service_apps, "deployment_objects", lambda cfg, env, *, runs_training: LiveObjects())
+    monkeypatch.setattr(service_apps, "build_artifact_backend", fake_build_backend)
+    app = build_service_app("inference", config, environ={})
+    assert calls == []
+
+    lazy = service_apps.LazyRegisteredScenarios(config)
+    assert calls == []
+    assert lazy.has("math") is True
+    assert lazy.has("missing") is False
+    assert calls == [config]
+
+    async def close() -> None:
+        await app.cleanup()
+
+    asyncio.run(close())

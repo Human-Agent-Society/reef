@@ -23,18 +23,21 @@ from pathlib import Path
 from reef.control.data_access import DataAccess
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.collections import checked_hold
-from reef.control.operations.data import check_task_directories, sync_touched
+from reef.control.operations.data import sync_touched
+from reef.control.operations.data_tasks import check_task_directories
 from reef.control.operations.data_transfer import item_archive
 from reef.control.operations.recipe_actions import ActionConflictError, action_key, permitted_run
 from reef.control.operations.recipe_rounds import open_round
 from reef.control.operations.tasks import MAX_TASKS_PER_UPLOAD, unpack_task_archive
-from reef.control.recipe.round_store import TaskSetPlan, fingerprint_of, scenario_recipe_rounds
+from reef.control.recipe.rounds.models import TaskSetPlan, fingerprint_of
+from reef.control.recipe.rounds.store import scenario_recipe_rounds
 from reef.core.errors import RequestStatusError
 from reef.core.http.auth import RoundCredential
 from reef.core.tasks.harbor import TASK_NAME_PATTERN
 from reef.protocol.base import JsonValue, canonical_json, require_text
 from reef.storage.data.items import ItemNotFoundError, NewItem, StoredItem
 from reef.storage.data.local_tasks import files_digest
+from reef.storage.data.queries import ItemFilter
 from reef.storage.data.sets import SetNotFoundError, StoredSet, check_set_attributes
 from reef.storage.data.tasks import SPLIT_NAMES
 
@@ -345,16 +348,14 @@ def list_tasks(
         open_round(current, credential)
     data, owner = owner_data(dispatcher, credential.scenario)
     store = data.require_store()
-    held = any(
-        (hold.kind, hold.name) == (BENCHMARK, benchmark)
-        for hold in store.holds.of_scenario(owner, credential.scenario)
-    )
+    # A scenario holds a benchmark itself or through a collection that it holds.
+    held = credential.scenario in store.holds.holders(owner, BENCHMARK, [benchmark])
     stored: tuple[StoredSet, ...] = () if held else store.stored_sets.read(owner, BENCHMARK, names=[benchmark])
     if not held and not any(made_by_run(each.attributes.get("source"), credential) for each in stored):
         raise SetNotFoundError(
             f"scenario {credential.scenario!r} holds no benchmark {benchmark!r}, nor did the run register it"
         )
-    page = store.query(owner, kind="task", benchmark=benchmark, after=after, limit=limit, content=False)
+    page = store.query(owner, ItemFilter(kind="task", benchmark=benchmark), after=after, limit=limit, content=False)
     splits = store.uses.splits(owner, credential.scenario, [item.item_id for item in page])
     tasks: list[JsonValue] = [
         {"id": item.item_id, "name": task_name(item), "splits": [*sorted(splits.get(item.item_id, ()))]}

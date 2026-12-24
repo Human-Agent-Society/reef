@@ -88,10 +88,6 @@ class ServedModelsWriter(ServedModels):
     def due_stops(self, now: float) -> tuple[ScheduledStop, ...]:
         """The scheduled stops with ``stop_after <= now``, oldest first."""
 
-    @abstractmethod
-    def delete_stop(self, served: ServedArtifact, *, control_lease_number: int) -> None:
-        """Remove the scheduled stop of ``served``, if there is one."""
-
     def is_referenced(self, served: ServedArtifact) -> bool:
         """Whether any published route uses ``served``'s engine URL and model name."""
         return any((route.url, route.model_name) == (served.url, served.model_name) for route in self.all_served())

@@ -7,10 +7,25 @@ import time
 from collections.abc import Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import replace
+from functools import cached_property
 from typing import ClassVar, Literal
 
 import sqlalchemy
-from sqlalchemy import ColumnElement, and_, bindparam, case, exists, func, insert, literal_column, not_, select, update
+from sqlalchemy import (
+    ColumnElement,
+    Select,
+    and_,
+    bindparam,
+    case,
+    exists,
+    func,
+    insert,
+    literal_column,
+    not_,
+    select,
+    union_all,
+    update,
+)
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.engine import Connection
 from sqlalchemy.exc import InterfaceError, OperationalError
@@ -32,13 +47,14 @@ from reef.storage.coordination.work_queue import FairGroup, WorkConflictError, W
 from reef.storage.sql.coordination.database import (
     WORK_SEQUENCE,
     CoordinationDatabase,
+    ReadTransactionCoordinationDatabase,
     SequenceCounter,
     TransactionCoordinationDatabase,
 )
 from reef.storage.sql.coordination.work_queue_logs import SQLWorkLogs
 from reef.storage.sql.coordination.work_queue_maintenance import SQLWorkMaintenance
 from reef.storage.sql.coordination.work_queue_rows import SQLWorkQueueBase, item_from_row, queue_operation
-from reef.storage.sql.tables import batches
+from reef.storage.sql.tables import batches, item_row_batches
 
 
 class SQLWorkQueue(SQLWorkQueueBase):
@@ -92,6 +108,22 @@ class SQLWorkQueue(SQLWorkQueueBase):
             finally:
                 database.close()
 
+    @contextmanager
+    def read_transaction(self) -> Iterator[SQLWorkQueue]:
+        """Run queue reads on one consistent read-only snapshot connection without taking ``WORK_SEQUENCE``."""
+        with self.database.connection(write=False, repeatable_read=True) as connection:
+            database = ReadTransactionCoordinationDatabase(self.database, connection)
+            bound = SQLWorkQueue(
+                database,
+                lease_seconds=self.lease_seconds,
+                max_attempts=self.max_attempts,
+                default_attempts=self.default_attempts,
+            )
+            try:
+                yield bound
+            finally:
+                database.close()
+
     def held(
         self,
         connection: Connection,
@@ -127,23 +159,87 @@ class SQLWorkQueue(SQLWorkQueueBase):
             return ()
         moment = clock(now)
         encoded = [canonical_json(dict(work.payload)) for work in works]
-        results: list[WorkItem] = []
+        by_queue: dict[str, list[str]] = {}
+        for work in works:
+            by_queue.setdefault(work.queue, []).append(work.id)
         seen: dict[tuple[str, str], tuple[str, WorkItem]] = {}
+        results: list[WorkItem] = []
         with self.database.write(WORK_SEQUENCE) as (connection, counter):
+            for queue_name, ids in by_queue.items():
+                for batch in batches(dict.fromkeys(ids)):
+                    rows = (
+                        connection.execute(
+                            select(self.table).where(self.table.c.queue == queue_name, self.table.c.item_id.in_(batch))
+                        )
+                        .mappings()
+                        .all()
+                    )
+                    for row in rows:
+                        existing = item_from_row(row)
+                        seen[(queue_name, existing.id)] = (canonical_json(dict(existing.payload)), existing)
+            new_rows: list[dict[str, object]] = []
             for work, payload in zip(works, encoded, strict=True):
                 key = (work.queue, work.id)
                 prior = seen.get(key)
                 if prior is None:
-                    item = self.row(connection, work.queue, work.id)
-                    if item is None:
-                        item = self.append_item(connection, work, counter.next(), moment)
-                        prior = (payload, item)
-                    else:
-                        prior = (canonical_json(dict(item.payload)), item)
+                    queue_name = require_text(work.queue, "queue")
+                    item_id = require_text(work.id, "id")
+                    scenario = require_text(work.scenario, "scenario")
+                    kind = require_text(work.kind, "kind")
+                    sequence = counter.next()
+                    available_at = moment if work.available_at is None else work.available_at
+                    new_rows.append(
+                        {
+                            "queue": queue_name,
+                            "item_id": item_id,
+                            "scenario": scenario,
+                            "kind": kind,
+                            "payload_json": payload,
+                            "state": "queued",
+                            "submission_mode": "append",
+                            "serial_key": work.serial_key,
+                            "available_at": available_at,
+                            "created_at": moment,
+                            "changed_at": moment,
+                            "attempt_count": 0,
+                            "progress_json": "[]",
+                            "metadata_json": "{}",
+                            "created_sequence": sequence,
+                            "changed_sequence": sequence,
+                        }
+                    )
+                    item = WorkItem(
+                        queue=queue_name,
+                        id=item_id,
+                        scenario=scenario,
+                        kind=kind,
+                        payload=dict(work.payload),
+                        state="queued",
+                        serial_key=work.serial_key,
+                        available_at=available_at,
+                        created_at=moment,
+                        started_at=None,
+                        ended_at=None,
+                        attempt_count=0,
+                        stopped_attempt_count=0,
+                        worker_id=None,
+                        lease_expires_at=None,
+                        progress=(),
+                        result=None,
+                        error=None,
+                        metadata={},
+                        created_sequence=sequence,
+                        changed_sequence=sequence,
+                        submission_mode="append",
+                        cancelled=False,
+                    )
+                    prior = (payload, item)
                     seen[key] = prior
-                if prior[0] != payload:
+                elif prior[0] != payload:
                     raise WorkConflictError(f"{work.queue}/{work.id} exists with a different payload")
                 results.append(prior[1])
+            for chunk in item_row_batches(new_rows):
+                connection.execute(insert(self.table).values(chunk))
         return tuple(results)
 
     @queue_operation
@@ -159,6 +255,7 @@ class SQLWorkQueue(SQLWorkQueueBase):
         now: float | None = None,
     ) -> WorkItem:
         moment = clock(now)
+        wanted = moment if available_at is None else available_at
         waiting = (
             select(self.table)
             .where(
@@ -172,9 +269,24 @@ class SQLWorkQueue(SQLWorkQueueBase):
             .order_by(self.table.c.created_sequence)
             .limit(1)
         )
+        owner = read_text(payload, "owner") if kind == DATA_SYNC_KIND else None
+        # Check for an already-queued matching item without taking the global WORK_SEQUENCE write lock.
+        with self.database.read() as connection:
+            read_waiting = waiting
+            if owner is not None:
+                if connection.dialect.name == "sqlite":
+                    read_waiting = read_waiting.where(func.json_extract(self.table.c.payload_json, "$.owner") == owner)
+                else:
+                    read_waiting = read_waiting.where(
+                        sqlalchemy.cast(self.table.c.payload_json, JSONB).contains({"owner": owner})
+                    )
+            found_read = connection.execute(read_waiting).mappings().first()
+            if found_read is not None:
+                queued_read = item_from_row(found_read)
+                if queued_read.available_at <= wanted:
+                    return queued_read
         with self.database.write(WORK_SEQUENCE) as (connection, counter):
-            if kind == DATA_SYNC_KIND:
-                owner = read_text(payload, "owner")
+            if owner is not None:
                 if connection.dialect.name == "sqlite":
                     waiting = waiting.where(func.json_extract(self.table.c.payload_json, "$.owner") == owner)
                 else:
@@ -184,7 +296,6 @@ class SQLWorkQueue(SQLWorkQueueBase):
             found = connection.execute(waiting).mappings().first()
             if found is not None:
                 queued = item_from_row(found)
-                wanted = moment if available_at is None else available_at
                 if queued.available_at <= wanted:
                     return queued
                 return self.write_item(connection, counter, queued, moment, available_at=wanted)
@@ -243,6 +354,54 @@ class SQLWorkQueue(SQLWorkQueueBase):
         pos = func.strpos(col, ":")
         return case((pos > 0, func.split_part(col, ":", 1)), else_=col)
 
+    @cached_property
+    def takeable(self) -> tuple[ColumnElement[bool], ...]:
+        """The conditions of an item that a worker can take: queued in the queue ``look_queue``, of one of the kinds
+        ``look_kinds``, available at ``look_moment``, and with no earlier open item of its serial key."""
+        item = self.table
+        earlier = self.table.alias("earlier")
+        blocked = exists(
+            select(earlier.c.item_id).where(
+                earlier.c.queue == item.c.queue,
+                earlier.c.serial_key == item.c.serial_key,
+                earlier.c.serial_key.is_not(None),
+                earlier.c.created_sequence < item.c.created_sequence,
+                # Literal predicate lets SQLite and PostgreSQL match the partial index at prepare time.
+                literal_column("earlier.state IN ('queued', 'assigned', 'running')"),
+            )
+        )
+        return (
+            item.c.queue == bindparam("look_queue"),
+            item.c.state == "queued",
+            item.c.kind.in_(bindparam("look_kinds", expanding=True)),
+            item.c.available_at <= bindparam("look_moment"),
+            not_(and_(item.c.serial_key.is_not(None), blocked)),
+        )
+
+    @cached_property
+    def any_takeable(self) -> Select[tuple[str]]:
+        """The query of a look for an item. Each idle worker runs it several times a second, and to build it takes
+        longer than to run it."""
+        return select(self.table.c.item_id).where(*self.takeable).limit(1)
+
+    def has_claimable(
+        self,
+        queue: str,
+        kinds: Sequence[str],
+        *,
+        now: float | None = None,
+        exclude_item_ids: Collection[str] = (),
+    ) -> bool:
+        """Whether at least one item in ``queue`` matches ``take`` without acquiring ``WORK_SEQUENCE``."""
+        if not kinds:
+            return False
+        any_takeable = self.any_takeable
+        if exclude_item_ids:
+            any_takeable = any_takeable.where(self.table.c.item_id.not_in(sorted(exclude_item_ids)))
+        look = {"look_queue": queue, "look_kinds": list(kinds), "look_moment": clock(now)}
+        with self.database.read() as connection:
+            return connection.execute(any_takeable, look).first() is not None
+
     @queue_operation
     def take(
         self,
@@ -265,54 +424,57 @@ class SQLWorkQueue(SQLWorkQueueBase):
             return None
         moment = clock(now)
         item = self.table
-        earlier = self.table.alias("earlier")
-        blocked = exists(
-            select(earlier.c.item_id).where(
-                earlier.c.queue == item.c.queue,
-                earlier.c.serial_key == item.c.serial_key,
-                earlier.c.serial_key.is_not(None),
-                earlier.c.created_sequence < item.c.created_sequence,
-                # Literal predicate lets SQLite and PostgreSQL match the partial index at prepare time.
-                literal_column("earlier.state IN ('queued', 'assigned', 'running')"),
-            )
-        )
-        conditions = [
-            item.c.queue == queue,
-            item.c.state == "queued",
-            item.c.kind.in_(list(kinds)),
-            item.c.available_at <= moment,
-            not_(and_(item.c.serial_key.is_not(None), blocked)),
-        ]
+        conditions = list(self.takeable)
+        any_takeable = self.any_takeable
         if exclude_item_ids:
-            conditions.append(item.c.item_id.not_in(sorted(exclude_item_ids)))
-        base_query = select(item).where(*conditions)
+            not_excluded = item.c.item_id.not_in(sorted(exclude_item_ids))
+            conditions.append(not_excluded)
+            any_takeable = any_takeable.where(not_excluded)
+        look = {"look_queue": queue, "look_kinds": list(kinds), "look_moment": moment}
         # Most looks find nothing: read first, so that an idle worker takes no write lock. The write runs the query
         # again, so an item that another worker took meanwhile is not taken twice.
         with self.database.read() as connection:
             dialect = connection.dialect.name
-            if connection.execute(base_query.limit(1)).first() is None:
+            if connection.execute(any_takeable, look).first() is None:
                 return None
+        base_query = select(item).where(*conditions)
         order_sequence = func.coalesce(item.c.queue_sequence, item.c.created_sequence)
         if fair_group is None:
             query = base_query.order_by(order_sequence).limit(1)
         else:
             active = self.table.alias("active")
+            active_branches = []
+            for state in sorted(HELD_STATES):
+                if fair_group == "scenario":
+                    branch_group: ColumnElement[str] = active.c.scenario
+                else:
+                    branch_group = self._group_key(active.c.item_id, dialect)
+                active_branches.append(
+                    select(branch_group.label("group_key")).where(active.c.queue == queue, active.c.state == state)
+                )
             if fair_group == "scenario":
-                same_group = active.c.scenario == item.c.scenario
+                item_group: ColumnElement[str] = item.c.scenario
             else:
-                same_group = self._group_key(active.c.item_id, dialect) == self._group_key(item.c.item_id, dialect)
-            active_count = (
-                select(func.count())
-                .select_from(active)
-                .where(active.c.queue == item.c.queue, active.c.state.in_(sorted(HELD_STATES)), same_group)
-                .correlate(item)
-                .scalar_subquery()
+                item_group = self._group_key(item.c.item_id, dialect)
+            # Split HELD_STATES via UNION ALL so SQLite probes the (queue, state) index instead of scanning
+            # work_item_by_scenario, and group in a subquery so PostgreSQL never sees mismatched GROUP BY binds.
+            active_keys = union_all(*active_branches).subquery("active_keys")
+            active_counts = (
+                select(active_keys.c.group_key, func.count().label("active_count"))
+                .group_by(active_keys.c.group_key)
+                .cte("active_counts")
             )
-            query = base_query.order_by(active_count, order_sequence).limit(1)
+            query = (
+                select(item)
+                .select_from(item.outerjoin(active_counts, active_counts.c.group_key == item_group))
+                .where(*conditions)
+                .order_by(func.coalesce(active_counts.c.active_count, 0), order_sequence)
+                .limit(1)
+            )
         if self.database.locks_rows:
             query = query.with_for_update(skip_locked=True, of=item)
         with self.database.write(WORK_SEQUENCE) as (connection, counter):
-            found = connection.execute(query).mappings().first()
+            found = connection.execute(query, look).mappings().first()
             if found is None:
                 return None
             chosen = item_from_row(found)

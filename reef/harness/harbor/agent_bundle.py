@@ -41,8 +41,9 @@ BUNDLE_PREFIX = "npm"
 GIT_BUNDLE_PREFIX = "git"
 #: How long one host install command (npm, git, or uv) may take.
 INSTALL_TIMEOUT_SECONDS = 900.0
-#: One install at a time: the rollouts of an evaluation start together and ask for the same bundle.
-build_lock = threading.Lock()
+#: One lock per archive. The rollouts of an evaluation start together and ask for the same bundle, which one of them
+#: builds. The build of one agent must not delay another agent: each waits within its own trial's setup time limit.
+build_locks: dict[Path, threading.Lock] = {}
 
 
 class AgentBundleError(ReefError):
@@ -93,7 +94,7 @@ def agent_bundle(
     extras = json.dumps([list(packages), sorted(links.items())]) if packages or links else ""
     tag = f"-{hashlib.sha256(extras.encode()).hexdigest()[:12]}" if extras else ""
     archive = cache / f"{name}@{version}{tag}-linux-{cpu}-{libc}.tar.gz"
-    with build_lock:
+    with build_locks.setdefault(archive, threading.Lock()):
         if archive.is_file():
             return archive
         node = host_node(node_cache_directory())
@@ -211,7 +212,7 @@ def git_agent_bundle(repository: str, ref: str, binary: str, pip_platform: str, 
     ref_slug = re.sub(r"[^A-Za-z0-9._-]+", "-", ref).strip("-") or "ref"
     digest = hashlib.sha256(f"{repository}\0{ref}\0{pip_platform}\0{PYTHON_VERSION}".encode()).hexdigest()[:12]
     archive = cache / f"{repo_slug}@{ref_slug}-{pip_platform}-{digest}.tar.gz"
-    with build_lock:
+    with build_locks.setdefault(archive, threading.Lock()):
         if archive.is_file():
             return archive
         uv = host_uv(uv_cache_directory())

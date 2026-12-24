@@ -2,7 +2,8 @@
 control's channel to it, and the hosts that start one.
 
 **Frames.** Each frame is one JSON object: four bytes of its length (big-endian), then its UTF-8 text. Control sends
-the first frame, ``{"start": {"stages": ..., "context": ..., "data_url": ..., "source": ...}}``, and the recipe answers
+the first frame, ``{"start": {"stages": ..., "context": ..., "data_url": ..., "data_http_hosts":
+[...], "source": ...}}``, and the recipe answers
 ``{"result": {}}`` once it built its classes. ``source`` is null, or the base64 of the recipe source whose classes the
 stages name (``reef.control.recipe.sources``): the recipe unpacks it into a directory of its own and imports from
 there, after the installed packages, so a source cannot shadow one. Then control sends one request at a time, ``{"request": <kind>, ...}``, one for each method of
@@ -15,7 +16,8 @@ there, after the installed packages, so a source cannot shadow one. Then control
   ``{"trains": bool}``; ``close`` → ``{}``.
 
 While it handles a request, the recipe can send ``{"query": <method of ControlQueries>, "arguments": {...}}`` and
-gets ``{"answer": value}``, or ``{"error": {"type", "message"}}``. With a ``data_url``, the recipe reads its scenario's
+gets ``{"answer": value}``, or ``{"error": {"type", "message"}}``. With a ``data_url``, which may use plain HTTP
+to a host of ``data_http_hosts``, the recipe reads its scenario's
 task stores and samples through that data service, and asks control for each credential: the query
 ``data_credential`` with ``scenario``, which control answers in any request. A request ends with ``{"result": {...}}``, or with
 ``{"failure": {"type", "message"}}`` when the recipe raised. While control answers a query, it can send the recipe
@@ -82,7 +84,21 @@ from reef.storage.scenario.data_service import DataServiceCredentials, DataServi
 
 #: The variables that the child process keeps from control's environment: what Python needs to run and its locale.
 #: No other variable, such as a credential, reaches the recipe. ``PYTHONPATH`` is control's import path.
-CHILD_VARIABLES = ("PATH", "PYTHONHOME", "VIRTUAL_ENV", "LANG", "LC_ALL", "TMPDIR", "HOME")
+CHILD_VARIABLES = (
+    "PATH",
+    "PYTHONHOME",
+    "VIRTUAL_ENV",
+    "LANG",
+    "LC_ALL",
+    "TMPDIR",
+    "HOME",
+)
+
+#: TLS certificate trust settings passed to a subprocess recipe only when it reads the data service over HTTPS.
+TLS_TRUST_VARIABLES = (
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+)
 
 
 class RecipeHost(Plugin, ABC):
@@ -90,13 +106,13 @@ class RecipeHost(Plugin, ABC):
 
     Operations: ``start(stages, context)`` gives the recipe of ``stages`` for the trainer of ``context`` as a
     ``RecipeAlgorithm``; it raises as the recipe raised when the recipe refuses its config. Purpose: the trainer
-    builder starts each trainer's recipe with the host of the deployment (``reef.recipe_host``), and the training
+    builder starts each trainer's recipe with the host of the deployment (``reef.recipe-host``), and the training
     pipeline uses what it gives.
     """
 
     @classmethod
     def from_config(cls, config: Mapping[str, Any]) -> Self:
-        """The host of ``config``, the ``config`` of ``reef.recipe_host``. The built-in hosts take none."""
+        """The host of ``config``, the ``config`` of ``reef.recipe-host``. The built-in hosts take none."""
         NoSettings.parse(config, plugin_class=cls)
         return cls()
 
@@ -117,7 +133,7 @@ class InProcessHost(RecipeHost):
     ) -> RecipeAlgorithm:
         if stages.source is not None:
             raise PluginConfigError(
-                "a recipe with pipeline.source runs in a process of its own: the deployment sets reef.recipe_host"
+                "a recipe with pipeline.source runs in a process of its own: the deployment sets reef.recipe-host"
             )
         return ClassicRecipe.from_stages(stages, context)
 
@@ -156,8 +172,8 @@ class ProcessHost(RecipeHost):
         ``RecipeSourceNotFoundError`` for a source that it does not keep."""
         if self.sources is None:
             raise PluginConfigError(
-                f"the recipe host keeps no recipe sources, so it runs no recipe of source {digest}: set "
-                "reef.recipe_host.config.sources"
+                f"this deployment keeps no recipe sources, so it runs no recipe of source {digest}: set "
+                "reef.recipe-sources"
             )
         return self.sources.get(digest)
 
@@ -181,22 +197,24 @@ class SubprocessHost(ProcessHost):
         timeout = config.get("timeout_seconds", FRAME_TIMEOUT_SECONDS)
         if unknown or isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not timeout > 0:
             raise PluginConfigError(
-                "reef.recipe_host.config takes timeout_seconds, a positive number, and sources, a store of recipe "
+                "reef.recipe-host.config takes timeout_seconds, a positive number, and sources, a store of recipe "
                 "sources"
             )
         return cls(timeout_seconds=float(timeout), sources=recipe_sources(config.get("sources")))
 
     @staticmethod
-    def child_environment() -> dict[str, str]:
-        """The variables of the child process: those of ``CHILD_VARIABLES`` that this process has, and
-        ``PYTHONPATH``, the directories of this process's import path. So the child imports what control imports,
-        such as the recipe package that control added to its path (``reef.deploy.orchestrator``)."""
-        environment = {name: os.environ[name] for name in CHILD_VARIABLES if name in os.environ}
+    def child_environment(*, include_tls_trust: bool = False) -> dict[str, str]:
+        """The variables of the child process: those of ``CHILD_VARIABLES`` that this process has,
+        ``TLS_TRUST_VARIABLES`` when ``include_tls_trust`` is true, and ``PYTHONPATH``, the directories of this
+        process's import path. So the child imports what control imports, such as the recipe package that control
+        added to its path (``reef.deploy.orchestrator``)."""
+        names = (*CHILD_VARIABLES, *TLS_TRUST_VARIABLES) if include_tls_trust else CHILD_VARIABLES
+        environment = {name: os.environ[name] for name in names if name in os.environ}
         environment["PYTHONPATH"] = os.pathsep.join(path for path in sys.path if path and os.path.isdir(path))
         return environment
 
-    def connect(self, context: PipelineContext) -> ProcessConnection:
-        environment = self.child_environment()
+    def connect(self, context: PipelineContext, *, include_tls_trust: bool = False) -> ProcessConnection:
+        environment = self.child_environment(include_tls_trust=include_tls_trust)
         # Unbuffered pipes: a frame wait (``select``) sees every byte that the recipe wrote.
         process = subprocess.Popen(
             [sys.executable, "-m", "reef.control.recipe.host"],
@@ -206,6 +224,21 @@ class SubprocessHost(ProcessHost):
             bufsize=0,
         )
         return ProcessConnection(process)
+
+    def start(
+        self, stages: PipelineSettings, context: PipelineContext, reads: DataServiceReads | None = None
+    ) -> RecipeChannel:
+        """The channel to a new child recipe process of ``stages`` for ``context``. Forwards ``TLS_TRUST_VARIABLES``
+        only when ``reads`` is provided so unrelated recipes keep their default trust store."""
+        source = None if stages.source is None else self.source(stages.source)
+        return RecipeChannel.started(
+            self.connect(context, include_tls_trust=reads is not None),
+            stages,
+            context,
+            reads,
+            source=source,
+            timeout_seconds=self.timeout_seconds,
+        )
 
 
 #: The seconds after which ``HostedSampleWorkers`` closes a sample worker that made no samples.
@@ -521,7 +554,11 @@ class RecipeServer:
             self.records = RemoteRecords(self.control)
             context = replace(context, records=self.records)
         if start.get("data_url") is not None:
-            reads = DataServiceReads(start["data_url"], ChannelCredentials(self.control))
+            reads = DataServiceReads(
+                start["data_url"],
+                ChannelCredentials(self.control),
+                http_hosts=frozenset(start.get("data_http_hosts", ())),
+            )
             context = with_service_reads(context, reads)
         stages = stages_from_json(start["stages"])
         self.recipe = ClassicRecipe.from_stages(stages, context)
@@ -615,14 +652,21 @@ if __name__ == "__main__":
 __all__ = ["RECIPE_HOSTS", "InProcessHost", "RecipeHost", "SubprocessHost", "recipe_host", "serve"]
 
 
-#: The hosts that ``reef.recipe_host`` names by a short name.
+#: The hosts that ``reef.recipe-host`` names by a short name.
 RECIPE_HOSTS: dict[str, type[RecipeHost]] = {"in_process": InProcessHost, "subprocess": SubprocessHost}
 
 
-def recipe_host(setting: object) -> RecipeHost:
-    """The host that ``reef.recipe_host`` names: None for ``InProcessHost``, a key of ``RECIPE_HOSTS``, or a
-    ``package.module:ClassName`` (or module and config) of a ``RecipeHost``. ``PluginConfigError`` for another."""
+def recipe_host(setting: object, sources: RecipeSources | None = None) -> RecipeHost:
+    """The host that ``reef.recipe-host`` names: None for ``InProcessHost``, a key of ``RECIPE_HOSTS``, or a
+    ``package.module:ClassName`` (or module and config) of a ``RecipeHost``. ``PluginConfigError`` for another.
+
+    ``sources`` is the store of ``reef.recipe-sources``, or None when the deployment does not set it. A
+    ``ProcessHost`` runs the recipes of this store, where control puts each upload, in place of a store of its own
+    ``config``."""
     if setting is None:
         return InProcessHost()
-    reference = RecipeHost.reference(setting, setting="reef.recipe_host", builtins=RECIPE_HOSTS)
-    return RecipeHost.referenced_class(reference).from_config(reference.config)
+    reference = RecipeHost.reference(setting, setting="reef.recipe-host", builtins=RECIPE_HOSTS)
+    host = RecipeHost.referenced_class(reference).from_config(reference.config)
+    if sources is not None and isinstance(host, ProcessHost):
+        host.sources = sources
+    return host

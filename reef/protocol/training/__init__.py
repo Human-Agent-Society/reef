@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from math import inf
 from typing import Any, Self
 
 from reef.protocol.base import JsonValue, MessageError
@@ -18,20 +19,18 @@ from reef.protocol.training.job_data import JobData, JobOutcome, trajectories, t
 from reef.protocol.training.requests import TrainingRequest
 
 
-#: The most times that one job trains each trajectory of a set.
-MAX_REPEAT = 100
-
-
 @dataclass(frozen=True)
 class TrainingSource:
     """One selector of a training request.
 
     Values: a trajectory set has a name and an optional scenario filter. A benchmark has a name.
     Both refer to the scenario owner's store. A benchmark selects its training uses in the active scenario.
-    ``repeat`` sets how much of a trajectory set trains. An integer from 1 to ``MAX_REPEAT`` is the number of times that
-    the job trains each trajectory. A fraction between 0 and 1 is the share of the trajectories that the job trains
-    once. A benchmark has ``repeat`` 1. It is an option of the selection and no part of its identity, so two sources
-    that differ only in ``repeat`` are equal.
+    ``repeat`` sets how much of a trajectory set trains: a positive integer, or a positive finite float that is no
+    whole number. The job trains each trajectory as often as the integer part of ``repeat``, and a share of the
+    trajectories one time more, the share that is the fractional part. So 0.5 trains one half of the set once, and 2.5
+    trains the set twice and one half of it a third time. There is no upper limit: the caller answers for the size of
+    the job data. A benchmark has ``repeat`` 1. It is an option of the selection and no part of its identity, so two
+    sources that differ only in ``repeat`` are equal.
 
     Pass the result of ``selector()`` in the ``sets`` list of a train call.
     """
@@ -50,10 +49,10 @@ class TrainingSource:
             self.kind != "set" or not isinstance(self.scenario, str) or not self.scenario
         ):
             raise MessageError("only a trajectory set can name a non-empty scenario")
-        is_count = type(self.repeat) is int and 1 <= self.repeat <= MAX_REPEAT
-        is_share = type(self.repeat) is float and 0 < self.repeat < 1
-        if not (is_count or is_share):
-            raise MessageError(f"repeat must be an integer from 1 to {MAX_REPEAT} or a fraction between 0 and 1")
+        is_count = type(self.repeat) is int and self.repeat >= 1
+        is_fraction = type(self.repeat) is float and 0 < self.repeat < inf and not self.repeat.is_integer()
+        if not (is_count or is_fraction):
+            raise MessageError("repeat must be a number above 0, with a whole number as an integer")
         if self.repeat != 1 and self.kind != "set":
             raise MessageError("only a trajectory set can repeat")
 
@@ -80,7 +79,7 @@ class TrainingSource:
 
 def command_sets(body: Mapping[str, Any]) -> tuple[TrainingSource, ...]:
     """Validate selectors before a recipe step or an external command can supply inputs."""
-    if body.keys() & {"samples", "sample_ids", "sources", "datasets", "task_datasets"}:
+    if body.keys() & {"samples", "sample_ids", "sources", "extra_positions", "datasets", "task_datasets"}:
         raise MessageError("select training data with sets, using trajectory sets or benchmarks")
     if "sets" in body and body["sets"] is None:
         raise MessageError("sets must be a non-empty list")
@@ -113,7 +112,6 @@ def request_sets(value: object) -> tuple[TrainingSource, ...]:
 
 
 __all__ = [
-    "MAX_REPEAT",
     "JobData",
     "JobDataKind",
     "JobOutcome",

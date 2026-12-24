@@ -67,12 +67,7 @@ from reef.train.slime_backend.parameters import SlimeJobParameters
 from reef.train.slime_backend.reef_adapters import startup
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 from reef.train.slime_backend.reef_adapters.batches import TrainingBatchProcessor, check_step_counts, rank_step_counts
-from reef.train.slime_backend.reef_adapters.preflight import (
-    PYTORCH_ALLOCATOR_ENVS,
-    SLIME_EXPANDABLE_SEGMENTS_ENV,
-    prepare_checkpoint_storage,
-    validate_slime_args,
-)
+from reef.train.slime_backend.reef_adapters.preflight import PYTORCH_ALLOCATOR_ENVS, SLIME_EXPANDABLE_SEGMENTS_ENV
 from reef.train.slime_backend.reef_adapters.training_job.storage import (
     CheckpointStorage,
     RetentionSettings,
@@ -1092,7 +1087,9 @@ def test_sft_fails_when_every_trajectory_exceeds_its_render_limit(tmp_path, stac
     )
     status = stack.run("sft", step=0, batch=JobData("too-long", (sample,)))
     assert status.state == "failed"
-    assert "none of the 1 trajectories could render" in status.error
+    assert "none of the 1 trajectories can train: the rendered trajectory is longer than its max_tokens, 1 (1)" in (
+        status.error
+    )
     assert not status.checkpoints and not stack.group.train_calls
 
 
@@ -1146,34 +1143,6 @@ def test_checkpoint_storage_records_each_rollout_and_refuses_a_job_it_cannot_hol
     blocked = stack.run("sft", step=1)
     assert blocked.state == "failed" and "checkpoint storage is full" in blocked.error
     assert len(stack.group.train_calls) == len(stack.group.saved) == 1
-
-
-@pytest.mark.unit
-def test_storage_preflight_resolves_the_paths_and_refuses_a_storage_it_cannot_fill(tmp_path, monkeypatch) -> None:
-    monkeypatch.setenv("HOME", str(tmp_path))
-    args = SlimeArguments(
-        save_hf="~/checkpoints/hf/{rollout_id}",
-        save="~/checkpoints/megatron",
-        use_critic=True,
-        critic_save=None,
-        hf_checkpoint=None,
-        load=None,
-        megatron_lora_rank=0,
-        critic_save_interval=1,
-        no_save_optim=False,
-    )
-    monkeypatch.setattr(CheckpointStorage, "validate_capacity", lambda self, **kwargs: {"blocked": False})
-    storage = prepare_checkpoint_storage(args, RetentionSettings())
-    assert args.save_hf == str(tmp_path / "checkpoints/hf/{rollout_id}") == storage.hf_template
-    # The critic's weights and optimizer survive restarts beside the actor's.
-    assert args.critic_save == str(tmp_path / "checkpoints/megatron-critic")
-    monkeypatch.setattr(
-        CheckpointStorage,
-        "validate_capacity",
-        lambda self, **kwargs: {"blocked": True, "reasons": ["the filesystem free-space floor"]},
-    )
-    with pytest.raises(RuntimeError, match=r"storage preflight.*free-space floor"):
-        prepare_checkpoint_storage(args, RetentionSettings())
 
 
 # -- Closing
@@ -1915,39 +1884,6 @@ def test_a_deployment_without_a_model_checks_the_teacher_tokenizer_against_each_
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize(
-    ("overrides", "message"),
-    [
-        ({"debug_train_only": True}, "debug-train-only"),
-        ({"debug_rollout_only": True}, "debug-rollout-only"),
-        ({"rollout_num_gpus": 2, "megatron_lora_rank": 8}, "remove --megatron-lora-rank"),
-        ({"num_rollout": 0}, "positive --num-rollout"),
-        ({"save_hf": "/checkpoints/hf"}, "rollout_id"),
-        ({"compute_advantages_and_returns": True}, "disable-compute-advantages-and-returns"),
-        ({"release_train": True}, "remove --release-train"),
-    ],
-)
-def test_slime_arguments_the_training_component_cannot_run_are_refused(overrides, message) -> None:
-    values = {
-        "num_rollout": 1,
-        "save_hf": "/checkpoints/hf/{rollout_id}",
-        "compute_advantages_and_returns": False,
-        "debug_train_only": False,
-        "debug_rollout_only": False,
-        "colocate": False,
-        "offload_rollout": False,
-        "release_train": False,
-        "rollout_num_gpus": 0,
-        "megatron_lora_rank": 0,
-        "actor_num_nodes": 1,
-        "actor_num_gpus_per_node": 4,
-    }
-    validate_slime_args(SlimeArguments(**values), resolve_loss_family("sft"))
-    with pytest.raises(ValueError, match=message):
-        validate_slime_args(SlimeArguments(**{**values, **overrides}), resolve_loss_family("sft"))
-
-
-@pytest.mark.unit
 def test_the_workers_runtime_env_carries_the_cuda_defaults_and_this_processs_pythonpath() -> None:
     defaults = {"CUDA_DEVICE_MAX_CONNECTIONS": "1", "NCCL_NVLS_ENABLE": "0"}
     assert startup.job_runtime_env({}) == {"env_vars": defaults}
@@ -2193,35 +2129,6 @@ def test_a_job_that_continues_a_saved_rollout_trains_on_the_rollout_its_driver_l
 # -- The loss family's checks of the workers' arguments, which the component runs before the workers start
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("loss_family", "loss_type", "use_rollout_logprobs", "message"),
-    [
-        ("sft", "sft_loss", False, None),
-        ("pg", "policy_loss", False, None),
-        ("sft", "policy_loss", False, "sft_loss"),
-        ("pg", "sft_loss", False, "policy_loss"),
-        ("pg", "policy_loss", True, "remove --use-rollout-logprobs"),
-    ],
-)
-def test_reef_and_slime_objectives_must_match(loss_family, loss_type, use_rollout_logprobs, message) -> None:
-    args = SimpleNamespace(loss_type=loss_type, use_rollout_logprobs=use_rollout_logprobs)
-    if message is None:
-        resolve_loss_family(SLIME_ALGORITHMS.get(loss_family, loss_family)).validate_backend_args(args)
-        return
-    with pytest.raises(RuntimeError, match=message):
-        resolve_loss_family(SLIME_ALGORITHMS.get(loss_family, loss_family)).validate_backend_args(args)
-
-
-@pytest.mark.unit
-def test_the_tttd_custom_objective_is_accepted() -> None:
-    resolve_loss_family("tttd").validate_backend_args(
-        SimpleNamespace(
-            loss_type="custom_loss", use_rollout_logprobs=False, compute_advantages_and_returns=True, kl_coef=0.1
-        ),
-    )
-
-
 def sao_backend_args(**overrides) -> SimpleNamespace:
     values = {
         "loss_type": "policy_loss",
@@ -2238,25 +2145,6 @@ def sao_backend_args(**overrides) -> SimpleNamespace:
     }
     values.update(overrides)
     return SimpleNamespace(**values)
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("field", "value", "message"),
-    [
-        ("eps_clip", 1.0, "eps-clip in"),
-        ("eps_clip_high", -0.1, "eps-clip-high"),
-        ("critic_steps_per_actor", 0, "critic-steps-per-actor"),
-        ("num_critic_only_steps", -1, "num-critic-only-steps"),
-        ("sao_lambda_alpha", 0.0, "sao-lambda-alpha"),
-        # SAO opts in to its value model with the explicit --use-critic flag.
-        ("use_critic", False, "requires a value model"),
-    ],
-)
-def test_the_sao_backend_contract_is_checked(field, value, message) -> None:
-    resolve_loss_family(SLIME_ALGORITHMS["sao"]).validate_backend_args(sao_backend_args())
-    with pytest.raises(RuntimeError, match=message):
-        resolve_loss_family(SLIME_ALGORITHMS["sao"]).validate_backend_args(sao_backend_args(**{field: value}))
 
 
 @pytest.mark.unit

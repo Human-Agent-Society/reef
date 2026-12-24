@@ -9,11 +9,13 @@ import json
 import tarfile
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from aiohttp.test_utils import TestClient
 from tests.support.job_data import job_data_ref
+from tests.support.polling import async_wait_for_value
 from tests.support.task_service_stubs import task_for
 from tests.support.trajectory_uploads import (
     TOKEN,
@@ -54,9 +56,6 @@ def queued_job(job_id: str, scenario: str) -> NewWork:
     return NewWork(JOBS_QUEUE, job_id, scenario, job_kind("tinker"), JobPayload.of(job).to_json(), serial_key=scenario)
 
 
-from tests.support.polling import async_wait_for_value
-
-
 async def finished(client: TestClient, location: str) -> dict[str, Any]:
     async def read_status() -> dict[str, Any] | None:
         status = await (await client.get(location, headers=AUTH)).json()
@@ -64,7 +63,6 @@ async def finished(client: TestClient, location: str) -> dict[str, Any]:
 
     return await async_wait_for_value(
         read_status,
-        timeout_seconds=10.0,
         interval_seconds=0.05,
         message=f"{location} did not end",
     )
@@ -130,6 +128,110 @@ def test_an_import_from_a_uri_stores_tasks_and_trajectories_and_an_export_writes
         # An export's scenario is a string or null: another value is refused before the export is queued.
         refused = await client.post(f"{DATA}/exports", headers=AUTH, json={"uri": exported.as_uri(), "scenario": 5})
         assert refused.status == 400 and "scenario is a string or null" in await refused.text()
+
+    served(dispatcher, check)
+
+
+def test_an_export_by_set_writes_only_the_owners_benchmark_or_trajectory_set_items(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Force pagination so set exports page with ``after`` and ``MAX_QUERY_LIMIT``.
+    monkeypatch.setattr(data_transfer, "MAX_QUERY_LIMIT", 1)
+
+    def task_archive(*names: str) -> bytes:
+        buffer = io.BytesIO()
+        with tarfile.open(fileobj=buffer, mode="w:gz") as tar:
+            for port, name in enumerate(names, start=9000):
+                tar.add(write_harbor_task(task_for(name, "record-1", port), tmp_path / name), arcname=name)
+        return buffer.getvalue()
+
+    bench_export = tmp_path / "out" / "bench.tar.gz"
+    traj_export = tmp_path / "out" / "traj.tar.gz"
+    empty_export = tmp_path / "out" / "empty.tar.gz"
+    bench_export.parent.mkdir()
+    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+
+    async def check(client: TestClient) -> None:
+        other = "/reef/namespaces/globex/data"
+        # Upload tasks into acme and globex benchmarks.
+        for base, names, benchmarks in (
+            (DATA, ("task-a", "task-b"), ["bench-a"]),
+            (DATA, ("task-c",), ["bench-b"]),
+            (other, ("globex-task",), ["bench-a"]),
+        ):
+            response = await client.post(
+                f"{base}/tasks",
+                params={"metadata": json.dumps({"benchmarks": benchmarks})},
+                headers={**AUTH, "Content-Type": "application/gzip"},
+                data=task_archive(*names),
+            )
+            assert response.status == 201, await response.text()
+
+        # Upload trajectories into acme and globex trajectory sets.
+        assert (await upload_trajectories(client, AUTH, "t1", "t2", "t3", scenario=None, base=DATA)).status == 201
+        assert (await upload_trajectories(client, AUTH, "g1", scenario=None, base=other)).status == 201
+        for base, ids, set_name in (
+            (DATA, ["t1", "t2"], "day/1"),
+            (DATA, ["t3"], "day/2"),
+            (other, ["g1"], "day/1"),
+        ):
+            patched = await client.post(
+                f"{base}/metadata", headers=AUTH, json={"ids": ids, "patch": {"trajectory_sets": [set_name]}}
+            )
+            assert patched.status == 200, await patched.text()
+
+        # Export acme's benchmark.
+        bench_body = {"uri": bench_export.as_uri(), "set": {"kind": "benchmark", "name": "bench-a"}}
+        response = await client.post(f"{DATA}/exports", headers=AUTH, json=bench_body)
+        assert response.status == 202, await response.text()
+        status = await finished(client, f"{DATA}/exports/{(await response.json())['id']}")
+        assert status["state"] == "finished", status
+        assert status["request"] == bench_body
+        assert status["result"]["items"] == 2 and status["result"]["bytes"] > 0
+        with tarfile.open(bench_export) as tar:
+            manifest = [json.loads(line) for line in tar.extractfile("manifest.jsonl").read().splitlines()]
+            assert [entry["id"] for entry in manifest] == ["task-a", "task-b"]
+            for entry in manifest:
+                assert entry["kind"] == "task"
+                assert entry["metadata"]["owner"] == "acme"
+                assert entry["metadata"]["benchmarks"] == ["bench-a"]
+                assert f"{entry['path']}/task.toml" in tar.getnames()
+
+        # Export acme's trajectory set.
+        traj_body = {"uri": traj_export.as_uri(), "set": {"kind": "trajectory_set", "name": "day/1"}}
+        response = await client.post(f"{DATA}/exports", headers=AUTH, json=traj_body)
+        assert response.status == 202, await response.text()
+        status = await finished(client, f"{DATA}/exports/{(await response.json())['id']}")
+        assert status["state"] == "finished", status
+        assert status["request"] == traj_body
+        assert status["result"]["items"] == 2 and status["result"]["bytes"] > 0
+        with tarfile.open(traj_export) as tar:
+            manifest = [json.loads(line) for line in tar.extractfile("manifest.jsonl").read().splitlines()]
+            assert [entry["id"] for entry in manifest] == ["t1", "t2"]
+            for entry in manifest:
+                assert entry["kind"] == "trajectory"
+                assert entry["metadata"]["owner"] == "acme"
+                assert entry["metadata"]["trajectory_sets"] == ["day/1"]
+                assert json.loads(tar.extractfile(entry["path"]).read()) == atif(entry["id"])
+
+        # Export a set with no matching items for acme.
+        empty_body = {"uri": empty_export.as_uri(), "set": {"kind": "benchmark", "name": "missing"}}
+        response = await client.post(f"{DATA}/exports", headers=AUTH, json=empty_body)
+        assert response.status == 202, await response.text()
+        status = await finished(client, f"{DATA}/exports/{(await response.json())['id']}")
+        assert status["state"] == "finished" and status["result"]["items"] == 0, status
+        with tarfile.open(empty_export) as tar:
+            assert tar.extractfile("manifest.jsonl").read() == b""
+
+        # Invalid or conflicting set requests are refused before queuing.
+        for bad_body in (
+            {"uri": empty_export.as_uri(), "ids": ["t1"], "set": {"kind": "trajectory_set", "name": "day/1"}},
+            {"uri": empty_export.as_uri(), "set": {"kind": "benchmark", "name": "bench-a"}, "kind": "task"},
+            {"uri": empty_export.as_uri(), "set": {"kind": "benchmark", "name": "bench-a"}, "scenario": "math"},
+            {"uri": empty_export.as_uri(), "set": {"kind": "unknown", "name": "bench-a"}},
+            {"uri": empty_export.as_uri(), "set": None},
+        ):
+            assert (await client.post(f"{DATA}/exports", headers=AUTH, json=bad_body)).status == 400, bad_body
 
     served(dispatcher, check)
 
@@ -215,21 +317,30 @@ def test_a_retried_trajectory_import_stores_and_reports_nothing_twice(
         dispatcher.close()
 
 
-def test_an_item_archive_downloads_with_the_token_or_with_a_signed_url_alone(tmp_path: Path) -> None:
+def test_an_item_archive_downloads_with_the_token_or_with_a_signed_url_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = 1_800_000_000
+    monkeypatch.setattr("reef.core.http.auth.time", SimpleNamespace(time=lambda: now))
+
     async def check(client: TestClient) -> None:
+        nonlocal now
         assert (await upload_trajectories(client, AUTH, "t1", scenario=None, base=DATA)).status == 201
         archive = f"{DATA}/t1/archive"
         assert json.loads(await (await client.get(archive, headers=AUTH)).read()) == atif("t1")
         assert (await client.get(archive)).status == 401
 
         signed = await (await client.get(f"{archive}?signed=1&expires_in=60", headers=AUTH)).json()
-        assert signed["expires_at"] > time.time()
+        assert signed["expires_at"] == now + 60
         response = await client.get(signed["url"])
         assert response.status == 200 and json.loads(await response.read()) == atif("t1")
         # The signature opens that download alone, and only until it expires.
         assert (await client.get(signed["url"].replace("/t1/", "/t2/"))).status == 401
-        assert (await client.get(signed["url"].replace("expires=", "expires=1"))).status == 401
+        extended = signed["url"].replace(f"expires={now + 60}", f"expires={now + 120}")
+        assert (await client.get(extended)).status == 401
         assert (await client.get(f"{archive}?signed=1&expires_in=0", headers=AUTH)).status == 400
+        now += 61
+        assert (await client.get(signed["url"])).status == 401
 
     served(dispatcher_for(tmp_path, UploadRecipe()), check)
 

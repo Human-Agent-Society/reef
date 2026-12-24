@@ -24,15 +24,6 @@ RECIPE = SAO / "recipe"
 EXAMPLE = SAO / "examples" / "imo_answerbench"
 
 
-@pytest.fixture
-def reef(tmp_path: Path):
-    served = ServedReef(tmp_path / "reef")
-    try:
-        yield served
-    finally:
-        served.close()
-
-
 def rollouts(samples) -> list[tuple[str, float]]:
     """The reply and the reward of each sample, sorted."""
     return sorted((sample.trajectory["steps"][-1]["message"], trajectory_reward(sample)) for sample in samples)

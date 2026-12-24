@@ -32,7 +32,7 @@ from reef.core.trajectory.atif import make_trajectory
 from reef.core.trajectory.index import RecordLink, TrajectoryIndex, declared_parent
 from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.samples import SampleResult, TrajectorySample
-from reef.samples.base import Samples, SampleStage
+from reef.samples.base import Samples, SampleStage, is_unfinished_call
 from reef.samples.context import PipelineContext
 from reef.samples.sets import RecordSet
 
@@ -154,7 +154,8 @@ class TrajectoryStage(SampleStage):
     such as after a restart, does not wait again. At each ``advance``, in the order of the calls, a call whose run ended
     by then (``TrajectorySamples.run_ends_after``) forms the set of its run; a run whose end condition waits no time
     ends at the push of the record that makes it end: the calls on its path after the last cut,
-    without the calls that a retry replaced, which end. The stage then cuts the conversation at that call. A run that
+    without the calls that a retry replaced and the calls whose reply is unfinished (``is_unfinished_call``), which end.
+    The stage then cuts the conversation at that call. A run that
     holds a call of another set, as a branch from the middle of an earlier run does, or a call that the stage
     released, ends without a set, with its other calls.
 
@@ -235,7 +236,13 @@ class TrajectoryStage(SampleStage):
         path = self.trajectories.path(record_id)
         last_cut = max((position for position, call in enumerate(path[:-1]) if call in self.cuts), default=-1)
         span = path[last_cut + 1 :]
-        calls = [call for call in self.trajectories.trajectory(record_id) if call in span]
+        # An unfinished reply trains nothing, and the request of the call that follows it holds all that its call
+        # adds. So its call ends without a set, as a call that a retry replaced does.
+        calls = [
+            call
+            for call in self.trajectories.trajectory(record_id)
+            if call in span and not (call in self.inferences and is_unfinished_call(self.inferences[call]))
+        ]
         self.cuts.add(record_id)
         # A call that a retry replaced ends with the run, unless its own run may still end: the class's end condition
         # gives it an end time, as for a turn whose first answer keeps its slot.
@@ -261,8 +268,10 @@ class TrajectoryStage(SampleStage):
                 taken or unavailable,
             )
             return
-        run = TrajectorySet(set_id=record_id, calls=tuple(self.inferences[call] for call in calls))
-        self.form(replace(run, next_call=self.samples.next_state(run, self.next_call(record_id))))
+        if not calls:
+            return
+        run = TrajectorySet(set_id=calls[-1], calls=tuple(self.inferences[call] for call in calls))
+        self.form(replace(run, next_call=self.samples.next_state(run, self.next_call(calls[-1]))))
 
     def next_due(self) -> float | None:
         """The time at which the earliest waiting run ends, unless a call continues it first."""

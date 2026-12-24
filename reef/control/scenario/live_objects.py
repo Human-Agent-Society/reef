@@ -33,7 +33,8 @@ from reef.core.model_metadata import ModelMetadata
 from reef.core.snapshot import EMPTY_WEIGHTS
 from reef.harness.runs.harness_models import HarnessModels
 from reef.harness.runs.model_binding import ModelBinding
-from reef.inference.contracts import InferenceOwnerLostError, InferenceRuntime
+from reef.inference.contracts import InferenceRuntime
+from reef.inference.types import InferenceOwnerLostError
 from reef.protocol.base import ReefError
 from reef.samples.context import PipelineContext
 from reef.storage.coordination.work_queue import WorkQueue
@@ -47,6 +48,7 @@ from reef.train.component import (
     component_root,
 )
 from reef.train.harness_backend.facts import HARNESS_COMPONENT, HarnessFacts
+from reef.train.harness_backend.methods import build_method
 from reef.train.harness_backend.settings import HarnessDeploymentSettings
 from reef.train.objectives import check_objective_name
 
@@ -190,10 +192,12 @@ class LiveObjects:
       lock (``reef.control.trainers.recipe_calls.RecipeCalls``), or ``None`` in a process that makes none.
     - ``data_service`` is where recipe code reads a scenario's stores, the data service
       (``reef.storage.scenario.data_service.DataServiceReads``), or ``None`` to read them in this process.
-    - ``recipe_sources`` keeps the uploaded recipe directories that a recipe run names (``reef.recipe_sources``), or
+    - ``recipe_sources`` keeps the uploaded recipe directories that a recipe run names (``reef.recipe-sources``), or
       is None when the deployment keeps none.
+    - ``recipe_api_url`` is the http or https URL at which the scripts of a round reach control
+      (``reef.recipe-api-url``), or None when the deployment sets none.
     - ``recipe_host`` is where each trainer's recipe runs (``reef.control.recipe.host.RecipeHost``, the deployment's
-      ``reef.recipe_host``): in this process by default.
+      ``reef.recipe-host``): in this process by default.
     - ``samples_in_process`` is whether this process also runs the samples service. Its trainers then make the
       samples of a class that calls no model themselves, and send only the sets of a class that calls one
       (``reef.samples.base.Samples.model_call_concurrency``).
@@ -222,6 +226,7 @@ class LiveObjects:
     data_service: DataServiceReads | None = None
     recipe_host: RecipeHost = field(default_factory=InProcessHost)
     recipe_sources: RecipeSources | None = None
+    recipe_api_url: str | None = None
 
     def __post_init__(self) -> None:
         if self.runtime is not None and not isinstance(self.runtime, InferenceRuntime):
@@ -334,8 +339,15 @@ def harness_adapter(live: LiveObjects) -> str | None:
 
 
 def refuses_images(live: LiveObjects) -> bool:
-    """Whether the deployment trains weights. Weight training currently supports text only."""
+    """Whether the deployment refuses a record that holds an image: a record trains on its text only, so every
+    deployment that trains weights does."""
     return live.training_facts is not None
+
+
+def trained_modalities(live: LiveObjects) -> frozenset[str] | None:
+    """What the deployment's weight jobs can train on (``TrainingBackendFacts.modalities``), or None for a deployment
+    that trains no weights and so keeps any content."""
+    return None if live.training_facts is None else live.training_facts.modalities
 
 
 def check_recipe_objects(recipe: Recipe, live: LiveObjects) -> None:
@@ -407,7 +419,7 @@ def check_source_recipes(recipe: Recipe, live: LiveObjects, scenario: str) -> No
         if not isinstance(host, ProcessHost):
             raise RecipeConfigError(
                 f"the recipe names recipe source {source}, and this deployment runs recipes in the control process: "
-                "a recipe of a source runs in a process of its own (reef.recipe_host)"
+                "a recipe of a source runs in a process of its own (reef.recipe-host)"
             )
         if host.sources is None or not host.sources.contains(source):
             raise RecipeConfigError(
@@ -454,6 +466,22 @@ def check_harness_objects(recipe: Recipe, live: LiveObjects) -> None:
                 f"{type(one).__name__} evolves a harness, and the deployment has no harness section"
             )
         one.job_settings()
+
+
+def check_method_configs(recipe: Recipe) -> None:
+    """Check that the method of each harness recipe of ``recipe`` (``component_recipes``) builds from its
+    ``evolution.method.config``. Raise ``RecipeConfigError`` otherwise, with the method's message.
+
+    Purpose: a mount (``ScenarioRegistry.check_recipe``) runs it, not each load of a stored recipe. A scenario whose
+    stored recipe has a config that its method now refuses goes on serving, and the training service refuses its jobs
+    with the same message.
+    """
+    for _, one in component_recipes(recipe):
+        if isinstance(one, HarnessEvolutionRecipe):
+            try:
+                build_method(one.evolution.method, setting="evolution.method")
+            except (TypeError, ValueError, ReefError) as exc:
+                raise RecipeConfigError(str(exc)) from exc
 
 
 def check_recipe_components(recipe: Recipe, live: LiveObjects) -> None:
@@ -720,6 +748,7 @@ __all__ = [
     "LiveObjects",
     "ServedEndpoint",
     "check_harness_objects",
+    "check_method_configs",
     "check_recipe_components",
     "check_recipe_objects",
     "check_root_start",
@@ -734,5 +763,6 @@ __all__ = [
     "harness_served_model",
     "refuses_images",
     "scenario_components",
+    "trained_modalities",
     "weight_component_name",
 ]

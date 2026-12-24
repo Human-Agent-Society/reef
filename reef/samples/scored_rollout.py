@@ -14,9 +14,11 @@ The stage renders no tokens. The training service renders the sample with the mo
 
 from __future__ import annotations
 
+import math
+
 from reef.protocol.samples import TrajectorySample
 from reef.samples.recorded import SampleAssembly, SampleAssemblySettings
-from reef.samples.reports import ReportContext, ReportSamples
+from reef.samples.reports import ReportContext, ReportSamples, SkippedReport
 
 
 class ScoredRolloutSamples(ReportSamples):
@@ -26,8 +28,9 @@ class ScoredRolloutSamples(ReportSamples):
     inference records (``exclusive_sources``).
     Purpose: the ``pipeline.samples`` section of a recipe file names it, as SAO's examples do. ``make_sample``
     returns the rollout as a trajectory sample with the report's score as its reward, and the time of its last call
-    as the training metadata ``rollout_created_at``. It raises ``ValueError`` for a report without a finite score,
-    and for a report of several trajectories without ``accept_multi_turn_policy_samples``.
+    as the training metadata ``rollout_created_at``. A report without a finite score does not train
+    (``SkippedReport``). It raises ``ValueError`` for a report of several trajectories without
+    ``accept_multi_turn_policy_samples``: with that setting, the report trains.
     """
 
     settings_type = SampleAssemblySettings
@@ -35,11 +38,14 @@ class ScoredRolloutSamples(ReportSamples):
     # A rollout is the data of one report, so a report that ends releases its inference records with it.
     exclusive_sources = True
 
-    def make_sample(self, context: ReportContext) -> TrajectorySample:
+    def make_sample(self, context: ReportContext) -> TrajectorySample | SkippedReport:
+        if context.score is None or not math.isfinite(context.score):
+            return SkippedReport("it has no finite score")
+
         # 1. The rollout is the sample, and the report's score is its reward. The sample is the last call of
         #    the rollout: its request holds the earlier turns as context, and its reply trains. With
         #    ``accept_multi_turn_policy_samples`` the sample is every call, and every reply trains.
-        sample = SampleAssembly(self.settings).build(context, context.require_score())
+        sample = SampleAssembly(self.settings).build(context, context.score)
 
         # 2. The sample keeps the time of the rollout's last call. The training service can report from it how
         #    long a rollout waited before it trained, as SAO's ``sao/queue_age_s_*`` metrics do.

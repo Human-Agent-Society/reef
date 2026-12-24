@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import stat
 import sys
@@ -174,7 +175,7 @@ class FakeS3Client:
     def get_object(self, **request: str) -> dict[str, Any]:
         # boto3 names the request's fields Bucket and Key.
         self.downloads.append(request["Key"])
-        return {"Body": types.SimpleNamespace(read=lambda: self.objects[request["Key"]])}
+        return {"Body": io.BytesIO(self.objects[request["Key"]])}
 
     def download_file(self, bucket: str, key: str, filename: str) -> None:
         if self.fail:
@@ -222,6 +223,43 @@ def test_an_s3_uri_opens_every_object_under_its_prefix(tmp_path: Path, s3) -> No
         reader.open("s3://bucket/models/a")
     with pytest.raises(ArtifactSourceError, match="access denied"):
         copied(files, tmp_path / "failed")
+
+
+@pytest.mark.unit
+def test_s3_prefix_files_sha256_streams_in_chunks_without_unbounded_read(s3) -> None:
+    client, _ = s3
+    payload = b"0123456789abcdef" * 100
+    client.objects = {"models/a/weights.safetensors": payload}
+    read_sizes: list[int | None] = []
+    closed = False
+
+    class ChunkedBody:
+        def __init__(self, data: bytes) -> None:
+            self.data = data
+            self.offset = 0
+
+        def read(self, size: int | None = None) -> bytes:
+            assert size is not None and size > 0, "sha256 must stream with bounded reads"
+            read_sizes.append(size)
+            chunk = self.data[self.offset : self.offset + min(size, 128)]
+            self.offset += len(chunk)
+            return chunk
+
+        def close(self) -> None:
+            nonlocal closed
+            closed = True
+
+    real_get_object = client.get_object
+
+    def streaming_get_object(**request: str) -> dict[str, Any]:
+        real_get_object(**request)
+        return {"Body": ChunkedBody(payload)}
+
+    client.get_object = streaming_get_object  # type: ignore[method-assign]
+    files = S3Reader.from_config({}).open("s3://bucket/models/a")
+    assert files.sha256("weights.safetensors") == hashlib.sha256(payload).hexdigest()
+    assert closed is True
+    assert len(read_sizes) > 1 and all(size == 1 << 20 for size in read_sizes)
 
 
 @pytest.mark.unit

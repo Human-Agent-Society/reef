@@ -17,6 +17,8 @@ from typing import Any
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
+from tests.support.coordination import memory_coordination
+from tests.support.fixed_recipe import FixedRecipe
 from tests.support.harness_jobs import (
     COMPONENT,
     MODEL,
@@ -55,8 +57,9 @@ from tests.support.harness_service import (
     seed_root,
 )
 from tests.support.records import memory_records
-from tests.support.samples import data_storage, sample_store
+from tests.support.samples import sample_store
 from tests.support.strategies import resolve_task_scorer
+from tests.support.task_split import write_split_manifest
 from tests.support.trainers import recipe_trainer
 from tests.support.trajectories import recorded_trajectory
 
@@ -69,7 +72,6 @@ from reef.control.recipe.errors import RecipeConfigError
 from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.control.recipe.loading import load_recipe
 from reef.control.recipe.registry import recipe_class_for
-from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects, ServedEndpoint, harness_models, harness_served_model
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.pipeline_job_data import PipelineStores
@@ -81,7 +83,7 @@ from reef.core.plugins import PluginConfigError, PluginReference
 from reef.core.prompts import untrusted_text
 from reef.core.reports.scored_rollout import ScoredRolloutReport
 from reef.core.tasks.harbor import HarborTask, write_harbor_task
-from reef.core.tasks.split import TaskSplit, write_split_manifest
+from reef.core.tasks.split import TaskSplit
 from reef.evaluation.activation import AlwaysActivate, NeverActivate
 from reef.evaluation.harness.evaluator import HarnessCandidateEvaluator
 from reef.evaluation.harness.policy import ComparePolicy, FloorPolicy, NoEvaluationPolicy
@@ -105,7 +107,6 @@ from reef.samples.context import PipelineContext
 from reef.samples.reports import ReportSamples
 from reef.storage.data.items import NewItem
 from reef.storage.scenario.samples import StoredSample
-from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.harness_backend.backend import HarnessBackend
 from reef.train.harness_backend.component import HarnessTrainingComponent
@@ -249,7 +250,7 @@ INVALID_SETTINGS = {
     # The jobs class's job_samples sets the size of a step; the evolution section has no batch_size.
     "batch-size": ({"batch_size": 2}, "evolution: unknown config fields: batch_size"),
     "run-budget": ({"max_runs_per_step": -1}, r"evolution\.max_runs_per_step must be at least 0"),
-    "state-dir": ({"state_dir": " "}, r"harness\.state_dir must be a non-empty path"),
+    "state-dir": ({"state_dir": " "}, r"harness\.state-dir must be a non-empty path"),
     # The activation section decides whether a kept tree serves; these evolution settings are gone.
     "served-model": ({"models": {"served": {"url": "http://x", "model": "m"}}}, "may not name a model 'served'"),
     "policy": ({"evaluation": {"policy": "best"}}, r"evaluation\.policy must be one of compare, floor, none"),
@@ -258,7 +259,7 @@ INVALID_SETTINGS = {
     "floor-score": ({"evaluation": {"floor_score": 0}}, r"evaluation\.floor_score must be positive"),
     "repeats": ({"evaluation": {"repeats": 0}}, r"evaluation\.repeats must be at least 1"),
     "timeout": ({"evaluation": {"task_timeout_s": 0}}, r"evaluation\.task_timeout_s must be positive"),
-    "residue-type": ({"evaluation": {"forbid_residue": "maybe"}}, r"evaluation\.forbid_residue must be a valid bool"),
+    "residue-type": ({"evaluation": {"forbid_residue": "maybe"}}, r"evaluation\.forbid-residue must be a valid bool"),
     "collector-alone": (
         {"evaluation": {"collector": f"{SUPPORT}:NoCollection"}},
         r"collector applies only with evaluation\.collect_failures",
@@ -616,7 +617,7 @@ def test_each_step_evaluates_on_the_eval_split_of_the_imported_tasks_as_the_step
     configured, _ = from_config(evolution_config(binary=str(make_pi_binary(tmp_path)), state_dir=str(tmp_path / "c")))
     assert "evaluation_split" not in configured.stages().jobs.config
     root = tmp_path / "tasks"
-    with closing(data_storage()) as storage, closing(storage.open("s")) as session:
+    with closing(SQLiteScenarioStorage()) as storage, closing(storage.open("s")) as session:
         samples = sample_store(storage, "s", session)
 
         def import_task(name: str, split: str) -> StoredSample:
@@ -1097,23 +1098,25 @@ def task_order_score(task, result):
     return float(task == "task two")
 
 
-def test_evaluation_workers_run_both_sides_in_one_wave(tmp_path: Path) -> None:
-    """With more than one worker, evaluation runs of the candidate and the current tree run at once and
-    still report in task order."""
+def test_two_evaluation_workers_are_processes_that_run_both_sides_at_once(tmp_path: Path, caplog) -> None:
+    """With more than one worker, a run of the candidate and a run of the current tree run at once, and the scores
+    still come in task order. One worker runs in this process."""
     barrier = tmp_path / "barrier"
     barrier.mkdir()
     binary = tmp_path / "fake-pi-barrier"
+    # Each run names its side and waits until the other side runs too.
     binary.write_text(
-        "#!/usr/bin/env python3\nimport os,time\nfrom pathlib import Path\n"
-        f"barrier=Path({str(barrier)!r})\n"
-        "(barrier / str(os.getpid())).touch()\n"
-        "deadline=time.monotonic()+10\n"
-        "while len(list(barrier.iterdir())) < 4:\n"
-        "    if time.monotonic() > deadline: raise RuntimeError('workers did not overlap')\n"
-        "    time.sleep(0.01)\n"
-        "session=Path(os.environ['PI_CODING_AGENT_SESSION_DIR'])\n"
-        "session.mkdir(parents=True,exist_ok=True)\n"
-        "(session/'session.jsonl').write_text('{\"type\":\"agent_end\"}\\n')\n"
+        PI_FAKE.replace(
+            "session_dir.mkdir(parents=True, exist_ok=True)",
+            "session_dir.mkdir(parents=True, exist_ok=True)\n"
+            "import time\n"
+            f"barrier = Path({str(barrier)!r})\n"
+            "(barrier / ('candidate' if 'marker' in (package / 'rules.md').read_text() else 'current')).touch()\n"
+            "deadline = time.monotonic() + 30\n"
+            "while len(list(barrier.iterdir())) < 2:\n"
+            "    if time.monotonic() > deadline: raise RuntimeError('the two sides did not overlap')\n"
+            "    time.sleep(0.01)\n",
+        )
     )
     binary.chmod(0o755)
     recipe, live = harness_recipe(
@@ -1123,30 +1126,19 @@ def test_evaluation_workers_run_both_sides_in_one_wave(tmp_path: Path) -> None:
         score=task_order_score,
         tasks=("task one", "task two"),
     )
-    backend = backend_of(*rebuilt_recipe(recipe, live, worker_executor=ExecutorSettings(workers=4)))
+    with closing(backend_of(*rebuilt_recipe(recipe, live, worker_executor=ExecutorSettings(workers=1)))) as single:
+        assert single.evaluator.worker_pool.selection.settings.backend == "uni"
+    backend = backend_of(*rebuilt_recipe(recipe, live, worker_executor=ExecutorSettings(workers=2)))
     prepared = backend.prepare_job(JobData("demo:1"), HarnessState().to_json(), 0, head=head_of(backend))
     try:
-        evaluation = backend.evaluate(prepared.candidate)
-        assert len(list(barrier.iterdir())) == 4
+        assert backend.evaluator.worker_pool.requirements.gpus_per_worker == 0
+        with caplog.at_level("INFO"):
+            evaluation = backend.evaluate(prepared.candidate)
+        assert "executor=mp" in caplog.text
         assert flat(evaluation.metrics["candidate_scores"]) == [0.0, 1.0]
         assert flat(evaluation.metrics["current_scores"]) == [0.0, 1.0]
     finally:
         backend.close()
-
-
-@pytest.mark.parametrize("workers, expected", [(1, "uni"), (2, "mp")])
-def test_real_runs_run_on_the_selected_worker_backend(tmp_path, workers, expected, caplog):
-    recipe, live = harness_recipe(tmp_path, lambda workspace, services: MARKER, tasks=("task one", "task two"))
-    backend = backend_of(*rebuilt_recipe(recipe, live, worker_executor=ExecutorSettings(workers=workers)))
-    assert backend.evaluator.worker_pool.selection.settings.backend == expected
-    assert backend.evaluator.worker_pool.requirements.gpus_per_worker == 0
-    prepared = backend.prepare_job(JobData("demo:1"), HarnessState().to_json(), 0, head=head_of(backend))
-    with caplog.at_level("INFO"):
-        result = backend.evaluate(prepared.candidate)
-    assert flat(result.metrics["candidate_scores"]) == [1.0, 1.0]
-    assert flat(result.metrics["current_scores"]) == [0.0, 0.0]
-    assert f"executor={expected}" in caplog.text
-    backend.close()
 
 
 def run_worker_for(adapter: str, scorer) -> TaskEvaluationWorker:
@@ -1237,10 +1229,11 @@ def test_a_task_trial_that_never_ran_ranks_as_a_run_that_could_not_run() -> None
     # The trial never ran: the environment, not the tree, failed it.
     assert scored.score.is_failed and scored.failure is not None
     assert scored.failure.stage == "trial" and scored.failure.cause == "docker build failed"
-    # A verifier that ran and wrote nothing is the agent's loss: it scores through the scorer.
+    # A verifier that ran and wrote nothing gave no score: a 0 would judge the tree for the verifier's fault.
     wrote_nothing = TaskResult(exit_code=1, stdout="", stderr="", trajectory=(row(""),), residue=())
     scored = worker.score_result(wrote_nothing, "task one", MODELS)
-    assert scored.score == RolloutScore.scored(0.0) and scored.failure is not None and scored.failure.stage == "exit"
+    assert scored.score.is_failed and scored.failure is not None
+    assert scored.failure.stage == "verifier" and scored.failure.cause == "the verifier for 'task one' wrote no reward"
 
 
 def test_a_task_run_with_atif_steps_scores_by_its_verifier() -> None:
@@ -1523,7 +1516,7 @@ def test_a_sync_serves_at_once_and_is_the_training_start_after_a_restart(tmp_pat
         newest = last_made(scenario)
         assert newest.made_artifact and newest.snapshot.parent_revision == trained
         files = scenario.components.read_files(
-            scenario.snapshot_queries.artifact_for_version(newest.snapshot.revision)
+            scenario.repository.materialize(scenario.snapshot_queries.find_snapshot(newest.snapshot.revision)[0])
         )
         evolved = "".join(files.values())
         assert "marker person" in evolved and "marker r2" in evolved and "marker r1" not in evolved

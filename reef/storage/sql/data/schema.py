@@ -10,6 +10,8 @@ the tables of an earlier version (``reef.storage.sql.schema_upgrades``).
 from __future__ import annotations
 
 import json
+import logging
+import time
 from typing import Any
 
 from sqlalchemy import (
@@ -45,9 +47,13 @@ from sqlalchemy.sql.elements import ColumnElement
 
 from reef.core.work.data import MAX_QUERY_LIMIT
 from reef.protocol.base import canonical_json
+from reef.storage.data.item_kinds import json_digest
+from reef.storage.data.sets import MAX_SET_ATTRIBUTES_BYTES, SET_KEYS
 from reef.storage.sql.data.trajectory_nodes import trajectory_node_table
 from reef.storage.sql.schema_upgrades import SchemaStep
 from reef.storage.sql.setup import prefix_range
+
+logger = logging.getLogger(__name__)
 
 #: The table of the uses of items by scenarios.
 USES_TABLE = "data_item_use"
@@ -150,11 +156,11 @@ def item_columns() -> list[Column[Any]]:
 
 def data_tables(
     metadata: MetaData, *, sqlite: bool
-) -> tuple[Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table]:
+) -> tuple[Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table]:
     """Define ``data_item``, ``data_item_use``, ``data_record_node``, ``data_segment``, ``data_job_directory``,
     ``data_scenario``, ``data_record_loss``, ``data_collection``, ``data_scenario_hold``, ``data_item_set``,
-    ``data_deleted_item``, ``data_evaluation_call_total``, ``data_evaluation_call_total_fill`` and ``data_set`` in
-    ``metadata``. ``data_set`` has one row for each stored set of an owner (``StoredSet``): its kind and name, its
+    ``data_deleted_item``, ``data_evaluation_call_total``, ``data_evaluation_call_total_fill``, ``data_set`` and
+    ``data_segment_reclaim`` in ``metadata``. ``data_set`` has one row for each stored set of an owner (``StoredSet``): its kind and name, its
     source key or null, its attributes as JSON, and the time of its create. An owner has at most one set of a kind
     with a given source key.
     ``data_evaluation_call_total`` has one row for each attempt and ``Caller`` of an evaluation rollout with a counted
@@ -167,8 +173,9 @@ def data_tables(
     delete in seconds since the epoch. Its ``sequence`` is the item's, not a new one. ``data_item_set`` has one row
     for each set that an item is in (``held_sets``): the owner, the
     set's kind and name, and the item's sequence and ID. It changes with the item's metadata in one transaction.
-    ``data_scenario_hold`` has one row per hold of a set by a scenario of an owner, with the set's kind and name and
-    the hold's split (``ScenarioHolds.hold``); a scenario can hold one benchmark in both splits. ``data_collection`` has one row
+    ``data_scenario_hold`` has one row per hold of a set or a collection by a scenario of an owner, with the kind
+    (``HOLD_KINDS``) and the name of the set or collection and the hold's split (``ScenarioHolds.hold``); a scenario
+    can hold one benchmark or collection in both splits. ``data_collection`` has one row
     per ``TaskCollection`` of an owner, with its JSON. ``data_scenario`` has the current generation of each
     scenario of an owner (``DataStore.scenario_generation``). ``data_record_loss`` has the ``RecordLoss`` of each
     origin scenario of an owner whose record items ``RecordRetention.prune`` deleted. ``data_job_directory`` has the key of each job data directory and the time that a job last used it.
@@ -189,7 +196,10 @@ def data_tables(
     The ``SEGMENT_COLUMNS`` of ``data_item`` and ``data_record_node`` are NULL, or the segment line that holds the
     content of the row: then ``content_json`` of the item, or the JSON columns of the node, are NULL.
     ``data_segment`` has one row per segment that the store wrote: its owner, ID, creation time in seconds since the
-    epoch and size.
+    epoch and size. Only a segment with this row can get a reference (``check_segments``).
+    ``data_segment_reclaim`` has one row per segment whose delete started (``delete_unused_segments``): its owner, ID
+    and the time of the start. The delete moves the segment's row from ``data_segment`` to this table in one
+    transaction, so a segment is in at most one of the two tables.
     """
     sequence = (
         Column("sequence", Integer, primary_key=True)
@@ -245,6 +255,17 @@ def data_tables(
         Column("segment_id", Text, nullable=False),
         Column("created_at", Float, nullable=False),
         Column("byte_count", BigInteger, nullable=False),
+        PrimaryKeyConstraint("owner", "segment_id"),
+    )
+    # The table has no step and no version of its own, as ``data_set``: a Reef before it checks that the row of a
+    # segment is in ``data_segment`` before it refers to the segment, and that check also refuses a segment whose
+    # delete started here. So a deployment can mix the two.
+    segment_reclaims = Table(
+        "data_segment_reclaim",
+        metadata,
+        Column("owner", Text, nullable=False),
+        Column("segment_id", Text, nullable=False),
+        Column("reclaiming_at", Float, nullable=False),
         PrimaryKeyConstraint("owner", "segment_id"),
     )
     job_directories = Table(
@@ -373,6 +394,7 @@ def data_tables(
         call_totals,
         call_total_fill,
         stored_sets,
+        segment_reclaims,
     )
 
 
@@ -631,6 +653,176 @@ class DropTaskDigestMoves(SchemaStep):
             Table(name, tables).drop(connection, checkfirst=True)
 
 
+class CurrentNames(SchemaStep):
+    """Version 9 to 10 of the data tables (RFC #2667): the rows get the current names of two older forms, so that no
+    read translates them.
+
+    * An artifact item, in ``data_item`` or ``data_deleted_item``, whose content has the kind ``harness_plugin`` gets
+      the kind ``harness``. Its ``digest`` becomes the ``json_digest`` of the new content, as a create of that
+      content gives it. An artifact's content is always in ``content_json``, never in a segment.
+    * The trajectory set ``samples:<scenario>`` of an owner, which has items in ``data_item_set`` or deleted
+      trajectories in ``data_deleted_item`` that a restore puts in it, and is the set of the samples that the
+      stages of the scenario made before RFC #2047, gets that name as its source key, as ``record_samples_set``
+      reads it. When the owner has a stored set of this source key, nothing changes. Else a stored set of this
+      name without a source key gets the key. Else a new stored set of this name and key gets the attributes
+      ``{source: {kind: "record_samples", scenario}}``, unless these attributes are longer than
+      ``MAX_SET_ATTRIBUTES_BYTES``: then no stored set is made. A stored set of this name with another source key
+      stays as it is.
+
+    The step logs the number of artifact items and stored sets that it changed. The version changes, so that an
+    earlier Reef refuses the tables: it would write ``harness_plugin`` again.
+    """
+
+    def apply(self, connection: Connection, schema: str | None) -> None:
+        tables = MetaData(schema=schema)
+        artifact_count = 0
+        for name in ("data_item", "data_deleted_item"):
+            items = Table(
+                name,
+                tables,
+                Column("owner", Text),
+                Column("item_id", Text),
+                Column("kind", String(16)),
+                Column("digest", String(64)),
+                Column("content_json", Text),
+            )
+            after: tuple[str, str] | None = None
+            while True:
+                statement = select(items.c.owner, items.c.item_id, items.c.content_json).where(
+                    items.c.kind == "artifact", items.c.content_json.contains('"harness_plugin"', autoescape=True)
+                )
+                if after is not None:
+                    after_owner, after_item_id = after
+                    statement = statement.where(
+                        or_(
+                            items.c.owner > after_owner,
+                            and_(items.c.owner == after_owner, items.c.item_id > after_item_id),
+                        )
+                    )
+                rows = connection.execute(
+                    statement.order_by(items.c.owner, items.c.item_id).limit(MAX_QUERY_LIMIT)
+                ).all()
+                if not rows:
+                    break
+                moved: list[dict[str, Any]] = []
+                for row in rows:
+                    content = json.loads(row.content_json)
+                    if content.get("kind") != "harness_plugin":
+                        continue
+                    content["kind"] = "harness"
+                    moved.append(
+                        {
+                            "row_owner": row.owner,
+                            "row_item_id": row.item_id,
+                            "content_json": canonical_json(content),
+                            "digest": json_digest(content),
+                        }
+                    )
+                if moved:
+                    connection.execute(
+                        update(items)
+                        .where(items.c.owner == bindparam("row_owner"), items.c.item_id == bindparam("row_item_id"))
+                        .values(content_json=bindparam("content_json"), digest=bindparam("digest")),
+                        moved,
+                    )
+                    artifact_count += len(moved)
+                after = (rows[-1].owner, rows[-1].item_id)
+        item_sets = Table(
+            "data_item_set", tables, Column("owner", Text), Column("kind", String(16)), Column("name", Text)
+        )
+        stored_sets = Table(
+            "data_set",
+            tables,
+            Column("owner", Text),
+            Column("kind", String(16)),
+            Column("name", Text),
+            Column("source_key", Text),
+            Column("attributes_json", Text),
+            Column("created_at", Float),
+        )
+        prefix = "samples:"
+        keys = set(
+            connection.execute(
+                select(item_sets.c.owner, item_sets.c.name)
+                .where(
+                    item_sets.c.kind == "trajectory_set",
+                    func.substr(item_sets.c.name, 1, len(prefix)) == prefix,
+                )
+                .distinct()
+            ).tuples()
+        )
+        # A deleted trajectory keeps its sets in its metadata, and a restore puts it in them again.
+        deleted_items = Table(
+            "data_deleted_item",
+            MetaData(schema=schema),
+            Column("owner", Text),
+            Column("kind", String(16)),
+            Column("metadata_json", Text),
+        )
+        for deleted in connection.execute(
+            select(deleted_items.c.owner, deleted_items.c.metadata_json).where(
+                deleted_items.c.kind == "trajectory",
+                deleted_items.c.metadata_json.contains(f'"{prefix}', autoescape=True),
+            )
+        ):
+            keys.update(
+                (deleted.owner, name)
+                for name in json.loads(deleted.metadata_json).get(SET_KEYS["trajectory_set"], ())
+                if name.startswith(prefix)
+            )
+        set_count = 0
+        for owner, key in sorted(keys):
+            owned = (stored_sets.c.owner == owner, stored_sets.c.kind == "trajectory_set")
+            if connection.execute(select(stored_sets.c.name).where(*owned, stored_sets.c.source_key == key)).first():
+                continue
+            named = connection.execute(
+                select(stored_sets.c.source_key).where(*owned, stored_sets.c.name == key)
+            ).first()
+            if named is not None and named.source_key is not None:
+                logger.warning(
+                    "the data store upgrade left stored set %r of %r with its existing source key %r; "
+                    "future recorded samples will use a separate set for %r",
+                    key,
+                    owner,
+                    named.source_key,
+                    key,
+                )
+                continue
+            attributes = {"source": {"kind": "record_samples", "scenario": key[len(prefix) :]}}
+            if named is None and len(canonical_json(attributes).encode("utf-8")) > MAX_SET_ATTRIBUTES_BYTES:
+                # No stored set can have these attributes; ``record_samples_set`` refuses this scenario too.
+                continue
+            if named is None:
+                connection.execute(
+                    insert(stored_sets).values(
+                        owner=owner,
+                        kind="trajectory_set",
+                        name=key,
+                        source_key=key,
+                        attributes_json=canonical_json(attributes),
+                        created_at=time.time(),
+                    )
+                )
+            else:
+                connection.execute(update(stored_sets).where(*owned, stored_sets.c.name == key).values(source_key=key))
+            set_count += 1
+        logger.info(
+            "the data store upgrade gave %d artifact items the kind harness and %d stored sets their source key",
+            artifact_count,
+            set_count,
+        )
+
+
+class CollectionHolds(SchemaStep):
+    """Version 10 to 11 of the data tables: a row of ``data_scenario_hold`` can have the kind ``collection`` (RFC
+    #2658). The step moves no row: each earlier hold stays a hold of its benchmark or trajectory set. The version
+    changes all the same, so that an earlier Reef refuses the tables: it would refuse a collection hold when it lists
+    the holds of its scenario, and its writes of items and collections would not follow the hold."""
+
+    def apply(self, connection: Connection, schema: str | None) -> None:
+        return None
+
+
 #: The steps of the data tables, in the order of their versions: step ``n`` upgrades version ``n``.
 DATA_SCHEMA_STEPS: tuple[SchemaStep, ...] = (
     UsesWithHeldSets(),
@@ -641,6 +833,8 @@ DATA_SCHEMA_STEPS: tuple[SchemaStep, ...] = (
     DeletedItems(),
     TaskDigestMoves(),
     DropTaskDigestMoves(),
+    CurrentNames(),
+    CollectionHolds(),
 )
 
 

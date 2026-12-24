@@ -28,7 +28,7 @@ from typing import Any, Literal, Union, get_args, get_origin, get_type_hints
 import reef
 from reef.artifact.git_lfs import GitLFSSettings
 from reef.artifact.sources import S3ReaderSettings
-from reef.config.layout import deployment_config_arguments, public_name, translate_layout
+from reef.config.layout import deployment_config_arguments, translate_layout
 from reef.config.recipe_settings import recipe_config_arguments
 from reef.config.settings import service_config_arguments
 from reef.control.recipe.base import WeightTrainingRecipe
@@ -47,9 +47,6 @@ from reef.samples.generated_tasks.settings import GeneratedTaskSettings
 from reef.samples.sft import SFTSettings
 from reef.samples.trajectories import TrajectorySettings
 from reef.train.harness_backend.agent.method import AgentMethodSettings
-from reef.train.harness_backend.methods.ace.algorithm import ACESettings
-from reef.train.harness_backend.methods.gepa.algorithm import GEPASettings
-from reef.train.harness_backend.methods.reasoning_bank.algorithm import ReasoningBankSettings
 from reef.train.harness_backend.settings import EvolutionSettings, HarnessDeploymentSettings
 from reef.train.jobs.base import JobsSettings
 from reef.train.jobs.traces import TraceJobDataSettings
@@ -80,7 +77,6 @@ class Table:
     With ``own_fields_only``, the block leaves out the fields that ``settings_type`` inherits, because
     another block lists them. ``omitted`` names the fields that a config cannot set, each with the reason.
     ``undeclared`` gives the help of a field that the class reads by hand and so declares without one.
-    With ``underscores``, the keys keep the underscores of the field names, for a section that refuses hyphens.
     """
 
     prefix: str
@@ -89,7 +85,6 @@ class Table:
     own_fields_only: bool = False
     omitted: Mapping[str, str] = dataclasses.field(default_factory=dict)
     undeclared: Mapping[str, str] = dataclasses.field(default_factory=dict)
-    underscores: bool = False
 
 
 @dataclass(frozen=True)
@@ -234,8 +229,8 @@ DEPLOYMENT_FILE_SECTIONS = (
         ("observability",),
         "Experiment tracking and record tracing.",
         (
-            Table("observability.wandb", WandbSettings, "These keys take underscores only.", underscores=True),
-            Table("observability.tracing", TracingSettings, "These keys take underscores only.", underscores=True),
+            Table("observability.wandb", WandbSettings),
+            Table("observability.tracing", TracingSettings),
         ),
     ),
 )
@@ -283,13 +278,6 @@ RECIPE_FILE_SECTIONS = (
                 AgentMethodSettings,
                 "With ``method.module: reef.plugins.training_backend:AgentMethod``.",
             ),
-            Table("recipe.config.evolution.method.config", ACESettings, "With the built-in ``method.module: ace``."),
-            Table("recipe.config.evolution.method.config", GEPASettings, "With the built-in ``method.module: gepa``."),
-            Table(
-                "recipe.config.evolution.method.config",
-                ReasoningBankSettings,
-                "With the built-in ``method.module: reasoning_bank``.",
-            ),
         ),
     ),
 )
@@ -313,7 +301,10 @@ PARTS = (
 
 #: Top-level keys whose default the deploy layer takes from another key. The declared default applies only to
 #: a Python caller that builds the settings itself, so the page names the other key.
-DERIVED_DEFAULTS = {"inference.retry-timeout-s": "``inference.timeout-s``"}
+DERIVED_DEFAULTS = {
+    "inference.retry-timeout-s": "``inference.timeout-s``",
+    "inference.upstream-api": "openai, else the first of ``inference.upstream-apis``",
+}
 
 #: Settings classes that the page does not list, each with the reason.
 EXCLUDED = {
@@ -408,7 +399,7 @@ def table_rows(table: Table) -> list[str]:
         if default is dataclasses.MISSING and field.default_factory is not dataclasses.MISSING:
             default = field.default_factory()
         rows += row(
-            f"{table.prefix}.{field.name if table.underscores else field.name.replace('_', '-')}",
+            f"{table.prefix}.{field.name.replace('_', '-')}",
             type_name(hints[field.name]),
             default,
             field.metadata["config_help"] if declared else table.undeclared[field.name],
@@ -431,7 +422,7 @@ def top_level_rows() -> dict[str, list[str]]:
     seeds = translate_layout({})
     rows: dict[str, list[str]] = {}
     for argument in (*service_config_arguments(), *recipe_config_arguments(), *deployment_config_arguments()):
-        key = public_name(argument)
+        key = argument.public_name
         default = lookup(seeds, argument.path)
         if default is dataclasses.MISSING and not argument.required:
             default = argument.default

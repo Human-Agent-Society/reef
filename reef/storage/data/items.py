@@ -20,15 +20,30 @@ from reef.storage.data.tasks import SPLIT_NAMES
 
 
 class ItemConflictError(ResourceConflictError):
-    """An item ID that the owner already stores with other content."""
+    """An item ID that the owner already stores with other content.
+
+    Its code is ``item_conflict``.
+    """
+
+    code = "item_conflict"
 
 
 class ItemNotFoundError(MissingResourceError):
-    """An item ID that the owner does not store."""
+    """An item ID that the owner does not store.
+
+    Its code is ``item_not_found``.
+    """
+
+    code = "item_not_found"
 
 
 class ScenarioArchivedError(ReefError):
-    """A write of record items for a generation of their scenario that is no longer current."""
+    """A write of record items for a generation of their scenario that is no longer current.
+
+    Its code is ``scenario_archived``.
+    """
+
+    code = "scenario_archived"
 
 
 @dataclass(frozen=True)
@@ -91,10 +106,10 @@ class ItemGroup:
     sequence of the group's items, so ``first_sequence <= last_sequence``. ``metadata`` is the metadata of the item at
     ``first_sequence``.
 
-    The items of one set (``DataStore.sets``) are a group too: ``value`` is then the set's name.
+    The items of one set are a group too: ``value`` is then the set's name.
 
-    Purpose: ``DataStore.groups`` and ``DataStore.sets`` return it. A client lists the groups or the sets of an
-    owner's items without reading each item.
+    Purpose: ``DataStore.groups`` returns it, and ``DataStore.sets`` makes each ``ListedSet`` with items from one.
+    A client lists the groups or the sets of an owner's items without reading each item.
     """
 
     value: str | None

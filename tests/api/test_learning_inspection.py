@@ -6,6 +6,7 @@ import asyncio
 from dataclasses import replace
 
 from aiohttp.test_utils import TestClient, TestServer
+from tests.support.coordination import memory_coordination
 
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.api.app import create_app
@@ -16,7 +17,6 @@ from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.scenario.commit_history import CommitHistoryScenarioStore
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.records import RecordRetention
-from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.data.store import SQLiteDataStore
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 

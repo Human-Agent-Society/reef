@@ -1,8 +1,11 @@
-"""Inferences of one agent conversation, whose requests resend the earlier turns (RFC #1054)."""
+"""Inferences of one agent conversation, whose requests resend the earlier turns (RFC #1054), and their record
+items (``calls``)."""
 
 from __future__ import annotations
 
 from reef.protocol.records import AgentRecord, RequestType
+from reef.storage.data.items import NewItem
+from reef.storage.scenario.record_items import record_item
 
 
 def turn(index: int, filler: str = "") -> dict[str, str]:
@@ -48,3 +51,8 @@ def conversation(
         },
         created_at=created_at,
     )
+
+
+def calls(*turns: int) -> list[NewItem]:
+    """The record items of calls of one conversation of the scenario ``coding``, with ``turns`` turns each."""
+    return [record_item(conversation(f"call-{count}", count, scenario="coding")) for count in turns]

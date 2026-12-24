@@ -22,12 +22,13 @@ import math
 import os
 import re
 import sys
+import threading
 import urllib.parse
 import urllib.request
 import uuid
 from abc import ABC, abstractmethod
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -41,8 +42,7 @@ from reef.core.tasks.split import TaskSplitError, manifest_task_paths
 from reef.execution.sandbox.prepared_images import TaskImages
 from reef.execution.sandbox.remote import REMOTE_TASK_ENVIRONMENTS
 from reef.execution.sandbox.task_environment import HarborEnvironmentConfig, environment_config
-from reef.execution.scheduler import AsyncRolloutScheduler
-from reef.harness.capture import CaptureObserver, CaptureProxy
+from reef.harness.capture import CaptureObserver, SharedCaptureProxy
 from reef.protocol.evaluation.scores import RolloutScore
 from reef.protocol.samples.generator import RolloutTurn, TaskRollout
 
@@ -222,6 +222,13 @@ def rollout_reward(rewards: Mapping[str, float]) -> float | None:
     return float(value)
 
 
+def missing_reward_error(rewards: Mapping[str, object]) -> str | None:
+    """The error when ``rewards`` has entries without Harbor's primary ``reward`` entry, else None."""
+    if rewards and primary_reward(rewards) is None:
+        return f"the verifier wrote {', '.join(sorted(rewards))} and no reward entry"
+    return None
+
+
 def task_identity(task_path: Path) -> dict[str, str]:
     """What names the task in a report: its directory name and path, plus the reef digest when it carries one."""
     identity = {"name": task_path.name, "path": str(task_path)}
@@ -397,6 +404,47 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
         self.work_dir.mkdir(parents=True, exist_ok=True)
         self.lab: TaskLab = lab if lab is not None else ReefEvalLab(self.work_dir / "lab")
         self.client = ReefClient(self.reef_url, token=token)
+        self.shared_proxy: SharedCaptureProxy | None = None
+        self.shared_proxy_lock = threading.Lock()
+        self.shared_proxy_users = 0
+
+    @contextlib.contextmanager
+    def shared_capture_proxy(self) -> Iterator[SharedCaptureProxy]:
+        """Keep one ``SharedCaptureProxy`` running while one or more trials or batches share it."""
+        with self.shared_proxy_lock:
+            if self.shared_proxy is None:
+                proxy = SharedCaptureProxy(listen_host="0.0.0.0" if self.agent_host else "127.0.0.1")
+                proxy.start()
+                self.shared_proxy = proxy
+            else:
+                proxy = self.shared_proxy
+            self.shared_proxy_users += 1
+        try:
+            yield proxy
+        finally:
+            to_stop: SharedCaptureProxy | None = None
+            with self.shared_proxy_lock:
+                self.shared_proxy_users -= 1
+                if self.shared_proxy_users == 0 and self.shared_proxy is not None:
+                    to_stop = self.shared_proxy
+                    self.shared_proxy = None
+            if to_stop is not None:
+                to_stop.stop()
+
+    def close(self) -> None:
+        """Stop the shared capture proxy if it is still running."""
+        with self.shared_proxy_lock:
+            to_stop = self.shared_proxy
+            self.shared_proxy = None
+            self.shared_proxy_users = 0
+        if to_stop is not None:
+            to_stop.stop()
+
+    def __enter__(self) -> TaskRolloutRunner:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
 
     @property
     def agent_name(self) -> str:
@@ -415,16 +463,12 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
         """Run one rollout of each request's task directory, ``concurrency`` at a time, in request order."""
 
         async def run_all() -> list[TaskRollout]:
-            scheduler = AsyncRolloutScheduler(max_sandboxes=self.concurrency, max_model_calls=self.concurrency)
-            try:
-                return await self.run_rollouts_async(requests, scheduler)
-            finally:
-                await scheduler.close()
+            return await self.run_rollouts_async(requests, asyncio.Semaphore(self.concurrency))
 
         return asyncio.run(run_all())
 
     async def run_rollouts_async(
-        self, requests: Sequence[RolloutRequest], slots: asyncio.Semaphore | AsyncRolloutScheduler
+        self, requests: Sequence[RolloutRequest], slots: asyncio.Semaphore
     ) -> list[TaskRollout]:
         """``run_rollouts`` in a running event loop: each rollout holds one of ``slots`` while it runs.
 
@@ -460,19 +504,8 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
             for task_path, count in Counter(task_paths).items()
             if count > 1 and self.builds_environment_first(task_path)
         ]
-        # An external semaphore is the caller's concurrency bound; size the local cap so it never throttles below it.
-        external_limit = max(self.concurrency, len(task_paths) + len(build_task_paths))
-        scheduler = (
-            slots
-            if isinstance(slots, AsyncRolloutScheduler)
-            else AsyncRolloutScheduler(
-                max_sandboxes=external_limit,
-                max_model_calls=external_limit,
-                sandbox_semaphore=slots,
-            )
-        )
         builds = {
-            task_path: asyncio.ensure_future(self.build_task_environment(task_path, scheduler))
+            task_path: asyncio.ensure_future(self.build_task_environment(task_path, slots))
             for task_path in build_task_paths
         }
 
@@ -492,11 +525,12 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
                     trial_uri=None,
                 )
 
-            async def execute_rollout() -> TaskRollout:
+            async with slots:
                 return await self.run_async(task_path)
 
-            return await scheduler.run_sandbox(execute_rollout)
-
+        if self.policy_model is not None:
+            with self.shared_capture_proxy():
+                return list(await asyncio.gather(*(run_one(task_path) for task_path in task_paths)))
         return list(await asyncio.gather(*(run_one(task_path) for task_path in task_paths)))
 
     def trial_environment(self, task_path: Path) -> HarborEnvironmentConfig:
@@ -520,7 +554,7 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
             return False
         return self.task_images is None or not self.task_images.has_images(task_path)
 
-    async def build_task_environment(self, task_path: Path, slots: asyncio.Semaphore | AsyncRolloutScheduler) -> str:
+    async def build_task_environment(self, task_path: Path, slots: asyncio.Semaphore) -> str:
         """Start and stop the task's environment, holding one of ``slots``: "", or the error of the second failed try.
 
         The build gets the environment config of the task's rollouts (``trial_environment``).
@@ -528,13 +562,8 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
         error = ""
         environment = self.trial_environment(task_path)
         for _ in range(2):
-            if isinstance(slots, AsyncRolloutScheduler):
-                error = await slots.run_sandbox(
-                    lambda: self.lab.build_environment(task_path, overrides={"environment": environment})
-                )
-            else:
-                async with slots:
-                    error = await self.lab.build_environment(task_path, overrides={"environment": environment})
+            async with slots:
+                error = await self.lab.build_environment(task_path, overrides={"environment": environment})
             if not error:
                 break
         return error
@@ -605,8 +634,9 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
             if exited:
                 error = f"the agent made no model call: {exited}"
         reward = rollout_reward(row.rewards)
-        if row.rewards and primary_reward(row.rewards) is None and not error:
-            error = f"the verifier wrote {', '.join(sorted(row.rewards))} and no reward entry"
+        missing_reward = missing_reward_error(row.rewards)
+        if missing_reward is not None and not error:
+            error = missing_reward
         if reward is None and self.verifier_timeout_reward is not None and verifier_timed_out(row.trial_uri):
             reward = self.verifier_timeout_reward
         report_ids: tuple[str, ...] = ()
@@ -657,26 +687,25 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
         overrides: Mapping[str, object],
         inference_url: str | None,
     ) -> tuple[RolloutRow, list[dict[str, Any]]]:
-        """Run the trial ``rollout_id`` with a capture proxy that sends the agent's calls to ``model`` on to
+        """Run the trial ``rollout_id`` through the shared capture proxy that sends calls to ``model`` on to
         ``inference_url``, or to ``reef_url`` when it is None; return its row and the captured calls."""
-        proxy = CaptureProxy(
-            inference_url if inference_url is not None else self.reef_url,
-            self.scenario,
-            self.token,
-            tags=tags,
-            listen_host="0.0.0.0" if self.agent_host else "127.0.0.1",
-            is_unrecorded=self.is_unrecorded,
-            observer=self.capture_observer,
-            keeps_bodies=self.keeps_turns or not self.is_unrecorded,
-        )
-        proxy.start()
-        try:
-            base_url = f"http://{self.agent_host or '127.0.0.1'}:{proxy.port}"
-            agent = bound_agent(self.agent, model=model, base_url=base_url, api_key=PLACEHOLDER_API_KEY)
-            row = await self.lab.run(task_path, agent, key=rollout_id, tags=tags, overrides=overrides)
-        finally:
-            turns = proxy.drain()
-            proxy.stop()
+        with self.shared_capture_proxy() as proxy:
+            proxy.register_trial(
+                rollout_id,
+                upstream=inference_url if inference_url is not None else self.reef_url,
+                scenario=self.scenario,
+                token=self.token,
+                tags=tags,
+                is_unrecorded=self.is_unrecorded,
+                observer=self.capture_observer,
+                keeps_bodies=self.keeps_turns or not self.is_unrecorded,
+            )
+            try:
+                base_url = f"http://{self.agent_host or '127.0.0.1'}:{proxy.port}/t/{rollout_id}"
+                agent = bound_agent(self.agent, model=model, base_url=base_url, api_key=PLACEHOLDER_API_KEY)
+                row = await self.lab.run(task_path, agent, key=rollout_id, tags=tags, overrides=overrides)
+            finally:
+                turns = proxy.unregister_trial(rollout_id)
         return row, turns
 
     def report(

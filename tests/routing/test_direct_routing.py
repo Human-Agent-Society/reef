@@ -39,7 +39,7 @@ import reef.routing.preview as routing_preview
 from reef.config.settings import ServiceSettings
 from reef.control.api.app import CONTROL_APPLICATION, create_app
 from reef.control.dispatcher import Dispatcher
-from reef.core.http.errors import translate_error
+from reef.core.http.errors import translate_error, translate_model_error
 from reef.core.http.web import MAX_REQUEST_BYTES
 from reef.core.http.wire import ROLLOUT_HEADER
 from reef.deploy.server.startup import build_app
@@ -405,9 +405,8 @@ def test_routed_rollout_calls_are_refused_before_selection(tmp_path: Path, manag
     asyncio.run(run())
 
 
-@pytest.mark.parametrize(
-    ("headers", "body", "status", "code"),
-    [
+def test_forged_conflicting_or_cross_scenario_requests_never_reach_a_model(tmp_path: Path) -> None:
+    refused_requests = [
         ([("x-reef-routing-version", "forged")], None, 400, "reserved_header"),
         ([("x-selected-model", "teacher")], None, 400, "reserved_header"),
         ([("x-reef-sr-decision", "teacher_requested")], None, 400, "reserved_header"),
@@ -423,34 +422,31 @@ def test_routed_rollout_calls_are_refused_before_selection(tmp_path: Path, manag
         ([], b'{"model":"auto","messages":[],"temperature":NaN}', 400, "non-finite"),
         ([], b'{"model":"auto","messages":[{"role":"user","content":"x"}],"x":1e999}', 400, "non-finite"),
         ([], b'["model"]', 400, "one JSON object"),
-    ],
-)
-def test_forged_conflicting_or_cross_scenario_requests_never_reach_a_model(
-    tmp_path: Path, headers: list[tuple[str, str | None]], body: bytes | None, status: int, code: str
-) -> None:
+    ]
+
     async def run() -> None:
         async with routed_service(tmp_path) as service:
-            sent = CIMultiDict(routing_headers())
-            sent["Content-Type"] = "application/json"
-            for name, value in headers:
-                if value is None:
-                    sent.popall(name)
-                else:
-                    sent.add(name, value)
-            data = body or b'{"model":"auto","messages":[{"role":"user","content":"x"}]}'
-            response = await service.client.post("/v1/chat/completions", headers=sent, data=data)
-            assert response.status == status
-            assert code in await response.text()
-            assert service.provider.received == [] and service.router.selections == []
-            assert "x-reef-agent-record-id" not in response.headers
-            assert service.dispatcher.scenarios.list() == ()
+            for headers, body, status, code in refused_requests:
+                sent = CIMultiDict({**routing_headers(), "Content-Type": "application/json"})
+                for name, value in headers:
+                    if value is None:
+                        sent.popall(name)
+                    else:
+                        sent.add(name, value)
+                data = body or b'{"model":"auto","messages":[{"role":"user","content":"x"}]}'
+                response = await service.client.post("/v1/chat/completions", headers=sent, data=data)
+                text = await response.text()
+                assert response.status == status, (headers, body, text)
+                assert code in text, (headers, body, text)
+                assert service.provider.received == [] and service.router.selections == []
+                assert "x-reef-agent-record-id" not in response.headers
+                assert service.dispatcher.scenarios.list() == ()
 
     asyncio.run(run())
 
 
-@pytest.mark.parametrize(
-    ("method", "path"),
-    [
+def test_a_routed_deployment_serves_only_chat_reports_and_health(tmp_path: Path) -> None:
+    refused_routes = [
         ("POST", "/v1/responses"),
         ("POST", "/v1/messages"),
         ("POST", "/reef/records"),
@@ -461,22 +457,34 @@ def test_forged_conflicting_or_cross_scenario_requests_never_reach_a_model(
         ("POST", "/reef/scenarios/coding/artifacts"),
         ("POST", "/reef/scenarios/coding/artifacts/artifact-1/v1/chat/completions"),
         ("POST", "/reef/scenarios/coding/update"),
+        ("POST", "/reef/scenarios/coding/models/judge/v1/chat/completions"),
         ("GET", "/reef/scenarios/coding/samples"),
         ("GET", "/reef/scenarios/coding/buffer"),
         ("POST", "/reef/scenarios/coding/buffer/insert"),
         ("POST", "/reef/scenarios/coding/buffer/remove"),
         ("GET", "/reef/lifecycle"),
         ("POST", "/reef/lifecycle"),
-    ],
-)
-def test_a_routed_deployment_serves_only_chat_reports_and_health(tmp_path: Path, method: str, path: str) -> None:
+    ]
+
     async def run() -> None:
         async with routed_service(tmp_path, managed=True) as service:
-            response = await service.client.request(method, path, headers=routing_headers(), json={"model": "auto"})
-            assert response.status == 404
-            # The lifecycle stays private even with its own token; on public TCP that token opens nothing.
-            control = await service.client.request(method, path, headers=CONTROL_HEADERS, json={})
-            assert control.status == 401
+            for method, path in refused_routes:
+                response = await service.client.request(
+                    method, path, headers=routing_headers(), json={"model": "auto"}
+                )
+                assert response.status == 404, (method, path)
+                body = await response.json()
+                assert body["error"]["code"] == "not_found" and body["request_id"] == response.headers["X-Request-ID"]
+                # The lifecycle stays private even with its own token; on public TCP that token opens nothing.
+                control = await service.client.request(method, path, headers=CONTROL_HEADERS, json={})
+                assert control.status == 401, (method, path)
+            # Unsupported writes keep the 404 JSON envelope even while managed admission is stopping.
+            service.client.app[REQUEST_ACCEPTANCE].owner_lost()
+            stopping = await service.client.post("/reef/lifecycle", headers=routing_headers(), json={})
+            assert stopping.status == 404
+            stopping_body = await stopping.json()
+            assert stopping_body["error"]["code"] == "not_found"
+            assert stopping_body["request_id"] == stopping.headers["X-Request-ID"]
             assert service.provider.received == [] and service.router.selections == []
             assert service.dispatcher.scenarios.list() == ()
             assert (await service.client.get("/healthz")).status == 200
@@ -940,9 +948,14 @@ def test_startup_fails_when_a_readiness_preview_is_unusable(tmp_path: Path) -> N
 
 @pytest.mark.parametrize("status", [400, 403, 409, 413, 429, 502, 503, 504])
 def test_every_routing_failure_status_has_an_http_answer(status: int) -> None:
-    translated = translate_error(RoutingRequestError("message", code="routing_code", status=status))
+    error = RoutingRequestError("message", code="routing_code", status=status)
+    translated = translate_error(error)
     assert translated is not None and translated.status == status
-    assert translated.text == "routing_code: message"
+    assert json.loads(translated.text)["error"]["code"] == "routing_code"
+    # A model route keeps the text that model clients read.
+    answered = translate_model_error(error)
+    assert answered is not None and answered.status == status
+    assert answered.text == "routing_code: message"
 
 
 def control_file(tmp_path: Path, **fields: object) -> Path:
@@ -978,7 +991,7 @@ def test_routing_runs_only_as_a_managed_deployment(tmp_path: Path) -> None:
     managed = LifecycleSettings(
         "deployment", "generation", "control", "s", selection_token=SELECTION_TOKEN, control_socket="/tmp/reef.sock"
     )
-    with pytest.raises(ValueError, match="sr_management_port"):
+    with pytest.raises(ValueError, match="sr-management-port"):
         build_app(
             ServiceSettings(routing_manifest=str(path), tokens=("service",), port=50053),
             environ={},

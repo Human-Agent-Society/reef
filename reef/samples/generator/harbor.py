@@ -20,7 +20,6 @@ from __future__ import annotations
 import fnmatch
 import hashlib
 import json
-import os
 import re
 import shutil
 from collections.abc import Mapping
@@ -30,7 +29,7 @@ from pathlib import Path
 from reef.core.errors import InternalError
 from reef.core.tasks.harbor import HarborTask, primary_reward
 from reef.execution.processes import CURRENT_PROCESS_SCOPE, ProcessRequest, ProcessScope, ProcessScopeClosedError
-from reef.execution.sandbox.harbor_cli import FAILURE_OUTPUT_CHARS, failure_output, harbor_command
+from reef.execution.sandbox.harbor_cli import FAILURE_OUTPUT_CHARS, failure_output, harbor_command, harbor_environment
 from reef.execution.sandbox.prepared_images import TaskImages
 from reef.protocol.samples.generator import SKILL_PATTERN, OracleResult
 from reef.samples.generator.designer import HarborReply
@@ -191,7 +190,7 @@ def missing_copy_sources(dockerfile: str, environment: Mapping[str, str]) -> lis
     missing: list[str] = []
     for line in dockerfile_logical_lines(dockerfile):
         for source in copy_sources(line):
-            path = source[2:] if source.startswith("./") else source
+            path = source.removeprefix("./")
             path = path.rstrip("/")
             if path in ("", "."):
                 continue
@@ -371,7 +370,7 @@ def run_harbor_agent(
             ProcessRequest(
                 argv=tuple(command),
                 cwd=Path.cwd(),
-                env=dict(os.environ),
+                env=harbor_environment(),
                 timeout_seconds=timeout_s,
                 grace_seconds=STOP_GRACE_S,
             )

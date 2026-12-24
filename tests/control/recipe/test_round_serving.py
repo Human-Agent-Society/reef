@@ -16,18 +16,13 @@ from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingCompon
 from tests.support.trajectory_uploads import UploadComponent, dispatcher_for
 
 from reef.artifact.backend import DefaultStart
-from reef.control.operations import recipe_actions
-from reef.control.operations.evaluation_results import EvaluationResults
+from reef.control.evaluations.results import EvaluationResults
+from reef.control.operations import recipe_actions, recipe_sets
 from reef.control.recipe.base import Recipe
-from reef.control.recipe.round_loop import RoundLoop
-from reef.control.recipe.round_store import (
-    RecipeRun,
-    RoundRecord,
-    ScenarioRounds,
-    scenario_recipe_rounds,
-    scenario_recipe_runs,
-)
-from reef.control.recipe.round_training import round_request_id
+from reef.control.recipe.rounds.loop import RoundLoop
+from reef.control.recipe.rounds.models import RecipeRun, RoundRecord
+from reef.control.recipe.rounds.store import ScenarioRounds, scenario_recipe_rounds, scenario_recipe_runs
+from reef.control.recipe.rounds.training import round_request_id
 from reef.control.recipe.sources import DirectorySources, source_digest
 from reef.control.scenario.artifact_changes import ArtifactChanges
 from reef.control.scenario.scenario_artifacts import ScenarioArtifactCatalog
@@ -133,7 +128,7 @@ class RoundRun:
             inference(f"i-{key}", scenario="s", messages=[{"role": "user", "content": key}], response=REPLY)
         )
         body = {"key": key, "records": [f"i-{key}"]}
-        return str(recipe_actions.register_set(self.dispatcher, self.credential(), body)["set"])
+        return str(recipe_sets.register_set(self.dispatcher, self.credential(), body)["set"])
 
     def file_training(self, key: str) -> None:
         body = {"key": key, "sets": [{"name": self.register(key)}]}
@@ -246,8 +241,19 @@ def stop_control(monkeypatch: pytest.MonkeyPatch, stop: str) -> None:
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("person", ["nothing", "goes-back", "activates-another"])
-@pytest.mark.parametrize("stop", list(STOPS))
+@pytest.mark.parametrize(
+    ("stop", "person"),
+    [
+        ("before-the-activation", "nothing"),
+        ("before-the-activation", "goes-back"),
+        ("before-the-activation", "activates-another"),
+        ("after-the-activation", "goes-back"),
+        ("after-the-activation", "activates-another"),
+        # The later stops only repeat writes of the same decision.
+        ("after-the-summary", "goes-back"),
+        ("after-the-carry", "nothing"),
+    ],
+)
 def test_a_decision_that_runs_again_undoes_no_activation_and_says_whether_its_choice_served(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stop: str, person: str
 ) -> None:
@@ -360,17 +366,6 @@ def test_a_job_that_ends_after_its_run_stopped_serves_nothing(tmp_path: Path) ->
         run.ended_job(round_request_id(run.run.run_id, "job"))
         run.step()
         assert run.active() == run.root
-    finally:
-        run.close()
-
-
-@pytest.mark.integration
-def test_an_ordinary_training_request_of_the_scenario_follows_the_activation_rule(tmp_path: Path) -> None:
-    run = RoundRun(tmp_path, SRC_ONLY)
-    try:
-        body = {"text": "train", "session": "", "artifact_id": "", "sets": [{"name": run.register("set")}]}
-        run.dispatcher.records.accept_request("s", body, request_id="ordinary")
-        assert run.ended_job("ordinary") == run.active()
     finally:
         run.close()
 

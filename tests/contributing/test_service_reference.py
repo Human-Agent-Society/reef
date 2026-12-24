@@ -2,6 +2,7 @@
 
 import ast
 import importlib
+import json
 import re
 from contextlib import closing
 from pathlib import Path
@@ -19,6 +20,7 @@ from reef.core.messages import EmptyMessage, Message
 from reef.core.training_request import TrainingRequest
 from reef.core.work import catalog
 from reef.core.work.catalog import QUEUES
+from reef.core.work.inference import SERVING_KIND
 from reef.data.routes import register_internal_routes
 from reef.deploy.server.service_contracts import SERVICES
 from reef.execution.workers import SERVICE_NAMES
@@ -26,6 +28,7 @@ from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+DATA_API = REPO_ROOT / "docs/reference/data-service-rest"
 
 
 @pytest.fixture
@@ -116,10 +119,9 @@ def test_the_services_diagram_names_every_queue_and_every_service() -> None:
 @pytest.mark.unit
 def test_runtime_openapi_covers_the_exact_authenticated_domain_routes() -> None:
     """Every publicized verb and path has one handler and every internal route has one contract."""
-    directory = REPO_ROOT / "docs/reference/data-service-rest/runtime"
     operations = [
         (method.upper(), path)
-        for spec in directory.glob("*.yaml")
+        for spec in (DATA_API / "runtime").glob("*.yaml")
         for path, item in yaml.safe_load(spec.read_text(encoding="utf-8"))["paths"].items()
         for method in item
         if method != "parameters"
@@ -133,3 +135,65 @@ def test_runtime_openapi_covers_the_exact_authenticated_domain_routes() -> None:
         )
         registered = {(route.method, route.resource.canonical) for route in app[QUEUE_ROUTES]}
     assert set(operations) == registered
+
+
+def message_schemas() -> dict[str, dict]:
+    return json.loads((DATA_API / "messages.schema.json").read_text(encoding="utf-8"))["$defs"]
+
+
+def schema_keys(name: str, schemas: dict[str, dict]) -> set[str]:
+    """The keys that the schema ``name`` declares, in any of its forms."""
+    keys: set[str] = set()
+    pending = [schemas[name]]
+    while pending:
+        schema = pending.pop()
+        keys |= schema.get("properties", {}).keys()
+        pending += schema.get("oneOf", [])
+        if "$ref" in schema:
+            pending.append(schemas[schema["$ref"].removeprefix("#/$defs/")])
+    return keys
+
+
+@pytest.mark.unit
+def test_message_schemas_declare_the_documented_json_keys(reference: ModuleType) -> None:
+    schemas = message_schemas()
+    for message in {
+        message for queue in QUEUES for kind in queue.kinds for message in (kind.payload, kind.result, kind.progress)
+    }:
+        # A key in angle brackets stands for any name.
+        documented = {key for key, _, _ in reference.json_keys(message) if not key.startswith("<")}
+        assert schema_keys(message.__name__, schemas) == documented, message.__name__
+
+
+@pytest.mark.unit
+def test_runtime_openapi_submits_and_returns_every_payload_key() -> None:
+    schemas = message_schemas()
+    specs = [yaml.safe_load(path.read_text(encoding="utf-8")) for path in (DATA_API / "runtime").glob("*.yaml")]
+    components = {
+        spec["x-reef-resource"]: spec["components"]["schemas"] for spec in specs if "x-reef-resource" in spec
+    }
+    for queue in QUEUES:
+        resource = RESOURCES[queue.name]
+        returned = components[resource.path]["Resource"]["allOf"][1]
+        submitted = components[resource.path]["Submit"]
+        for kind in queue.kinds:
+            payload = kind.payload.__name__
+            operation = None if resource.prefix else resource.operation(kind.kind)
+            forms = [
+                form["properties"]
+                for form in returned.get("oneOf", [returned])
+                if form["properties"]["operation"].get("const", operation) == operation
+            ]
+            assert [form[resource.input_field]["$ref"] for form in forms] == [
+                f"../messages.schema.json#/$defs/{payload}"
+            ], (resource.path, kind.kind)
+            forms = [
+                form["properties"]
+                for form in submitted.get("oneOf", [submitted])
+                if form["properties"].get("operation", {}).get("const", operation) == operation
+            ]
+            # Control adds a serve item through POST /serving/request, which the collection does not accept.
+            if kind.kind == SERVING_KIND:
+                assert not forms
+            else:
+                assert schema_keys(payload, schemas) <= set().union(*forms), (resource.path, kind.kind)

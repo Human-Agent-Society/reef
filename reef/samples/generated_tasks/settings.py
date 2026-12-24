@@ -15,7 +15,7 @@ from reef.samples.generated_tasks.generation import GenerationRunner
 from reef.samples.generated_tasks.generator import GeneratorState, TaskGenerator
 from reef.samples.generated_tasks.pool import PoolReviewRule, TrainingPool
 from reef.samples.generated_tasks.training import SingleUseTraining, TaskTraining
-from reef.samples.reports import ReportContext, ReportGrouping
+from reef.samples.reports import ReportGrouping
 from reef.storage.data.tasks import GenerationState, TaskStore, TaskStoreReads
 
 DEFAULT_JOBS_PER_ROUND = 1
@@ -314,18 +314,6 @@ class StoredGeneratorState(GeneratorState):
 
     def files(self, digest: str) -> Path:
         return self.store.path(digest)
-
-
-def session_records(sessions: tuple[ReportContext, ...]) -> tuple[AgentRecord, ...]:
-    """The records of the source sessions for the generator: each session's inference records, then its report.
-
-    Sessions that share an inference record send it once.
-    """
-    records: dict[str, AgentRecord] = {}
-    for session in sessions:
-        for record in (*session.inferences, session.report):
-            records.setdefault(record.agent_record_id, record)
-    return tuple(records.values())
 
 
 @dataclass(frozen=True)

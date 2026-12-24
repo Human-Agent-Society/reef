@@ -12,7 +12,8 @@ from typing import Any, Self
 
 import pytest
 from tests.control.recipe.support import CommittingPipeline, handed_out_names, job_data_stage, train_job
-from tests.support.samples import data_storage, sample_store
+from tests.support.coordination import memory_coordination
+from tests.support.samples import sample_store
 from tests.support.task_service_stubs import task_for
 
 from reef.control.trainers.pipeline_job_data import PipelineStores
@@ -54,7 +55,7 @@ from reef.samples.generated_tasks.samples import GeneratedTaskSamples, Generated
 from reef.samples.service.generating import QueuedGenerations, TaskGeneration
 from reef.samples.service.making import SampleSources, ScenarioStores, StoredSampleSources
 from reef.samples.service.worker import SamplesWorker
-from reef.storage.sql.coordination.store import memory_coordination
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.jobs.base import JobsSettings
 
 pytestmark = pytest.mark.unit
@@ -117,7 +118,7 @@ def queued_rounds(
 ) -> tuple:
     """A generated-task pipeline of scenario ``tasks`` whose stage queues its jobs, the queue, and a samples worker
     that runs them on the same storage. ``generator`` replaces the generator of the settings that the items carry."""
-    storage = data_storage(tmp_path / "records")
+    storage = SQLiteScenarioStorage(tmp_path / "records")
     session = storage.open("tasks")
     samples = sample_store(storage, "tasks", session)
     trainer_samples = samples.for_trainer("")
@@ -287,3 +288,32 @@ def test_a_test_runs_one_generation_of_a_generator_as_the_stage_does(tmp_path: P
         # The state of the generator is in the same store, beside the stage's own documents.
         state.write("note", "kept")
         assert generator_state(store).read("note") == "kept"
+
+
+def test_assigned_split_reuses_source_cache_across_calls(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from reef.samples.generated_tasks import generation as generation_module
+    from reef.testing.generated_tasks import generated_task_store, run_generation
+
+    with generated_task_store(tmp_path / "scenario", "s") as store:
+        import asyncio
+
+        asyncio.run(run_generation("s", store, CountedGenerator(2), description="shell tasks"))
+        reads: list[Path] = []
+        original_read = generation_module.read_harbor_task
+
+        def counting_read(path: Path):
+            reads.append(path)
+            return original_read(path)
+
+        monkeypatch.setattr(generation_module, "read_harbor_task", counting_read)
+        cache: dict[str, tuple[str, ...]] = {}
+        stored = store.tasks()[0]
+        new_task = original_read(store.path(stored.files_digest))
+        new_task = new_task.__class__(
+            **{**new_task.__dict__, "name": "harbor-new-task", "source_agent_record_ids": ("fresh-src",)}
+        )
+        generation_module.assigned_split(store, new_task, seed=0, eval_fraction=0.2, source_cache=cache)
+        first_reads = len(reads)
+        generation_module.assigned_split(store, new_task, seed=0, eval_fraction=0.2, source_cache=cache)
+        assert first_reads == len(store.tasks())
+        assert len(reads) == first_reads

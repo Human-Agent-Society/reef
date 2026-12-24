@@ -24,7 +24,7 @@ from reef.artifact.artifact import Artifact
 from reef.artifact.sources import DirectorySource
 from reef.control.api.app import assemble_evaluations, create_app
 from reef.control.dispatcher import Dispatcher
-from reef.control.operations.artifact_evaluations import ArtifactEvaluations
+from reef.control.evaluations.artifact_evaluations import ArtifactEvaluations
 from reef.core.evaluation.policy import PolicyModel
 from reef.core.serving import ServedArtifact
 from reef.core.tasks.harbor import write_harbor_task
@@ -245,7 +245,8 @@ async def taken(queue: WorkQueue, worker_id: str = "w", kind: str = EVALUATION_R
 
 
 class JudgingLab(ModelCallingLab):
-    """As ``ModelCallingLab``, and the verifier of each trial writes two judge calls, a bad line and a trajectory."""
+    """As ``ModelCallingLab``, and the verifier of each trial writes two judge calls, a trajectory, and four
+    lines that are no call: one is no JSON, and three have a label that is no string of 1 to 200 characters."""
 
     def __init__(self, rewards: dict[str, float], trials: Path) -> None:
         super().__init__(rewards)
@@ -267,7 +268,8 @@ class JudgingLab(ModelCallingLab):
             {"request": {"model": "judge", "messages": asked}, "response": {"error": "busy"}, "status": 429,
              "started_at": 6.0, "duration_s": 0.1},
         ]  # fmt: skip
-        (judge / "calls.jsonl").write_text("\n".join([*map(json.dumps, lines), "not json"]) + "\n")
+        refused = [{**lines[0], "label": label} for label in ("", "x" * 201, 7)]
+        (judge / "calls.jsonl").write_text("\n".join([*map(json.dumps, [*lines, *refused]), "not json"]) + "\n")
         document = {"schema_version": "ATIF-v1.4", "agent": {"name": "judge"}, "steps": [{"source": "user"}]}
         (judge / "trajectory.json").write_text(json.dumps(document))
         rewards = {**row.rewards, "rule": 1.0, "judge": 0.5, "unbounded": math.inf}
@@ -332,12 +334,14 @@ class TreeCallingLab(TaskLab):
         self.agent: TreeAgent | None = None
 
     async def run(self, task_path, agent, *, key, tags, overrides) -> RolloutRow:
-        import_path = str(agent["import_path"])
-        assert import_path == "reef.harness.harbor.agent:TreeAgent"
+        from harbor.agents.factory import AgentFactory
+        from harbor.models.trial.config import AgentConfig
+
         kwargs = cast(dict[str, Any], agent["kwargs"])
         self.overrides = overrides
-        # Harbor gives the agent the config's env as extra_env.
-        self.agent = TreeAgent(self.logs, extra_env=cast(dict[str, str], agent.get("env") or {}), **kwargs)
+        built = AgentFactory.create_agent_from_config(AgentConfig.model_validate(agent), self.logs)
+        assert isinstance(built, TreeAgent)
+        self.agent = built
         files = Path(kwargs["files_dir"])
         self.rendered = {str(path.relative_to(files)): path.read_text() for path in files.rglob("*") if path.is_file()}
         body = json.dumps({"model": "m", "messages": [{"role": "user", "content": "solve"}]}).encode()
@@ -362,8 +366,15 @@ def harness_tree(root: Path) -> str:
     return f"file://{root}/"
 
 
-def tree_item(dispatcher: Dispatcher, uri: str | None, *, kind: str = "harness", adapter: str | None = "pi") -> str:
-    """Store an artifact item of a harness in another scenario of the owner of ``s``, and return its ID."""
+def tree_item(
+    dispatcher: Dispatcher,
+    uri: str | None,
+    *,
+    kind: str = "harness",
+    adapter: str | None = "pi",
+    owner: str | None = None,
+) -> str:
+    """Store an artifact item of a harness in the data of ``owner`` (None: the owner of ``s``), and return its ID."""
     item_id = f"other/artifact:{uuid.uuid4().hex}"
     metadata = {
         "kind": "artifact",
@@ -371,7 +382,7 @@ def tree_item(dispatcher: Dispatcher, uri: str | None, *, kind: str = "harness",
         **({"adapter": adapter} if adapter else {}),
     }
     content = {"source_uri": uri, "kind": kind, "component": "harness"}
-    owner = cast(str, dispatcher.settings.scenario_owner("s"))
+    owner = owner or cast(str, dispatcher.settings.scenario_owner("s"))
     dispatcher.data.require_store().create(owner, [NewItem(item_id, content, metadata)])
     return item_id
 

@@ -11,14 +11,14 @@ and limits in the job's parameters (``HarnessJobSettings``), and the component
 builds the method, the scorer and the selection policy of each job.
 
 A recipe file uses this class and names the method in ``evolution.method``: a built-in method by its name
-(``reef.train.harness_backend.methods.BUILTIN_METHODS``, such as ``gepa``), or any
+(``reef.train.harness_backend.methods.BUILTIN_METHODS``, such as ``reefine``), or any
 ``reef.train.harness_backend.contract.HarnessAlgorithm`` by its reference::
 
     evolution:
       seed: seed/
       method:
-        module: gepa                      # or methods.add_tool:AddTool
-        config: {minibatch_size: 3}
+        module: methods.add_tool:AddTool  # or the name of a built-in method
+        config: {max_tools: 3}
       evaluation:
         tasks: [...]
         scorer: methods.scoring:ExactAnswer
@@ -30,7 +30,7 @@ A recipe whose control is its own is a subclass that names one class for each se
         report = ScoredRolloutReport     # control: what a report holds
         samples = ReportSamples          # samples: what a reported run becomes
         jobs = TraceJobData              # control: the runs of one step
-        algorithm = "gepa"               # training: the method's built-in name, or its HarnessAlgorithm class
+        algorithm = AddTool              # training: the HarnessAlgorithm class, or a built-in method's name
         evaluation = ComparePolicy       # evaluation: the Evaluation that says whether the step's tree is kept
 
 The first three have these defaults. The method takes part in the recipe's checks: the recipe asks its
@@ -162,9 +162,10 @@ class HarnessEvolutionRecipe(Recipe):
     jobs: ClassVar[type[Jobs]] = TraceJobData
 
     algorithm: ClassVar[str | type[HarnessAlgorithm] | None] = None
-    """Training: the method whose ``run`` makes the tree of each step: a built-in method's name, such as ``gepa``,
-    or a ``HarnessAlgorithm`` class. None leaves the method to the config's ``evolution.method``. The method is the
-    default of ``evolution.method``; a config gives the method's own settings in ``evolution.method.config``."""
+    """Training: the method whose ``run`` makes the tree of each step: a built-in method's name, such as
+    ``reefine``, or a ``HarnessAlgorithm`` class. None leaves the method to the config's ``evolution.method``. The
+    method is the default of ``evolution.method``; a config gives the method's own settings in
+    ``evolution.method.config``."""
 
     evaluation: ClassVar[type[Evaluation] | None] = None
     """Evaluation, a step of each job in the training service, after the method: the ``Evaluation`` class that

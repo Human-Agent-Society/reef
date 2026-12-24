@@ -12,9 +12,12 @@ from reef.core.evaluation.calls import EvaluationCall, EvaluationCallSummary
 from reef.core.model_calls import CallSummary
 from reef.core.trajectory.atif import make_trajectory
 from reef.protocol.records import AgentRecord, RequestType
+from reef.storage.data import item_kinds as item_kinds_module
 from reef.storage.data.item_kinds import copied_record
 from reef.storage.data.items import ScenarioArchivedError
 from reef.storage.data.local_tasks import LocalTaskFileStore
+from reef.storage.data.queries import ItemFilter
+from reef.storage.scenario import record_items as record_items_module
 from reef.storage.scenario.record_items import (
     ItemRecordStore,
     RunCallStore,
@@ -83,6 +86,9 @@ def test_a_copy_in_another_scenario_names_the_copies_of_its_references():
     assert copied_record(inference.item_id, inference.content, "math", "code").agent_record_id == "math/i1"
     copy = copied_record(report.item_id, report.content, "math", "code")
     assert (copy.scenario, copy.references, copy.payload["references"]) == ("code", ("math/i1",), ["math/i1"])
+    # A copy in its origin names the items themselves too.
+    own = copied_record(report.item_id, report.content, "math", "math")
+    assert (own.agent_record_id, own.references) == ("math/r1", ("math/i1",))
     for item_id, content, reason in [
         ("other/r1", report.content, "has the ID"),
         ("math/r1", {**report.content, "request_type": "train"}, "'inference' or 'report'"),
@@ -110,7 +116,7 @@ def test_another_scenario_of_the_owner_reads_the_records_it_uses_and_stores_no_c
             assert used_records(data, "acme", "code", after_sequence=cursor) == (cursor, ()), "nothing new"
             assert used_record(data, "acme", "code", "math/r1").references == ("math/i1",)
             assert session.records.read("code", "math/r1") is None, "the scenario stores no copy"
-            assert [item.item_id for item in data.query("acme")] == ["math/i1", "math/r1"]
+            assert [item.item_id for item in data.query("acme", ItemFilter())] == ["math/i1", "math/r1"]
 
             # A scenario does not read its own items as records of another scenario.
             assert used_records(data, "acme", "math")[1] == ()
@@ -236,7 +242,7 @@ def test_the_calls_of_a_runs_session_are_record_items_that_the_scenario_never_re
     failed = CallSummary(1, "/v1/chat/completions", 502, 11.0, 0.1)
     session.append(failed, dict(conversation("unused", 2).payload))
     assert session.item_id(1) == "math/generation:r1:s1:1"
-    kept = data.query("acme", kind="record", id_prefix="math/generation:r1:s1:")
+    kept = data.query("acme", ItemFilter(kind="record", id_prefix="math/generation:r1:s1:"))
     assert [item.item_id for item in kept] == [session.item_id(0), session.item_id(1)]
     assert [item.content["created_at"] for item in kept] == [10.0, 11.0]
     assert kept[1].content["payload"] == conversation("unused", 2).payload
@@ -317,12 +323,6 @@ def test_a_session_of_a_run_reads_as_one_trajectory_for_each_conversation(item_r
     assert list(run_session_trajectories(data, "acme", "math", "generation", "r1", "s2")) == []
 
 
-def test_a_copy_in_its_origin_has_the_item_id_and_the_item_references():
-    item = record_item(plain("report", "first"))
-    copied = copied_record(item.item_id, item.content, "math", "math")
-    assert (copied.agent_record_id, copied.references) == ("math/report", ("math/first",))
-
-
 def test_a_scenarios_records_and_its_trainers_never_read_its_evaluation_calls(item_records):
     data = item_records.data
     own = conversation("call-1", 1)
@@ -362,3 +362,89 @@ def test_trajectory_checks_existence_without_reading_record_content(item_records
     assert item_records.trajectory("math", "call-1") == ("call-1",)
     assert item_records.trajectory("math", "missing") == ()
     assert content_flags == [False, False]
+
+
+@pytest.mark.unit
+def test_append_many_hashes_fresh_record_once_and_skips_empty_read_many(item_records, monkeypatch: pytest.MonkeyPatch):
+    data = item_records.data
+    record_items_digest = record_items_module.record_digest
+    item_kinds_digest = item_kinds_module.record_digest
+    conflict_loop_digests = 0
+    store_write_digests = 0
+    read_many_calls: list[list[str]] = []
+    real_read_many = data.read_many
+
+    def spy_conflict_digest(content):
+        nonlocal conflict_loop_digests
+        conflict_loop_digests += 1
+        return record_items_digest(content)
+
+    def spy_store_digest(content):
+        nonlocal store_write_digests
+        store_write_digests += 1
+        return item_kinds_digest(content)
+
+    def spy_read_many(owner: str, item_ids, *, content: bool = True):
+        ids = list(item_ids)
+        read_many_calls.append(ids)
+        return real_read_many(owner, ids, content=content)
+
+    monkeypatch.setattr(record_items_module, "record_digest", spy_conflict_digest)
+    monkeypatch.setattr(item_kinds_module, "record_digest", spy_store_digest)
+    monkeypatch.setattr(data, "read_many", spy_read_many)
+
+    fresh = plain("fresh")
+    assert item_records.append(fresh) == fresh
+    assert conflict_loop_digests == 0
+    assert store_write_digests == 1
+    assert read_many_calls == []
+
+    # Same ID with identical content (different created_at) still passes as a retry without reading back.
+    batch_first = plain("batch-item")
+    batch_retry = replace(batch_first, created_at=999.0)
+    assert item_records.append_many([batch_first, batch_retry]) == (
+        AppendResult(batch_first, True),
+        AppendResult(batch_first, False),
+    )
+    assert conflict_loop_digests == 2
+    assert store_write_digests == 2
+    assert read_many_calls == []
+
+    # Same ID with differing content raises RecordConflictError.
+    with pytest.raises(RecordConflictError):
+        item_records.append_many([plain("conflict"), replace(plain("conflict"), payload={"value": "other"})])
+    assert item_records.read("math", "conflict") is None
+
+    # Retrying an already-stored record calls read_many with that ID.
+    read_many_calls.clear()
+    assert item_records.append_many([replace(fresh, created_at=456.0)]) == (AppendResult(fresh, False),)
+    assert read_many_calls == [["math/fresh"]]
+
+
+@pytest.mark.unit
+def test_append_new_record_hashes_once_and_skips_empty_read_many(item_records, monkeypatch: pytest.MonkeyPatch):
+    from reef.storage.scenario import record_items as record_items_module
+
+    digest_calls = 0
+    original_digest = record_items_module.record_digest
+
+    def counting_digest(content):
+        nonlocal digest_calls
+        digest_calls += 1
+        return original_digest(content)
+
+    read_many_calls: list[list[str]] = []
+    original_read_many = item_records.data.read_many
+
+    def spy_read_many(owner: str, item_ids, *, content: bool = True):
+        batch = list(item_ids)
+        read_many_calls.append(batch)
+        return original_read_many(owner, batch, content=content)
+
+    monkeypatch.setattr(record_items_module, "record_digest", counting_digest)
+    monkeypatch.setattr(item_records.data, "read_many", spy_read_many)
+
+    item_records.append(plain("fresh"))
+    assert digest_calls == 0
+    assert read_many_calls == []
+    assert item_records.data.read_many("acme", []) == ()

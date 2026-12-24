@@ -22,13 +22,13 @@ from reef.core.plugins import PluginConfigError
 from reef.core.reports.scored_rollout import ScoredRolloutReport
 from reef.evaluation.activation import AlwaysActivate, NeverActivate
 from reef.evaluation.harness.policy import ComparePolicy, FloorPolicy
+from reef.evaluation.harness.scoring import VerifierFailedError
 from reef.execution.sandbox.process import LocalExecutor
 from reef.harness.runs.run import TaskResult
 from reef.harness.tree.tree import HarnessTree
 from reef.inference.http import InferenceProxyRuntime
 from reef.samples.reports import ReportSamples
 from reef.train.harness_backend.methods.reefine.algorithm import ReefineMethod
-from reef.train.harness_backend.methods.reefine.multimodal import MultimodalSettings
 from reef.train.jobs.traces import TraceJobData
 
 HEALTH = "[health] Run `echo reef-ok` and reply with its output."
@@ -96,7 +96,8 @@ def test_dotted_recipe_defaults_and_config_are_independent() -> None:
     assert built.name == "reefine" and built.training_mode == "manual"
     component = configured_component(built)
     assert isinstance(objects_of(component).method, ReefineMethod) and component.agent is None
-    assert objects_of(component).method.trial_timeout_s == 300.0 and objects_of(component).method.multimodal is None
+    assert objects_of(component).method.trial_timeout_s == 300.0
+    assert component.multimodal is None
     # By default a person activates a tree that changes an extension.
     rule = built.activation_rule()
     assert isinstance(rule, AlwaysActivate) and rule.review_kinds == {"extension"}
@@ -183,7 +184,9 @@ def test_on_terminus_the_health_task_runs_as_the_shipped_task_directory(tmp_path
     scorer = AnswerScorer()
     assert scorer.score(HEALTH_TASK_DIRECTORY, ran({"reward": 1.0})) == 1.0
     assert scorer.score(HEALTH_TASK_DIRECTORY, ran({"reward": 0.0})) == 0.0
-    assert scorer.score(HEALTH_TASK_DIRECTORY, ran({}, "the container never built")) == 0.0
+    # A verifier that wrote no reward gives no score of 0: the run fails.
+    with pytest.raises(VerifierFailedError, match="wrote no reward: the container never built"):
+        scorer.score(HEALTH_TASK_DIRECTORY, ran({}, "the container never built"))
     # The reply's last line is not the score of a task directory: a Harbor run has no assistant reply.
     assert scorer.score("[health] x", ran({"reward": 1.0})) == 0.0
 
@@ -220,10 +223,16 @@ def test_the_packaged_seed_is_the_first_tree_on_every_adapter(adapter: str) -> N
 
 def test_each_scenarios_backend_binds_the_agent_and_the_method_holds_its_own_config(tmp_path: Path) -> None:
     """The recipe gives the method Reefine's keys as its config; the component binds the agent to pi once per
-    scenario, with the deployment's binary, for the method to read from its job's services."""
+    scenario, with the deployment's binary, and gives it the deployment's multimodal gateway, for the method to read
+    from its job's services."""
     binary = tmp_path / "pi"
-    method_config = {"trial_timeout_s": 30, "multimodal": {"preset": "openrouter"}}
-    harness = {"binary": str(binary), "state_dir": str(tmp_path / "state"), "agent": {"timeout_s": 120}}
+    method_config = {"trial_timeout_s": 30}
+    harness = {
+        "binary": str(binary),
+        "state_dir": str(tmp_path / "state"),
+        "agent": {"timeout_s": 120},
+        "multimodal": {"preset": "openrouter"},
+    }
     upstream = InferenceProxyRuntime(base_url="https://openrouter.ai/api", api_key="sk-upstream", model_path="m")
     built = load_recipe(ReefineRecipe, config(harness, method={"config": method_config}), {})
     assert isinstance(built, ReefineRecipe)
@@ -237,7 +246,6 @@ def test_each_scenarios_backend_binds_the_agent_and_the_method_holds_its_own_con
     )
     method = objects_of(component).method
     assert isinstance(method, ReefineMethod) and method.trial_timeout_s == 30.0
-    assert isinstance(method.multimodal, MultimodalSettings)
     backend = component.build_backend("demo", "harness", objects_of(component))
     execution = backend.agent
     assert backend.method is method and execution is not None
@@ -245,20 +253,24 @@ def test_each_scenarios_backend_binds_the_agent_and_the_method_holds_its_own_con
     assert execution.timeout_s == 120.0
     # The gateway's key is the served model's, because the upstream is the same gateway.
     served = backend.models.served
-    assert method.multimodal.provider(served.base_url, served.api_key).api_key == "sk-upstream"
+    assert backend.multimodal is not None
+    provider = backend.multimodal.provider(served.base_url, served.api_key)
+    assert provider is not None and provider.api_key == "sk-upstream"
     backend.close()
 
 
 def test_a_deployment_names_the_method_without_the_reefine_recipe() -> None:
     """``ReefineMethod`` reads its own config, so the harness evolution recipe runs it with no recipe of its own."""
-    method = ReefineMethod.from_config({"trial_timeout_s": 45, "multimodal": {"api_key": "sk-or"}})
-    assert method.trial_timeout_s == 45.0 and method.multimodal is not None
-    assert method.multimodal.provider(None, None).api_key == "sk-or"
+    method = ReefineMethod.from_config({"trial_timeout_s": 45})
+    assert method.trial_timeout_s == 45.0
     assert (ReefineMethod.runs_agent, ReefineMethod.runs_without_agent) == (True, True)
-    for config in ({"trial_timeout_s": 0}, {"multimodal": "openrouter"}, {"agent": {}}):
+    for config in ({"trial_timeout_s": 0}, {"agent": {}}):
         with pytest.raises(PluginConfigError):
             ReefineMethod.from_config(config)
-    with pytest.raises(RecipeConfigError, match="unknown config fields: multimodal"):
+    # The gateway is the deployment's: neither the method's config nor the evolution section takes it.
+    with pytest.raises(PluginConfigError, match=r"method\.config\.multimodal .*set harness\.multimodal"):
+        ReefineMethod.from_config({"multimodal": {"api_key": "sk-or"}})
+    with pytest.raises(RecipeConfigError, match=r"evolution\.multimodal .*set harness\.multimodal"):
         load_recipe(ReefineRecipe, {"evolution": evolution(multimodal={"preset": "openrouter"})}, {})
 
 

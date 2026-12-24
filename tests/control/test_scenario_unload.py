@@ -9,9 +9,12 @@ from pathlib import Path
 from threading import Event, Thread
 
 import pytest
+from tests.support.coordination import memory_coordination
+from tests.support.fixed_recipe import FixedRecipe
 from tests.support.harness_jobs import TEST_METHOD
 from tests.support.polling import wait_until
 from tests.support.runtime_stubs import StubTrainingComponent, harness_live_objects, job_sized_stages
+from tests.support.serving import publish_loaded
 from tests.support.threshold_pipeline import ThresholdJobData, ThresholdSamples
 
 from reef.artifact.memory import InMemoryRepositoryBackend
@@ -20,10 +23,9 @@ from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
 from reef.control.recipe.base import Recipe
 from reef.control.recipe.harness import HarnessEvolutionRecipe
-from reef.control.recipe.round_store import scenario_recipe_rounds, scenario_recipe_runs
+from reef.control.recipe.rounds.store import scenario_recipe_rounds, scenario_recipe_runs
 from reef.control.recipe.stages import PipelineSpec
 from reef.control.scenario.admission import LoadAdmission, LoadedScenario, ScenarioAdmission, ScenarioLimits
-from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.scenario import Scenario
 from reef.core.errors import ScenarioCapacityFullError, ScenarioLimitReachedError
 from reef.core.training_jobs import SavedCheckpoint
@@ -31,7 +33,6 @@ from reef.evaluation.harness.settings import EvaluationSettings
 from reef.protocol.records import AgentRecord, RequestType
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.scenario.store import ScenarioSettings
-from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.harness_backend.settings import EvolutionSettings
 
@@ -162,7 +163,8 @@ def test_publishing_serving_requests_is_not_a_use_of_the_scenario(tmp_path) -> N
     try:
         dispatcher.lifecycle.registry.get_or_create("math")
         after_last_use = time.monotonic()
-        assert dispatcher.lifecycle.publisher is not None and dispatcher.lifecycle.publisher.run_once()
+        assert dispatcher.lifecycle.publisher is not None and dispatcher.lifecycle.publisher.held
+        publish_loaded(dispatcher.lifecycle.publisher)
         # The idle unload reads this. The publisher runs each second, so its read must not count as a use.
         assert dispatcher.lifecycle.registry.unused_since(after_last_use) == ("math",)
     finally:
@@ -197,20 +199,6 @@ def test_scenario_with_a_running_job_stays_loaded(tmp_path) -> None:
         assert not dispatcher.lifecycle.unload_if_idle("math")
     finally:
         backend.resume.set()
-        dispatcher.close()
-
-
-@pytest.mark.unit
-def test_scenario_with_a_request_in_flight_stays_loaded(tmp_path) -> None:
-    dispatcher = make_dispatcher(tmp_path)
-    try:
-        current = dispatcher.lifecycle.registry.get_or_create("math")
-        assert current is not None
-        measurement = current.operations.start("ingest/write")
-        assert not dispatcher.lifecycle.unload_if_idle("math")
-        measurement.finish(succeeded=True)
-        assert dispatcher.lifecycle.unload_if_idle("math")
-    finally:
         dispatcher.close()
 
 
@@ -284,6 +272,7 @@ def test_full_service_refuses_a_load_when_no_scenario_is_idle(tmp_path) -> None:
         busy = dispatcher.lifecycle.registry.get_or_create("a")
         assert busy is not None
         measurement = busy.operations.start("ingest/write")
+        assert not dispatcher.lifecycle.unload_if_idle("a")
 
         with pytest.raises(ScenarioCapacityFullError) as refused:
             dispatcher.lifecycle.registry.get_or_create("b")
@@ -336,7 +325,7 @@ def test_registration_limit_refuses_a_new_scenario_and_stores_nothing(tmp_path) 
 
         # A registered scenario loads again. The limit counts registrations, not loads.
         assert dispatcher.lifecycle.registry.get_or_create("a") is not None
-        with pytest.raises(ScenarioLimitReachedError, match=r"reef\.max_scenarios"):
+        with pytest.raises(ScenarioLimitReachedError, match=r"reef\.max-scenarios"):
             dispatcher.lifecycle.registry.get_or_create("b")
         with pytest.raises(ScenarioLimitReachedError):
             dispatcher.lifecycle.create_scenario("b")
@@ -349,9 +338,9 @@ def test_registration_limit_refuses_a_new_scenario_and_stores_nothing(tmp_path) 
 
 @pytest.mark.unit
 def test_limits_must_be_positive() -> None:
-    with pytest.raises(ValueError, match="max_loaded_scenarios"):
+    with pytest.raises(ValueError, match=r"reef\.max-loaded-scenarios"):
         ScenarioLimits(max_loaded_scenarios=0)
-    with pytest.raises(ValueError, match="max_scenarios"):
+    with pytest.raises(ValueError, match=r"reef\.max-scenarios"):
         ScenarioLimits(max_scenarios=0)
 
 

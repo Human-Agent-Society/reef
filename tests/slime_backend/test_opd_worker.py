@@ -27,7 +27,6 @@ from tests.support.distill_worker_cpu import (
 from reef.train.slime_backend.objectives.distill import objective
 from reef.train.slime_backend.objectives.distill.algorithm import TEACHER_BATCH_KEYS
 from reef.train.slime_backend.objectives.distill.teacher import TEACHER_TAG
-from reef.train.slime_backend.objectives.loss_families import BUILTIN_LOSS_FAMILIES, resolve_objective_paths
 from reef.train.slime_backend.objectives.opd import worker
 from reef.train.slime_backend.objectives.opd.algorithm import OpdAlgorithm, OpdSettings
 
@@ -38,9 +37,11 @@ CHECKPOINT = "/models/teacher"
 @pytest.mark.unit
 @pytest.mark.parametrize("advantage_clip", [0.0, 0.5])
 @pytest.mark.parametrize("top_k", [1, 4])
-@pytest.mark.parametrize("skip", [0, 1])
-@pytest.mark.parametrize(("cap", "level"), [(0.0, "token"), (1.2, "token"), (2.0, "sequence")])
-@pytest.mark.parametrize("rollout_log_probs", [False, True])
+@pytest.mark.parametrize(
+    # The steps after the divergence do not depend on each other, so each row changes several of them.
+    ("skip", "cap", "level", "rollout_log_probs"),
+    [(0, 0.0, "token", False), (1, 1.2, "token", True), (0, 2.0, "sequence", True), (1, 2.0, "sequence", False)],
+)
 def test_the_written_out_loss_is_the_library_loss(
     monkeypatch: pytest.MonkeyPatch,
     advantage_clip: float,
@@ -192,18 +193,3 @@ def test_an_option_outside_the_method_scores_with_the_library_pass(monkeypatch: 
     worker.opd_actor_pre_train(actor, batch)
 
     assert calls == [(actor, batch)]
-
-
-@pytest.mark.unit
-def test_a_worker_imports_the_two_functions_that_the_class_names() -> None:
-    assert OpdAlgorithm.worker_functions() == {
-        "before_train": "reef.train.slime_backend.objectives.opd.worker:opd_actor_pre_train",
-        "loss": "reef.train.slime_backend.objectives.opd.worker:opd_loss",
-    }
-    # A worker gets the algorithm's reference on its arguments, and imports the functions that the class names.
-    args = Namespace(loss_family="opd", loss_family_ref=BUILTIN_LOSS_FAMILIES["opd"])
-
-    resolve_objective_paths(args)
-
-    assert args.custom_loss_function_path == "reef.train.slime_backend.objectives.opd.worker.opd_loss"
-    assert args.reef_actor_pre_train_hook_path == "reef.train.slime_backend.objectives.opd.worker.opd_actor_pre_train"

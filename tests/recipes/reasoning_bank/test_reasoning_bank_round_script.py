@@ -1,9 +1,11 @@
 """The round script of the ReasoningBank recipe directory, run as Reef runs it: the round loop opens each round of a pi
-harness and decides it, and a scripted model answers. The script asks, writes and remembers what the built-in method
-``reasoning_bank`` does for the same runs and replies."""
+harness and decides it, and a scripted model answers. The script asks, writes and remembers what Reef's built-in
+harness method ``reasoning_bank`` did for the same runs and replies: ``data/built_in_jobs.json`` holds the jobs of that
+method, before Reef removed it (its last version on ``main`` is that of commit 4f14e4653)."""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -18,9 +20,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-import yaml
-from tests.support.harness_jobs import MODEL, PI_SEED, IdleMethod, harness_recipe, job_services
-from tests.support.harness_methods import QueueChat
+from tests.support.harness_jobs import PI_SEED, IdleMethod, harness_recipe
 from tests.support.harness_service import harness_dispatcher
 from tests.support.records import recorded_call, report
 from tests.support.script_process import run_script
@@ -30,30 +30,28 @@ from tests.support.serving import wait_for_serving
 from reef.control.api.app import create_app
 from reef.control.dispatcher import Dispatcher
 from reef.control.recipe.base import Recipe
-from reef.control.recipe.round_loop import RoundLoop
-from reef.control.recipe.round_store import RecipeRun, scenario_recipe_rounds, scenario_recipe_runs
-from reef.control.recipe.round_worker import RoundTrialWorker, round_routes_url, served_model_url
+from reef.control.recipe.rounds.loop import RoundLoop
+from reef.control.recipe.rounds.models import RecipeRun
+from reef.control.recipe.rounds.store import scenario_recipe_rounds, scenario_recipe_runs
+from reef.control.recipe.rounds.worker import RoundTrialWorker, round_routes_url, served_model_url
 from reef.control.recipe.sources import DirectorySources, source_digest
 from reef.control.scenario.snapshot_files import component_files
 from reef.core.http.auth import RoundCredential, round_token_for
 from reef.core.recipe_rounds.manifest import read_recipe_manifest
-from reef.core.trajectory.atif import make_trajectory
 from reef.core.work.evaluation import RECIPE_ROUND_KIND_CONTRACT
 from reef.core.work.recipe_rounds import RECIPE_ROUND_KIND, RECIPE_ROUNDS_QUEUE, RoundTrialResult
 from reef.deploy.recipe_cli import pack_recipe_directory
 from reef.evaluation.activation import activation_reference
 from reef.harness.adapters import get_adapter
-from reef.harness.runs.model_binding import ModelBindings
 from reef.harness.tree.tree import HarnessTree, TreePatch
 from reef.inference.http import InferenceProxyRuntime
 from reef.protocol.records import AgentRecord
-from reef.train.harness_backend.contract import HarnessJob
-from reef.train.harness_backend.methods.reasoning_bank.algorithm import ReasoningBank
-from reef.train.harness_backend.workspace import Workspace
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 RECIPE = REPO_ROOT / "recipes" / "reasoning_bank" / "recipe"
-BUILT_IN = REPO_ROOT / "reef" / "train" / "harness_backend" / "methods" / "reasoning_bank"
+#: The jobs of the built-in method on the runs and the replies of two tests, ``finished`` and ``reported``: for each job,
+#: its prompts (``comparable``), its notes, its ``rb-*`` skills and its bank.
+BUILT_IN_JOBS = Path(__file__).with_name("data") / "built_in_jobs.json"
 TOKEN = "service-token"
 PI = get_adapter("pi")
 #: The pi seed with a skill of its own, which the method leaves as it is.
@@ -66,15 +64,14 @@ TRICKLING_HEADERS, TRICKLING_BODY = "trickling headers", "trickling body"
 
 class ScriptedModel(ThreadingHTTPServer):
     """A chat completions endpoint on a free port of this host. It answers ``replies`` in order, each a reply text, an
-    HTTP status to refuse with, or ``TRICKLING_HEADERS`` or ``TRICKLING_BODY``, and keeps the prompt of each request in ``prompts``. With ``redirect``, it sends each
-    request on to that address instead. ``get_count`` counts the GET requests."""
+    HTTP status to refuse with, or ``TRICKLING_HEADERS`` or ``TRICKLING_BODY``. ``prompts`` keeps the prompt of each
+    request, and ``calls`` its path and its model."""
 
     def __init__(self) -> None:
         super().__init__(("127.0.0.1", 0), ScriptedHandler)
         self.replies: list[str | int] = []
         self.prompts: list[str] = []
-        self.redirect: str | None = None
-        self.get_count = 0
+        self.calls: list[tuple[str, str]] = []
 
     @property
     def url(self) -> str:
@@ -105,18 +102,9 @@ class ScriptedHandler(BaseHTTPRequestHandler):
             # The client left.
             pass
 
-    def do_GET(self) -> None:
-        self.server.get_count += 1
-        self.send_error(404)
-
     def do_POST(self) -> None:
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        if self.server.redirect is not None:
-            self.send_response(302)
-            self.send_header("Location", self.server.redirect)
-            self.send_header("Content-Length", "0")
-            self.end_headers()
-            return
+        self.server.calls.append((self.path, body["model"]))
         self.server.prompts.append(body["messages"][-1]["content"])
         reply = self.server.replies.pop(0) if self.server.replies else 418
         if reply in (TRICKLING_HEADERS, TRICKLING_BODY):
@@ -124,7 +112,11 @@ class ScriptedHandler(BaseHTTPRequestHandler):
             return
         status = reply if isinstance(reply, int) else 200
         message = {"role": "assistant", "content": reply}
-        answer = {"error": "refused"} if status != 200 else {"choices": [{"index": 0, "message": message}]}
+        answer = (
+            {"error": {"message": "the test says so"}}
+            if status != 200
+            else {"choices": [{"index": 0, "message": message}]}
+        )
         data = json.dumps(answer).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
@@ -172,6 +164,7 @@ class Rounds:
         base = f"http://127.0.0.1:{self.served.port}"
         environ = {
             **os.environ,
+            "REEF_MODELS_URL": f"{self.model.url}/models",
             **self.extra,
             "REEF_RECIPE_API_URL": round_routes_url(base, "s"),
             "REEF_MODEL_GATEWAY_URL": served_model_url(base, "s"),
@@ -351,9 +344,10 @@ def extracted(*titles: str) -> str:
     return json.dumps({"items": items})
 
 
-def without_fences(prompt: str) -> str:
-    """``prompt`` without the random token of its fences."""
-    return re.sub(r"\[(BEGIN|END) ([a-z ]+) [0-9a-f]{8}", r"[\1 \2", prompt)
+def comparable(prompt: str) -> str:
+    """``prompt`` without the random token of its fences, and with a long run of ``x`` counted."""
+    prompt = re.sub(r"\[(BEGIN|END) ([a-z ]+) [0-9a-f]{8}", r"[\1 \2", prompt)
+    return re.sub(r"x{100,}", lambda found: f"({len(found[0])} times x)", prompt)
 
 
 def tool_run(record: str, task: str) -> AgentRecord:
@@ -372,61 +366,36 @@ def tool_run(record: str, task: str) -> AgentRecord:
     return replace(record_of, payload={"messages": messages, "response": {"choices": [{"message": reply}]}})
 
 
-class BuiltIn:
-    """The built-in method with the same scripted replies: it runs one job after another, each from the harness and the
-    bank that the one before left."""
-
-    def __init__(self, tmp_path: Path, tree: HarnessTree, **config: Any) -> None:
-        self.root = tmp_path / "built-in"
-        self.tree = tree
-        self.state: dict[str, str] = {}
-        self.config = config
-        self.prompts: list[str] = []
-        self.jobs = 0
-
-    def job(self, samples: list[Any], *replies: str) -> dict[str, Any]:
-        """Run one job on ``samples``; return its notes."""
-        self.jobs += 1
-        workspace = Workspace.create(
-            self.root / str(self.jobs),
-            history_dir=self.root / "history",
-            step=self.jobs,
-            tree=self.tree,
-            descriptor=PI,
-            tasks=(),
-            repeats=0,
-            task_directories=False,
-            samples=samples,
-            state_files=self.state,
-        )
-        chat = QueueChat(*replies)
-        services = job_services(workspace, ModelBindings(served=MODEL, named={"scripted": chat}))
-        method = ReasoningBank.from_config({"judge_model": "scripted", "extract_model": "scripted", **self.config})
-        method.run(HarnessJob(workspace, services))
-        self.tree, self.state = workspace.tree(), workspace.state_files()
-        self.prompts += chat.prompts
-        return dict(workspace.read_output().notes)
-
-    def bank(self) -> list[dict[str, Any]]:
-        return json.loads(self.state["memory.json"])
+def built_in_jobs(runs: str) -> list[dict[str, Any]]:
+    """The stored jobs of the built-in method on ``runs``, each with the ``files`` of its harness."""
+    jobs = json.loads(BUILT_IN_JOBS.read_text())[runs]
+    return [{**job, "files": {**SEED.files, **job["skills"]}} for job in jobs]
 
 
 @pytest.mark.unit
 def test_the_recipe_has_the_prompts_and_the_defaults_of_the_built_in_method() -> None:
-    for prompt in sorted((BUILT_IN / "prompts").iterdir()):
-        assert (RECIPE / "src" / "prompts" / prompt.name).read_bytes() == prompt.read_bytes()
-    manifest = yaml.safe_load((RECIPE / "recipe.yml").read_text())
-    defaults = vars(ReasoningBank.from_config({}).settings)
-    assert {name: manifest["config"][name] for name in defaults} == defaults
+    digests = {
+        "extract.md": "c1c62f3545260708b5fc6b8c4950ed20786172759c5666b2ba6c442b93b2b963",
+        "failure.md": "39bac82abe26fbc27742e48e4dc6b254433b79d4102539a34a5d73d635bd4ed2",
+        "judge.md": "bbc981de1caba2031c3db8448548407af3853b858d038fb7f30d0b380ea853b4",
+        "success.md": "98c6d0497ddd995a6f51144d661bb4974fd98d0ec4bd70db1a0bac0d9828b931",
+    }
+    prompts = RECIPE / "src" / "prompts"
+    assert {path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in prompts.iterdir()} == digests
+    defaults = {
+        "judge_model": "active",
+        "extract_model": "active",
+        "success_score": 1.0,
+        "max_items_per_trace": 3,
+        "max_items": 50,
+        "max_traces_per_step": 0,
+    }
+    assert read_recipe_manifest(RECIPE).config.items() >= defaults.items()
 
 
 @pytest.mark.integration
-def test_the_script_asks_writes_and_remembers_what_the_built_in_method_does(
-    start: Any, model: ScriptedModel, tmp_path: Path
-) -> None:
-    settings = {"max_items": 3, "max_items_per_trace": 2}
-    rounds = start({"job_samples": 2, **settings})
-    built_in = BuiltIn(tmp_path, SEED, **settings)
+def test_the_script_asks_writes_and_remembers_what_the_built_in_method_did(start: Any, model: ScriptedModel) -> None:
+    rounds = start({"job_samples": 2, "max_items": 3, "max_items_per_trace": 2})
     credential = "sk-" + "a" * 24
     leaky = json.dumps(
         {
@@ -458,27 +427,24 @@ def test_the_script_asks_writes_and_remembers_what_the_built_in_method_does(
     ]
     # A call in the middle of a run, and one without a user prompt, are no runs.
     rounds.accept(recorded_call("i0", "What does a.py do?", calls_tool=True), recorded_call("i2", None))
-    for calls, replies in jobs:
+    built_in = built_in_jobs("finished")
+    for (calls, replies), expected in zip(jobs, built_in, strict=True):
         rounds.accept(*calls)
         notes = rounds.notes(*replies)
-        expected = built_in.job([make_trajectory([call]) for call in calls], *replies)
         same = ("runs", "judged", "outcomes", "added", "replaced", "dropped", "skipped", "items")
-        assert {name: notes[name] for name in same} == {name: expected[name] for name in same}
+        assert {name: notes[name] for name in same} == {name: expected["notes"][name] for name in same}
         assert notes["refused"] is None
-        assert rounds.files() == dict(built_in.tree.files)
-        assert rounds.bank() == built_in.bank()
-    assert [without_fences(prompt) for prompt in model.prompts] == [without_fences(p) for p in built_in.prompts]
+        assert (rounds.files(), rounds.bank()) == (expected["files"], expected["bank"])
+    assert [comparable(prompt) for prompt in model.prompts] == [p for job in built_in for p in job["prompts"]]
     assert len(model.prompts) == 11
     # The script's own calls make no record, so no round learns from them.
     assert not rounds.is_due()
 
 
 @pytest.mark.integration
-def test_a_reported_run_is_labelled_by_its_score_and_read_over_all_its_calls(
-    start: Any, model: ScriptedModel, tmp_path: Path
-) -> None:
+def test_a_reported_run_is_labelled_by_its_score_and_read_over_all_its_calls(start: Any, model: ScriptedModel) -> None:
     rounds = start({"runs": "reported", "success_score": 0.5})
-    built_in = BuiltIn(tmp_path, SEED, success_score=0.5)
+    built_in = built_in_jobs("reported")
     first = recorded_call("i1", "one")
     second = replace(
         recorded_call("i2", "two"),
@@ -497,15 +463,12 @@ def test_a_reported_run_is_labelled_by_its_score_and_read_over_all_its_calls(
     rounds.accept(report("r2", "i2", scenario="s", score=0.0))
     rounds.accept(third, report("r3", "i3", scenario="s", score=0.4, feedback="It gave up."))
     notes = rounds.notes(extracted("At the score"))
-    expected = built_in.job(
-        [make_trajectory([first, second], 0.5, {"passed": True, "é": 1})], extracted("At the score")
-    )
-    assert (notes["judged"], notes["outcomes"]) == (0, {"success": 1, "failure": 0}) == (0, expected["outcomes"])
+    assert (notes["judged"], notes["outcomes"]) == (0, {"success": 1, "failure": 0})
+    assert notes["outcomes"] == built_in[0]["notes"]["outcomes"]
     # A run with a score counts without a final reply.
     assert rounds.notes(extracted("Under the score"))["outcomes"] == {"success": 0, "failure": 1}
-    built_in.job([make_trajectory([third], 0.4, "It gave up.")], extracted("Under the score"))
-    assert [without_fences(prompt) for prompt in model.prompts] == [without_fences(p) for p in built_in.prompts]
-    assert rounds.bank() == built_in.bank() and rounds.files() == dict(built_in.tree.files)
+    assert [comparable(prompt) for prompt in model.prompts] == [p for job in built_in for p in job["prompts"]]
+    assert (rounds.files(), rounds.bank()) == (built_in[1]["files"], built_in[1]["bank"])
     assert not rounds.is_due()
 
 
@@ -559,7 +522,8 @@ def test_a_run_whose_model_never_answers_is_left_out_after_its_waits(start: Any)
     assert rounds.step(judged("success"), 429, 429).returncode == 0
     open_now(rounds)
     notes = rounds.notes(judged("success"), extracted("Two"), judged("failure"), extracted("Three"))
-    reason = "no answer in 12 rounds: the model active answered HTTP 429"
+    refusal = 'HTTP 429: inference provider returned 429: {"error": {"message": "the test says so"}}'
+    reason = f"no answer in 12 rounds: the model active answered {refusal}"
     assert notes["skipped"] == [{"record": "i0", "reason": reason}]
     assert (notes["runs"], notes["judged"], notes["added"]) == (3, 3, ["two", "three"])
 
@@ -595,8 +559,7 @@ def test_a_long_job_goes_on_in_the_next_round_and_loses_no_attempt(start: Any, t
 def test_a_reply_that_trickles_ends_in_the_time_of_a_call_and_the_round_keeps_its_progress(
     start: Any, model: ScriptedModel, trickling: str
 ) -> None:
-    outside = {"url": model.url, "model": "big-model", "timeout_s": 2}
-    rounds = start({"job_samples": 2, "judge_model": "big", "extract_model": "big", "models": {"big": outside}})
+    rounds = start({"job_samples": 2, "judge_model": "big", "extract_model": "big", "model_timeout_s": 2})
     rounds.accept(recorded_call("i1", "one"), recorded_call("i2", "two"))
     began = time.monotonic()
     finished = rounds.step(judged("success"), extracted("One"), judged("success"), trickling)
@@ -639,10 +602,9 @@ def test_the_time_of_a_call_covers_every_address_of_the_host(start: Any, tmp_pat
     (tmp_path / "patched").mkdir()
     (tmp_path / "patched" / "sitecustomize.py").write_text(TWO_ADDRESSES)
     path = f"{tmp_path / 'patched'}{os.pathsep}{os.environ.get('PYTHONPATH', '')}"
-    outside = {"url": "http://two.test", "model": "big-model", "timeout_s": 2}
     # A proxy of the developer would take the call.
-    extra = {"PYTHONPATH": path, "no_proxy": "*", "NO_PROXY": "*"}
-    rounds = start({"judge_model": "big", "models": {"big": outside}}, extra=extra)
+    extra = {"PYTHONPATH": path, "no_proxy": "*", "NO_PROXY": "*", "REEF_MODELS_URL": "http://two.test"}
+    rounds = start({"judge_model": "big", "model_timeout_s": 2}, extra=extra)
     rounds.accept(recorded_call("i1", "one"))
     finished = rounds.step()
     # A call that went on to the second address would say that there is no route.
@@ -661,16 +623,11 @@ def test_the_last_run_of_a_round_ends_before_reef_stops_the_script() -> None:
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize(("timeout_s", "refused"), [(900, False), (901, True)])
-def test_models_whose_calls_do_not_fit_in_a_round_are_refused(
-    start: Any, model: ScriptedModel, timeout_s: int, refused: bool
-) -> None:
-    outside = {"url": model.url, "model": "big-model", "timeout_s": timeout_s}
-    # The judge is the served model, with 600 seconds.
-    rounds = start({"extract_model": "big", "models": {"big": outside}})
-    finished = rounds.step()
+@pytest.mark.parametrize(("timeout_s", "refused"), [(750, False), (751, True)])
+def test_models_whose_calls_do_not_fit_in_a_round_are_refused(start: Any, timeout_s: int, refused: bool) -> None:
+    finished = start({"model_timeout_s": timeout_s}).step()
     assert (finished.returncode != 0) == refused
-    assert ("at most 1500 together" in finished.stderr) == refused
+    assert ("model_timeout_s is at most 750" in finished.stderr) == refused
 
 
 def open_now(rounds: Rounds) -> None:
@@ -687,7 +644,9 @@ def test_a_refused_request_skips_its_run_and_a_refused_key_fails_the_round(start
     rounds = start()
     rounds.accept(recorded_call("i1", "one"), recorded_call("i2", "two"))
     notes = rounds.notes(400)
-    assert notes["skipped"] == [{"record": "i1", "reason": "the model active refused the request with HTTP 400"}]
+    refusal = 'HTTP 400: inference provider returned 400: {"error": {"message": "the test says so"}}'
+    reason = f"the model active refused the request with {refusal}"
+    assert notes["skipped"] == [{"record": "i1", "reason": reason}]
     assert rounds.files() == dict(SEED.files) and rounds.bank() == []
     assert rounds.step(403).returncode != 0
     assert rounds.notes(judged("success"), extracted("Two"))["added"] == ["two"]
@@ -813,7 +772,7 @@ def test_a_refused_harness_leaves_the_bank_with_the_harness_that_serves(start: A
     notes = rounds.notes(judged("success"), extracted("One"))
     assert "waits for a person's review" in notes["refused"]
     assert rounds.files() == dict(SEED.files) and rounds.banks() == []
-    # The run is spent, as one of a job whose harness the built-in method could not render.
+    # The run is spent, as one of a job whose harness Reef refuses.
     assert not rounds.is_due()
 
 
@@ -894,35 +853,19 @@ def test_the_oldest_item_leaves_first_after_a_return_to_an_older_harness(start: 
 
 
 @pytest.mark.integration
-def test_a_model_call_follows_no_redirect(start: Any, model: ScriptedModel) -> None:
-    outside = {"url": model.url, "model": "big-model", "api_key_env": "BIG_MODEL_KEY"}
-    config = {"judge_model": "big", "extract_model": "big", "models": {"big": outside}}
-    rounds = start(config, extra={"BIG_MODEL_KEY": "k"})
-    rounds.accept(recorded_call("i1", "one"))
-    with scripted_model() as elsewhere:
-        model.redirect = f"{elsewhere.url}/v1/chat/completions"
-        finished = rounds.step()
-        # The key stays with the model that the config names, and the round fails: a wait does not correct a setting.
-        assert (elsewhere.get_count, elsewhere.prompts) == (0, [])
-    assert finished.returncode != 0 and "answered with a redirect (HTTP 302)" in finished.stderr
-
-
-@pytest.mark.integration
-def test_the_config_can_name_a_model_outside_reef(start: Any, model: ScriptedModel) -> None:
-    outside = {"url": model.url, "model": "big-model", "api_key_env": "BIG_MODEL_KEY"}
-    config = {"judge_model": "big", "extract_model": "big", "models": {"big": outside}}
-    rounds = start(config, extra={"BIG_MODEL_KEY": "k"})
+def test_the_config_can_name_a_model_of_the_deployment(start: Any, model: ScriptedModel) -> None:
+    rounds = start({"judge_model": "small", "extract_model": "big"})
     rounds.accept(recorded_call("i1", "one"))
     assert rounds.notes(judged("success"), extracted("One"))["added"] == ["one"]
-    # Empty, not absent: the developer may have exported the variable.
-    rounds.extra["BIG_MODEL_KEY"] = ""
-    rounds.accept(recorded_call("i2", "two"))
-    assert "BIG_MODEL_KEY" in rounds.step().stderr
+    assert model.calls == [(f"/models/{name}/v1/chat/completions", name) for name in ("small", "big")]
 
 
 @pytest.mark.integration
-def test_the_token_of_the_round_goes_to_no_model_outside(start: Any, model: ScriptedModel) -> None:
-    outside = {"url": model.url, "model": "big-model", "api_key_env": "REEF_RECIPE_TOKEN"}
-    rounds = start({"judge_model": "big", "extract_model": "big", "models": {"big": outside}})
+def test_a_name_that_reef_does_not_know_fails_the_round(start: Any) -> None:
+    rounds = start({"judge_model": "big"})
     rounds.accept(recorded_call("i1", "one"))
-    assert "a name that starts with REEF_ is Reef's" in rounds.step().stderr
+    stderr = rounds.step(404).stderr
+    assert "the model big answered HTTP 404: the test says so. Check the entry of the model in" in stderr
+    # Empty, not absent: the developer may have exported the variable.
+    rounds.extra["REEF_MODELS_URL"] = ""
+    assert "'big' names a model of inference.models in the deployment file" in rounds.step().stderr

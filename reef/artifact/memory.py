@@ -302,8 +302,11 @@ class _InMemoryArtifactBackend(ArtifactBackend):
         self.built: dict[str, InMemoryRepositoryBackend] = {}
 
     def build_backend(self, scenario: str) -> InMemoryRepositoryBackend:
-        backend = self._backend_type(scenario, directory=self._directory)
-        self.built[scenario] = backend
+        """The backend in ``built``, or a new one: a scenario has one store, however often its backend is opened."""
+        with self._lock:
+            backend = self.built.get(scenario)
+            if backend is None:
+                backend = self.built[scenario] = self._backend_type(scenario, directory=self._directory)
         return backend
 
     def archive_registration(self, scenario: str) -> tuple[str, ...]:
@@ -319,9 +322,12 @@ class _InMemoryArtifactBackend(ArtifactBackend):
         return archived
 
     def forget_local_state(self, scenario: str) -> None:
-        """Drop the scenario's backend from ``built``. Its snapshots go with it."""
+        """Drop the scenario's backend from ``built``, and its snapshots with it, once its content is discarded. A
+        backend that still holds content stays, because it is the store: the next discard finds the content there."""
         with self._lock:
-            self.built.pop(scenario, None)
+            backend = self.built.get(scenario)
+            if backend is not None and not backend.contents.by_name:
+                self.built.pop(scenario)
 
     def archive_persisted_registration(self, scenario: str) -> tuple[str, ...]:
         self.archived.add(scenario)

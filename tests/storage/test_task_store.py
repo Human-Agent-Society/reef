@@ -64,12 +64,6 @@ def candidates(root: Path, *tasks: HarborTask) -> tuple[Path, ...]:
     return tuple(write_harbor_task(task, staging / str(index)) for index, task in enumerate(tasks))
 
 
-@pytest.fixture
-def session(storage):
-    with closing(storage.open("math")) as session:
-        yield session
-
-
 def test_a_generation_records_candidates_and_outcomes(session, tmp_path):
     store = session.tasks.open("tasks")
     tasks = (generated("alpha"), generated("beta", sources=("record-2",)), generated("gamma"))
@@ -176,13 +170,8 @@ def test_a_task_name_is_published_once(session, tmp_path):
     assert store.tasks() == (first,)
 
 
-def test_documents_are_written_once_and_trained_marks_name_published_train_tasks(session, tmp_path):
+def test_documents_are_written_once_per_store(session):
     store = session.tasks.open("tasks")
-    store.begin_generation(generation=0, source_record_ids=("record-1",))
-    store.write_candidates(generation=0, directories=candidates(tmp_path, generated("alpha"), generated("beta")))
-    store.publish_task(generation=0, index=0, split="train")
-    store.publish_task(generation=0, index=1, split="eval")
-
     store.write_document(key="rollout/alpha", document='{"a":1}')
     store.write_document(key="rollout/alpha", document='{"a":1}')
     store.write_document(key="delivered/0", document="")
@@ -243,13 +232,6 @@ def test_store_names_are_separate(session, tmp_path):
     assert beta.tasks() == ()
     assert beta.generations() == ()
     assert [task.name for task in session.tasks.open("alpha").tasks()] == ["one"]
-
-
-def test_a_closed_session_opens_no_task_store(storage):
-    session = storage.open("math")
-    session.close()
-    with pytest.raises(RuntimeError, match="closed"):
-        session.tasks.open("tasks")
 
 
 def test_tasks_survive_a_restart_and_archive_retires_them(open_durable_storage, tmp_path):
@@ -481,7 +463,10 @@ class SubdirectoryTaskFileStore(LocalTaskFileStore):
 def test_the_deployment_selects_the_task_file_store(tmp_path, backend, files_root):
     settings = ServiceSettings(
         agent_record_dir=str(tmp_path / "records"),
-        artifact_repository=str(tmp_path / "artifacts.git"),
+        artifact_backend={
+            "module": "tests.support.artifact_backend_plugin:MemoryArtifactBackend",
+            "config": {"label": "storage"},
+        },
         artifact_work_dir=str(tmp_path / "work"),
         artifact_cache_dir=str(tmp_path / "cache"),
         task_file_backend=backend,
@@ -507,7 +492,7 @@ def test_the_deployment_selects_the_task_file_store(tmp_path, backend, files_roo
     ],
 )
 def test_the_deployment_rejects_an_invalid_task_file_backend(backend):
-    with pytest.raises(ValueError, match="task_file_backend"):
+    with pytest.raises(ValueError, match="task-file-backend"):
         ServiceSettings(task_file_backend=backend)
 
 
@@ -525,3 +510,29 @@ def test_the_values_of_a_store_read_back_from_their_json() -> None:
         assert GenerationState.from_json(state.to_json()) == state
     task = StoredTask("task-a", "eval", "a" * 64)
     assert StoredTask.from_json(task.to_json()) == task
+
+
+def test_task_store_generations_uses_two_selects(tmp_path):
+    from sqlalchemy import event
+
+    from reef.storage.sql.scenario.sqlite import SQLiteScenarioDatabase
+
+    with (
+        closing(LocalTaskFileStore(tmp_path / "files")) as files,
+        closing(SQLiteScenarioDatabase(tmp_path / "scenario.sqlite3")) as db,
+    ):
+        store = db.task_storage(files, "math").open("gen")
+        for gen in range(10):
+            store.begin_generation(generation=gen, source_record_ids=(f"r-{gen}",))
+            store.write_candidates(generation=gen, directories=candidates(tmp_path, generated(f"t-{gen}")))
+        selects: list[str] = []
+
+        @event.listens_for(db._engine, "before_cursor_execute")
+        def count_select(conn, cursor, statement, params, ctx, executemany):
+            if statement.lstrip().upper().startswith("SELECT"):
+                selects.append(statement)
+
+        loaded = store.generations()
+        assert len(loaded) == 10
+        assert all(len(state.candidates or ()) == 1 for state in loaded)
+        assert len(selects) == 2

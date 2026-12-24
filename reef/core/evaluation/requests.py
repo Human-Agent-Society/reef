@@ -15,14 +15,14 @@ from reef.core.evaluation.collection import EvaluationCollection
 from reef.protocol.samples import FILES_DIGEST_PATTERN
 
 
-#: The name that an evaluation's ``sandbox`` had before the deployment's ``sandbox`` section. A stored request or
-#: stored settings, and a queued rollout, can still hold it: each reads it as ``sandbox``. A client's request that names
-#: it is refused (``refuse_legacy_sandbox_key``).
+#: The name that an evaluation's ``sandbox`` had before the deployment's ``sandbox`` section. A queued rollout can
+#: still hold it, and reads it as ``sandbox``. A client's request that names it is refused
+#: (``refuse_legacy_sandbox_key``). A scenario database step renamed it in stored requests and settings.
 LEGACY_SANDBOX_KEY = "environment"
 
 
 def rename_legacy_sandbox_key(value: Mapping[str, Any]) -> dict[str, Any]:
-    """A copy of ``value``, a stored mapping, with its ``LEGACY_SANDBOX_KEY`` renamed to ``sandbox``.
+    """A copy of ``value``, a queued job parameter or a Slime dataset record, with its ``LEGACY_SANDBOX_KEY`` renamed to ``sandbox``.
 
     A mapping that names ``sandbox`` already, or that does not name ``LEGACY_SANDBOX_KEY``, is copied unchanged. So a
     mapping that holds both keys keeps both, and its reader refuses it.
@@ -270,11 +270,8 @@ class ArtifactEvaluationRequest:
         """The request that ``to_json`` gave; raise ``ValueError`` for any other value. A request stored before
         ``max_concurrent_rollouts`` or ``max_failed_fraction`` existed has no such limit, one stored before
         ``collection`` existed has no collection, and older requests can omit ``log_probs``, ``task_digests`` and
-        ``benchmark``. A
-        request stored before the rename to ``sandbox`` holds it as ``environment`` (``LEGACY_SANDBOX_KEY``)."""
+        ``benchmark``."""
         keys = {"artifact_id", "component", "harness", "model", "task_names", "rollouts_per_task", "sandbox"}
-        if isinstance(value, Mapping):
-            value = rename_legacy_sandbox_key(value)
         if (
             not isinstance(value, Mapping)
             or set(value)
@@ -329,7 +326,8 @@ class ArtifactEvaluationSettings:
     evaluation runs them in.
     ``log_probs`` is whether to capture token log probabilities.
     ``supersede_older`` is whether an automatic evaluation cancels older queued or running automatic evaluations
-    of the same component when a newer artifact is committed.
+    of the same component when a newer artifact is committed. Only a scenario's settings hold it: ``request_settings``
+    refuses it in a client's request.
     ``stop_when_decided`` is a bool (default ``False``) passed through to ``ArtifactEvaluationRequest``; see
     ``ArtifactEvaluationRequest`` for supported rules, decided-failure-only stopping, scored-share checks without
     assumed score bounds, and explicit ``resume()`` override behavior.
@@ -449,16 +447,14 @@ class ArtifactEvaluationSettings:
 
     @classmethod
     def from_json(cls, value: object) -> ArtifactEvaluationSettings:
-        """The settings of a JSON object of these fields, each left-out field at its default. Settings stored before
-        the rename to ``sandbox`` hold it as ``environment`` (``LEGACY_SANDBOX_KEY``); a client's settings are checked
-        with ``refuse_legacy_sandbox_key`` first.
+        """The settings of a JSON object of these fields, each left-out field at its default. A client's settings
+        are checked with ``refuse_legacy_sandbox_key`` first, so that the old key gives its own error.
 
         Raise ``ValueError`` for a value that is not an object, has a field of another name, or has
         ``task_names`` that is not a list.
         """
         if not isinstance(value, Mapping):
             raise ValueError("artifact evaluation settings are a JSON object")
-        value = rename_legacy_sandbox_key(value)
         known = {
             "component",
             "harness",
@@ -507,8 +503,8 @@ def request_settings(body: object) -> tuple[str | None, ArtifactEvaluationSettin
     alone, or has a ``model`` beside it, which asks for one of the model that the scenario serves.
 
     Raise ``ValueError`` for a body that is not an object, has no non-empty ``artifact_id`` otherwise, names the old key
-    ``environment`` (``refuse_legacy_sandbox_key``), or has settings that ``ArtifactEvaluationSettings.from_json``
-    refuses.
+    ``environment`` (``refuse_legacy_sandbox_key``), names ``supersede_older``, which only automatic evaluations read,
+    or has settings that ``ArtifactEvaluationSettings.from_json`` refuses.
     """
     if not isinstance(body, Mapping):
         raise ValueError("an evaluation request is a JSON object")
@@ -522,6 +518,11 @@ def request_settings(body: object) -> tuple[str | None, ArtifactEvaluationSettin
             "an artifact"
         )
     refuse_legacy_sandbox_key(body)
+    if "supersede_older" in body:
+        raise ValueError(
+            "an evaluation request takes no supersede_older: it is a setting of automatic evaluations, in the "
+            "scenario's artifact_evaluation"
+        )
     return artifact_id, ArtifactEvaluationSettings.from_json(
         {key: value for key, value in body.items() if key != "artifact_id"}
     )

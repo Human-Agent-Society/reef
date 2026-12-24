@@ -10,26 +10,32 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 
 from aiohttp import web
 
-from reef.control.recipe.round_access import require_open_round
+from reef.control.recipe.rounds.access import require_open_round
 from reef.core.http.auth import round_credential
-from reef.core.http.web import add_public_route, service_application
+from reef.core.http.errors import MODEL_ROUTES
+from reef.core.http.public import ROUTES
+from reef.core.http.web import add_public_route
 from reef.core.http.wire import ROLLOUT_HEADER
 from reef.core.work.inference import ACTIVE
 from reef.inference.api.served_models import ServedModelsCache
-from reef.inference.api.service import INFERENCE_PATHS, InferenceReplica
+from reef.inference.api.service import INFERENCE_OPERATIONS, INFERENCE_PATHS, InferenceReplica, KnownScenarios
 from reef.inference.connections import ProviderConnections
-from reef.inference.contracts import EngineClients, FixedEngineClients, InferenceHandler, InferenceRuntime
+from reef.inference.contracts import InferenceHandler, InferenceRuntime
 from reef.inference.dialects import load_litellm
 from reef.inference.engine_clients import DeploymentEngineClients
+from reef.inference.engine_contracts import EngineClients, FixedEngineClients
+from reef.inference.named_models import NamedModels
 from reef.storage.coordination.store import Coordination
 from reef.storage.scenario.store import ScenarioStorage
 
 
 def add_inference_routes(app: web.Application, replica: InferenceReplica) -> None:
     """Add the model routes of ``replica`` (see the module rules) to ``app``, and open the replica's provider
-    connections while ``app`` runs: they close after the app's requests end. For engines whose calls Reef converts,
-    load the converter in a thread when ``app`` starts, so that no client waits the seconds that it takes."""
+    connections, and those of its named models, while ``app`` runs: they close after the app's requests end.
+    For engines whose calls Reef converts, load the converter in a thread when ``app`` starts, so that no client
+    waits the seconds that it takes."""
     app.cleanup_ctx.append(replica.connections.while_app_runs)
+    app.cleanup_ctx.append(replica.named_models.connections.while_app_runs)
 
     async def converter(app: web.Application) -> AsyncIterator[None]:
         loading = asyncio.create_task(asyncio.to_thread(load_litellm))
@@ -87,12 +93,20 @@ def add_inference_routes(app: web.Application, replica: InferenceReplica) -> Non
             request, path, scenario=request.match_info["scenario"], record=not rollout, rollout=rollout
         )
 
-    async def evaluation(request: web.Request) -> web.StreamResponse:
-        path = checked(request.match_info["route"])
+    async def check_round(request: web.Request) -> None:
+        """Refuse the round token of a script whose round no longer runs it: the token does not say so itself."""
         credential = round_credential(request)
         if credential is not None:
-            # A recipe's round script calls the model. Its token does not say whether its round still runs.
             await asyncio.to_thread(require_open_round, replica.storage, credential)
+
+    async def named_model(request: web.Request) -> web.StreamResponse:
+        path = checked(request.match_info["route"])
+        await check_round(request)
+        return await replica.answer_named(request, request.match_info["model"], path)
+
+    async def evaluation(request: web.Request) -> web.StreamResponse:
+        path = checked(request.match_info["route"])
+        await check_round(request)
         return await replica.answer(request, path, scenario=request.match_info["scenario"], record=False, rollout=True)
 
     async def artifact(request: web.Request) -> web.StreamResponse:
@@ -118,18 +132,21 @@ def add_inference_routes(app: web.Application, replica: InferenceReplica) -> Non
             single_attempt="attempt" in request.match_info,
         )
 
-    for path in INFERENCE_PATHS:
-        app.router.add_post(path, recorded(path))
+    # Model clients read the errors of the model routes as a provider's errors (``MODEL_ROUTES``).
+    model_routes = app.setdefault(MODEL_ROUTES, set())
+    for operation in INFERENCE_OPERATIONS:
+        model_routes.add(add_public_route(app, operation, recorded(ROUTES[operation].path)))
     add_public_route(app, "inference.get_startup_status", startup_status)
     add_public_route(app, "inference.get_target", target)
-    add_public_route(app, "inference.post_scenario_inference", scenario_inference)
-    add_public_route(app, "inference.post_evaluation", evaluation)
-    add_public_route(app, "inference.post_component_evaluation", evaluation)
+    model_routes.add(add_public_route(app, "inference.post_scenario_inference", scenario_inference))
+    model_routes.add(add_public_route(app, "inference.post_evaluation", evaluation))
+    model_routes.add(add_public_route(app, "inference.post_component_evaluation", evaluation))
+    model_routes.add(add_public_route(app, "inference.post_named_model", named_model))
     # Register before the broad routes. Older replicas reject these suffixes before executing a model.
-    add_public_route(app, "inference.post_artifact_attempt", artifact)
-    add_public_route(app, "inference.post_artifact_evaluation_attempt", artifact_evaluation)
-    add_public_route(app, "inference.post_artifact", artifact)
-    add_public_route(app, "inference.post_artifact_evaluation", artifact_evaluation)
+    model_routes.add(add_public_route(app, "inference.post_artifact_attempt", artifact))
+    model_routes.add(add_public_route(app, "inference.post_artifact_evaluation_attempt", artifact_evaluation))
+    model_routes.add(add_public_route(app, "inference.post_artifact", artifact))
+    model_routes.add(add_public_route(app, "inference.post_artifact_evaluation", artifact_evaluation))
 
 
 def deployment_replica(
@@ -142,6 +159,8 @@ def deployment_replica(
     for_codex: bool,
     inference_handler: InferenceHandler | None = None,
     connection_limit: int | None = None,
+    scenarios: KnownScenarios | None = None,
+    named_models: NamedModels | None = None,
 ) -> InferenceReplica:
     """The replica that answers a deployment's model routes. The inference service and the one-process app both
     build it here, so the routes behave the same in both layouts.
@@ -151,6 +170,8 @@ def deployment_replica(
     another URL through a proxy that sends ``upstream_api_key`` (``inference.upstream_api_key``).
     ``inference_handler``, when given, answers every request instead. The replica's provider connections open at
     most ``connection_limit`` connections at once (``inference.connection_limit``), or any number when it is None.
+    ``scenarios`` tells the status read which scenarios exist (``InferenceReplica.scenarios``). ``named_models`` are
+    the models of ``inference.models``; None is a deployment without one.
     """
     timeout_seconds = inference_timeout_s if runtime is None else runtime.inference_timeout_s
     engines: EngineClients = (
@@ -166,36 +187,12 @@ def deployment_replica(
         timeout_seconds,
         for_codex,
         ProviderConnections(connection_limit),
+        scenarios,
+        NamedModels({}) if named_models is None else named_models,
     )
-
-
-def build_inference_app(
-    coordination: Coordination,
-    storage: ScenarioStorage,
-    engines: EngineClients,
-    *,
-    tokens: str | tuple[str, ...] | None,
-    evaluation_tokens: str | tuple[str, ...] | None = None,
-    max_cache_age_seconds: float = 300.0,
-    timeout_seconds: float = 300.0,
-    for_codex: bool = False,
-) -> web.Application:
-    """The inference HTTP app: model routes, startup status, and ``/healthz`` behind the service tokens."""
-    replica = InferenceReplica(
-        ServedModelsCache(coordination.served_models, max_cache_age_seconds=max_cache_age_seconds),
-        coordination.serving_requests,
-        storage,
-        engines,
-        timeout_seconds,
-        for_codex,
-    )
-    app = service_application(tokens, evaluation_tokens=evaluation_tokens)
-    add_inference_routes(app, replica)
-    return app
 
 
 __all__ = [
     "add_inference_routes",
-    "build_inference_app",
     "deployment_replica",
 ]

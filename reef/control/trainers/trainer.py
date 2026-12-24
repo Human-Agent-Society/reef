@@ -151,7 +151,11 @@ class Trainer(TrainerJobsBase, TrainerDataHost):
                     # keeping every body of a long replay.
                     records=stored_records if record_reader is None or stored_records is None else record_reader,
                 ),
-                PipelineStores(task_storage, samples),
+                PipelineStores(
+                    task_storage,
+                    samples,
+                    None if job_loop is None else job_loop.data_store.job_directories,
+                ),
             )
             try:
                 if pipeline.context.training_mode != training_mode:
@@ -396,10 +400,6 @@ class Trainer(TrainerJobsBase, TrainerDataHost):
     def algorithm_state_dict(self) -> Mapping[str, Any]:
         """Serialize the current algorithm state for artifact metadata."""
         return dict(self._state)
-
-    @property
-    def data_offset(self) -> int:
-        return self._data_offset
 
     def job_loop_required(self) -> JobLoop:
         """The job loop of a trainer that trains; raise ``RuntimeError`` for one that does not."""

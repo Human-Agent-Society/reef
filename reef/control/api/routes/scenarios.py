@@ -9,12 +9,15 @@ from typing import Any
 from aiohttp import web
 
 from reef.control.api.request_handling import RequestHandling
-from reef.control.operations.artifact_evaluations import ArtifactEvaluations
+from reef.control.evaluations.artifact_evaluations import ArtifactEvaluations
 from reef.control.operations.artifact_imports import ArtifactImports
+from reef.control.operations.recipe_rounds import check_recipe_run, start_recipe_run
+from reef.control.recipe.rounds.store import scenario_recipe_runs
 from reef.control.recipe.sources import MAX_SOURCE_BYTES, RecipeSourceError, RecipeSources, check_source_digest
-from reef.control.scenario.registration import ModelStart
+from reef.control.scenario.registration import ItemStart, ModelStart
 from reef.core.errors import ScenarioNotFoundError
 from reef.core.http.auth import holds_service_token
+from reef.core.http.errors import error_response
 from reef.core.http.payload import read_object
 from reef.core.http.scenarios import (
     ScenarioRequestError,
@@ -35,7 +38,9 @@ def register_scenario_reads(app: web.Application, *, request_handling: RequestHa
     """The reads of what each scenario stores, which every service with the scenarios' stores answers."""
 
     async def list_scenarios(request: web.Request) -> web.Response:
-        return web.json_response({"scenarios": list(request_handling.dispatcher.scenarios.list())})
+        owner = request.query.get("owner") or None
+        scenarios = await asyncio.to_thread(request_handling.dispatcher.scenarios.list, owner=owner)
+        return web.json_response({"scenarios": list(scenarios)})
 
     async def scenario_settings(request: web.Request) -> web.Response:
         result = await asyncio.to_thread(
@@ -86,16 +91,18 @@ def register_scenario_reads(app: web.Application, *, request_handling: RequestHa
             request.match_info["record_id"],
         )
         if result is None:
-            return web.json_response(
-                {"error": "Trace body is unavailable. It may have expired or never been retained."},
-                status=404,
+            return error_response(
+                404,
+                "record_not_found",
+                "Trace body is unavailable. It may have expired or never been retained.",
+                retryable=False,
                 headers={"Cache-Control": "no-store"},
             )
         return web.json_response(result, headers={"Cache-Control": "no-store"})
 
     async def scenario_contract(request: web.Request) -> web.Response:
         scenario = request.match_info["scenario"]
-        contract = request_handling.dispatcher.settings.scenario_contract(scenario)
+        contract = await asyncio.to_thread(request_handling.dispatcher.settings.scenario_contract, scenario)
         return web.json_response(contract, headers={"Cache-Control": "no-store"})
 
     add_public_route(app, "scenarios.get_scenarios", list_scenarios)
@@ -138,7 +145,12 @@ def register_scenario_changes(
 
     Create and update take ``recipe``: the recipe that the scenario mounts (``ScenarioSettings.recipe``), or null
     to unmount it. A mounted recipe runs in the control process, so only a request with the service token sets it
-    (``holds_service_token``); another request gets 403."""
+    (``holds_service_token``); another request gets 403.
+
+    Create also takes ``recipe_run``, the body of ``POST /reef/scenarios/{scenario}/recipe-runs``, with the service
+    token. The run is checked before anything changes (``check_recipe_run``) and starts last. The request holds the
+    scenario's lock from the creation to the start, so a run that Reef refuses creates no scenario and changes no
+    existing one."""
 
     def require_service_token(request: web.Request) -> None:
         if not holds_service_token(request):
@@ -157,40 +169,59 @@ def register_scenario_changes(
             require_service_token(request)
             # A refused recipe registers no scenario.
             await asyncio.to_thread(dispatcher.settings.check_recipe, name, payload["recipe"])
+        run_start = None
+        if "recipe_run" in payload:
+            if not holds_service_token(request):
+                raise web.HTTPForbidden(text="only the service token starts a recipe run")
+            run_start = await asyncio.to_thread(check_recipe_run, dispatcher.live, name, payload["recipe_run"])
         target = None if component is None else component.strip()
         # An existing scenario keeps its root: creation is idempotent.
         item_id = artifact_id.strip() if isinstance(artifact_id, str) and not dispatcher.scenarios.has(name) else None
 
-        # Run creation, owner update, and recipe mount in one worker call so client disconnect cannot stop midway.
+        # Create, set the owner, mount the recipe and start the run in one worker call, so that a client disconnect
+        # cannot stop midway.
         def run_create() -> tuple[dict[str, object], int]:
+            start: ItemStart | ModelStart | None
             if item_id is not None:
                 # The root snapshot holds the item, read from the owner whose data items the scenario uses (RFC #1028).
-                scenario, created = imports.create_from_item(
-                    dispatcher, name, owner or name, target, item_id, serves=serves
-                )
+                start = imports.item_start(dispatcher, owner or name, target, item_id)
             else:
                 start = None if model is None else ModelStart(model.strip())
+            # One hold of the lock from the first check to the start of the run: no other request can start a run
+            # that refuses this one after it changed the scenario.
+            with dispatcher.lifecycle.registry.lock_for(name):
                 scenario, created = dispatcher.lifecycle.create_scenario(
-                    name, start, serves=serves, recipe=payload.get("recipe")
+                    name, start, serves=serves, recipe=payload.get("recipe"), owner=owner
                 )
-                if start is not None and scenario.model != start.model:
+                if isinstance(start, ModelStart) and scenario.model != start.model:
                     # An existing scenario keeps the model of its root.
-                    raise web.HTTPConflict(
-                        text=f"scenario {name!r} serves the model {scenario.model!r}; a scenario's model is set when it is "
-                        "created"
+                    has = (
+                        "was created without a model"
+                        if scenario.model is None
+                        else f"serves the model {scenario.model!r}"
                     )
-            if owner is not None:
-                # The default owner is the scenario's own name. A new owner loads the scenario again.
-                dispatcher.settings.set_scenario_owner(name, owner)
-                scenario = dispatcher.lifecycle.registry.require(name)
-            mounted: dict[str, object] = {}
-            if "recipe" in payload:
-                mounted = dispatcher.settings.set_recipe(name, payload["recipe"])
-                scenario = dispatcher.lifecycle.registry.require(name)
-            components = scenario.active_artifact_ids()
-            return scenario_response(scenario.name, dispatcher.settings.scenario_owner(name), components, mounted), (
-                201 if created else 200
-            )
+                    raise web.HTTPConflict(
+                        text=f"scenario {name!r} {has}; a scenario's model is set when it is created: send no model, or "
+                        "use another scenario"
+                    )
+                if run_start is not None and not created:
+                    # Refuse the run before the scenario changes.
+                    scenario_recipe_runs(scenario).require_no_run()
+                if owner is not None and not created:
+                    # A new owner loads the scenario again.
+                    dispatcher.settings.set_scenario_owner(name, owner)
+                    scenario = dispatcher.lifecycle.registry.require(name)
+                mounted: dict[str, object] = {}
+                if "recipe" in payload:
+                    mounted = dispatcher.settings.set_recipe(name, payload["recipe"])
+                    scenario = dispatcher.lifecycle.registry.require(name)
+                components = scenario.active_artifact_ids()
+                answer = scenario_response(
+                    scenario.name, dispatcher.settings.scenario_owner(name), components, mounted
+                )
+                if run_start is not None:
+                    answer["recipe_run"] = start_recipe_run(dispatcher.lifecycle.access, name, run_start).document()
+                return answer, 201 if created else 200
 
         answer, status = await asyncio.to_thread(run_create)
         return web.json_response(answer, status=status)
@@ -280,7 +311,7 @@ def register_recipe_source_routes(app: web.Application, *, request_handling: Req
             raise web.HTTPBadRequest(text=str(exc)) from exc
         sources = request_handling.dispatcher.live.recipe_sources
         if sources is None:
-            raise web.HTTPNotImplemented(text="this deployment keeps no recipe sources: set reef.recipe_sources")
+            raise web.HTTPNotImplemented(text="this deployment keeps no recipe sources: set reef.recipe-sources")
         return digest, sources
 
     async def put_recipe_source(request: web.Request) -> web.Response:

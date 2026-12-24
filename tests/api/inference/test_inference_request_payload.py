@@ -15,6 +15,7 @@ from typing import Any
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
+from tests.support.coordination import memory_coordination
 from tests.support.serving import serve_payload, take_inference_owner
 
 from reef.artifact.artifact import Artifact
@@ -26,10 +27,11 @@ from reef.core.work.inference import ACTIVE, SERVING_KIND, SERVING_QUEUE, Scenar
 from reef.inference.api.app import add_inference_routes
 from reef.inference.api.served_models import ServedModelsCache
 from reef.inference.api.service import InferenceReplica
-from reef.inference.contracts import FixedEngineClients, InferenceArtifact, InferenceHandler, InferenceStream
+from reef.inference.contracts import InferenceHandler
+from reef.inference.engine_contracts import FixedEngineClients
+from reef.inference.types import InferenceArtifact, InferenceStream
 from reef.protocol.base import JsonValue
 from reef.protocol.records import RequestType
-from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 SCENARIO = "reef-sampling"

@@ -1,7 +1,7 @@
 """The runs that ACE learns from: what one report and its recorded calls say of a run, and what the Reflector reads.
 
 A report references the last model call of each conversation that it scores. The request of that call holds the whole
-conversation, so the script reads no other call. The texts are those of Reef's built-in method ``ace``.
+conversation, so the script reads no other call.
 """
 
 import hashlib

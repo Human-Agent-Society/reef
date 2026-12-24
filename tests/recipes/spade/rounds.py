@@ -17,7 +17,8 @@ from pathlib import Path
 from typing import Any
 
 from tests.support.artifact_evaluations import ArtifactHandler, LoadingRuntime
-from tests.support.runtime_stubs import StubTrainingComponent, live_objects
+from tests.support.held_jobs import HeldComponent, task_name
+from tests.support.runtime_stubs import live_objects
 from tests.support.script_process import run_script
 from tests.support.script_stops import ScriptStops, Stop
 from tests.support.served_app import Served
@@ -27,23 +28,22 @@ from tests.support.trajectory_uploads import dispatcher_for
 
 from reef.control.api.app import assemble_evaluations, create_app
 from reef.control.recipe.base import Recipe
-from reef.control.recipe.round_loop import RoundLoop
-from reef.control.recipe.round_store import scenario_recipe_rounds, scenario_recipe_runs
-from reef.control.recipe.round_training import train_action_progress
-from reef.control.recipe.round_worker import RoundTrialWorker, round_routes_url, served_model_url
+from reef.control.recipe.rounds.loop import RoundLoop
+from reef.control.recipe.rounds.store import scenario_recipe_rounds, scenario_recipe_runs
+from reef.control.recipe.rounds.training import train_action_progress
+from reef.control.recipe.rounds.worker import RoundTrialWorker, round_routes_url, served_model_url
 from reef.control.recipe.sources import DirectorySources, source_digest
 from reef.core.errors import CommitPendingError
 from reef.core.http.auth import RoundCredential, round_token_for
 from reef.core.recipe_rounds.manifest import read_recipe_manifest
-from reef.core.training_jobs import JobStatus
 from reef.core.work.evaluation import RECIPE_ROUND_KIND_CONTRACT
-from reef.core.work.recipe_rounds import RECIPE_ROUND_KIND, RECIPE_ROUNDS_QUEUE, RoundTrialResult
+from reef.core.work.queue import WorkItem
+from reef.core.work.recipe_rounds import RECIPE_ROUND_KIND, RECIPE_ROUNDS_QUEUE, RoundTrialResult, RoundWork
 from reef.deploy.recipe_cli import pack_recipe_directory
 from reef.evaluation.service.endpoints import LocalCandidateEndpoints
 from reef.evaluation.service.worker import EvaluationRolloutWorker
 from reef.harness.harbor.rollouts import RolloutRow, TaskLab
 from reef.samples.generator.designer import SYSTEM_PROMPT
-from reef.storage.data.training_job import TrainingJob
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 RECIPE = REPO_ROOT / "recipes" / "beta" / "spade" / "recipe"
@@ -121,41 +121,6 @@ class ScoringLab(TaskLab):
         return ""
 
 
-def task_name(item_id: str) -> str:
-    """The name of the task that a round registered as ``item_id``: the ID begins with a digest."""
-    return item_id.split("-", 1)[1]
-
-
-class HeldComponent(StubTrainingComponent):
-    """A training component whose task jobs run until a test ends them. ``tasks`` holds the tasks of each job."""
-
-    def __init__(self, checkpoint_root: Path) -> None:
-        super().__init__(checkpoint_root, shares_scenarios=True)
-        self.tasks: list[list[str]] = []
-
-    def check_task_jobs(self, parameters: Mapping[str, Any]) -> None:
-        """Take every task job."""
-
-    def submit(self, job: TrainingJob) -> None:
-        if job.job_id in self.statuses:
-            return
-        self.tasks.append([sample.metadata["task"]["name"] for sample in job.data.read().samples])
-        self.submitted.append(job)
-        self.statuses[job.job_id] = JobStatus(job.job_id, "running")
-
-    def end(
-        self, rewards: Mapping[str, Sequence[float]], *, error: str | None = None, saves_artifact: bool = True
-    ) -> None:
-        """End the last job: ``rewards`` maps the name of each task to the rewards of its rollouts."""
-        job = self.submitted[-1]
-        found = {task: list(rewards[task_name(task)]) for task in self.tasks[-1] if task_name(task) in rewards}
-        saved = self.train(job) if error is None and saves_artifact else ()
-        state = "finished" if error is None else "failed"
-        self.statuses[job.job_id] = JobStatus(
-            job.job_id, state, saved, metrics={"rollout_rewards": found}, error=error
-        )
-
-
 class Rounds:
     """A run of the recipe directory on the scenario ``spade``, whose rounds a test steps.
 
@@ -170,7 +135,7 @@ class Rounds:
         self.work = tmp_path
         self.environ = dict(environ)
         self.script_stops = ScriptStops(self.work)
-        self.component = HeldComponent(tmp_path / "checkpoints")
+        self.component = HeldComponent(tmp_path / "checkpoints", rewards_by_name=True)
         # The runtime serves no other version on request: a play with the hint calls the model that the scenario serves.
         self.runtime = runtime = LoadingRuntime()
         self.designer = runtime.handler = DesignerHandler(replies)
@@ -228,15 +193,35 @@ class Rounds:
     def step(self, *, error: str = "") -> subprocess.CompletedProcess[str]:
         """Let what the last round waits for in time pass, then run one attempt of the round and decide it. The script
         fails with ``error`` when it is given."""
+        item = self.take()
+        finished = self.run_attempt(RECIPE_ROUND_KIND_CONTRACT.payload_of(item))
+        failure = None if finished.returncode == 0 else f"src exited {finished.returncode}: {finished.stderr[-2000:]}"
+        self.dispatcher.coordination.work_queue.finish(
+            RECIPE_ROUNDS_QUEUE, item.id, "worker", RoundTrialResult(failure).to_json(), claim=item
+        )
+        if error:
+            assert finished.returncode != 0 and error in finished.stderr, finished.stderr
+        else:
+            assert self.script_stops.took(finished) or finished.returncode == 0, finished.stderr
+        self.step_loop()
+        return finished
+
+    def take(self) -> WorkItem:
+        """The attempt of the round that is due, once what the last round waits for in time passed."""
         self.settle()
         self.pass_time()
         self.step_loop()
         item = self.dispatcher.coordination.work_queue.take(RECIPE_ROUNDS_QUEUE, "worker", [RECIPE_ROUND_KIND])
         assert item is not None, f"no round is due: {self.resume()}"
-        work = RECIPE_ROUND_KIND_CONTRACT.payload_of(item)
+        return item
+
+    def run_attempt(
+        self, work: RoundWork, config: Mapping[str, Any] | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        """Run the script for the attempt ``work``, with the values of ``config`` in place of those of the run."""
         round_file = self.work / "round.json"
-        context = RoundTrialWorker.context(read_recipe_manifest(RECIPE), work)
-        round_file.write_text(json.dumps(context.document(for_tests=False)))
+        document = RoundTrialWorker.context(read_recipe_manifest(RECIPE), work).document(for_tests=False)
+        round_file.write_text(json.dumps({**document, "config": {**document["config"], **(config or {})}}))
         credential = RoundCredential(SCENARIO, work.run_id, work.round, work.attempt, "src", work.expires_at)
         reef_url = f"http://127.0.0.1:{self.served.port}"
         environ = {
@@ -250,19 +235,9 @@ class Rounds:
         script = RECIPE / "src" / "run.py"
         self.lab.is_open.clear()
         try:
-            finished = run_script(self.script_stops.arguments(script, work.attempt), env=environ, timeout=120)
+            return run_script(self.script_stops.arguments(script, work.attempt), env=environ, timeout=120)
         finally:
             self.lab.is_open.set()
-        failure = None if finished.returncode == 0 else f"src exited {finished.returncode}: {finished.stderr[-2000:]}"
-        self.dispatcher.coordination.work_queue.finish(
-            RECIPE_ROUNDS_QUEUE, item.id, "worker", RoundTrialResult(failure).to_json(), claim=item
-        )
-        if error:
-            assert finished.returncode != 0 and error in finished.stderr, finished.stderr
-        else:
-            assert self.script_stops.took(finished) or finished.returncode == 0, finished.stderr
-        self.step_loop()
-        return finished
 
     def step_loop(self) -> None:
         """One step of the round loop. A decision waits while the trainer commits a job that the round started: the loop

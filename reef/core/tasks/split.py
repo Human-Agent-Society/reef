@@ -11,7 +11,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import uuid
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -20,7 +19,6 @@ from reef.core.tasks.harbor import TASK_NAME_PATTERN, HarborTaskError, read_harb
 from reef.protocol.base import ReefError
 
 MANIFEST_VERSION = 1
-STAGING_DIRECTORY = ".staging"
 MANIFEST_KEYS = ("version", "seed", "eval_fraction", "train", "eval")
 
 
@@ -86,36 +84,8 @@ def checked_source_records(sources: Mapping[str, Iterable[str]]) -> dict[str, tu
     return record_ids_by_task
 
 
-def write_split_manifest(path: Path, split: TaskSplit) -> None:
-    """Write the split as JSON; the gate reads the eval split and the trainer the train split from here."""
-    document = {
-        "version": MANIFEST_VERSION,
-        "seed": split.seed,
-        "eval_fraction": split.eval_fraction,
-        "train": list(split.train),
-        "eval": list(split.eval),
-    }
-    # The real file, so a manifest published through a symlink changes behind the link instead of replacing it.
-    target = Path(os.path.realpath(path))
-    text = json.dumps(document, indent=2, sort_keys=True) + "\n"
-    # Written whole under .staging beside the manifest, then replaced into place: a reader sees the old manifest
-    # or the new one, never a torn one, and a writer killed midway leaves nothing where the manifest lives.
-    partial = target.parent / STAGING_DIRECTORY / f"{target.name}.{uuid.uuid4().hex}"
-    try:
-        if not target.name:
-            raise TaskSplitError(f"cannot write split manifest {path}: it names no file")
-        partial.parent.mkdir(parents=True, exist_ok=True)
-        partial.write_text(text, encoding="utf-8")
-        if target.exists():
-            os.chmod(partial, target.stat().st_mode)
-        os.replace(partial, target)
-    except OSError as exc:
-        partial.unlink(missing_ok=True)
-        raise TaskSplitError(f"cannot write split manifest {path}: {exc}") from exc
-
-
 def read_split_manifest(path: Path) -> TaskSplit:
-    """Read a manifest :func:`write_split_manifest` wrote."""
+    """Read the split manifest at ``path``: a JSON object with the keys ``MANIFEST_KEYS``."""
     try:
         document = json.loads(Path(path).read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:

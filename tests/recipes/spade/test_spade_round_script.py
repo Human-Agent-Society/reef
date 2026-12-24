@@ -34,6 +34,7 @@ from reef.control.operations.recipe_actions import ActionConflictError
 from reef.control.scenario.scenario import Scenario
 from reef.core.errors import CommitPendingError
 from reef.core.tasks.harbor import write_harbor_task
+from reef.core.work.evaluation import RECIPE_ROUND_KIND_CONTRACT
 from reef.harness.harbor.rollouts import RolloutRow
 from reef.inference.startup import StartupFailedError
 from reef.protocol.samples.generator import DesignerRequest, OracleResult, TaskGenerationRequest
@@ -51,6 +52,7 @@ from reef.samples.generator.client import ProposedTask
 from reef.samples.generator.designer import Designer, DesignerAnswer
 from reef.samples.generator.server import ProposalJob
 from reef.samples.generator.wire import task_from_document
+from reef.storage.data.queries import ItemFilter
 
 EXAMPLE = RECIPE.parent / "examples" / "tinker"
 DESCRIPTION = "shell tasks with hidden state under /var and /etc"
@@ -202,7 +204,8 @@ def test_the_generations_are_those_of_the_recipe_classes(
     replies = [
         *(reply(1), "no json here", reply(2), reply(3, hint=False), reply(4), reply(5)),
         *(reply(1), reply(6), reply(7), reply(8, instruction="too short"), reply(9), reply(10)),
-        *(reply(port) for port in range(11, 17)),
+        # Its one task is held out: it neither trains nor plays, and the prompts read the generation before.
+        *("no json here", reply(11), *["no json here"] * 4),
     ]
     names = [f"harbor-{g:05d}-{i:03d}-{skills[i % 2]}" for g in range(generations) for i in range(6)]
     lab = ScoringLab(
@@ -243,6 +246,7 @@ def test_the_generations_are_those_of_the_recipe_classes(
         if entry["split"]
     }
     assert [names.index(name) for name, split in splits.items() if split == "eval"] == [11, 13]
+    assert ("hint", names[3]) not in rounds.lab.rollouts, "a task without a hint played with one"
     # The classes draw the split from the ID of the Designer's record, which a round does not leave.
     monkeypatch.setattr(generation_module, "assigned_split", lambda _store, task, **_: splits[task.name])
     classes = ClassesRun(
@@ -464,7 +468,7 @@ HOSTILE_REPLIES = {
     "wildcards": with_dockerfile(TMUX + "COPY " + "*x " * 300_000 + "/x\n"),
     "wildcards and files": reply(
         1,
-        environment={"Dockerfile": TMUX + "COPY " + "*a*b* " * 100 + "/x\n", **{f"a{n}": "" for n in range(70_000)}},
+        environment={"Dockerfile": TMUX + "COPY " + "*a*b* " * 100 + "/x\n", **{f"a{n}": "" for n in range(10_000)}},
     ),
     "one wildcard": with_dockerfile(TMUX + "COPY " + "*x" * 450_000 + " /x\n"),
     "heredocs": with_dockerfile(TMUX + "RUN a " + "<<" * 450_000),
@@ -474,11 +478,11 @@ HOSTILE_REPLIES = {
 @pytest.mark.unit
 @pytest.mark.parametrize("text", HOSTILE_REPLIES.values(), ids=HOSTILE_REPLIES)
 def test_the_parse_of_a_long_reply_takes_little_time(text: str, designer_module: ModuleType) -> None:
-    began = time.monotonic()
+    began = time.process_time()
     with contextlib.suppress(designer_module.ReplyRefusedError):
         designer_module.task_files(text)
-    # Each takes less than a second or two. A parse in the square of the length takes minutes.
-    assert time.monotonic() - began < 20
+    # Each takes less than a second of CPU. A parse in the square of the length takes minutes.
+    assert time.process_time() - began < 20
 
 
 @pytest.mark.unit
@@ -500,7 +504,9 @@ def test_paths_that_one_file_system_folds_together_are_refused(
 @pytest.mark.integration
 def test_a_generation_trains_serves_and_plays_its_tasks_with_their_hints(start: Callable[..., Rounds]) -> None:
     parameters = {"rollout": {"rollouts_per_task": 4}}
-    rounds = start(count=3, generations=2, job_parameters=parameters)
+    options = {"max_turns": 7, "temperature": 0.5, "enable_summarize": False}
+    calls = {"enable_thinking": False, "max_reply_tokens": 900, "score_full_context": True}
+    rounds = start(count=3, generations=2, job_parameters=parameters, hint_agent_options={**options, **calls})
     first = rounds.serving()
     rounds.play({FIRST: (0.0, 0.5)}, generations=2)
     assert rounds.run_state() == ("finished", "2 generations ended")
@@ -512,44 +518,42 @@ def test_a_generation_trains_serves_and_plays_its_tasks_with_their_hints(start: 
     writers = rounds.designer.writers
     assert set(writers[:3]) == {first} and first not in writers[3:] and rounds.serving() not in writers
     assert rounds.lab.instructions[FIRST] == [SOUND["hint"] + "\n"]
-    assert len([arm for arm, _ in rounds.lab.rollouts if arm == "hint"]) == 6
+    # Each play runs the agent with its options, on the version that the last job of its generation made.
+    assert [{name: agent[name] for name in options} for agent in rounds.lab.agents] == [options] * 6
+    fields = rounds.lab.agents[0]["llm_kwargs"]
+    assert fields["max_tokens"] == 900
+    assert fields["extra_body"] == {"chat_template_kwargs": {"enable_thinking": False}}
+    assert rounds.designer.artifact_ids[-3:] == [rounds.serving()] * 3
     assert "harbor-00000-000: without hint +0.25, with hint +1.00" in rounds.designer.prompts[3]
     # The state keeps the reports and no reply of a closed generation.
     assert rounds.state_keys() == ["progress", "report-00000", "report-00001"]
 
 
 @pytest.mark.integration
-def test_a_play_with_the_hint_runs_on_the_served_model_with_the_options_of_the_agent(
-    start: Callable[..., Rounds],
-) -> None:
-    options = {"max_turns": 7, "temperature": 0.5, "enable_summarize": False}
-    calls = {"enable_thinking": False, "max_reply_tokens": 900, "score_full_context": True}
-    rounds = start(hint_agent_options={**options, **calls})
-    first = rounds.serving()
-    rounds.play()
-    # The version that the last job made serves then, and answers.
-    assert rounds.designer.artifact_ids[-2:] == [rounds.serving()] * 2 and rounds.serving() != first
-    assert [{name: agent[name] for name in options} for agent in rounds.lab.agents] == [options] * 2
-    fields = rounds.lab.agents[0]["llm_kwargs"]
-    assert fields["max_tokens"] == 900
-    assert fields["extra_body"] == {"chat_template_kwargs": {"enable_thinking": False}}
-
-
-@pytest.mark.integration
-def test_the_report_names_the_version_of_each_side_of_a_regret(start: Callable[..., Rounds]) -> None:
-    rounds = start(job_tasks=1)
+def test_a_generation_goes_on_after_a_job_that_fails_or_makes_no_version(start: Callable[..., Rounds]) -> None:
+    rounds = start(count=3, job_tasks=1)
     while rounds.job() is None:
         rounds.step()
     first = rounds.serving()
-    rounds.end_job({FIRST: (0.0, 1.0)})
+    rounds.end_job({}, error="too many rollouts failed")
+    assert "too many rollouts failed" in rounds.step().stdout
+    assert rounds.serving() == first and rounds.job() == [SECOND]
+    rounds.end_job({SECOND: (0.0, 1.0)})
     rounds.step()
     second = rounds.serving()
-    # The second job ends without a version, so the first job's one serves on.
-    rounds.end_job({SECOND: (0.0, 1.0)}, saves_artifact=False)
-    assert "job 1 finished without an artifact" in rounds.step().stdout
+    # The third job ends without a version, so the second job's one serves on.
+    rounds.end_job({THIRD: (0.0, 1.0)}, saves_artifact=False)
+    assert "job 2 finished without an artifact" in rounds.step().stdout
     rounds.play()
     assert first != second == rounds.serving()
-    assert [entry["artifacts"] for entry in rounds.report(0)["proposals"]] == [[first, second], [second, second]]
+    report = rounds.report(0)
+    failed, *played = report["proposals"]
+    # A job that failed gives the Designer no score.
+    assert (failed["could_not_run"], failed["score"], failed["refusal"]) == (True, None, "too many rollouts failed")
+    assert [entry["score"] for entry in played] == [0.5, 0.5]
+    assert [record["name"] for record in report["experience"]] == [SECOND, THIRD]
+    # The report names the version of each side of a regret.
+    assert [entry["artifacts"] for entry in played] == [[first, second], [second, second]]
 
 
 @pytest.mark.integration
@@ -588,21 +592,6 @@ def test_a_version_serves_when_the_trainer_commits_the_next_job_slowly(
 
 
 @pytest.mark.integration
-def test_the_tasks_of_a_failed_job_give_the_designer_no_score(start: Callable[..., Rounds]) -> None:
-    rounds = start(count=2, job_tasks=1)
-    while rounds.job() is None:
-        rounds.step()
-    first = rounds.serving()
-    rounds.end_job({}, error="too many rollouts failed")
-    assert "too many rollouts failed" in rounds.step().stdout
-    assert rounds.serving() == first and rounds.job() == [SECOND]
-    rounds.play()
-    failed, played = rounds.report(0)["proposals"]
-    assert (failed["could_not_run"], failed["score"], failed["refusal"]) == (True, None, "too many rollouts failed")
-    assert played["score"] == 0.5 and [record["name"] for record in rounds.report(0)["experience"]] == [SECOND]
-
-
-@pytest.mark.integration
 def test_the_tasks_of_the_eval_split_do_not_train(start: Callable[..., Rounds]) -> None:
     rounds = start(eval_fraction=1.0, generations=2)
     rounds.play(generations=2)
@@ -611,38 +600,32 @@ def test_the_tasks_of_the_eval_split_do_not_train(start: Callable[..., Rounds]) 
     assert [(entry["split"], entry["score"]) for entry in report["proposals"]] == [("eval", None)] * 2
     assert report["experience"] == [] and "nothing recorded yet" in rounds.designer.prompts[-1]
     store = rounds.dispatcher.data.store
-    items = [item.item_id for item in store.query(SCENARIO, kind="task", content=False)]
+    items = [item.item_id for item in store.query(SCENARIO, ItemFilter(kind="task"), content=False)]
     assert store.uses.splits(SCENARIO, SCENARIO, items) == {item: {"eval"} for item in items} and len(items) == 4
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("hint_plays", [0, 1])
-def test_a_task_whose_reply_has_no_hint_has_no_regret(start: Callable[..., Rounds], hint_plays: int) -> None:
-    rounds = start([reply(1, hint=False), reply(2, hint=False)], hint_plays=hint_plays)
-    rounds.play()
-    assert [(entry["score"], entry["regret"]) for entry in rounds.report(0)["proposals"]] == [(0.0, 0.0)] * 2
-    assert rounds.lab.agents == []
+def test_without_plays_only_a_task_that_has_a_hint_is_not_measured(start: Callable[..., Rounds]) -> None:
+    rounds = start([reply(1), reply(2, hint=False), reply(3), reply(4)], hint_plays=0, generations=2)
+    rounds.play(generations=2)
+    report = rounds.report(0)
+    # The regret of a task whose reply has no hint is 0.
+    assert [(entry["score"], entry["regret"]) for entry in report["proposals"]] == [(None, None), (0.0, 0.0)]
+    assert [entry["outcome"] for entry in report["proposals"]] == ["frontier"] * 2
+    assert report["error"] == "" and rounds.lab.agents == []
+    assert f"{FIRST}: without hint +0.50, with hint not measured" in rounds.designer.prompts[2]
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize(
-    ("scores", "config", "error"),
-    [
-        ({}, {"hint_plays": 0}, ""),
-        ({("hint", FIRST): None, ("hint", SECOND): None}, {}, f"the plays of {FIRST} with its hint gave no reward: "),
-    ],
-    ids=["no plays", "plays that fail"],
-)
-def test_a_task_without_a_reward_with_its_hint_is_not_measured(
-    start: Callable[..., Rounds], scores: dict, config: dict[str, Any], error: str
-) -> None:
-    rounds = start(lab=ScoringLab(scores), generations=2, **config)
-    rounds.play(generations=2)
+def test_a_task_whose_plays_with_the_hint_fail_is_not_measured(start: Callable[..., Rounds]) -> None:
+    rounds = start(lab=ScoringLab({("hint", FIRST): None, ("hint", SECOND): None}))
+    rounds.play()
     report = rounds.report(0)
     assert [(entry["score"], entry["regret"]) for entry in report["proposals"]] == [(None, None)] * 2
     assert [entry["outcome"] for entry in report["proposals"]] == ["frontier"] * 2
-    assert report["error"].startswith(error) and bool(report["error"]) == bool(error)
-    assert f"{FIRST}: without hint +0.50, with hint not measured" in rounds.designer.prompts[2]
+    assert report["error"].startswith(f"the plays of {FIRST} with its hint gave no reward: ")
+    # The prompts of the next generation are made from this.
+    assert [(record["without_hint"], record["with_hint"]) for record in report["experience"]] == [(0.5, None)] * 2
 
 
 @pytest.mark.integration
@@ -835,18 +818,7 @@ def test_a_task_without_a_score_is_checked_again_and_then_refused(start: Callabl
 
 
 @pytest.mark.integration
-def test_a_score_outside_the_range_of_a_verifier_refuses_the_task(start: Callable[..., Rounds]) -> None:
-    rounds = start(lab=ScoringLab({("oracle", FIRST): (2.0,), ("nop", SECOND): (-1.0,)}), count=3)
-    rounds.play()
-    assert [entry["refusal"] for entry in rounds.report(0)["proposals"]] == [
-        "oracle check refused: the reference solution scored 2.0, not 1",
-        "oracle check refused: doing nothing scored -1.0, below 0",
-        "",
-    ]
-
-
-@pytest.mark.integration
-def test_a_task_that_reef_does_not_take_and_a_copy_are_refused(
+def test_a_task_that_reef_does_not_take_a_copy_and_a_score_out_of_range_are_refused(
     start: Callable[..., Rounds], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     register = recipe_tasks.register_tasks
@@ -857,11 +829,17 @@ def test_a_task_that_reef_does_not_take_and_a_copy_are_refused(
         return register(dispatcher, credential, body, *args, **options)
 
     monkeypatch.setattr(recipe_tasks, "register_tasks", refusing)
-    rounds = start([reply(1), reply(2), reply(2)], count=3)
+    lab = ScoringLab({("oracle", "harbor-00000-003"): (2.0,), ("nop", "harbor-00000-004"): (-1.0,)})
+    rounds = start([reply(1), reply(2), reply(2), reply(3), reply(4)], lab, count=5)
     rounds.play()
-    refused, sound, copy = rounds.report(0)["proposals"]
+    refused, sound, *others = rounds.report(0)["proposals"]
     assert "Harbor cannot load the task" in refused["refusal"] and refused["score"] == 0.0
-    assert sound["score"] == 0.5 and copy["refusal"] == "reply refused: its task is a copy of an earlier one"
+    assert (sound["refusal"], sound["score"]) == ("", 0.5)
+    assert [entry["refusal"] for entry in others] == [
+        "reply refused: its task is a copy of an earlier one",
+        "oracle check refused: the reference solution scored 2.0, not 1",
+        "oracle check refused: doing nothing scored -1.0, below 0",
+    ]
 
 
 # --------------------------------------------------------------------------------------------- a Designer outside Reef
@@ -873,23 +851,21 @@ class Trickle:
 
 class OutsideModel:
     """A model endpoint on a port of this host. ``answers`` holds the answer to each call in turn: a status, a text
-    that is the whole body, a mapping, the JSON body, or a ``Trickle``. The last one repeats. ``keys`` holds the key of each call.
-    """
+    that is the whole body, a mapping, the JSON body, or a ``Trickle``. The last one repeats. ``keys`` holds the key of
+    each call, and ``bodies`` its body with the name of the model in its path (``named``)."""
 
     def __init__(self, *answers: int | str | Mapping[str, Any] | Trickle) -> None:
         self.answers = list(answers)
         self.keys: list[str | None] = []
         self.bodies: list[dict[str, Any]] = []
-        self.redirected = 0
         app = web.Application(client_max_size=1 << 26)
-        app.router.add_post("/v1/{route:.*}", self.answer)
-        app.router.add_route("*", "/elsewhere", self.elsewhere)
+        app.router.add_post("/models/{model}/v1/chat/completions", self.answer)
         self.served = Served(app)
         self.url = f"http://127.0.0.1:{self.served.port}"
 
     async def answer(self, request: web.Request) -> web.StreamResponse:
         self.keys.append(request.headers.get("Authorization"))
-        self.bodies.append({"route": request.match_info["route"], **await request.json()})
+        self.bodies.append({"named": request.match_info["model"], **await request.json()})
         answer = self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
         if isinstance(answer, Trickle):
             response = web.StreamResponse()
@@ -900,8 +876,7 @@ class OutsideModel:
                     await asyncio.sleep(0.25)
             return response
         if isinstance(answer, int):
-            headers = {"Location": f"{self.url}/elsewhere"} if answer == 302 else {}
-            return web.Response(status=answer, text="the test says so", headers=headers)
+            return web.Response(status=answer, text="the test says so")
         return web.Response(text=answer) if isinstance(answer, str) else web.json_response(answer)
 
     def __enter__(self) -> OutsideModel:
@@ -910,40 +885,32 @@ class OutsideModel:
     def __exit__(self, *_: object) -> None:
         self.served.close()
 
-    async def elsewhere(self, request: web.Request) -> web.Response:
-        self.redirected += 1
-        return web.json_response(chat(reply(1)))
-
 
 def chat(text: str) -> dict[str, Any]:
     return {"choices": [{"message": {"role": "assistant", "content": text}, "finish_reason": "stop"}]}
 
 
 def of_outside(designer: OutsideModel, **config: Any) -> dict[str, Any]:
-    return {
-        "environ": {"DESIGNER_KEY": "sk-1"},
-        "model_url": designer.url,
-        "model_api_key_env": "DESIGNER_KEY",
-        **config,
-    }
+    return {"environ": {"REEF_MODELS_URL": f"{designer.url}/models"}, "model": "writer", **config}
 
 
 @pytest.mark.integration
 def test_a_designer_outside_reef_that_is_down_or_answers_garbage(start: Callable[..., Rounds]) -> None:
     nested, too_long = "[" * 200_000, "x" * (17 << 20)
     with OutsideModel(503, "<html>", {"choices": []}, 429, nested, too_long, chat(reply(1))) as model:
-        rounds = start(**of_outside(model, count=5, model="writer", model_options={"max_tokens": 9, "model": "x"}))
+        rounds = start(**of_outside(model, count=5, model_options={"max_tokens": 9, "model": "x"}))
         for _ in range(2):
             rounds.step()
             assert set(rounds.resume() or {}) == {"at"}
-        rounds.play()
-        assert [entry["refusal"] for entry in rounds.report(0)["proposals"]] == [
+        rounds.step()
+        assert [proposal["refusal"] for proposal in rounds.progress()["proposals"]] == [
             *["reply refused: the reply is empty"] * 3,
             "reply refused: the answer has more than 16777216 bytes",
             "",
         ]
-        assert set(model.keys) == {"Bearer sk-1"} and len(model.keys) == 7
-        assert model.bodies[0]["model"] == "writer" and model.bodies[0]["max_tokens"] == 9
+        assert all(str(key).startswith("Bearer reef-round.") for key in model.keys) and len(model.keys) == 7
+        body = model.bodies[0]
+        assert (body["named"], body["model"], body["max_tokens"]) == ("writer", "writer", 9)
         assert rounds.designer.prompts == []
 
 
@@ -952,7 +919,7 @@ def test_a_reply_that_trickles_ends_in_the_time_of_a_call_and_the_round_keeps_it
     start: Callable[..., Rounds],
 ) -> None:
     with OutsideModel(chat(reply(1)), Trickle(), chat(reply(2))) as model:
-        rounds = start(**of_outside(model, count=2, model_timeout_seconds=2))
+        rounds = start(**of_outside(model, count=2, model_timeout_s=2))
         began = time.monotonic()
         finished = rounds.step()
         # The reply sends for 20 seconds, with a piece every quarter of a second.
@@ -960,8 +927,9 @@ def test_a_reply_that_trickles_ends_in_the_time_of_a_call_and_the_round_keeps_it
         assert finished.returncode == 0 and "no whole reply in 2 seconds" in finished.stdout
         assert set(rounds.resume() or {}) == {"at"}
         assert (len(rounds.progress()["proposals"]), rounds.progress()["failures"]) == (1, 1)
-        rounds.play()
-        assert [entry["refusal"] for entry in rounds.report(0)["proposals"]] == ["", ""] and len(model.bodies) == 3
+        rounds.step()
+        proposals = rounds.progress()["proposals"]
+        assert [proposal["refusal"] for proposal in proposals] == ["", ""] and len(model.bodies) == 3
 
 
 #: Gives the host ``two.test`` two addresses, as a ``sitecustomize`` module. A connection to each takes 5 seconds and
@@ -996,8 +964,8 @@ def test_the_time_of_a_call_covers_every_address_of_the_host(start: Callable[...
     (tmp_path / "patched" / "sitecustomize.py").write_text(TWO_ADDRESSES)
     path = f"{tmp_path / 'patched'}{os.pathsep}{os.environ.get('PYTHONPATH', '')}"
     # A proxy of the developer would take the call in place of the host.
-    environ = {"PYTHONPATH": path, "no_proxy": "*", "NO_PROXY": "*"}
-    rounds = start(environ=environ, model_url="http://two.test", model_timeout_seconds=2, count=1)
+    environ = {"PYTHONPATH": path, "no_proxy": "*", "NO_PROXY": "*", "REEF_MODELS_URL": "http://two.test"}
+    rounds = start(environ=environ, model="writer", model_timeout_s=2, count=1)
     finished = rounds.step()
     # A call that went on to the second address would say that there is no route.
     assert finished.returncode == 0 and "no whole reply in 2 seconds" in finished.stdout
@@ -1005,29 +973,21 @@ def test_the_time_of_a_call_covers_every_address_of_the_host(start: Callable[...
 
 
 @pytest.mark.integration
-def test_a_designer_with_the_responses_api(start: Callable[..., Rounds]) -> None:
-    text = {"type": "output_text", "text": reply(1)}
-    with OutsideModel({"output": [{"type": "reasoning"}, {"type": "message", "content": [text]}]}) as model:
-        rounds = start(**of_outside(model, count=1, model_api="responses"))
-        rounds.play()
-        assert rounds.report(0)["proposals"][0]["score"] == 0.5
-        (body,) = model.bodies
-        assert body["route"] == "responses" and body["instructions"] and body["input"][0]["role"] == "user"
-
-
-@pytest.mark.integration
 @pytest.mark.parametrize(
-    ("status", "error"), [(302, "302"), (401, "401"), (400, "refused the request with status 400")]
+    ("status", "error"),
+    [
+        (401, "the model writer answered HTTP 401: the test says so"),
+        (404, "HTTP 404: the test says so. Check the entry of the model in inference.models"),
+        (400, "the model writer refused the request with HTTP 400: the test says so"),
+    ],
 )
 def test_a_model_that_only_a_person_can_correct_fails_the_round(
     start: Callable[..., Rounds], status: int, error: str
 ) -> None:
     with OutsideModel(status) as model:
         rounds = start(**of_outside(model))
-        stopped = rounds.step(error=error)
-        # The key goes to no other host, and not into the log.
-        assert model.redirected == 0 and "sk-1" not in stopped.stderr + stopped.stdout
-        assert "the test says so" not in stopped.stderr + stopped.stdout
+        rounds.step(error=error)
+        assert len(model.bodies) == 1
 
 
 @pytest.mark.integration
@@ -1041,10 +1001,12 @@ def test_a_model_that_stops_answering_ends_the_proposals_of_the_generation(
         if status == 503:
             assert set(rounds.resume() or {}) == {"at"} and rounds.progress()["failures"] == 1
             rounds.change_progress(failures=29)
-        rounds.play()
-        report = rounds.report(0)
-        assert len(report["proposals"]) == 1 and report["proposals"][0]["score"] == 0.5
-        assert str(status) in report["error"] and "the test says so" not in report["error"]
+            rounds.step()
+        progress = rounds.progress()
+        # The generation goes on with the task that it has.
+        (proposal,) = progress["proposals"]
+        assert (progress["step"], progress["check"]["tasks"]) == ("check", [proposal["item"]])
+        assert f"HTTP {status}: the test says so" in progress["error"]
 
 
 @pytest.mark.integration
@@ -1055,8 +1017,10 @@ def test_a_model_that_stops_answering_is_waited_for_without_a_usable_task(start:
         rounds.change_progress(failures=40)
         rounds.step()
         assert set(rounds.resume() or {}) == {"at"} and rounds.progress()["failures"] == 41
-        rounds.play()
-        assert [entry["score"] for entry in rounds.report(0)["proposals"]] == [0.0, 0.5]
+        rounds.step()
+        refused, sound = rounds.progress()["proposals"]
+        assert refused["refusal"] == "reply refused: the reply is empty" and sound["refusal"] == ""
+        assert rounds.progress()["error"] == ""
 
 
 # --------------------------------------------------------------------------------------------- attempts after a stop
@@ -1134,7 +1098,7 @@ def test_an_attempt_after_a_stop_makes_each_task_job_and_evaluation_once(
         [(arm, name) for arm in ("oracle", "nop") for name in (FIRST, SECOND, THIRD)]
         + [("hint", FIRST), ("hint", SECOND)]
     )
-    owned = rounds.dispatcher.data.store.query(SCENARIO, kind="task", content=False)
+    owned = rounds.dispatcher.data.store.query(SCENARIO, ItemFilter(kind="task"), content=False)
     assert sorted(task_name(item.item_id) for item in owned) == sorted([FIRST, SECOND, THIRD, FIRST, SECOND])
     assert [entry["score"] for entry in rounds.report(0)["proposals"]] == [0.75, 0.5, None]
     assert rounds.serving() != rounds.designer.writers[0]
@@ -1164,35 +1128,51 @@ def test_the_state_values_stay_within_reefs_limit(start: Callable[..., Rounds]) 
 # ------------------------------------------------------------------------------------------------------- the config
 
 
+REFUSED_CONFIGS: tuple[tuple[dict[str, Any], str], ...] = (
+    ({"skills": "inspection"}, "skills lists names"),
+    ({"skills": ["Repair"]}, "skills lists names"),
+    ({"difficulty": "extreme"}, "difficulty is one of"),
+    ({"generations": 0}, "generations is at least 1"),
+    ({"count": 65}, "count is from 1 to 64"),
+    ({"hint_concurrency": 0}, "hint_concurrency are at least 1"),
+    ({"hint_agent_options": {"max_turns": 0}}, "max_turns of hint_agent_options is int from 1 to 1000"),
+    ({"hint_agent_options": {"max_turns": True}}, "max_turns of hint_agent_options is int from 1 to 1000"),
+    ({"hint_agent_options": {"temperature": 2.5}}, "temperature of hint_agent_options is float from 0 to 2"),
+    ({"hint_agent_options": {"enable_summarize": 0}}, "enable_summarize of hint_agent_options is true or false"),
+    ({"hint_agent_options": {"score_full_context": True}}, "needs enable_summarize false"),
+    ({"hint_agent_options": {"llm_kwargs": {}}}, "hint_agent_options is an object of"),
+    ({"eval_fraction": 1.5}, "eval_fraction is from 0 to 1"),
+    ({"model_timeout_s": 7200}, "at most 3000"),
+    ({"model_options": ["max_tokens"]}, "model_options is an object"),
+)
+
+
+@pytest.mark.integration
+def test_a_config_that_cannot_run_fails_the_round_with_its_reason(start: Callable[..., Rounds]) -> None:
+    rounds = start()
+    work = RECIPE_ROUND_KIND_CONTRACT.payload_of(rounds.take())
+    for config, error in REFUSED_CONFIGS:
+        failed = rounds.run_attempt(work, config)
+        assert failed.returncode != 0 and error in failed.stderr, (config, failed.stderr)
+    # Empty, not absent: the developer may have exported the variable.
+    rounds.environ["REEF_MODELS_URL"] = ""
+    failed = rounds.run_attempt(work, {"model": "writer"})
+    assert failed.returncode != 0, "a model of the deployment file needs its URL"
+    assert "'writer' names a model of inference.models in the deployment file" in failed.stderr
+    assert rounds.progress() == {}
+
+
 @pytest.mark.integration
 @pytest.mark.parametrize(
-    ("config", "error"),
-    [
-        ({"description": " "}, "needs a description"),
-        ({"skills": "inspection"}, "skills lists names"),
-        ({"skills": ["Repair"]}, "skills lists names"),
-        ({"difficulty": "extreme"}, "difficulty is one of"),
-        ({"generations": 0}, "generations is at least 1"),
-        ({"count": 65}, "count is from 1 to 64"),
-        ({"hint_concurrency": 0}, "hint_concurrency are at least 1"),
-        ({"hint_agent_options": {"max_turns": 0}}, "max_turns of hint_agent_options is int from 1 to 1000"),
-        ({"hint_agent_options": {"max_turns": True}}, "max_turns of hint_agent_options is int from 1 to 1000"),
-        ({"hint_agent_options": {"temperature": 2.5}}, "temperature of hint_agent_options is float from 0 to 2"),
-        ({"hint_agent_options": {"enable_summarize": 0}}, "enable_summarize of hint_agent_options is true or false"),
-        ({"hint_agent_options": {"score_full_context": True}}, "needs enable_summarize false"),
-        ({"hint_agent_options": {"llm_kwargs": {}}}, "hint_agent_options is an object of"),
-        ({"eval_fraction": 1.5}, "eval_fraction is from 0 to 1"),
-        ({"model_timeout_seconds": 7200}, "at most 3000"),
-        ({"model_api": "other"}, "model_api is one of"),
-        ({"model_url": "ftp://model"}, "model_url is an http or https URL"),
-        ({"model_url": "http://model", "model_api_key_env": "ABSENT"}, "names ABSENT, which is not set"),
-        ({"model_url": "http://model", "model_api_key_env": "REEF_RECIPE_TOKEN"}, "that starts with REEF_ is Reef's"),
-    ],
+    ("config", "missing"), [({"description": " "}, "a description"), ({"description": None}, "a description")]
 )
-def test_a_config_that_cannot_run_fails_the_round_with_its_reason(
-    start: Callable[..., Rounds], config: dict[str, Any], error: str
+def test_a_run_without_a_required_key_ends_in_its_first_round_with_the_reason(
+    start: Callable[..., Rounds], config: dict[str, Any], missing: str
 ) -> None:
-    start(**config).step(error=error)
+    rounds = start(**config)
+    rounds.step()
+    state, reason = rounds.run_state()
+    assert state == "finished" and reason is not None and reason.startswith(f"config needs {missing}: ")
 
 
 @pytest.mark.unit

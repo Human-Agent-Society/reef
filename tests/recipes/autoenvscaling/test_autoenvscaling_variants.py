@@ -6,8 +6,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import random
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -39,6 +41,7 @@ from tests.recipes.autoenvscaling.support import (
     state,
     write_workspace_task,
 )
+from tests.support.polling import written_pid
 from tests.support.serving import wait_for_serving
 from tests.support.task_service_stubs import DOCUMENT, StandInGenerator
 
@@ -49,13 +52,16 @@ from recipes.beta.autoenvscaling.generator import seed_tasks
 from recipes.beta.autoenvscaling.recipe.src import admission, claude
 from recipes.beta.autoenvscaling.recipe.src.sandbox import task_check
 from reef.control.operations import recipe_evaluations
-from reef.control.recipe.round_store import scenario_recipe_rounds
+from reef.control.recipe.rounds.store import scenario_recipe_rounds
 from reef.core.recipe_rounds.manifest import read_recipe_manifest
 from reef.core.tasks.harbor import HarborTask, HarborTaskError, read_harbor_task, write_harbor_task
 from reef.harness.harbor.rollouts import RolloutRow
 from reef.samples.generator.client import WrittenTask
+from reef.storage.data.queries import ItemFilter
 
 SRC = RECIPE / "src"
+#: The agent that writes one task, which the script checks at its end.
+PLAIN_AGENT = "write_task(9500)\n"
 #: The agent that writes one task, sees its check pass, and ends.
 GOOD_AGENT = "write_task(9500)\ncheck()\n"
 VARIANTS = {"variant_share": 0.5, "count": 2, "job_tasks": 2, "min_job_tasks": 1}
@@ -178,7 +184,7 @@ def task_of(rounds: Rounds, item: str) -> dict[str, bytes]:
 
 def registered(rounds: Rounds) -> list[str]:
     """The items of the variants that the run stored."""
-    items = rounds.store.query(SCENARIO, kind="task", content=False)
+    items = rounds.store.query(SCENARIO, ItemFilter(kind="task"), content=False)
     return [item.item_id for item in items if "-variant-" in item.item_id]
 
 
@@ -517,29 +523,26 @@ def test_a_run_without_variants_needs_no_key(tmp_path: Path, monkeypatch: pytest
         rounds.close()
 
 
-@pytest.mark.integration
-@pytest.mark.parametrize(
-    ("config", "message"),
-    [
-        ({}, "a variant needs CLAUDE_CODE_OAUTH_TOKEN"),
-        ({"variant_share": 1.5}, "variant_share 0 to 1"),
-        ({"designer_concurrency": 9}, "designer_concurrency 1 to 8"),
-        ({"max_checks": 0}, "max_checks, max_turns and agent_timeout_seconds are at least 1"),
-        ({"jobs_per_batch": -1}, "jobs_per_batch is at least 0"),
-        ({"calibration": "on"}, "calibration is off, measure or refuse"),
-        ({"calibration_rollouts": 1}, "calibration_rollouts and calibration_max_rollouts are 2 to 64"),
-        ({"calibration_margin": 2}, "calibration_margin is 0 to 1"),
-        ({"calibration_agent": {"enable_thinkng": False}}, "calibration_agent is an object of enable_summarize,"),
-    ],
+REFUSED_CONFIGS: tuple[tuple[dict[str, Any], str], ...] = (
+    ({}, "a variant needs CLAUDE_CODE_OAUTH_TOKEN"),
+    ({"variant_share": 1.5}, "variant_share 0 to 1"),
+    ({"designer_concurrency": 9}, "designer_concurrency 1 to 8"),
+    ({"max_checks": 0}, "max_checks, max_turns and agent_timeout_seconds are at least 1"),
+    ({"jobs_per_batch": -1}, "jobs_per_batch is at least 0"),
+    ({"calibration": "on"}, "calibration is off, measure or refuse"),
+    ({"calibration_rollouts": 1}, "calibration_rollouts and calibration_max_rollouts are 2 to 64"),
+    ({"calibration_margin": 2}, "calibration_margin is 0 to 1"),
+    ({"calibration_agent": {"enable_thinkng": False}}, "calibration_agent is an object of enable_summarize,"),
 )
-def test_a_config_of_variants_that_cannot_run_is_refused(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, config: dict[str, Any], message: str
-) -> None:
+
+
+@pytest.mark.integration
+def test_a_config_of_variants_that_cannot_run_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     for name in ("CLAUDE_CODE_OAUTH_TOKEN", "E2B_API_KEY"):
         monkeypatch.delenv(name, raising=False)
-    rounds = Rounds(tmp_path, [seed_task(0)], ScoringLab(), **{**VARIANTS, **config})
+    rounds = Rounds(tmp_path, [seed_task(0)], ScoringLab(), **VARIANTS)
     try:
-        assert message in rounds.step(is_failing=True).stderr and rounds.progress() == {}
+        rounds.check_refused(REFUSED_CONFIGS)
     finally:
         rounds.close()
 
@@ -551,9 +554,11 @@ CALIBRATED = {"calibration": "refuse", "calibration_agent": {"enable_thinking": 
 
 @pytest.mark.integration
 def test_the_artifact_of_a_job_waits_for_the_calibration_that_runs(start: Callable[..., Rounds]) -> None:
-    # The mean of the first four rewards is on the edge of the band, so four more rollouts run.
-    policy = [0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0]
-    rounds = start(GOOD_AGENT, "bcdefg", {}, refill_tasks=9, policy=policy, **CALIBRATED)
+    # The mean of the first four rewards is on the edge of the band, so four more rollouts run. The mean of all is below
+    # the band, which refuses no variant in this mode.
+    policy = [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    config = {**CALIBRATED, "calibration": "measure"}
+    rounds = start(PLAIN_AGENT, "bcdefg", {}, refill_tasks=9, policy=policy, **config)
     drain(rounds, lambda: has_job(rounds))
     first = rounds.serving()
     parent = {"task": "b", "pass_rate": 1.0, "rollouts": 4, "direction": "harder"}
@@ -570,6 +575,8 @@ def test_the_artifact_of_a_job_waits_for_the_calibration_that_runs(start: Callab
     assert has_job(rounds)
     rounds.step()
     assert rounds.serving() != first and rounds.progress()["results"]["variant"] == 1
+    found = "the policy's mean reward over 8 calibration rollouts, 0.12, is below the band"
+    assert f"trains, and its calibration found: {found}" in rounds.output
     # Each rollout is Reef's terminus-2 with the options, on the version that served when the calibration started.
     assert rounds.runtime.handler.artifact_ids == [first] * 8
     for agent in rounds.lab.agents:  # type: ignore[attr-defined]
@@ -582,25 +589,26 @@ def test_the_artifact_of_a_job_waits_for_the_calibration_that_runs(start: Callab
 @pytest.mark.parametrize(
     ("policy", "reason"),
     [
-        ([1.0] * 4, "the policy's mean reward over 4 calibration rollouts, 1.00, is above the band"),
         ([0.5] * 4, "the policy's rewards over 4 calibration rollouts do not vary: 0.000"),
         # The rollouts without a score run once more, and are no pass rate of 0.
-        ([1.0, None, None, None, None, None, None], "1 of 7 calibration rollouts gave a score, too few to measure it"),
+        ([1.0, *[None] * 6], "1 of 7 calibration rollouts gave a score, too few to measure it"),
     ],
 )
-def test_a_variant_outside_the_reach_of_the_policy_does_not_train(
+def test_a_variant_that_the_calibration_refuses_does_not_train(
     start: Callable[..., Rounds], policy: list[float | None], reason: str
 ) -> None:
-    rounds = start("write_task(9500)\n", policy=policy, **CALIBRATED)
+    rounds = start(PLAIN_AGENT, policy=policy, **CALIBRATED)
     drain(rounds, lambda: rounds.run_state()[0] == "finished")
-    assert reason in rounds.output and rounds.progress()["results"] == {"variant_refused": 1}
+    assert reason in rounds.output
+    assert rounds.progress()["results"] == {"variant_refused": 1}
     assert rounds.lab.policy == []  # type: ignore[attr-defined]
 
 
 @pytest.mark.integration
 def test_an_artifact_that_waited_is_not_proposed_after_a_person_went_back(start: Callable[..., Rounds]) -> None:
-    # Each mean of four rewards is on the edge of the band, so each calibration takes two rounds or more.
-    rounds = start(GOOD_AGENT, "bcdefg", {}, refill_tasks=9, policy=[0.0, 1.0, 0.0, 0.0] * 12, **CALIBRATED)
+    # The first mean of four rewards is on the edge of the band, so the calibration still runs when the job ends.
+    policy = [*[0.0, 1.0, 0.0, 0.0] * 3, 1.0, 0.0, 1.0, 0.0]
+    rounds = start(PLAIN_AGENT, "bcdefg", {}, refill_tasks=9, policy=policy, **CALIBRATED)
     drain(rounds, lambda: has_job(rounds))
     first = rounds.serving()
     parent = {"task": "b", "pass_rate": 1.0, "rollouts": 4, "direction": "harder"}
@@ -623,7 +631,7 @@ def test_a_calibration_takes_no_rewards_of_a_version_that_served_between_two_rou
     start: Callable[..., Rounds], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # The first four rewards would refuse the variant, and the next four keep it.
-    rounds = start(GOOD_AGENT, "bcdefghi", {}, refill_tasks=9, policy=[1.0] * 4 + [1.0, 0.0, 1.0, 0.0], **CALIBRATED)
+    rounds = start(PLAIN_AGENT, "bcdefghi", {}, refill_tasks=9, policy=[1.0] * 4 + [1.0, 0.0, 1.0, 0.0], **CALIBRATED)
     drain(rounds, lambda: has_job(rounds))
     first = rounds.serving()
     rounds.end_job({"b": (1.0, 0.0), "c": (1.0, 0.0)})
@@ -687,13 +695,6 @@ def test_an_attempt_after_a_stop_does_not_undo_what_a_person_activated(
     assert rounds.serving() == first
 
 
-@pytest.mark.integration
-def test_a_calibration_that_measures_keeps_the_variant(start: Callable[..., Rounds]) -> None:
-    rounds = start("write_task(9500)\n", policy=[1.0] * 4, **{**CALIBRATED, "calibration": "measure"})
-    drain(rounds, lambda: has_job(rounds))
-    assert "trains, and its calibration found: the policy's mean reward" in rounds.output
-
-
 class AnsweringReef:
     """A Reef whose answer to each ``evaluate`` is the next one of ``answers``: a refusal, None while the evaluation
     runs, the scores of its rollouts, or the error of one that ran none. ``keys`` holds the key of each call.
@@ -752,7 +753,21 @@ def calibrating(monkeypatch: pytest.MonkeyPatch) -> Callable[..., tuple[Any, dic
     return start
 
 
-NOT_READY = ReefClientError(409, "model_not_ready: scenario 's' does not serve its active artifact v1 yet")
+NOT_READY = ReefClientError(
+    409,
+    json.dumps(
+        {
+            "error": {
+                "code": "model_not_ready",
+                "message": "scenario 's' does not serve its active artifact v1 yet",
+                "retryable": True,
+                "details": {},
+            },
+            "request_id": "0" * 32,
+        }
+    ),
+    "application/json",
+)
 
 
 @pytest.mark.unit
@@ -773,6 +788,11 @@ def test_a_calibration_waits_for_a_model_that_does_not_serve_yet(calibrating: Ca
     _, _, step = calibrating(ReefClientError(409, "action_conflict: the run used the key for another request"))
     with pytest.raises(ReefClientError, match="action_conflict"):
         step()
+
+    # The legacy plain-text prefix also waits on rollback to an older Control.
+    legacy = ReefClientError(409, "model_not_ready: scenario 's' does not serve its active artifact v1 yet")
+    _, slot, step = calibrating(legacy, [1.0, 0.0, 1.0, 0.0])
+    assert step() == "calibrates" and slot["calibration"]["waits"] == 1
 
 
 @pytest.mark.unit
@@ -950,20 +970,6 @@ def test_a_calibration_asks_and_decides_as_the_recipe_classes_do(
 
 
 @pytest.mark.integration
-def test_with_jobs_per_batch_the_next_batch_takes_the_parents_of_the_last_job(start: Callable[..., Rounds]) -> None:
-    rounds = start(GOOD_AGENT, "abcdef", {}, count=2, jobs_per_batch=1)
-    drain(rounds, lambda: has_job(rounds))
-    rounds.settle()
-    # The queue has room for a batch, but the job still runs.
-    assert rounds.job() == ["a", "b"] and rounds.progress()["batch"] is None
-    assert rounds.resume() == {"done": "job-0"}
-    rounds.end_job({"a": (1.0, 1.0), "b": (0.5, 0.5)})
-    rounds.step()
-    batch = rounds.progress()["batch"]
-    assert [slot["parent"]["task"] for slot in batch["variants"]] == ["a"] and list(batch["seeds"]) == ["c"]
-
-
-@pytest.mark.integration
 def test_a_deleted_seed_leaves_the_variant_of_its_job_which_is_a_parent_later(start: Callable[..., Rounds]) -> None:
     rounds = start(GOOD_AGENT, "b")
     drain(rounds, lambda: (rounds.progress().get("batch") or {}).get("seeds") == {"b": True})
@@ -982,7 +988,7 @@ def test_a_deleted_seed_leaves_the_variant_of_its_job_which_is_a_parent_later(st
 
 @pytest.mark.integration
 def test_a_variant_that_is_held_out_leaves_the_seed_of_its_job(start: Callable[..., Rounds]) -> None:
-    rounds = start("write_task(9500)\n", "b")
+    rounds = start(PLAIN_AGENT, "b")
     drain(rounds, lambda: bool(slots(rounds)) and slots(rounds)[0]["candidate"] is not None)
     rounds.hold_out(slots(rounds)[0]["candidate"]["task"])
     drain(rounds, lambda: has_job(rounds))
@@ -1028,8 +1034,11 @@ def test_the_slots_are_those_of_the_recipe_classes(start: Callable[..., Rounds],
     old_variants = [(name, variant.direction, variant.pass_rate) for name, variant in varied.items()]
     old_seeds = [task.metadata["seed_task"] for task in second if "parent_task" not in task.metadata]
 
-    rounds = start(GOOD_AGENT, names, {}, count=4, job_tasks=4, min_job_tasks=4, jobs_per_batch=1)
+    rounds = start(PLAIN_AGENT, names, {}, count=4, job_tasks=4, min_job_tasks=4, jobs_per_batch=1)
     drain(rounds, lambda: has_job(rounds))
+    # The queue has room for a batch, but the job still runs.
+    assert rounds.job() == ["a", "b", "c", "d"] and rounds.progress()["batch"] is None
+    assert rounds.resume() == {"done": "job-0"}
     rounds.end_job(dict(zip("abcd", rewards, strict=True)))
     rounds.step()
     new = [slot["parent"] for slot in slots(rounds)]
@@ -1038,6 +1047,8 @@ def test_the_slots_are_those_of_the_recipe_classes(start: Callable[..., Rounds],
     # The third parent keeps its place for a later batch.
     assert [name for name, *_ in old_variants] == ["a", "c"]
     assert [parent["task"] for parent in rounds.progress()["parents"]] == ["d"]
+    # The next batch waits for a job of its own again.
+    assert rounds.progress()["batch_jobs"] == 0
 
 
 # ------------------------------------------------------------------------------------------------- the agent's time
@@ -1149,22 +1160,22 @@ def test_a_run_that_fails_before_or_after_its_start_writes_its_end(tmp_path: Pat
 
     root = run_agent(tmp_path / "after", WORKING, agent_seconds=60, total_seconds=60)
     process = supervise(root)
-    wait_until((root / "workspace" / "pid").exists)
+    agent = written_pid(root / "workspace" / "pid")
     # The clock cannot be written any more: a directory has the name of its file, once that is not there for a moment.
     wait_until(lambda: made_directory(root / "seconds-left.json.part"))
     assert process.wait(10) == 0
     assert "Error: " in end_of(root)["error"] and end_of(root)["task"] == {}
-    assert not is_alive(int((root / "workspace" / "pid").read_text())), "the agent goes on"
+    assert not is_alive(agent), "the agent goes on"
 
 
 @pytest.mark.integration
 def test_a_second_start_of_a_run_starts_no_second_agent(tmp_path: Path) -> None:
-    root = run_agent(tmp_path, WORKING, agent_seconds=60, total_seconds=1.0)
+    root = run_agent(tmp_path, WORKING, agent_seconds=60, total_seconds=60)
     first = supervise(root)
-    wait_until((root / "workspace" / "pid").exists)
-    pid = (root / "workspace" / "pid").read_text()
-    assert supervise(root).wait(10) == 0 and first.poll() is None
-    assert first.wait(10) == 0 and (root / "workspace" / "pid").read_text() == pid
+    agent = written_pid(root / "workspace" / "pid")
+    assert supervise(root).wait(30) == 0 and first.poll() is None
+    os.kill(agent, signal.SIGKILL)
+    assert first.wait(30) == 0 and written_pid(root / "workspace" / "pid") == agent
 
 
 @pytest.mark.integration

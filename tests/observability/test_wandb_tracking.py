@@ -71,8 +71,13 @@ class _StubClient:
 
 
 class _StubConfig(dict):
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.updates = 0
+
     def update(self, *args, allow_val_change=False, **kwargs) -> None:
         del allow_val_change
+        self.updates += 1
         super().update(*args, **kwargs)
 
 
@@ -164,6 +169,7 @@ def test_generic_wandb_provider_records_committed_backend_event() -> None:
     event = _event()
 
     correlation = tracker.correlation_metrics(event.context)
+    assert client.init_calls == []
     tracker.record(event)
 
     assert correlation == {
@@ -177,18 +183,19 @@ def test_generic_wandb_provider_records_committed_backend_event() -> None:
     assert init["mode"] == "offline"
     assert init["resume"] == "allow"
     assert init["reinit"] == "create_new"
+    assert init["settings"] == {"console": "off"}
     assert init["group"] == "pg/math"
     assert init["name"] == "smoke-segment-0"
     assert init["config"] == {
         "reef": {
             "scenario": "math",
             "recipe": "openclawrl",
-            "backend": None,
+            "backend": "ExampleTrainingBackend",
             "model": "Qwen/test",
             "run_segment": 0,
             "source_artifact_ids": {"weights": "artifact:7"},
         },
-        "backend": {},
+        "backend": {"runtime": "custom", "optimizer": "adamw"},
         "training": {"global_batch_size": 2, "lr": 1e-6},
     }
     assert client.runs[0].config["reef"]["backend"] == "ExampleTrainingBackend"
@@ -339,6 +346,7 @@ def test_config_surface_is_generic_and_rejects_credentials() -> None:
         WandbSettings(enabled=True, mode="offline"),
         model=None,
         training_config={},
+        client=_StubClient(),
     ).correlation_metrics(_context())
     assert default_group["experiment/group"] == "math"
 
@@ -360,11 +368,15 @@ def test_config_surface_is_generic_and_rejects_credentials() -> None:
     assert config.tags == ("baseline", "cpu")
     assert config.active is True
 
-    with pytest.raises(ValueError, match=r"unknown observability\.wandb settings"):
+    with pytest.raises(ValueError, match=r"observability\.wandb does not take api_key;"):
         WandbSettings.from_mapping({"enabled": True, "api_key": "must-not-be-accepted"})
-    with pytest.raises(ValueError, match=r"unknown observability\.wandb settings: group, name"):
+    with pytest.raises(ValueError, match=r"observability\.wandb does not take group, name;"):
         WandbSettings.from_mapping({"group": "legacy", "name": "legacy"})
     assert WandbSettings.from_mapping({"enabled": True, "mode": " "}).mode == "online"
+    hyphens = WandbSettings.from_mapping({"group-prefix": "g", "name-prefix": "n", "upload-checkpoints": True})
+    assert (hyphens.group_prefix, hyphens.name_prefix, hyphens.upload_checkpoints) == ("g", "n", True)
+    with pytest.raises(ValueError, match=r"observability\.wandb names name-prefix twice, in both spellings"):
+        WandbSettings.from_mapping({"name-prefix": "a", "name_prefix": "a"})
     with pytest.raises(ValueError, match="tags must be a list of strings"):
         WandbSettings.from_mapping({"tags": "baseline"})
     # The constructor checks the same conditions as the section reader.
@@ -380,12 +392,18 @@ def test_wandb_logs_every_optimizer_step_of_a_job_before_the_job_row() -> None:
         _event(commit_number=1, run_step=0),
         metrics={
             "train/loss": 0.25,
-            "train_steps": [{"train/loss": 0.5, "train/step": 0}, {"train/loss": 0.4, "train/step": 1}],
+            # Slime's own "train/step" is not monotonic when rollouts have varying step counts, so no row takes it.
+            "train/step": 76,
+            "train_steps": [{"train/loss": 0.5, "train/step": 76}, {"train/loss": 0.4, "train/step": 1}],
         },
     )
     second = dataclasses.replace(
         _event(commit_number=2, run_step=1),
-        metrics={"train/loss": 0.2, "train_steps": [{"train/loss": 0.3}, {"train/loss": 0.25}, {"train/loss": 0.22}]},
+        metrics={
+            "train/loss": 0.2,
+            "train/step": 76,
+            "train_steps": [{"train/loss": 0.3}, {"train/loss": 0.25}, {"train/loss": 0.22}],
+        },
     )
 
     tracker.record(first)
@@ -399,6 +417,7 @@ def test_wandb_logs_every_optimizer_step_of_a_job_before_the_job_row() -> None:
     assert [row["step/step"] for row in step_rows] == [0, 1, 2, 3, 4]
     assert [row["step/loss"] for row in step_rows] == pytest.approx([0.5, 0.4, 0.3, 0.25, 0.22])
     assert [row["reef/commit_number"] for row in step_rows] == [1, 1, 2, 2, 2]
+    assert [row["train/step"] for row in job_rows] == [0, 1]
     assert rows.index(job_rows[0]) == 2 and rows.index(job_rows[1]) == 6
     assert "train_steps" not in job_rows[0] and "step/loss" not in job_rows[0]
     assert run.summary["reef/optimizer_steps"] == 5
@@ -419,28 +438,6 @@ def test_wandb_optimizer_step_counter_resumes_from_the_run_summary() -> None:
     step_rows = [m for m, _ in client.runs[0].logged if "step/step" in m]
     assert [row["step/step"] for row in step_rows] == [40]
     assert client.runs[0].summary["reef/optimizer_steps"] == 41
-
-
-@pytest.mark.unit
-def test_backend_train_step_in_metrics_never_overrides_the_run_step_axis() -> None:
-    # Slime drains its own "train/step" (rollout_id * num_steps_per_rollout +
-    # step_id) up with the job metrics; it is not monotonic when rollouts have
-    # varying step counts, so the job row must keep the context's run_step.
-    client = _StubClient()
-    tracker = _tracker(client)
-    event = dataclasses.replace(
-        _event(commit_number=3, run_step=2),
-        metrics={"train/loss": 0.2, "train/step": 76, "train_steps": [{"train/loss": 0.3, "train/step": 76}]},
-    )
-
-    tracker.record(event)
-
-    run = client.runs[0]
-    rows = [metrics for metrics, _ in run.logged]
-    job_row = next(row for row in rows if "train/loss" in row and "step/loss" not in row)
-    assert job_row["train/step"] == 2
-    step_row = next(row for row in rows if "step/loss" in row)
-    assert step_row["step/step"] == 0
 
 
 def test_operational_metrics_use_wall_time_without_advancing_the_training_axis() -> None:
@@ -581,3 +578,162 @@ def test_the_run_of_a_context_is_named_with_its_page_while_the_run_is_open() -> 
     failed = _tracker(_StubClient(fail_init=True))
     failed.record(_event())
     assert failed.experiment_run(_context()) is None
+
+
+@pytest.mark.unit
+def test_initialize_run_releases_console_writes_and_disables_wandb_console(monkeypatch) -> None:
+    import io
+    import sys
+
+    wandb = pytest.importorskip("wandb")
+    console_capture = pytest.importorskip("wandb.sdk.lib.console_capture")
+
+    stdout = io.StringIO()
+    stderr = io.StringIO()
+    original_stdout_write = stdout.write
+    original_stderr_write = stderr.write
+    console_capture._patch(stdout, {})
+    console_capture._patch(stderr, {})
+    assert stdout.write.__code__.co_name == "write_with_callbacks"
+    assert stderr.write.__code__.co_name == "write_with_callbacks"
+    monkeypatch.setattr(sys, "stdout", stdout)
+    monkeypatch.setattr(sys, "stderr", stderr)
+
+    init_calls: list[dict[str, object]] = []
+    writes_during_init: list[tuple[object, object]] = []
+
+    def fake_init(**kwargs):
+        writes_during_init.append((sys.stdout.write, sys.stderr.write))
+        init_calls.append(kwargs)
+        return _StubRun(config=kwargs.get("config"))
+
+    monkeypatch.setattr(wandb, "init", fake_init)
+    tracker = WandbExperimentTracker(
+        WandbSettings(enabled=True, project="reef-tests", mode="offline"),
+        model="Qwen/test",
+        training_config={},
+    )
+    tracker.record(_event())
+
+    assert writes_during_init == [(original_stdout_write, original_stderr_write)]
+    assert stdout.write == original_stdout_write
+    assert stderr.write == original_stderr_write
+    assert init_calls[0]["settings"] == {"console": "off"}
+
+
+@pytest.mark.unit
+def test_load_client_releases_console_writes_after_importing_wandb(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+    import types
+
+    from reef.observability import wandb as wandb_module
+
+    events: list[str] = []
+    fake_wandb = types.ModuleType("wandb")
+    monkeypatch.setitem(sys.modules, "wandb", fake_wandb)
+    monkeypatch.setattr(wandb_module, "release_console_writes", lambda: events.append("released"))
+    tracker = WandbExperimentTracker(WandbSettings(enabled=True, mode="offline"), model=None, training_config={})
+    assert tracker._load_client() is fake_wandb
+    assert events == ["released"]
+
+
+@pytest.mark.unit
+def test_blocking_init_on_one_scenario_does_not_block_another_and_skips_unchanged_config() -> None:
+    import threading
+
+    init_started = threading.Event()
+    release_init = threading.Event()
+
+    class BlockingClient(_StubClient):
+        def init(self, **kwargs):
+            if kwargs["group"] == "pg/slow":
+                init_started.set()
+                assert release_init.wait(timeout=5.0)
+            return super().init(**kwargs)
+
+    client = BlockingClient()
+    tracker = _tracker(client)
+    slow_thread = threading.Thread(target=tracker.record, args=(_event(scenario="slow"),))
+    slow_thread.start()
+    fast_event = _event(scenario="fast")
+
+    def record_fast() -> None:
+        tracker.record(fast_event)
+        tracker.record(_event(scenario="fast", commit_number=8, run_step=1))
+
+    fast_thread = threading.Thread(target=record_fast)
+    try:
+        assert init_started.wait(timeout=5.0)
+        # The fast scenario's records end while the slow scenario's initialization still waits.
+        fast_thread.start()
+        fast_thread.join(timeout=5.0)
+        assert not fast_thread.is_alive(), "the slow scenario's initialization blocked another scenario"
+        assert tracker.experiment_run(fast_event.context) is not None
+    finally:
+        release_init.set()
+        slow_thread.join(timeout=5.0)
+        fast_thread.join(timeout=5.0)
+    assert not slow_thread.is_alive()
+    groups = [call["group"] for call in client.init_calls]
+    assert sorted(groups) == ["pg/fast", "pg/slow"], "the slow scenario's run started too"
+    fast_run = next(
+        run for run, call in zip(client.runs, client.init_calls, strict=True) if call["group"] == "pg/fast"
+    )
+    assert fast_run.config.updates == 0
+
+
+def test_a_namespace_write_that_waits_beside_a_train_from_never_reopens_the_finished_run() -> None:
+    import threading
+
+    client = _StubClient()
+    tracker = _tracker(client)
+    context = _context()
+    scenario_logger = tracker.bind_scenario(
+        scenario=context.scenario,
+        recipe=context.recipe,
+        source_artifacts=context.source_artifacts,
+        run_segment=0,
+    )
+    picked = threading.Event()
+    release = threading.Event()
+    run_lock = tracker._run_lock
+
+    def pausing_run_lock(run_id: str):
+        # The namespace write has picked its run and waits before its run lock.
+        if threading.current_thread().name == "namespace" and not picked.is_set():
+            picked.set()
+            assert release.wait(timeout=5.0)
+        return run_lock(run_id)
+
+    tracker._run_lock = pausing_run_lock  # type: ignore[method-assign]
+    write = threading.Thread(
+        target=scenario_logger.log, args=({"records/unread_count": 1},), kwargs={"namespace": "operations"}
+    )
+    write.name = "namespace"
+    rotation = threading.Thread(
+        target=tracker.record_train_from,
+        args=(
+            TrainFromExperimentEvent(
+                scenario=context.scenario,
+                recipe=context.recipe,
+                commit_number=8,
+                run_segment=0,
+                start_artifacts=context.source_artifacts,
+            ),
+        ),
+    )
+    write.start()
+    try:
+        assert picked.wait(timeout=5.0)
+        rotation.start()
+        rotation.join(timeout=0.3)
+    finally:
+        release.set()
+        write.join(timeout=5.0)
+        rotation.join(timeout=5.0)
+    assert not write.is_alive() and not rotation.is_alive()
+    # The write went to the run it picked before that run finished; the next segment opened once and starts clean.
+    assert len(client.init_calls) == 2
+    first, second = client.runs
+    assert first.finished and [row["operations/records/unread_count"] for row, _ in first.logged] == [1]
+    assert not second.finished and second.logged == []

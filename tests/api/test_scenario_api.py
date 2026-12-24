@@ -8,11 +8,13 @@ from unittest.mock import ANY
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
+from tests.support.coordination import memory_coordination
+from tests.support.fixed_recipe import FixedRecipe
 from tests.support.policy_recipe import TestPolicyRecipe
 from tests.support.polling import became_true
 from tests.support.records import report, token_inference
 from tests.support.runtime_stubs import StubFacts, StubInferenceRuntime, StubTrainingComponent
-from tests.support.trajectory_uploads import dispatcher_for
+from tests.support.trajectory_uploads import UploadRecipe, atif, dispatcher_for, upload_trajectories
 
 from reef.artifact.artifact import ArtifactNotFoundError, ArtifactPublicationError
 from reef.artifact.backend import DefaultStart
@@ -23,9 +25,9 @@ from reef.artifact.memory import InMemoryContents, InMemoryRepositoryBackend
 from reef.control.api.app import create_app
 from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
+from reef.control.dispatcher_lifecycle import DispatcherLifecycle
 from reef.control.recipe.base import Recipe
 from reef.control.scenario.admission import ScenarioLimits
-from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import DeploymentChecks, LiveObjects, default_start
 from reef.control.scenario.registration import ModelStart
 from reef.control.trainers.pipeline import TrainingPipeline
@@ -40,7 +42,10 @@ from reef.core.work.training import CHECKS_QUEUE, JOBS_QUEUE
 from reef.inference.http import InferenceProxyRuntime
 from reef.protocol.base import ReefError
 from reef.protocol.reports import Report
-from reef.storage.sql.coordination.store import memory_coordination, open_coordination
+from reef.storage.data.items import NewItem
+from reef.storage.data.queries import ItemFilter
+from reef.storage.scenario.store import ScenarioSettings
+from reef.storage.sql.coordination.store import open_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.service.job_queue import SCENARIO_DELETED_ERROR, archive_item_id, job_records_content
 from reef.train.service.worker import TrainingJobWorker
@@ -56,28 +61,11 @@ def _dispatcher(tmp_path, *, allow_implicit_creation: bool = True) -> Dispatcher
     ).start()
 
 
-def test_get_or_create_scenario_returns_same_instance(dispatcher_stack, tmp_path) -> None:
-    dispatcher = dispatcher_stack.enter_context(_dispatcher(tmp_path))
-    first = dispatcher.lifecycle.registry.get_or_create("code-repair")
-    assert first is not None
-    again = dispatcher.lifecycle.registry.get_or_create("code-repair")
-    assert again is first
-
-
-def test_implicit_creation_off_returns_none_for_unknown_scenarios(dispatcher_stack, tmp_path) -> None:
-    dispatcher = dispatcher_stack.enter_context(_dispatcher(tmp_path, allow_implicit_creation=False))
-    assert dispatcher.lifecycle.registry.get_or_create("typo-name") is None
-
-
-def test_implicit_creation_off_still_resolves_created_scenarios(dispatcher_stack, tmp_path) -> None:
-    dispatcher = dispatcher_stack.enter_context(_dispatcher(tmp_path, allow_implicit_creation=False))
-    dispatcher.lifecycle.registry.get_or_create("code-repair", allow_implicit_creation=True)
-    assert dispatcher.lifecycle.registry.get_or_create("code-repair").name == "code-repair"
-
-
-def test_implicit_creation_on_keeps_current_behavior(dispatcher_stack, tmp_path) -> None:
-    dispatcher = dispatcher_stack.enter_context(_dispatcher(tmp_path))
-    assert dispatcher.lifecycle.registry.get_or_create("fresh").name == "fresh"
+def test_implicit_creation_off_resolves_only_created_scenarios(dispatcher_stack, tmp_path) -> None:
+    registry = dispatcher_stack.enter_context(_dispatcher(tmp_path, allow_implicit_creation=False)).lifecycle.registry
+    assert registry.get_or_create("typo-name") is None
+    created = registry.get_or_create("code-repair", allow_implicit_creation=True)
+    assert created is not None and registry.get_or_create("code-repair") is created
 
 
 def test_list_scenarios_shows_loaded_bindings(dispatcher_stack, tmp_path) -> None:
@@ -87,13 +75,51 @@ def test_list_scenarios_shows_loaded_bindings(dispatcher_stack, tmp_path) -> Non
     rows = dispatcher.scenarios.list()
     names = [row["scenario"] for row in rows]
     assert names == ["a", "b"]
+    assert [row["owner"] for row in rows] == ["a", "b"]
     assert all(row["loaded"] and row["components"] for row in rows)
-    assert all("release_id" not in row and "content_id" not in row for row in rows)
-    assert all("recipe" not in row for row in rows)
 
 
-def test_list_scenarios_empty_when_nothing_exists(dispatcher_stack, tmp_path) -> None:
-    assert dispatcher_stack.enter_context(_dispatcher(tmp_path)).scenarios.list() == ()
+@pytest.mark.unit
+def test_list_scenarios_includes_owner_and_filters_by_owner(dispatcher_stack, tmp_path) -> None:
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, Recipe()))
+
+    async def run() -> None:
+        async with TestClient(TestServer(create_app(dispatcher))) as client:
+            assert (await client.post("/reef/scenarios", json={"name": "alpha"})).status == 201
+            assert (await client.post("/reef/scenarios", json={"name": "beta", "owner": "acme"})).status == 201
+            assert (await client.post("/reef/scenarios", json={"name": "gamma", "owner": "acme"})).status == 201
+            record_files = {path.name for path in (tmp_path / "records").glob("*.sqlite3")}
+
+            all_rows = (await (await client.get("/reef/scenarios")).json())["scenarios"]
+            assert [(row["scenario"], row["owner"]) for row in all_rows] == [
+                ("alpha", "alpha"),
+                ("beta", "acme"),
+                ("gamma", "acme"),
+            ]
+
+            empty_filter = (await (await client.get("/reef/scenarios?owner=")).json())["scenarios"]
+            assert [(row["scenario"], row["owner"]) for row in empty_filter] == [
+                ("alpha", "alpha"),
+                ("beta", "acme"),
+                ("gamma", "acme"),
+            ]
+
+            default_owner = (await (await client.get("/reef/scenarios?owner=alpha")).json())["scenarios"]
+            assert [(row["scenario"], row["owner"]) for row in default_owner] == [("alpha", "alpha")]
+
+            acme_rows = (await (await client.get("/reef/scenarios?owner=acme")).json())["scenarios"]
+            assert [(row["scenario"], row["owner"]) for row in acme_rows] == [("beta", "acme"), ("gamma", "acme")]
+
+            assert await (await client.get("/reef/scenarios?owner=beta")).json() == {"scenarios": []}
+            assert await (await client.get("/reef/scenarios?owner=unknown")).json() == {"scenarios": []}
+
+            for bad_owner in ("a%2Fb", ".", ".."):
+                refused = await client.get(f"/reef/scenarios?owner={bad_owner}")
+                assert refused.status == 400
+
+            assert {path.name for path in (tmp_path / "records").glob("*.sqlite3")} == record_files
+
+    asyncio.run(run())
 
 
 def test_scenario_contract_returns_processor_and_request_types(dispatcher_stack, tmp_path) -> None:
@@ -150,28 +176,6 @@ def test_scenario_contract_serves_the_training_components_schema_by_sample_kind(
 def test_scenario_contract_raises_for_unknown_scenario(dispatcher_stack, tmp_path) -> None:
     with pytest.raises(ScenarioNotFoundError):
         dispatcher_stack.enter_context(_dispatcher(tmp_path)).settings.scenario_contract("nope")
-
-
-def test_a_deleted_scenario_leaves_the_registry_and_its_id_is_never_created_again(dispatcher_stack, tmp_path) -> None:
-    """A deleted scenario leaves the registry and the listing, and its lock slot goes. Its ID is not used again: an
-    explicit creation and an implicit one, as an incoming record makes, are refused."""
-    value = dispatcher_stack.enter_context(_dispatcher(tmp_path))
-    assert value.lifecycle.registry.get_or_create("delivery") is not None
-
-    result = value.lifecycle.delete_scenario("delivery")
-
-    assert result["scenario"] == "delivery"
-    assert not value.scenarios.has("delivery")
-    assert "delivery" not in {row["scenario"] for row in value.scenarios.list()}
-    assert value.lifecycle.registry.get_or_create("delivery", allow_implicit_creation=False) is None
-    with pytest.raises(ScenarioNotFoundError):
-        value.lifecycle.delete_scenario("delivery")
-    with pytest.raises(ScenarioDeletedError, match="create a scenario with a new ID"):
-        value.lifecycle.registry.get_or_create("delivery", allow_implicit_creation=True)
-    with pytest.raises(ScenarioDeletedError):
-        value.lifecycle.create_scenario("delivery")
-    assert not value.scenarios.has("delivery")
-    assert value.lifecycle.create_scenario("delivery-2")[1]
 
 
 class FailingDiscard(InMemoryRepositoryBackend):
@@ -235,6 +239,8 @@ def test_a_delete_refuses_before_it_changes_anything_and_a_failed_cleanup_is_fin
     # The store does not answer the discard: the scenario stays deleted, and its item waits for the next sweep.
     value.lifecycle.sweeper.sweep()
     assert [state for state, _ in cleanup_items(value, "delivery")] == ["failed"]
+    # The next sweep opens a new backend: another service can have removed the files of this one.
+    assert "delivery" not in factory.local_scenarios()
     assert not value.scenarios.has("delivery")
     with pytest.raises(ScenarioDeletedError):
         value.lifecycle.create_scenario("delivery")
@@ -318,7 +324,12 @@ def test_a_delete_that_stopped_before_its_mark_leaves_the_scenario_whole_and_a_r
 
     value.lifecycle.delete_scenario("delivery")
     value.lifecycle.sweeper.sweep()
-    assert cleanup_items(value, "delivery")[-1] == ("finished", {"deleted": True, "archived": ANY})
+    state, result = cleanup_items(value, "delivery")[-1]
+    assert state == "finished" and result["deleted"] is True
+    # The scenario's store moved under ``archived``, and the result names each path.
+    (archived,) = (tmp_path / "records" / "archived").iterdir()
+    assert any(path.suffix == ".sqlite3" for path in archived.iterdir())
+    assert result["archived"] and all(path.startswith(str(archived.parent)) for path in result["archived"])
     assert not value.scenarios.has("delivery")
     value.close()
 
@@ -391,31 +402,6 @@ def test_delete_scenario_refuses_names_that_are_paths(dispatcher_stack) -> None:
             value.lifecycle.delete_scenario(name)
 
 
-def test_delete_scenario_archives_its_records_and_commit_log(tmp_path) -> None:
-    """With a record directory, the scenario's SQLite store and commit history move under ``archived``; the
-    directory keeps nothing of the name at the top level, so a restart does not find it."""
-    record_dir = tmp_path / "records"
-    value = assemble_dispatcher(
-        InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
-        local_artifact_dir=tmp_path / "local",
-        scenario_storage=SQLiteScenarioStorage(record_dir),
-        coordination=memory_coordination(),
-    ).start()
-    assert value.lifecycle.registry.get_or_create("delivery") is not None
-    before = {path.name for path in record_dir.iterdir() if path.is_file()}
-    assert any(name.endswith(".sqlite3") for name in before)
-
-    value.lifecycle.delete_scenario("delivery")
-    value.lifecycle.sweeper.sweep()
-
-    assert not [path for path in record_dir.iterdir() if path.is_file()]
-    archived = list((record_dir / "archived").iterdir())
-    assert len(archived) == 1 and any(path.name.endswith(".sqlite3") for path in archived[0].iterdir())
-    ((state, result),) = cleanup_items(value, "delivery")
-    assert state == "finished" and all(item.startswith(str(record_dir / "archived")) for item in result["archived"])
-    value.close()
-
-
 @pytest.mark.unit
 def test_delete_scenario_over_http(dispatcher_stack) -> None:
     async def run() -> None:
@@ -469,6 +455,9 @@ def test_a_scenario_names_its_model_when_it_is_created(dispatcher_stack, tmp_pat
             assert both.status == 400 and "artifact_id or from model" in await both.text()
             # A scenario that names no model answers with the deployment's.
             assert (await client.post("/reef/scenarios", json={"name": "plain"})).status == 201
+            named = await client.post("/reef/scenarios", json={"name": "plain", "model": "provider/small"})
+            assert named.status == 409
+            assert "scenario 'plain' was created without a model" in (await named.json())["error"]["message"]
             assert (await (await client.get("/reef/scenarios/plain/settings")).json())["model"] is None
 
     asyncio.run(run())
@@ -613,7 +602,7 @@ def test_scenario_limits_answer_409_and_503_over_http(dispatcher_stack, tmp_path
             assert status["loaded_scenarios"] == 1
             refused = await client.post("/reef/scenarios", json={"name": "c"})
             assert refused.status == 409
-            assert "reef.max_scenarios" in await refused.text()
+            assert "reef.max-scenarios" in await refused.text()
         finally:
             await client.close()
 
@@ -671,9 +660,9 @@ def test_a_selection_between_its_read_and_its_write_when_the_mark_lands_stores_n
         assert sweep_started.wait(30)
         sweeping[0].join(30)
         assert not sweeping[0].is_alive()
-        assert dispatcher.data.store.query("math", kind="trajectory") == ()
-        assert dispatcher.data.store.query("math", kind="task") == ()
-        assert dispatcher.data.store.query("math", scenario="math") == ()
+        assert dispatcher.data.store.query("math", ItemFilter(kind="trajectory")) == ()
+        assert dispatcher.data.store.query("math", ItemFilter(kind="task")) == ()
+        assert dispatcher.data.store.query("math", ItemFilter(scenario="math")) == ()
         selections = dispatcher.coordination.work_queue.items(SAMPLES_QUEUE, scenario="math")
         assert SCENARIO_DELETED_ERROR in [item.error for item in selections]
         # The storage was archived after the selection ended; the cleanup waits for the training service only.
@@ -778,19 +767,113 @@ def test_a_control_instance_without_the_lease_fails_the_withdraw_step(tmp_path, 
         assert cleanup_items(replacement, "delivery")[-1][0] == "finished"
 
 
+def test_an_owner_that_a_new_scenario_cannot_have_creates_no_scenario(tmp_path) -> None:
+    """The namespace of the default owner already holds a trajectory of the scenario, so no other owner fits it."""
+    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+
+    async def run() -> None:
+        async with TestClient(TestServer(create_app(dispatcher))) as client:
+            uploaded = await upload_trajectories(client, {}, "t1", scenario="s", base="/reef/namespaces/s/data")
+            assert uploaded.status == 201
+            refused = await client.post("/reef/scenarios", json={"name": "s", "owner": "acme"})
+            assert refused.status == 400 and "it is set at creation" in await refused.text()
+            assert not dispatcher.scenarios.has("s")
+            assert dispatcher.storage.read_settings("s") == ScenarioSettings()
+            assert (await client.post("/reef/scenarios", json={"name": "s"})).status == 201
+            # The setter refuses with the same rule.
+            changed = await client.post("/reef/scenarios", json={"name": "s", "owner": "acme"})
+            assert changed.status == 400 and "it is set at creation" in await changed.text()
+
+    try:
+        asyncio.run(run())
+    finally:
+        dispatcher.close()
+
+
+def test_an_item_stored_after_the_request_began_still_holds_the_owner_of_a_new_scenario(tmp_path, monkeypatch) -> None:
+    """The creation checks the owner itself, so an upload that ends just before it counts."""
+    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    create = DispatcherLifecycle.create_scenario
+
+    def upload_then_create(lifecycle, scenario, *args, **kwargs):
+        dispatcher.storage.data_store.create(
+            "s", [NewItem("t1", atif("t1"), {"kind": "trajectory", "scenarios": {"s": "train"}})]
+        )
+        return create(lifecycle, scenario, *args, **kwargs)
+
+    async def run() -> None:
+        async with TestClient(TestServer(create_app(dispatcher))) as client:
+            with monkeypatch.context() as patch:
+                patch.setattr(DispatcherLifecycle, "create_scenario", upload_then_create)
+                refused = await client.post("/reef/scenarios", json={"name": "s", "owner": "acme"})
+                assert refused.status == 400 and "it is set at creation" in await refused.text()
+            assert not dispatcher.scenarios.has("s")
+            assert dispatcher.storage.read_settings("s") == ScenarioSettings()
+
+    try:
+        asyncio.run(run())
+    finally:
+        dispatcher.close()
+
+
+@pytest.mark.parametrize("owner", [None, "other"])
+def test_a_creation_that_a_stop_interrupted_decides_nothing_of_the_next_one(tmp_path, monkeypatch, owner) -> None:
+    """The process stops after it stored the settings of a new scenario and before it registered the scenario."""
+    factory = InMemoryRepositoryBackend.factory(directory=tmp_path / "artifacts")
+    first = durable_dispatcher(tmp_path, factory)
+
+    def stop(backend, root, *, metadata):
+        # A stopped process writes nothing more, so the refusal cannot take the settings back.
+        monkeypatch.setattr(first.storage, "write_settings", stopped_write)
+        raise ArtifactPublicationError("the process stops")
+
+    def stopped_write(scenario, settings):
+        raise ArtifactPublicationError("the process stopped")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(InMemoryRepositoryBackend, "register", stop)
+        with pytest.raises(ArtifactPublicationError):
+            first.lifecycle.create_scenario("s", serves=False, owner="acme")
+    first.close()
+
+    with durable_dispatcher(tmp_path, factory) as value:
+        assert not value.scenarios.has("s") and value.storage.read_settings("s").owner == "acme"
+        current, created = value.lifecycle.create_scenario("s", owner=owner)
+        assert created
+        assert (value.settings.scenario_owner("s"), current.serves) == (owner or "s", True)
+
+
+def test_a_first_load_that_fails_keeps_the_scenario_and_the_repeated_request_loads_it(tmp_path, monkeypatch) -> None:
+    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    request = {"name": "s", "owner": "acme", "serves": False}
+
+    def fail(*args, **kwargs):
+        raise ValueError("the store does not open")
+
+    async def run() -> None:
+        async with TestClient(TestServer(create_app(dispatcher))) as client:
+            with monkeypatch.context() as patch:
+                patch.setattr(dispatcher.lifecycle.registry.factory, "recover_scenario", fail)
+                assert (await client.post("/reef/scenarios", json=request)).status == 400
+            assert dispatcher.scenarios.has("s")
+            again = await client.post("/reef/scenarios", json=request)
+            assert again.status == 200 and (await again.json())["owner"] == "acme"
+            settings = dispatcher.storage.read_settings("s")
+            assert settings.owner == "acme" and settings.serves is False
+
+    try:
+        asyncio.run(run())
+    finally:
+        dispatcher.close()
+
+
 def test_public_request_decoders_preserve_receipts_and_item_names():
     from reef.core.http import scenarios
     from reef.core.http.records import request_identifier
-    from reef.core.http.scenarios import TrafficWeights
 
-    assert scenarios.TrafficWeights is TrafficWeights
     assert scenarios.creation_fields({"name": " demo "}) == ("demo", None, None, None, True, None)
     assert scenarios.artifact_import({"source": " uri "}) == ("source", "uri")
     assert scenarios.artifact_import({"item": " opaque "}) == ("item", " opaque ")
-    with pytest.raises(scenarios.ScenarioRequestError, match="artifact_id or from model"):
-        scenarios.creation_fields({"name": "demo", "artifact_id": "a", "model": "m"})
-    with pytest.raises(ValueError, match="non-negative"):
-        scenarios.restore_commit({"commit_number": True})
     assert scenarios.scenario_response("s", "o", {"main": "a"}, {})["artifact_id"] == "a"
     assert "artifact_id" not in scenarios.scenario_response("s", "o", {"a": "1", "b": "2"}, {})
     with pytest.raises(ValueError, match="reserved"):

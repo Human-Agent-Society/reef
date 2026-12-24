@@ -20,6 +20,7 @@ from pathlib import Path
 
 from aiohttp import web
 from aiohttp.test_utils import TestServer
+from tests.support.coordination import memory_coordination
 
 from reef.config.settings import ServiceSettings
 from reef.control.assembly import assemble_dispatcher
@@ -41,7 +42,6 @@ from reef.routing.managed.settings import RoutingDeploymentSettings
 from reef.routing.manifest import DEFAULT_RULE, ENTRYPOINT_PREFIX, RoutingRule, RoutingSnapshot
 from reef.routing.preview import EXPECTED_HASH_HEADER, RETURNED_HASH_HEADER, PreviewSettings
 from reef.routing.selection import READINESS_TEXT
-from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 ROUTER_HASH = "1" * 64

@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
 import uuid
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -41,6 +42,75 @@ def export_lora_adapter_tensors(
     ]
 
 
+def tensor_sha256(tensor: torch.Tensor) -> str:
+    """Return the SHA-256 hex digest of a contiguous CPU tensor's raw bytes, supporting all dtypes."""
+    raw = tensor.detach().contiguous().cpu().reshape(-1).view(torch.uint8).numpy()
+    return hashlib.sha256(memoryview(raw)).hexdigest()
+
+
+def tensor_digests(tensors: Sequence[tuple[str, torch.Tensor]]) -> list[tuple[str, tuple[int, ...], str, str]]:
+    """Return ``(peft_name, shape, dtype_str, sha256)`` descriptors for replica-rank consistency checks."""
+    return [
+        (_peft_adapter_name(name), tuple(tensor.shape), str(tensor.dtype), tensor_sha256(tensor))
+        for name, tensor in tensors
+    ]
+
+
+def is_canonical_lora_sender() -> bool:
+    """Return True for the canonical rank per pipeline stage (DP=0, TP=0, CP=0), or when MPU is unavailable."""
+    try:
+        from megatron.core import mpu
+
+        return (
+            mpu.get_data_parallel_rank() == 0
+            and mpu.get_tensor_model_parallel_rank() == 0
+            and mpu.get_context_parallel_rank() == 0
+        )
+    except (ImportError, AssertionError, RuntimeError):
+        return True
+
+
+def merge_adapter_payloads(per_rank_payloads: Sequence[tuple[str, Any] | None]) -> dict[str, torch.Tensor]:
+    """Merge canonical tensor exports and validate every replica rank's SHA-256 tensor digests."""
+    merged: dict[str, torch.Tensor] = {}
+    replica_digests: list[list[tuple[str, tuple[int, ...], str, str]]] = []
+    for payload in per_rank_payloads:
+        if payload is None:
+            continue
+        kind, entries = payload
+        if kind == "tensors":
+            for name, tensor in entries:
+                peft_name = _peft_adapter_name(name)
+                existing = merged.get(peft_name)
+                if existing is None:
+                    merged[peft_name] = tensor
+                elif (
+                    existing.shape != tensor.shape
+                    or existing.dtype != tensor.dtype
+                    or not torch.equal(existing, tensor)
+                ):
+                    raise ValueError(f"Megatron ranks exported conflicting LoRA tensor {peft_name!r}")
+        elif kind == "digests":
+            replica_digests.append(entries)
+        else:
+            raise ValueError(f"unknown LoRA gather payload kind: {kind!r}")
+    if not merged:
+        raise ValueError("Megatron Bridge exported zero LoRA tensors")
+    digest_cache: dict[str, tuple[tuple[int, ...], str, str]] = {}
+    for entries in replica_digests:
+        for peft_name, shape, dtype_str, digest in entries:
+            tensor = merged.get(peft_name)
+            if tensor is None:
+                raise ValueError(f"Megatron ranks exported missing canonical LoRA tensor {peft_name!r}")
+            expected = digest_cache.get(peft_name)
+            if expected is None:
+                expected = (tuple(tensor.shape), str(tensor.dtype), tensor_sha256(tensor))
+                digest_cache[peft_name] = expected
+            if expected != (shape, dtype_str, digest):
+                raise ValueError(f"Megatron ranks exported conflicting LoRA tensor {peft_name!r}")
+    return merged
+
+
 def save_lora_adapter_to_path(
     args: Any,
     output_dir: str | Path,
@@ -51,8 +121,9 @@ def save_lora_adapter_to_path(
     """Gather a replicated/sharded Bridge export and write one PEFT adapter.
 
     Bridge conversion runs on every Megatron rank because tensor-parallel
-    exports may contain collectives. Duplicate tensors from data/tensor
-    parallel replicas must agree exactly; pipeline-local tensors are merged.
+    exports may contain collectives. On distributed runs, only canonical ranks
+    (DP=0, TP=0, CP=0) send full tensors while replica ranks send SHA-256
+    digests that rank 0 verifies against the merged export.
 
     The directory is a Hugging Face PEFT adapter plus Reef's training
     metadata, so it loads with plain ``transformers`` + ``peft`` and still
@@ -64,21 +135,25 @@ def save_lora_adapter_to_path(
 
     group = None
     rank = 0
-    gathered: list[list[tuple[str, torch.Tensor]] | None] | None = [local_tensors]
+    gathered: list[tuple[str, Any] | None] | None = [("tensors", local_tensors)]
     if dist.is_available() and dist.is_initialized():
         from slime.utils.distributed_utils import get_gloo_group
 
         group = get_gloo_group()
         rank = dist.get_rank(group)
+        if is_canonical_lora_sender():
+            local_payload: tuple[str, Any] = ("tensors", local_tensors)
+        else:
+            local_payload = ("digests", tensor_digests(local_tensors))
         gathered = [None] * dist.get_world_size(group) if rank == 0 else None
-        dist.gather_object(local_tensors, gathered, dst=0, group=group)
+        dist.gather_object(local_payload, gathered, dst=0, group=group)
 
     error = None
     if rank == 0:
         try:
             if gathered is None:
                 raise RuntimeError("root rank did not allocate a LoRA tensor gather buffer")
-            merged = _merge_adapter_tensors(gathered)
+            merged = merge_adapter_payloads(gathered)
             _write_adapter_checkpoint(
                 args,
                 Path(output_dir),
@@ -94,23 +169,6 @@ def save_lora_adapter_to_path(
         error = payload[0]
     if error is not None:
         raise RuntimeError(f"failed to save LoRA adapter checkpoint: {error}")
-
-
-def _merge_adapter_tensors(per_rank_tensors) -> dict[str, torch.Tensor]:
-    merged: dict[str, torch.Tensor] = {}
-    for tensors in per_rank_tensors:
-        if tensors is None:
-            continue
-        for name, tensor in tensors:
-            name = _peft_adapter_name(name)
-            existing = merged.get(name)
-            if existing is None:
-                merged[name] = tensor
-            elif existing.shape != tensor.shape or existing.dtype != tensor.dtype or not torch.equal(existing, tensor):
-                raise ValueError(f"Megatron ranks exported conflicting LoRA tensor {name!r}")
-    if not merged:
-        raise ValueError("Megatron Bridge exported zero LoRA tensors")
-    return merged
 
 
 def _peft_adapter_name(name: str) -> str:
@@ -218,4 +276,11 @@ def _fsync_directory(path: Path) -> None:
         os.close(descriptor)
 
 
-__all__ = ["export_lora_adapter_tensors", "save_lora_adapter_to_path"]
+__all__ = [
+    "export_lora_adapter_tensors",
+    "is_canonical_lora_sender",
+    "merge_adapter_payloads",
+    "save_lora_adapter_to_path",
+    "tensor_digests",
+    "tensor_sha256",
+]

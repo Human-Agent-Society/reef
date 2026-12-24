@@ -6,7 +6,7 @@ import pytest
 from harbor.models.trajectories import Trajectory
 
 from reef.core.trajectory import atif as trajectories
-from reef.core.trajectory.atif import has_image_content, make_trajectory
+from reef.core.trajectory.atif import make_trajectory
 from reef.core.trajectory.atif_calls import (
     atif_call,
     folded_steps,
@@ -18,6 +18,7 @@ from reef.core.trajectory.index import atif_form
 from reef.core.trajectory.payloads import patch_of, patched
 from reef.protocol.base import canonical_json
 from reef.protocol.records import AgentRecord, RequestType
+from reef.protocol.training.images import has_image_content
 
 CHAT = {
     "model": "m",
@@ -231,8 +232,6 @@ ENTRIES = [{"token": "a", "logprob": -0.25}, {"token": "b", "logprob": -0.5}]
 @pytest.mark.parametrize(
     "response",
     [
-        # vLLM and Reef: the prompt's IDs beside the choices, the sampled IDs in the choice.
-        {"choices": [{"logprobs": {"content": ENTRIES}, "token_ids": [20, 21]}], "prompt_token_ids": [10, 11]},
         # SGLang's OpenAI server: both in the choice.
         {
             "choices": [
@@ -242,7 +241,7 @@ ENTRIES = [{"token": "a", "logprob": -0.25}, {"token": "b", "logprob": -0.5}]
         # Reef's extension of Anthropic Messages: all at the top level.
         {"type": "message", "logprobs": {"content": ENTRIES}, "token_ids": [20, 21], "prompt_token_ids": [10, 11]},
     ],
-    ids=["vllm", "sglang", "anthropic"],
+    ids=["sglang", "anthropic"],
 )
 def test_each_protocol_gives_its_token_ids_and_log_probabilities_as_atif_metrics(response: dict) -> None:
     assert response_metrics(response) == {

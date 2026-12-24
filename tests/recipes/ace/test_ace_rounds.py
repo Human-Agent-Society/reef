@@ -1,13 +1,16 @@
 """The round script of the ACE recipe directory, run as Reef runs it: by the real round loop, against a Reef app with a
 pi harness and a scripted model.
 
-The first test gives the same recorded runs and the same model replies to Reef's built-in harness method ``ace`` and
-to the recipe, and compares what they ask the model, the harness that they write and the playbook. The other tests
+The first test compares what the recipe asks the model, the harness that it writes and the playbook with
+``data/built_in_jobs.json``. That file holds the jobs of Reef's built-in harness method ``ace`` on the same runs and
+replies, before Reef removed the method (its last version on ``main`` is that of commit 4f14e4653). The other tests
 cover what only a round has: a failed attempt, a version that does not serve, and records that retention removed.
 """
 
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import json
 import os
 import re
@@ -23,8 +26,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-import yaml
-from tests.support.harness_jobs import PI_SEED, IdleMethod, harness_recipe, job_services
+from tests.support.harness_jobs import PI_SEED, IdleMethod, harness_recipe
 from tests.support.harness_service import harness_dispatcher
 from tests.support.recipe_sources import tar_gz
 from tests.support.records import inference, report
@@ -35,15 +37,10 @@ from tests.support.serving import wait_for_serving
 from reef.artifact.sources import DirectorySource
 from reef.control.api.app import create_app
 from reef.control.recipe.base import Recipe
-from reef.control.recipe.round_loop import RoundLoop
-from reef.control.recipe.round_store import (
-    MAX_STATE_VALUE_BYTES,
-    RecipeRun,
-    RoundRecord,
-    scenario_recipe_rounds,
-    scenario_recipe_runs,
-)
-from reef.control.recipe.round_worker import RoundTrialWorker, round_routes_url, served_model_url
+from reef.control.recipe.rounds.loop import RoundLoop
+from reef.control.recipe.rounds.models import MAX_STATE_VALUE_BYTES, RecipeRun, RoundRecord
+from reef.control.recipe.rounds.store import scenario_recipe_rounds, scenario_recipe_runs
+from reef.control.recipe.rounds.worker import RoundTrialWorker, round_routes_url, served_model_url
 from reef.control.recipe.sources import DirectorySources, source_digest
 from reef.control.scenario.snapshot_files import component_files
 from reef.core.http.auth import RoundCredential, round_token_for
@@ -51,20 +48,16 @@ from reef.core.recipe_rounds.manifest import read_recipe_manifest
 from reef.core.work.evaluation import RECIPE_ROUND_KIND_CONTRACT
 from reef.core.work.recipe_rounds import RECIPE_ROUND_KIND, RECIPE_ROUNDS_QUEUE, RoundTrialResult
 from reef.evaluation.activation import activation_reference
-from reef.harness.adapters import get_adapter
-from reef.harness.runs.model_binding import ModelBinding, ModelBindings
 from reef.harness.tree.tree import HarnessTree
 from reef.inference.http import InferenceProxyRuntime
 from reef.protocol.records import AgentRecord
-from reef.protocol.samples import TrajectorySample
-from reef.samples.context import PipelineContext
-from reef.samples.reports import ReportContext, ReportSamples, report_score
-from reef.train.harness_backend.contract import HarnessJob
-from reef.train.harness_backend.methods.ace.algorithm import ACE, SECTIONS, ACESettings
-from reef.train.harness_backend.workspace import Workspace
 
 ACE_DIRECTORY = Path(__file__).resolve().parents[3] / "recipes" / "ace"
 RECIPE = ACE_DIRECTORY / "recipe"
+#: The jobs of the built-in method on the runs and the replies of ``test_the_rounds_do_what_the_built_in_method_did``:
+#: for each job, what it asked the Reflector and the Curator (``asked_texts``), its notes, its ``rules.md``, and its
+#: playbook without the job of each bullet.
+BUILT_IN_JOBS = Path(__file__).with_name("data") / "built_in_jobs.json"
 TOKEN = "service-token"
 #: A harness of a person without rules.
 WITHOUT_RULES = {"config/primary.json": PI_SEED.files["config/primary.json"]}
@@ -87,16 +80,21 @@ def curation(*contents: str, section: str = "Others") -> str:
 TRICKLING_HEADERS, TRICKLING_BODY = "trickling headers", "trickling body"
 
 
+#: Reef's answer for a name that ``inference.models`` does not have.
+UNKNOWN_MODEL = (404, {"error": {"code": "not_found", "message": "no model 'big'; known: strong", "retryable": False}})
+Reply = str | int | bytes | tuple[int, dict[str, Any]]
+
+
 class ScriptedModel(ThreadingHTTPServer):
     """A model endpoint that answers ``replies`` in order: a text as the assistant's reply, a number as that status,
-    ``TRICKLING_HEADERS`` and ``TRICKLING_BODY`` as a reply that never ends, and bytes as the whole body. ``requests`` holds the path and the body of each request.
+    a pair as that status with that JSON body, ``TRICKLING_HEADERS`` and ``TRICKLING_BODY`` as a reply that never ends,
+    and bytes as the whole body. ``requests`` holds the path and the body of each request, and ``keys`` its key.
     """
 
     def __init__(self) -> None:
         super().__init__(("127.0.0.1", 0), ScriptedHandler)
-        self.replies: list[str | int | bytes] = []
-        #: The address that an answer with a redirect status names.
-        self.redirects_to = ""
+        self.replies: list[Reply] = []
+        self.keys: list[str | None] = []
         self.requests: list[tuple[str, dict[str, Any]]] = []
 
 
@@ -127,25 +125,21 @@ class ScriptedHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.server.requests.append((self.path, body))
+        self.server.keys.append(self.headers["Authorization"])
         reply = self.server.replies.pop(0) if self.server.replies else 500
         if reply in (TRICKLING_HEADERS, TRICKLING_BODY):
             self.trickle(reply.split()[-1])
             return
         if isinstance(reply, int):
             answer, status = b"refused", reply
+        elif isinstance(reply, tuple):
+            answer, status = json.dumps(reply[1]).encode(), reply[0]
         elif isinstance(reply, bytes):
             answer, status = reply, 200
         else:
             content: dict[str, Any] = {"choices": [{"message": {"role": "assistant", "content": reply}}]}
-            if self.path == "/v1/messages":
-                content = {"type": "message", "content": [{"type": "text", "text": reply}]}
-            elif self.path == "/v1/responses":
-                message = {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": reply}]}
-                content = {"output": [{"type": "reasoning"}, message]}
             answer, status = json.dumps(content).encode(), 200
         self.send_response(status)
-        if 300 <= status < 400:
-            self.send_header("Location", self.server.redirects_to)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(answer)))
         self.end_headers()
@@ -238,7 +232,7 @@ class AceRounds:
 
     def round(
         self,
-        *replies: str | int | bytes,
+        *replies: Reply,
         environ: Mapping[str, str] | None = None,
         meanwhile: Callable[[], object] = lambda: None,
     ) -> RoundRecord | None:
@@ -263,6 +257,7 @@ class AceRounds:
                 "REEF_RECIPE_TOKEN": round_token_for(TOKEN, credential),
                 "REEF_ROUND_FILE": str(round_file),
                 "REEF_MODEL_GATEWAY_URL": f"http://127.0.0.1:{self.endpoint.server_port}",
+                "REEF_MODELS_URL": f"http://127.0.0.1:{self.endpoint.server_port}/models",
                 **(environ or {}),
             },
             timeout=120,
@@ -276,7 +271,7 @@ class AceRounds:
         with self.dispatcher.lifecycle.access.locked("s") as current:
             return scenario_recipe_rounds(current, self.run.run_id).current()
 
-    def passed(self, *replies: str | int | bytes) -> RoundRecord:
+    def passed(self, *replies: Reply) -> RoundRecord:
         """``round``, whose script must end without an error."""
         record = self.round(*replies)
         assert record is not None and self.output.returncode == 0, self.output.stderr
@@ -385,78 +380,18 @@ def two_branches(name: str) -> tuple[AgentRecord, ...]:
     )
 
 
-class RecordingModel(ModelBinding):
-    """The model of the built-in method: it answers ``replies`` in order and keeps the messages of each call."""
-
-    def __init__(self) -> None:
-        super().__init__(base_url="http://127.0.0.1:9", model="served", api_key="dummy")
-        object.__setattr__(self, "replies", [])
-        object.__setattr__(self, "asked", [])
-
-    def chat(self, messages, **params):
-        self.asked.append([dict(message) for message in messages])
-        return self.replies.pop(0)
-
-
-class BuiltInAce:
-    """The built-in method ``ace``, run job by job on the runs of reports: its harness ``tree`` and ``playbook`` are
-    those of the last job."""
-
-    def __init__(self, tmp_path: Path, tree: HarnessTree, settings: ACESettings) -> None:
-        self.tmp_path, self.tree, self.settings = tmp_path, tree, settings
-        self.model = RecordingModel()
-        self.state: dict[str, str] = {}
-        self.step = 0
-
-    def sample(self, rounds: AceRounds, report_id: str) -> TrajectorySample:
-        """The trace that the harness recipe makes of the report ``report_id`` (``ReportSamples``). Reef takes no
-        report that references a call inside the trajectory of another one, so only a shared start can repeat a call.
-        """
-        records = rounds.current.records
-        stored = records.read_for_audit("s", report_id)
-        assert stored is not None
-        trajectories = [records.trajectory("s", reference) for reference in stored.item.references]
-        calls = list(dict.fromkeys(call for trajectory in trajectories for call in trajectory))
-        read = records.read_many("s", calls)
-        context = ReportContext(stored.item, report_score(stored.item), tuple(read[call] for call in calls), None)
-        made = ReportSamples(PipelineContext(scenario="s", report_type=None)).make_sample(context)
-        assert isinstance(made, TrajectorySample)
-        return made
-
-    def job(self, rounds: AceRounds, reports: list[str], *replies: str) -> dict[str, Any]:
-        """The notes of the next job, on the runs of ``reports``."""
-        self.step += 1
-        self.model.replies.extend(replies)
-        workspace = Workspace.create(
-            self.tmp_path / f"step-{self.step}",
-            history_dir=self.tmp_path / "history",
-            step=self.step,
-            tree=self.tree,
-            descriptor=get_adapter("pi"),
-            tasks=(),
-            repeats=0,
-            task_directories=False,
-            samples=[self.sample(rounds, name) for name in reports],
-            state_files=self.state,
-        )
-        ACE(self.settings).run(HarnessJob(workspace, job_services(workspace, ModelBindings(served=self.model))))
-        assert self.model.replies == []
-        self.tree, self.state = workspace.tree(), workspace.state_files()
-        return dict(workspace.read_output().notes)
-
-    @property
-    def playbook(self) -> dict[str, Any]:
-        """The playbook without the job of each bullet, which the method does not read."""
-        saved = json.loads(self.state["playbook.json"])
-        for bullet in saved["bullets"]:
-            bullet.pop("step")
-        return saved
-
-
-def without_random_words(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """``messages`` with the random word of each block of untrusted text replaced."""
-    marks = re.compile(r"\[(BEGIN|END) ([a-z ]+) [0-9a-f]{8}")
-    return [{**message, "content": marks.sub(r"[\1 \2 WORD", message["content"])} for message in messages]
+def asked_texts(requests: list[tuple[str, dict[str, Any]]]) -> list[dict[str, str]]:
+    """What each request asks, and of which role: the user message, with the random word of each block of untrusted text
+    replaced and a long run of ``x`` counted. The system message must be the prompt of the role."""
+    prompts = {(RECIPE / "src" / "prompts" / f"{role}.md").read_text(): role for role in ("reflector", "curator")}
+    asked = []
+    for _, body in requests:
+        system, user = body["messages"]
+        assert (system["role"], user["role"]) == ("system", "user")
+        text = re.sub(r"\[(BEGIN|END) ([a-z ]+) [0-9a-f]{8}", r"[\1 \2 WORD", user["content"])
+        text = re.sub(r"x{100,}", lambda found: f"({len(found[0])} times x)", text)
+        asked.append({"role": prompts[system["content"]], "text": text})
+    return asked
 
 
 def script_playbook(rounds: AceRounds) -> dict[str, Any]:
@@ -475,14 +410,11 @@ def script_playbook(rounds: AceRounds) -> dict[str, Any]:
 
 
 @pytest.mark.integration
-def test_the_rounds_do_what_the_built_in_method_does(
-    rounds: Callable[..., AceRounds], model: ScriptedModel, tmp_path: Path
-) -> None:
+def test_the_rounds_do_what_the_built_in_method_did(rounds: Callable[..., AceRounds], model: ScriptedModel) -> None:
     ace = rounds(job_samples=2, max_bullets=3, base_rules=BASE_RULES)
-    built_in = BuiltInAce(tmp_path / "built-in", HarnessTree({"rules.md": BASE_RULES}), ACESettings(max_bullets=3))
     # The first round has no report: it gives the empty harness the base rules.
     assert ace.passed().candidates == (ace.serving(),)
-    assert ace.tree() == built_in.tree.files
+    assert ace.tree() == {"rules.md": BASE_RULES}
 
     secret = "Log in with sk-" + "0" * 24 + "."
     batches: list[tuple[list[tuple[AgentRecord, ...]], list[str]]] = [
@@ -518,37 +450,38 @@ def test_the_rounds_do_what_the_built_in_method_does(
             ["no lesson", "no lesson"],
         ),
     ]
-    for sessions, replies in batches:
+    for (sessions, replies), built_in in zip(batches, json.loads(BUILT_IN_JOBS.read_text()), strict=True):
         ace.accept(*(record for records in sessions for record in records))
         model.requests.clear()
-        built_in.model.asked.clear()
         served = ace.serving()
-        notes = built_in.job(ace, [records[-1].agent_record_id for records in sessions], *replies)
         record = ace.passed(*replies)
 
-        asked = [without_random_words(body["messages"]) for _, body in model.requests]
-        assert asked == [without_random_words(messages) for messages in built_in.model.asked]
+        assert asked_texts(model.requests) == built_in["asked"]
         assert {path for path, _ in model.requests} == {"/v1/chat/completions"}
-        assert ace.notes() == {**notes, "skipped_more": 0, "refusal": None}
-        assert ace.tree() == built_in.tree.files
-        assert script_playbook(ace) == built_in.playbook
+        assert ace.notes() == {**built_in["notes"], "skipped_more": 0, "refusal": None}
+        assert ace.tree() == {"rules.md": built_in["rules"]}
+        assert script_playbook(ace) == built_in["playbook"]
         # Each batch that changed the rules serves a new version, and the other one keeps the version.
         assert (record.candidates == ()) == (ace.serving() == served) == (set(replies) == {"no lesson"})
-    assert [bullet["id"] for bullet in built_in.playbook["bullets"]] == ["ace-00001", "ace-00005", "ace-00006"]
 
 
 @pytest.mark.unit
 def test_the_recipe_has_the_prompts_and_the_defaults_of_the_built_in_method() -> None:
-    prompts = Path(sys.modules[ACE.__module__].__file__ or "").with_name("prompts")
-    for name in ("reflector.md", "curator.md"):
-        assert (RECIPE / "src" / "prompts" / name).read_text() == (prompts / name).read_text()
-    config, settings = read_recipe_manifest(RECIPE).config, ACESettings()
-    assert tuple(config["sections"]) == settings.sections == SECTIONS
-    assert (config["max_bullets"], config["prune_margin"]) == (settings.max_bullets, settings.prune_margin)
-    assert config["max_traces_per_step"] == settings.max_traces_per_step
-    assert f"{config['base_rules']}\n" == BASE_RULES == (ACE_DIRECTORY / "examples" / "seed" / "rules.md").read_text()
-    recipe = yaml.safe_load((ACE_DIRECTORY / "examples" / "recipe.yaml").read_text())
-    assert recipe["recipe"]["config"]["evolution"]["method"]["config"].items() >= {"max_bullets": 100}.items()
+    digests = {
+        "reflector.md": "3c3c054b7b17bb724ccf62b98b2b75f595346bafea72e175ff965e9ed70662bc",
+        "curator.md": "d5ed0616cb7325769041ca894cc5fbdfb25e747e7862c6b391bbb0dc0ce23065",
+    }
+    for name, digest in digests.items():
+        assert hashlib.sha256((RECIPE / "src" / "prompts" / name).read_bytes()).hexdigest() == digest
+    config = read_recipe_manifest(RECIPE).config
+    assert config["sections"] == [
+        "Strategies and insights",
+        "Code and commands",
+        "Common mistakes to avoid",
+        "Others",
+    ]
+    assert (config["max_bullets"], config["prune_margin"], config["max_traces_per_step"]) == (100, 2, 0)
+    assert f"{config['base_rules']}\n" == BASE_RULES
 
 
 @pytest.mark.integration
@@ -667,20 +600,20 @@ def stopping(tmp_path: Path, module: str, **environ: object) -> dict[str, str]:
     return {"PYTHONPATH": path, **{name: str(value) for name, value in environ.items()}}
 
 
-@pytest.mark.integration
-@pytest.mark.parametrize(
-    ("lost_after", "lost_call", "runs_kept"),
-    # The writes of the state: the served playbook, the job, then the playbook and the job after each of the two runs,
-    # and the finished job. The next attempt asks the model again for the runs that the state does not hold.
-    [
-        *(("set", call, runs_kept) for call, runs_kept in enumerate((0, 0, 0, 1, 1, 2, 2), 1)),
-        ("import_artifact", 1, 2),
-        ("propose", 1, 2),
-        ("resume_when", 1, 2),
-    ],
+#: Each call after which an attempt is lost, its number, and the runs that the state holds then. The writes of the state
+#: are the served playbook, the job, then the playbook and the job after each of the two runs, and the finished job. The
+#: next attempt asks the model again for the runs that the state does not hold.
+LOST_CALLS = (
+    *(("set", call, runs_kept) for call, runs_kept in enumerate((0, 0, 0, 1, 1, 2, 2), 1)),
+    ("import_artifact", 1, 2),
+    ("propose", 1, 2),
+    ("resume_when", 1, 2),
 )
+
+
+@pytest.mark.integration
 def test_an_attempt_after_a_lost_one_serves_what_one_attempt_does(
-    rounds: Callable[..., AceRounds], tmp_path: Path, lost_after: str, lost_call: int, runs_kept: int
+    rounds: Callable[..., AceRounds], model: ScriptedModel, tmp_path: Path
 ) -> None:
     sessions = [*session("a", "First."), *session("b", "Second.")]
     first = [reflection(), curation("From a.", "Also from a.", section="Common mistakes to avoid")]
@@ -689,19 +622,23 @@ def test_an_attempt_after_a_lost_one_serves_what_one_attempt_does(
     whole.accept(*sessions)
     whole.passed(*first, *second)
 
-    ace = rounds(job_samples=2, base_rules=BASE_RULES)
-    ace.accept(*sessions)
-    environ = stopping(tmp_path, LOST, LOST_AFTER=lost_after, LOST_CALL=lost_call)
-    lost = ace.round(*first, *second, environ=environ)
-    assert ace.output.returncode == 9 and lost is not None and lost.attempt == 2, ace.output.stderr
-    again = ace.passed(*[*first, *second][2 * runs_kept :])
-    assert ace.tree() == whole.tree() and ace.notes() == whole.notes()
-    imported = [row for row in ace.current.artifact_catalog.artifacts() if row["operation"] == "import"]
-    assert again.candidates == (ace.serving(),) == (imported[0]["artifact_id"],) and len(imported) == 1
-    # The next round starts after the runs.
-    ace.accept(*session("c", "Third."), *session("d", "Fourth."))
-    ace.passed(reflection(), curation("From c."), reflection(), curation())
-    assert "[ace-00003] helpful=0 harmful=0 :: From c." in ace.rules()
+    for number, (lost_after, lost_call, runs_kept) in enumerate(LOST_CALLS):
+        case = (lost_after, lost_call)
+        environ = stopping(tmp_path, LOST, LOST_AFTER=lost_after, LOST_CALL=lost_call)
+        with contextlib.closing(
+            AceRounds(tmp_path / f"lost-{number}", model, job_samples=2, base_rules=BASE_RULES)
+        ) as ace:
+            ace.accept(*sessions)
+            lost = ace.round(*first, *second, environ=environ)
+            assert ace.output.returncode == 9 and lost is not None and lost.attempt == 2, (case, ace.output.stderr)
+            again = ace.passed(*[*first, *second][2 * runs_kept :])
+            assert ace.tree() == whole.tree() and ace.notes() == whole.notes(), case
+            imported = [row for row in ace.current.artifact_catalog.artifacts() if row["operation"] == "import"]
+            assert again.candidates == (ace.serving(),) == (imported[0]["artifact_id"],) and len(imported) == 1, case
+            # The next round starts after the runs.
+            ace.accept(*session("c", "Third."), *session("d", "Fourth."))
+            ace.passed(reflection(), curation("From c."), reflection(), curation())
+            assert "[ace-00003] helpful=0 harmful=0 :: From c." in ace.rules(), case
 
 
 @pytest.mark.integration
@@ -779,7 +716,7 @@ def test_a_run_whose_model_never_answers_is_left_out_after_12_rounds(
     ace.passed(503, 503)
     open_next_round_now(ace)
     ace.passed(reflection(), curation("From b."), reflection(), curation("From c."))
-    reason = "no answer in 12 rounds: the model active answered HTTP 503"
+    reason = "no answer in 12 rounds: the model active answered HTTP 503: refused"
     assert ace.notes()["skipped"] == [{"trace": "i-a", "reason": reason}]
     assert (ace.notes()["runs"], ace.notes()["added"]) == (3, 2)
 
@@ -789,8 +726,7 @@ def test_a_run_whose_model_never_answers_is_left_out_after_12_rounds(
 def test_a_reply_that_trickles_ends_in_the_time_of_a_call_and_the_round_keeps_its_progress(
     rounds: Callable[..., AceRounds], model: ScriptedModel, trickling: str
 ) -> None:
-    outside = {"url": f"http://127.0.0.1:{model.server_port}", "model": "big-model", "timeout_s": 2}
-    ace = rounds(job_samples=2, model="big", models={"big": outside})
+    ace = rounds(job_samples=2, model_timeout_s=2)
     ace.accept(*session("a", "First."), *session("b", "Second."))
     began = time.monotonic()
     waits = ace.passed(reflection(), curation("From a."), trickling)
@@ -832,10 +768,11 @@ socket.getaddrinfo, socket.socket = getaddrinfo, Socket
 
 @pytest.mark.integration
 def test_the_time_of_a_call_covers_every_address_of_the_host(rounds: Callable[..., AceRounds], tmp_path: Path) -> None:
-    ace = rounds(model="big", models={"big": {"url": "http://two.test", "model": "big-model", "timeout_s": 2}})
+    ace = rounds(model="big", model_timeout_s=2)
     ace.accept(*session("a", "First."))
     # A proxy of the developer would take the call.
-    waits = ace.round(environ=stopping(tmp_path, TWO_ADDRESSES, no_proxy="*", NO_PROXY="*"))
+    environ = stopping(tmp_path, TWO_ADDRESSES, no_proxy="*", NO_PROXY="*", REEF_MODELS_URL="http://two.test")
+    waits = ace.round(environ=environ)
     # A call that went on to the second address would say that there is no route.
     assert ace.output.returncode == 0 and "no whole reply in 2 seconds" in ace.output.stdout, ace.output.stderr
     assert waits is not None and waits.resume is not None and waits.resume.at is not None
@@ -973,49 +910,37 @@ def test_the_script_calls_the_model_that_the_scenario_serves(
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize(("api", "route"), [("anthropic", "/v1/messages"), ("responses", "/v1/responses")])
-def test_the_config_can_name_a_model_outside_reef(
-    rounds: Callable[..., AceRounds], model: ScriptedModel, api: str, route: str
-) -> None:
-    url = f"http://127.0.0.1:{model.server_port}/"
-    outside = {"url": url, "model": "big-model", "api": api, "api_key_env": "ACE_API_KEY"}
-    ace = rounds(model="big", models={"big": outside})
+def test_the_config_can_name_a_model_of_the_deployment(rounds: Callable[..., AceRounds], model: ScriptedModel) -> None:
+    ace = rounds(model="big")
     ace.accept(*session("a", "First."))
-    record = ace.round(reflection(), curation("From a."), environ={"ACE_API_KEY": "k", "REEF_MODEL_GATEWAY_URL": ""})
+    record = ace.round(reflection(), curation("From a."), environ={"REEF_MODEL_GATEWAY_URL": ""})
     assert record is not None and record.candidates == (ace.serving(),), ace.output.stderr
-    path, body = model.requests[0]
-    assert (path, body["model"]) == (route, "big-model")
-    if api == "anthropic":
-        assert body["max_tokens"] == 4096 and body["system"].startswith("You review one session")
-        assert [message["role"] for message in body["messages"]] == ["user"]
-    else:
-        assert [message["role"] for message in body["input"]] == ["system", "user"]
+    assert [(path, body["model"]) for path, body in model.requests] == [("/models/big/v1/chat/completions", "big")] * 2
+    assert [message["role"] for message in model.requests[0][1]["messages"]] == ["system", "user"]
+    # The key is the token of the round.
+    assert all(str(key).startswith("Bearer reef-round.") for key in model.keys)
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
-def test_a_model_call_follows_no_redirect(rounds: Callable[..., AceRounds], model: ScriptedModel, status: int) -> None:
-    other = ScriptedModel()
-    thread = threading.Thread(target=other.serve_forever, daemon=True)
-    thread.start()
-    asked: list[str] = []
-    other.RequestHandlerClass = type(
-        "OtherHandler",
-        (ScriptedHandler,),
-        {name: lambda handler: asked.append(handler.command) for name in ("do_GET", "do_POST")},
-    )
-    model.redirects_to = f"http://localhost:{other.server_port}/v1/chat/completions"
-    try:
-        ace = rounds()
-        ace.accept(*session("a", "First."))
-        ace.round(status)
-        # The round fails: a wait does not correct a setting.
-        assert ace.output.returncode != 0 and f"answered with a redirect (HTTP {status})" in ace.output.stderr
-        assert asked == [] and len(model.requests) == 1
-    finally:
-        other.shutdown()
-        other.server_close()
-        thread.join()
+@pytest.mark.parametrize(
+    ("answer", "reason"),
+    [
+        (
+            UNKNOWN_MODEL,
+            "HTTP 404: no model 'big'; known: strong. Check the entry of the model in inference.models",
+        ),
+        (401, "the model big answered HTTP 401: refused"),
+        (403, "the model big answered HTTP 403: refused"),
+    ],
+)
+def test_an_answer_that_only_a_person_can_correct_fails_the_round(
+    rounds: Callable[..., AceRounds], model: ScriptedModel, answer: Reply, reason: str
+) -> None:
+    ace = rounds(model="big")
+    ace.accept(*session("a", "First."))
+    ace.round(answer)
+    assert ace.output.returncode != 0 and reason in ace.output.stderr
+    assert len(model.requests) == 1
 
 
 @pytest.mark.integration
@@ -1083,25 +1008,11 @@ def test_a_lesson_with_a_credential_across_two_lines_keeps_the_others(rounds: Ca
         ({"sections": ["Others", "others "]}, {}, "sections must be one or more names"),
         ({"max_bullets": 0}, {}, "must be at least 1"),
         ({"job_samples": 1001}, {}, "job_samples is from 1 to 1000"),
-        ({"served_api": "other"}, {}, "the api of a model is one of"),
         ({}, {"REEF_MODEL_GATEWAY_URL": ""}, "the scenario serves no model"),
-        ({"model": "big"}, {}, "models has no entry 'big'"),
-        (
-            {"model": "big", "models": {"big": {"url": "http://x", "model": "m", "api_key_env": "ACE_API_KEY"}}},
-            # Empty, not absent: the developer may have exported the variable.
-            {"ACE_API_KEY": ""},
-            "list it in src.secrets",
-        ),
-        (
-            {"model": "big", "models": {"big": {"url": "http://x", "model": "m", "api_key_env": "REEF_RECIPE_TOKEN"}}},
-            {},
-            "a name that starts with REEF_ is Reef's",
-        ),
-        (
-            {"model": "big", "models": {"big": {"url": "http://x", "model": "m", "timeout_s": 751}}},
-            {},
-            "timeout_s of the model is at most 750",
-        ),
+        # Empty, not absent: the developer may have exported the variable.
+        ({"model": "big"}, {"REEF_MODELS_URL": ""}, "'big' names a model of inference.models"),
+        # The limit also holds for the model that the scenario serves.
+        ({"model_timeout_s": 751}, {}, "model_timeout_s is at most 750"),
     ],
 )
 def test_settings_that_cannot_run_fail_the_round_with_the_reason(

@@ -20,7 +20,7 @@ from tests.support.trajectory_uploads import dispatcher_for
 from reef.control.api.app import assemble_evaluations, create_app
 from reef.control.evaluation_progress import CANCELLED_ERROR, ROLLOUTS_LOST_ERROR
 from reef.control.evaluation_reads_calls import CALLS_SETTLE_SECONDS
-from reef.control.operations.evaluation_retries import RetrySelectionConflictError
+from reef.control.evaluations.retries import RetrySelectionConflictError
 from reef.control.recipe.base import Recipe
 from reef.control.workers import work_retention
 from reef.core.evaluation.calls import EvaluationCall, EvaluationCallSummary
@@ -99,10 +99,43 @@ def test_an_evaluation_without_a_sandbox_runs_in_the_deployments_task_sandbox(
             response = await client.post("/reef/scenarios/s/evaluations", headers=AUTH, json=named)
             assert response.status == 202, await response.text()
             assert (await response.json())["request"]["sandbox"] == "docker"
-            # A client's request that names the old key is refused; stored values keep reading it.
+            # A client's request that names the old key is refused.
             old = {**body, "environment": "e2b"}
             response = await client.post("/reef/scenarios/s/evaluations", headers=AUTH, json=old)
             assert response.status == 400 and "names its sandbox provider in sandbox" in await response.text()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("start_id", [None, "start-1"])
+@pytest.mark.parametrize("value", [True, False])
+def test_an_evaluation_request_refuses_supersede_older_and_the_automatic_settings_keep_it(
+    dispatcher_stack, tmp_path: Path, start_id: str | None, value: bool
+) -> None:
+    dispatcher = dispatcher_stack.enter_context(
+        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
+    )
+
+    async def run() -> None:
+        async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
+            artifact_id = await created(client, tmp_path, "add", "sort")
+            settings = {"harness": {"name": "terminus-2"}, "task_names": ["sort"]}
+            body = {"artifact_id": artifact_id, **settings, **({} if start_id is None else {"start_id": start_id})}
+            url = "/reef/scenarios/s/evaluations"
+            refused = await client.post(url, headers=AUTH, json={**body, "supersede_older": value})
+            text = await refused.text()
+            assert refused.status == 400 and "takes no supersede_older" in text and "artifact_evaluation" in text
+            # The refused request started nothing, and its start ID stays free.
+            assert (await (await client.get(url, headers=AUTH)).json())["evaluations"] == []
+            assert not dispatcher.coordination.work_queue.items(EVALUATIONS_QUEUE, scenario="s")
+            accepted = await client.post(url, headers=AUTH, json=body)
+            assert accepted.status == 202, await accepted.text()
+
+            automatic = {"artifact_evaluation": {**settings, "supersede_older": value}}
+            updated = await client.post("/reef/scenarios/s/update", headers=AUTH, json=automatic)
+            assert updated.status == 200, await updated.text()
+            stored = dispatcher.lifecycle.access.registry.storage.read_settings("s").artifact_evaluation
+            assert stored is not None and stored.get("supersede_older", False) is value
 
     asyncio.run(run())
 
@@ -140,6 +173,7 @@ def test_a_cancelled_evaluation_fails_with_its_rollouts_and_starts_no_waiting_ro
             assert [row["state"] for row in listed] == ["failed", "waiting", "waiting", "waiting"]
             # The cancel ended the failed rollout, and its work did not fail: it has no cause, as in the progress.
             assert [row["cause"] for row in listed] == [None] * 4
+            assert [row["outcome"] for row in listed] == ["cancelled", None, None, None]
             # A second cancel changes nothing; an unknown evaluation is 404.
             again = await (await client.post(f"{route}/cancel", headers=AUTH)).json()
             assert again == answer
@@ -549,6 +583,8 @@ def test_a_running_evaluation_fails_and_runs_no_rollout_again_when_the_queue_los
 
     async def run() -> None:
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=evaluations))) as client:
+            # The test settles by itself: the results thread can end the evaluation before the peer finishes.
+            evaluations.results.close()
             artifact_id = await created(client, tmp_path, "add", "sort")
             accepted = evaluations.start(
                 "s", {"artifact_id": artifact_id, "harness": {"name": "terminus-2"}, "max_concurrent_rollouts": 1}
@@ -608,7 +644,7 @@ def test_a_rollout_that_the_queue_loss_ended_has_no_cause_of_its_earlier_attempt
             # Control ended the peer because the queue lost the first rollout, not the provider.
             rows = evaluation_reads.rollouts_json("s", evaluation_id, calls=False)
             [row] = [row for row in rows or [] if row["state"] == "failed"]
-            assert (row["error"], row["cause"]) == (ROLLOUTS_LOST_ERROR, "harness_error")
+            assert (row["error"], row["outcome"], row["cause"]) == (ROLLOUTS_LOST_ERROR, "unscored", "harness_error")
             with dispatcher.lifecycle.access.locked("s") as current:
                 progress = current.store.evaluations.ended_progress([evaluation_id])[evaluation_id][1]
             assert progress is not None and progress["failed_by_cause"] == {"harness_error": 1}

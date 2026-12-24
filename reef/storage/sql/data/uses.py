@@ -13,7 +13,7 @@ from reef.core.work.data import MAX_QUERY_LIMIT, check_owner
 from reef.storage.data.item_uses import ItemUses
 from reef.storage.data.items import ItemUse, StoredItem
 from reef.storage.data.metadata import record_link_scope
-from reef.storage.data.queries import check_query
+from reef.storage.data.queries import check_page
 from reef.storage.data.sets import held_sets
 from reef.storage.sql.data.database import SQLDataDatabase
 from reef.storage.sql.data.sets import HOLDS_LOCK, ItemSets
@@ -80,7 +80,8 @@ class SQLItemUses(ItemUses):
         content: bool = True,
         excluding_origin: str | None = None,
     ) -> tuple[ItemUse, ...]:
-        check_query(owner, None, scenario, after, limit)
+        check_page(owner, after, limit)
+        check_owner(scenario)
         items, uses = self.database.items_table, self.database.uses_table
         # The join reads each item by ``item_sequence``, the primary key of ``data_item``, as ``filtered`` does.
         # A join on (``owner``, ``item_id``) made the database read every use of the scenario, of any kind, and

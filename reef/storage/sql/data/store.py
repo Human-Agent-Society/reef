@@ -53,8 +53,11 @@ from reef.protocol.base import ReefError
 from reef.storage.data.item_kinds import TaskFilesReference
 from reef.storage.data.items import ItemGroup, NewItem, StoredItem
 from reef.storage.data.job_directories import JOB_DATA_WRITERS, JOB_DIRECTORY_TTL_SECONDS, JobDirectories
+from reef.storage.data.metadata import ListChange
+from reef.storage.data.queries import ItemFilter, check_sets
 from reef.storage.data.segments import DirectoryStore, LocalDirectoryStore, SegmentStore
-from reef.storage.data.store import DataStore
+from reef.storage.data.sets import ListedSet
+from reef.storage.data.store import DataStore, listed_sets
 from reef.storage.data.tasks import TaskFileStore
 from reef.storage.sql.data.call_totals import CallTotals
 from reef.storage.sql.data.collections import SQLTaskCollections
@@ -79,18 +82,11 @@ from reef.storage.sql.data.uses import SQLItemUses
 from reef.storage.sql.data.writes import ItemWrites
 from reef.storage.sql.pool_holders import PoolHolders
 from reef.storage.sql.schema_upgrades import upgrade_schema
-from reef.storage.sql.setup import enable_wal, postgres_url, validate_postgres_schema
-from reef.storage.sql.tables import IN_LIST_SIZE, batches
+from reef.storage.sql.setup import configure_sqlite_wal, postgres_url, validate_postgres_schema
+from reef.storage.sql.tables import item_row_batches
 
 #: The seconds that one ``maintain`` gives ``CallTotals.fill_call_totals``; the next call goes on where it stopped.
 CALL_TOTAL_FILL_SECONDS = 240.0
-
-
-def item_row_batches(values: Sequence[Mapping[str, Any]]) -> Iterable[list[Mapping[str, Any]]]:
-    """``values`` in lists that one statement can hold: a row takes one variable for each of its columns, so a
-    list holds at most ``IN_LIST_SIZE`` divided by the columns of a row."""
-    columns = len(values[0]) if values else 1
-    return batches(values, max(1, IN_LIST_SIZE // columns))
 
 
 class SQLDataStore(DataStore, SQLDataDatabase):
@@ -123,7 +119,7 @@ class SQLDataStore(DataStore, SQLDataDatabase):
     def __init__(
         self,
         tables: tuple[
-            Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table
+            Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table
         ],
         task_files: TaskFileStore,
         segments: SegmentStore | None,
@@ -147,8 +143,8 @@ class SQLDataStore(DataStore, SQLDataDatabase):
         self.item_writes = ItemWrites(self, self.uses, self.holds, self.call_totals, self.deleted_items)
         self.record_retention: RecordRetention = RecordRetention(self)
         self.segment_compaction = SegmentCompaction(self)
-        self.task_collections = SQLTaskCollections(self)
-        self.stored_sets = SQLStoredSets(self)
+        self.task_collections = SQLTaskCollections(self, self.holds)
+        self.stored_sets: SQLStoredSets = SQLStoredSets(self)
 
     def groups(
         self,
@@ -168,11 +164,33 @@ class SQLDataStore(DataStore, SQLDataDatabase):
         kind: str,
         *,
         scenario: str | None = None,
-        before: int | None = None,
-        before_name: str | None = None,
+        names: Sequence[str] | None = None,
+        source_key: str | None = None,
+        after_name: str | None = None,
         limit: int = MAX_QUERY_LIMIT,
-    ) -> tuple[ItemGroup, ...]:
-        return self.holds.sets(owner, kind, scenario=scenario, before=before, before_name=before_name, limit=limit)
+    ) -> tuple[ListedSet, ...]:
+        check_sets(owner, kind, scenario, names, source_key, after_name, limit)
+        with self.transaction(read_only=True) as connection:
+            if source_key is not None:
+                # The source key names at most one stored set: the listing is that set, with its items.
+                keyed = self.stored_sets.rows(connection, owner, kind, names=names, source_key=source_key)
+                if not keyed:
+                    return ()
+                names = [keyed[0].name]
+            groups = self.holds.set_groups(
+                connection, owner, kind, scenario=scenario, names=names, after_name=after_name, limit=limit
+            )
+            if scenario is None:
+                # Each source gives its first sets after the cursor; the first of their union are among them.
+                found = self.stored_sets.rows(
+                    connection, owner, kind, names=names, source_key=None, after_name=after_name, limit=limit
+                )
+            elif groups:
+                # A set without an item that the scenario uses is left out, also a stored set.
+                found = self.stored_sets.rows(connection, owner, kind, names=list(groups), source_key=None)
+            else:
+                found = ()
+        return listed_sets(kind, groups, {each.name: each for each in found}, limit)
 
     def create(self, owner: str, items: Sequence[NewItem], *, generation: str | None = None) -> tuple[StoredItem, ...]:
         return self.item_writes.create(owner, items, generation=generation)
@@ -186,68 +204,31 @@ class SQLDataStore(DataStore, SQLDataDatabase):
     def query(
         self,
         owner: str,
+        item_filter: ItemFilter,
         *,
-        kind: ItemKind | None = None,
-        scenario: str | None = None,
-        origin: str | None = None,
-        request_type: str | None = None,
         after: int = 0,
         limit: int = MAX_QUERY_LIMIT,
         content: bool = True,
-        group: tuple[str, str | None] | None = None,
-        benchmark: str | None = None,
-        trajectory_set: str | None = None,
-        id_prefix: str | None = None,
         before: int | None = None,
     ) -> tuple[StoredItem, ...]:
-        return self.item_reads.query(
-            owner,
-            kind=kind,
-            scenario=scenario,
-            origin=origin,
-            request_type=request_type,
-            after=after,
-            limit=limit,
-            content=content,
-            group=group,
-            benchmark=benchmark,
-            trajectory_set=trajectory_set,
-            id_prefix=id_prefix,
-            before=before,
-        )
+        return self.item_reads.query(owner, item_filter, after=after, limit=limit, content=content, before=before)
 
-    def count(
-        self,
-        owner: str,
-        *,
-        kind: ItemKind | None = None,
-        scenario: str | None = None,
-        origin: str | None = None,
-        request_type: str | None = None,
-        after: int = 0,
-    ) -> int:
-        return self.item_reads.count(
-            owner, kind=kind, scenario=scenario, origin=origin, request_type=request_type, after=after
-        )
+    def count(self, owner: str, item_filter: ItemFilter, *, after: int = 0) -> int:
+        return self.item_reads.count(owner, item_filter, after=after)
 
-    def last_sequence(
-        self,
-        owner: str,
-        *,
-        kind: ItemKind | None = None,
-        scenario: str | None = None,
-        origin: str | None = None,
-        request_type: str | None = None,
-    ) -> int:
-        return self.item_reads.last_sequence(
-            owner, kind=kind, scenario=scenario, origin=origin, request_type=request_type
-        )
+    def last_sequence(self, owner: str, item_filter: ItemFilter) -> int:
+        return self.item_reads.last_sequence(owner, item_filter)
 
-    def benchmark_item_ids(self, owner: str, benchmarks: Sequence[str]) -> dict[str, set[str]]:
+    def benchmark_item_ids(self, owner: str, benchmarks: Sequence[str]) -> dict[str, tuple[str, ...]]:
         return self.holds.benchmark_item_ids(owner, benchmarks)
 
     def update(self, owner: str, item_ids: Sequence[str], patch: Mapping[str, Any]) -> tuple[StoredItem, ...]:
         return self.item_writes.update(owner, item_ids, patch)
+
+    def update_lists(
+        self, owner: str, item_ids: Sequence[str], changes: Mapping[str, ListChange]
+    ) -> tuple[StoredItem, ...]:
+        return self.item_writes.update_lists(owner, item_ids, changes)
 
     def join_set(self, owner: str, kind: str, name: str, item_ids: Sequence[str]) -> tuple[StoredItem, ...]:
         return self.item_writes.join_set(owner, kind, name, item_ids)
@@ -266,6 +247,9 @@ class SQLDataStore(DataStore, SQLDataDatabase):
 
     def delete(self, owner: str, item_id: str) -> bool:
         return self.deleted_items.delete(owner, item_id)
+
+    def delete_many(self, owner: str, item_ids: Sequence[str]) -> tuple[StoredItem, ...]:
+        return self.deleted_items.delete_many(owner, item_ids)
 
     def maintain(self) -> None:
         super().maintain()
@@ -340,7 +324,7 @@ class SQLiteDataStore(SQLDataStore):
         self.connection: Connection | None = self.engine.connect()
         if database != ":memory:":
             # The services of one host open the same file at once; the first switches it to WAL.
-            enable_wal(self.connection, database, timeout_seconds=30.0, retry_seconds=0.01)
+            configure_sqlite_wal(self.connection, database, timeout_seconds=30.0, retry_seconds=0.01)
             self.connection.commit()
         with self.connection.begin():
             # Serialize the table creation of concurrent openers.
@@ -360,7 +344,8 @@ class SQLiteDataStore(SQLDataStore):
                 raise ReefError("the data store is closed")
             with self.connection.begin():
                 # Another process can hold the file: take the write lock now, within the busy timeout, so a read
-                # never has to upgrade to a write, which SQLite refuses at once under contention.
+                # never has to upgrade to a write, which SQLite refuses at once under contention. A read of segment
+                # files takes it too, so another store's reclaim cannot delete a file this snapshot still names.
                 begin = (
                     "BEGIN" if read_only and (self.segments is None or segment_access is None) else "BEGIN IMMEDIATE"
                 )

@@ -10,6 +10,7 @@ from typing import Any
 
 import pytest
 from tests.support.artifact_versions import inference, report
+from tests.support.coordination import memory_coordination
 from tests.support.policy_recipe import TestPolicyRecipe
 from tests.support.polling import wait_until
 from tests.support.runtime_stubs import StubTrainingComponent, live_objects
@@ -24,7 +25,7 @@ from reef.control.trainers.job_loop import JobLoopState
 from reef.core.training_jobs import JobStatus
 from reef.core.trajectory.atif import source_record_id
 from reef.storage.data.training_job import TrainingJob
-from reef.storage.sql.coordination.store import memory_coordination
+from reef.storage.scenario.store import ScenarioSettings
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 POLICY = "tests.support.policy_recipe:TestPolicyRecipe"
@@ -168,6 +169,43 @@ def test_a_stored_recipe_that_no_longer_loads_is_replaced_by_the_next_mount(tmp_
             dispatcher.lifecycle.registry.require("math")
         assert dispatcher.settings.set_recipe("math", None) == {"recipe": None}
         assert dispatcher.lifecycle.registry.require("math").recipe_setting is None
+
+
+def test_a_recipe_left_by_an_interrupted_creation_is_not_the_recipe_of_the_next_one(held, monkeypatch) -> None:
+    dispatcher, _ = held
+    registry = dispatcher.lifecycle.registry
+    recipe = {"implementation": POLICY}
+    # A creation stores the settings first: one that a stop interrupted leaves them without a registration.
+    dispatcher.storage.write_settings("math", ScenarioSettings(recipe=recipe))
+
+    def fail(*args, **kwargs):
+        raise ValueError("the store does not open")
+
+    # The same recipe again, whose first load fails: the scenario keeps no recipe.
+    with monkeypatch.context() as patch:
+        patch.setattr(registry.factory, "recover_scenario", fail)
+        with pytest.raises(ValueError, match="does not open"):
+            dispatcher.lifecycle.create_scenario("math", recipe=recipe)
+    assert registry.directory.has("math") and dispatcher.storage.read_settings("math").recipe is None
+    dispatcher.lifecycle.delete_scenario("math")
+
+    dispatcher.storage.write_settings("code", ScenarioSettings(recipe=recipe))
+    assert dispatcher.lifecycle.create_scenario("code")[0].recipe_setting is None
+    dispatcher.lifecycle.delete_scenario("code")
+
+    # JSON's true and 1 are equal in Python, and still two recipes.
+    left, given = ({"implementation": POLICY, "config": {"job_parameters": {"x": value}}} for value in (True, 1))
+    dispatcher.storage.write_settings("art", ScenarioSettings(recipe=left))
+    with monkeypatch.context() as patch:
+        # A creation that fails before the registration leaves the settings that it found.
+        patch.setattr(registry.factory, "load_or_create", fail)
+        with pytest.raises(ValueError, match="does not open"):
+            dispatcher.lifecycle.create_scenario("art", recipe=given)
+    found = dispatcher.storage.read_settings("art").recipe
+    assert found is not None and found["config"]["job_parameters"]["x"] is True
+    dispatcher.lifecycle.create_scenario("art", recipe=given)
+    kept = dispatcher.storage.read_settings("art").recipe
+    assert kept is not None and kept["config"]["job_parameters"]["x"] is not True
 
 
 def test_set_recipe_unloads_published_instance_when_scenario_reloaded_fails(held, monkeypatch) -> None:

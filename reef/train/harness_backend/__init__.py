@@ -23,9 +23,9 @@ the ``Services``); ``workspace`` is the job's directory (``Workspace``,
 ``Trace``), where the method also writes what it says about its job
 (``write_output``). ``agent`` runs the deployment's coding agent for a method
 (``harness.agent``) and holds ``AgentMethod``, a method that is a folder of
-prompts. ``methods`` holds the built-in methods, which a recipe names by
-their names (``BUILTIN_METHODS``): ``ace``, ``gepa``, ``reasoning_bank`` and
-``reefine``.
+prompts. ``multimodal`` reads the deployment's gateway for images, embeddings,
+speech and decisions (``harness.multimodal``). ``methods`` holds the built-in methods, which a recipe names by
+their names (``BUILTIN_METHODS``): ``reefine``.
 
 The rest supports a job: ``services`` implements the services of a job, ``calls``
 its model budget, ``state`` the committed algorithm state, and ``records`` the

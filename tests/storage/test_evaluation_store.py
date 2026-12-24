@@ -197,16 +197,14 @@ def test_an_evaluation_keeps_the_recipe_call_that_started_it_through_each_read_a
         validate_component_name(made.trainer)
 
 
-def test_a_request_and_settings_stored_before_the_sandbox_rename_still_read():
-    """Reef wrote ``environment`` before it named the field ``sandbox``; a stored value keeps reading."""
+def test_a_request_and_settings_read_the_sandbox_under_its_current_name_only():
+    """A scenario database step renamed the old key ``environment``; a value that still holds it is refused."""
     request = replace(REQUEST, sandbox="e2b")
     stored = {("environment" if key == "sandbox" else key): value for key, value in request.to_json().items()}
-    assert "sandbox" in request.to_json() and ArtifactEvaluationRequest.from_json(stored) == request
     with pytest.raises(ValueError, match="an artifact evaluation request is an object of"):
-        ArtifactEvaluationRequest.from_json({**request.to_json(), "environment": "e2b"})
-    settings = ArtifactEvaluationSettings.from_json({"harness": {"name": "terminus-2"}, "environment": "modal"})
-    assert settings.sandbox == "modal" and settings.to_json()["sandbox"] == "modal"
-    assert "environment" not in settings.to_json()
+        ArtifactEvaluationRequest.from_json(stored)
+    with pytest.raises(ValueError, match="take no \\['environment'\\]"):
+        ArtifactEvaluationSettings.from_json({"harness": {"name": "terminus-2"}, "environment": "modal"})
 
 
 def test_an_evaluation_start_fingerprint_must_be_a_string():
@@ -368,19 +366,12 @@ def test_a_stop_reason_survives_a_restart_and_an_older_database_gets_its_table(o
         assert evaluations.read("new").stop_reason == "rollouts_lost"
 
 
-def test_evaluations_survive_a_restart(open_durable_storage):
-    with closing(open_durable_storage()) as storage, closing(storage.open("math")) as session:
-        session.evaluations.create(evaluation_id="e1", owner="service-a", request=REQUEST, created_at=10.0)
-        session.evaluations.finish("e1", result=RESULT, finished_at=12.0)
-    with closing(open_durable_storage()) as storage, closing(storage.open("math")) as session:
-        assert session.evaluations.read("e1").result == RESULT
-
-
 def test_upgrade_adds_digest_storage_and_archive_keeps_it_scoped(open_durable_storage):
     pinned = replace(REQUEST, task_names=("add",), task_digests=("1" * 64,))
     with closing(open_durable_storage()) as storage, closing(storage.open("math")) as session:
         evaluations = session.evaluations
-        old = evaluations.create(evaluation_id="old", owner="service-a", request=REQUEST, created_at=10.0)
+        evaluations.create(evaluation_id="old", owner="service-a", request=REQUEST, created_at=10.0)
+        old = evaluations.finish("old", result=RESULT, finished_at=12.0)
         with evaluations.database._transaction(write=True) as connection:
             connection.execute(DropTable(evaluations.digests))
     with closing(open_durable_storage()) as storage:

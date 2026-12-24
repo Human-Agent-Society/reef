@@ -17,10 +17,14 @@ Routes:
   what it delivered (``POST /reef/records``), such as a gateway that ends a stream with its own text.
 - ``/reef/scenarios/{s}/evaluation/v1/...`` and ``/reef/scenarios/{s}/components/{c}/evaluation/v1/...``: an
   evaluation rollout's call to the active model; no record. The first also answers the ``src`` script of a recipe's
-  round while the round runs it (``reef.control.recipe.round_access``).
+  round while the round runs it (``reef.control.recipe.rounds.access``).
 - ``/reef/scenarios/{s}/artifacts/{a}/v1/...``: a recorded call to the row named ``a``;
   ``/reef/scenarios/{s}/artifacts/{a}/evaluation/v1/...``: the same call, unrecorded.
-- ``GET /reef/scenarios/{s}/inference/status?model=active``: the current artifact's startup state.
+- ``/reef/scenarios/{s}/models/{name}/v1/...``: a call to the model outside Reef that ``inference.models`` names
+  ``name`` (``reef.inference.named_models``); no record, no artifact and no engine. The ``src`` script of a recipe's
+  round calls it while the round runs it.
+- ``GET /reef/scenarios/{s}/inference/status?model=active``: the current artifact's startup state, or
+  ``not_serving`` for a scenario that serves nothing; 404 ``scenario_not_found`` for an unknown scenario.
 - ``GET /reef/scenarios/{s}/inference/target?model=active``: an exact binding for one non-streaming artifact chat call.
   Both binding headers opt in to strict validation and disable replica retries; other calls keep the existing rules.
 
@@ -52,6 +56,9 @@ Rules:
 - A non-streaming call whose client disconnects before the engine answers: the replica cancels its call to the
   engine, appends no record and ends the call with status 499, which no client reads. It looks at the connection
   every ``CLIENT_CHECK_SECONDS``.
+- A call to a named model goes to the provider with the provider's model ID and key, within the time limit of
+  the model. The answer is the provider's. The errors have the statuses of an engine's errors. Of the provider's
+  headers, only the content type of a stream reaches the client.
 """
 
 from __future__ import annotations
@@ -61,16 +68,27 @@ import hashlib
 import json
 import logging
 import re
-from collections.abc import Mapping
+from abc import ABC, abstractmethod
+from collections.abc import Coroutine, Mapping
 from dataclasses import dataclass, field
+from http import HTTPStatus
 from typing import Any
 
 import aiohttp
 from aiohttp import web
-from reef_client.provider_protocol import MODEL_CALL_ROUTES
 from sqlalchemy.exc import SQLAlchemyError
 
-from reef.core.errors import INFERENCE_ABORT_ERROR, UpstreamStatusError, inference_aborted
+from reef.artifact.backend import ArtifactBackend
+from reef.core.errors import (
+    CLIENT_DISCONNECT_ERROR,
+    INFERENCE_ABORT_ERROR,
+    STREAM_CANCELLED_ERROR,
+    ScenarioNotFoundError,
+    UpstreamStatusError,
+    inference_aborted,
+)
+from reef.core.http.errors import raised_answer, translate_model_error
+from reef.core.http.public import ROUTES
 from reef.core.http.wire import (
     ARTIFACT_HEADER,
     ATTEMPT_HEADER,
@@ -95,18 +113,21 @@ from reef.inference.api.served_models import (
     read_object,
     row_for_model,
 )
-from reef.inference.api.streaming import SSERelay, receipt_sse_events, stream_record
+from reef.inference.api.streaming import UNSET_AGGREGATED_TEXT, SSERelay, receipt_sse_events, stream_record
 from reef.inference.connections import ProviderConnections
-from reef.inference.contracts import (
-    EngineClients,
-    EngineState,
-    InferenceArtifact,
-    InferenceHandler,
-    RuntimeLoadMismatchError,
-)
+from reef.inference.contracts import InferenceHandler
 from reef.inference.dialects import ModelCall, model_call
+from reef.inference.engine_contracts import EngineClients
+from reef.inference.named_models import NamedModel, NamedModels
 from reef.inference.replicas import EngineReplicas, StartupSteps
 from reef.inference.startup import reported_steps, startup_error
+from reef.inference.types import (
+    REQUEST_SESSION_KEY,
+    EngineState,
+    InferenceArtifact,
+    InferenceStream,
+    RuntimeLoadMismatchError,
+)
 from reef.protocol.base import JsonValue, MessageError, ReefError
 from reef.protocol.records import AgentRecord, RequestType
 from reef.storage.coordination.served_models import ServingStatus
@@ -117,8 +138,63 @@ logger = logging.getLogger(__name__)
 CLIENT_CHECK_SECONDS = 1.0
 #: The status of a call whose client disconnected before the engine answered. No client reads it; the access log does.
 CLIENT_CLOSED_REQUEST_STATUS = 499
-#: The model routes that an inference replica answers: the model calls, and Anthropic's token count.
-INFERENCE_PATHS = (*MODEL_CALL_ROUTES, "/v1/messages/count_tokens")
+#: The operations of the model routes that an inference replica answers: the model calls, and Anthropic's token count.
+INFERENCE_OPERATIONS = (
+    "inference.post_chat_completions",
+    "inference.post_responses",
+    "inference.post_messages",
+    "inference.post_count_tokens",
+)
+#: The paths of ``INFERENCE_OPERATIONS``: the model call routes of a client (``MODEL_CALL_ROUTES`` of
+#: ``reef_client.provider_protocol``), and the token count.
+INFERENCE_PATHS = tuple(ROUTES[operation].path for operation in INFERENCE_OPERATIONS)
+
+
+async def answer_while_connected(
+    request: web.Request, call: Coroutine[Any, Any, dict[str, Any]]
+) -> dict[str, Any] | None:
+    """The result of ``call``, or None when the client of ``request`` disconnects before it ends.
+
+    ``call`` is cancelled when the client disconnects and when this wait is cancelled, which closes its connection to
+    the backend. What ``call`` raises, this raises.
+    """
+    running = asyncio.ensure_future(call)
+    try:
+        # A handler is not cancelled when its client disconnects, so the wait looks at the connection.
+        while not (await asyncio.wait({running}, timeout=CLIENT_CHECK_SECONDS))[0]:
+            if request.transport is None:
+                return None
+        return running.result()
+    finally:
+        running.cancel()
+
+
+class KnownScenarios(ABC):
+    """Which scenarios exist, for the inference status read.
+
+    Values: ``has(scenario)`` is True when the deployment holds the scenario ``scenario``, and False otherwise. It
+    reads without loading the scenario and changes nothing.
+
+    Purpose: ``InferenceReplica.startup_status`` asks it for a scenario without a serving request, to answer
+    ``scenario_not_found`` (404) for an unknown scenario and the state ``not_serving`` for a known one.
+    ``RegisteredScenarios`` reads the artifact store; control's app reads its scenario registry.
+    """
+
+    @abstractmethod
+    def has(self, scenario: str) -> bool: ...
+
+
+@dataclass(frozen=True)
+class RegisteredScenarios(KnownScenarios):
+    """The scenarios whose registration the deployment's artifact store holds (``ArtifactBackend.has_registration``).
+
+    Values: ``artifacts`` is the deployment's artifact store. Purpose: the inference service's ``KnownScenarios``.
+    """
+
+    artifacts: ArtifactBackend
+
+    def has(self, scenario: str) -> bool:
+        return self.artifacts.has_registration(scenario, fresh=True)
 
 
 @dataclass
@@ -126,10 +202,12 @@ class InferenceReplica:
     """One inference replica.
 
     Values: ``cache`` reads local routes. ``serving_status`` reads startup work through the deployment's queue
-    transport. ``storage`` holds each scenario's records and commit history.
+    transport. ``storage`` holds each scenario's records and commit history. ``scenarios`` tells which scenarios
+    exist (``KnownScenarios``); None means that the replica cannot tell, and then it reads every scenario as known.
     ``engines`` gives the handler of each row's engine; ``timeout_seconds`` is the positive time that the replica
     waits for an engine; ``for_codex`` is whether streams are rewritten for a Codex client. ``connections`` is the
     replica's own outbound session (``ProviderConnections``), which it gives to each handler that answers a request.
+    ``named_models`` are the models outside Reef that scripts call by name (``answer_named``).
 
     Purpose: ``add_inference_routes`` routes model requests to ``answer`` and status reads to ``startup_status``, and
     opens ``connections`` when the app starts and closes them when it stops.
@@ -142,6 +220,8 @@ class InferenceReplica:
     timeout_seconds: float = 300.0
     for_codex: bool = False
     connections: ProviderConnections = field(default_factory=ProviderConnections)
+    scenarios: KnownScenarios | None = None
+    named_models: NamedModels = field(default_factory=lambda: NamedModels({}))
 
     def __post_init__(self) -> None:
         if not self.timeout_seconds > 0:
@@ -149,8 +229,9 @@ class InferenceReplica:
 
     def route(
         self, scenario: str, payload: Mapping[str, Any], session_key: str | None, *, refresh: bool
-    ) -> tuple[ServedArtifact, TrafficChoice | None]:
-        """The row that answers ``payload``, with the choice of the scenario's traffic split.
+    ) -> tuple[ServedArtifact, TrafficChoice | None, Mapping[str, JsonValue]]:
+        """The row that answers ``payload``, with the choice of the scenario's traffic split and the scenario's
+        serving config from the same cached read.
 
         The choice is None when the scenario has no split, the request names another row, Reef cannot identify the
         conversation, or the selected artifact has no route, as while it starts. Then ``row_for_model`` gives the row. Only a split computes
@@ -165,9 +246,9 @@ class InferenceReplica:
             artifact_id = weights.artifact_for(bucket)
             selected = serving.rows.get(artifact_id)
             if selected is not None:
-                return selected, TrafficChoice(artifact_id, bucket, weights)
+                return selected, TrafficChoice(artifact_id, bucket, weights), serving.serving_config
             # The artifact has no route yet, or the scenario stopped serving it: the active artifact answers.
-        return row_for_model(scenario, serving.rows, model), None
+        return row_for_model(scenario, serving.rows, model), None, serving.serving_config
 
     def record(
         self,
@@ -206,39 +287,92 @@ class InferenceReplica:
             store.close()
         return item.agent_record_id
 
-    def startup_status(self, scenario: str, model: str = ACTIVE) -> dict[str, JsonValue]:
+    def record_stream(
+        self,
+        parsed: RequestHeaders,
+        payload: Mapping[str, Any],
+        upstream: InferenceStream,
+        raw_body: bytes,
+        artifact_id: str,
+        traffic: TrafficChoice | None,
+        *,
+        complete: bool,
+        error: str | None,
+        aggregated_text: str | object | None,
+    ) -> str:
+        """Build the stream record off the event loop and append it via ``record``."""
+        captured = stream_record(upstream, raw_body, complete=complete, error=error, aggregated_text=aggregated_text)
+        return self.record(parsed, payload, captured, artifact_id, traffic)
+
+    def startup_status(
+        self, scenario: str, model: str = ACTIVE, *, check_scenario: bool = True
+    ) -> dict[str, JsonValue]:
         """Read the current serving work's artifact, state, and safe error without changing it, and for a ready
         artifact its engine's state (``engine_state``, RFC #1269).
 
         The model is ``active``, an active artifact alias, or an artifact served beside it. An artifact that a
         published route of the model serves already is ``ready``, whatever the state of the work: one request serves
         the active artifact and each beside one, and the start of one does not change the others.
-        Unknown models answer 404; an unreadable or invalid work item answers 503.
+
+        A scenario without a serving request, or whose current request withdraws its routes, has the state
+        ``not_serving`` when ``scenarios`` knows it, and raises ``ScenarioNotFoundError`` (404) otherwise.
+        ``requested_artifact_id`` is the artifact that the request asks for (also ``artifact_id``),
+        ``served_artifact_id`` the artifact of the model's published route, and ``generation`` the
+        ``created_sequence`` of the current request: it increases each time control asks for another serving.
+        Each is None when there is none. Unknown models answer 404; an unreadable or invalid work item answers 503.
         """
         try:
             item = self.serving_status.current_request(scenario)
         except (SQLAlchemyError, ReefError, OSError, ValueError) as exc:
             logger.warning("Could not read inference startup status for %s: %s", scenario, type(exc).__name__)
             raise web.HTTPServiceUnavailable(text="Inference startup status is unavailable.") from exc
-        if item is None:
-            raise web.HTTPNotFound(text=f"scenario {scenario!r} has no inference startup request")
         try:
-            request = SERVE_KIND_CONTRACT.payload_of(item).request
-            reports = SERVE_KIND_CONTRACT.progress_of(item)
+            request = None if item is None else SERVE_KIND_CONTRACT.payload_of(item).request
+            reports = () if item is None else SERVE_KIND_CONTRACT.progress_of(item)
         except MessageError as exc:
-            logger.warning("The serving request %s of %s is not valid: %s", item.id, scenario, exc)
+            logger.warning("The serving request of %s is not valid: %s", scenario, exc)
             raise web.HTTPServiceUnavailable(text="Inference startup status is unavailable.") from exc
-        if request is None:
-            raise web.HTTPNotFound(text=f"scenario {scenario!r} has no inference startup request")
+        if item is None or request is None:
+            if check_scenario and self.scenarios is not None:
+                try:
+                    known = self.scenarios.has(scenario)
+                except (ReefError, OSError) as exc:
+                    logger.warning("Could not check scenario registration for %s: %s", scenario, type(exc).__name__)
+                    raise web.HTTPServiceUnavailable(text="Inference startup status is unavailable.") from exc
+                if not known:
+                    raise ScenarioNotFoundError(f"unknown scenario {scenario!r}")
+            try:
+                route = self.cache.read_named(scenario, model)
+            except (NotServedError, StaleServedModelsError, LookupError):
+                route = None
+            return {
+                "artifact_id": None,
+                "requested_artifact_id": None,
+                "served_artifact_id": None if route is None else route.artifact_id,
+                "generation": None if item is None else item.created_sequence,
+                "state": "not_serving",
+                "error": None,
+                "engine": None,
+                "engine_detail": None,
+                "engine_replicas": None,
+                "startup": None,
+            }
         artifact_id = request.artifact_id
         if model not in (ACTIVE, artifact_id) and model not in request.aliases:
             if model not in request.beside:
                 raise web.HTTPNotFound(text=f"scenario {scenario!r} serves no model {model!r}")
             artifact_id = model
         try:
-            route = self.cache.read(scenario, model)
+            route = self.cache.read_named(scenario, model)
         except (NotServedError, StaleServedModelsError, LookupError):
-            route = None
+            if model == request.artifact_id:
+                try:
+                    route = self.cache.read_named(scenario, ACTIVE)
+                except (NotServedError, StaleServedModelsError, LookupError):
+                    route = None
+            else:
+                route = None
+        served_artifact_id = None if route is None else route.artifact_id
         if item.state == "finished" or (route is not None and route.artifact_id == artifact_id):
             # A published route serves the artifact already: the request that starts another artifact beside it, or
             # its failure, does not change this artifact's state.
@@ -256,6 +390,9 @@ class InferenceReplica:
             steps = reported_steps(reports, artifact_id, item.created_at, None)
         return {
             "artifact_id": artifact_id,
+            "requested_artifact_id": artifact_id,
+            "served_artifact_id": served_artifact_id,
+            "generation": item.created_sequence,
             "state": state,
             "error": startup_error(item.error) if state == "failed" else None,
             "engine": engine,
@@ -290,18 +427,29 @@ class InferenceReplica:
         refresh: bool,
         use_split: bool = False,
         session_key: str | None = None,
-    ) -> tuple[ServedArtifact, TrafficChoice | None]:
-        """The serving row for ``name``, else for ``payload``, read off the event loop, with the choice of the traffic
-        split when ``use_split`` is true. A missing route answers 503 during startup or after failure, and 404 for an
-        unknown model."""
+    ) -> tuple[ServedArtifact, TrafficChoice | None, Mapping[str, JsonValue]]:
+        """The serving row for ``name``, else for ``payload``, with the traffic-split choice (when ``use_split``)
+        and the scenario's serving config, read once off the event loop. A missing route answers 503 during startup
+        or after failure, and 404 for an unknown model."""
         try:
             if name is not None:
-                return await asyncio.to_thread(self.cache.read_named, scenario, name, refresh=refresh), None
+                serving = await asyncio.to_thread(self.cache.serving, scenario, refresh=refresh)
+                row = serving.rows.get(name)
+                if row is None:
+                    raise NotServedError(f"scenario {scenario!r} serves no artifact {name!r}")
+                return row, None, serving.serving_config
             if use_split:
                 return await asyncio.to_thread(self.route, scenario, payload, session_key, refresh=refresh)
-            return await asyncio.to_thread(self.cache.read, scenario, payload.get("model"), refresh=refresh), None
+            serving = await asyncio.to_thread(self.cache.serving, scenario, refresh=refresh)
+            return row_for_model(scenario, serving.rows, payload.get("model")), None, serving.serving_config
         except NotServedError as exc:
-            status = await asyncio.to_thread(self.startup_status, scenario, ACTIVE if name is None else name)
+            # A model call to a scenario that serves nothing, or to no scenario, answers 404 as it always has.
+            unserved = f"scenario {scenario!r} has no inference startup request"
+            status = await asyncio.to_thread(
+                self.startup_status, scenario, ACTIVE if name is None else name, check_scenario=False
+            )
+            if status["state"] == "not_serving":
+                raise web.HTTPNotFound(text=unserved) from exc
             if status["state"] in ("pending", "starting"):
                 raise web.HTTPServiceUnavailable(
                     text=json.dumps(
@@ -321,8 +469,9 @@ class InferenceReplica:
 
     async def row_for_retry(
         self, scenario: str, payload: Mapping[str, Any], *, kept_row: str | None, kept_artifact: str | None
-    ) -> ServedArtifact:
-        """The row for the retry of a request to ``scenario``, read again without running the split.
+    ) -> tuple[ServedArtifact, Mapping[str, JsonValue]]:
+        """The row and serving config for the retry of a request to ``scenario``, read again without running the
+        split.
 
         At most one of ``kept_row`` and ``kept_artifact`` is set. ``kept_row`` is the row that the request selected:
         the artifact of a split's choice, or a named route's row. ``kept_artifact`` is the artifact that the
@@ -333,13 +482,18 @@ class InferenceReplica:
         ``resolve`` reads it without a split, so its retry can reach a new active artifact.
         """
         if kept_row is None and kept_artifact is None:
-            return (await self.resolve(scenario, payload, name=None, refresh=True))[0]
+            served, _, config = await self.resolve(scenario, payload, name=None, refresh=True)
+            return served, config
         gone = f"artifact {kept_row or kept_artifact!r} of scenario {scenario!r} has no route any more"
         try:
+            serving = await asyncio.to_thread(self.cache.serving, scenario, refresh=True)
             if kept_row is not None:
-                return await asyncio.to_thread(self.cache.read_named, scenario, kept_row, refresh=True)
+                found = serving.rows.get(kept_row)
+                if found is None:
+                    raise NotServedError(f"scenario {scenario!r} serves no artifact {kept_row!r}")
+                return found, serving.serving_config
             # The row of the model's name, else the active row, as at the first read.
-            served = await asyncio.to_thread(self.cache.read, scenario, kept_artifact, refresh=True)
+            served = row_for_model(scenario, serving.rows, kept_artifact)
         except NotServedError as exc:
             raise web.HTTPServiceUnavailable(text=gone, headers={"Retry-After": "1"}) from exc
         except StaleServedModelsError as exc:
@@ -347,7 +501,7 @@ class InferenceReplica:
         if served.artifact_id != kept_artifact:
             # The artifact lost its row: the model now reaches the active artifact, which is another one.
             raise web.HTTPServiceUnavailable(text=gone, headers={"Retry-After": "1"})
-        return served
+        return served, serving.serving_config
 
     def handler(self, served: ServedArtifact) -> InferenceHandler:
         """The handler of ``served``'s engine, which sends its calls through ``connections``; 503 without one."""
@@ -357,13 +511,6 @@ class InferenceReplica:
             raise web.HTTPServiceUnavailable(text=str(exc)) from exc
         handler.use_connections(self.connections)
         return handler
-
-    def scenario_serving_config(self, scenario: str) -> Mapping[str, JsonValue]:
-        """The override that ``scenario``'s routes serve with; 503 when the cache cannot read it."""
-        try:
-            return self.cache.serving_config(scenario)
-        except StaleServedModelsError as exc:
-            raise web.HTTPServiceUnavailable(text=str(exc)) from exc
 
     def model_call(
         self, served: ServedArtifact, path: str, payload: Mapping[str, Any], serving_config: Mapping[str, JsonValue]
@@ -444,12 +591,18 @@ class InferenceReplica:
         """Answer one model request; see the module rules. ``scenario`` overrides the scenario header (a route
         names it), ``name`` the row; ``record`` keeps a record; ``rollout`` marks a call of Reef's own rollouts, which
         does not stream."""
-        headers = dict(request.headers) if scenario is None else {**dict(request.headers), "x-reef-scenario": scenario}
+        headers = {name.lower(): value for name, value in request.headers.items()}
+        if scenario is not None:
+            if scenario != scenario.strip():
+                raise web.HTTPBadRequest(text="scenario path parameter must not have leading or trailing whitespace")
+            headers["x-reef-scenario"] = scenario
         try:
             parsed = parse_request_headers(headers, RequestType.INFERENCE)
         except HeaderError as exc:
             raise web.HTTPBadRequest(text=str(exc)) from exc
         payload = await read_object(request)
+        # A request without the header, or with an empty one, has no session key.
+        session_key = request.headers.get(SESSION_KEY_HEADER) or None
         binding_id = request.headers.get(BINDING_HEADER)
         attempt_id = request.headers.get(ATTEMPT_HEADER)
         strict = single_attempt
@@ -471,14 +624,15 @@ class InferenceReplica:
             if binding_id != current_binding:
                 raise web.HTTPConflict(text="The serving binding changed. Resolve the target again.")
             traffic = None
+            serving_config = strict_config
         else:
-            served, traffic = await self.resolve(
+            served, traffic, serving_config = await self.resolve(
                 parsed.scenario,
                 payload,
                 name=name,
                 refresh=False,
                 use_split=not rollout,
-                session_key=request.headers.get(SESSION_KEY_HEADER),
+                session_key=session_key,
             )
         streaming = payload.get("stream") is True
         if streaming and rollout:
@@ -491,50 +645,48 @@ class InferenceReplica:
         kept_artifact = served.artifact_id if body_names_artifact else None
         # Each attempt builds its body and handler from its row: a row read again can name another engine.
         attempts = 1 if strict else 2
-        for attempt in range(attempts):
-            serving_config = (
-                strict_config
-                if strict
-                # The read can query the served_models table, so it runs off the event loop, as the row reads do.
-                else await asyncio.to_thread(self.scenario_serving_config, parsed.scenario)
-            )
-            call = self.model_call(served, path, payload, serving_config)
-            try:
-                if streaming:
-                    return await self.relay_stream(
-                        request,
-                        path,
-                        parsed,
-                        call,
-                        served,
-                        record=record,
-                        traffic=traffic,
-                        serving_config=serving_config,
-                        client_records_cut=request.headers.get(CLIENT_RECORDS_CUT_HEADER, "").strip().lower()
-                        in ("1", "true"),
-                    )
-                engine_call = asyncio.ensure_future(self.forward(served, call, serving_config=serving_config))
+        # The handler reads the key in this task, or in a copy of its context: the engine call and a thread copy it
+        # when they start, so the key is set before them.
+        session = REQUEST_SESSION_KEY.set(session_key)
+        try:
+            for attempt in range(attempts):
+                call = self.model_call(served, path, payload, serving_config)
                 try:
-                    # A handler is not cancelled when its client disconnects, so the wait looks at the connection.
-                    while not (await asyncio.wait({engine_call}, timeout=CLIENT_CHECK_SECONDS))[0]:
-                        if request.transport is None:
-                            return web.Response(status=CLIENT_CLOSED_REQUEST_STATUS, reason="Client Closed Request")
-                    response = engine_call.result()
-                finally:
-                    # Cancelling the call closes its connection to the engine: the engine sees a disconnect.
-                    engine_call.cancel()
-            except RuntimeLoadMismatchError as exc:
+                    if streaming:
+                        return await self.relay_stream(
+                            request,
+                            path,
+                            parsed,
+                            call,
+                            served,
+                            record=record,
+                            traffic=traffic,
+                            serving_config=serving_config,
+                            client_records_cut=request.headers.get(CLIENT_RECORDS_CUT_HEADER, "").strip().lower()
+                            in ("1", "true"),
+                        )
+                    answered = await answer_while_connected(
+                        request, self.forward(served, call, serving_config=serving_config)
+                    )
+                    if answered is None:
+                        return web.Response(status=CLIENT_CLOSED_REQUEST_STATUS, reason="Client Closed Request")
+                    response = answered
+                except RuntimeLoadMismatchError as exc:
+                    if attempt == attempts - 1:
+                        raise web.HTTPServiceUnavailable(text=str(exc), headers={"Retry-After": "1"}) from exc
+                    served, serving_config = await self.row_for_retry(
+                        parsed.scenario, payload, kept_row=kept_row, kept_artifact=kept_artifact
+                    )
+                    continue
+                if not inference_aborted(response):
+                    break
                 if attempt == attempts - 1:
-                    raise web.HTTPServiceUnavailable(text=str(exc), headers={"Retry-After": "1"}) from exc
-                served = await self.row_for_retry(
+                    raise web.HTTPConflict(text=INFERENCE_ABORT_ERROR)
+                served, serving_config = await self.row_for_retry(
                     parsed.scenario, payload, kept_row=kept_row, kept_artifact=kept_artifact
                 )
-                continue
-            if not inference_aborted(response):
-                break
-            if attempt == attempts - 1:
-                raise web.HTTPConflict(text=INFERENCE_ABORT_ERROR)
-            served = await self.row_for_retry(parsed.scenario, payload, kept_row=kept_row, kept_artifact=kept_artifact)
+        finally:
+            REQUEST_SESSION_KEY.reset(session)
         reply_headers = {ARTIFACT_HEADER: served.artifact_id}
         if binding_id is not None and attempt_id is not None:
             reply_headers.update({BINDING_HEADER: binding_id, ATTEMPT_HEADER: attempt_id})
@@ -622,7 +774,8 @@ class InferenceReplica:
             )
             async with asyncio.timeout_at(deadline):
                 async for chunk in upstream.chunks:
-                    body.extend(chunk)
+                    if record:
+                        body.extend(chunk)
                     if relay is None:
                         await response.write(chunk)
                     else:
@@ -649,14 +802,18 @@ class InferenceReplica:
                     frames: tuple[bytes, ...] = (relay.terminal,)
                     if record:
                         recorded = True
-                        captured = stream_record(upstream, bytes(body), complete=True)
+                        raw_body = b"" if upstream.record_response is not None else bytes(body)
                         record_id = await asyncio.to_thread(
-                            self.record,
+                            self.record_stream,
                             parsed,
                             call.recorded,
-                            captured,
+                            upstream,
+                            raw_body,
                             served.artifact_id,
                             traffic,
+                            complete=True,
+                            error=None,
+                            aggregated_text=relay.aggregated_text,
                         )
                         frames = receipt_sse_events(path, relay.chat_identity, relay.terminal, record_id)
                     for frame in frames:
@@ -669,7 +826,7 @@ class InferenceReplica:
             if response is None:
                 raise
             complete = False
-            error = "the client disconnected"
+            error = CLIENT_DISCONNECT_ERROR
         except (aiohttp.ClientError, ValueError, RuntimeLoadMismatchError, TimeoutError) as exc:
             if response is None or not response.prepared:
                 # Setup failed before the client response started: the error is the answer.
@@ -679,7 +836,7 @@ class InferenceReplica:
         except asyncio.CancelledError:
             client_cut = True
             complete = False
-            error = "the stream was cancelled"
+            error = STREAM_CANCELLED_ERROR
             raise
         finally:
             await upstream.close()
@@ -690,15 +847,21 @@ class InferenceReplica:
                 upstream.record_response is not None and inference_aborted(upstream.record_response)
             )
             if record and not recorded and not (client_cut and client_records_cut and not engine_failed):
-                captured = stream_record(upstream, bytes(body), complete=complete, error=error)
+                raw_body = b"" if upstream.record_response is not None else bytes(body)
                 try:
                     await asyncio.to_thread(
-                        self.record,
+                        self.record_stream,
                         parsed,
                         call.recorded,
-                        captured,
+                        upstream,
+                        raw_body,
                         served.artifact_id,
                         traffic,
+                        complete=complete,
+                        error=error,
+                        # A complete stream that no relay read, such as SSE sent as text/plain, keeps the text
+                        # that ``stream_record`` reads from its body.
+                        aggregated_text=UNSET_AGGREGATED_TEXT if complete and relay is None else None,
                     )
                 except Exception:
                     logger.exception("could not append the record of a stream of %s", parsed.scenario)
@@ -709,5 +872,86 @@ class InferenceReplica:
                 transport.abort()
         return response
 
+    async def answer_named(self, request: web.Request, name: str, path: str) -> web.StreamResponse:
+        """Answer one call to the model ``name`` of ``named_models``; see the module rules.
 
-__all__ = ["INFERENCE_PATHS", "InferenceReplica"]
+        ``UnknownNamedModelError`` (404) for another name, and 400 for a body or an API that the model cannot take. A
+        provider's 4xx keeps its status and message. A 5xx, a redirect, an answer that is no JSON object and a failed
+        connection are 502, and a call beyond the model's time limit is 504. The limit covers the whole stream.
+        The log gets the name and the status of a failed call, never the text of the provider or of the request.
+        """
+        named = self.named_models.get(name)
+        payload = await read_object(request)
+        # The handler sends nothing about the artifact: this value only fills the argument of the call.
+        artifact = InferenceArtifact(name)
+        deadline = asyncio.get_running_loop().time() + named.timeout_seconds
+        try:
+            call = named.call(path, payload)
+            if payload.get("stream") is not True:
+                async with asyncio.timeout_at(deadline):
+                    response = await answer_while_connected(request, call.send(artifact))
+                if response is None:
+                    return web.Response(status=CLIENT_CLOSED_REQUEST_STATUS, reason="Client Closed Request")
+                return web.json_response(response)
+            async with asyncio.timeout_at(deadline):
+                upstream = await call.open_stream(artifact)
+        except UpstreamStatusError as exc:
+            # The middleware logs the text of an error that it translates, so the answer is made here.
+            answer = translate_model_error(named.handler.visible_error(exc))
+            if answer is None:
+                raise
+            if exc.status == HTTPStatus.TOO_EARLY:
+                # The script reads it as "try again"; the other model routes answer 400 for it.
+                answer.set_status(exc.status)
+            logger.warning("model %s failed (HTTP %d)", name, answer.status)
+            raise raised_answer(answer) from exc
+        # A timeout of the connection is both a TimeoutError and a ClientError.
+        except TimeoutError as exc:
+            raise web.HTTPGatewayTimeout(text=f"model {name!r} did not answer in time") from exc
+        except aiohttp.ClientError as exc:
+            raise web.HTTPBadGateway(text=f"model {name!r} cannot be reached: {type(exc).__name__}") from exc
+        return await self.relay_named_stream(request, path, named, upstream, deadline)
+
+    async def relay_named_stream(
+        self, request: web.Request, path: str, named: NamedModel, upstream: InferenceStream, deadline: float
+    ) -> web.StreamResponse:
+        """Send the open stream ``upstream`` of the model ``named`` to the client until its terminal event, at most
+        until ``deadline`` on the running loop's clock. Close ``upstream`` in any case.
+
+        A stream that fails, or ends without a terminal event, ends without one, and its connection closes: the
+        client reads a transport error. ``upstream`` is an event stream (``NamedModelHandler``, ``ConvertedCall``).
+        """
+        response = web.StreamResponse(status=upstream.status, headers={"Content-Type": "text/event-stream"})
+        error: str | None = None
+        try:
+            await response.prepare(request)
+            async with asyncio.timeout_at(deadline):
+                relay = SSERelay(path, response, for_codex=False, captured_stream=False)
+                async for chunk in named.handler.visible_events(upstream.chunks):
+                    if await relay.feed(chunk):
+                        break
+                if relay.terminal is None:
+                    await relay.finish()
+                if relay.error is not None:
+                    error = relay.error
+                elif relay.terminal is None:
+                    error = "the stream ended without a terminal event"
+                else:
+                    # A client that stops reading holds this write.
+                    await response.write(relay.terminal)
+        except ConnectionResetError:
+            error = CLIENT_DISCONNECT_ERROR
+        except TimeoutError:
+            error = "the stream timed out"
+        except (aiohttp.ClientError, ValueError) as exc:
+            error = type(exc).__name__
+        finally:
+            await upstream.close()
+        if error is not None:
+            logger.warning("stream of model %s ended early: %s", named.name, error)
+            if request.transport is not None:
+                request.transport.abort()
+        return response
+
+
+__all__ = ["INFERENCE_OPERATIONS", "INFERENCE_PATHS", "InferenceReplica", "KnownScenarios", "RegisteredScenarios"]

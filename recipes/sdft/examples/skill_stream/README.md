@@ -7,8 +7,9 @@ is forgetting.
 
 - **You will:** train Qwen2.5-7B-Instruct with the [`sdft` algorithm](../../README.md) on the two stages. The recorded
   run compares it with an SFT control on the same demonstrations.
-- **You need:** eight GPUs with the GPU environment of
-  [Evolve your model](../../../../docs/user-guide/evolve-your-model.rst) as the `reef` image, and `uv` on the host.
+- **You need:** eight GPUs, Docker, the
+  [Reef GPU image](../../../../docs/getting-started/installation.rst#build-the-gpu-image-for-weight-training)
+  with the tag `reef`, and `uv` on the host.
 
 ## Setup (once)
 
@@ -31,16 +32,19 @@ rewards of each stage when it ends, as `[<stream> <position>] <task>: {...}`.
 
 The run reads these environment variables:
 
-- `REEF_IMAGE`: the stack image (default `reef`).
-- `MODEL_DIR`: the directory of the model (default `~/models`).
-- `RUN_DIR`: the Lab store and the checkpoints of each stage (default `./work`).
-- `CUDA_VISIBLE_DEVICES`: the eight GPUs of the stack (default `0,1,2,3,4,5,6,7`).
-- `REEF_PORT`: the host port of the stack (default `28902`).
-- `SDFT_STEPS`: the most steps of each stage.
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `REEF_IMAGE` | `reef` | The stack image. |
+| `MODEL_DIR` | `~/models` | The directory of the model. |
+| `RUN_DIR` | `./work` | The Lab store and the checkpoints of each stage. |
+| `CUDA_VISIBLE_DEVICES` | `0,1,2,3,4,5,6,7` | The eight GPUs of the stack. |
+| `REEF_PORT` | `28902` | The host port of the stack. |
+| `SDFT_STEPS` | the whole stage | The most steps of each stage. |
 
 `run.py` takes `--stream` and `--seed`. The stream names the run in the Lab store:
 
 - A recorded stage is skipped, so a stream that crashed continues where it stopped. A new name starts over.
+- A stage that failed is recorded too. `run.py` then stops, and asks for a new `--stream` name.
 - The stream also names the stack, so two streams can run side by side on different GPUs and ports.
 
 ## The protocol

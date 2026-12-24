@@ -48,9 +48,11 @@ Manages the scenarios and runs their training in the background.
   - `trainers/`: the trainers of a scenario: they turn its records into samples and samples into the data of each
     job, and each job's progress into commits.
   - `workers/`: background workers for training, serving, sync and cleanup.
-  - `operations/`: client operations, evaluation settlement and retry planning. Control applies evaluation decisions under the scenario lock.
-  - `recipe/`: the recipe that control runs on a scenario: the recipe contract, its loading, and the decision
-    interface between control and a recipe.
+  - `evaluations/`: artifact evaluation admission, scheduling, retry planning, activation, settlement and automatic triggers.
+  - `operations/`: client data, task, harness and recipe operations.
+  - `recipe/`: the recipes that control runs on a scenario. For a recipe directory: its uploaded source, and in
+    `rounds/` its runs and the loop that opens and decides their rounds. For a recipe class: the contract, its
+    loading, and the decision interface between control and the recipe.
 
 ### Domain
 
@@ -65,10 +67,10 @@ The features: samples, training, evaluation, serving and agents.
 - **`train/`**: runs training. It sends the data of each job to a backend.
   - `service/`: runs training jobs and checks with the messages in `core/work/jobs.py`.
   - `jobs/`: puts samples together into the data of one training job: the jobs class that a recipe writes.
-  - `slime_backend/`: validates Slime jobs and runs each job in its own driver process.
+  - `slime_backend/`: validates Slime jobs and runs them in a driver process; a job that directly continues the last one trains in that job's driver, on the same workers.
   - `tinker_backend/`: trains LoRA weights on Tinker.
   - `spindle_backend/`: trains all the weights on Spindle, with Tinker's job loop.
-  - `harness_backend/`: evolves a harness, with the built-in methods that make each new tree (GEPA, ACE and others).
+  - `harness_backend/`: evolves a harness, with the built-in method that makes each new tree (Reefine).
   - `types/`: data types for the result and the commit of a job.
 - **`evaluation/`**: scores candidate versions and decides which version serves.
   - `service/`: runs rollouts, renders harness trees and builds sandbox templates.
@@ -102,8 +104,8 @@ Shared building blocks that the layers above use.
     kinds and contracts. Data and the service reference share the index in `catalog.py`.
   - `reports/`: shared report subclasses.
   - `tasks/`: data types of Harbor tasks.
-  - `recipe_rounds/`: a recipe directory in the format `reef.recipe/1`: its manifest, the Harbor task of one round,
-    and the result of the round's tests.
+  - `recipe_rounds/`: a recipe directory in the format `reef.recipe/1`: its manifest, the JSON Schema of the
+    reports that it takes, the Harbor task of one round, and the result of the round's tests.
   - `trajectory/`: agent trajectories in ATIF, and the rules that link and render them.
 - **`protocol/`**: learning contracts for recipes and algorithms. These modules import only each other
   and the standard library. `records.py` describes recorded requests. `reports.py` defines

@@ -3,7 +3,6 @@
 from pathlib import Path
 
 import pytest
-from tests.support.samples import data_storage
 from tests.support.threshold_pipeline import threshold_pipeline
 
 from reef.control.recipe.interface.decisions import PutState
@@ -11,6 +10,7 @@ from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.pipeline_job_data import PipelineStores
 from reef.samples.context import PipelineContext
 from reef.storage.data.tasks import ComponentTaskStorage, TaskStorage
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 
 def pipeline_on(task_storage: TaskStorage) -> TrainingPipeline:
@@ -30,7 +30,7 @@ def test_a_pipeline_without_a_scenario_session_keeps_the_recipes_state_in_memory
 
 @pytest.mark.integration
 def test_the_recipes_state_is_there_after_a_restart_and_each_component_has_its_own(tmp_path: Path) -> None:
-    storage = data_storage(tmp_path / "records")
+    storage = SQLiteScenarioStorage(tmp_path / "records")
     session = storage.open("s")
     weights = pipeline_on(ComponentTaskStorage(session.tasks, "weights"))
     weights.decisions.carry_out((PutState("rounds/1", {"step": "score"}), PutState("best", 0), PutState("gone", "x")))
@@ -40,7 +40,7 @@ def test_the_recipes_state_is_there_after_a_restart_and_each_component_has_its_o
     session.close()
     storage.close()
 
-    storage = data_storage(tmp_path / "records")
+    storage = SQLiteScenarioStorage(tmp_path / "records")
     session = storage.open("s")
     try:
         restarted = pipeline_on(ComponentTaskStorage(session.tasks, "weights"))

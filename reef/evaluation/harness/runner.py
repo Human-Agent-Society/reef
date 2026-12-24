@@ -20,7 +20,7 @@ from io import BytesIO
 from pathlib import Path
 from threading import Lock
 
-from reef.evaluation.harness.scoring import FailureObservation, ScoredRun, TaskScorer
+from reef.evaluation.harness.scoring import FailureObservation, ScoredRun, TaskScorer, VerifierFailedError
 from reef.execution.executor.base import Executor, ExecutorLaunch, WorkerSpec
 from reef.execution.executor.config import (
     ExecutorSelection,
@@ -80,7 +80,10 @@ class TaskEvaluationWorker:
     ``transfer_records`` returns the record as an archive, for a worker that
     does not share the driver's file system. ``task_containers`` runs each
     task, a Harbor task directory, in the task's own container
-    (``run_harbor_task``) instead of in ``executor``.
+    (``run_harbor_task``) instead of in ``executor``. ``work_directory`` is
+    the directory that holds those runs while they run (``run_harbor_task``),
+    or None for the system's temp directory. It is None for a worker that
+    does not share the driver's file system, and has no effect on macOS.
     Purpose: the worker pool builds one per worker; only run and scorer
     state crosses the process boundary, never the recipe.
     """
@@ -94,6 +97,7 @@ class TaskEvaluationWorker:
     owner_lease: bool = False
     transfer_records: bool = False
     task_containers: bool = False
+    work_directory: Path | None = None
 
     def __post_init__(self) -> None:
         self.executor.preflight()
@@ -127,7 +131,14 @@ class TaskEvaluationWorker:
         token = RUN_OWNER_LEASE.set(self.owner_lease)
         try:
             if self.task_containers:
-                result = run_harbor_task(self.descriptor, files, task, timeout=self.timeout, keep_dir=record_dir)
+                result = run_harbor_task(
+                    self.descriptor,
+                    files,
+                    task,
+                    timeout=self.timeout,
+                    keep_dir=record_dir,
+                    work_directory=self.work_directory,
+                )
             else:
                 result = run_task(
                     self.descriptor,
@@ -196,7 +207,17 @@ class TaskEvaluationWorker:
                 agents,
                 path,
             )
-        score = float(self.scorer.score_with_models(task, result, models))
+        try:
+            score = float(self.scorer.score_with_models(task, result, models))
+        except VerifierFailedError as error:
+            # The verifier ran and gave no reward: a score of 0 would judge the tree for the verifier's fault.
+            return ScoredRun(
+                RolloutScore.failed(),
+                FailureObservation(task=task, stage="verifier", cause=str(error)),
+                residue,
+                agents,
+                path,
+            )
         if not math.isfinite(score):
             raise ValueError(f"run scorer returned a non-finite score {score!r} for task {task!r}")
         reply = final_assistant_text(result.trajectory)

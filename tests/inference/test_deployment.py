@@ -1,5 +1,6 @@
-"""Inference service discovery stays independent of trainer construction."""
+"""The selection of an inference service stays independent of trainer construction."""
 
+import re
 from types import SimpleNamespace
 
 import pytest
@@ -37,14 +38,6 @@ class Receiver(InferenceService):
         pass
 
 
-class UnregisteredReceiver:
-    def __init__(self, config):
-        self.receiver = Receiver(config)
-
-    def __getattr__(self, name):
-        return getattr(self.receiver, name)
-
-
 def create_receiver(config):
     return Receiver(config)
 
@@ -56,32 +49,21 @@ def test_a_referenced_receiver_class_receives_native_options_without_allocating(
     assert receiver.config is options
 
 
-@pytest.mark.parametrize("attribute", ["UnregisteredReceiver", "create_receiver"])
-def test_a_receiver_reference_names_a_class_that_inherits_the_service(attribute):
+@pytest.mark.parametrize("reference", ["builtins:dict", f"{__name__}:create_receiver"])
+def test_a_receiver_reference_names_a_class_that_inherits_the_service(reference):
     with pytest.raises(DeployConfigError, match="must name a class that inherits InferenceService"):
-        deployment.inference_service_for(f"{__name__}:{attribute}", {})
-
-
-def test_installed_receiver_definition_is_selected_by_name(monkeypatch):
-    def installed(*, group, name):
-        assert group == "reef.inference_backends"
-        assert name == "custom"
-        return (SimpleNamespace(value=f"{__name__}:Receiver"),)
-
-    monkeypatch.setattr(plugins, "entry_points", installed)
-    assert isinstance(deployment.inference_service_for("custom", {}), Receiver)
-
-
-@pytest.mark.parametrize("reference", ["builtins:dict", "builtins:None", "missing_inference_backend:create"])
-def test_invalid_receiver_definition_fails_before_allocation(reference):
-    with pytest.raises(DeployConfigError):
         deployment.inference_service_for(reference, {})
 
 
-@pytest.mark.parametrize("count, reason", [(0, "unknown"), (2, "ambiguous")])
-def test_receiver_name_must_resolve_exactly_once(monkeypatch, count, reason):
-    monkeypatch.setattr(
-        plugins, "entry_points", lambda **kwargs: (SimpleNamespace(value=f"{__name__}:Receiver"),) * count
-    )
-    with pytest.raises(DeployConfigError, match=reason):
+def test_an_installed_entry_point_adds_no_engine_name(monkeypatch):
+    installed = (SimpleNamespace(value=f"{__name__}:Receiver"),)
+    monkeypatch.setattr(plugins, "entry_points", lambda **kwargs: installed)
+    message = "unknown inference backend 'custom'; use one of: sglang, vllm, 'package.module:ClassName'"
+    with pytest.raises(DeployConfigError, match=f"^{re.escape(message)}$"):
         deployment.inference_service_for("custom", {})
+
+
+@pytest.mark.parametrize("reference", ["builtins:None", "missing_inference_backend:create"])
+def test_invalid_receiver_definition_fails_before_allocation(reference):
+    with pytest.raises(DeployConfigError):
+        deployment.inference_service_for(reference, {})

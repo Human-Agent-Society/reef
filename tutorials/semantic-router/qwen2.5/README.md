@@ -22,19 +22,23 @@ bash tutorials/semantic-router/qwen2.5/run.sh
 
 The first run builds the pinned SR image, as described in the
 [routing tutorial](../README.md#1-the-semantic-router-image), and later runs
-reuse it. To use an image you already have instead, set `SR_IMAGE` to its
-repository digest (`repository@sha256:...`) or local image ID (`sha256:...`).
+reuse it. The script keeps the results and logs in a new directory for each
+run, and shuts down the example's services when it exits.
 
-The script uses GPU `0` by default. Set `GPU_DEVICE` to select a different
-GPU. On the first run it needs access to the pinned public Qwen weights,
-vLLM image and SR build sources. An offline run needs the vLLM image, the model
-weights and the SR image already on the host: the image an earlier run built,
-or a local image named by `SR_IMAGE`. Then set `HF_HUB_OFFLINE=1`; it stops
-model downloads, not Docker's network access for an SR image build. You can
-point `STUDENT_MODEL_DIR` and `TEACHER_MODEL_DIR`
-at the corresponding local model snapshots. Set `WORK_DIR` to choose where
-the script creates its per-run directory. It keeps the results and logs there
-and shuts down the example's services when it exits.
+The script reads these variables:
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `GPU_DEVICE` | `0` | The index or UUID of the GPU. |
+| `WORK_DIR` | `$TMPDIR`, else `/tmp` | Where the script creates its directory for each run. |
+| `STUDENT_MODEL_DIR`, `TEACHER_MODEL_DIR` | download | Local snapshots of the pinned model weights. |
+| `SR_IMAGE` | built or reused | An image that you already have: its repository digest (`repository@sha256:...`) or local image ID (`sha256:...`). |
+| `HF_HUB_OFFLINE` | unset | `1` stops model downloads, not Docker's network access for an SR image build. |
+
+The first run needs access to the pinned public Qwen weights, vLLM image and SR
+build sources. An offline run needs the vLLM image, the model weights and the
+SR image already on the host: the image an earlier run built, or a local image
+named by `SR_IMAGE`. Then set `HF_HUB_OFFLINE=1`.
 
 ## What to look for
 

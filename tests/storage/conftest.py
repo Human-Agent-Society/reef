@@ -54,3 +54,10 @@ def open_durable_storage(request, tmp_path):
         url, schema = request.getfixturevalue("postgres_config")
         return lambda: PostgresScenarioStorage(url, directory, schema=schema)
     return lambda: SQLiteScenarioStorage(directory)
+
+
+@pytest.fixture
+def session(storage):
+    """The session of the scenario ``math`` in ``storage``, closed after the test."""
+    with closing(storage.open("math")) as opened:
+        yield opened

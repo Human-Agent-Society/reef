@@ -10,6 +10,7 @@ from reef_client.serve import CapturedTurn
 from reef.core.trajectory.index import RecordLink
 from reef.harness.run_calls import CallWriters, RunCalls
 from reef.storage.data.local_tasks import LocalTaskFileStore
+from reef.storage.data.queries import ItemFilter
 from reef.storage.scenario.record_items import RunCallStore
 from reef.storage.sql.data.store import SQLiteDataStore
 
@@ -44,7 +45,7 @@ def test_each_captured_call_becomes_a_record_item_of_its_session(tmp_path):
 
     ids = ["coding/generation:r1:s1:0", "coding/generation:r1:s1:1", "coding/generation:r1:s2:0"]
     failed = "coding/generation:r1:s2:1"
-    kept = {item.item_id: item for item in store.query("acme", kind="record")}
+    kept = {item.item_id: item for item in store.query("acme", ItemFilter(kind="record"))}
     assert sorted(kept) == [*ids, failed]
     links = store.record_links("acme", ids)
     assert links[ids[1]].parent == ids[0]
@@ -90,7 +91,7 @@ def test_a_call_that_the_store_refuses_does_not_stop_the_session(tmp_path, caplo
     calls = RunCalls(RunCallStore(store, "acme", "coding", "generation", "r:1", "s1"))
     calls.call_captured(turn([{"role": "user", "content": "hi"}], "hello"))
     calls.close()
-    assert store.query("acme", kind="record") == ()
+    assert store.query("acme", ItemFilter(kind="record")) == ()
     assert "could not keep call coding/generation:r:1:s1:0" in caplog.text
 
 
@@ -103,7 +104,7 @@ def test_a_call_after_the_end_of_a_generation_goes_to_the_current_one(tmp_path):
     calls.call_captured(turn([{"role": "user", "content": "hi"}], "hello"))
     calls.close()
     assert session.generation != ended
-    assert [item.item_id for item in store.query("acme", kind="record")] == ["coding/generation:r1:s1:0"]
+    assert [item.item_id for item in store.query("acme", ItemFilter(kind="record"))] == ["coding/generation:r1:s1:0"]
 
 
 class SlowStore:
@@ -162,3 +163,56 @@ def test_a_session_whose_writers_ended_keeps_no_call_and_closes(caplog):
     calls.call_captured(turn([{"role": "user", "content": "hi"}], "hello"))
     calls.close()
     assert "the writers ended before session s1; 1 calls not kept" in caplog.text
+
+
+def test_shared_model_binding_is_thread_safe_under_budgeted_calls(monkeypatch) -> None:
+    import io
+    import json
+    import urllib.request
+
+    from reef.harness.runs.model_binding import ModelBinding
+    from reef.train.harness_backend.calls import BudgetedBinding, JobCalls
+
+    def fake_urlopen(request, timeout=None):
+        body = json.loads(request.data.decode("utf-8"))
+        worker_id = int(body["messages"][0]["content"])
+        # Stagger responses so overlapping calls finish out of start order.
+        time.sleep(0.05 if worker_id % 2 == 0 else 0.01)
+        payload = {
+            "id": f"resp-{worker_id}",
+            "choices": [{"message": {"role": "assistant", "content": f"reply-{worker_id}"}}],
+            "usage": {"prompt_tokens": 100 + worker_id, "completion_tokens": 200 + worker_id},
+        }
+        return io.BytesIO(json.dumps(payload).encode("utf-8"))
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    inner = ModelBinding(base_url="http://127.0.0.1:9", model="demo")
+    calls = JobCalls(cap=0, record=[])
+    wrapped = BudgetedBinding(inner, calls)
+    barrier = threading.Barrier(12)
+    errors: list[BaseException] = []
+
+    def invoke(worker_id: int) -> None:
+        try:
+            barrier.wait(timeout=5)
+            reply = wrapped.chat([{"role": "user", "content": str(worker_id)}])
+            assert reply == f"reply-{worker_id}"
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=invoke, args=(worker_id,)) for worker_id in range(12)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+
+    assert errors == []
+    assert len(calls.entries) == 12
+    seen: set[int] = set()
+    for entry in calls.entries:
+        worker_id = int(entry["messages"][0]["content"])
+        seen.add(worker_id)
+        assert entry["reply"] == f"reply-{worker_id}"
+        assert entry["response"]["id"] == f"resp-{worker_id}"
+        assert entry["usage"] == {"input_tokens": 100 + worker_id, "output_tokens": 200 + worker_id}
+    assert seen == set(range(12))

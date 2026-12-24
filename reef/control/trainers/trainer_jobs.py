@@ -199,17 +199,6 @@ class TrainerJobs:
                 self.trainer.job_check_waits = False
             raise
 
-    def advance_job(self, *, train_from_artifact_id: str | None = None) -> TrainingCommit | None:
-        """Move the trainer's jobs forward and return the next commit, if any: the result that waits for its commit,
-        else news of a running job (``poll_jobs``), else the submission of the next job, which continues the
-        training start (``reserve_job``, ``submit_job``). A scenario gives the job of a request that names
-        ``train_from`` its own start (``Scenario.prepare_job``)."""
-        result = self.pending_result() or self.poll_jobs()
-        if result is not None or not self.trainer.trains:
-            return result
-        data = self.reserve_job()
-        return None if data is None else self.submit_job(data, train_from_artifact_id=train_from_artifact_id)
-
     def skip_failed_request(self, data: JobData, request_id: str, error: str) -> TrainingCommit:
         """Consume the request alone; the samples of its job data stay untrained."""
         with self.trainer._lock:

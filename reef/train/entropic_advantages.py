@@ -15,6 +15,9 @@ jobs class made (``reef.protocol.training.job_data.trajectory_groups``):
    gets the same advantages, up to the precision of the search.
 3. The advantage of a rollout is its weight divided by the mean weight of the other rollouts of the set, minus 1
    (leave-one-out). A rollout whose weight is the mean weight of the others gets 0.
+
+A set can lose rollouts before the job: a rollout whose reply was cut at the token limit does not train. A set with
+fewer than ``MIN_COMPARED_ROLLOUTS`` rollouts has no such ``beta``, so its rollouts get 0 and the other sets train.
 """
 
 from __future__ import annotations
@@ -24,6 +27,10 @@ from typing import Any
 
 from reef.core.trajectory.atif import trajectory_reward
 from reef.protocol.training.job_data import JobData, trajectory_groups
+
+#: The fewest rollouts that a comparison set compares. With two different rewards, the KL reaches log(2) at no finite
+#: beta. One rollout has nothing to compare with.
+MIN_COMPARED_ROLLOUTS = 3
 
 
 def adaptive_entropic_advantages(rewards: list[float]) -> tuple[tuple[float, ...], float]:
@@ -112,16 +119,29 @@ def adaptive_entropic_advantages(rewards: list[float]) -> tuple[tuple[float, ...
 def comparison_set_advantages(data: JobData) -> tuple[tuple[float, ...], dict[str, Any]]:
     """The adaptive-entropic advantages of each comparison set of ``data``, one per trajectory, and their metrics.
 
-    The advantages are in the order of the job's trajectories. The metrics hold them (``advantages``), the beta
-    of each set (``adaptive_betas``), and ``constant_groups_retained``: 1 when every set has one reward, else 0.
-    ``ValueError``: a trajectory has no ``group_id`` or no finite reward, or the trajectories of a set are not
-    contiguous.
+    The advantages are in the order of the job's trajectories. Each rollout of a set with fewer than
+    ``MIN_COMPARED_ROLLOUTS`` rollouts gets 0. The metrics hold the advantages (``advantages``), the beta of each
+    set (``adaptive_betas``, 0 for such a small set), the number of the small sets (``small_groups``), and
+    ``constant_groups_retained``: 1 when every set has one reward, else 0.
+    ``ValueError``: a trajectory has no ``group_id`` or no finite reward, the trajectories of a set are not
+    contiguous, or every set is too small, so the job has nothing to learn from.
     """
     comparison_sets = trajectory_groups(data)
+    small_groups = sum(len(comparison_set) < MIN_COMPARED_ROLLOUTS for comparison_set in comparison_sets)
+    if small_groups == len(comparison_sets):
+        raise ValueError(
+            f"no comparison set of the job has {MIN_COMPARED_ROLLOUTS} rollouts that can train; the sets have "
+            f"{[len(comparison_set) for comparison_set in comparison_sets]}. A reply that was cut at its token limit "
+            "does not train: use more rollouts per group, or a higher limit"
+        )
     advantages: list[float] = []
     betas: list[float] = []
     for comparison_set in comparison_sets:
-        group_advantages, beta = adaptive_entropic_advantages([trajectory_reward(sample) for sample in comparison_set])
+        rewards = [trajectory_reward(sample) for sample in comparison_set]
+        if len(rewards) < MIN_COMPARED_ROLLOUTS:
+            group_advantages, beta = (0.0,) * len(rewards), 0.0
+        else:
+            group_advantages, beta = adaptive_entropic_advantages(rewards)
         advantages.extend(group_advantages)
         betas.append(beta)
     normalized = tuple(advantages)
@@ -132,6 +152,7 @@ def comparison_set_advantages(data: JobData) -> tuple[tuple[float, ...], dict[st
         "advantages": normalized,
         "adaptive_betas": tuple(betas),
         "constant_groups_retained": int(constant_groups),
+        "small_groups": small_groups,
     }
 
 

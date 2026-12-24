@@ -141,9 +141,3 @@ class ArtifactOperations:
             )
             self.registry.lifecycle.scenario_committed(current)
             return published
-
-    def current_artifact(self, scenario: str) -> Artifact:
-        current = self.registry.get_or_create(scenario)
-        if current is None:
-            raise ScenarioNotFoundError(f"unknown scenario {scenario!r}")
-        return Artifact(current.repository.require_current_artifact(), current.repository)

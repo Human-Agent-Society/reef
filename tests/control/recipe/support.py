@@ -9,6 +9,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Self
 
+from tests.support.sample_entries import request_entries
 from tests.support.samples import open_sample_store
 from tests.support.task_service_stubs import StandInGenerator, task_for
 
@@ -289,7 +290,7 @@ def handed_out_names(p: TrainingPipeline) -> list[str]:
         entries = p.sample_reads.auto_entries()
     else:
         request = p.sample_reads.next_request()
-        entries = () if request is None else p.sample_reads.request_entries(request)
+        entries = () if request is None else request_entries(p.sample_reads, request)
     return [sample.metadata["task"]["name"] for _, sample in entries]
 
 

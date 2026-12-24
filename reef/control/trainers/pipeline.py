@@ -267,7 +267,13 @@ class TrainingPipeline(PipelineReadsBase, PipelineDecisionsHost):
         self.requests = PipelineRequests()
 
         #: The job data handed out (``build_job_data``) until the trainer acknowledges or releases it.
-        self.job_data = PipelineJobData(self.scenario, self.facts, self.untrained, self.requests)
+        self.job_data = PipelineJobData(
+            self.scenario,
+            self.facts,
+            self.untrained,
+            self.requests,
+            job_directories=None if stores is None else stores.job_directories,
+        )
 
         self.set_training_mode(context.training_mode)
 

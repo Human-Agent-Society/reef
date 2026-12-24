@@ -9,7 +9,8 @@ emits the list for the headless profile a task runs and the web profile
 becomes a js expression, the form dsh's own bundles use), then one
 ``insert`` entry per rendered code extension so the loader boots it from its
 path relative to the profile, the web profile loading the headless
-profile's module. The ``env`` config target becomes ``.env``, the lowest
+profile's module. The MCP servers of a task (``TASK_MCP_KEY``) are inserted the
+same way, one ``dsh-mcp-client`` plugin per server. The ``env`` config target becomes ``.env``, the lowest
 trust layer of dsh's launch environment, which is how the model binding's
 key reaches its ``apiKeyEnv`` route. dsh ignores a SKILL.md without YAML
 frontmatter, so a skill node whose text has none gets ``name`` and
@@ -32,6 +33,7 @@ read as a number, a boolean or a null is quoted."""
 
 from __future__ import annotations
 
+import hashlib
 import re
 from typing import Any, ClassVar
 
@@ -46,6 +48,11 @@ PROFILE_PATCHES = {
     "dsh/profiles/web/cordis.patch.yml": "../headless/extensions/",
 }
 EXTENSIONS_DIR = "dsh/profiles/headless/extensions/"
+#: The key of the headless patch object that holds the MCP servers of a task, by name (run.task.mcp).
+TASK_MCP_KEY = "task-mcp-servers"
+MCP_PACKAGE = "@deepseek-ai/dsh-mcp-client"
+#: The server names dsh accepts. It puts the name in each tool's name: mcp__<server>__<tool>.
+MCP_SERVER_NAME = re.compile(r"[A-Za-z0-9_-]{1,32}")
 JS_TAG_PREFIX = "!!js "
 #: dsh lists a skill only under a name of lowercase letters and digits, in words joined by single hyphens.
 SKILL_NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
@@ -61,8 +68,10 @@ YAML_1_2_RESOLVERS = (
     ("tag:yaml.org,2002:int", r"^(?:0o[0-7]+|[-+]?[0-9]+|0x[0-9a-fA-F]+)$", list("-+0123456789")),
     (
         "tag:yaml.org,2002:float",
-        r"^(?:[-+]?\.(?:inf|Inf|INF)|\.nan|\.NaN|\.NAN"
-        r"|[-+]?(?:\.[0-9]+|[0-9]+(?:\.[0-9]*)?)[eE][-+]?[0-9]+|[-+]?(?:\.[0-9]+|[0-9]+\.[0-9]*))$",
+        (
+            r"^(?:[-+]?\.(?:inf|Inf|INF)|\.nan|\.NaN|\.NAN"
+            r"|[-+]?(?:\.[0-9]+|[0-9]+(?:\.[0-9]*)?)[eE][-+]?[0-9]+|[-+]?(?:\.[0-9]+|[0-9]+\.[0-9]*))$"
+        ),
         list("-+.0123456789"),
     ),
 )
@@ -123,10 +132,27 @@ def js_tagged(value: Any) -> Any:
     return value
 
 
+def mcp_server_name(name: str) -> str:
+    """``name`` as dsh accepts it: a name it refuses is shortened and gets a digest that keeps two names apart."""
+    if MCP_SERVER_NAME.fullmatch(name):
+        return name
+    digest = hashlib.sha256(name.encode("utf-8")).hexdigest()[:8]
+    return f"{re.sub(r'[^A-Za-z0-9_-]', '_', name)[:23]}-{digest}"
+
+
 def patch_layer(entries: dict[str, Any], extensions: list[str], directory: str) -> str:
+    # A task's servers are literal values: a command that starts with !!js is no js expression.
+    servers = entries.pop(TASK_MCP_KEY, {})
     rows: list[dict[str, Any]] = [{"id": plugin, **js_tagged(entry)} for plugin, entry in sorted(entries.items())]
-    if extensions:
-        rows.append({"insert": [{"id": f"extension-{name}", "name": f"{directory}{name}.mjs"} for name in extensions]})
+    inserted: list[dict[str, Any]] = [
+        {"id": f"extension-{name}", "name": f"{directory}{name}.mjs"} for name in extensions
+    ]
+    for name, server in sorted(servers.items()):
+        server_name = mcp_server_name(name)
+        config = {"serverName": server_name, **server}
+        inserted.append({"id": f"task-mcp-{server_name}", "name": MCP_PACKAGE, "config": config})
+    if inserted:
+        rows.append({"insert": inserted})
     return yaml.dump(rows, Dumper=PatchDumper, sort_keys=True, default_flow_style=False, allow_unicode=True)
 
 

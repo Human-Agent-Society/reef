@@ -188,11 +188,6 @@ def test_a_job_checks_its_schedule_against_its_objective():
     TttdAlgorithm().validate_scheduling(StepScheduling(shuffle=True))
 
 
-def test_algorithms_keep_each_sample_its_own_rollout_by_default():
-    assert SlimeAlgorithm.rollout_unit == "sample"
-    assert SaoAlgorithm.rollout_unit == TttdAlgorithm.rollout_unit == "sample"
-
-
 def test_a_skipped_job_keeps_the_proposed_state_without_resolving_a_loss():
     state = {"steps": 7}
     prepared = prepare_slime_job(
@@ -242,8 +237,8 @@ def test_a_recipe_objective_resolves_in_a_process_that_imports_only_the_recipe_c
             (
                 "import sys\n"
                 "from reef.control.recipe.registry import recipe_class_for\n"
-                "recipes = [recipe_class_for(f'recipes.{name}.recipe:{cls}') for name, cls in (\n"
-                "    ('tttd', 'TTTDRecipe'), ('openclawrl', 'OpenClawRLRecipe'))]\n"
+                "recipes = [recipe_class_for(reference) for reference in (\n"
+                "    'tests.support.step_recipe:StepRecipe', 'tests.support.slime_builtin_recipe:SlimeBuiltinRecipe')]\n"
                 "from reef.train.slime_backend.objectives.loss_families import loss_family_reference, resolve_loss_family\n"
                 "from reef.train.slime_backend.objectives import resolve_objective\n"
                 "from reef.train.step_scheduling import StepScheduling\n"

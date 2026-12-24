@@ -871,10 +871,13 @@ def test_turn_decision_tells_company_changing_calls_from_reads(monkeypatch) -> N
 @pytest.mark.unit
 def test_training_pacer_waits_for_the_batches_the_reported_turns_filled(monkeypatch) -> None:
     report = load_modules(monkeypatch).report
-    monkeypatch.setattr(report.time, "sleep", lambda _s: None)
-    pacer = report.TrainingPacer(8, 60.0, Steps([3, 3, 4, 4]), SimpleNamespace(warning=lambda *a, **k: None))
-    assert pacer.wait(1, 7) < 1.0  # no full batch yet: nothing to wait for
+    sleeps = []
+    monkeypatch.setattr(report.time, "sleep", sleeps.append)
+    pacer = report.TrainingPacer(8, 60.0, Steps([3, 3, 3, 4]), SimpleNamespace(warning=lambda *a, **k: None))
+    pacer.wait(1, 7)
+    assert not sleeps  # no full batch yet: nothing to wait for
     pacer.wait(2, 8)  # one batch: waits until the snapshot count moves from 3 to 4
+    assert len(sleeps) == 1
     assert pacer.expected_steps(16) == 2
 
 

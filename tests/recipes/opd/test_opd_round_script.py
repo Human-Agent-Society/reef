@@ -13,15 +13,7 @@ from tests.support.round_scripts import (
     run_round,
     set_plan_sizes,
 )
-
-
-@pytest.fixture
-def reef(tmp_path: Path):
-    served = ServedReef(tmp_path)
-    try:
-        yield served
-    finally:
-        served.close()
+from tests.support.stale_samples import StaleSampleTests
 
 
 @pytest.mark.integration
@@ -74,3 +66,12 @@ def test_a_report_whose_call_retention_removed_does_not_stop_the_others(
     )
     run_round(tmp_path, reef, "opd", {"job_samples": 3})
     assert len(reef.wait_for_job().samples) == 2
+
+
+class TestStaleSamples(StaleSampleTests):
+    recipe = "opd"
+    config = {"job_samples": 2}
+    size = 2
+
+    def metadata(self, batch: int, place: int) -> dict:
+        return {"teacher_context": ""}

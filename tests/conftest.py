@@ -19,7 +19,7 @@ import pytest
 QUICK_POLLS = (
     ("reef.control.workers.training", "POLL_SECONDS"),
     ("reef.evaluation.service.worker", "SERVE_POLL_S"),
-    ("reef.control.operations.evaluation_results", "RESULT_POLL_SECONDS"),
+    ("reef.control.evaluations.results", "RESULT_POLL_SECONDS"),
 )
 #: The queue workers that look for an item every ``QUICK_SECONDS`` where a test gives no ``poll_seconds``: the module and
 #: the class. The default is 0.2 s, and 0.5 s for rollouts and training jobs.
@@ -77,8 +77,9 @@ def dispatcher_stack() -> Iterator[ExitStack]:
 @pytest.fixture
 def idle_dispatcher(tmp_path):
     """Give service tests real dependencies without starting workers or opening a network listener."""
+    from tests.support.coordination import memory_coordination
+
     from reef.control.assembly import assemble_dispatcher
-    from reef.storage.sql.coordination.store import memory_coordination
     from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
     with assemble_dispatcher(

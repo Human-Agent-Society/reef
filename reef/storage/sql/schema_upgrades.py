@@ -35,30 +35,38 @@ class SchemaStep(ABC):
 
 
 def upgrade_schema(
-    connection: Connection, metadata: MetaData, steps: Sequence[SchemaStep], *, version_table: str, first_table: str
+    connection: Connection,
+    metadata: MetaData,
+    steps: Sequence[SchemaStep],
+    *,
+    version_table: str,
+    first_table: str,
+    first_version: int = 1,
 ) -> int:
-    """Make the tables of ``metadata`` the current version, and return it: 1 plus the number of ``steps``.
+    """Make the tables of ``metadata`` the current version, and return it: ``first_version`` plus the number of
+    ``steps``.
 
     The caller's transaction holds a lock that serializes the stores that open the database together.
 
     * A database without ``first_table``, a table that every version has, is new. It gets the tables, and no step
       runs.
-    * A database with ``first_table`` and without ``version_table`` is at version 1, the layout before the store
-      recorded its version.
+    * A database with ``first_table`` and without ``version_table`` is at ``first_version``, the layout before the
+      store recorded its version.
     * A database at version ``v`` gets the missing tables of the current layout, then the steps ``v``, ``v + 1``
-      and so on (step ``n`` upgrades version ``n``).
+      and so on. ``steps[0]`` upgrades ``first_version``, and each next step upgrades the next version.
     * ``ReefError`` for a version above the current one: a later Reef wrote the tables.
+    * ``ReefError`` for a version below ``first_version``: this Reef has no step for it.
 
     ``version_table`` holds the one row of the version afterwards.
     """
-    current = 1 + len(steps)
+    current = first_version + len(steps)
     schema = metadata.schema
     versions = Table(version_table, MetaData(schema=schema), Column("version", Integer, primary_key=True))
     inspector = inspect(connection)
     if not inspector.has_table(first_table, schema=schema):
         stored = current
     elif not inspector.has_table(version_table, schema=schema):
-        stored = 1
+        stored = first_version
     else:
         stored = int(connection.execute(select(versions.c.version)).scalar_one())
     if stored > current:
@@ -66,9 +74,14 @@ def upgrade_schema(
             f"the tables of {first_table!r} are at version {stored}, and this Reef reads version {current}: "
             "a later Reef wrote them"
         )
+    if stored < first_version:
+        raise ReefError(
+            f"the tables of {first_table!r} are at version {stored}, and this Reef upgrades only version "
+            f"{first_version} and later"
+        )
     metadata.create_all(connection)
     versions.create(connection, checkfirst=True)
-    for step in steps[stored - 1 :]:
+    for step in steps[stored - first_version :]:
         step.apply(connection, schema)
     connection.execute(delete(versions))
     connection.execute(insert(versions).values(version=current))

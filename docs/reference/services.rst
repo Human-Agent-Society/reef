@@ -210,6 +210,8 @@ Serve a scenario's selected artifact and the artifacts beside it, and publish th
        the serving fields of the served component; ``{}`` when the scenario sets none.
    ``redeploy`` : integer
        left out unless a person asked to deploy the engines again; then a number that makes the request new, so that the engines start again for the same selection.
+   ``model`` : string
+       the non-empty model that the scenario named when it was created. Left out for a scenario that uses the deployment's model.
 
 **Result**
 
@@ -435,7 +437,9 @@ Train once on what the person asked for; the item ID is the request ID, and the 
    ``samples`` : list of string
        the distinct non-empty IDs of the samples that the request's job trains; not empty when present. Left out when empty; missing reads as none.
    ``sources`` : list of object
-       control's snapshot. Each entry gives the source ``kind`` (set or benchmark), its ``name``, optional set ``scenario`` and ``repeat`` (``TrainingSource``, left out when 1) and non-empty ``positions`` (distinct zero-based indices in ``samples``). ``positions`` holds only the members that train, so a source with a fraction as ``repeat`` lists that share. Sources can overlap. Missing on old requests.
+       control's snapshot. Each entry gives the source ``kind`` (set or benchmark), its ``name``, optional set ``scenario`` and ``repeat`` (``TrainingSource``, left out when 1) and non-empty ``positions`` (distinct zero-based indices in ``samples``). ``positions`` holds only the members that train, so a source with a ``repeat`` below 1 lists that share. Sources can overlap. Missing on old requests.
+   ``extra_positions`` : list of integer
+       the distinct zero-based indices in ``samples`` of the members that train one time more than the integer part of their source's ``repeat``. Left out when empty.
    ``train_from`` : string
        the non-empty ID of the artifact that the request's job starts from. Left out when null; when it is missing, the job starts from the scenario's training start.
    ``isolated`` : boolean
@@ -756,7 +760,7 @@ Import the files at a URI as task or trajectory items of one owner; each progres
 ``data_export`` items
 ^^^^^^^^^^^^^^^^^^^^^
 
-Write items of one owner, by ID or by kind and scenario, to a tar.gz archive at a URI.
+Write items of one owner, by ID, by set, or by kind and scenario, to a tar.gz archive at a URI.
 
 **Payload**
 
@@ -769,9 +773,11 @@ Write items of one owner, by ID or by kind and scenario, to a tar.gz archive at 
    ``ids`` : list of string or null
        the IDs of the items to write, 1 to ``MAX_QUERY_LIMIT`` non-empty IDs. Left out when null, except that a null that the request gave stays.
    ``kind`` : string or null
-       without ``ids``, write only the items of this kind, one of ``ITEM_KINDS``. Left out when null, except that a null that the request gave stays.
+       without ``ids`` or ``set``, write only the items of this kind, one of ``ITEM_KINDS``. Left out when null, except that a null that the request gave stays.
    ``scenario`` : string or null
-       without ``ids``, write only the items that this scenario uses. Left out when null, except that a null that the request gave stays.
+       without ``ids`` or ``set``, write only the items that this scenario uses. Left out when null, except that a null that the request gave stays.
+   ``set`` : object
+       without ``ids``, ``kind``, or ``scenario``, write only the items in this benchmark or trajectory set, ``{"kind": "benchmark" | "trajectory_set", "name": "<non-empty name>"}`` (``ExportSet``). Left out when absent; explicit null is rejected.
 
 **Result**
 
@@ -865,9 +871,9 @@ Run one attempt of one round of a recipe run as a Harbor trial: src, then the te
    ``config`` : object
        the recipe's config with the run's config merged in.
    ``start_artifact`` : string or null
-       the artifact that the round starts from.
+       the training start when the attempt opens: the artifact that a training without ``train_from`` continues, also when it does not serve; null while the runtime has none.
    ``serving_artifact`` : string or null
-       the artifact that serves when the round starts.
+       the active artifact when the attempt opens, also while its runtime is stopped; null while the scenario has none.
    ``history`` : list of object
        a summary of each earlier decided round, in increasing order of ``round`` (``RoundSummary``, with its metrics and reason).
    ``carry`` : string or null

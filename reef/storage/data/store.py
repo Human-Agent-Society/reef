@@ -33,10 +33,10 @@ from reef.storage.data.item_kinds import TaskFilesReference, task_partition
 from reef.storage.data.item_uses import ItemUses
 from reef.storage.data.items import ItemGroup, ItemNotFoundError, NewItem, StoredItem
 from reef.storage.data.job_directories import JobDirectories
-from reef.storage.data.metadata import group_value
-from reef.storage.data.queries import check_groups, check_sets
+from reef.storage.data.metadata import ListChange, group_value
+from reef.storage.data.queries import ItemFilter, check_groups, check_sets
 from reef.storage.data.record_retention import RecordRetentionStore
-from reef.storage.data.sets import HOLD_ITEM_KINDS, ScenarioHolds, StoredSets, held_sets
+from reef.storage.data.sets import HOLD_ITEM_KINDS, ListedSet, ScenarioHolds, StoredSet, StoredSets, held_sets
 from reef.storage.data.task_collections import TaskCollectionStore
 from reef.storage.data.tasks import TaskFileStore
 
@@ -45,6 +45,32 @@ logger = logging.getLogger(__name__)
 
 #: How long a data store keeps a deleted item before ``maintain`` purges it: 30 days.
 DELETED_ITEM_TTL_SECONDS = 30 * 24 * 3600.0
+
+
+def listed_sets(
+    kind: str, groups: Mapping[str, ItemGroup], stored: Mapping[str, StoredSet], limit: int
+) -> tuple[ListedSet, ...]:
+    """The first ``limit`` sets of the union of ``groups`` and ``stored``, in name order by code point: the items of
+    each set by name, and the stored sets of ``kind`` by name. A set in ``groups`` has its count and its sequences,
+    and a set only in ``stored`` has no item."""
+    found = []
+    for name in sorted(groups.keys() | stored.keys())[:limit]:
+        group = groups.get(name)
+        if group is None:
+            found.append(ListedSet(kind, name, 0, None, None, None, stored[name]))
+        else:
+            found.append(
+                ListedSet(
+                    kind,
+                    name,
+                    group.item_count,
+                    group.first_sequence,
+                    group.last_sequence,
+                    group.metadata,
+                    stored.get(name),
+                )
+            )
+    return tuple(found)
 
 
 class DataStore(ABC):
@@ -68,37 +94,37 @@ class DataStore(ABC):
       It returns the stored items in the order given, without their content; ``inserted`` marks those that this
       call stored.
     * ``read(owner, item_id)`` returns the item, or None: the item of ``read_many`` with this one ID.
-    * ``query(owner, kind, scenario, origin, request_type, after, limit, content, group, benchmark, trajectory_set,
-      id_prefix, before)`` returns the
-      items of ``owner`` with ``sequence > after``, in sequence order, at most ``limit``, of ``kind`` and used by ``scenario``
-      when those are given. With ``before``, a positive int, it returns the items with ``after < sequence < before``
-      newest first: the last ``limit`` of them, so that a reader pages backward. ``origin`` and ``request_type`` keep only the record items that ``origin`` made and those
-      of ``request_type``; they need ``kind="record"``. ``group``, a pair ``(key, value)``, keeps only the items of
-      that group of ``groups``: the items with the string ``value`` under ``key`` in their metadata, or with no
-      string there when ``value`` is None. ``benchmark`` keeps only the task items whose ``benchmarks`` metadata has
-      that name, and ``trajectory_set`` only the trajectory items whose ``trajectory_sets`` metadata has it.
-      ``id_prefix``, a non-empty string, keeps only the items whose ID starts with it. Without
-      ``content``, each item's ``content`` is None, and the store does not read it. ``limit`` is from 1 to
-      ``MAX_QUERY_LIMIT``.
-    * ``count(owner, kind, scenario, origin, request_type, after)`` returns the number of items that ``query``
-      with these filters and no limit gives.
-    * ``last_sequence(owner, kind, scenario, origin, request_type)`` returns the largest sequence of those items,
-      or 0 when there is none.
+    * ``query(owner, item_filter, after, limit, content, before)`` returns the items of ``owner`` in ``item_filter``
+      (``ItemFilter``) with ``sequence > after``, in sequence order, at most ``limit``. With ``before``, a positive
+      int, it returns the items with ``after < sequence < before`` newest first: the last ``limit`` of them, so that
+      a reader pages backward. Without ``content``, each item's ``content`` is None, and the store does not read it.
+      ``limit`` is from 1 to ``MAX_QUERY_LIMIT``. A bad ``owner``, ``after``, ``limit`` or ``before`` is a
+      ``ValueError``.
+    * ``count(owner, item_filter, after)`` returns the number of items of ``owner`` in ``item_filter`` with
+      ``sequence > after``: the number of items that a reader gets when it pages through ``query(owner,
+      item_filter, after=after)`` to the end, each page from the ``after`` of the last item of the page before.
+    * ``last_sequence(owner, item_filter)`` returns the largest sequence of the items of ``owner`` in
+      ``item_filter``, or 0 when there is none.
     * ``uses`` reads the uses of items by scenarios (``ItemUses``): a scenario uses an item for the item's own
       ``scenarios`` metadata and for each set of the item that it holds.
     * ``holds`` keeps the holds of sets by scenarios (``ScenarioHolds``).
-    * ``sets(owner, kind, scenario, before, before_name, limit)`` returns the sets of ``kind`` (a key of
-      ``HOLD_ITEM_KINDS``) that have an item of ``owner``, as ``ItemGroup`` with the set's name as ``value``, at most
-      ``limit``. The order is newest first by ``first_sequence``, then by name in code point order: an item in
-      several sets is the first item of each of them. With ``before``, it returns only the sets with
-      ``first_sequence < before``. With ``before_name`` too, it also returns the sets with ``first_sequence ==
-      before`` whose name follows ``before_name``. A caller that gives the ``first_sequence`` and the name of the last
-      set of each page as ``before`` and ``before_name`` gets each set once. With ``scenario``, a set has only the
-      items that the scenario uses, and a set without one is left out. The set listing route gives ``before_name``
-      only when its client sends it, so an override of ``sets`` without it serves each other listing.
+    * ``sets(owner, kind, scenario, names, source_key, after_name, limit)`` returns the sets of ``kind`` (a key of
+      ``HOLD_ITEM_KINDS``) of ``owner`` as ``ListedSet``, at most ``limit``, in name order by code point: each set
+      that has an item, and each stored set (``StoredSet``), also one without an item. With ``after_name``, it
+      returns only the sets whose name follows it, so a caller that gives the name of the last set of each page gets
+      each set once. ``names`` keeps only the sets of these names, and ``source_key`` only the stored set with this
+      source key. With ``scenario``, a set has only the items that the scenario uses, and a set without one is left
+      out, also a stored set.
     * ``stored_sets`` keeps the stored sets of items (``StoredSets``, RFC #2047).
     * ``update(owner, item_ids, patch)`` applies one JSON merge patch to the metadata of each item, all or none
       (``patched_metadata``). An unknown ID is an ``ItemNotFoundError``. It returns the updated items, without content.
+    * ``update_lists(owner, item_ids, changes)`` applies each ``ListChange`` of ``changes`` to the list under its key
+      in the metadata of each item, all or none (``changed_lists``, then ``patched_metadata``), and keeps the other
+      keys. It reads and writes each list in one transaction, so a concurrent change of the same list is not lost. A
+      second call with the same changes changes nothing. A change of a set key (``SET_KEYS``) changes the sets of the
+      items and the uses that the holds of those sets give, as ``update`` does. An unknown ID is an
+      ``ItemNotFoundError``; a key whose value is not a list, or a result that ``patched_metadata`` refuses, is a
+      ``ValueError``. It returns the updated items, without content.
     * ``join_set(owner, kind, name, item_ids)`` puts each item in the set ``name`` of ``kind``, all or none, and keeps
       the other sets of each item. A scenario that holds the set uses the items from then on. An unknown ID is an
       ``ItemNotFoundError``, and an item of another kind than the set's a ``ValueError``. It returns the items, without
@@ -200,46 +226,34 @@ class DataStore(ABC):
     def query(
         self,
         owner: str,
+        item_filter: ItemFilter,
         *,
-        kind: ItemKind | None = None,
-        scenario: str | None = None,
-        origin: str | None = None,
-        request_type: str | None = None,
         after: int = 0,
         limit: int = MAX_QUERY_LIMIT,
         content: bool = True,
-        group: tuple[str, str | None] | None = None,
-        benchmark: str | None = None,
-        trajectory_set: str | None = None,
-        id_prefix: str | None = None,
         before: int | None = None,
     ) -> tuple[StoredItem, ...]: ...
 
     @abstractmethod
-    def count(
-        self,
-        owner: str,
-        *,
-        kind: ItemKind | None = None,
-        scenario: str | None = None,
-        origin: str | None = None,
-        request_type: str | None = None,
-        after: int = 0,
-    ) -> int: ...
+    def count(self, owner: str, item_filter: ItemFilter, *, after: int = 0) -> int: ...
 
     @abstractmethod
-    def last_sequence(
-        self,
-        owner: str,
-        *,
-        kind: ItemKind | None = None,
-        scenario: str | None = None,
-        origin: str | None = None,
-        request_type: str | None = None,
-    ) -> int: ...
+    def last_sequence(self, owner: str, item_filter: ItemFilter) -> int: ...
 
     @abstractmethod
     def update(self, owner: str, item_ids: Sequence[str], patch: Mapping[str, Any]) -> tuple[StoredItem, ...]: ...
+
+    def update_lists(
+        self, owner: str, item_ids: Sequence[str], changes: Mapping[str, ListChange]
+    ) -> tuple[StoredItem, ...]:
+        """Apply ``changes`` to the lists of the metadata of the items ``item_ids`` of ``owner``, in one transaction.
+
+        An update with a patch replaces a whole list, so a caller that adds one value to it would lose a value that
+        another caller adds meanwhile. This call reads each list and writes it in the transaction.
+
+        SQLite and PostgreSQL support this operation. Other storage plugins can implement it alongside ``update``.
+        """
+        raise NotImplementedError("the data store does not support changes of metadata lists")
 
     def join_set(self, owner: str, kind: str, name: str, item_ids: Sequence[str]) -> tuple[StoredItem, ...]:
         """Put the items ``item_ids`` of ``owner`` in the set ``name`` of ``kind``, in one transaction.
@@ -259,6 +273,14 @@ class DataStore(ABC):
 
     @abstractmethod
     def delete(self, owner: str, item_id: str) -> bool: ...
+
+    def delete_many(self, owner: str, item_ids: Sequence[str]) -> tuple[StoredItem, ...]:
+        """Delete the items ``item_ids`` of ``owner`` as ``delete`` does, in one transaction, and return them, each
+        once, in the order given, without content. An unknown ID is an ``ItemNotFoundError``; nothing changes then.
+
+        SQLite and PostgreSQL support this operation. Other storage plugins can implement it alongside ``delete``.
+        """
+        raise NotImplementedError("the data store does not support deletes of several items")
 
     @abstractmethod
     def delete_scenario(self, owner: str, scenario: str) -> int: ...
@@ -321,24 +343,24 @@ class DataStore(ABC):
     @abstractmethod
     def record_links(self, owner: str, item_ids: Sequence[str]) -> dict[str, RecordLink]: ...
 
-    def benchmark_item_ids(self, owner: str, benchmarks: Sequence[str]) -> dict[str, set[str]]:
-        """Map each requested benchmark to the IDs of its current task items.
+    def benchmark_item_ids(self, owner: str, benchmarks: Sequence[str]) -> dict[str, tuple[str, ...]]:
+        """Map each requested benchmark to the IDs of its current task items, in the order of their sequences.
 
-        A benchmark without any task items maps to an empty set. The owner must satisfy ``check_owner``,
+        A benchmark without any task items maps to an empty tuple. The owner must satisfy ``check_owner``,
         including when no benchmarks were requested.
         """
         check_owner(owner)
-        found: dict[str, set[str]] = {benchmark: set() for benchmark in benchmarks}
+        found: dict[str, list[str]] = {benchmark: [] for benchmark in benchmarks}
         if not found:
-            return found
+            return {}
         after = 0
-        while page := self.query(owner, kind="task", after=after, limit=MAX_QUERY_LIMIT, content=False):
+        while page := self.query(owner, ItemFilter(kind="task"), after=after, limit=MAX_QUERY_LIMIT, content=False):
             for item in page:
                 for benchmark in (held_sets(item.metadata) or ("", ()))[1]:
                     if benchmark in found:
-                        found[benchmark].add(item.item_id)
+                        found[benchmark].append(item.item_id)
             after = page[-1].sequence
-        return found
+        return {benchmark: tuple(item_ids) for benchmark, item_ids in found.items()}
 
     def groups(
         self,
@@ -355,7 +377,7 @@ class DataStore(ABC):
         check_groups(owner, kind, key, scenario, before, limit)
         found: dict[str | None, ItemGroup] = {}
         after = 0
-        while page := self.query(owner, kind=kind, scenario=scenario, after=after, content=False):
+        while page := self.query(owner, ItemFilter(kind=kind, scenario=scenario), after=after, content=False):
             for item in page:
                 value = group_value(item.metadata, key)
                 group = found.get(value)
@@ -374,33 +396,44 @@ class DataStore(ABC):
         kind: str,
         *,
         scenario: str | None = None,
-        before: int | None = None,
-        before_name: str | None = None,
+        names: Sequence[str] | None = None,
+        source_key: str | None = None,
+        after_name: str | None = None,
         limit: int = MAX_QUERY_LIMIT,
-    ) -> tuple[ItemGroup, ...]:
-        """The sets of ``kind`` that have an item of ``owner`` (see the class). The default reads every page of
-        ``query`` of the set's item kind without content; a store can read the sets at once."""
-        check_sets(owner, kind, scenario, before, before_name, limit)
-        found: dict[str, ItemGroup] = {}
+    ) -> tuple[ListedSet, ...]:
+        """The sets of ``kind`` of ``owner`` (see the class). The default reads every page of ``query`` of the set's
+        item kind without content, and the stored sets; a store can read the sets at once."""
+        check_sets(owner, kind, scenario, names, source_key, after_name, limit)
+        stored = {each.name: each for each in self.stored_sets.read(owner, kind, names=names, source_key=source_key)}
+        wanted: set[str] | None
+        if source_key is not None:
+            wanted = set(stored)
+        elif names is not None:
+            wanted = set(names)
+        else:
+            wanted = None
+        groups: dict[str, ItemGroup] = {}
         after = 0
-        while page := self.query(owner, kind=HOLD_ITEM_KINDS[kind], scenario=scenario, after=after, content=False):
+        while page := self.query(
+            owner, ItemFilter(kind=HOLD_ITEM_KINDS[kind], scenario=scenario), after=after, content=False
+        ):
             for item in page:
                 for name in (held_sets(item.metadata) or ("", ()))[1]:
-                    group = found.get(name)
-                    found[name] = (
+                    if (wanted is not None and name not in wanted) or (after_name is not None and name <= after_name):
+                        continue
+                    group = groups.get(name)
+                    groups[name] = (
                         ItemGroup(name, 1, item.sequence, item.sequence, item.metadata)
                         if group is None
                         else replace(group, item_count=group.item_count + 1, last_sequence=item.sequence)
                     )
             after = page[-1].sequence
-        in_order = sorted(found.items(), key=lambda named: (-named[1].first_sequence, named[0]))
-        return tuple(
-            group
-            for name, group in in_order
-            if before is None
-            or group.first_sequence < before
-            or (before_name is not None and group.first_sequence == before and name > before_name)
-        )[:limit]
+        if scenario is not None:
+            # A set without an item that the scenario uses is left out, also a stored set.
+            stored = {name: each for name, each in stored.items() if name in groups}
+        else:
+            stored = {name: each for name, each in stored.items() if after_name is None or name > after_name}
+        return listed_sets(kind, groups, stored, limit)
 
     def maintain(self) -> None:
         """Do the store's periodic work: delete the job data directories that no job used for the time to live, and

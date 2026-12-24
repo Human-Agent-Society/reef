@@ -17,49 +17,72 @@ import math
 from collections.abc import Mapping
 from enum import Enum
 
-from reef.protocol.base import ReefError
+from reef.protocol.base import ReefError, require_error_code
 
 
 class MissingResourceError(ReefError):
     """The requested resource does not exist; shared HTTP handling answers 404.
 
     Concrete domain errors retain their own identities and constructors. This marker lets callers recognize
-    missing resources without importing each store or service that can report one.
+    missing resources without importing each store or service that can report one. Its code is ``not_found``, and
+    the same request does not pass later on its own.
     """
+
+    code = "not_found"
 
 
 class ResourceConflictError(ReefError):
     """The requested change conflicts with existing state; shared HTTP handling answers 409.
 
     Concrete domain errors inherit this marker so transport code can recognize conflicts without importing
-    the implementation that refused the change.
+    the implementation that refused the change. Its code is ``conflict``, and it is not retryable: the caller reads
+    the state again before it sends a change.
     """
+
+    code = "conflict"
 
 
 class ServiceUnavailableError(ReefError):
     """The operation needs an unavailable service or storage capability; shared HTTP handling answers 503.
 
     Concrete domain errors inherit this marker. An error that also marks a missing resource or a conflict uses
-    that more specific answer, while an InternalError remains an untranslated internal failure.
+    that more specific answer, while an InternalError remains an untranslated internal failure. Its code is
+    ``unavailable``, and it is retryable: the same request can pass when the service is back.
     """
+
+    code = "unavailable"
+    retryable = True
 
 
 #: Explicit request statuses that shared HTTP handling translates with a machine-readable code.
 REQUEST_ERROR_STATUSES = frozenset({400, 403, 409, 413, 429, 502, 503, 504})
+#: The request statuses whose refusal is retryable unless the error says otherwise: a wait can end each of them.
+RETRYABLE_REQUEST_STATUSES = frozenset({429, 502, 503, 504})
 
 
 class RequestStatusError(ReefError):
     """A request refusal with an explicit status and machine-readable code.
 
-    ``status`` is an int in ``REQUEST_ERROR_STATUSES`` and ``code`` is a non-empty string. ``max_body_bytes``
-    is a positive int exactly when status is 413, and None otherwise. Shared HTTP handling returns the status
-    with ``"<code>: <message>"``; the 413 also carries the producer's body limit. Domain subclasses can narrow
-    these values while keeping transport code independent of their implementation.
+    ``status`` is an int in ``REQUEST_ERROR_STATUSES`` and ``code`` matches ``ERROR_CODE_PATTERN``.
+    ``max_body_bytes`` is a positive int exactly when status is 413, and None otherwise. ``retryable`` is the bool
+    that the caller gives, or by default whether ``status`` is in ``RETRYABLE_REQUEST_STATUSES``. Shared HTTP
+    handling returns the status with the code, the message and ``retryable`` in the JSON error body, and the 413
+    also carries the producer's body limit. A model route answers ``"<code>: <message>"`` as text instead. Domain
+    subclasses can narrow these values while keeping transport code independent of their implementation.
     """
 
-    def __init__(self, message: str, *, code: str, status: int, max_body_bytes: int | None = None) -> None:
-        if not isinstance(code, str) or not code:
-            raise ValueError("request error code must be a non-empty string")
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str,
+        status: int,
+        max_body_bytes: int | None = None,
+        retryable: bool | None = None,
+    ) -> None:
+        if retryable is None:
+            retryable = status in RETRYABLE_REQUEST_STATUSES
+        require_error_code(code, retryable)
         if type(status) is not int or status not in REQUEST_ERROR_STATUSES:
             raise ValueError(f"request error status must be one of {sorted(REQUEST_ERROR_STATUSES)}")
         if status == 413:
@@ -71,6 +94,7 @@ class RequestStatusError(ReefError):
         self.code = code
         self.status = status
         self.max_body_bytes = max_body_bytes
+        self.retryable = retryable
 
 
 class InternalError(ReefError):
@@ -78,25 +102,40 @@ class InternalError(ReefError):
 
     It names a failure of a process, an engine, a sandbox, a store or a deployment step. Its one purpose is to
     separate such a failure from a refused request: the HTTP layer does not translate it, so a route answers 500,
-    and a worker handles it as any other unexpected error.
+    and a worker handles it as any other unexpected error. Its code is ``internal_error``; no HTTP answer carries it.
     """
+
+    code = "internal_error"
 
 
 class ScenarioNotFoundError(MissingResourceError):
-    """The scenario does not exist and the caller may not create it implicitly."""
+    """The scenario does not exist and the caller may not create it implicitly. Its code is ``scenario_not_found``."""
+
+    code = "scenario_not_found"
 
 
 class ScenarioDeletedError(ResourceConflictError):
     """The scenario ID belonged to a scenario that was deleted. A scenario ID is never used again after its delete,
-    so a new scenario needs a new ID."""
+    so a new scenario needs a new ID. Its code is ``scenario_deleted``."""
+
+    code = "scenario_deleted"
 
 
 class ScenarioLimitReachedError(ResourceConflictError):
-    """The service holds its maximum number of registered scenarios. It refuses a new scenario."""
+    """The service holds its maximum number of registered scenarios. It refuses a new scenario. Its code is
+    ``scenario_limit_reached``."""
+
+    code = "scenario_limit_reached"
 
 
 class ScenarioCapacityFullError(ServiceUnavailableError):
-    """The service holds its maximum number of loaded scenarios, and too few of them are idle to unload."""
+    """The service holds its maximum number of loaded scenarios, and too few of them are idle to unload.
+
+    Its code is ``scenario_capacity_full`` and it is retryable. ``retry_after_seconds`` is the wait, in seconds,
+    that the HTTP answer gives in its ``Retry-After`` header.
+    """
+
+    code = "scenario_capacity_full"
 
     def __init__(self, message: str, *, retry_after_seconds: int = 30) -> None:
         super().__init__(message)
@@ -107,8 +146,11 @@ class ConfigError(ReefError, ValueError):
     """A configuration cannot be loaded or is invalid.
 
     Each subclass names the configuration: a deployment, a ``runtime`` section or training component, a recipe, or
-    a plugin setting. It is a ``ValueError``, so code that reads a config value can refuse it in one way.
+    a plugin setting. It is a ``ValueError``, so code that reads a config value can refuse it in one way. Its code is
+    ``invalid_config``.
     """
+
+    code = "invalid_config"
 
 
 class DeployConfigError(ConfigError):
@@ -116,15 +158,30 @@ class DeployConfigError(ConfigError):
 
 
 class InferenceUnavailableError(ServiceUnavailableError):
-    """The deployment serves no inference requests, for example one with ``inference.backend: none``."""
+    """The deployment serves no inference requests, for example one with ``inference.backend: none``.
+
+    Its code is ``inference_unavailable``. It is not retryable: the deployment config must change first.
+    """
+
+    code = "inference_unavailable"
+    retryable = False
 
 
 class CommitPendingError(ResourceConflictError):
-    """A training result waits for its scenario commit, so an activation or a new training start must wait too."""
+    """A training result waits for its scenario commit, so an activation or a new training start must wait too.
+
+    Its code is ``commit_pending``. It is retryable: the same request passes after the commit.
+    """
+
+    code = "commit_pending"
+    retryable = True
 
 
 class TrainingStartRefusedError(ReefError):
-    """A trainer cannot start training from the artifact it was given; nothing changed."""
+    """A trainer cannot start training from the artifact it was given; nothing changed. Its code is
+    ``training_start_refused``."""
+
+    code = "training_start_refused"
 
 
 class UpstreamLimit(Enum):
@@ -170,7 +227,13 @@ class UpstreamStatusError(ReefError):
     that sends a refused request again does not send this one again. The constructor raises ``ValueError`` for
     another combination. ``HttpInferenceHandler.post_json`` makes both kinds, ``TokenNativeChatHandler`` makes
     the second kind for an answer without a usable sample, and the evaluation endpoint reads the flag.
+
+    ``code`` is the value of ``limit``, or ``upstream_error`` without a limit. ``retryable`` is True when ``limit`` is
+    ``RATE``, or when there is no limit and the upstream answered 408, 429 or a 5xx; an unusable answer is not
+    retryable.
     """
+
+    code = "upstream_error"
 
     def __init__(
         self,
@@ -192,6 +255,11 @@ class UpstreamStatusError(ReefError):
         self.retry_after_seconds = retry_after_seconds
         self.limit = limit
         self.is_unusable_answer = is_unusable_answer
+        if limit is not None:
+            self.code = limit.value
+            self.retryable = limit is UpstreamLimit.RATE
+        else:
+            self.retryable = not is_unusable_answer and (status in (408, 429) or status >= 500)
 
 
 class RuntimeConfigError(ConfigError):
@@ -208,6 +276,15 @@ CONTEXT_LENGTH_EXCEEDED = f"{CONTEXT_LENGTH_EXCEEDED_CODE}: the prompt exceeds t
 #: Delivery diagnostic retained by older records that stripped the abort finish reason.
 #: Stored records keep this text and ``inference_aborted`` compares it exactly. Do not change it.
 INFERENCE_ABORT_ERROR = "upstream engine aborted the generation"
+#: The delivery errors of a stream that the client ended. Stored records keep these texts and
+#: ``unfinished_reason`` compares them exactly. Do not change them.
+CLIENT_DISCONNECT_ERROR = "the client disconnected"
+STREAM_CANCELLED_ERROR = "the stream was cancelled"
+ROUTED_DISCONNECT_ERROR = "client disconnected"
+ROUTED_CANCELLED_ERROR = "request cancelled"
+CLIENT_CUT_ERRORS = frozenset(
+    {CLIENT_DISCONNECT_ERROR, STREAM_CANCELLED_ERROR, ROUTED_DISCONNECT_ERROR, ROUTED_CANCELLED_ERROR}
+)
 
 
 def inference_aborted(response: Mapping[str, object]) -> bool:
@@ -243,7 +320,7 @@ def inference_aborted(response: Mapping[str, object]) -> bool:
 def inference_incomplete(response: Mapping[str, object]) -> bool:
     """Whether a response explicitly reports an abort or incomplete stream delivery.
 
-    Diagnostic records remain readable but cannot become training samples. Older buffered records without
+    Such a reply trains nothing (``unfinished_reason``). Older buffered records without
     delivery metadata retain their existing eligibility; a provider's own ``complete`` field is not a receipt.
     """
     delivery = response.get("stream_delivery")
@@ -252,3 +329,19 @@ def inference_incomplete(response: Mapping[str, object]) -> bool:
         or (isinstance(delivery, Mapping) and delivery.get("complete") is False)
         or (response.get("stream") is True and response.get("complete") is False)
     )
+
+
+def unfinished_reason(response: Mapping[str, object]) -> str | None:
+    """Why a recorded reply did not reach its end, as a finish reason; None for a reply that is not incomplete
+    (``inference_incomplete``).
+
+    It is ``abort`` for an engine abort, ``cancelled`` for a stream that the client ended, as when a user interrupts
+    an agent, and ``error`` for any other stream that ended early.
+    """
+    if not inference_incomplete(response):
+        return None
+    if inference_aborted(response):
+        return "abort"
+    delivery = response.get("stream_delivery")
+    error = delivery.get("error") if isinstance(delivery, Mapping) else response.get("error")
+    return "cancelled" if error in CLIENT_CUT_ERRORS else "error"

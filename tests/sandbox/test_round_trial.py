@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
@@ -14,10 +15,10 @@ from harbor.models.trial.config import TrialConfig
 from harbor.models.trial.result import AgentInfo, ExceptionInfo, TrialResult
 from harbor.models.verifier.result import VerifierResult
 
-from reef.core.recipe_rounds.manifest import read_recipe_manifest
+from reef.core.recipe_rounds.manifest import RecipeManifest, read_recipe_manifest
 from reef.core.recipe_rounds.round_task import RoundContext, RoundNetwork, RoundTask, write_round_task
-from reef.execution.sandbox.harbor_cli import failure_output
-from reef.execution.sandbox.round_trial import RoundTokens, RoundTrialError, run_round_trial
+from reef.execution.sandbox.harbor_cli import failure_output, harbor_environment
+from reef.execution.sandbox.round_trial import RoundTokens, RoundTrial, RoundTrialError, run_round_trial
 
 FAKE_HARBOR = '''#!{python}
 """A stand in for harbor: records its arguments and the round's variables, then writes the trial of its script."""
@@ -40,12 +41,12 @@ for relative, text in script.get("files", {{}}).items():
 '''
 
 
-def trial_result(*, rewards=None, error=None) -> str:
+def trial_result(*, rewards=None, error=None, error_type="AgentTimeoutError") -> str:
     """A Harbor trial result as JSON, with ``rewards`` and an exception of the message ``error``."""
     exception = None
     if error is not None:
         exception = ExceptionInfo(
-            exception_type="AgentTimeoutError",
+            exception_type=error_type,
             exception_message=error,
             exception_traceback="",
             occurred_at=datetime(2026, 12, 20, tzinfo=UTC),
@@ -74,7 +75,7 @@ def fake_harbor(tmp_path: Path, **script: object) -> tuple[str, Path]:
     return str(path), record_path
 
 
-def round_task(tmp_path: Path, *, tests: bool = True):
+def round_task(tmp_path: Path, *, tests: bool = True) -> tuple[RoundTask, RecipeManifest]:
     """Write a recipe with a carry path and one secret, and the task of its round 0."""
     recipe = tmp_path / "recipe"
     (recipe / "environment").mkdir(parents=True)
@@ -92,8 +93,24 @@ def round_task(tmp_path: Path, *, tests: bool = True):
     (recipe / "recipe.yml").write_text(manifest_text)
     manifest = read_recipe_manifest(recipe)
     context = RoundContext("demo", "1", 0, 1, None, None, {}, manifest.budget)
-    task = write_round_task(recipe, manifest, context, RoundNetwork("http://api.test"), tmp_path / "round")
+    task = write_round_task(
+        recipe, manifest, context, RoundNetwork("http://api.test", "http://api.test/models"), tmp_path / "round"
+    )
     return task, manifest
+
+
+def run_round(tmp_path: Path, harbor: str, task: RoundTask, manifest: RecipeManifest) -> RoundTrial:
+    """Run ``task`` as a trial of the stand-in ``harbor``, with its jobs and the recipe's one secret."""
+    return run_round_trial(
+        task,
+        manifest,
+        TOKENS,
+        tmp_path / "jobs",
+        harbor=harbor,
+        timeout_seconds=30,
+        environment="docker",
+        secrets={"E2B_API_KEY": "e2b-key"},
+    )
 
 
 TOKENS = RoundTokens(src="src-token", tests="tests-token")
@@ -107,16 +124,7 @@ def test_a_round_gives_harbor_the_tokens_and_secrets_and_reads_the_decision(tmp_
     files = {"verifier/decision.json": DECISION, "artifacts/workspace/notes/idea.md": "lower the lr\n"}
     harbor, record_path = fake_harbor(tmp_path, result=trial_result(rewards={"reward": 0.7}), files=files)
 
-    trial = run_round_trial(
-        task,
-        manifest,
-        TOKENS,
-        tmp_path / "jobs",
-        harbor=harbor,
-        timeout_seconds=30,
-        environment="docker",
-        secrets={"E2B_API_KEY": "e2b-key"},
-    )
+    trial = run_round(tmp_path, harbor, task, manifest)
 
     record = json.loads(record_path.read_text())
     assert record["arguments"] == [
@@ -139,16 +147,7 @@ def test_a_round_without_tests_runs_with_verification_off_and_has_no_check(tmp_p
     task, manifest = round_task(tmp_path, tests=False)
     harbor, record_path = fake_harbor(tmp_path, result=trial_result())
 
-    trial = run_round_trial(
-        task,
-        manifest,
-        TOKENS,
-        tmp_path / "jobs",
-        harbor=harbor,
-        timeout_seconds=30,
-        environment="docker",
-        secrets={"E2B_API_KEY": "e2b-key"},
-    )
+    trial = run_round(tmp_path, harbor, task, manifest)
 
     assert json.loads(record_path.read_text())["arguments"][-2:] == ["--yes", "--disable-verification"]
     assert trial.check is None and trial.src_error is None
@@ -159,31 +158,15 @@ def test_a_failed_src_is_the_round_error(tmp_path):
     task, manifest = round_task(tmp_path)
     timeout = trial_result(error="src ran 60 s")
     harbor, _ = fake_harbor(tmp_path, result=timeout)
-    trial = run_round_trial(
-        task,
-        manifest,
-        TOKENS,
-        tmp_path / "jobs",
-        harbor=harbor,
-        timeout_seconds=30,
-        environment="docker",
-        secrets={"E2B_API_KEY": "k"},
-    )
+    trial = run_round(tmp_path, harbor, task, manifest)
     assert trial.src_error == "AgentTimeoutError: src ran 60 s"
     assert trial.check is not None and trial.check.activate is None
 
     files = {"agent/exit-code.txt": "2\n", "agent/oracle.txt": "training\nKeyError: 'lr'\n"}
-    harbor, _ = fake_harbor(tmp_path / "second", result=trial_result(rewards={"reward": 0.0}), files=files)
-    trial = run_round_trial(
-        task,
-        manifest,
-        TOKENS,
-        tmp_path / "second-jobs",
-        harbor=harbor,
-        timeout_seconds=30,
-        environment="docker",
-        secrets={"E2B_API_KEY": "k"},
-    )
+    # Harbor's own error of the exit names the code alone; the round names what the script printed last.
+    exited = trial_result(error="Oracle solution exited with code 2", error_type="NonZeroAgentExitCodeError")
+    harbor, _ = fake_harbor(tmp_path / "second", result=exited, files=files)
+    trial = run_round(tmp_path / "second", harbor, task, manifest)
     assert trial.src_error == "src exited 2: KeyError: 'lr'"
 
 
@@ -194,16 +177,7 @@ def test_a_round_refuses_wrong_secrets_and_reports_a_failed_harbor(tmp_path):
     with pytest.raises(ValueError, match=r"needs the secrets \['E2B_API_KEY'\]"):
         run_round_trial(task, manifest, TOKENS, tmp_path / "jobs", harbor=harbor, timeout_seconds=30)
     with pytest.raises(RoundTrialError, match="exited 3: docker daemon is not running"):
-        run_round_trial(
-            task,
-            manifest,
-            TOKENS,
-            tmp_path / "jobs",
-            harbor=harbor,
-            timeout_seconds=30,
-            environment="docker",
-            secrets={"E2B_API_KEY": "k"},
-        )
+        run_round(tmp_path, harbor, task, manifest)
 
 
 @pytest.mark.unit
@@ -213,6 +187,18 @@ def test_a_failed_harbor_run_names_the_end_of_both_streams():
     assert failure_output("Unknown option 'task_directory'.\n", "") == "stdout: Unknown option 'task_directory'."
     assert failure_output("table", " docker daemon is not running\n") == "docker daemon is not running | stdout: table"
     assert failure_output("", "x" * 600) == "x" * 500
+
+
+@pytest.mark.unit
+def test_an_error_of_harbors_command_line_reads_as_a_plain_traceback():
+    """Harbor's command line is a Typer application, which draws an error in a box unless its environment refuses."""
+    program = "import typer\ndef run():\n    raise ModuleNotFoundError('no dockerfile_parse')\ntyper.run(run)"
+    run = subprocess.run(
+        [sys.executable, "-c", program], env=harbor_environment(), capture_output=True, text=True, check=False
+    )
+    assert run.returncode == 1
+    text = failure_output(run.stdout, run.stderr)
+    assert text.endswith("ModuleNotFoundError: no dockerfile_parse") and "│" not in text
 
 
 @pytest.mark.unit
@@ -243,13 +229,4 @@ def test_a_round_reads_relative_paths_against_the_working_directory(tmp_path, mo
 def test_a_harbor_that_cannot_start_is_a_round_trial_error(tmp_path):
     task, manifest = round_task(tmp_path)
     with pytest.raises(RoundTrialError, match="Harbor did not start"):
-        run_round_trial(
-            task,
-            manifest,
-            TOKENS,
-            tmp_path / "jobs",
-            harbor=str(tmp_path / "no-harbor"),
-            timeout_seconds=30,
-            environment="docker",
-            secrets={"E2B_API_KEY": "k"},
-        )
+        run_round(tmp_path, str(tmp_path / "no-harbor"), task, manifest)

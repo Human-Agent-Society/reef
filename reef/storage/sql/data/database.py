@@ -20,7 +20,6 @@ from sqlalchemy.sql.elements import ColumnElement
 
 from reef.core.trajectory.atif_calls import provider_payload
 from reef.protocol.base import ReefError
-from reef.storage.data.item_kinds import LEGACY_HARNESS_KIND
 from reef.storage.data.items import StoredItem
 from reef.storage.data.segments import (
     DirectoryStore,
@@ -54,7 +53,7 @@ class SQLDataDatabase(ABC):
     def __init__(
         self,
         tables: tuple[
-            Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table
+            Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table
         ],
         task_files: TaskFileStore,
         segments: SegmentStore | None,
@@ -75,6 +74,7 @@ class SQLDataDatabase(ABC):
             self.call_totals_table,
             self.call_total_fill_table,
             self.stored_sets_table,
+            self.segment_reclaim_table,
         ) = tables
         self.task_files = task_files
         self.segments = segments
@@ -232,12 +232,6 @@ class SQLDataDatabase(ABC):
         for row in rows:
             text = texts.get(int(row["sequence"]), row["content_json"])
             item_content = None if text is None else json.loads(text)
-            if (
-                row["kind"] == "artifact"
-                and item_content is not None
-                and item_content.get("kind") == LEGACY_HARNESS_KIND
-            ):
-                item_content["kind"] = "harness"
             if item_content is not None and row["message_field"] is not None:
                 item_content["payload"] = provider_payload(contents[int(row["sequence"])].atif_call())
             items.append(
@@ -255,14 +249,15 @@ class SQLDataDatabase(ABC):
     def metadata_of(self, connection: Connection, owner: str, sequences: Sequence[int]) -> dict[int, dict[str, Any]]:
         """The metadata of the items of ``owner`` with ``sequences``, by sequence."""
         items = self.items_table
-        return {
-            int(sequence): json.loads(text)
+        metadata: dict[int, dict[str, Any]] = {}
+        for batch in batches(dict.fromkeys(sequences)):
             for sequence, text in connection.execute(
                 select(items.c.sequence, items.c.metadata_json).where(
-                    items.c.owner == owner, items.c.sequence.in_(list(sequences))
+                    items.c.owner == owner, items.c.sequence.in_(batch)
                 )
-            )
-        }
+            ):
+                metadata[int(sequence)] = json.loads(text)
+        return metadata
 
     def check_segments(self, connection: Connection, owner: str, segment_ids: Iterable[str]) -> None:
         """Keep each staged file available until its publication commits.
@@ -290,24 +285,28 @@ class SQLDataDatabase(ABC):
         """Write ``lines`` as a new segment of ``partition``, and return the place of each line.
 
         The ``data_segment`` row commits before the segment is written, so ``maintain`` deletes the segment later
-        when no row comes to use it.
+        when no row comes to use it. The write holds no database transaction or lock. After it, the row must still be
+        in ``data_segment``: then a later delete of the segment finds the written bytes. Without the row, a delete
+        started while the write ran and can have ended before the bytes were there, so this call deletes them and
+        raises ``SegmentNotFoundError``.
         """
         segment_id = uuid.uuid4().hex
         data, places = segment_lines(segment_id, lines)
+        segment = self.segment_table
         with self.transaction() as connection:
             connection.execute(
-                insert(self.segment_table).values(
+                insert(segment).values(
                     owner=partition.partition, segment_id=segment_id, created_at=time.time(), byte_count=len(data)
                 )
             )
-        with self.transaction() as connection:
-            segment = self.segment_table
+        partition.store.write(partition.partition, segment_id, data)
+        with self.transaction(read_only=True) as connection:
             staged = connection.scalar(
-                select(segment.c.segment_id)
-                .where(segment.c.owner == partition.partition, segment.c.segment_id == segment_id)
-                .with_for_update(read=True)
+                select(segment.c.segment_id).where(
+                    segment.c.owner == partition.partition, segment.c.segment_id == segment_id
+                )
             )
-            if staged is None:
-                raise SegmentNotFoundError(f"segment {segment_id!r} was reclaimed before its write")
-            partition.store.write(partition.partition, segment_id, data)
+        if staged is None:
+            partition.store.delete(partition.partition, segment_id)
+            raise SegmentNotFoundError(f"segment {segment_id!r} was reclaimed during its write")
         return places

@@ -18,9 +18,22 @@ recipes/basic/run.sh
 `run.sh` starts `reef serve` with `external-provider.yaml` and its state in `work/`, waits for `/healthz`, and runs
 `run.py`. `run.py` prints `rollout reward: ...`. The service log is `work/reef.log`.
 
-`reef serve -c recipes/basic/local-sglang.yaml` starts the same record-only deployment on a local SGLang engine. Set
-`MODEL` in `run.py` to a Hugging Face repository or a model directory, such as `Qwen/Qwen2.5-7B-Instruct`. The engine
-starts with that model when the scenario first serves, and serves only that model.
+### With a local model
+
+[`local-sglang.yaml`](local-sglang.yaml) is the same record-only deployment on a local SGLang engine, which needs a GPU.
+`run.sh` does not use it, so start the two parts yourself:
+
+1. Set `MODEL` in `run.py` to a Hugging Face repository or a model directory, such as `Qwen/Qwen2.5-7B-Instruct`.
+2. Start Reef. The harness always sends the token `reef-local`, so let Reef listen on this machine only:
+
+   ```bash
+   export REEF_TOKEN=reef-local
+   reef serve -c recipes/basic/local-sglang.yaml --reef.host 127.0.0.1
+   ```
+
+3. When `/healthz` answers, run `python recipes/basic/run.py` in a second terminal.
+
+The engine starts with that model when the scenario first serves, and serves only that model.
 
 ## How it works
 
@@ -47,4 +60,5 @@ basic/
   pyproject.toml           makes harness/ importable
 ```
 
-The test is [`tests/contributing/test_example_startup.py`](../../tests/contributing/test_example_startup.py).
+The tests are [`test_example_startup.py`](../../tests/contributing/test_example_startup.py) and
+[`test_example_entrypoints.py`](../../tests/contributing/test_example_entrypoints.py) in `tests/contributing/`.

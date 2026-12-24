@@ -1079,11 +1079,11 @@ def test_a_cold_replay_holds_a_few_pages_of_call_bodies_and_keeps_none(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Keep twelve pages of calls plus their reports. Short pages limit the cost of tracing decoded bodies.
-    page_size, call_count = 64, 8
+    page_size, call_count = 32, 8
     session_count = 12 * page_size // call_count
     scenario_store, _ = scenario_session(tmp_path)
     for index in range(session_count):
-        calls = source_calls(f"s{index}", call_count, filler="x" * 2000)
+        calls = source_calls(f"s{index}", call_count, filler="x" * 5000)
         scenario_store.records.append_many([*calls, source_report(f"s{index}", calls)])
     all_bodies = decoded_bytes(scenario_store.records, "tasks")
     worker = DeferredGenerations()
@@ -1393,21 +1393,29 @@ def test_a_generation_checks_up_to_validation_concurrency_candidates_at_once(
 
 
 @pytest.mark.unit
-def test_a_generation_past_its_deadline_stops_the_checks_that_run(tmp_path: Path) -> None:
-    task_generator = OverlapGenerator([generated(0, 0, 1, 2, 3)], delay=0.3)
+def test_a_generation_past_its_deadline_stops_the_checks_that_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    task_generator = OverlapGenerator([generated(0, 0, 1, 2, 3)], delay=3600)
     worker = DeferredGenerations()
-    p, _ = rounds(tmp_path, task_generator, worker=worker, validation_concurrency=2, generation_deadline_seconds=0.1)
+    p, _ = rounds(tmp_path, task_generator, worker=worker, validation_concurrency=2, generation_deadline_seconds=60)
     p.ready(BATCH_SIZE)
     (job,) = worker.waiting
 
-    async def generation_then_wait() -> None:
-        await generation_runner(p).run(job)
-        # A check left running would end within this wait.
-        await asyncio.sleep(0.5)
+    async def expire_after_two_checks_start() -> None:
+        generation = asyncio.create_task(generation_runner(p).run(job))
+        async with asyncio.timeout(30):
+            while task_generator.in_flight < 2:
+                await asyncio.sleep(0)
+        loop = asyncio.get_running_loop()
+        loop_time = loop.time
+        monkeypatch.setattr(loop, "time", lambda: loop_time() + 61)
+        ended, _ = await asyncio.wait([generation], timeout=5)
+        assert ended and not generation.result().is_complete
+        assert task_generator.in_flight == 0, "no check runs past the deadline"
 
-    asyncio.run(generation_then_wait())
-    assert task_generator.validated == [], "no check ran past the deadline"
-    assert task_generator.in_flight == 0
+    asyncio.run(expire_after_two_checks_start())
+    assert task_generator.validated == [] and task_generator.most_in_flight == 2
     assert task_stage(p).task_store.generation(0).pending_indices == (0, 1, 2, 3)
     p.close()
 
@@ -1426,20 +1434,35 @@ def test_after_a_check_that_raises_no_further_check_starts(
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("generator_type", [ScriptedGenerator, OverlapGenerator])
-def test_one_check_at_a_time_runs_in_candidate_order_with_copies_apart(
-    tmp_path: Path, generator_type: type[ScriptedGenerator]
-) -> None:
+def test_one_check_at_a_time_runs_in_candidate_order_with_copies_apart(tmp_path: Path) -> None:
     # The candidates are A, B, A, C; the first A is invalid, so its copy is checked again in its own turn.
-    task_generator = generator_type([generated(0, 0, 1, 0, 3)], invalid={"harbor-00000-000": "no tests"})
+    task_generator = OverlapGenerator([generated(0, 0, 1, 0, 3)], invalid={"harbor-00000-000": "no tests"})
     p, _ = rounds(tmp_path, task_generator, rounds=1)
     looked(p)
     assert task_generator.validated == ["harbor-00000-000", "harbor-00000-001", "harbor-00000-000", "harbor-00000-003"]
 
 
 @pytest.mark.unit
+class RaisesFirstGenerator(OverlapGenerator):
+    """An overlapping generator whose other checks end only after the failing check raised, whichever check's task
+    file was read first."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.raised = asyncio.Event()
+
+    async def validate(self, task: HarborTask) -> TaskValidationResult:
+        if task.name == self.failing:
+            try:
+                return await super().validate(task)
+            finally:
+                self.raised.set()
+        await self.raised.wait()
+        return await super().validate(task)
+
+
 def test_a_check_that_raises_ends_the_attempt_when_the_checks_that_run_with_it_end(tmp_path: Path) -> None:
-    task_generator = OverlapGenerator([generated(0, 0, 1, 2, 3)], failing="harbor-00000-000")
+    task_generator = RaisesFirstGenerator([generated(0, 0, 1, 2, 3)], failing="harbor-00000-000")
     p, _ = rounds(tmp_path, task_generator, rounds=1, validation_concurrency=2, generation_attempts=1)
     assert not looked(p), "a generation whose attempts ran out hands out none of its tasks"
     assert "the checks could not run" in p.status()["task_generation"]["last_error"]

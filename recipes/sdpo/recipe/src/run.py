@@ -4,21 +4,24 @@
 Each round does two things, in this order:
 
 1. When the round before started a training job, propose its artifact once the job finished. A recipe without tests
-   serves the last candidate of a round, so each new version serves.
+   serves the last candidate of a round, so each new version serves once Reef decides the round. The round that
+   proposes starts no job: the next round finds the new version as its serving artifact.
 2. Read the reports after the cursor, the last report that a job took, with the place of each in its step's grid:
-   its step, its group (the question) and its rollout (the attempt). Once one step holds an attempt at each place,
-   one artifact sampled all of them, and the attempts at each question had one request, write each attempt's teacher
-   request: the question, then the reply of the first correct sibling, in the SDPO reference's reprompt template.
-   An attempt whose teacher would read nothing more than the student has the weight 0. Register the step with these
-   requests and train the built-in ``sdpo`` objective on it, then move the cursor past the last report read. The
-   reports of a step that did not complete before it are left: they are of an older version. The next round opens
-   when the job ends; without a job, it opens when a report came after the last one read for each place that the
-   most complete step is missing, and reads again from the cursor.
+   its step, its group (the question) and its rollout (the attempt). A stale attempt takes no place: one whose call
+   no version made that served at most ``max_artifact_lag`` versions before the serving one. So a step with such an
+   attempt does not train, in whole or in part. Once one step holds an attempt at each place, one artifact sampled
+   all of them, and the attempts at each question had one request, write each attempt's teacher request: the
+   question, then the reply of the first correct sibling, in the SDPO reference's reprompt template. An attempt
+   whose teacher would read nothing more than the student has the weight 0. Register the step with these requests
+   and train the built-in ``sdpo`` objective on it, then move the cursor past the last report read. The reports of a
+   step that did not complete before it are left: they are of an older version. The next round opens when the job
+   ends; without a job, it opens when a report came after the last one read for each place that the most complete
+   step is missing, and reads again from the cursor.
 
-The script keeps only the cursor from one round to the next, no record ID: retention may remove records, and the
-next round reads what the scenario still keeps. A round that fails runs again as its next attempt. The round's plan
-is kept in the script's state the first time, so an attempt repeats the same calls with the same keys, and Reef
-answers each repeat with what the first call did.
+The script keeps the cursor and the versions that served from one round to the next, no record ID: retention may
+remove records, and the next round reads what the scenario still keeps. A round that fails runs again as its next
+attempt. The round's plan is kept in the script's state the first time, so an attempt repeats the same calls with
+the same keys, and Reef answers each repeat with what the first call did.
 """
 
 import math
@@ -47,8 +50,11 @@ allow_own_success = bool(config.get("allow_own_success_as_demonstration", False)
 remove_thinking = bool(config.get("remove_thinking_from_demonstration", True))
 include_feedback = bool(config.get("include_environment_feedback", False))
 feedback_only_without_solution = bool(config.get("environment_feedback_only_without_solution", True))
+max_artifact_lag = int(config.get("max_artifact_lag", 0))
 job_parameters = dict(config.get("job_parameters", {}))
 number = reef.round.round
+if max_artifact_lag < 0:
+    raise SystemExit("max_artifact_lag is from 0")
 if groups_per_step * rollouts_per_group > SET_RECORDS:
     # One set holds the whole step.
     raise SystemExit(f"groups_per_step times rollouts_per_group is at most {SET_RECORDS}, the records of one set")
@@ -107,6 +113,16 @@ def attempt_of(report_id: str) -> dict | None:
         "artifact": called.get("artifact_id"),
         "call": call,
     }
+
+
+def served_versions() -> list[str]:
+    """The versions that the rounds of this run found serving, oldest first, the serving one last: at most
+    ``max_artifact_lag + 1`` of them. Empty while the runtime has none: no sample is stale then."""
+    versions = list(reef.state.get("versions", []))
+    serving = reef.round.serving_artifact
+    if serving is not None and (not versions or versions[-1] != serving):
+        versions.append(serving)
+    return versions[-(max_artifact_lag + 1) :]
 
 
 def step_trains(attempts: dict) -> bool:
@@ -169,8 +185,9 @@ def teacher_records(attempts: dict) -> list[dict]:
 
 def make_plan() -> dict:
     """What this round does, from the state that the rounds before left: the key of the last job, and the cursor,
-    ``through``, the sequence of the last report that a job took."""
+    ``through``, the sequence of the last report that a job took, and the versions that served."""
     plan: dict = {"propose": None, "train": None, "through": reef.state.get("through", 0)}
+    versions = plan["versions"] = served_versions()
     training_key = reef.state.get("training")
     if training_key is not None:
         training = reef.training(training_key)
@@ -178,7 +195,9 @@ def make_plan() -> dict:
             # The next round opens when the job ends; this one only waits on.
             return {**plan, "wait": training_key}
         if training.state == "finished" and training.artifact_id is not None:
-            plan["propose"] = training.artifact_id
+            # The candidate serves once Reef decides this round, and the next job trains on from it. The next round
+            # chooses the reports of that job, against the version that serves then.
+            return {**plan, "propose": training.artifact_id}
     # The attempt at each place of each step's grid, by step; the first report of a place counts.
     steps: dict[int, dict[tuple[int, int], dict]] = {}
     # The complete steps that do not train: they never will.
@@ -189,6 +208,9 @@ def make_plan() -> dict:
         plan["read"] = report["sequence"]
         attempt = attempt_of(report["agent_record_id"])
         if attempt is None or attempt["step"] in failed:
+            continue
+        if versions and attempt["artifact"] not in versions:
+            # A stale attempt takes no place: a step that an older version sampled does not complete.
             continue
         attempts = steps.setdefault(attempt["step"], {})
         attempts.setdefault(attempt["place"], attempt)
@@ -217,6 +239,12 @@ if plan.get("wait") is not None:
     raise SystemExit(0)
 if plan["propose"] is not None:
     reef.propose(plan["propose"])
+    reef.state.update(training=None, through=plan["through"], versions=plan["versions"])
+    # The next round opens once the reports after the cursor can fill a job.
+    reef.resume_when(
+        new_records=groups_per_step * rollouts_per_group, after_sequence=plan["through"], request_type="report"
+    )
+    raise SystemExit(0)
 made = None
 if plan["train"] is not None:
     # An attempt that stopped after the registration left the set, also when retention removed a report since.
@@ -235,18 +263,18 @@ if plan["train"] is not None and made is None:
         # Retention removed a report of the step since the round planned: the step no longer trains.
         plan = {**plan, "train": None, "missing": groups_per_step * rollouts_per_group, "read": plan["through"]}
 if made is None:
-    reef.state.update(training=None, through=plan["through"])
+    reef.state.update(training=None, through=plan["through"], versions=plan["versions"])
     # The next round opens once a report came after the last one read for each place that the most complete step is
     # missing, and reads again from the cursor.
     reef.resume_when(new_records=plan["missing"], after_sequence=plan["read"], request_type="report")
 elif made.trajectory_count != made.records:
     # Reef made no sample of some of the step's reports, such as of reports that retention removed (made.skipped): a
     # part of a step does not train. The cursor moves past the step all the same.
-    reef.state.update(training=None, through=plan["through"])
+    reef.state.update(training=None, through=plan["through"], versions=plan["versions"])
     reef.resume_when(
         new_records=groups_per_step * rollouts_per_group, after_sequence=plan["through"], request_type="report"
     )
 else:
     reef.train(key=f"round-{number}-job", sets=[made], objective="sdpo", parameters=job_parameters)
-    reef.state.update(training=f"round-{number}-job", through=plan["through"])
+    reef.state.update(training=f"round-{number}-job", through=plan["through"], versions=plan["versions"])
     reef.resume_when(done=f"round-{number}-job")

@@ -5,12 +5,13 @@ import pytest
 from reef.control.ingest import member_share, replay_selection, resolve_selection
 from reef.control.recipe.interface.plan import JobPlan, JobPlanEntry
 from reef.control.trainers.memory_store import memory_data_store
-from reef.control.trainers.pipeline_job_data import PlanBatches, repeated
+from reef.control.trainers.pipeline_job_data import PlanBatches
 from reef.core.training_request import TrainingRequest, request_parameter
 from reef.protocol.base import MessageError
 from reef.protocol.samples import TrajectorySample
 from reef.protocol.training import JobData, request_sets, trajectory_groups
 from reef.storage.data.items import NewItem
+from reef.storage.data.job_data import repeated_sample
 from reef.storage.scenario.records import RecordConflictError
 from reef.storage.scenario.samples import memory_samples
 
@@ -98,6 +99,78 @@ def test_a_fraction_selects_that_share_and_the_same_one_for_the_same_request():
     assert len(resolve_selection(request, request_sets([{"name": "long", "repeat": 0.01}]), samples).samples) == 1
 
 
+def test_a_fraction_above_one_trains_a_share_one_time_more():
+    samples = trajectory_samples(long="abcdefghij", other="z")
+    request = TrainingRequest("fit", "", "", id="fit")
+    for repeat, base, more in ((1.3, 1, 3), (2.5, 2, 5)):
+        sets = request_sets([{"name": "other"}, {"name": "long", "repeat": repeat}])
+        saved = resolve_selection(request, sets, samples)
+        assert saved.samples == ("z", *"abcdefghij")
+        counts = [saved.repeated_samples.get(name, 1) for name in saved.samples]
+        assert counts[0] == 1
+        assert sorted(counts[1:]) == [base] * (10 - more) + [base + 1] * more
+        stored = TrainingRequest.from_json(saved.to_json(), request_id="fit")
+        assert stored == saved
+        assert "extra_positions" not in request_parameter(saved)
+        # A retry keeps the share that the first send chose.
+        assert replay_selection(request, sets, stored) == saved
+
+
+def test_a_repeat_has_no_upper_limit():
+    samples = trajectory_samples(short="ab")
+    request = TrainingRequest("fit", "", "", id="fit")
+    saved = resolve_selection(request, request_sets([{"name": "short", "repeat": 5000}]), samples)
+    assert saved.repeated_samples == {"a": 5000, "b": 5000}
+
+
+def test_equal_fractions_choose_equal_shares():
+    samples = trajectory_samples(long="abcde")
+    request = TrainingRequest("fit", "", "", id="fit")
+    shares = {
+        resolve_selection(request, request_sets([{"name": "long", "repeat": repeat}]), samples).extra_positions
+        for repeat in (1.3, 2.3, 7.3)
+    }
+    assert len(shares) == 1
+
+
+def test_a_share_below_one_keeps_its_precision():
+    samples = trajectory_samples(long="abcdefghijklmno")
+    request = TrainingRequest("fit", "", "", id="fit")
+    # 15 * (1 / 6) is just below 2.5, and rounds to 2.
+    assert len(resolve_selection(request, request_sets([{"name": "long", "repeat": 1 / 6}]), samples).samples) == 2
+
+
+def test_a_caller_cannot_send_the_extra_positions():
+    with pytest.raises(MessageError, match="with sets"):
+        TrainingRequest.from_command({"text": "fit", "session": "", "artifact_id": "", "extra_positions": [0]})
+
+
+def test_the_extra_share_keeps_a_comparison_group_whole():
+    samples = memory_samples("s", memory_data_store())
+    for index in range(12):
+        metadata = {"kind": "trajectory", "trajectory_sets": ["one"], "group_id": f"g{index // 3}"}
+        samples.data.create("s", [NewItem(f"t{index:02}", TRAJECTORY, metadata)])
+    request = TrainingRequest("fit", "", "", id="fit")
+    saved = resolve_selection(request, request_sets([{"name": "one", "repeat": 1.5}]), samples)
+    assert len(saved.extra_positions) == 6
+    assert len({position // 3 for position in saved.extra_positions}) == 2
+
+
+@pytest.mark.parametrize("extra", [[0, 0], [2], [-1], [True], ["0"], [1], None, 1])
+def test_extra_positions_belong_to_a_source_with_a_fractional_repeat(extra):
+    request = TrainingRequest("fit", "", "", samples=("x", "y")).to_json()
+    sources = [
+        {"kind": "set", "name": "a", "repeat": 1.5, "positions": [0]},
+        {"kind": "set", "name": "b", "repeat": 2, "positions": [1]},
+    ]
+    assert TrainingRequest.from_json({**request, "sources": sources, "extra_positions": [0]}).repeated_samples == {
+        "x": 2,
+        "y": 2,
+    }
+    with pytest.raises(MessageError, match="extra"):
+        TrainingRequest.from_json({**request, "sources": sources, "extra_positions": extra})
+
+
 def test_a_share_keeps_a_comparison_group_whole():
     groups = {f"{group}{index}": group for group in "abcdef" for index in range(4)}
     chosen = member_share(groups, 0.5, "seed")
@@ -125,7 +198,7 @@ def test_sets_cannot_split_the_copies_of_a_comparison_group():
         sets = request_sets([{"name": "one", "repeat": first}, {"name": "two", "repeat": second}])
         return resolve_selection(request, sets, samples)
 
-    for first, second in ((2, 1), (0.5, 0.5)):
+    for first, second in ((2, 1), (0.5, 0.5), (1.5, 1.5)):
         with pytest.raises(ValueError, match="group"):
             resolved(first, second)
     assert resolved(2, 2).repeated_samples == {"a": 2, "b": 2}
@@ -142,7 +215,7 @@ def test_a_group_that_the_recipe_makes_of_two_sets_needs_one_repeat():
             with pytest.raises(ValueError, match="same repeat"):
                 PlanBatches.of(samples, plan, resolved, "d")
         else:
-            assert PlanBatches.of(samples, plan, resolved, "d").copies == (0, 1)
+            assert PlanBatches.of(samples, plan, resolved, "d").read_repeats(0) == (2, 2)
 
 
 def test_a_retry_of_a_request_without_sources_cannot_add_a_repeat():
@@ -163,12 +236,12 @@ def test_the_group_of_an_upload_does_not_keep_its_share_together():
 
 
 def test_a_copied_group_never_takes_the_name_of_another_group():
-    rows = tuple(TrajectorySample(TRAJECTORY, group_id=group) for group in ("g", "g#2", "g#2", "h"))
-    data = JobData("d", repeated(rows, 0) + repeated(rows, 1) + repeated(rows, 2))
+    rows = [TrajectorySample(TRAJECTORY, group_id=group) for group in ("g", "g#2", "g#2", "h")]
+    data = JobData("d", tuple(repeated_sample(row, copy) for copy in range(3) for row in rows))
     assert [len(group) for group in trajectory_groups(data)] == [1, 2, 1] * 3
 
 
-@pytest.mark.parametrize("repeat", [0, -1, 101, 1.5, 2.0, 0.0, float("nan"), True, "2", None])
+@pytest.mark.parametrize("repeat", [0, -1, -0.5, 2.0, 0.0, float("nan"), float("inf"), True, "2", None])
 def test_a_repeat_outside_its_range_is_refused(repeat):
     with pytest.raises(MessageError, match="repeat must be"):
         request_sets([{"name": "a", "repeat": repeat}])

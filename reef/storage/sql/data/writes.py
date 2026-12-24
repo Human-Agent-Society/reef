@@ -6,7 +6,7 @@ import json
 import tempfile
 import uuid
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from contextlib import AbstractContextManager, contextmanager, nullcontext
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from threading import Event, Lock
@@ -19,7 +19,7 @@ from reef.core.trajectory.atif_calls import call_shape
 from reef.core.trajectory.index import ParentCandidate, call_key
 from reef.core.work.data import check_owner
 from reef.protocol.base import ReefError, canonical_json
-from reef.storage.data.item_kinds import LEGACY_HARNESS_KIND, TaskFilesReference, json_digest
+from reef.storage.data.item_kinds import TaskFilesReference
 from reef.storage.data.item_writes import (
     generation_origin,
     prepared_items,
@@ -27,7 +27,14 @@ from reef.storage.data.item_writes import (
     replaced_trajectory_digest,
 )
 from reef.storage.data.items import ItemConflictError, ItemNotFoundError, NewItem, ScenarioArchivedError, StoredItem
-from reef.storage.data.metadata import check_item_id, declared_item_id, patched_metadata, record_link_scope
+from reef.storage.data.metadata import (
+    ListChange,
+    changed_lists,
+    check_item_id,
+    declared_item_id,
+    patched_metadata,
+    record_link_scope,
+)
 from reef.storage.data.segments import SegmentLine
 from reef.storage.data.sets import SET_KEYS, check_set_key, held_sets
 from reef.storage.sql.data.call_totals import CallTotals
@@ -42,14 +49,6 @@ from reef.storage.sql.tables import batches
 CREATE_SEGMENT_BYTES = 2**20
 #: The most items that one transaction of a group commit writes.
 GROUP_COMMIT_ITEMS = 200
-
-
-def same_harness_digest(content: object, digest: str) -> bool:
-    """Does the stored digest match this artifact with only the other harness spelling?"""
-    if not isinstance(content, Mapping) or content.get("kind") not in ("harness", LEGACY_HARNESS_KIND):
-        return False
-    other = "harness" if content["kind"] == LEGACY_HARNESS_KIND else LEGACY_HARNESS_KIND
-    return json_digest({**content, "kind": other}) == digest
 
 
 def trajectory_batches[T](values: Iterable[tuple[T, int]]) -> Iterator[list[T]]:
@@ -203,22 +202,6 @@ class ItemWrites:
             raise ReefError("the transaction of this create stopped before it wrote the items")
         return pending.outcome
 
-    @contextmanager
-    def create_transaction(
-        self, owner: str, items: Sequence[NewItem], *, generation: str | None = None
-    ) -> Iterator[tuple[Connection, tuple[StoredItem, ...]]]:
-        """Prepare the items, then yield their open write transaction and provisional results.
-
-        Write related rows on the given connection. Leave commit and rollback to the store.
-        An exception in the block rolls back both writes. Prepared files can remain unreferenced.
-        """
-        pending = self.prepare_create(owner, items, generation)
-        with self.database.transaction() as connection:
-            stored: tuple[StoredItem, ...] = ()
-            if pending.prepared:
-                (stored,) = self.write_creates(owner, [pending], nullcontext(connection))
-            yield connection, stored
-
     def replace_trajectories(self, owner: str, items: Iterable[NewItem], previous_ids: Sequence[str]) -> None:
         """Prepare each trajectory without locking readers or retaining the other documents. Write the prepared
         rows and remove the previous items in one transaction. Segment files from an interrupted preparation are
@@ -349,19 +332,17 @@ class ItemWrites:
                 ],
                 {key: list(found.values()) for key, found in parents.items()},
             )
-            # Check every create against the first row for this ID, including concurrent retries. Only the
-            # spelling of the harness kind can differ. A conflict rolls back all inserts of this batch.
+            # Check every create against the first row for this ID, including concurrent retries. A conflict rolls
+            # back all inserts of this batch.
             kept = [item_id for item_id in values if item_id not in sequences]
             stored_rows = self.database.rows(connection, owner, kept) if kept else {}
             stored = {
                 item.item_id: item
                 for item in self.database.stored_items(connection, owner, list(stored_rows.values()), content=False)
             }
-            for item, metadata, digest in prepared:
+            for item, _, digest in prepared:
                 row = stored_rows[item.item_id] if item.item_id in stored_rows else values[item.item_id]
-                if digest != row["digest"] and not (
-                    metadata["kind"] == row["kind"] == "artifact" and same_harness_digest(item.content, row["digest"])
-                ):
+                if digest != row["digest"]:
                     raise ItemConflictError(f"item {item.item_id!r} of {owner!r} is stored with other content")
             return [
                 tuple(
@@ -386,15 +367,19 @@ class ItemWrites:
     def update(self, owner: str, item_ids: Sequence[str], patch: Mapping[str, Any]) -> tuple[StoredItem, ...]:
         return self.patch_items(owner, item_ids, patch, lambda metadata: patch)
 
+    def update_lists(
+        self, owner: str, item_ids: Sequence[str], changes: Mapping[str, ListChange]
+    ) -> tuple[StoredItem, ...]:
+        if not changes:
+            raise ValueError("a change of lists names at least one key")
+        # The patch names each value of a changed set key, so that the transaction locks the scenarios that hold
+        # one of these sets.
+        named = {key: [*change.added, *change.removed] for key, change in changes.items()}
+        return self.patch_items(owner, item_ids, named, lambda metadata: changed_lists(metadata, changes))
+
     def join_set(self, owner: str, kind: str, name: str, item_ids: Sequence[str]) -> tuple[StoredItem, ...]:
         check_set_key(kind, name, None)
-        key = SET_KEYS[kind]
-        return self.patch_items(
-            owner,
-            item_ids,
-            {key: [name]},
-            lambda metadata: {key: list(dict.fromkeys((*metadata.get(key, ()), name)))},
-        )
+        return self.update_lists(owner, item_ids, {SET_KEYS[kind]: ListChange(added=(name,))})
 
     def patch_items(
         self,
@@ -404,10 +389,17 @@ class ItemWrites:
         patch_of: Callable[[Mapping[str, Any]], Mapping[str, Any]],
     ) -> tuple[StoredItem, ...]:
         """Apply to each item the patch that ``patch_of`` gives for its metadata, read under the item's lock, in one
-        transaction. ``patch`` names the scenarios and the sets that these patches add, so that the transaction
-        locks the scenarios whose uses can change."""
+        transaction. ``patch`` names the scenarios that these patches change, and has a key of ``SET_KEYS`` when they
+        can change the sets of the items. The part of a patch from ``patch_of`` under the keys of ``SET_KEYS`` depends
+        only on those keys of the metadata.
+
+        The transaction locks only the scenarios whose uses can change: those that ``patch`` names in ``scenarios``,
+        and those that hold a set that an item joins or leaves. A use that does not change keeps its row and its
+        sequence, so a write of it needs no lock of its scenario."""
         check_owner(owner)
         unique_ids = list(dict.fromkeys(item_ids))
+        if not unique_ids:
+            return ()
         with self.database.transaction() as connection:
             # A new use gets its sequence here, so that a reader's cursor of use sequences misses none (RFC #1219).
             scenarios = patch.get("scenarios") if isinstance(patch, Mapping) else None
@@ -415,21 +407,25 @@ class ItemWrites:
             holds: dict[tuple[str, str], set[tuple[str, str]]] | None = None
             if isinstance(patch, Mapping) and any(key in patch for key in SET_KEYS.values()):
                 # The uses that the holds give change with the sets of the items. Under ``HOLDS_LOCK`` no other
-                # write changes a set of these items or a hold, so the unlocked read below names the scenarios to
-                # lock, and one call locks them all.
+                # write changes a set of these items or a hold, so the sets of the unlocked read below are those of
+                # the locked read, and one call locks the holders of each set that an item joins or leaves.
                 self.database.lock_scenarios(connection, owner, [HOLDS_LOCK])
-                before = self.database.rows(connection, owner, unique_ids)
                 sets: dict[str, set[str]] = {}
-                for set_kind, key in SET_KEYS.items():
-                    named = patch.get(key)
-                    sets[set_kind] = {
-                        name for name in (named if isinstance(named, list) else []) if isinstance(name, str)
-                    }
-                for row in before.values():
-                    kind, names = held_sets(json.loads(row["metadata_json"])) or ("", ())
-                    sets.setdefault(kind, set()).update(names)
+                joined_or_left: dict[str, set[str]] = {}
+                for row in self.database.rows(connection, owner, unique_ids).values():
+                    metadata = json.loads(row["metadata_json"])
+                    kind, old_names = held_sets(metadata) or ("", ())
+                    _, new_names = held_sets(patched_metadata(metadata, patch_of(metadata))) or ("", ())
+                    sets.setdefault(kind, set()).update(old_names, new_names)
+                    joined_or_left.setdefault(kind, set()).update(set(old_names) ^ set(new_names))
+                # ``write_uses`` needs the holds of every set of the items, also of the sets that do not change.
                 holds = self.item_sets.holds_of(connection, owner, sets)
-                marked.update(scenario for held in holds.values() for scenario, _ in held)
+                marked.update(
+                    scenario
+                    for kind, names in joined_or_left.items()
+                    for name in names
+                    for scenario, _ in holds.get((kind, name), ())
+                )
             self.database.lock_scenarios(connection, owner, marked)
             # A patch merges into the whole metadata, so a concurrent patch must read after this one commits.
             existing = self.database.rows(connection, owner, unique_ids, lock=True)

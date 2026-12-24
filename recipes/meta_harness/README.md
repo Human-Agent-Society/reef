@@ -17,28 +17,46 @@ The recipe directory runs the search as a script in rounds, each in a Docker con
 in the task's container, such as pi or opencode. The deployment file has a `harness.adapter`, and the two keys that run
 recipe directories, as in [Write a recipe](../../docs/developer-guide/write-a-recipe.rst#run-the-recipe).
 
-First give the scenario a benchmark to search on. The scenario mounts no recipe file and uses the benchmark in `train`.
+The AIME example of GEPA has [a complete deployment file](../gepa/examples/aime/rounds/serve.yaml) for pi, and
+[the commands](../gepa/examples/aime/rounds/README.md#run-it) that create a scenario and upload benchmarks.
+
+First create the scenario with its model, and give it a benchmark to search on. The scenario mounts no recipe file and
+uses the benchmark in `train`.
 Upload the Harbor tasks as a benchmark
 ([Upload tasks](../../docs/reference/http-api-data-upload.rst#upload-tasks)), then hold it in `train` with
 `PUT /reef/namespaces/{owner}/scenarios/{scenario}/benchmarks/{name}` and the body `{"split": "train"}`.
 
-Then name the proposer in a copy of the directory. `recipe.yml` lists the hosts that a round may reach. Docker does not
-enforce the list, so also check the `model_url` of the run, which gets the key and the search:
+The proposer is a model outside Reef. Its `api` is `openai` (the default), `responses` or `anthropic`: the recipe always
+sends Chat Completions to Reef, which converts the call. Give the model a name under `inference.models` in the deployment
+file. A name starts with a letter or a digit, has only
+letters, digits, `_` and `-`, and is not `active` or `served`. A deployment with `reef.routing-manifest` serves none of
+these models. For example:
 
-```bash
-cp -R recipes/meta_harness/recipe my-search
-# In my-search/recipe.yml: egress: [api.example.com] and secrets: [PROPOSER_API_KEY]
-reef recipe run my-agent my-search --config '{"benchmark": "my-tasks", "model_url": "https://api.example.com",
-  "model": "big-model", "model_api_key_env": "PROPOSER_API_KEY"}'
+```yaml
+inference:
+  models:
+    proposer:
+      url: https://api.example.com   # without /v1
+      model: big-model
+      api-key-env: PROPOSER_API_KEY
+      timeout-s: 1800
 ```
 
-`reef serve` needs `PROPOSER_API_KEY` in its environment. `reef recipe status my-agent` shows the run, and its reason
-when it ended; `reef recipe stop my-agent RUN_ID` stops it. On Linux, set `reef.recipe-api-url` to an address of the host
-that a container reaches ([Run the example](../minimal/README.md#run-the-example) of `minimal`).
+`reef serve` needs `PROPOSER_API_KEY` in its environment. Reef adds the address and the key to each call. The rounds of
+every scenario of the deployment can call the model. Then start the search with the name:
+
+```bash
+reef recipe run my-agent recipes/meta_harness/recipe --config '{"benchmark": "my-tasks", "model": "proposer"}'
+```
+
+`reef recipe status my-agent` shows the run, and its reason when it ended; `reef recipe stop my-agent RUN_ID` stops it.
+On Linux, start Reef with the two flags and the random token of [Run the example](../minimal/README.md#run-the-example) of `minimal`.
 
 The search starts from the harness that serves. To start from another one, import and serve it first.
 
 ## What it trains
+
+The recipe reads no report: Reef runs the tasks itself, and their verifiers give the scores.
 
 The harness: the files of the parts of its tree that `components` names. With no `components`, a proposal may change
 every part of the adapter's tree: on pi the rules, the skills, the commands, the extensions (code) and the config files.
@@ -65,21 +83,24 @@ To learn from live sessions, use [ACE](../ace/README.md) or [ReasoningBank](../r
 Recipe directory: the keys of `config` in [`recipe.yml`](recipe/recipe.yml), which `--config` of `reef recipe run` changes
 key by key:
 
-- `benchmark`: the tasks, at most 1000, which the scenario uses in `train` alone. `rollouts_per_task` (1, at most
-  64) sets the runs of each one. One tree runs at most 10,000 rollouts.
-- `iterations` (4): the run ends after this many proposals, also counting the refused ones. 0 sets no limit.
-- `model_url`, `model`, `model_api` (`openai`, `responses` or `anthropic`), `model_api_key_env` and `model_timeout_s`
-  (1800, at most 3000): the proposer. The served model never proposes. An `http` address sends the key and the search
-  unencrypted: use one only in a network that you trust. The name of the key cannot start with `REEF_`: such a variable
-  is Reef's, for example the token of the round.
-- `mode`: `full_history` branches from any tree of the search, `incumbent_only` from the one that serves.
-- `components`: the parts that a proposal may change, such as `[extension]`; empty means every part.
-- `max_files` (32): the most files of one tree. `max_runs` (16) and `run_chars` (4000): the most runs that a prompt shows,
-  and the most characters of each.
-- `instruction`: what you ask of the search, which each prompt shows.
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `benchmark` | string | required | The tasks that every tree runs on, at most 1000, which the scenario uses in `train` alone |
+| `rollouts_per_task` | integer | 1 | The runs of each task, at most 64. One tree runs at most 10,000 rollouts |
+| `iterations` | integer | 4 | The run ends after this many proposals, also counting the refused ones. 0 sets no limit |
+| `mode` | string | `full_history` | `full_history` branches from any tree of the search, `incumbent_only` from the one that serves |
+| `components` | list of strings | `[]` | The parts that a proposal may change, such as `[extension]`; empty means every part |
+| `max_files` | integer | 32 | The most files of one tree |
+| `max_runs` | integer | 16 | The most runs that a prompt shows |
+| `run_chars` | integer | 4000 | The most characters of each run in a prompt |
+| `instruction` | string | empty | What you ask of the search, which each prompt shows |
+| `model` | string | required | The proposer, a name of `inference.models` in the deployment file. The served model, `active`, never proposes |
+| `model_timeout_s` | number | 1800 | The seconds that one proposal may take, at most 3000. The `timeout-s` of the model's entry also ends a call |
+
+An `http` address of the proposer sends the key and the search unencrypted: use one only in a network that you trust.
 
 Deployment file ([the deployment file](../../docs/reference/configuration.rst)): `harness.adapter`, the harness that the
-search evolves, and `reef.recipe-sources` and `reef.recipe-api-url`.
+search evolves, `inference.models` with the proposer, and `reef.recipe-sources` and `reef.recipe-api-url`.
 
 ## Results
 
@@ -115,6 +136,8 @@ agent, as a folder of prompts for Reef's `AgentMethod`.
   serve. It stays in the artifact list, where a person can activate it, and in the search.
 - A proposer that does not answer loses no iteration: the next round asks again after five minutes. After 12 rounds in a
   row without an answer, the iteration ends without a tree.
+- A proposer that refuses the request ends the run with the reason: a wrong key or model name, or a prompt that it
+  does not take. For a prompt that is too long, lower `max_runs` or `run_chars`, and start a new run.
 - While the scenario loads its model, an evaluation waits, and the next round asks again after five minutes. This loses
   no try. After 12 rounds in a row, the run ends with the reason.
 - The state keeps at most 4000 characters of a hypothesis, of the changes and of an error.
@@ -145,7 +168,7 @@ for the upgrade, fail with the same error.
    | Recipe file and deployment file | Recipe directory |
    |---|---|
    | `evolution.method.config.mode`, `components`, `max_files`, `max_runs`, `run_chars` | the same names, with the same defaults |
-   | `evolution.method.config.model`, and `url`, `model`, `api`, `api_key_env` and `timeout_s` of its `harness.models` entry | `model_url`, `model`, `model_api`, `model_api_key_env` and `model_timeout_s` (at most 3000) |
+   | `evolution.method.config.model`, and its `harness.models` entry | `model`, the same entry under `inference.models` of the deployment file, with a name that is valid there, and `model_timeout_s` (at most 3000) |
    | `evolution.evaluation.tasks`, `scorer` | `benchmark`: Harbor tasks with their own verifiers |
    | `evolution.evaluation.repeats` | `rollouts_per_task` |
    | `evolution.evaluation.policy: compare` with `statistic: mean` | no setting: the script always compares means |

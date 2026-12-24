@@ -3,19 +3,26 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
-from typing import Any
+from typing import Any, cast
 
 import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestServer
 from reef_client.provider_protocol import SSEFrameDecoder, frame_data
 from tests.support.chat_backend import BODIES, PATCH, RESPONSES_BODY, USAGE, ChatBackend, answer_chunks, chunk
 
 from reef.core.errors import UpstreamStatusError, inference_aborted
 from reef.inference import dialects
-from reef.inference.contracts import InferenceArtifact, InferenceHandler, converted_apis
+from reef.inference.anthropic import BILLING_HEADER, anthropic_request, strip_billing_header_blocks
+from reef.inference.contracts import InferenceHandler
 from reef.inference.dialects import BATCH_SECONDS, MESSAGES_PATH, RESPONSES_PATH, DeltaBatch, NativeCall, model_call
+from reef.inference.engines.sglang.chat import SGLangInferenceHandler
+from reef.inference.engines.vllm.chat import VLLMInferenceHandler
 from reef.inference.http import InferenceProxyRuntime
 from reef.inference.local_engine import LocalEngineRuntime
+from reef.inference.types import InferenceArtifact, converted_apis
 
 BOTH = pytest.mark.parametrize("path", [MESSAGES_PATH, RESPONSES_PATH])
 
@@ -239,6 +246,44 @@ def test_a_message_call_can_turn_thinking_off(kind):
     assert backend.bodies[0]["reasoning_effort"] == "none"
 
 
+class StrictModel(ChatBackend):
+    """A backend whose model refuses the reasoning effort ``high`` and a system message after the first message, as the
+    chat template of Qwen3.8 does."""
+
+    def take(self, path: str, payload: dict[str, Any]) -> None:
+        super().take(path, payload)
+        if payload.get("reasoning_effort") == "high":
+            raise UpstreamStatusError("Unexpected reasoning effort high.", status=400)
+        if any(message["role"] == "system" for message in payload["messages"][1:]):
+            raise UpstreamStatusError("System message must be at the beginning.", status=400)
+
+
+@BOTH
+@pytest.mark.parametrize("streams", [False, True])
+def test_an_effort_that_the_model_refuses_is_left_out(path, streams):
+    model = StrictModel()
+    effort = {"output_config": {"effort": "high"}} if path == MESSAGES_PATH else {"reasoning": {"effort": "high"}}
+    (stream if streams else send)(model, path, **effort)
+    assert [body.get("reasoning_effort") for body in model.bodies] == ["high", None]
+    # Another refusal is not a reason to send the call again.
+    model = ChatBackend(refusal=UpstreamStatusError("the context is too long", status=400))
+    with pytest.raises(UpstreamStatusError, match="too long"):
+        send(model, path, **effort)
+    assert len(model.bodies) == 1
+
+
+def test_system_messages_are_one_at_the_start():
+    model = StrictModel()
+    developer = {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "Use skills."}]}
+    later = {**developer, "content": [{"type": "input_text", "text": "Network is off."}]}
+    send(model, RESPONSES_PATH, instructions="Be brief.", input=[developer, *RESPONSES_BODY["input"], later])
+    assert model.bodies[0]["messages"] == [
+        {"role": "system", "content": "Be brief.\n\nUse skills."},
+        {"role": "user", "content": "hi"},
+        {"role": "user", "content": "[System message, not from the user]\nNetwork is off."},
+    ]
+
+
 @BOTH
 def test_a_body_that_the_handler_refuses_is_a_400(path):
     backend = ChatBackend()
@@ -391,6 +436,20 @@ def test_an_engine_abort_keeps_its_name(path):
     assert inference_aborted(send(backend, path))
 
 
+def test_a_streamed_abort_after_extra_whitespace_is_still_an_abort():
+    async def chunks():
+        yield b'data:  {"choices": [{"index": 0, "delta": {}, "finish_reason": "abort"}]}\n\n'
+
+    async def read() -> None:
+        exchange = dialects.ChatExchange(cast(Any, None), InferenceArtifact("a1"))
+        async for _ in exchange.frames(chunks()):
+            pass
+
+    with pytest.raises(UpstreamStatusError) as raised:
+        asyncio.run(read())
+    assert raised.value.status == 409
+
+
 def test_the_requested_log_probabilities_come_back():
     backend = ChatBackend()
     entries = [{"token": "Hello", "logprob": -0.5, "bytes": None, "top_logprobs": []}]
@@ -480,3 +539,279 @@ def test_a_call_can_be_sent_again(path):
 
     assert asyncio.run(twice())["model"]
     assert backend.bodies[0] == backend.bodies[1]
+
+
+def test_token_native_chat_handler_forwards_session_key_headers():
+    from reef.inference.chat import TokenNativeChatHandler
+    from reef.inference.types import REQUEST_SESSION_KEY, InferenceArtifact
+
+    class DummyClient:
+        generate_path = "/generate"
+        error_label = "dummy"
+
+    handler = TokenNativeChatHandler("http://engine", client=DummyClient(), model_path="m")
+    unset_headers = handler.post_arguments(InferenceArtifact("a1"), "/generate", {"input_ids": [1]})["headers"]
+    assert "x-session-id" not in unset_headers and "x-reef-session-key" not in unset_headers
+
+    token = REQUEST_SESSION_KEY.set("sess-42")
+    try:
+        headers = handler.post_arguments(InferenceArtifact("a1"), "/generate", {"input_ids": [1]})["headers"]
+    finally:
+        REQUEST_SESSION_KEY.reset(token)
+    assert headers["x-session-id"] == "sess-42"
+    assert headers["x-reef-session-key"] == "sess-42"
+
+
+def test_sglang_router_defaults_cache_aware_and_model_path_when_sharing_across_engines(monkeypatch):
+    import sys
+    import types
+    from dataclasses import dataclass
+
+    pytest.importorskip("ray")
+    from reef.inference.engines.sglang import launch as sglang_launch
+    from reef.inference.engines.sglang.config import SGLangSettings
+
+    @dataclass
+    class FakeRouterArgs:
+        policy: str = "round_robin"
+        model_path: str | None = None
+        host: str = ""
+        port: int = 0
+        prometheus_host: str = ""
+        prometheus_port: int = 0
+        pd_disaggregation: bool = False
+        disable_circuit_breaker: bool = False
+        disable_health_check: bool = False
+
+    router_mod = types.ModuleType("sglang_router.launch_router")
+    router_mod.RouterArgs = FakeRouterArgs  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "sglang_router.launch_router", router_mod)
+    captured: list[dict[str, object]] = []
+    ports = iter([3000, 4000, 3001, 4001])
+
+    class FakeProcess:
+        pid = 123
+
+    monkeypatch.setattr(sglang_launch, "node_address_and_port", lambda start_port: ("127.0.0.1", next(ports)))
+    monkeypatch.setattr(sglang_launch, "launch_router", lambda opts: (captured.append(dict(opts)), FakeProcess())[1])
+    monkeypatch.setattr(sglang_launch, "wait_ready", lambda *args, **kwargs: None)
+    monkeypatch.setattr(sglang_launch, "check_server_owner", lambda *args, **kwargs: None)
+
+    auto_cfg = SGLangSettings(
+        model_path="Qwen/Qwen3-8B", num_gpus=2, gpus_per_engine=1, gpus_per_node=2, pause_mode="retract"
+    )
+    sglang_launch.SGLangCluster(auto_cfg, object())._router()
+    assert captured[0]["policy"] == "cache_aware"
+    assert captured[0]["model_path"] == "Qwen/Qwen3-8B"
+
+    explicit_cfg = SGLangSettings(
+        model_path="Qwen/Qwen3-8B",
+        num_gpus=2,
+        gpus_per_engine=1,
+        gpus_per_node=2,
+        pause_mode="retract",
+        router_options={"policy": "round_robin"},
+    )
+    sglang_launch.SGLangCluster(explicit_cfg, object())._router()
+    assert captured[1]["policy"] == "round_robin"
+
+
+class MessageTokenTokenizer:
+    """Tokenizer that encodes the JSON-serialized chat messages so prompt IDs change with every rendered character."""
+
+    def __init__(self) -> None:
+        self.rendered_messages: list[list[dict[str, Any]]] = []
+
+    def apply_chat_template(
+        self, messages: list[dict[str, Any]], *, tokenize: bool, add_generation_prompt: bool, **kwargs: Any
+    ) -> list[int]:
+        assert tokenize is True and add_generation_prompt is True
+        self.rendered_messages.append(messages)
+        return [ord(char) for char in json.dumps(messages, ensure_ascii=False)]
+
+    def decode(self, token_ids: list[int], *, skip_special_tokens: bool = False) -> str:
+        return "".join(chr(token) for token in token_ids)
+
+
+def billing_message_body(system: Any) -> dict[str, Any]:
+    return {
+        "model": "served-model",
+        "max_tokens": 2,
+        "system": system,
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+
+
+def test_anthropic_request_strips_billing_header_blocks_matching_dialects() -> None:
+    first_payload = billing_message_body(
+        [
+            {"type": "text", "text": f"{BILLING_HEADER} cc_version=1.0; cch=abcd1234;"},
+            {"type": "text", "text": "You are concise."},
+        ]
+    )
+    second_payload = billing_message_body(
+        [
+            {"type": "text", "text": f"{BILLING_HEADER} cc_version=1.0; cch=ef567890;"},
+            {"type": "text", "text": "You are concise."},
+        ]
+    )
+    original_first = copy.deepcopy(first_payload)
+    first_request = anthropic_request(first_payload)
+    second_request = anthropic_request(second_payload)
+    assert first_request == second_request
+    assert first_request["messages"] == [
+        {"role": "system", "content": "You are concise."},
+        {"role": "user", "content": "hi"},
+    ]
+    assert first_payload == original_first
+
+    only_header = billing_message_body([{"type": "text", "text": f"{BILLING_HEADER} cc_version=1.0; cch=only;"}])
+    assert anthropic_request(only_header)["messages"] == [{"role": "user", "content": "hi"}]
+
+    # Match dialects.py: validate block type first, match exact case and no leading whitespace, leave strings intact.
+    with pytest.raises(ValueError, match="supports only text blocks"):
+        anthropic_request(billing_message_body([{"type": "image", "text": f"{BILLING_HEADER} cch=1;"}]))
+    for kept in (
+        [{"type": "text", "text": f" {BILLING_HEADER} cch=1;"}],
+        [{"type": "text", "text": f"{BILLING_HEADER.upper()} cch=1;"}],
+        f"{BILLING_HEADER} cch=1;",
+    ):
+        expected = kept[0]["text"] if isinstance(kept, list) else kept
+        assert anthropic_request(billing_message_body(kept))["messages"][0] == {"role": "system", "content": expected}
+
+    # The shared helper must not mutate the input sequence.
+    blocks = [{"type": "text", "text": f"{BILLING_HEADER} cch=1;"}, {"type": "text", "text": "Keep me."}]
+    assert strip_billing_header_blocks(blocks) == [{"type": "text", "text": "Keep me."}]
+    assert len(blocks) == 2
+
+
+@pytest.mark.parametrize(
+    ("handler_type", "generate_path"),
+    [
+        (SGLangInferenceHandler, "/generate"),
+        (VLLMInferenceHandler, "/inference/v1/generate"),
+    ],
+)
+def test_native_anthropic_handlers_strip_billing_header_and_keep_recorded_body(
+    handler_type: type[SGLangInferenceHandler] | type[VLLMInferenceHandler],
+    generate_path: str,
+) -> None:
+    async def run() -> None:
+        received_prompt_ids: list[list[int]] = []
+
+        async def generate(request: web.Request) -> web.Response:
+            body = await request.json()
+            if handler_type is SGLangInferenceHandler:
+                received_prompt_ids.append(body["input_ids"])
+                return web.json_response(
+                    {
+                        "text": "ok",
+                        "meta_info": {"finish_reason": {"type": "stop"}, "output_token_logprobs": [[-0.1, 65]]},
+                    }
+                )
+            prompt_ids = body["token_ids"]
+            received_prompt_ids.append(prompt_ids)
+            return web.json_response(
+                {
+                    "request_id": "req-1",
+                    "model": "served-model",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "token_ids": [65],
+                            "logprobs": {"content": [{"token": "A", "logprob": -0.1, "bytes": None}]},
+                            "finish_reason": "stop",
+                        }
+                    ],
+                    "usage": {"prompt_tokens": len(prompt_ids), "completion_tokens": 1, "total_tokens": 1},
+                }
+            )
+
+        app = web.Application()
+        app.router.add_post(generate_path, generate)
+        async with TestServer(app) as server:
+            tokenizer = MessageTokenTokenizer()
+            handler = handler_type(str(server.make_url("")).rstrip("/"), model_path="model", tokenizer=tokenizer)
+            first_body = billing_message_body(
+                [
+                    {"type": "text", "text": f"{BILLING_HEADER} cc_version=1.0; cch=aaaa1111;"},
+                    {"type": "text", "text": "You are helpful."},
+                ]
+            )
+            second_body = billing_message_body(
+                [
+                    {"type": "text", "text": f"{BILLING_HEADER} cc_version=1.0; cch=bbbb2222;"},
+                    {"type": "text", "text": "You are helpful."},
+                ]
+            )
+            only_header_body = billing_message_body(
+                [{"type": "text", "text": f"{BILLING_HEADER} cc_version=1.0; cch=cccc3333;"}]
+            )
+            expected_first = copy.deepcopy(first_body)
+            expected_second = copy.deepcopy(second_body)
+
+            first_call = model_call(handler, MESSAGES_PATH, first_body, model_name=None, serving_config={})
+            second_call = model_call(handler, MESSAGES_PATH, second_body, model_name=None, serving_config={})
+            assert isinstance(first_call, NativeCall) and isinstance(second_call, NativeCall)
+            await first_call.send(artifact())
+            await second_call.send(artifact())
+
+            assert first_call.recorded == expected_first
+            assert second_call.recorded == expected_second
+            assert received_prompt_ids[0] == received_prompt_ids[1]
+
+            first_count = await handler.inference(artifact(), "/v1/messages/count_tokens", first_body)
+            second_count = await handler.inference(artifact(), "/v1/messages/count_tokens", second_body)
+            assert first_count == second_count == {"input_tokens": len(received_prompt_ids[0])}
+
+            await handler.inference(artifact(), MESSAGES_PATH, only_header_body)
+            assert tokenizer.rendered_messages[-1] == [{"role": "user", "content": "hi"}]
+            only_header_count = await handler.inference(artifact(), "/v1/messages/count_tokens", only_header_body)
+            assert only_header_count == {"input_tokens": len(received_prompt_ids[-1])}
+
+    asyncio.run(run())
+
+
+def test_chat_exchange_close_closes_its_http_client() -> None:
+    call = prepared(ChatBackend(), MESSAGES_PATH)
+    exchange = dialects.ChatExchange(call, artifact())  # type: ignore[arg-type]
+    settings = dialects.litellm_settings(BODIES[MESSAGES_PATH], exchange)
+    http_client = exchange.http_client
+    assert http_client is not None
+    assert settings["client"]._client is http_client
+    assert not http_client.is_closed
+    asyncio.run(exchange.close())
+    assert http_client.is_closed
+    assert exchange.http_client is None
+
+
+def test_chat_exchange_reads_an_error_object_after_a_second_space() -> None:
+    exchange = dialects.ChatExchange(prepared(ChatBackend(), MESSAGES_PATH), artifact())  # type: ignore[arg-type]
+
+    async def chunks():
+        yield b'data:  {"error":{"message":"boom"}}\n\n'
+        yield b"data: [DONE]\n\n"
+
+    async def run() -> None:
+        async for _ in exchange.frames(chunks()):
+            pass
+
+    with pytest.raises(UpstreamStatusError, match="stream error"):
+        asyncio.run(run())
+    assert isinstance(exchange.failure, UpstreamStatusError)
+
+
+@BOTH
+def test_a_buffered_converted_call_closes_its_http_client(path: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    exchanges: list[dialects.ChatExchange] = []
+    exchange_type = dialects.ChatExchange
+
+    def noted_exchange(*args: Any) -> dialects.ChatExchange:
+        exchange = exchange_type(*args)
+        exchanges.append(exchange)
+        return exchange
+
+    monkeypatch.setattr(dialects, "ChatExchange", noted_exchange)
+    send(ChatBackend(), path)
+    (exchange,) = exchanges
+    assert exchange.http_client is None

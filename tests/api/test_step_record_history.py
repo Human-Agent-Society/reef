@@ -9,17 +9,13 @@ from pathlib import Path
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from tests.support.harness_jobs import changed_rules, harness_recipe
-from tests.support.harness_service import catalog, harness_dispatcher, wait_for_rows
+from tests.support.harness_service import catalog, harness_dispatcher, train_request, wait_for_rows
 
 from reef.control.api.app import create_app
 from reef.harness.tree.tree import TreePatch
 from reef.train.harness_backend.records import MAX_RECORD_BYTES, read_job_records
 
 SCENARIO = "agents"
-
-
-def train_request(text: str) -> dict:
-    return {"text": text, "session": "3f1c2a9d0b7e", "artifact_id": "rel-0"}
 
 
 def manual_dispatcher(tmp_path: Path, method):
@@ -138,7 +134,6 @@ def test_failed_method_records_remain_linked_after_reload_and_retry(tmp_path: Pa
                 await async_wait_until(
                     lambda expected=expected: len(catalog(dispatcher.lifecycle.registry.get_or_create(SCENARIO)))
                     >= expected,
-                    timeout_seconds=10.0,
                     interval_seconds=0.05,
                     message="the training request did not commit",
                 )

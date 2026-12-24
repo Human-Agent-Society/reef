@@ -94,6 +94,17 @@ class SQLServedModels(ServedModelsWriter, ServingRequests):
         if isinstance(automatic_retries, bool) or not isinstance(automatic_retries, int) or automatic_retries < 0:
             raise ValueError("automatic_retries must be a non-negative integer")
         moment = clock(now)
+        payload_json = canonical_json(payload.to_json())
+        if payload.redeploy is None and not retry_failed:
+            with self.database.read() as connection:
+                current = self.request_in(connection, scenario)
+                if (
+                    current is not None
+                    and canonical_json(SERVE_KIND_CONTRACT.payload_of(current).without_redeploy().to_json())
+                    == payload_json
+                ):
+                    self.checked(connection, control_lease_number)
+                    return current
         table = self.tables.work_item
         with (
             self.database.write(WORK_SEQUENCE) as (connection, counter),
@@ -107,7 +118,7 @@ class SQLServedModels(ServedModelsWriter, ServingRequests):
                 current is not None
                 and payload.redeploy is None
                 and canonical_json(SERVE_KIND_CONTRACT.payload_of(current).without_redeploy().to_json())
-                == canonical_json(payload.to_json())
+                == payload_json
             ):
                 if not (retry_failed and current.state == "failed"):
                     return current
@@ -438,12 +449,6 @@ class SQLServedModels(ServedModelsWriter, ServingRequests):
                 .all()
             )
         return tuple(ScheduledStop(served_from_row(row), float(row["stop_after"])) for row in rows)
-
-    def delete_stop(self, served: ServedArtifact, *, control_lease_number: int) -> None:
-        with self.database.write(SERVED_SEQUENCE) as (connection, counter):
-            self.checked(connection, control_lease_number)
-            if connection.execute(delete(self.tables.scheduled_stop).where(*self.stop_condition(served))).rowcount:
-                counter.next()
 
     def all_served(self) -> frozenset[ServedArtifact]:
         with self.database.read() as connection:

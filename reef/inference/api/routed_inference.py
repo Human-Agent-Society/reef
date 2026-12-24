@@ -17,8 +17,8 @@ from reef_client.provider_protocol import stream_events
 from reef.core.errors import ServiceUnavailableError, UpstreamStatusError, inference_aborted
 from reef.core.http.wire import RequestHeaders, parse_request_headers, with_request_tags
 from reef.inference.connections import ProviderConnections
-from reef.inference.contracts import InferenceStream
 from reef.inference.http import HttpInferenceHandler
+from reef.inference.types import InferenceStream
 from reef.observability.operations import OperationMeasurement, OperationMetrics
 from reef.protocol.base import JsonValue
 from reef.protocol.records import AgentRecord, RequestType
@@ -44,7 +44,12 @@ class InferenceRetryPolicy:
 
 
 class InferenceRetryTimeoutError(ServiceUnavailableError):
-    """The routed request exhausted its provider deadline."""
+    """The routed request exhausted its provider deadline.
+
+    Its code is ``inference_retry_timeout``, and it is retryable.
+    """
+
+    code = "inference_retry_timeout"
 
 
 @dataclass(frozen=True)
@@ -300,19 +305,24 @@ class RoutedInference:
             measurement.finish(succeeded=False)
             raise
 
-    def record_routed_stream(self, pending: RoutedAttempt, response: Mapping[str, Any]) -> AgentRecord:
+    def record_routed_stream(
+        self, pending: RoutedAttempt, response: Mapping[str, Any], *, aborted: bool | None = None
+    ) -> AgentRecord:
         """Store the relayed stream once, tracking model aborts separately from interrupted delivery."""
         succeeded = False
         try:
             delivery = response.get("stream_delivery", response)
             complete = isinstance(delivery, Mapping) and delivery.get("complete") is True and not delivery.get("error")
             body = response.get("body")
-            aborted = inference_aborted(response) or (
-                isinstance(body, str) and any(inference_aborted(event) for event in stream_events([body.encode()]))
-            )
+            if aborted is None:
+                is_aborted = inference_aborted(response) or (
+                    isinstance(body, str) and any(inference_aborted(event) for event in stream_events([body.encode()]))
+                )
+            else:
+                is_aborted = inference_aborted(response) or aborted
             item = pending.result(
                 response,
-                execution="aborted" if aborted else "completed" if complete else "unknown",
+                execution="aborted" if is_aborted else "completed" if complete else "unknown",
                 delivery="unconfirmed" if complete else "incomplete",
                 client_visible=bool(body) or complete,
             )

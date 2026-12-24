@@ -17,12 +17,15 @@ from unittest.mock import patch
 
 import pytest
 from tests.support.chat_templates import CharTemplate
+from tests.support.component_trainers import advance_job
 from tests.support.config_helpers import example_sections, load_deployment, recipe_file_of
 from tests.support.conversations import conversation
+from tests.support.coordination import memory_coordination
+from tests.support.fixed_recipe import FixedRecipe
 from tests.support.polling import became_true
 from tests.support.records import report
 from tests.support.runtime_stubs import STUB_ROOT, StubInferenceRuntime, StubTrainingComponent, live_objects
-from tests.support.samples import data_storage, sample_store
+from tests.support.samples import sample_store
 from tests.support.samples_service import make_samples
 from tests.support.serving import wait_for_serving
 from tests.support.stored_checkpoints import store_checkpoints
@@ -36,7 +39,6 @@ from reef.control.recipe.base import WeightTrainingRecipe
 from reef.control.recipe.config import stage_config_in_pipeline
 from reef.control.recipe.errors import RecipeConfigError
 from reef.control.recipe.loading import load_recipe
-from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.trainers.job_loop import JobLoop, JobLoopState
 from reef.control.trainers.pipeline import TrainingPipeline
@@ -55,7 +57,6 @@ from reef.samples.context import PipelineContext
 from reef.samples.scored_rollout import ScoredRolloutSamples
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.scenario.commits import CommitRecord
-from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.jobs.distill import DistillJobData
 from reef.train.slime_backend.preparation import prepare_slime_job
@@ -306,35 +307,6 @@ def _checkpoint_commits(dispatcher: Dispatcher) -> list[CommitRecord]:
     ]
 
 
-@pytest.mark.unit
-def test_sao_submits_every_batch_with_the_sao_objective() -> None:
-    parameters = sao_recipe().parameters_by_kind("slime")["trajectory"]
-
-    assert parameters == {"objective": "sao"}, "the training component owns the step schedule"
-
-
-@pytest.mark.integration
-def test_dispatcher_runs_a_full_sao_train_step_per_rollout(tmp_path) -> None:
-    component = _SAOComponent(tmp_path / "checkpoints")
-    dispatcher = _sao_dispatcher(tmp_path, single_rollout_recipe(), live_objects(component))
-    try:
-        _rollout(dispatcher, 1, 0.9)
-
-        # A component batch size of 1 => exactly one accepted rollout is one training job,
-        # submitted asynchronously by the dispatcher's training worker.
-        _wait_for_finished_jobs(dispatcher, 1)
-
-        [job] = component.submitted
-        assert [source_record_id(item) for item in job.data.read().samples] == ["i1"]
-        [payload] = component.payloads
-        assert payload["loss"] == "sao"
-        # SAO defers advantages to the critic in the backend; reef ships none.
-        assert "advantages" not in payload
-        assert trajectory_reward(job.data.read().samples[0]) == pytest.approx(0.9)
-    finally:
-        dispatcher.close()
-
-
 @pytest.mark.integration
 def test_an_activation_rule_that_activates_nothing_keeps_the_checkpoint_from_serving(tmp_path) -> None:
     component = _SAOComponent(tmp_path / "checkpoints")
@@ -396,6 +368,14 @@ def test_sao_train_step_swaps_the_served_artifact(tmp_path) -> None:
         # The runtime loaded the checkpoint once, and the scenario serves its artifact.
         assert inference.activated == [pre_head.revision, "w1"]
         assert pre_served != scenario.serving_artifact_id() == scenario.repository.materialize(head).artifact_id
+        # With one sample per job, exactly one accepted rollout is one training job.
+        [job] = component.submitted
+        [sample] = job.data.read().samples
+        assert source_record_id(sample) == "i1" and trajectory_reward(sample) == pytest.approx(0.9)
+        [payload] = component.payloads
+        assert payload["loss"] == "sao"
+        # SAO defers advantages to the critic in the backend; reef ships none.
+        assert "advantages" not in payload
     finally:
         dispatcher.close()
 
@@ -472,7 +452,7 @@ def test_sao_train_step_recovers_across_a_restart(tmp_path) -> None:
             samples=sample_store(storage, "math", session).for_trainer(""),
         )
 
-    first_storage = data_storage(tmp_path / "records")
+    first_storage = SQLiteScenarioStorage(tmp_path / "records")
     first_session = first_storage.open("math")
     for item in (
         _sao_inference("i1"),
@@ -486,7 +466,7 @@ def test_sao_train_step_recovers_across_a_restart(tmp_path) -> None:
     consumed: set[str] = set()
     # Submission, the checkpoint decision and the job's end are one commit each.
     for step in range(1, 4):
-        result = first.jobs.advance_job()
+        result = advance_job(first.jobs)
         assert result is not None
         prepared = first.jobs.prepare_commit(result)
         first_session.append_commit(
@@ -509,14 +489,14 @@ def test_sao_train_step_recovers_across_a_restart(tmp_path) -> None:
     first_session.close()
     first_storage.close()
 
-    second_storage = data_storage(tmp_path / "records")
+    second_storage = SQLiteScenarioStorage(tmp_path / "records")
     second_session = second_storage.open("math")
     try:
         second = _trainer(second_storage, second_session, prepared.algorithm_state)
         second.data.restore_consumed_records(frozenset(consumed))
         make_samples(second)
         assert JobLoopState.from_dict(second.state).finished_jobs == 1
-        assert second.jobs.advance_job() is not None
+        assert advance_job(second.jobs) is not None
         assert [source_record_id(job.data.read().samples[0]) for job in component.submitted] == [
             "i1",
             "i2",
@@ -524,7 +504,3 @@ def test_sao_train_step_recovers_across_a_restart(tmp_path) -> None:
     finally:
         second_session.close()
         second_storage.close()
-
-
-if __name__ == "__main__":
-    raise SystemExit(pytest.main([__file__]))

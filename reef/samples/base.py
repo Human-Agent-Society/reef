@@ -13,7 +13,7 @@ from collections.abc import Hashable, Mapping
 from dataclasses import dataclass
 from typing import Any, Self
 
-from reef.core.errors import inference_incomplete
+from reef.core.errors import unfinished_reason
 from reef.core.plugins import NoSettings, Plugin, PluginConfigError
 from reef.core.trajectory.index import RecordLink
 from reef.protocol.records import AgentRecord, RequestType
@@ -184,6 +184,17 @@ class LaterSampleRequests(SampleRequests):
         return results
 
 
+def is_unfinished_call(record: AgentRecord) -> bool:
+    """Whether ``record`` is an inference whose recorded reply did not reach its end (``unfinished_reason``): the
+    client interrupted it, or the engine or the stream failed."""
+    response = record.payload.get("response")
+    return (
+        record.request_type is RequestType.INFERENCE
+        and isinstance(response, Mapping)
+        and unfinished_reason(response) is not None
+    )
+
+
 @dataclass(frozen=True)
 class ReadyUnit:
     """A record set unit that became ready, with the samples of each of its record sets.
@@ -203,9 +214,9 @@ class SampleStage(ABC):
 
     The pipeline pushes every record that it reads, in append order (``push``). The stage collects the records that
     train together into record sets and forms each one (``form``). No record is in two record sets of one stage:
-    ``form`` refuses a set that holds a record of another set. Before it makes samples, ``form`` rejects a set if
-    any inference response is incomplete (``inference_incomplete``): it reports an engine abort, or a stream whose
-    delivery did not complete. The whole set then ends, including reports that reference that inference.
+    ``form`` refuses a set that holds a record of another set. A trajectory stage leaves each call with an unfinished
+    reply (``is_unfinished_call``) out of the sets that it forms, when a later call continues it. A set that still holds
+    one is asked to train that reply, so ``form`` rejects the whole set, including a report that references the call.
     Otherwise ``form`` asks the samples class for the set's samples (``Samples.make_samples``): a set that has
     samples waits in a record set unit, and a set without samples ends. When the pipeline looks for job data, it
     first advances the stage to the current time (``advance``): the stage takes in background work that ended, such
@@ -282,10 +293,7 @@ class SampleStage(ABC):
             return
         self.set_of_record.update(dict.fromkeys(record_ids, record_set.set_id))
         for record in record_set.records():
-            if record.request_type is not RequestType.INFERENCE:
-                continue
-            response = record.payload.get("response")
-            if isinstance(response, Mapping) and inference_incomplete(response):
+            if is_unfinished_call(record):
                 self.reject(record_set)
                 return
         result = self.requests.send(record_set)

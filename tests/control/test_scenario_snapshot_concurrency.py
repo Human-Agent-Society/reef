@@ -11,6 +11,8 @@ from threading import Event
 from typing import Any
 
 import pytest
+from tests.support.coordination import memory_coordination
+from tests.support.fixed_recipe import FixedRecipe
 from tests.support.policy_recipe import TestPolicyRecipe
 from tests.support.polling import wait_until
 from tests.support.runtime_stubs import StubTrainingComponent, live_objects
@@ -22,7 +24,6 @@ from reef.artifact.backend import DefaultStart
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.assembly import assemble_dispatcher
 from reef.control.recipe.stages import PipelineSpec
-from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.scenario import Scenario
 from reef.core.errors import CommitPendingError
 from reef.core.training_jobs import SavedCheckpoint
@@ -31,7 +32,6 @@ from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.training.job_data import JobData
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.scenario.commit_history import CommitHistoryScenarioStore
-from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.service.job_queue import JobQueueComponent
 from reef.train.types.results import TrainingCommit
@@ -214,16 +214,10 @@ def test_snapshot_reads_remain_live_during_local_training(local_scenario) -> Non
             # taking the publication lock and starving the read-side callers.
             catalog = executor.submit(scenario.artifact_catalog.artifact_rows)
             selection = executor.submit(scenario.artifact_selection)
-            version = executor.submit(scenario.snapshot_queries.artifact_for_version, current_ref.revision)
-            old_version = executor.submit(scenario.snapshot_queries.artifact_for_version, initial_ref.revision)
 
             assert catalog.result(timeout=2) == expected_rows
             assert selection.result(timeout=2) == expected_selection
             assert next(row for row in expected_rows if row["active"])["metrics"]["score"] == 1.0
-            artifact = version.result(timeout=2)
-            assert artifact.ref == current_ref and _model_text(artifact) == "step 1"
-            artifact = old_version.result(timeout=2)
-            assert artifact.ref == initial_ref and _model_text(artifact) == "initial"
             with pytest.raises(TimeoutError):
                 writer.result(timeout=0.1)
             assert not training.done()
@@ -263,7 +257,7 @@ def test_snapshot_reads_wait_for_complete_publication(local_scenario, monkeypatc
         return original(value)
 
     monkeypatch.setattr(journal, "append", block_publication)
-    readers_started = [Event() for _ in range(3)]
+    readers_started = [Event() for _ in range(2)]
 
     def read_catalog():
         readers_started[0].set()
@@ -272,10 +266,6 @@ def test_snapshot_reads_wait_for_complete_publication(local_scenario, monkeypatc
     def read_selection():
         readers_started[1].set()
         return scenario.artifact_selection()
-
-    def read_version():
-        readers_started[2].set()
-        return scenario.snapshot_queries.artifact_for_version(previous_ref.revision)
 
     with ThreadPoolExecutor(max_workers=5) as executor:
         writer = (
@@ -291,7 +281,7 @@ def test_snapshot_reads_wait_for_complete_publication(local_scenario, monkeypatc
             assert scenario.repository.require_current_artifact() == previous_ref
             # Each job commits its submission, its checkpoint and its end; the next job's submission is committed.
             assert scenario.commit_number == (7 if operation == "commit" else 5)
-            readers = [executor.submit(read) for read in (read_catalog, read_selection, read_version)]
+            readers = [executor.submit(read) for read in (read_catalog, read_selection)]
             for started in readers_started:
                 assert started.wait(2), "reader did not start"
             for reader in readers:
@@ -301,7 +291,7 @@ def test_snapshot_reads_wait_for_complete_publication(local_scenario, monkeypatc
             resume_publication.set()
 
         writer.result(timeout=2)
-        catalog, selection, version = [reader.result(timeout=2) for reader in readers]
+        catalog, selection = [reader.result(timeout=2) for reader in readers]
 
     current_ref = scenario.repository.require_current_artifact()
     assert scenario.commit_number == (8 if operation == "commit" else 6)
@@ -315,7 +305,6 @@ def test_snapshot_reads_wait_for_complete_publication(local_scenario, monkeypatc
         "step 3" if operation == "commit" else "initial"
     )
     assert next(row for row in catalog if row["snapshot"] == previous_ref)["metrics"]["score"] == 2.0
-    assert version.ref == previous_ref
 
 
 def test_pointer_failure_is_reported_and_repaired_before_next_commit(local_scenario, monkeypatch):

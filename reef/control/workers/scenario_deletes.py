@@ -156,9 +156,8 @@ class DeletedScenarioCleanup:
         cleaned = 0
         with self.lock:
             self.stopping.clear()
-            for ended in self.queue.items(DELETES_QUEUE):
-                if ended.state == "failed":
-                    self.queue.retry(DELETES_QUEUE, ended.id)
+            for ended in self.queue.items(DELETES_QUEUE, states=("failed",)):
+                self.queue.retry(DELETES_QUEUE, ended.id)
             while (item := self.queue.take(DELETES_QUEUE, self.worker_id, (DELETE_KIND,))) is not None:
                 try:
                     with LeaseExtender(self.queue, item, self.worker_id):
@@ -213,8 +212,12 @@ class DeletedScenarioCleanup:
             if self.publisher is not None:
                 self.publisher.withdraw(scenario)
             cancel_scenario_jobs(self.queue, scenario)
-            self.backends(scenario).contents.discard_all()
-            self.backends.forget_scenario(scenario)
+            try:
+                self.backends.open_deleted(scenario).contents.discard_all()
+            finally:
+                # Also after an error: another service can remove the clone under the discard, and the next sweep then
+                # needs a new backend.
+                self.backends.forget_scenario(scenario)
             archives = [archive_item_id(scenario, component.facts.name) for component in self.job_components]
             for component in self.job_components:
                 component.archive_scenario(scenario)

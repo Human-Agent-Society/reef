@@ -649,8 +649,8 @@ class GeneratedTaskStage(ReportStage):
     def start_round(self, generation_round: TaskGenerationRound) -> bool:
         """Submit the round's generation (``generations``).
 
-        The generator gets the records of the round's sessions that no complete generation used, in the order of
-        ``session_records``. The round reads only those calls (``session_calls``), and leaves out a session whose
+        The generator gets the records of the round's sessions that no complete generation used: each session's
+        inference records, then its report, with a record that sessions share given once. The round reads only those calls (``session_calls``), and leaves out a session whose
         calls are no longer stored. A round with none of them, such as a round of sessions that a complete generation
         already used, ends at once and makes nothing new. A ``GenerationRequests`` that refuses the round is closed,
         so no round runs again: the result is False.

@@ -15,27 +15,43 @@ from reef.core.errors import INFERENCE_ABORT_ERROR, inference_aborted
 from reef.protocol.base import JsonValue, require_integer
 
 
-def sse_failure(frame: bytes) -> str | None:
+UNSET_SSE_PAYLOAD = object()
+
+
+def sse_failure(frame: bytes, *, payload: Mapping[str, Any] | object | None = UNSET_SSE_PAYLOAD) -> str | None:
     """The failure that one SSE ``frame`` of a provider reports, or None when it reports none.
 
     A failure is an ``error`` event, a JSON object that carries an error or a failed response, or an engine abort,
     which gives ``INFERENCE_ABORT_ERROR``. A frame without a JSON object reports none. The check needs no native
     capture, and a missing finish reason is not a failure.
     """
-    if any(line.startswith(b"event:") and line[6:].strip() == b"error" for line in frame.splitlines()):
+    if is_error_event(frame):
         return "the provider reported a stream error"
-    try:
-        payload = json.loads(frame_data(frame))
-    except ValueError:
+    if payload is UNSET_SSE_PAYLOAD:
+        try:
+            parsed: object = json.loads(frame_data(frame))
+        except ValueError:
+            return None
+    else:
+        parsed = payload
+    return payload_failure(parsed)
+
+
+def is_error_event(frame: bytes) -> bool:
+    """Whether the SSE ``frame`` names the ``error`` event in its ``event:`` line."""
+    return any(line.startswith(b"event:") and line[6:].strip() == b"error" for line in frame.splitlines())
+
+
+def payload_failure(parsed: object) -> str | None:
+    """The failure that one parsed SSE payload reports, as ``sse_failure`` reads it, without the frame's event line."""
+    if not isinstance(parsed, Mapping):
         return None
-    if not isinstance(payload, dict):
-        return None
-    if inference_aborted(payload):
+    if inference_aborted(parsed):
         return INFERENCE_ABORT_ERROR
-    nested = payload.get("response")
+    nested = parsed.get("response")
     if (
-        payload.get("error") is not None
-        or payload.get("type") in ("error", "response.failed")
+        parsed.get("error") is not None
+        or parsed.get("type") in ("error", "response.failed")
         or (isinstance(nested, dict) and (nested.get("error") is not None or nested.get("status") == "failed"))
     ):
         return "the provider reported a stream error"
@@ -85,6 +101,17 @@ def _sse_data(event: Mapping[str, Any]) -> bytes:
 def _sse_event(event: Mapping[str, Any]) -> bytes:
     """One Anthropic-style SSE frame: the event type names the payload's ``type``."""
     return f"event: {event['type']}\ndata: {json.dumps(event, ensure_ascii=False)}\n\n".encode()
+
+
+def stream_error_frame(path: str, message: str) -> bytes:
+    """Encode one SSE error frame for ``path``.
+
+    For ``/v1/messages``, return an Anthropic ``event: error`` frame with ``error.type`` set to ``"api_error"``.
+    For any other path, return an OpenAI-style ``data:`` frame with ``error.type`` set to ``"server_error"``.
+    """
+    if path == "/v1/messages":
+        return _sse_event({"type": "error", "error": {"type": "api_error", "message": message}})
+    return _sse_data({"error": {"type": "server_error", "message": message}})
 
 
 def _new_call_id() -> str:
@@ -532,5 +559,6 @@ __all__ = [
     "argument_text",
     "remaining_tool_arguments",
     "sse_json_events",
+    "stream_error_frame",
     "without_json_whitespace",
 ]

@@ -37,17 +37,13 @@ from tests.support.trajectory_uploads import dispatcher_for
 
 from reef.control.api.app import assemble_evaluations, create_app
 from reef.control.dispatcher import Dispatcher
-from reef.control.operations import artifact_evaluations, recipe_evaluations
-from reef.control.operations.artifact_evaluations import ArtifactEvaluations
+from reef.control.evaluations import artifact_evaluations
+from reef.control.evaluations.artifact_evaluations import ArtifactEvaluations
+from reef.control.operations import recipe_evaluations
 from reef.control.recipe.base import Recipe
-from reef.control.recipe.round_loop import RoundLoop
-from reef.control.recipe.round_store import (
-    NEVER,
-    RoundResume,
-    ScenarioRounds,
-    scenario_recipe_rounds,
-    scenario_recipe_runs,
-)
+from reef.control.recipe.rounds.loop import RoundLoop
+from reef.control.recipe.rounds.models import NEVER, RoundResume
+from reef.control.recipe.rounds.store import ScenarioRounds, scenario_recipe_rounds, scenario_recipe_runs
 from reef.control.scenario.live_objects import LiveObjects
 from reef.core.errors import CONTEXT_LENGTH_EXCEEDED, UpstreamStatusError
 from reef.core.http.auth import RoundCredential, round_token_for
@@ -680,7 +676,14 @@ def test_the_next_round_waits_for_an_evaluation_and_a_stopped_run_leaves_it_runn
         await opened.evaluate("e", benchmark=benchmark)
         assert "no train or evaluate action" in await opened.call("POST", "/resume", status=400, json={"done": "x"})
         record = await opened.call("POST", "/resume", json={"done": "e"})
-        assert record["resume"] == {"evaluation": "e", "script": "src", "at": NEVER}
+        # The answers leave out the time that the store keeps for an older release.
+        assert record["resume"] == {"evaluation": "e", "script": "src"}
+        assert (await opened.call("GET", "/round"))["resume"] == record["resume"]
+        run_route = f"/reef/scenarios/s/recipe-runs/{opened.run_id}"
+        run = await (await opened.client.get(run_route, headers=AUTH)).json()
+        assert [each["resume"] for each in run["rounds"]] == [record["resume"]]
+        stored = opened.rounds.current().resume.document()
+        assert stored == {"evaluation": "e", "script": "src", "at": NEVER}
         assert not resumes()
         opened.finish_rollout(1.0)
         await opened.ended("e")

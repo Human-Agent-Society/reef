@@ -36,8 +36,8 @@ from reef.control.evaluation_progress import (
     STOPPED_ERROR,
     evaluation_stop_reason,
 )
-from reef.control.operations.automatic_evaluations import NewArtifact, NewArtifacts
-from reef.control.operations.evaluation_activations import ACTIVATION_ATTEMPTS
+from reef.control.evaluations.activations import ACTIVATION_ATTEMPTS
+from reef.control.evaluations.automatic import NewArtifact, NewArtifacts
 from reef.control.operations.recipe_calls import RecipeCallRunner
 from reef.control.operations.scored_rollouts import ScoredRolloutProcessor
 from reef.control.recipe.base import Recipe
@@ -55,6 +55,7 @@ from reef.evaluation.activation import AlwaysActivate, EvaluatedActivation, Neve
 from reef.harness.adapters import get_adapter
 from reef.protocol.base import ReefError
 from reef.protocol.evaluation.scores import RolloutScore
+from reef.storage.data.queries import ItemFilter
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.evaluations import StoredEvaluation
 from reef.train.harness_backend.facts import HarnessFacts
@@ -213,7 +214,7 @@ def test_an_activation_that_waits_for_a_commit_is_tried_again_until_the_commit_i
         dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
     )
     queue = dispatcher.coordination.work_queue
-    monkeypatch.setattr("reef.control.operations.evaluation_activations.ACTIVATION_RETRY_SECONDS", 0.05)
+    monkeypatch.setattr("reef.control.evaluations.activations.ACTIVATION_RETRY_SECONDS", 0.05)
 
     async def run() -> None:
         evaluations = assemble_evaluations(dispatcher)
@@ -254,7 +255,7 @@ def test_an_activation_that_waits_for_a_commit_does_not_hold_up_the_end_of_anoth
     )
     queue = dispatcher.coordination.work_queue
     # The next try is far away: a reader of the results that waited for it would end no evaluation meanwhile.
-    monkeypatch.setattr("reef.control.operations.evaluation_activations.ACTIVATION_RETRY_SECONDS", 60.0)
+    monkeypatch.setattr("reef.control.evaluations.activations.ACTIVATION_RETRY_SECONDS", 60.0)
 
     async def run() -> None:
         evaluations = assemble_evaluations(dispatcher)
@@ -371,7 +372,7 @@ def test_a_failed_waiting_activation_does_not_stop_the_results_reader(
         raise InternalError("the serving store failed")
 
     monkeypatch.setattr(dispatcher.serving, "activate", activate)
-    monkeypatch.setattr("reef.control.operations.evaluation_activations.ACTIVATION_RETRY_SECONDS", 0.01)
+    monkeypatch.setattr("reef.control.evaluations.activations.ACTIVATION_RETRY_SECONDS", 0.01)
     request = ArtifactEvaluationRequest("a1", "weights", harness={"name": "terminus-2"})
     with results.due_settles_lock:
         results.activations.due_activations[("s", "weights", "a1")] = (request, 1, 0.0, 1, None)
@@ -608,7 +609,7 @@ def test_reefs_processor_writes_the_rollouts_with_the_score_into_a_trajectory_se
             store = dispatcher.data.store
             (written,) = store.stored_sets.read("s", "trajectory_set", source_key="recipe-run:s:run-1")
             assert (written.name, written.attributes["title"]) == (result["set"], "rounds round 1")
-            items = store.query("s", kind="trajectory", trajectory_set=result["set"])
+            items = store.query("s", ItemFilter(kind="trajectory", trajectory_set=result["set"]))
             assert [item.content["extra"]["reef"]["evaluation"]["task"] for item in items] == ["add", "add"]
             assert len(items) == result["trajectory_count"], "a second start of the run writes no duplicate items"
 

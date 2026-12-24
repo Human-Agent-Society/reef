@@ -161,7 +161,7 @@ class Jobs(ABC, Plugin):
         #: The most samples that one automatic job takes; None takes every sample.
         self.buffer_size = self.job_samples if buffer_size is None else buffer_size
         #: The most samples one job's data may hold; None sets no limit. A stage whose data is one fixed grid sets it,
-        #: and a request names no more (``TrainingPipeline.request_entries``).
+        #: and a request names no more (``TrainingRequest.samples``).
         self.max_job_samples = max_job_samples
         if self.job_samples is not None and self.buffer_size is not None and self.buffer_size < self.job_samples:
             raise PluginConfigError(

@@ -8,7 +8,7 @@ from threading import Barrier, Event
 from time import monotonic, sleep
 
 import pytest
-from sqlalchemy import Connection, func, select, text
+from sqlalchemy import Connection, create_engine, func, select, text
 
 from reef.config.layout import translate_layout
 from reef.config.loading import load_config
@@ -25,6 +25,12 @@ from reef.storage.scenario.record_items import ItemRecordStore
 from reef.storage.scenario.store import ScenarioSettings
 from reef.storage.sql.scenario.postgres import PostgresRecordDatabase, PostgresScenarioStorage
 from reef.storage.sql.setup import postgres_url
+
+
+MEMORY_ARTIFACTS = {
+    "module": "tests.support.artifact_backend_plugin:MemoryArtifactBackend",
+    "config": {"label": "storage"},
+}
 
 
 def record(record_id="first", scenario="math"):
@@ -56,13 +62,19 @@ def test_schema_version_and_database_close(postgres_config):
     url, schema = postgres_config
     database = PostgresRecordDatabase(url, schema=schema)
     with database.transaction() as connection:
-        version = database.settings_table.metadata.tables[f"{schema}.schema_version"]
-        connection.execute(version.update().values(version=999))
+        connection.execute(text(f"UPDATE {schema}.schema_version SET version = 999"))
     database.close()
     database.close()
     with pytest.raises(RuntimeError, match="closed"), database.transaction():
         pass
-    with pytest.raises(ReefError, match="unsupported PostgreSQL record schema version"):
+    with pytest.raises(ReefError, match="a later Reef wrote them"):
+        PostgresRecordDatabase(url, schema=schema)
+    # A schema before version 23 has no step.
+    engine = create_engine(postgres_url(url))
+    with engine.begin() as connection:
+        connection.execute(text(f"UPDATE {schema}.schema_version SET version = 22"))
+    engine.dispose()
+    with pytest.raises(ReefError, match="upgrades only version 23 and later"):
         PostgresRecordDatabase(url, schema=schema)
 
 
@@ -137,7 +149,7 @@ def test_a_deployment_file_cannot_name_a_storage_class(tmp_path):
         "storage:\n  record_backend:\n    module: reef.storage.sql.scenario.postgres:PostgresScenarioStorage\n"
         "  record_database_url: postgresql://user:secret@example.invalid/db\n"
     )
-    with pytest.raises(ValueError, match=r"record_backend must be a string"):
+    with pytest.raises(ValueError, match=r"record-backend must be a string"):
         service_config_from_mapping(translate_layout(load_config(path)))
 
 
@@ -184,7 +196,7 @@ def test_deployment_selects_record_backend(backend, request, tmp_path):
         values = {"record_backend": backend, "record_database_url": url, "record_database_schema": schema}
     settings = ServiceSettings(
         agent_record_dir=str(tmp_path / "records"),
-        artifact_repository=str(tmp_path / "artifacts.git"),
+        artifact_backend=MEMORY_ARTIFACTS,
         artifact_work_dir=str(tmp_path / "work"),
         artifact_cache_dir=str(tmp_path / "cache"),
         **values,
@@ -200,8 +212,10 @@ def test_deployment_selects_record_backend(backend, request, tmp_path):
             assert isinstance(scenario.records, ItemRecordStore)
             if restart:
                 assert scenario.records.read("math", "first") == record()
+                assert dispatcher.storage.read_settings("notes") == ScenarioSettings(owner="acme")
             else:
                 scenario.records.append(record())
+                dispatcher.storage.write_settings("notes", ScenarioSettings(owner="acme"))
         finally:
             dispatcher.close()
 

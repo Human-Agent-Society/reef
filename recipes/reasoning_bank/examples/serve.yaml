@@ -1,22 +1,27 @@
-# ReasoningBank on pi, online and without ground truth: the served model's own traffic teaches the memory.
+# ReasoningBank on pi, online and without ground truth: the served model's own traffic teaches the memory. Start it from
+# the repository root, then run the recipe directory on the scenario of the pi clients, here reasoning-bank:
 #
-# Reef records every model call that a pi client sends through it, so no client has to report a score. The recipe
-# file names the method and the samples stage (recipe.yaml beside this file). A call that ends with a reply ends a
-# run and becomes one trace sample; a call that ends with a tool call is the middle of a run and becomes none. Each
-# finished run starts one step: the judge labels the run a success or a failure, the extractor writes at most
-# three memory items from it, and the step publishes the bank at once as the skills skills/rb-*/SKILL.md (the
-# recipe keeps every valid tree). Start it from the repository root, and mount the recipe file beside it on the
-# scenario of the pi clients, here reasoning-bank:
-#
+#   export REEF_TOKEN=reef-local
 #   reef serve -c recipes/reasoning_bank/examples/serve.yaml
-#   reef scenario mount reasoning-bank recipes/reasoning_bank/examples/recipe.yaml
+#   reef recipe run reasoning-bank recipes/reasoning_bank/recipe --model qwen3-8b
+#
+# Reef records every model call that a pi client sends through it, so no client has to report a score. Each round reads
+# the next finished runs, writes memory items from them, and serves the harness with the items as the skills
+# skills/rb-*/SKILL.md.
 
 reef:
   host: 127.0.0.1
   port: 8900
-  # Unset REEF_TOKEN leaves this loopback demo without authentication; set it to require a Bearer token.
-  tokens: ["${REEF_TOKEN}"]
+  # The container of each round calls Reef with a token of its round, so Reef needs a service token.
+  tokens: ["${REEF_TOKEN:?}"]
   run-dir: .reef/reasoning-bank/run
+  # Reef keeps each uploaded recipe directory here (reef recipe run uploads it).
+  recipe-sources:
+    module: reef.plugins.recipe_host:DirectorySources
+    config:
+      path: .reef/reasoning-bank/recipe-sources
+  # The Docker container of each round reaches Reef here.
+  recipe-api-url: http://host.docker.internal:8900
 
 harness:
   adapter: pi

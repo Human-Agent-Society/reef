@@ -14,6 +14,7 @@ native request and parses the native response into a
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import math
@@ -29,9 +30,15 @@ from reef.core.errors import UpstreamStatusError
 from reef.core.reasoning import PROMPT_TAIL_TOKEN_COUNT, ClosingTagWarning, is_reasoning_pre_opened, split_reasoning
 from reef.inference.anthropic import anthropic_request, anthropic_response
 from reef.inference.chat_streaming import ChatStreamRelay, _AnthropicEventWriter, _OpenAIChunkWriter, _StreamWriter
-from reef.inference.contracts import InferenceArtifact, InferenceStream, parse_full_weight_name
 from reef.inference.http import HttpInferenceHandler, UpstreamRequestHeaders
-from reef.protocol.base import JsonValue, ReefError
+from reef.inference.types import (
+    REQUEST_SESSION_KEY,
+    EngineAnswerError,
+    InferenceArtifact,
+    InferenceStream,
+    parse_full_weight_name,
+)
+from reef.protocol.base import JsonValue
 
 logger = logging.getLogger(__name__)
 
@@ -44,22 +51,25 @@ ANTHROPIC_COUNT_TOKENS_PATH = "/v1/messages/count_tokens"
 class CapturedGeneration:
     """One request's exact engine output.
 
-    ``output_ids`` and ``rollout_log_probs`` have one entry per sampled token.
+    Values: ``output_ids`` holds the sampled token IDs. ``rollout_log_probs`` holds one finite log probability per
+    sampled token, or None when the request did not ask for log probabilities or the engine did not return them.
     ``text`` is the engine's own decoding when it provides one; ``None`` makes
     the handler decode the ids with its tokenizer. ``public_meta`` is the
     engine metadata exposed to clients as ``choice["meta_info"]``; it must not
     carry tensors.
+    Purpose: a ``NativeGenerateClient.parse`` or streaming capture returns it for ``TokenNativeChatHandler`` to build
+    the provider response.
     """
 
     output_ids: list[int]
-    rollout_log_probs: list[float]
+    rollout_log_probs: list[float] | None
     finish_reason: str
     text: str | None
     public_meta: dict[str, Any]
 
     def __post_init__(self) -> None:
         count = len(self.output_ids)
-        if len(self.rollout_log_probs) != count:
+        if self.rollout_log_probs is not None and len(self.rollout_log_probs) != count:
             raise ValueError("captured response tensors have inconsistent lengths")
         if not count and self.finish_reason != "abort":
             raise ValueError("captured response has no sampled tokens")
@@ -67,14 +77,19 @@ class CapturedGeneration:
             raise ValueError(f"captured finish reason must be stop, length or abort, got {self.finish_reason!r}")
 
 
-class EngineAnswerError(ReefError, ValueError):
-    """The engine's answer is not usable: it lacks the sample or another field that the handler reads from it.
+def requests_logprobs(request: Mapping[str, Any]) -> bool:
+    """Whether a chat ``request`` asks the engine for sampled token log probabilities.
 
-    Values: the message names the field that the answer lacks or that has the wrong form.
-    Purpose: a ``NativeGenerateClient.parse`` raises it for data that the engine supplied; the handler turns
-    it into an ``UpstreamStatusError`` of 502. A ``ValueError`` from other code is a defect in that code, not
-    an answer of the engine, and keeps its own meaning.
+    Returns True when ``logprobs`` is True, False when ``logprobs`` is False, and otherwise True only when
+    ``top_logprobs`` is a positive integer (excluding booleans).
     """
+    logprobs = request.get("logprobs")
+    if logprobs is True:
+        return True
+    if logprobs is False:
+        return False
+    top_logprobs = request.get("top_logprobs")
+    return isinstance(top_logprobs, int) and not isinstance(top_logprobs, bool) and top_logprobs > 0
 
 
 def engine_request_id(meta: Mapping[str, Any]) -> str | None:
@@ -105,7 +120,8 @@ class NativeGenerateClient(ABC):
         *,
         stream: bool,
     ) -> dict[str, Any]:
-        """The native request body for ``prompt_ids``, asking for the sampled tokens' log-probs."""
+        """The native request body for ``prompt_ids``, asking for the sampled tokens' log-probs only when the request
+        asks for them."""
 
     @abstractmethod
     def parse(self, response: Mapping[str, Any]) -> CapturedGeneration:
@@ -226,6 +242,8 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         # {"enable_thinking": false}. A request's own chat_template_kwargs win key by key.
         self._chat_template_kwargs = template_kwargs_of(chat_template_kwargs, "chat_template_kwargs")
         self.closing_tag_warning = ClosingTagWarning()
+        self._token_text_cache_owner: object | None = None
+        self._token_text_cache: dict[int, tuple[str, list[int]]] = {}
 
     @property
     def client(self) -> NativeGenerateClient:
@@ -271,6 +289,17 @@ class TokenNativeChatHandler(HttpInferenceHandler):
                 body[name] = serving_config[name]
         return body
 
+    def post_arguments(self, artifact: InferenceArtifact | None, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+        """Forward ``REQUEST_SESSION_KEY`` to token-native engines for session-aware routing."""
+        arguments = super().post_arguments(artifact, path, payload)
+        session_key = REQUEST_SESSION_KEY.get()
+        if session_key:
+            headers = dict(arguments["headers"])
+            headers.setdefault("x-session-id", session_key)
+            headers.setdefault("x-reef-session-key", session_key)
+            arguments["headers"] = headers
+        return arguments
+
     def address_model(self, payload: Mapping[str, Any], model_name: str) -> dict[str, Any]:
         """The engine serves the base model under its path and each adapter under its own name, which a native
         request names in ``lora_path``."""
@@ -286,13 +315,13 @@ class TokenNativeChatHandler(HttpInferenceHandler):
 
     async def inference(self, artifact: InferenceArtifact, path: str, payload: dict[str, Any]) -> dict[str, Any]:
         if path == ANTHROPIC_COUNT_TOKENS_PATH:
-            return self._anthropic_count_tokens(artifact, payload)
+            return await asyncio.to_thread(self._anthropic_count_tokens, artifact, payload)
         if path not in {CHAT_COMPLETIONS_PATH, ANTHROPIC_MESSAGES_PATH}:
             raise ValueError(
                 "chat training inference supports only "
                 f"{CHAT_COMPLETIONS_PATH}, {ANTHROPIC_MESSAGES_PATH}, and {ANTHROPIC_COUNT_TOKENS_PATH}"
             )
-        call = self._chat_call(path, payload)
+        call = await asyncio.to_thread(self._chat_call, path, payload)
         response, provider_response = await self._complete(artifact, call)
         return provider_response if call.anthropic else response
 
@@ -305,16 +334,22 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         )
         try:
             captured = self._client.parse(native)
+            if requests_logprobs(call.request) and captured.rollout_log_probs is None:
+                raise EngineAnswerError("response lacks log probabilities")
+            response = await asyncio.to_thread(self._response_from_capture, call, captured, call.tool_parser)
+            if not call.anthropic:
+                return response, response
+            return response, anthropic_response(call.payload, response)
         except EngineAnswerError as exc:
             # The engine answered without a usable sample or another field that the handler reads: its
             # failure, which a 400 would lay on the caller's request.
             raise UpstreamStatusError(
                 f"the engine's answer is not usable: {exc}", status=502, is_unusable_answer=True
             ) from exc
-        response = self._response_from_capture(call, captured, call.tool_parser)
-        if not call.anthropic:
-            return response, response
-        return response, anthropic_response(call.payload, response)
+
+    def build_stream_response(self, call: ChatCall, captured: CapturedGeneration) -> dict[str, Any]:
+        """Parse the completed stream sample with a fresh tool parser; run off the event loop."""
+        return self._response_from_capture(call, captured, self._configured_tool_parser(call.request))
 
     def _chat_call(self, path: str, payload: dict[str, Any]) -> ChatCall:
         """Normalize the provider request and render the prompt once for either endpoint."""
@@ -357,6 +392,12 @@ class TokenNativeChatHandler(HttpInferenceHandler):
             "meta_info": dict(captured.public_meta),
         }
         if call.request.get("logprobs") is True:
+            if captured.rollout_log_probs is None:
+                raise UpstreamStatusError(
+                    "the engine's answer is not usable: response lacks log probabilities",
+                    status=502,
+                    is_unusable_answer=True,
+                )
             choice["logprobs"] = {"content": self._openai_logprobs(captured.output_ids, captured.rollout_log_probs)}
         # vLLM's ``return_token_ids`` extension: the rendered prompt's ids and the sampled ids, as the client asked.
         return_token_ids = call.request.get("return_token_ids") is True
@@ -431,7 +472,12 @@ class TokenNativeChatHandler(HttpInferenceHandler):
             raise
         output_tokens = response["usage"]["completion_tokens"]
         if call.anthropic:
-            provider_response = anthropic_response(call.payload, response)
+            try:
+                provider_response = anthropic_response(call.payload, response)
+            except EngineAnswerError as exc:
+                raise UpstreamStatusError(
+                    f"the engine's answer is not usable: {exc}", status=502, is_unusable_answer=True
+                ) from exc
             provider_response["id"] = message_id
         else:
             provider_response = response
@@ -448,7 +494,7 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         in the stream format it asked for.
         """
         self._validate_stream_path(path)
-        call = self._chat_call(path, payload)
+        call = await asyncio.to_thread(self._chat_call, path, payload)
         response, _ = await self._complete(artifact, call)
         chat_id, message_id, created = stream_ids()
         relay = ChatStreamRelay(self._stream_writer(call, chat_id, message_id, created), None)
@@ -630,15 +676,33 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         message["tool_calls"] = tool_calls
         return message, True
 
+    def _token_logprob_cache_ready(self, token_ids: list[int]) -> bool:
+        tokenizer = self._tokenizer
+        if tokenizer is None or tokenizer is not self._token_text_cache_owner:
+            return False
+        return all(token_id in self._token_text_cache for token_id in token_ids)
+
     def _openai_logprobs(self, token_ids: list[int], log_probs: list[float]) -> list[dict[str, Any]]:
         tokenizer = self._require_tokenizer()
-        with self.tokenizer_lock:
-            decoded_tokens = [tokenizer.decode([token_id], skip_special_tokens=False) for token_id in token_ids]
+        if tokenizer is not self._token_text_cache_owner:
+            with self.tokenizer_lock:
+                if tokenizer is not self._token_text_cache_owner:
+                    self._token_text_cache = {}
+                    self._token_text_cache_owner = tokenizer
+        cache = self._token_text_cache
+        missing = [token_id for token_id in dict.fromkeys(token_ids) if token_id not in cache]
+        if missing:
+            with self.tokenizer_lock:
+                for token_id in missing:
+                    if token_id not in cache:
+                        token = tokenizer.decode([token_id], skip_special_tokens=False)
+                        cache[token_id] = (token, list(token.encode("utf-8")))
         values = []
-        for token, log_prob in zip(decoded_tokens, log_probs, strict=True):
+        for token_id, log_prob in zip(token_ids, log_probs, strict=True):
+            token, token_bytes = cache[token_id]
             selected = {
                 "token": token,
-                "bytes": list(token.encode("utf-8")),
+                "bytes": list(token_bytes),
                 "logprob": log_prob,
             }
             values.append(
@@ -695,12 +759,12 @@ __all__ = [
     "CHAT_COMPLETIONS_PATH",
     "CapturedGeneration",
     "ChatCall",
-    "EngineAnswerError",
     "NativeGenerateClient",
     "TokenNativeChatHandler",
     "finite_log_prob",
     "integer_tokens",
     "normalize_finish_reason",
     "positive_max_tokens",
+    "requests_logprobs",
     "stream_ids",
 ]

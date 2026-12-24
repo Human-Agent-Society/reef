@@ -8,7 +8,6 @@ import sys
 from dataclasses import asdict
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
 
 import pytest
 import yaml
@@ -36,6 +35,8 @@ from reef.execution.listener import bind_listener
 from reef.train.slime_backend.arguments import slime_arguments
 from reef.train.slime_backend.launch import SlimeDeployment
 
+pytestmark = pytest.mark.usefixtures("clean_environment")
+
 CONTROL_TOKEN_ENV = "REEF_REMOTE_CONTROL_TOKEN"
 FULL_WEIGHTS = ArtifactFormat("full")
 INFERENCE_TOKEN_ENV = "REEF_REMOTE_INFERENCE_TOKEN"
@@ -60,15 +61,6 @@ def slime_argv(config):
 def serving_config(config, artifact_format=FULL_WEIGHTS):
     """The serving runtime config that the Reef server builds for Slime's artifacts of ``artifact_format``."""
     return serving_runtime_config(service_config_from_mapping(config), SlimeDeployment(), artifact_format)
-
-
-@pytest.fixture(autouse=True)
-def clean_environment():
-    # Deployment resolution generates the inference component's tokens into os.environ; drop them afterwards.
-    with patch.dict(os.environ):
-        for key in [key for key in os.environ if key.startswith("REEF_") or key == "RAY_ADDRESS"]:
-            os.environ.pop(key)
-        yield
 
 
 def test_cli_and_yaml_share_native_option_parsing(tmp_path):

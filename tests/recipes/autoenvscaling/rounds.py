@@ -18,7 +18,8 @@ from pathlib import Path
 from typing import Any
 
 from tests.support.artifact_evaluations import ArtifactRuntime
-from tests.support.runtime_stubs import StubTrainingComponent, live_objects
+from tests.support.held_jobs import HeldComponent
+from tests.support.runtime_stubs import live_objects
 from tests.support.script_process import run_script
 from tests.support.script_stops import ScriptStops, Stop
 from tests.support.served_app import Served
@@ -27,24 +28,23 @@ from tests.support.trajectory_uploads import dispatcher_for
 
 from reef.control.api.app import assemble_evaluations, create_app
 from reef.control.recipe.base import Recipe
-from reef.control.recipe.round_loop import RoundLoop
-from reef.control.recipe.round_store import scenario_recipe_rounds, scenario_recipe_runs
-from reef.control.recipe.round_training import round_request_id, train_action_progress
-from reef.control.recipe.round_worker import RoundTrialWorker, round_routes_url
+from reef.control.recipe.rounds.loop import RoundLoop
+from reef.control.recipe.rounds.store import scenario_recipe_rounds, scenario_recipe_runs
+from reef.control.recipe.rounds.training import round_request_id, train_action_progress
+from reef.control.recipe.rounds.worker import RoundTrialWorker, round_routes_url
 from reef.control.recipe.sources import DirectorySources, source_digest
 from reef.core.errors import CommitPendingError
 from reef.core.http.auth import RoundCredential, round_token_for
 from reef.core.recipe_rounds.manifest import read_recipe_manifest
 from reef.core.tasks.harbor import HarborTask, write_harbor_task
-from reef.core.training_jobs import JobStatus
 from reef.core.work.evaluation import RECIPE_ROUND_KIND_CONTRACT
-from reef.core.work.recipe_rounds import RECIPE_ROUND_KIND, RECIPE_ROUNDS_QUEUE, RoundTrialResult
+from reef.core.work.queue import WorkItem
+from reef.core.work.recipe_rounds import RECIPE_ROUND_KIND, RECIPE_ROUNDS_QUEUE, RoundTrialResult, RoundWork
 from reef.deploy.recipe_cli import pack_recipe_directory
 from reef.evaluation.service.endpoints import LocalCandidateEndpoints
 from reef.evaluation.service.worker import EvaluationRolloutWorker
 from reef.harness.harbor.rollouts import RolloutRow, TaskLab
 from reef.storage.data.items import NewItem
-from reef.storage.data.training_job import TrainingJob
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 RECIPE = REPO_ROOT / "recipes" / "beta" / "autoenvscaling" / "recipe"
@@ -152,34 +152,6 @@ class Designers:
                 time.sleep(0.02)
 
 
-class HeldComponent(StubTrainingComponent):
-    """A training component whose task jobs run until a test ends them. ``tasks`` holds the seeds of each job."""
-
-    def __init__(self, checkpoint_root: Path) -> None:
-        super().__init__(checkpoint_root, shares_scenarios=True)
-        self.tasks: list[list[str]] = []
-
-    def check_task_jobs(self, parameters: Mapping[str, Any]) -> None:
-        """Take every task job."""
-
-    def submit(self, job: TrainingJob) -> None:
-        if job.job_id in self.statuses:
-            return
-        self.tasks.append([sample.metadata["task"]["name"] for sample in job.data.read().samples])
-        self.submitted.append(job)
-        self.statuses[job.job_id] = JobStatus(job.job_id, "running")
-
-    def end(self, rewards: Mapping[str, Sequence[float]], *, error: str | None = None) -> None:
-        """End the last job: ``rewards`` maps its seeds to the rewards of their rollouts."""
-        job = self.submitted[-1]
-        found = {task: list(rewards[task]) for task in self.tasks[-1] if task in rewards}
-        saved = () if error is not None else self.train(job)
-        state = "finished" if error is None else "failed"
-        self.statuses[job.job_id] = JobStatus(
-            job.job_id, state, saved, metrics={"rollout_rewards": found}, error=error
-        )
-
-
 class Rounds:
     """A run of the recipe directory ``recipe`` on a scenario that holds ``seed_tasks`` in ``train``, whose rounds a test
     steps.
@@ -203,7 +175,7 @@ class Rounds:
         self.work = tmp_path
         self.recipe = recipe
         self.script_stops = ScriptStops(self.work)
-        self.component = HeldComponent(tmp_path / "checkpoints")
+        self.component = HeldComponent(tmp_path / "checkpoints", rewards_by_name=False)
         self.runtime = ArtifactRuntime()
         self.dispatcher = dispatcher_for(tmp_path, Recipe(), live=live_objects(self.component, self.runtime))
         self.dispatcher.lifecycle.round_loop.stop()
@@ -275,31 +247,8 @@ class Rounds:
     def step(self, *, is_failing: bool = False) -> subprocess.CompletedProcess[str]:
         """Let what the last round waits for in time pass, then run one attempt of the round and decide it. The attempt
         fails only when ``is_failing``, or when it stops (``stop_after``)."""
-        self.settle()
-        if self.designers is not None:
-            self.designers.settle()
-        self.pass_time()
-        self.step_loop()
-        item = self.dispatcher.coordination.work_queue.take(RECIPE_ROUNDS_QUEUE, "worker", [RECIPE_ROUND_KIND])
-        assert item is not None, f"no round is due: {self.resume()}"
-        work = RECIPE_ROUND_KIND_CONTRACT.payload_of(item)
-        round_file = self.work / "round.json"
-        context = RoundTrialWorker.context(read_recipe_manifest(self.recipe), work)
-        round_file.write_text(json.dumps(context.document(for_tests=False)))
-        credential = RoundCredential(SCENARIO, work.run_id, work.round, work.attempt, "src", work.expires_at)
-        environ = {
-            **os.environ,
-            "REEF_RECIPE_API_URL": round_routes_url(f"http://127.0.0.1:{self.served.port}", SCENARIO),
-            "REEF_RECIPE_TOKEN": str(round_token_for(TOKEN, credential)),
-            "REEF_ROUND_FILE": str(round_file),
-            **({} if self.designers is None else self.designers.environ),
-        }
-        script = self.recipe / "src" / "run.py"
-        self.lab.is_open.clear()
-        try:
-            finished = run_script(self.script_stops.arguments(script, work.attempt), env=environ, timeout=120)
-        finally:
-            self.lab.is_open.set()
+        item = self.take()
+        finished = self.run_attempt(RECIPE_ROUND_KIND_CONTRACT.payload_of(item))
         self.output += finished.stdout + finished.stderr
         error = (
             None
@@ -312,6 +261,47 @@ class Rounds:
         assert self.script_stops.took(finished) or (finished.returncode != 0) == is_failing, finished.stderr
         self.step_loop()
         return finished
+
+    def check_refused(self, configs: Sequence[tuple[Mapping[str, Any], str]]) -> None:
+        """Check that the script refuses each of ``configs`` with its message, before it writes its state."""
+        work = RECIPE_ROUND_KIND_CONTRACT.payload_of(self.take())
+        for config, message in configs:
+            finished = self.run_attempt(work, config)
+            assert finished.returncode != 0 and message in finished.stderr, (config, finished.stderr)
+            assert self.progress() == {}, config
+
+    def take(self) -> WorkItem:
+        """The attempt of the round that is due, once what the last round waits for in time passed."""
+        self.settle()
+        if self.designers is not None:
+            self.designers.settle()
+        self.pass_time()
+        self.step_loop()
+        item = self.dispatcher.coordination.work_queue.take(RECIPE_ROUNDS_QUEUE, "worker", [RECIPE_ROUND_KIND])
+        assert item is not None, f"no round is due: {self.resume()}"
+        return item
+
+    def run_attempt(
+        self, work: RoundWork, config: Mapping[str, Any] | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        """Run the script for the attempt ``work``, with the values of ``config`` in place of those of the run."""
+        round_file = self.work / "round.json"
+        document = RoundTrialWorker.context(read_recipe_manifest(self.recipe), work).document(for_tests=False)
+        round_file.write_text(json.dumps({**document, "config": {**document["config"], **(config or {})}}))
+        credential = RoundCredential(SCENARIO, work.run_id, work.round, work.attempt, "src", work.expires_at)
+        environ = {
+            **os.environ,
+            "REEF_RECIPE_API_URL": round_routes_url(f"http://127.0.0.1:{self.served.port}", SCENARIO),
+            "REEF_RECIPE_TOKEN": str(round_token_for(TOKEN, credential)),
+            "REEF_ROUND_FILE": str(round_file),
+            **({} if self.designers is None else self.designers.environ),
+        }
+        script = self.recipe / "src" / "run.py"
+        self.lab.is_open.clear()
+        try:
+            return run_script(self.script_stops.arguments(script, work.attempt), env=environ, timeout=120)
+        finally:
+            self.lab.is_open.set()
 
     def step_loop(self) -> None:
         """One step of the round loop, which decides a round again at its next step while a commit is pending."""

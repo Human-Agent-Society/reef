@@ -1,7 +1,6 @@
 """The method of ACE on one run: the Reflector analyses it, and the Curator writes new bullets for the playbook.
 
-Based on Zhang et al., "Agentic Context Engineering" (arXiv 2510.04618). The prompts and the checks are those of Reef's
-built-in harness method ``ace``. ``playbook`` merges what the two replies say.
+Based on Zhang et al., "Agentic Context Engineering" (arXiv 2510.04618). ``playbook`` merges what the two replies say.
 """
 
 import json

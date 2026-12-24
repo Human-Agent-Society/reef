@@ -26,7 +26,7 @@ TRAINING_DIR = ".training"
 
 
 #: The keys of the deployment's ``harness`` section, which the recipe's ``evolution`` section refuses.
-DEPLOYMENT_KEYS = frozenset({"adapter", "binary", "models", "model_metadata", "state_dir", "agent"})
+DEPLOYMENT_KEYS = frozenset({"adapter", "binary", "models", "model_metadata", "state_dir", "agent", "multimodal"})
 
 
 @dataclass(frozen=True)
@@ -40,7 +40,9 @@ class HarnessDeploymentSettings(Settings):
     scenario's history and job records: ``scenario_state_dir`` and ``component_state_dir`` name a scenario's and
     a component's directory under it, and ``training_dir`` the directory of the harness training component's jobs
     and starts. ``agent`` is which coding agent a method runs (``reef.train.harness_backend.agent.settings``),
-    ``None`` for none. ``run_sandbox`` and ``agent_sandbox`` are not keys of the section: they are the deployment's
+    ``None`` for none. ``multimodal`` is the gateway for images, embeddings, speech and decisions that a method gives
+    its agent (``reef.train.harness_backend.multimodal``), ``None`` for none. ``run_sandbox`` and
+    ``agent_sandbox`` are not keys of the section: they are the deployment's
     ``sandbox.harness-runs`` (``reef.execution.sandbox.config.build_executor``) and ``sandbox.harness-agent``
     (``None`` for its default), which the server sets after it parses the section. ``inference_url`` is the server's
     own setting (``ServiceSettings.harness_inference_url``), which the server reads before this section.
@@ -60,13 +62,13 @@ class HarnessDeploymentSettings(Settings):
         default_factory=dict,
         help=(
             "The methods' own models by name: url, model, optional api (openai, responses or "
-            "anthropic), timeout_s, and api_key or api_key_env. The name served is refused."
+            "anthropic), timeout-s, api-key or api-key-env, and metadata. The name served is refused."
         ),
     )
     model_metadata: Mapping[str, Any] = config_option(
         default_factory=dict,
         help=(
-            "Model metadata by exact model name: context_window, a positive token count, and reasoning, a"
+            "Model metadata by exact model name: context-window, a positive token count, and reasoning, a"
             " boolean. Reef binds it only for an adapter whose model binding writes {model_metadata}, such as"
             " codex. Without an entry for the model, such an adapter's binding reads the provider's /models."
         ),
@@ -81,9 +83,17 @@ class HarnessDeploymentSettings(Settings):
     agent: Mapping[str, Any] | None = config_option(
         None,
         help=(
-            "The coding agent a method runs: adapter, binary and timeout_s. sandbox.harness-agent sets where it "
+            "The coding agent a method runs: adapter, binary and timeout-s. sandbox.harness-agent sets where it "
             "runs. An agent on the harness's own adapter without a binary runs on harness.binary. Unset runs no "
             "agent, and a job whose method needs one fails its check."
+        ),
+    )
+    multimodal: Mapping[str, Any] | None = config_option(
+        None,
+        help=(
+            "The gateway for images, embeddings, speech and decisions that a method's agent reaches in its trials: "
+            "preset (openrouter or openai-compatible), url, and api-key or api-key-env. Without a key, Reef uses the "
+            "served model's key when that model is at the same address. Unset, those routes answer 501."
         ),
     )
     run_sandbox: Mapping[str, Any] = field(default_factory=dict)
@@ -91,7 +101,7 @@ class HarnessDeploymentSettings(Settings):
 
     def __post_init__(self) -> None:
         if not self.state_dir.strip():
-            raise ValueError("harness.state_dir must be a non-empty path")
+            raise ValueError("harness.state-dir must be a non-empty path")
         if "served" in self.models:
             raise ValueError("harness.models may not name a model 'served'; that is the model under test")
 
@@ -127,9 +137,8 @@ class EvolutionSettings(Settings):
     method: str | Mapping[str, Any] | None = config_option(
         None,
         help=(
-            "The HarnessAlgorithm that evolves the tree, with its config: a built-in method's name (ace, gepa, "
-            "reasoning_bank or reefine) or a package.module:ClassName. Required: a harness recipe without one "
-            "refuses to load."
+            "The HarnessAlgorithm that evolves the tree, with its config: the name of a built-in method "
+            "(reefine) or a package.module:ClassName. Required: a harness recipe without one refuses to load."
         ),
     )
     seed: str | None = config_option(
@@ -162,7 +171,9 @@ class EvolutionSettings(Settings):
     @classmethod
     def from_config(cls, config: Mapping[str, Any], *, setting: str) -> EvolutionSettings:
         if isinstance(config, Mapping):
-            moved = sorted(key for key in (str(key).replace("-", "_") for key in config) if key in DEPLOYMENT_KEYS)
+            moved = sorted(
+                str(key).replace("_", "-") for key in config if str(key).replace("-", "_") in DEPLOYMENT_KEYS
+            )
             if moved:
                 raise ValueError(
                     f"{setting}.{moved[0]} is a setting of the deployment, not of the recipe: set harness.{moved[0]} "
@@ -328,7 +339,7 @@ class HarnessJobSettings:
         the evaluation comes only from ``harness``, since control resolves its task source (such as the imported eval
         split) for the recipe that gives it. A job without ``harness`` runs with no evaluation of its own (the
         ``none`` policy) and no limits: the scenario's activation rule decides whether its tree serves. A method that
-        evaluates its candidates, such as GEPA, refuses that job when the component checks it
+        needs an evaluation refuses that job when the component checks it
         (``HarnessAlgorithm.check_recipe``). Raise ``ValueError`` for a job that names no method, for an
         ``objective`` that is not a non-empty text, for ``algorithm_options`` without an ``objective``, for an
         ``evaluation`` key, and for a ``harness`` that ``from_json`` refuses.
@@ -346,7 +357,7 @@ class HarnessJobSettings:
                 raise ValueError("parameters.algorithm_options of a harness job is the config of its objective")
             if recipe is None:
                 raise ValueError(
-                    "a harness job names its method: parameters.objective, such as gepa, or a harness recipe's "
+                    "a harness job names its method: parameters.objective, such as reefine, or a harness recipe's "
                     "parameters.harness"
                 )
             return recipe

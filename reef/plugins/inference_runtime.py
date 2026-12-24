@@ -35,6 +35,19 @@ from reef.core.errors import (
     UpstreamStatusError,
 )
 from reef.core.evaluation.policy import PolicyModel
+from reef.core.http.wire import (
+    ARTIFACT_HEADER,
+    ATTEMPT_HEADER,
+    BINDING_HEADER,
+    CLIENT_RECORDS_CUT_HEADER,
+    PARENT_HEADER,
+    RECORD_HEADER,
+    ROLLOUT_HEADER,
+    SCENARIO_HEADER,
+    SERVED_MODEL_HEADER,
+    SESSION_KEY_HEADER,
+    TAG_HEADER_PREFIX,
+)
 from reef.core.messages import Message
 from reef.core.plugins import Plugin, PluginConfigError, PluginReference
 from reef.core.serving import ServedArtifact
@@ -45,23 +58,8 @@ from reef.core.work.harness import CONTEXT_WINDOW_ENV, MAX_OUTPUT_TOKENS_ENV
 from reef.core.work.inference import StartupReport
 from reef.inference.chat_streaming import sse_failure
 from reef.inference.connections import ProviderConnections
-from reef.inference.contracts import (
-    REQUEST_SESSION_KEY,
-    EngineState,
-    FixedEngineClients,
-    InferenceAdmissionController,
-    InferenceAdmissionHandle,
-    InferenceArtifact,
-    InferenceHandler,
-    InferenceOwnerLostError,
-    InferenceRuntime,
-    InferenceStream,
-    RuntimeContractError,
-    RuntimeLoadId,
-    RuntimeLoadMismatchError,
-    converted_apis,
-    new_runtime_load_id_incarnation,
-)
+from reef.inference.contracts import InferenceHandler, InferenceRuntime
+from reef.inference.engine_contracts import FixedEngineClients
 from reef.inference.engines.sglang.chat import SGLangInferenceHandler
 from reef.inference.http import (
     ArtifactRequestHeaders,
@@ -84,12 +82,37 @@ from reef.inference.startup import (
     serving_work,
     stopping,
 )
+from reef.inference.types import (
+    REQUEST_SESSION_KEY,
+    EngineState,
+    InferenceAdmissionController,
+    InferenceAdmissionHandle,
+    InferenceArtifact,
+    InferenceOwnerLostError,
+    InferenceStream,
+    RuntimeContractError,
+    RuntimeLoadId,
+    RuntimeLoadMismatchError,
+    converted_apis,
+    new_runtime_load_id_incarnation,
+)
 
 __all__ = [
+    "ARTIFACT_HEADER",
+    "ATTEMPT_HEADER",
+    "BINDING_HEADER",
+    "CLIENT_RECORDS_CUT_HEADER",
     "CONTEXT_WINDOW_ENV",
     "INFERENCE_ABORT_ERROR",
     "MAX_OUTPUT_TOKENS_ENV",
+    "PARENT_HEADER",
+    "RECORD_HEADER",
     "REQUEST_SESSION_KEY",
+    "ROLLOUT_HEADER",
+    "SCENARIO_HEADER",
+    "SERVED_MODEL_HEADER",
+    "SESSION_KEY_HEADER",
+    "TAG_HEADER_PREFIX",
     "Artifact",
     "ArtifactConflictError",
     "ArtifactError",

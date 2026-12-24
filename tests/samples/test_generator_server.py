@@ -867,7 +867,7 @@ def test_the_generator_section_is_parsed_in_either_spelling_and_unknown_fields_a
     assert settings.tasks_root == "/tmp/t" and settings.designer_timeout_s == 60.0 and settings.port == 8910
     assert GeneratorSettings.from_config({"tasks_root": "/tmp/t"}, setting="generator").tasks_root == "/tmp/t"
     for section, message in (
-        ({}, "tasks_root is required"),
+        ({}, "generator.tasks-root is required"),
         ({"tasks-root": "/tmp/t", "bogus": 1}, "unknown config fields: bogus"),
         ({"tasks-root": "/tmp/t", "concurrency": 0}, "concurrency must be at least 1"),
         ({"tasks-root": "/tmp/t", "agent": {"kwargs": {}}}, "Harbor agent name"),
@@ -1150,3 +1150,68 @@ def test_generator_contracts_decode_without_a_task_loader():
     assert generator.task_fields(document)["files"] == {"binary": b"\xff"}
     with pytest.raises(generator.WireError, match="valid base64"):
         generator.task_fields({"name": "demo", "files": {"binary": {"base64": "!"}}})
+
+
+def test_generator_server_caches_hashes_and_evicts_on_delete(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from reef.samples.generator import server as server_module
+
+    built, _, _, _ = service(tmp_path)
+    reads = 0
+    original_read = server_module.read_harbor_task
+
+    def counting_read(path: Path):
+        nonlocal reads
+        reads += 1
+        return original_read(path)
+
+    monkeypatch.setattr(server_module, "read_harbor_task", counting_read)
+
+    async def body(client: HttpGenerator) -> None:
+        _, first = await propose_and_write(client)
+        # Initial write hydrated an empty cache and recorded first's hash with zero reads.
+        assert reads == 0
+        dup_task = replace(original_read(first.path), name="second-copy")
+        with pytest.raises(DuplicateTaskError):
+            await client.write_task(dup_task)
+        assert reads == 0
+        # Deleting the first task evicts its hash so the copy now writes cleanly.
+        await client.call("DELETE", f"/tasks/{first.name}")
+        written = await client.write_task(dup_task)
+        assert written.name == "second-copy"
+        assert reads == 0
+        # A fresh server instance over the same tasks_root reads each task once into cache.
+        fresh = GeneratorServer(
+            tasks_root=built.tasks_root,
+            designer=built.designer,
+            checks=built.checks,
+            rollouts=built.rollouts,
+        )
+        assert len(fresh.known_hashes()) == 1
+        assert reads == 1
+        assert len(fresh.known_hashes()) == 1
+        assert reads == 1
+
+    run_with(built, body)
+
+
+def test_a_failed_task_delete_keeps_the_hash_of_the_task_that_stays(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from reef.samples.generator import server as server_module
+
+    built, _, _, _ = service(tmp_path)
+
+    def refused_rmtree(path: Path, *_args: object) -> None:
+        raise PermissionError(f"cannot remove {path}")
+
+    async def body(client: HttpGenerator) -> None:
+        _, first = await propose_and_write(client)
+        monkeypatch.setattr(server_module.shutil, "rmtree", refused_rmtree)
+        with pytest.raises(GeneratorError, match=r"\(500\)"):
+            await client.call("DELETE", f"/tasks/{first.name}")
+        monkeypatch.undo()
+        # The task is still there, so a copy of it under another name is still a duplicate.
+        with pytest.raises(DuplicateTaskError):
+            await client.write_task(replace(server_module.read_harbor_task(first.path), name="second-copy"))
+
+    run_with(built, body)

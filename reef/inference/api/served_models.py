@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import threading
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -16,6 +17,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from reef.core.http.scenarios import BUCKET_COUNT, TrafficWeights
 from reef.core.serving import ServedArtifact
 from reef.core.work.inference import ACTIVE, CACHE_SECONDS
+from reef.inference.anthropic import strip_billing_header_blocks
 from reef.protocol.base import JsonValue, ReefError
 from reef.storage.coordination.served_models import ServedModels
 
@@ -66,7 +68,9 @@ def conversation_bucket(scenario: str, payload: Mapping[str, object], session_ke
 
     The result is None for a request without a message. It is also None for a request with ``previous_response_id``
     and no ``session_key``, because that request holds only its new input. The system text comes from ``system``,
-    ``instructions`` or the first system or developer message. The messages come from ``messages`` or ``input``.
+    ``instructions`` or the first system or developer message. Billing-header blocks
+    (``x-anthropic-billing-header:``) are ignored in list-valued ``system`` only, so changing header values keep one
+    bucket while ``instructions`` stays unchanged. The messages come from ``messages`` or ``input``.
     """
     if session_key:
         head = [scenario, session_key]
@@ -84,7 +88,10 @@ def conversation_bucket(scenario: str, payload: Mapping[str, object], session_ke
             found = next((message for message in messages if message.get("role") in roles), None)
             return "" if found is None else message_text(found.get("content"))
 
-        system = message_text(payload.get("system", payload.get("instructions"))) or first_text("system", "developer")
+        raw_system = payload.get("system", payload.get("instructions"))
+        if "system" in payload and isinstance(raw_system, list):
+            raw_system = strip_billing_header_blocks(raw_system)
+        system = message_text(raw_system) or first_text("system", "developer")
         head = [scenario, system, message_text(messages[0].get("content")), first_text("user")]
     digest = hashlib.sha256(json.dumps(head, ensure_ascii=False).encode()).digest()
     return int.from_bytes(digest[:8], "big") % BUCKET_COUNT
@@ -133,30 +140,52 @@ class ServedModelsCache:
     cache_seconds: float = CACHE_SECONDS
     max_cache_age_seconds: float = 300.0
     reads: dict[str, ScenarioServing] = field(default_factory=dict)
+    locks_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False, compare=False)
+    scenario_locks: dict[str, threading.Lock] = field(default_factory=dict, init=False, repr=False, compare=False)
+
+    def lock_for(self, scenario: str) -> threading.Lock:
+        with self.locks_lock:
+            lock = self.scenario_locks.get(scenario)
+            if lock is None:
+                lock = threading.Lock()
+                self.scenario_locks[scenario] = lock
+            return lock
 
     def serving(self, scenario: str, *, refresh: bool = False) -> ScenarioServing:
         """The serving state of ``scenario``, from the cache while it is fresh."""
         now = time.monotonic()
         held = self.reads.get(scenario)
-        try:
-            sequence = self.table.changed_sequence()
-            if (
-                held is not None
-                and not refresh
-                and now - held.read_at < self.cache_seconds
-                and sequence == held.sequence
-            ):
-                return held
-            rows = self.table.read_scenario(scenario)
-            serving_config = self.table.read_serving_config(scenario)
-            weights = TrafficWeights(self.table.read_traffic_weights(scenario))
-        except (SQLAlchemyError, ReefError, OSError) as exc:
-            if held is not None and now - held.read_at < self.max_cache_age_seconds:
-                logger.warning("serving %s from a cached read of served_models: %s", scenario, exc)
-                return held
-            raise StaleServedModelsError(f"served_models cannot be read: {exc}") from exc
-        self.reads[scenario] = ScenarioServing(now, sequence, rows, serving_config, weights)
-        return self.reads[scenario]
+        if not refresh and held is not None and now - held.read_at < self.cache_seconds:
+            try:
+                if self.table.changed_sequence() == held.sequence:
+                    return held
+            except (SQLAlchemyError, ReefError, OSError) as exc:
+                if now - held.read_at < self.max_cache_age_seconds:
+                    logger.warning("serving %s from a cached read of served_models: %s", scenario, exc)
+                    return held
+                raise StaleServedModelsError(f"served_models cannot be read: {exc}") from exc
+        with self.lock_for(scenario):
+            now = time.monotonic()
+            held = self.reads.get(scenario)
+            try:
+                sequence = self.table.changed_sequence()
+                if (
+                    held is not None
+                    and not refresh
+                    and now - held.read_at < self.cache_seconds
+                    and sequence == held.sequence
+                ):
+                    return held
+                rows = self.table.read_scenario(scenario)
+                serving_config = self.table.read_serving_config(scenario)
+                weights = TrafficWeights(self.table.read_traffic_weights(scenario))
+            except (SQLAlchemyError, ReefError, OSError) as exc:
+                if held is not None and now - held.read_at < self.max_cache_age_seconds:
+                    logger.warning("serving %s from a cached read of served_models: %s", scenario, exc)
+                    return held
+                raise StaleServedModelsError(f"served_models cannot be read: {exc}") from exc
+            self.reads[scenario] = ScenarioServing(now, sequence, rows, serving_config, weights)
+            return self.reads[scenario]
 
     def scenario_rows(self, scenario: str, *, refresh: bool = False) -> Mapping[str, ServedArtifact]:
         return self.serving(scenario, refresh=refresh).rows

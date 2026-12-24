@@ -4,27 +4,33 @@ from __future__ import annotations
 
 import asyncio
 import json
+import runpy
 import subprocess
 import sys
 import threading
 import time
-from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
 
 import pytest
 import yaml
+from tests.support.coordination import memory_coordination
+from tests.support.fixed_recipe import FixedRecipe
 from tests.support.job_data import job_data_ref
+from tests.support.local_rounds import run_rounds
+from tests.support.round_scripts import TOKEN
+from tests.support.served_app import Served
 from tests.support.serving import wait_for_serving
 from tests.support.tinker_client import MODEL, UNTRAINED, ModelClients, ModelSamplers, RemoteClient, SameSampler
+from tests.support.trajectory_uploads import dispatcher_for
 
 from reef.artifact.artifact import Artifact
 from reef.artifact.base_root import BASE_FILE, BaseRoot
 from reef.artifact.files import DirectoryFiles
 from reef.cli import main
+from reef.control.api.app import create_app
 from reef.control.recipe.base import Recipe
-from reef.control.scenario.factory import FixedRecipe, RecipeLoader
+from reef.control.recipe.sources import DirectorySources
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.trainers.job_loop import JobLoopState
 from reef.core.errors import RuntimeConfigError, UpstreamStatusError
@@ -41,7 +47,6 @@ from reef.integration.tinker.checkpoint import MANIFEST
 from reef.protocol.samples import TrajectorySample
 from reef.protocol.training.job_data import JobData
 from reef.storage.data.training_job import TrainingJob
-from reef.storage.sql.coordination.store import memory_coordination
 from reef.train.component import ScenarioRoot, SnapshotStart, TrainingArtifactLayout
 from reef.train.learning_rate import LearningRateSchedule, LearningRateScheduleState
 from reef.train.local_jobs import CHECKPOINTS_FILE, RESULT_FILE
@@ -221,6 +226,8 @@ def test_a_job_saves_one_checkpoint_and_the_next_job_continues_from_it(component
     (checkpoint,) = first.checkpoints
     assert checkpoint.step == 1 and checkpoint.path == checkpoint.artifact_path
     assert Path(checkpoint.path) == component.state_dir / "jobs" / first.job_id / "1"
+    # The weights stay on the service: engines that serve a snapshot download its adapter (TinkerSamplerWeights).
+    assert [path.name for path in Path(checkpoint.path).iterdir()] == [MANIFEST]
     assert checkpoint.metrics["loss"] == -1.25
     manifest = TinkerCheckpoint.read(Path(checkpoint.path))
     assert manifest.state_path == "tinker://update-1/state" and manifest.algorithm_state == {"steps": 1}
@@ -231,14 +238,6 @@ def test_a_job_saves_one_checkpoint_and_the_next_job_continues_from_it(component
     assert second.state == "finished"
     assert started_from(client) == [FRESH, "tinker://update-1/state"]
     assert TinkerCheckpoint.read(Path(second.checkpoints[0].path)).algorithm_state == {"steps": 2}
-
-
-def test_an_artifact_holds_its_manifest_alone(component, objective):
-    # The weights stay on the service: engines that serve a snapshot download its adapter (TinkerSamplerWeights).
-    assert component.facts.artifact_format is None
-    status = train(component, batch(), reference(objective))
-    artifact_dir = Path(status.checkpoints[0].artifact_path)
-    assert [path.name for path in artifact_dir.iterdir()] == [MANIFEST]
 
 
 def test_a_failed_job_reports_its_error_and_saves_no_checkpoint(component, client, objective):
@@ -278,13 +277,6 @@ def test_save_interval_saves_a_checkpoint_every_interval_and_at_the_end(componen
     assert [manifest.algorithm_state for manifest in manifests] == [{}, {}, {"steps": 1}]
     assert [checkpoint.metrics["checkpoint_optimizer_steps"] for checkpoint in status.checkpoints] == [2, 2, 1]
     assert status.metrics["optimizer_steps"] == 5
-
-
-def test_the_jobs_kl_coefficient_and_the_adapter_export_reach_training(component, client, second_objective):
-    # The job's coefficient, not the component's default of 0, weighs the TTTD loss's KL term.
-    status = train(component, batch(), reference(second_objective), kl_coef=0.2)
-    assert status.state == "finished", status.error
-    assert client.kl_coefs == [0.2]
 
 
 def test_job_parameters_fill_the_configured_defaults_and_jobs_of_several_scenarios_share_the_component(
@@ -579,12 +571,6 @@ def test_skip_and_an_algorithm_of_another_backend_do_not_mutate_remote(component
     assert not client.calls
 
 
-def test_a_method_without_a_tinker_objective_is_refused_before_training(component, client):
-    with pytest.raises(ValueError, match="unknown Tinker objective 'sdpo'"):
-        train(component, batch(), "sdpo")
-    assert client.calls == []
-
-
 def test_a_method_whose_loss_has_no_kl_penalty_is_refused_before_training(
     component, client, objective, second_objective
 ):
@@ -592,8 +578,9 @@ def test_a_method_whose_loss_has_no_kl_penalty_is_refused_before_training(
     refused = train(component, batch(), reference(objective), kl_coef=0.1)
     assert refused.state == "failed" and "importance_sampling does not implement a KL penalty" in refused.error
     assert client.calls == []
-    # TTTD's loss trains the configured KL penalty.
-    assert train(component, batch(), reference(second_objective), kl_coef=0.1).state == "finished"
+    # TTTD's loss trains the job's KL penalty, not the component's default of 0.
+    assert train(component, batch(), reference(second_objective), kl_coef=0.2).state == "finished"
+    assert client.kl_coefs == [0.2]
     # The job's algorithm is its loss.
     assert isinstance(client.calls[-1][2], TttdLossObjective)
 
@@ -672,6 +659,16 @@ def test_schedule_keeps_comparison_sets_and_handles_epochs():
     assert [len(rows) for rows in step.steps] == [3, 1, 3, 1]
     assert step.metrics["optimizer_steps"] == 4
     assert step.next_algorithm_state == {"steps": 1}
+    with pytest.raises(ValueError, match="do not form complete optimizer steps of 2"):
+        prepare_tinker_job(
+            data,
+            reference(objective),
+            {},
+            StepScheduling(remainder="error"),
+            batch_size=2,
+            kl_coef=0.0,
+            score_centering=None,
+        )
 
 
 def test_a_packed_tinker_step_trains_batch_size_packs(objective):
@@ -711,19 +708,6 @@ def test_a_sample_longer_than_the_models_context_window_is_left_out_before_the_s
     )
     assert status.state == "finished" and status.metrics["unrenderable_samples"] == 2, status.error
     assert len(client.calls) == 1, "a job whose every sample is too long trains nothing"
-
-
-def test_step_size_respects_error_remainder(objective):
-    with pytest.raises(ValueError, match="do not form complete optimizer steps of 2"):
-        prepare_tinker_job(
-            JobData("batch", (item("v"),)),
-            reference(objective),
-            {},
-            StepScheduling(remainder="error"),
-            batch_size=2,
-            kl_coef=0.0,
-            score_centering=None,
-        )
 
 
 def test_loss_alignment_mask_and_ttdd_centered_kl():
@@ -912,7 +896,7 @@ def test_deployment_needs_no_local_model_and_discovers_without_sdk(tmp_path, mon
             sys.executable,
             "-c",
             (
-                "import sys; import reef.train.tinker_backend.launch; import recipes.tttd; "
+                "import sys; import reef.train.tinker_backend.launch; import tests.support.step_recipe; "
                 "assert 'tinker' not in sys.modules; assert 'torch' not in sys.modules"
             ),
         ],
@@ -1050,7 +1034,7 @@ def test_scenario_commits_recovers_activates_and_trains_from_remote_checkpoint(d
         # As the inference service does: the request names the row's model, the sampler that serves now.
         response = asyncio.run(
             handler.inference(
-                scenario.snapshot_queries.artifact_for_version(base),
+                scenario.repository.materialize(scenario.snapshot_queries.find_snapshot(base)[0]),
                 "/v1/chat/completions",
                 handler.address_model(
                     {"messages": [{"role": "user", "content": "hello"}]}, inference.served_model_name("math")
@@ -1099,7 +1083,7 @@ def test_scenario_commits_recovers_activates_and_trains_from_remote_checkpoint(d
         assert scenario.commit_number == step
         assert loop_state(scenario) == state
         # The creation is the scenario's root snapshot: its artifact_id is the root's revision.
-        base_artifact = scenario.snapshot_queries.artifact_for_version(base).artifact_id
+        base_artifact = scenario.repository.materialize(scenario.snapshot_queries.find_snapshot(base)[0]).artifact_id
         assert base_artifact == scenario.repository.materialize(scenario.repository.start_artifact).artifact_id
         assert scenario.repository.start_artifact.revision == base
         scenario.artifact_changes.activate(base_artifact)
@@ -1122,18 +1106,7 @@ def test_scenario_commits_recovers_activates_and_trains_from_remote_checkpoint(d
         inference.shutdown()
 
 
-def test_documented_smoke_runs_through_http_and_ttdd_recipe(tmp_path, monkeypatch):
-    import runpy
-
-    from aiohttp.test_utils import TestClient, TestServer
-
-    from recipes.tttd.recipe import TTTDRecipe
-    from reef.artifact.memory import InMemoryRepositoryBackend
-    from reef.control.api.app import create_app
-    from reef.control.assembly import assemble_dispatcher
-    from reef.control.recipe.stages import PipelineSettings
-    from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
-
+def test_documented_smoke_runs_the_tttd_recipe_directory_over_http(tmp_path, monkeypatch, capsys):
     initial = tmp_path / "initial"
     initial.mkdir()
     UNTRAINED.write(initial)
@@ -1144,48 +1117,27 @@ def test_documented_smoke_runs_through_http_and_ttdd_recipe(tmp_path, monkeypatc
     )
     component.start_jobs()
     inference = TinkerInferenceRuntime(SameSampler(remote), base_model=MODEL)
-    step_grid = PipelineSettings.from_setting(
-        {
-            "samples": {"config": {"groups_per_step": 1, "rollouts_per_group": 4}},
-            "jobs": {"config": {"job_samples": 4}},
-        },
-        spec=TTTDRecipe.pipeline_spec(),
-        environ={},
+    sources = DirectorySources(tmp_path / "recipe-sources")
+    # A run starts only with an address of Reef for its rounds. ``run_rounds`` gives them the real one.
+    live = LiveObjects(
+        runtime=inference, training=component, recipe_sources=sources, recipe_api_url="http://reef.test"
     )
-
-    class StepGridTTTD(RecipeLoader):
-        """Loads the tutorial's TTTD recipe, which the smoke mounts, with the test's small step grid."""
-
-        def load(self, recipe: Mapping[str, Any]) -> Recipe:
-            assert recipe["implementation"] == "recipes.tttd.recipe:TTTDRecipe"
-            return TTTDRecipe(pipeline_stages=step_grid)
-
-    dispatcher = assemble_dispatcher(
-        InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
-        live=LiveObjects(runtime=inference, training=component),
-        local_artifact_dir=tmp_path / "staged",
-        scenario_storage=SQLiteScenarioStorage(),
-        coordination=memory_coordination(),
-        recipes=StepGridTTTD(),
-    ).start()
+    dispatcher = dispatcher_for(tmp_path, Recipe(), live=live)
+    served = Served(create_app(dispatcher, tokens=TOKEN))
+    url = f"http://127.0.0.1:{served.port}"
+    run_rounds(dispatcher, url, tmp_path / "rounds", monkeypatch)
     script = Path(__file__).resolve().parents[2] / "tutorials" / "tinker" / "smoke.py"
-    monkeypatch.setenv("REEF_TOKEN", "test-token")
-
-    async def run():
-        async with TestClient(TestServer(create_app(dispatcher, tokens="test-token"))) as client:
-            monkeypatch.setattr(sys, "argv", [str(script), "--url", str(client.make_url("")), "--timeout", "10"])
-            await asyncio.to_thread(runpy.run_path, str(script), run_name="__main__")
-        deadline = time.monotonic() + 10
-        while not remote.calls and time.monotonic() < deadline:
-            await asyncio.sleep(0.01)
-        assert len(remote.calls) == 1
-        assert len(remote.calls[0][1][0]) == 4
-        assert max(abs(row.advantage) for row in remote.calls[0][1][0]) < 100
-        assert isinstance(remote.calls[0][2], TttdTinkerAlgorithm)
-
+    monkeypatch.setenv("REEF_TOKEN", TOKEN)
+    monkeypatch.setattr(sys, "argv", [str(script), "--url", url, "--timeout", "60"])
     try:
-        asyncio.run(run())
+        runpy.run_path(str(script), run_name="__main__")
+        assert "Committed one Tinker update" in capsys.readouterr().out
+        ((_, batches, algorithm),) = remote.calls
+        assert len(batches[0]) == 4
+        assert max(abs(row.advantage) for row in batches[0]) < 100
+        assert isinstance(algorithm, TttdTinkerAlgorithm)
     finally:
+        served.close()
         dispatcher.close()
         component.close()
         inference.shutdown()

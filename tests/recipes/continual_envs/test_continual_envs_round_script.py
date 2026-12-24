@@ -34,11 +34,12 @@ from recipes.beta.continual_envs.generation_service import GenerationRefusedErro
 from recipes.beta.continual_envs.recipe.src import service as service_module
 from recipes.beta.continual_envs.recipe.src.progress import PIECE_CHARACTERS
 from recipes.beta.continual_envs.recipe.src.task_files import name_source_records
-from reef.control.recipe.round_store import MAX_STATE_VALUE_BYTES
+from reef.control.recipe.rounds.models import MAX_STATE_VALUE_BYTES
 from reef.core.tasks.harbor import read_harbor_task, write_harbor_task
 from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.samples.generator import TaskGenerationRequest
 from reef.storage.data.local_tasks import task_directory_digest
+from reef.storage.data.queries import ItemFilter
 
 EXAMPLE = RECIPE.parent / "examples" / "terminalworld"
 #: A pool without reviews, whose jobs train two tasks, and windows of two sessions.
@@ -456,34 +457,34 @@ def test_a_pool_above_the_limit_of_one_value_keeps_each_task(start: Callable[...
 # ------------------------------------------------------------------------------------------- the generation service
 
 
+#: The calls of a round, in order, with bad answers to each one and what the round says of them.
+BAD_ANSWERS = {
+    "runs": ((503, "answered 503"), ("<html>not JSON</html>", "answered no JSON")),
+    "run": (
+        (502, "answered 502"),
+        ('{"id": "another", "state": "running"}', "returned another run"),
+        ('{"id": "run-1", "state": "sleeping"}', "is not a run"),
+    ),
+    "publications": (
+        (500, "answered 500"),
+        ('{"publications": [{"run_id": "run-9"}], "next": null}', "belongs to another run"),
+        ('{"publications": []}', "an incomplete page"),
+    ),
+    "archive": ((503, "answered 503"), (410, "has no download: 410"), ("no archive", "is not a task")),
+}
+
+
 @pytest.mark.integration
-@pytest.mark.parametrize(
-    ("call", "answer"),
-    [
-        ("runs", 503),
-        ("run", 502),
-        ("publications", 500),
-        ("archive", 503),
-        ("runs", "<html>not JSON</html>"),
-        ("run", '{"id": "another", "state": "running"}'),
-        ("run", '{"id": "run-1", "state": "sleeping"}'),
-        ("publications", '{"publications": [{"run_id": "run-9"}], "next": null}'),
-        ("publications", '{"publications": []}'),
-        ("archive", 410),
-        ("archive", "no archive"),
-    ],
-)
-def test_a_service_that_is_down_or_answers_garbage_is_asked_again(
-    start: Callable[..., Rounds], call: str, answer: int | str
-) -> None:
+def test_a_service_that_is_down_or_answers_garbage_is_asked_again(start: Callable[..., Rounds]) -> None:
     service = NamedTasks(("one", "two"))
     rounds = start(service)
     rounds.accept(*failed_window("a", "b"))
-    rounds.platform.answers[call] = answer
-    rounds.step()
-    rounds.step()
-    assert rounds.job() is None and "at" in (rounds.resume() or {})
-    del rounds.platform.answers[call]
+    for call, answers in BAD_ANSWERS.items():
+        for answer, reason in answers:
+            rounds.platform.answers[call] = answer
+            assert reason in rounds.step().stdout, (call, answer)
+            assert rounds.job() is None and "at" in (rounds.resume() or {}), (call, answer)
+        del rounds.platform.answers[call]
     drain(rounds, lambda: rounds.job() is not None)
     assert rounds.job() == ["one", "two"] and len(service.started) == 1
 
@@ -568,7 +569,7 @@ def test_a_registration_without_an_answer_waits_for_its_archives_alone(start: Ca
     assert [*rounds.progress()["windows"]] == ["0"]
     del rounds.platform.answers["run-1-one"]
     drain(rounds, lambda: len(rounds.accepted()) == 4)
-    owned = rounds.dispatcher.data.store.query("traffic", kind="task", content=False)
+    owned = rounds.dispatcher.data.store.query("traffic", ItemFilter(kind="task"), content=False)
     assert sorted(task_name(item.item_id) for item in owned) == ["four", "one", "three", "two"]
 
 
@@ -592,7 +593,7 @@ def test_a_registered_task_names_the_records_of_its_sessions_as_the_recipe_class
     drain(rounds, lambda: len(rounds.accepted()) == 2)
     store = rounds.dispatcher.data.require_store()
     found = {}
-    for item in store.query("traffic", kind="task", content=False):
+    for item in store.query("traffic", ItemFilter(kind="task"), content=False):
         # The digest covers the name of the directory.
         copy = tmp_path / "read" / task_name(item.item_id)
         shutil.copytree(store.task_path(item), copy)
@@ -732,7 +733,7 @@ def test_an_attempt_after_a_stop_makes_each_run_task_and_job_once(
     rounds.settle()
     assert len(service.started) == 1 and rounds.job() == ["one", "two"]
     assert len(rounds.component.submitted) == 1 and rounds.accepted() == ["one", "two"]
-    owned = rounds.dispatcher.data.store.query("traffic", kind="task", content=False)
+    owned = rounds.dispatcher.data.store.query("traffic", ItemFilter(kind="task"), content=False)
     assert sorted(task_name(item.item_id) for item in owned) == ["one", "two"]
 
 
@@ -878,6 +879,20 @@ def test_the_config_of_the_example_holds_what_its_recipe_file_sets() -> None:
         assert used[name] == samples[name.replace("_", "-")]
     for name in ("max_score", "params", "stall_seconds"):
         assert used[name] == generator[name]
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("config", "missing"), [({"service_url": ""}, "service_url"), ({"spec": None, "generator": ""}, "spec, generator")]
+)
+def test_a_run_without_a_required_key_ends_in_its_first_round_with_the_reason(
+    start: Callable[..., Rounds], config: dict[str, Any], missing: str
+) -> None:
+    service = NamedTasks(("one",))
+    rounds = start(service, **config)
+    rounds.step()
+    state, reason = rounds.run_state()
+    assert state == "finished" and reason is not None and reason.startswith(f"config needs {missing}: ")
 
 
 @pytest.mark.integration

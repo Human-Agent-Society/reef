@@ -32,18 +32,8 @@ from reef.artifact.sources import HuggingFaceSource, download_huggingface_snapsh
 from reef.core.evaluation.policy import ArtifactKind
 from reef.core.serving import ServedArtifact
 from reef.core.weight_layout import ADAPTER_DIR, ArtifactWeights, WeightFiles, WeightLayout
-from reef.inference.contracts import (
-    AdapterEngine,
-    InferenceBackend,
-    InferenceHandler,
-    InferenceRuntime,
-    RuntimeContractError,
-    RuntimeLoadId,
-    converted_apis,
-    full_weight_name,
-    new_runtime_load_id_incarnation,
-    normalize_provider_apis,
-)
+from reef.inference.contracts import InferenceHandler, InferenceRuntime
+from reef.inference.engine_contracts import AdapterEngine, InferenceBackend
 from reef.inference.residency import (
     AdapterCapacityExhaustedError,
     AdapterEvictionFailedError,
@@ -52,6 +42,14 @@ from reef.inference.residency import (
     ResidentAdapter,
     adapter_name,
     parse_adapter_name,
+)
+from reef.inference.types import (
+    RuntimeContractError,
+    RuntimeLoadId,
+    converted_apis,
+    full_weight_name,
+    new_runtime_load_id_incarnation,
+    normalize_provider_apis,
 )
 from reef.protocol.base import ReefError
 
@@ -528,14 +526,24 @@ class AdapterServingRuntime(SavedWeightServingRuntime):
             current = self.residency.current_adapter(scenario)
             if current is not None and self.loaded_artifact_ids.get(current.runtime_load_id) == artifact_id:
                 return current.runtime_load_id
-            path = artifact.materialize().local_path
-            if path is None:
-                raise ReefError("serving a snapshot requires a materialized artifact")
-            if holds_base_root(path):
+        # Download and inspect checkpoint files outside self.lock so reads and other scenarios do not stall.
+        path = artifact.materialize().local_path
+        if path is None:
+            raise ReefError("serving a snapshot requires a materialized artifact")
+        is_base = holds_base_root(path)
+        files = None if is_base else self._weights.weight_files(path, "adapter")
+        with self.lock:
+            if self.recovery_pending:
+                self.recover_engines()
+            current = self.residency.current_adapter(scenario)
+            if current is not None and self.loaded_artifact_ids.get(current.runtime_load_id) == artifact_id:
+                return current.runtime_load_id
+            if is_base:
                 self.residency.serve_base(scenario)
                 self.base_artifact_ids[scenario] = artifact_id
                 return self.base_version
-            files = self._weights.weight_files(path, "adapter")
+            if files is None:
+                raise ReefError("adapter weight files were not resolved")
             version = self.next_version()
             self.restore_adapters = self.residency.current_adapters()
             self.recovery_pending = True
@@ -695,10 +703,14 @@ class FullWeightServingRuntime(SavedWeightServingRuntime):
         with self.lock:
             if self.served_artifact_id == artifact_id and not self.recovery_pending:
                 return self.loaded_version
-            path = artifact.materialize().local_path
-            if path is None:
-                raise ReefError("serving a snapshot requires a materialized artifact")
-            files = self.base_weight_files() if holds_base_root(path) else self._weights.weight_files(path, "full")
+        # Download and inspect checkpoint files outside self.lock so reads and shutdowns do not stall.
+        path = artifact.materialize().local_path
+        if path is None:
+            raise ReefError("serving a snapshot requires a materialized artifact")
+        files = self.base_weight_files() if holds_base_root(path) else self._weights.weight_files(path, "full")
+        with self.lock:
+            if self.served_artifact_id == artifact_id and not self.recovery_pending:
+                return self.loaded_version
             version = self.next_version()
             backend = self.backend
             self.recovery_pending = True

@@ -66,8 +66,10 @@ class WorkLogs(ABC):
         *,
         created_sequence: int | None = None,
     ) -> None:
-        """Keep ``lines`` as log lines of attempt ``attempt`` (from 1) of the item. Each line's number is new in the
-        attempt. A flush can follow completion. With a creation sequence, discard lines for a deleted or replaced item.
+        """Keep ``lines`` as log lines of attempt ``attempt`` (from 1) of the item. A line whose number already exists
+        in the attempt keeps the stored line, so retrying a timed-out write is safe; the Data Service raises
+        ``WorkConflictError`` if the new line differs. A flush can follow completion. With a creation sequence, discard
+        lines for a deleted or replaced item.
         """
 
     @abstractmethod
@@ -76,6 +78,11 @@ class WorkLogs(ABC):
     ) -> tuple[WorkLogLine, ...]:
         """Up to ``limit`` log lines of attempt ``attempt`` of the item with a number above ``after``, in number
         order. ``limit`` is 1 to 1000 and ``after`` is from -1; ``ValueError`` otherwise."""
+
+
+#: The error of an item whose lease expired (``WorkMaintenance.requeue_expired``). A reader of a failed item compares
+#: its error with it to know that the item's last worker stopped holding it.
+LEASE_EXPIRED_ERROR = "the worker's lease expired"
 
 
 class WorkMaintenance(ABC):
@@ -91,7 +98,7 @@ class WorkMaintenance(ABC):
     @abstractmethod
     def requeue_expired(self, *, now: float | None = None) -> tuple[WorkItem, ...]:
         """Return each held item whose lease expired to ``queued``, or make it ``failed``, ended at ``now``, when it
-        has no attempts left; return the changed items."""
+        has no attempts left; return the changed items. Each changed item has the error ``LEASE_EXPIRED_ERROR``."""
 
     @abstractmethod
     def delete_final(self, *, finished_before: float, keep: Mapping[str, Collection[str]] | None = None) -> int:
@@ -576,6 +583,7 @@ class LeaseExtender:
 
 
 __all__ = [
+    "LEASE_EXPIRED_ERROR",
     "LEASE_RETRY_MAX_SECONDS",
     "FairGroup",
     "LeaseExtender",

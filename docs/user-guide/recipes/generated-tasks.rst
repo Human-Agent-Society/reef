@@ -2,9 +2,12 @@ Generated tasks
 ===============
 
 Generated tasks train the model's weights on Harbor tasks that a task generator writes, from a description and,
-optionally, from recorded sessions. Reef rolls each task out and trains on the rollouts. SPADE, AutoEnvScaling and
-continual environments are task generators of this method. Its classes ship with Reef: a recipe file names them, with
-no recipe class of its own.
+optionally, from recorded sessions. Reef rolls each task out and trains on the rollouts. Its classes ship with Reef: a
+recipe file names them, with no recipe class of its own.
+
+SPADE, AutoEnvScaling and continual environments each have a task generator for this method. Each also has a `recipe
+directory <recipe-directory.rst>`__, whose rounds get their tasks without the classes of this page
+(`Recipes <../recipes.rst#recipes>`__).
 
 - **You need:** Slime (`Task jobs on Slime <../../reference/configuration-training.rst#task-jobs-on-slime>`__) or
   `Tinker <../production.rst#train-with-tinker>`__.
@@ -59,7 +62,9 @@ What each part of the recipe does:
   and Reef checks and saves them.
 - ``pipeline.jobs``: ``GeneratedTaskJobData`` makes each job a task job of the saved train tasks.
 - ``job-parameters``: the ``objective`` and the backend's rollout configuration (`Set the rollout job
-  parameters`_).
+  parameters`_). ``my_methods.tinker:MyAlgorithm`` stands for an `algorithm of your own
+  <../../developer-guide/write-an-algorithm.rst>`__. The built-in ``group_mean_baseline`` also trains task jobs on
+  Tinker.
 
 Result: a job starts when ``job-samples`` saved train tasks wait. Its rollouts train the weights.
 
