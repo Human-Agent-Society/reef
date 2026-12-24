@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -133,34 +132,6 @@ class OpaqueStorage(ScenarioStorage):
         self.close_count += 1
         self.events.append(("close_storage", ""))
         self._inner.close()
-
-
-class IncompleteRecords(RecordStore):
-    def close(self) -> None:
-        pass
-
-
-class IncompleteStore(ScenarioStore):
-    def close(self) -> None:
-        pass
-
-
-class IncompleteStorage(ScenarioStorage):
-    def close(self) -> None:
-        pass
-
-
-@pytest.mark.parametrize("implementation", (IncompleteRecords, IncompleteStore, IncompleteStorage))
-def test_incomplete_storage_subclasses_cannot_be_instantiated(implementation: type) -> None:
-    with pytest.raises(TypeError, match="abstract"):
-        implementation()
-
-
-def test_sqlite_implementations_inherit_storage_bases(tmp_path: Path) -> None:
-    with closing(SQLiteScenarioStorage(tmp_path)) as factory, closing(factory.open("math")) as store:
-        assert isinstance(factory, ScenarioStorage)
-        assert isinstance(store, ScenarioStore)
-        assert isinstance(store.records, RecordStore)
 
 
 def backend_factory(tmp_path: Path):

@@ -24,7 +24,7 @@ from reef.core.work.queue import NewWork, WorkItem, WorkLogLine
 from reef.core.work.training import FAILED_METRICS_KEY, JOB_KIND_CONTRACT, ExperimentRun, JobMetadata
 from reef.execution.workers import QueueWorker
 from reef.protocol.base import JsonValue
-from reef.storage.coordination.work_queue import WorkConflictError, WorkLeaseLostError, WorkQueue
+from reef.storage.coordination.work_queue import WorkBacklog, WorkConflictError, WorkLeaseLostError, WorkQueue
 
 KIND = "training_job:tinker"
 
@@ -719,6 +719,38 @@ def test_bulk_http_reads_page_by_creation_or_change_sequence_and_bound_batches(t
             assert [item.created_sequence for item in local.items("jobs")] == [
                 item.created_sequence for item in submitted
             ]
+
+    asyncio.run(run())
+
+
+def test_a_backlog_over_http_counts_the_open_items_at_the_time_of_the_data_service(tmp_path):
+    async def run() -> None:
+        async with queue_server(tmp_path / "coordination") as (server, local), TestClient(server) as client:
+            now = time.time()
+            for name, serial_key, available_at in (
+                ("held", None, now - 30),
+                ("ready", "shared", now - 20),
+                ("blocked", "shared", now - 20),
+                ("later", None, now + 3600),
+            ):
+                local.append(replace(job(name), serial_key=serial_key, available_at=available_at))
+            assert local.take("jobs", "training-1", [KIND]).id == "held"
+            with closing(remote(server, "training")) as training:
+                # The clock of this process says that no item is available yet, and the data service ignores it.
+                found = await asyncio.to_thread(training.backlog, "jobs", now=now - 3600)
+                age = found.oldest_ready_age_seconds
+                assert found == WorkBacklog(1, 2, 1, age) and 20 <= age < 3600
+                assert await asyncio.to_thread(training.backlog, "jobs", kinds=[]) == WorkBacklog(0, 0, 0, None)
+            path = "/internal/v1/training/jobs/backlog"
+            for role, body, status in (
+                ("control", {"operations": ["slime"]}, 200),
+                ("samples", {}, 403),
+                ("control", {"scenario": "demo"}, 422),
+                ("control", {"operations": "tinker"}, 422),
+                ("control", {"operations": None}, 422),
+            ):
+                response = await client.post(path, headers=headers(role), json=body)
+                assert response.status == status, await response.text()
 
     asyncio.run(run())
 

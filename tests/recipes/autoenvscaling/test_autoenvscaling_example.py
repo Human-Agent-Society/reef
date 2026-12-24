@@ -51,7 +51,7 @@ def test_each_config_trains_a_built_in_algorithm_and_calibrates_with_the_agent_o
     assert config["variant_share"] == 0 and config["calibration"] == "refuse"
     agent = config["job_parameters"][rollouts]["agent"]
     # A training rollout that fills the context ends and is scored.
-    assert agent["import_path"] == "reef.plugins.task_generator:VerifiedTerminus2"
+    assert agent["import_path"] == "reef.plugins.harbor_task:VerifiedTerminus2"
     options = agent["kwargs"]
     assert config["calibration_agent"] == {
         "enable_thinking": options["llm_kwargs"]["extra_body"]["chat_template_kwargs"]["enable_thinking"],

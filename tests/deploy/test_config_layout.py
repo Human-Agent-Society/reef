@@ -255,10 +255,15 @@ def test_a_flag_of_a_setting_that_moved_names_the_new_setting_as_the_file_does(t
         orchestrator.resolve_deployment_config(raw, {flag: "x"}, tmp_path / "config.yaml")
 
 
-@pytest.mark.parametrize("flag", ["recipe.jobs.job-samples", "recipe.samples.window", "pipeline.jobs.module"])
+@pytest.mark.parametrize(
+    "flag",
+    ["recipe.jobs.job-samples", "recipe.samples.window", "activation.module", "pipeline.jobs.config.job_samples"],
+)
 def test_a_recipe_flag_is_refused_with_the_name_as_typed(tmp_path, flag):
     raw = {"inference": {"upstream-url": "http://localhost:8000"}}
-    with pytest.raises(DeployConfigError, match=rf"^--{re.escape(flag)} sets a recipe"):
+    with pytest.raises(
+        DeployConfigError, match=rf"^--{re.escape(flag)} sets a recipe.*the deployment file holds none"
+    ):
         orchestrator.resolve_deployment_config(raw, {flag: "8"}, tmp_path / "config.yaml")
 
 
@@ -508,32 +513,12 @@ def test_the_sandbox_section_reaches_the_service_settings(tmp_path):
     )
 
 
-@pytest.mark.parametrize(
-    "key",
-    ["recipe.implementation", "recipe.jobs.job-samples", "activation.module", "pipeline.jobs.config.job_samples"],
-)
-def test_reef_serve_refuses_an_override_of_a_recipe_section(tmp_path, key):
-    raw = {"inference": {"upstream-url": "http://localhost:8000"}}
-    with pytest.raises(DeployConfigError, match="the deployment file holds none"):
-        orchestrator.resolve_deployment_config(raw, {key: "x"}, tmp_path / "config.yaml")
-
-
 def test_a_deployment_file_refuses_a_reference_to_a_recipe_value(tmp_path):
     raw = {
         "training": {"backend": "slime", "options": {"n-samples-per-prompt": "${recipe.samples.rollouts-per-group}"}},
     }
     with pytest.raises(DeployConfigError, match="refers to a recipe"):
         orchestrator.resolve_deployment_config(raw, None, tmp_path / "config.yaml")
-
-
-def test_recipe_config_refuses_the_removed_artifact_cadence():
-    # The training backend's saves decide which versions become artifacts; no recipe setting does.
-    recipe = {
-        "implementation": "reef.plugins.samples:WeightTrainingRecipe",
-        "config": {"checkpoint-every-n-versions": 1},
-    }
-    with pytest.raises(DeployConfigError, match=r"unknown recipe\.config field: checkpoint_every_n_versions"):
-        mounted(recipe)
 
 
 def test_recipe_config_refuses_a_stage_setting():

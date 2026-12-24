@@ -31,7 +31,13 @@ from sqlalchemy.schema import CreateSchema
 from reef.protocol.base import ReefError
 from reef.storage.coordination.clock import HostClock
 from reef.storage.coordination.store import CoordinationResource
-from reef.storage.sql.coordination.schema import ADDED_INDEXES, CoordinationTables, coordination_tables
+from reef.storage.sql.coordination.schema import (
+    ADDED_INDEXES,
+    BACKLOG_VIEW,
+    CoordinationTables,
+    backlog_view_query,
+    coordination_tables,
+)
 from reef.storage.sql.setup import configure_sqlite_wal, postgres_url, validate_postgres_schema
 
 logger = logging.getLogger(__name__)
@@ -371,6 +377,13 @@ class PostgresCoordinationDatabase(CoordinationDatabase):
                 connection.execute(CreateSchema(schema, if_not_exists=True))
                 self.create(connection, metadata)
                 self.sample_clock(connection)
+                # To replace the view waits for each open transaction that read it, so only the first start makes it.
+                if not sqlalchemy.inspect(connection).has_table(BACKLOG_VIEW, schema=schema):
+                    query = backlog_view_query(self.tables.work_item).compile(
+                        dialect=connection.dialect, compile_kwargs={"literal_binds": True}
+                    )
+                    view_name = f"{connection.dialect.identifier_preparer.quote_schema(schema)}.{BACKLOG_VIEW}"
+                    connection.exec_driver_sql(f"CREATE VIEW {view_name} AS {query}")
         except BaseException:
             self.close()
             raise

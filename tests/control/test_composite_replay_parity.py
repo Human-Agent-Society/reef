@@ -54,7 +54,8 @@ from reef.protocol.reports import Report
 from reef.protocol.samples import Sample
 from reef.protocol.training.job_data import JobData
 from reef.samples.context import PipelineContext
-from reef.samples.reports import GroupDecision, ReportContext, ReportGrouping
+from reef.samples.report_context import ReportContext
+from reef.samples.reports import GroupDecision, ReportGrouping
 from reef.train.harness_backend.settings import EvolutionSettings
 
 

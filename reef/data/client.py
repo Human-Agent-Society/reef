@@ -1,8 +1,7 @@
 """Synchronous work queues through the Data Service's authenticated HTTP boundary.
 
 Only ``locked_item`` can use an explicitly supplied local training queue. All other operations use HTTP.
-The server's clock is authoritative; the inherited ``now`` arguments do not override it. ``backlog`` is the exception:
-it reads the open items over HTTP and compares their times with ``now``, else with ``current_time``.
+The server's clock is authoritative; the inherited ``now`` arguments do not override it.
 """
 
 from __future__ import annotations
@@ -21,6 +20,7 @@ import httpx
 from reef.core.http.data import (
     CLAIM_FIELDS,
     log_line,
+    object_value,
     optional_time,
     parse_log_line,
     task_incarnation,
@@ -28,6 +28,7 @@ from reef.core.http.data import (
     work_item,
 )
 from reef.core.http.resources import RESOURCES, Resource, data_path
+from reef.core.messages import read_int, read_optional_number
 from reef.core.work.queue import NewWork, WorkItem, WorkLogLine
 from reef.core.work.training import JOBS_QUEUE
 from reef.data.http_client import DataClient, RemoteQueueSizeError
@@ -36,11 +37,13 @@ from reef.protocol.base import JsonValue, require_integer
 from reef.storage.coordination.clock import HostClock
 from reef.storage.coordination.work_queue import (
     FairGroup,
+    WorkBacklog,
     WorkLeaseLostError,
     WorkLogs,
     WorkMaintenance,
     WorkQueue,
     check_id_prefix,
+    check_kinds,
     check_log_page,
     check_page,
     check_prefix_state_counts,
@@ -350,6 +353,21 @@ class RemoteWorkQueue(WorkQueue):
                 raise ValueError("work state counts must be nonnegative integers")
             counts[state] = count
         return counts
+
+    def backlog(self, queue: str, *, kinds: Sequence[str] | None = None, now: float | None = None) -> WorkBacklog:
+        check_kinds(kinds)
+        resource = self.resource(queue)
+        body: dict[str, JsonValue] = {}
+        if kinds is not None:
+            body["operations"] = [resource.operation(kind) for kind in kinds]
+        value = self.http.request_json("POST", self.collection_path(queue, "backlog"), body)
+        fields = object_value(value, "backlog response")
+        return WorkBacklog(
+            ready=read_int(fields, "ready"),
+            waiting=read_int(fields, "waiting"),
+            held=read_int(fields, "held"),
+            oldest_ready_age_seconds=read_optional_number(fields, "oldest_ready_age_seconds"),
+        )
 
     def held_claim(
         self,
