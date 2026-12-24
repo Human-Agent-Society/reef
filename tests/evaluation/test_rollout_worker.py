@@ -715,7 +715,7 @@ def test_a_stopping_worker_returns_once_the_store_keeps_its_last_call():
 
 
 @pytest.mark.unit
-def test_a_drain_is_true_only_once_the_store_keeps_each_call():
+def test_a_drain_is_true_only_once_the_store_write_of_each_call_ended():
     worker = ServedWorker(memory_coordination().work_queue, UnreachableEndpoints(), worker_id="w")
     worker.pending_calls.add()
     assert worker.drain(0.05) is False

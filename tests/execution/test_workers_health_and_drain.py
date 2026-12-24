@@ -337,3 +337,34 @@ def test_a_limited_stop_ends_a_round_before_it_stops_the_worker_added_first() ->
     releaser.join()
     assert first.calls == ["start", "begin_stop", "round ended", "stop"]
     assert group.snapshot() == ()
+
+
+def test_a_drain_accepts_every_finite_grace_period() -> None:
+    rounds = BlockedRounds([])
+    rounds.start()
+    assert rounds.running.wait(5.0)
+    releaser = threading.Timer(0.05, rounds.release.set)
+    releaser.start()
+    assert rounds.drain(2 * threading.TIMEOUT_MAX) is True
+    releaser.join()
+
+
+def test_a_group_drain_still_waits_for_workers_that_a_stop_takes_out_of_the_group() -> None:
+    group = ServiceWorkers()
+
+    class StoppedMeanwhile(BlockedRounds):
+        """The group is empty once this worker began to stop, as after a stop on another thread."""
+
+        def begin_stop(self) -> None:
+            super().begin_stop()
+            group.workers = []
+
+    rounds = StoppedMeanwhile([])
+    group.add(rounds)
+    group.start()
+    try:
+        assert rounds.running.wait(5.0)
+        assert group.drain(0) is False
+    finally:
+        rounds.release.set()
+        rounds.stop()

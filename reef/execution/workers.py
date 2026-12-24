@@ -14,7 +14,7 @@ import threading
 import time
 import weakref
 from abc import ABC, abstractmethod
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 
 from reef.core.errors import ConfigError, InternalError
@@ -137,8 +137,14 @@ class ServiceSet:
         return "harness" in self.names
 
 
+#: The longest wait of a drain. ``Thread.join`` refuses more than ``threading.TIMEOUT_MAX``, and half of it leaves room
+#: for the rounding of a deadline.
+MAX_GRACE_SECONDS = threading.TIMEOUT_MAX / 2
+
+
 def check_grace_seconds(grace_seconds: float) -> float:
-    """``grace_seconds`` as a float; raise ``ValueError`` unless it is a finite number from 0."""
+    """``grace_seconds`` as a float, at most ``MAX_GRACE_SECONDS``; raise ``ValueError`` unless it is a finite number
+    from 0."""
     if (
         isinstance(grace_seconds, bool)
         or not isinstance(grace_seconds, (int, float))
@@ -146,7 +152,7 @@ def check_grace_seconds(grace_seconds: float) -> float:
         or grace_seconds < 0
     ):
         raise ValueError(f"grace_seconds must be a finite non-negative number, got {grace_seconds!r}")
-    return float(grace_seconds)
+    return min(float(grace_seconds), MAX_GRACE_SECONDS)
 
 
 class ServiceWorker(ABC):
@@ -741,6 +747,16 @@ def log_failed_item(item: WorkItem) -> None:
     logger.warning("work item %s/%s of scenario %s failed: %s", item.queue, item.id, item.scenario, item.error)
 
 
+def begin_stop_each(workers: Iterable[ServiceWorker]) -> None:
+    """Let each worker begin to stop, in order; the log keeps a failure, and the next worker still begins to stop."""
+    for worker in workers:
+        try:
+            worker.begin_stop()
+        except Exception:
+            # A shutdown hook calls this, and a hook that raises would skip the cleanup that stops the workers.
+            logger.exception("a service worker could not begin to stop")
+
+
 @dataclass
 class ServiceWorkers:
     """The background workers of the services in one process.
@@ -785,12 +801,7 @@ class ServiceWorkers:
         """Let every worker begin to stop (``ServiceWorker.begin_stop``), the last added first, without waiting. A
         process calls it as soon as it begins to stop, before it calls ``stop``. A failure is logged, and the next
         worker still begins to stop; ``stop`` begins each worker again and raises the error."""
-        for worker in reversed(self.snapshot()):
-            try:
-                worker.begin_stop()
-            except Exception:
-                # A shutdown hook calls this, and a hook that raises would skip the cleanup that stops the workers.
-                logger.exception("a service worker could not begin to stop")
+        begin_stop_each(reversed(self.snapshot()))
 
     def drain(self, grace_seconds: float) -> bool:
         """Let every worker begin to stop, then wait at most ``grace_seconds`` for all of them together
@@ -803,9 +814,11 @@ class ServiceWorkers:
         error. A worker that is added later is not part of this drain. The call blocks its thread, so an async host
         runs it on another one. Raise ``ValueError`` as ``ServiceWorker.drain``."""
         deadline = time.monotonic() + check_grace_seconds(grace_seconds)
-        self.begin_stop()
+        # One snapshot: a stop on another thread empties the group, and its workers can still run.
+        workers = tuple(reversed(self.snapshot()))
+        begin_stop_each(workers)
         drained = True
-        for worker in reversed(self.snapshot()):
+        for worker in workers:
             try:
                 ended = worker.drain(max(0.0, deadline - time.monotonic()))
             except Exception:

@@ -378,8 +378,8 @@ class EvaluationRolloutWorker(QueueWorker):
         self.rollouts_cancelled.set()
 
     def drain(self, grace_seconds: float) -> bool:
-        """As ``QueueWorker.drain``; the data store must also keep each captured call (``pending_calls``) in that
-        time."""
+        """As ``QueueWorker.drain``; the store write of each captured call (``pending_calls``) must also end in that
+        time. A write that failed ended too: the log names its call."""
         deadline = time.monotonic() + check_grace_seconds(grace_seconds)
         return super().drain(grace_seconds) and self.pending_calls.wait_at_most(
             0, timeout_seconds=max(0.0, deadline - time.monotonic())
