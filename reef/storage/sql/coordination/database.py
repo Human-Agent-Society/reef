@@ -342,11 +342,13 @@ class PostgresCoordinationDatabase(CoordinationDatabase):
                 connection.execute(select(func.pg_advisory_xact_lock(key)))
                 connection.execute(CreateSchema(schema, if_not_exists=True))
                 self.create(connection, metadata)
-                query = backlog_view_query(self.tables.work_item).compile(
-                    dialect=connection.dialect, compile_kwargs={"literal_binds": True}
-                )
-                view_name = f"{connection.dialect.identifier_preparer.quote_schema(schema)}.{BACKLOG_VIEW}"
-                connection.exec_driver_sql(f"CREATE OR REPLACE VIEW {view_name} AS {query}")
+                # To replace the view waits for each open transaction that read it, so only the first start makes it.
+                if not sqlalchemy.inspect(connection).has_table(BACKLOG_VIEW, schema=schema):
+                    query = backlog_view_query(self.tables.work_item).compile(
+                        dialect=connection.dialect, compile_kwargs={"literal_binds": True}
+                    )
+                    view_name = f"{connection.dialect.identifier_preparer.quote_schema(schema)}.{BACKLOG_VIEW}"
+                    connection.exec_driver_sql(f"CREATE VIEW {view_name} AS {query}")
         except BaseException:
             self.close()
             raise

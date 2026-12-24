@@ -2787,10 +2787,14 @@ def test_the_postgres_backlog_view_gives_the_backlog_of_each_queue_at_the_databa
         queue.append(NewWork("ended", "item", "math", "job", {}), now=now)
         assert queue.take("ended", "w", ["job"], now=now) is not None
         queue.finish("ended", "item", "w", {}, now=now)
-        # A second service of the deployment replaces the view with the same one.
-        with closing(PostgresCoordinationDatabase(url, schema=schema)), database.read() as connection:
+        with database.read() as connection:
             query = f"SELECT * FROM {schema}.reef_queue_backlog_v1 ORDER BY queue"
             rows = connection.exec_driver_sql(query).mappings().all()
+            # Another service starts while this reader's transaction is open, and does not wait for it.
+            limited = sqlalchemy.make_url(url).update_query_dict({"options": "-c lock_timeout=2000"})
+            limited_url = limited.render_as_string(hide_password=False)
+            with closing(PostgresCoordinationDatabase(limited_url, schema=schema)):
+                pass
         assert [row["queue"] for row in rows] == ["jobs", "other"]
         for row in rows:
             expected = queue.backlog(row["queue"], now=now)

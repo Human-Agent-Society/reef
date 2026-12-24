@@ -74,8 +74,8 @@ ADDED_INDEXES = frozenset(
 )
 
 
-#: The PostgreSQL view of the open items of each queue. An autoscaler outside Reef reads it, so a change that removes or
-#: redefines a column needs a new view name.
+#: The PostgreSQL view of the open items of each queue. An autoscaler outside Reef reads it, so any other definition needs
+#: a new view name: a database that has the view keeps it.
 BACKLOG_VIEW = "reef_queue_backlog_v1"
 
 
