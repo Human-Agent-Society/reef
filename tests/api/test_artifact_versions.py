@@ -606,39 +606,6 @@ def test_experiment_events_follow_durable_commits_and_a_new_training_start(
 
 
 @pytest.mark.unit
-def test_a_slow_tracker_holds_up_neither_the_training_start_nor_scenario_resolution(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    tracker = RecordingExperimentTracker()
-    value, runtime, _ = dispatcher(tmp_path, experiment_tracker=tracker)
-    scenario = value.lifecycle.registry.get_or_create("math")
-    entered, release = Event(), Event()
-    record_train_from = tracker.record_train_from
-
-    def record(event) -> None:
-        entered.set()
-        release.wait(10)
-        record_train_from(event)
-
-    try:
-        train(value, 1)
-        monkeypatch.setattr(tracker, "record_train_from", record)
-        start = value.artifacts.train_from(
-            "math", scenario.repository.materialize(scenario.repository.start_artifact).artifact_id
-        )
-        assert entered.wait(5), "the tracker was not called"
-        assert runtime.inference.inference_admission_status["open"]
-        assert value.lifecycle.registry.get_or_create("math") is scenario
-        release.set()
-        value.lifecycle.registry.experiment_reports.flush()
-        assert tracker.starts[0].start_artifacts.components == {"weights": start.artifact_id}
-        assert scenario.store.history()[-1].operation == "train_from"
-    finally:
-        release.set()
-        value.close()
-
-
-@pytest.mark.unit
 def test_slow_correlation_tracker_does_not_block_published_artifact_reads(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

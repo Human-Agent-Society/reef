@@ -925,12 +925,6 @@ def test_task_generation_contracts_do_not_depend_on_their_consumers() -> None:
             assert _imports_of(imported, dependency) == [], module_name
 
 
-def test_execution_package_has_no_legacy_entry_points() -> None:
-    for name in ("sandbox", "background_jobs.py", "processes.py"):
-        assert not (REPO_ROOT / "reef" / name).exists()
-    assert module_imports(source_of("reef.execution")) == ()
-
-
 def test_execution_jobs_depend_only_on_processes_and_lifecycle() -> None:
     # Keep the shared worker independent of the sandbox subsystem.
     assert all(

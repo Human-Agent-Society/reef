@@ -645,7 +645,7 @@ Start a training job. It returns at once, and the job goes on when the round end
 
    ``objective`` : ``str | None`` : ``None``
        The built-in `algorithm <../user-guide/recipes.rst#algorithms>`__, such as ``sft``. ``permissions.objectives``
-       must list it. A name in ``parameters["objective"]`` must be the same.
+       must list it. Give it here or in ``parameters["objective"]``: Reef refuses a job without one.
 
    ``parameters`` : ``Mapping[str, Any] | None`` : ``None``
        `Job parameters <configuration-training.rst>`__ of the training backend.

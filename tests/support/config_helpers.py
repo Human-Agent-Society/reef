@@ -5,7 +5,6 @@ from dataclasses import asdict
 from pathlib import Path
 from unittest.mock import patch
 
-import yaml
 
 from reef.config.layout import (
     component_config_arguments,
@@ -63,14 +62,6 @@ def recipe_file_of(deployment):
     return deployment.with_name(f"{deployment.stem}.recipe.yaml")
 
 
-def example_sections(deployment):
-    """The YAML sections of the example deployment file ``deployment`` and of its recipe file (``recipe_file_of``),
-    as one mapping, uninterpolated: the deployment's sections beside ``recipe``, ``pipeline`` and ``activation``."""
-    deployment = Path(deployment)
-    sections = yaml.safe_load(deployment.read_text())
-    return {**sections, **yaml.safe_load(recipe_file_of(deployment).read_text())}
-
-
 def resolved_recipe(path):
     """The resolved sections of the recipe file at ``path``, as a scenario that mounts it reads them
     (``reef.config.parsing.mounted_recipe_settings``): ``reef`` holds the recipe's keys, beside ``pipeline``,
@@ -123,14 +114,6 @@ def deployment_layout(config):
         },
     ):
         return resolve_deployment_config(config, None, Path(__file__).resolve().parents[2] / "<example>")[0]
-
-
-def load_harness_deployment(path):
-    """The resolved config of the harness example deployment file at ``path``, with the recipe sections of its
-    recipe file (``recipe_file_of``) at the top level, as ``recipe_config_from_file_layout`` reads them."""
-    from tests.support.recipe_files import recipe_config_from_file_layout
-
-    return {**load_deployment(path), **recipe_config_from_file_layout(load_config(recipe_file_of(path)))}
 
 
 def connect_training_objects(settings, *, model_path):

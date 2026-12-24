@@ -25,16 +25,13 @@ def resume_training_starts(artifacts: CommitArtifacts) -> None:
     with commits.lock:
         records = commits.snapshot_queries.records()
         for trainer in artifacts.trainers:
-            name = artifacts.component_on_record(trainer.component)
-            for record in reversed(records):
-                if artifacts.own_record(record, name):
-                    break
-                if record.operation not in ("train_from", "sync") or not artifacts.starts_trainer(
-                    record, trainer.component
-                ):
-                    continue
-                snapshot = commits.repository.snapshot(record.snapshot)
-                trainer.trainer.data.start_from(
-                    training_start(trainer, snapshot, single=artifacts.binding.components.single)
-                )
-                break
+            record = artifacts.start_record(records, trainer.component)
+            if record is None or record.operation == "training":
+                continue
+            own = artifacts.own_records(records, trainer.component)
+            if own and own[-1].commit_number > record.commit_number:
+                continue
+            snapshot = commits.repository.snapshot(record.snapshot)
+            trainer.trainer.data.start_from(
+                training_start(trainer, snapshot, single=artifacts.binding.components.single)
+            )

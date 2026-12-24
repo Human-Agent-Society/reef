@@ -37,7 +37,8 @@ from reef.protocol.records import AgentRecord
 from reef.protocol.reports import Report
 from reef.samples.base import Samples
 from reef.samples.context import PipelineContext
-from reef.samples.reports import ReportCandidate, ReportContext, report_score
+from reef.samples.report_context import ReportContext, report_score
+from reef.samples.reports import ReportCandidate
 from reef.samples.service.records import TrainerRecords
 from reef.samples.sets import RecordSet, SingleRecordSet
 from reef.samples.trajectories import TrajectorySet

@@ -11,7 +11,7 @@ from reef.core.trajectory.index import RecordLink
 from reef.protocol.records import AgentRecord
 from reef.samples.context import RecordReader
 from reef.storage.scenario.data_service import DataServiceCredentials, read_json
-from reef.storage.scenario.record_items import used_records_named
+from reef.storage.scenario.record_items import scenario_records_named
 from reef.storage.scenario.records import RecordStore
 from reef.storage.scenario.samples import SampleStore
 
@@ -32,15 +32,9 @@ class TrainerRecords(RecordReader):
         self.samples = samples
 
     def read_many(self, record_ids: Sequence[str]) -> dict[str, AgentRecord]:
-        """Each record of ``record_ids`` that the scenario holds now, by ID: a record of the scenario
-        (``RecordStore.read_many``), else a record item of another scenario that the scenario uses
-        (``used_records_named``)."""
-        scenario = self.samples.scenario
-        found = self.records.read_many(scenario, record_ids)
-        others = [record_id for record_id in record_ids if record_id not in found]
-        if not others:
-            return found
-        return {**found, **used_records_named(self.samples.data, self.samples.owner, scenario, others)}
+        """Each record of ``record_ids`` that the scenario holds now, by ID (``scenario_records_named``)."""
+        samples = self.samples
+        return scenario_records_named(self.records, samples.data, samples.owner, samples.scenario, record_ids)
 
     def links(self, records: Sequence[AgentRecord]) -> dict[str, RecordLink]:
         """The store's link of each record of ``records``, by record ID: a record of the scenario from its record
