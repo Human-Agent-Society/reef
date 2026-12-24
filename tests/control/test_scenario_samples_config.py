@@ -255,8 +255,8 @@ def test_set_samples_config_rollback_defers_close_while_local_cycle_runs(dispatc
         real_close = instance.close
 
         def record_close():
-            closed.append(instance)
             real_close()
+            closed.append(instance)
 
         monkeypatch.setattr(instance, "close", record_close)
         raise RuntimeError("reload hook failed")
