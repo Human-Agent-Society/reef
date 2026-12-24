@@ -99,8 +99,8 @@ def sse_payloads(frame: bytes) -> list[str]:
     integer in it: that payload parses to None, so a line inside it is never an event of its own. Other data is read
     line by line. Data nested too deep to read is one payload, because where its values end is not known.
 
-    ``frame_payloads`` of the client reads other data the same way. It reads data that json cannot read line by line,
-    whatever the reason, so this function does not call it.
+    ``frame_payloads`` of the client reads other data the same way. But it reads, line by line, all data that json
+    cannot read, whatever the reason, so this function does not call it.
     """
     data = frame_data(frame)
     if "\n" not in data:
