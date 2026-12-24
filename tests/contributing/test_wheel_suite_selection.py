@@ -95,6 +95,9 @@ def test_a_new_moved_or_removed_module_runs_the_contracts_only_for_what_it_adds(
         "STREAM = open(b'README.md')\n",
         "TEXT = pathlib.Path(read.__name__, 'README.md').read_text()\n",
         "STREAM = open('templates/' + read.__name__)\n",
+        "from pathlib import Path as P\nTEXT = P('README.md').read_text()\n",
+        "TEXT = (Path(ROOT) / 'README.md').read_text()\n",
+        "TEXT = Path(ROOT).joinpath('docs/index.rst').read_text()\n",
     ],
 )
 def test_a_module_edit_that_can_need_more_than_the_source_tree_runs_every_contract(

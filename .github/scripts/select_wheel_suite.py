@@ -40,6 +40,11 @@ FILE_ACCESS = re.compile(
     r"__file__|importlib\.resources|importlib\.metadata|importlib\.util|pkgutil|pkg_resources|entry_points"
     r"|PROJECT_ROOT|sys\.path|site-packages|Path\.cwd|os\.getcwd|chdir"
 )
+#: A string that names a file or a directory of the checkout, from the root of the checkout.
+CHECKOUT_PATH = re.compile(
+    r"^(\./)?((\.github|docker|docs|recipes|reef|tests|third_party|tutorials)/"
+    r"|(README|AGENTS|CLAUDE|CONTRIBUTING|SECURITY|CITATION|LICENSE)\b|pyproject\.toml$|uv\.lock$)"
+)
 #: Imports of these top-level modules come from the wheel itself or from its declared protocol client.
 FIRST_PARTY = frozenset({"reef", "reef_client"})
 #: The contracts run from a directory that links ``tests`` and ``recipes`` of the checkout, so their code imports
@@ -127,21 +132,33 @@ def literal_paths(source: str) -> set[str]:
     return paths
 
 
+def checkout_names(source: str) -> set[str]:
+    """The string literals of ``source`` that name a path of the checkout (``CHECKOUT_PATH``), in any expression. So a
+    read counts under any name of the function that reads. Raises ``SyntaxError`` if ``source`` does not parse."""
+    return {
+        node.value
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.Constant) and isinstance(node.value, str) and CHECKOUT_PATH.match(node.value)
+    }
+
+
 def python_change_reasons(
     path: str, base_source: str, head_source: str, first_party: frozenset[str] = FIRST_PARTY
 ) -> list[str]:
     """The reasons that a changed module ``path`` needs the full suite: a new import outside the standard library and
-    ``first_party``, a new literal path, an added line that names a file location, a package resource or the working
-    directory, or a version that does not parse. ``base_source`` is empty for a module that the change adds."""
+    ``first_party``, a new literal path, a new name of a checkout path, an added line that names a file location, a
+    package resource or the working directory, or a version that does not parse. ``base_source`` is empty for a module that the change adds."""
     try:
         new_imports = top_level_imports(head_source) - top_level_imports(base_source)
         new_paths = literal_paths(head_source) - literal_paths(base_source)
+        new_names = checkout_names(head_source) - checkout_names(base_source)
     except SyntaxError:
         return [f"{path}: a version does not parse"]
     reasons = [
         f"{path}: imports {name}" for name in sorted(new_imports - first_party) if name not in sys.stdlib_module_names
     ]
     reasons.extend(f"{path}: reads the literal path {literal}" for literal in sorted(new_paths))
+    reasons.extend(f"{path}: names the checkout path {name}" for name in sorted(new_names))
     added = [
         line[1:]
         for line in difflib.unified_diff(base_source.splitlines(), head_source.splitlines(), lineterm="", n=0)
