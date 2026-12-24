@@ -74,7 +74,7 @@ from reef.core.work.inference import (
     ServeRequest,
     ServeResult,
 )
-from reef.core.work.queue import NewWork
+from reef.core.work.queue import NewWork, WorkItem
 from reef.core.work.recipe_rounds import RECIPE_ROUND_KIND, RECIPE_ROUNDS_QUEUE, RoundTrialResult
 from reef.core.work.samples import RECORD_SELECTION_KIND, SAMPLES_QUEUE
 from reef.core.work.training import ANSWER_READ_KEY, ASKED_AT_KEY, CHECKS_QUEUE, JOBS_QUEUE
@@ -630,33 +630,53 @@ def test_the_watcher_reads_the_rounds_that_the_queue_holds_in_small_parts(monkey
 
     monkeypatch.setattr(queue, "read_changes", counted)
     round_loop = RoundLoop(registry, queue, None, RefusedActivation())
-    StoreChangesWatcher(registry, queue, Changes(), round_loop).run_round()
+    watcher = StoreChangesWatcher(registry, queue, Changes(), round_loop)
+    # One round of the watcher reads one part, so a long history does not hold back the other queues or a stop.
+    for _ in range(3):
+        watcher.run_round()
     assert round_loop.woken.is_set()
-    assert sum(read_counts) == round_count and max(read_counts) == ROUNDS_PER_READ
+    assert read_counts == [ROUNDS_PER_READ, ROUNDS_PER_READ, 1]
 
 
 @pytest.mark.unit
 @pytest.mark.parametrize("failed_queue", [CHECKS_QUEUE, RECIPE_ROUNDS_QUEUE])
-def test_a_failed_read_of_checks_or_rounds_does_not_stop_the_wake_of_a_training_request(
-    monkeypatch, failed_queue
+def test_a_failed_read_of_checks_or_rounds_does_not_stop_the_wake_of_a_request_or_a_route(
+    monkeypatch: pytest.MonkeyPatch, failed_queue: str
 ) -> None:
-    # An idle trainer waits for this wake alone. The workers that wait for a job check or a round also poll.
+    # An idle trainer waits for these wakes alone. The workers that wait for a job check or a round also poll.
     registry = SimpleNamespace(loaded_scenarios=lambda: ())
     queue = memory_coordination().work_queue
     queue.append(NewWork(TRAINING_REQUESTS_QUEUE, "one", "math", REQUEST_KIND_PREFIX + "math"))
+    payload = ServePayload(ServeRequest("a", ArtifactSelection({"weights": "a"}), (), {}, {}))
+    queue.append(SERVE_KIND_CONTRACT.new_work(SERVING_QUEUE, "published", "code", SERVING_KIND, payload))
+    serving = queue.take(SERVING_QUEUE, "inference", [SERVING_KIND])
+    routes = {"active": ServedArtifact("a", "http://engine", "m")}
+    queue.finish(SERVING_QUEUE, serving.id, "inference", ServeResult(routes).to_json())
+    queue.append(NewWork(CHECKS_QUEUE, "job:1", "check", "check:stub"))
+    queue.take(CHECKS_QUEUE, "training-1", ["check:stub"])
+    queue.finish(CHECKS_QUEUE, "job:1", "training-1", {})
+    queue.append(NewWork(RECIPE_ROUNDS_QUEUE, "round-1", "round", RECIPE_ROUND_KIND))
+    queue.take(RECIPE_ROUNDS_QUEUE, "evaluation-1", [RECIPE_ROUND_KIND])
+    queue.finish(RECIPE_ROUNDS_QUEUE, "round-1", "evaluation-1", RoundTrialResult(None).to_json())
     read_changes = queue.read_changes
+    store_fails = True
 
-    def failing(name: str, after_sequence: int, **options: int):
-        if name == failed_queue:
+    def failing(name: str, after_sequence: int, **options: int) -> tuple[WorkItem, ...]:
+        if store_fails and name == failed_queue:
             raise OSError("the store did not answer")
         return read_changes(name, after_sequence, **options)
 
     monkeypatch.setattr(queue, "read_changes", failing)
     changes = Changes()
-    watcher = StoreChangesWatcher(registry, queue, changes, RoundLoop(registry, queue, None, RefusedActivation()))
+    round_loop = RoundLoop(registry, queue, None, RefusedActivation())
+    watcher = StoreChangesWatcher(registry, queue, changes, round_loop)
     with pytest.raises(OSError):
         watcher.run_round()
-    assert changes.woken == ["math"]
+    assert changes.woken[:2] == ["math", "code"] and not round_loop.woken.is_set()
+    # The next round after the store recovers reads what the failed read held back, once.
+    store_fails = False
+    watcher.run_round()
+    assert changes.woken == ["math", "code", "check"] and round_loop.woken.is_set()
 
 
 @pytest.mark.unit

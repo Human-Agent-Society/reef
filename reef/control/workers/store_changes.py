@@ -38,8 +38,8 @@ from reef.storage.scenario.store import ScenarioSettings
 
 logger = logging.getLogger(__name__)
 
-#: The recipe rounds that one read of the watcher returns at most. The item of a round holds the files that it carries,
-#: up to 2 MiB, and the first look of a control process reads every round that the queue still holds.
+#: The recipe rounds that one round of the watcher reads at most. The item of a round holds the files that it carries,
+#: up to 2 MiB, and the first rounds of a control process read every round that the queue still holds.
 ROUNDS_PER_READ = 20
 
 
@@ -218,7 +218,8 @@ class StoreChangesWatcher(IntervalWorker):
     def run_round(self) -> None:
         """One round: report the scenarios with new records, then those with new samples, then those whose jobs
         saved a checkpoint or ended, then those with new training requests or published routes, then those whose
-        job checks have an answer. Last, wake the round loop when a recipe round's trial ran to its end.
+        job checks have an answer. Last, wake the round loop when a recipe round's trial ran to its end. A round
+        reads all the changes of the other queues, and one page of the job checks and one of the recipe rounds.
 
         A sequence advances only after its report returns, so a report that raises comes again next round.
         """
@@ -270,9 +271,10 @@ class StoreChangesWatcher(IntervalWorker):
             ):
                 self.changes.wake_training(scenario)
             self.serving_sequence = changed[-1].changed_sequence
-        # The job checks and the recipe rounds come last. The workers that wait for them also poll, but an idle
-        # trainer waits for a training request or a published route, so a read that raises here must not stop those.
-        while changed := self.queue.read_changes(CHECKS_QUEUE, self.checks_sequence):
+        # The job checks and the recipe rounds come last, and a round reads one page of each. The workers that wait for
+        # them also poll, but an idle trainer waits for a training request or a published route: a long history of
+        # these two queues, or a read of them that raises, must not hold back those wakes or the stop of the watcher.
+        if changed := self.queue.read_changes(CHECKS_QUEUE, self.checks_sequence):
             # Control changes the item each time it asks, and marks an answer that it read. Only an unread answer
             # wakes it, so that its own changes do not.
             for scenario in sorted(
@@ -280,7 +282,7 @@ class StoreChangesWatcher(IntervalWorker):
             ):
                 self.changes.wake_training(scenario)
             self.checks_sequence = changed[-1].changed_sequence
-        while changed := self.queue.read_changes(RECIPE_ROUNDS_QUEUE, self.rounds_sequence, limit=ROUNDS_PER_READ):
+        if changed := self.queue.read_changes(RECIPE_ROUNDS_QUEUE, self.rounds_sequence, limit=ROUNDS_PER_READ):
             for item in changed:
                 trial_result = RECIPE_ROUND_KIND_CONTRACT.result_of(item)
                 # A failed trial wakes nothing: the next attempt waits for the loop's interval, so that a short outage
