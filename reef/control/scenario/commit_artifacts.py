@@ -19,7 +19,7 @@ from reef.artifact.components import ArtifactLayout
 from reef.control.scenario.binding import ScenarioBinding
 from reef.control.scenario.commit_sequence import CommitSequence
 from reef.control.trainers.trainer import ComponentTrainer
-from reef.control.trainers.trainer_types import record_component
+from reef.control.trainers.trainer_types import owns_record
 from reef.core.artifact_selection import ArtifactSelection, validate_component_name
 from reef.core.components import COMPONENTS_METADATA_KEY, ComponentEntry, SnapshotComponents
 from reef.core.errors import CommitPendingError
@@ -90,11 +90,9 @@ class CommitArtifacts:
 
     def owns(self, record: CommitRecord, component: str) -> bool:
         """Whether the training commit or the training start ``record`` belongs to ``component``'s trainer: in a
-        scenario of several components, whether ``component`` is the record's (``record_component``). In any other
+        scenario of several components, whether ``component`` is the record's (``owns_record``). In any other
         scenario, and for a trainer of no served component, a record without a component is the only trainer's."""
-        if self.stores is not None and component in self.binding.components.names:
-            return record_component(record, self.stores) == component
-        return record.component is None or (record.operation == "sync" and record.component == component)
+        return owns_record(record, component, self.binding.components.names, self.stores)
 
     def own_records(self, records: Sequence[CommitRecord], component: str) -> list[CommitRecord]:
         """The training records of the commit history ``records`` that ``component``'s trainer made, oldest first.

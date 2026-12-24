@@ -168,12 +168,15 @@ def train(dispatcher: Dispatcher, credential: RoundCredential, body: Mapping[str
                 raise ActionConflictError(f"the run used the key {key!r} for another train request")
             # Filed before: the queue may have dropped the request since, and filing it again would queue it again.
             return {"request_id": request_id}
-        # After the filed requests: an older Reef filed some without an objective, and a script repeats its calls.
-        named = require_text(parameters.get("objective"), "objective")
-        if "harness" in parameters:
-            raise ValueError("a train action takes no parameters.harness: objective names the method")
-        if named not in run.objectives:
-            raise RoundPermissionError(f"the recipe's permissions.objectives do not list {named!r}")
+        requests = current.training_requests
+        if requests is None or requests.get(request_id) is None:
+            # An older Reef filed requests without an objective. Their repeats pass, also when it stopped between the
+            # queue write and the fingerprint.
+            named = require_text(parameters.get("objective"), "objective")
+            if "harness" in parameters:
+                raise ValueError("a train action takes no parameters.harness: objective names the method")
+            if named not in run.objectives:
+                raise RoundPermissionError(f"the recipe's permissions.objectives do not list {named!r}")
         try:
             # The fingerprint leaves the component out: the run has one target.
             targeted = {**request, "component": run.target}

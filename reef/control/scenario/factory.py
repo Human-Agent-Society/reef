@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 import logging
 from abc import ABC, abstractmethod
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -53,7 +53,7 @@ from reef.control.scenario.training_starts import resume_training_starts
 from reef.control.trainers.builder import ComponentTrainerSpecs, TrainerSpec, build_trainers, trainer_component
 from reef.control.trainers.job_loop import JobLoopState
 from reef.control.trainers.trainer import ComponentTrainer
-from reef.control.trainers.trainer_types import record_component
+from reef.control.trainers.trainer_types import owns_record, record_component
 from reef.control.trainers.training_slot import TrainingSlot
 from reef.control.training_requests import TrainingRequestQueue
 from reef.core.activation import ActivationRule
@@ -259,6 +259,21 @@ def request_trainer_specs(
     specs[HARNESS_COMPONENT] = replace(specs[HARNESS_COMPONENT], needs_root_start=False)
     first = owner if owner in recipes and owner is not None else next(iter(recipes))
     return ComponentTrainerSpecs(specs, scenario_report_type(recipes[first]))
+
+
+def without_root_start(
+    specs: TrainerSpec | ComponentTrainerSpecs, components: Collection[str]
+) -> TrainerSpec | ComponentTrainerSpecs:
+    """``specs``, whose trainers of ``components`` need no start from the scenario's root: they have another start, so a
+    root that they cannot train from refuses nothing. A lone spec is the trainer of ``components`` when they hold any.
+    """
+    if isinstance(specs, TrainerSpec):
+        return replace(specs, needs_root_start=False) if components else specs
+    changed = {
+        name: replace(spec, needs_root_start=False) if name in components else spec
+        for name, spec in specs.specs.items()
+    }
+    return replace(specs, specs=changed)
 
 
 def read_trainer_specs(recipe: Recipe, live: LiveObjects) -> TrainerSpec | ComponentTrainerSpecs:
@@ -760,13 +775,23 @@ class ScenarioFactory:
         }
         trainer_recipe = recipe if requested else with_samples_configs(recipe, components, configs)
         data_service = self.live.data_service
+        # ``resume_training_starts`` gives these trainers the start that a person chose.
+        chosen = {
+            component
+            for component in trainer_keys
+            if any(
+                record.operation in ("train_from", "sync") and owns_record(record, component, components.names, stores)
+                for record in records
+            )
+        }
         try:
+            specs = (
+                request_trainer_specs(request_recipes, self.live, stores)
+                if requested
+                else read_trainer_specs(trainer_recipe, self.live)
+            )
             return build_trainers(
-                (
-                    request_trainer_specs(request_recipes, self.live, stores)
-                    if requested
-                    else read_trainer_specs(trainer_recipe, self.live)
-                ),
+                without_root_start(specs, chosen),
                 name,
                 store.records,
                 components=components,

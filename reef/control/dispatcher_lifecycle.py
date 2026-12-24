@@ -249,6 +249,11 @@ class DispatcherLifecycle(ScenarioLifecycle, ControlInstance):
         if self.access.runs_control:
             self.work.request_samples(instance, "reload")
 
+    def trainers_resumed(self, instance: Scenario) -> None:
+        """Wake the workers of ``instance`` in the process that runs control."""
+        if self.access.runs_control:
+            self.local_workers.wake(instance)
+
     def close_replaced(self, instance: Scenario) -> None:
         """Close a reloaded scenario's old instance once no local cycle runs on it."""
         self.local_workers.close_replaced(instance)

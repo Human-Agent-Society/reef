@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal
 
@@ -150,6 +150,15 @@ def record_component(record: CommitRecord, stores: TrainerStores) -> str | None:
     else the one of its job (``job_component``), else the owner of the unnamed commits, which is None while it is unknown.
     """
     return record.component or job_component(record) or stores.owner
+
+
+def owns_record(record: CommitRecord, component: str, names: Sequence[str], stores: TrainerStores | None) -> bool:
+    """Whether the training commit or the training start ``record`` belongs to the trainer of ``component`` in a scenario
+    that serves the components ``names``. ``stores`` is the scenario's ``TrainerStores``, None in a scenario of one
+    component, where a record without a component is the only trainer's."""
+    if stores is not None and component in names:
+        return record_component(record, stores) == component
+    return record.component is None or (record.operation == "sync" and record.component == component)
 
 
 def committed_jobs(records: Iterable[CommitRecord]) -> dict[str, CommittedJob]:

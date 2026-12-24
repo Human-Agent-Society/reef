@@ -282,7 +282,7 @@ class Trainer(TrainerJobsBase, TrainerDataHost):
         #: Whether the last job that the trainer tried to submit waits for the training component's check
         #: (``JobCheckPendingError``): the worker then polls, and the next poll submits the job again.
         self.job_check_waits = False
-        #: False once the scenario gets a recipe that does not train this trainer's component (``stop_jobs``).
+        #: False while the scenario changes its recipe, and after it: the next instance takes the jobs (``stop_jobs``).
         self.takes_jobs = True
         # The result of the last pending commit that went on record: committing it again is a second commit.
         self.recorded_result: TrainingCommit | None = None
@@ -398,13 +398,15 @@ class Trainer(TrainerJobsBase, TrainerDataHost):
         continues = request is None or request.train_from is None
         return self._job_loop.accepts_job(JobLoopState.from_dict(self._state), continues=continues)
 
-    def stop_jobs(self) -> bool:
-        """Take no job any more, and return True; return False and change nothing while a job runs or a commit is in
-        preparation, such as that of a job that is being submitted."""
+    def stop_jobs(self, *, jobs_continue: bool) -> bool:
+        """Take no job any more, and return True. Return False and change nothing while a job is being submitted, up to
+        its commit: another instance of the scenario would not know the job. Do so too while a job runs, unless
+        ``jobs_continue``: the next instance of the scenario polls the jobs of this trainer's component."""
         with self._lock:
-            if self.pending_commit is not None or (
-                self._job_loop is not None and JobLoopState.from_dict(self._state).jobs
-            ):
+            pending = self.pending_commit
+            if pending is not None and pending.data is not None:
+                return False
+            if self._job_loop is not None and JobLoopState.from_dict(self._state).jobs and not jobs_continue:
                 return False
             self.takes_jobs = False
             return True
