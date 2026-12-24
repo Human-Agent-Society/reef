@@ -455,6 +455,22 @@ def test_a_refusal_of_a_surviving_driver_stops_its_replacement(
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("after", ["", "\n"])
+def test_a_damaged_rollout_file_does_not_hide_the_refusal(tmp_path, caplog, after) -> None:
+    """A driver stopped while it wrote a rollout; with ``after``, another line follows the incomplete one."""
+    row = {"token": "t", "task": "task-0", "group_index": 0, "reward": 1.0, "assembled": True, "error": ""}
+    (tmp_path / TASK_ROLLOUTS_FILE).write_text(json.dumps(row) + '\n{"token": "t", "ta' + after)
+    metrics = {"rollout_rewards": {"task-0": []}, "failed_rollouts": 3, "trained_steps": 1}
+    write_json(tmp_path / DRIVER_REFUSAL_FILE, {"error": "3 of 4", "metrics": metrics})
+    recorded = recorded_refusal(tmp_path)
+    assert recorded is not None and str(recorded) == "3 of 4" and recorded.metrics["trained_steps"] == 1
+    if after:
+        assert recorded.metrics == metrics and "could not read the rollouts" in caplog.text
+    else:
+        assert recorded.metrics["rollout_rewards"] == {"task-0": [1.0]} and not caplog.records
+
+
+@pytest.mark.unit
 def test_a_failed_generation_keeps_the_refusal_of_a_surviving_driver(tmp_path, task_stack, monkeypatch) -> None:
     stack, _, group = task_stack
     job = task_job(stack, tmp_path, count=2)

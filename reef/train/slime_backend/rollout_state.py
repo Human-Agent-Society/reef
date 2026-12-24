@@ -515,16 +515,16 @@ class TaskRolloutResult:
 def read_task_rollout_results_since(directory: Path, offset: int) -> tuple[tuple[TaskRolloutResult, ...], int]:
     """The results appended to ``TASK_ROLLOUTS_FILE`` at or after byte ``offset``, and the new byte offset.
 
-    A cause outside ``ROLLOUT_FAILURE_CAUSES``, which a later Reef can write, reads as ``OTHER_FAILURE_CAUSE``.
+    A last line without its newline is not read, and the new offset is its start: a driver is still writing it, or
+    stopped during the write. A cause outside ``ROLLOUT_FAILURE_CAUSES``, which a later Reef can write, reads as ``OTHER_FAILURE_CAUSE``.
     """
     path = directory / TASK_ROLLOUTS_FILE
     if not path.exists():
         return (), offset
     with path.open("rb") as handle:
         handle.seek(offset)
-        chunk = handle.read()
-    if not chunk:
-        return (), offset
+        appended = handle.read()
+    chunk = appended[: appended.rfind(b"\n") + 1]
     results: list[TaskRolloutResult] = []
     for line in chunk.decode("utf-8").splitlines():
         if not line:
