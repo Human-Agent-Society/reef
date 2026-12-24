@@ -93,6 +93,12 @@ def test_the_written_out_loss_is_the_library_loss(
     monkeypatch.setattr(
         sys.modules["slime.backends.megatron_utils.loss"], "get_log_probs_and_entropy", forbid_log_probs
     )
+    if cap == 0:
+
+        def forbid_sampled(*_args, **_kwargs):
+            raise AssertionError("without importance weights, sdft_loss does not read the sampled log-probs")
+
+        monkeypatch.setattr(worker, "full_vocabulary_divergences_with_sampled", forbid_sampled)
     loss, metrics, gradient = loss_and_gradient(worker.sdft_loss, args, batch)
 
     assert torch.equal(loss, expected_loss)
