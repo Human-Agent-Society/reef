@@ -512,22 +512,37 @@ class TaskRolloutResult:
             raise ValueError(f"cause must be one of {ROLLOUT_FAILURE_CAUSES} or None, got {self.cause!r}")
 
 
-def read_task_rollout_results(directory: Path) -> tuple[TaskRolloutResult, ...]:
-    """The results in the job directory's ``TASK_ROLLOUTS_FILE``, in the order the rollouts ended.
+def read_task_rollout_results_since(directory: Path, offset: int) -> tuple[tuple[TaskRolloutResult, ...], int]:
+    """The results appended to ``TASK_ROLLOUTS_FILE`` at or after byte ``offset``, and the new byte offset.
 
     A cause outside ``ROLLOUT_FAILURE_CAUSES``, which a later Reef can write, reads as ``OTHER_FAILURE_CAUSE``.
     """
     path = directory / TASK_ROLLOUTS_FILE
     if not path.exists():
-        return ()
+        return (), offset
+    with path.open("rb") as handle:
+        handle.seek(offset)
+        chunk = handle.read()
+    if not chunk:
+        return (), offset
     results: list[TaskRolloutResult] = []
-    for line in path.read_text(encoding="utf-8").splitlines():
+    for line in chunk.decode("utf-8").splitlines():
+        if not line:
+            continue
         record = json.loads(line)
         cause = record.get("cause")
         if isinstance(cause, str) and cause and cause not in ROLLOUT_FAILURE_CAUSES:
             record = {**record, "cause": OTHER_FAILURE_CAUSE}
         results.append(TaskRolloutResult(**record))
-    return tuple(results)
+    return tuple(results), offset + len(chunk)
+
+
+def read_task_rollout_results(directory: Path) -> tuple[TaskRolloutResult, ...]:
+    """The results in the job directory's ``TASK_ROLLOUTS_FILE``, in the order the rollouts ended.
+
+    Causes read as in ``read_task_rollout_results_since``.
+    """
+    return read_task_rollout_results_since(directory, 0)[0]
 
 
 def check_rollout_failure_rate(

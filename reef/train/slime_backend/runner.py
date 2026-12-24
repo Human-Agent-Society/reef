@@ -72,9 +72,11 @@ from reef.train.slime_backend.rollout_group import (
 )
 from reef.train.slime_backend.rollout_state import (
     TaskJobSource,
+    TaskRolloutResult,
     check_rollout_can_train,
     check_rollout_failure_rate,
     read_task_rollout_results,
+    read_task_rollout_results_since,
     task_job_metrics,
 )
 from reef.train.slime_backend.rollouts import has_group_baseline
@@ -628,7 +630,8 @@ class SlimeJobRunner(SlimeJobs):
             previous_metrics = self.saved(directory)[-1].metrics
             if "rollout/raw_reward" in previous_metrics:
                 metrics["rollout/raw_reward"] = previous_metrics["rollout/raw_reward"]
-        results_read = 0
+        results_offset = 0
+        all_results: list[TaskRolloutResult] = []
         trained_steps = done
         try:
             for index in range(done, total):
@@ -650,9 +653,9 @@ class SlimeJobRunner(SlimeJobs):
                     raise
                 self.rollout_group.release()
                 if tasks is not None:
-                    all_results = read_task_rollout_results(directory)
-                    results = [r for r in all_results if r.token == tasks.token]
-                    new_results = results[results_read:]
+                    appended, results_offset = read_task_rollout_results_since(directory, results_offset)
+                    all_results.extend(appended)
+                    new_results = [result for result in appended if result.token == tasks.token]
                     check_rollout_failure_rate(
                         all_results,
                         max_failed_fraction=tasks.harbor.max_failed_fraction,
@@ -663,7 +666,6 @@ class SlimeJobRunner(SlimeJobs):
                     except RuntimeError as exc:
                         # The job stops on its rollouts, not on a failure of its processes: it reports what it trained.
                         raise JobFailedWithMetricsError(str(exc), {}) from exc
-                    results_read = len(results)
                     task_reward = fmean(result.reward for result in new_results if result.reward is not None)
                     # An earlier driver of the job can still run after a restart and refuse the job meanwhile.
                     refusal = recorded_refusal(directory)
