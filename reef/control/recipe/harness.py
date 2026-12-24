@@ -55,7 +55,7 @@ from reef.core.errors import ConfigError
 from reef.core.plugins import PluginConfigError, PluginReference, class_reference
 from reef.core.reports.scored_rollout import ScoredRolloutReport
 from reef.core.values import deep_merge
-from reef.evaluation.activation import AlwaysActivate
+from reef.evaluation.activation import check_review_kinds, with_reviewed_parts
 from reef.evaluation.harness.policy import PublicationPolicy, policy_name_of
 from reef.evaluation.harness.settings import EvaluationSettings
 from reef.harness.adapters import get_adapter
@@ -218,7 +218,10 @@ class HarnessEvolutionRecipe(Recipe):
         except (PluginConfigError, ValueError) as exc:
             raise RecipeConfigError(str(exc)) from exc
         # The activation section's review_kinds name parts of this tree; a name the tree lacks is refused here.
-        self.activation_rule()
+        try:
+            check_review_kinds(self.activation_rule(), descriptor)
+        except PluginConfigError as exc:
+            raise RecipeConfigError(str(exc)) from exc
         seed_problems = validate_tree(self.seed, descriptor).problems
         if seed_problems:
             raise RecipeConfigError(f"evolution.seed fails validation: {'; '.join(seed_problems)}")
@@ -365,24 +368,9 @@ class HarnessEvolutionRecipe(Recipe):
         return replace(stages, jobs=replace(jobs, config=config))
 
     def activation_rule(self, reference: PluginReference | None = None) -> ActivationRule:
-        """The rule ``Recipe.activation_rule`` names, with the adapter's parts checked. It reads the recipe's
-        configuration and the adapter's descriptor, and no live object.
-
-        Under ``always``, every name in ``review_kinds`` must be a part of the adapter's tree, and a change to a
-        part with ``review: true`` also waits for a person. ``RecipeConfigError`` for a name the tree does not have.
-        """
-        rule = super().activation_rule(reference)
-        if not isinstance(rule, AlwaysActivate):
-            return rule
-        layout = get_adapter(self.adapter).layout
-        unknown = sorted(rule.review_kinds - set(layout.parts))
-        if unknown:
-            raise RecipeConfigError(
-                f"activation.config.review_kinds names {', '.join(unknown)}, not a part of the "
-                f"{self.adapter} tree: {', '.join(layout.parts)}"
-            )
-        reviewed = frozenset(name for name, part in layout.parts.items() if part.review)
-        return AlwaysActivate(rule.review_kinds | reviewed)
+        """The rule that ``Recipe.activation_rule`` names, which also reviews the parts that the recipe's adapter
+        always reviews (``with_reviewed_parts``)."""
+        return with_reviewed_parts(super().activation_rule(reference), get_adapter(self.adapter))
 
     def default_start(self) -> DefaultStart:
         """The seed tree, which a new scenario's root snapshot holds unless an artifact item starts it.

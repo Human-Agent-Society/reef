@@ -17,7 +17,7 @@ from reef.core.errors import ScenarioNotFoundError
 from reef.core.recipe_rounds.report_schema import request_body_schema
 from reef.core.serving_config import ServingConfig
 from reef.core.values import deep_merge
-from reef.evaluation.activation import activation_setting, check_rule_can_activate, scenario_activation_reference
+from reef.evaluation.activation import activation_setting, scenario_activation_reference
 from reef.protocol.samples import SAMPLE_KINDS
 from reef.storage.data.sync import ScenarioUses
 
@@ -162,9 +162,9 @@ class DispatcherSettings(ItemSync, ScenarioUses, EvaluationSource):
         ``activation`` is the scenario's own rule, a built-in rule in the mapping form, or None to follow the
         deployment's rule. ``from_recipe`` is ``ScenarioSettings.activation_from_recipe``: true only when a caller
         repeats a stored rule that has it. Return the rule as stored. Raise ``PluginConfigError`` for an ``activation`` that names
-        no built-in rule, and for a changed ``activation`` that ``check_rule_can_activate`` refuses, such as None
-        over such a rule of the recipe. Raise ``ValueError`` when the rule that would apply is ``evaluated`` and
-        ``artifact_evaluation`` is None, because then no new artifact activates. A refused pair stores nothing.
+        no built-in rule, and for a changed ``activation`` that ``ScenarioRegistry.check_new_rule`` refuses, such as a
+        ``review_kinds`` name that is no part of the harness. Raise ``ValueError`` when the rule that would apply is
+        ``evaluated`` and ``artifact_evaluation`` is None, because then no new artifact activates. A refused pair stores nothing.
         The loaded instance applies the rule to the artifacts that training makes from now on.
         """
         stored_activation = checked_activation(activation)
@@ -185,11 +185,12 @@ class DispatcherSettings(ItemSync, ScenarioUses, EvaluationSource):
 
     def changed_rule(self, scenario: str, stored: ScenarioSettings, settings: ScenarioSettings) -> ActivationRule:
         """The activation rule that applies to ``scenario`` with ``settings``, which a client gave in place of
-        ``stored``, checked. Raise ``PluginConfigError`` for a changed ``activation`` that ``check_rule_can_activate``
-        refuses, and ``ValueError`` for a rule that reads scores without ``artifact_evaluation``."""
+        ``stored``, checked. Raise ``PluginConfigError`` for a changed ``activation`` that
+        ``ScenarioRegistry.check_new_rule`` refuses, and ``ValueError`` for a rule that reads scores without
+        ``artifact_evaluation``."""
         rule = self.work.access.registry.activation_rule(scenario, settings)
         if settings.activation != stored.activation:
-            check_rule_can_activate(rule)
+            self.work.access.registry.check_new_rule(scenario, settings, rule)
         if settings.artifact_evaluation is None and rule.reads_scores():
             raise ValueError(
                 "the evaluated activation activates an artifact only after its evaluation: "

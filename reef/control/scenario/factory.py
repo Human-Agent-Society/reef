@@ -64,7 +64,15 @@ from reef.core.plugins import PluginConfigError, PluginReference
 from reef.core.reports.any_component import shared_report_type
 from reef.core.snapshot import SCENARIO_METADATA_KEY, RootSource, SnapshotRef
 from reef.core.trainer_stores import TrainerStores
-from reef.evaluation.activation import activation_setting, build_activation_rule, scenario_activation_reference
+from reef.evaluation.activation import (
+    AlwaysActivate,
+    activation_setting,
+    build_activation_rule,
+    built_in_setting,
+    scenario_activation_reference,
+    with_reviewed_parts,
+)
+from reef.harness.adapters.descriptor import AdapterDescriptor
 from reef.observability.base import ExperimentTracker, NullExperimentTracker
 from reef.observability.commits import CommitExperimentObserver, ExperimentReportQueue, training_starts
 from reef.protocol.base import ReefError
@@ -74,7 +82,7 @@ from reef.storage.coordination.served_models import ServedModels
 from reef.storage.scenario.commits import CommitRecord, parse_scenario_metadata, served_snapshot
 from reef.storage.scenario.store import ScenarioSettings, ScenarioStorage, ScenarioStore
 from reef.train.component import ScenarioRoot, TrainingComponent
-from reef.train.harness_backend.facts import HARNESS_COMPONENT
+from reef.train.harness_backend.facts import HARNESS_COMPONENT, HarnessFacts
 from reef.train.jobs.base import Jobs, NoJobData
 from reef.train.jobs.sft import SFTJobData
 from reef.train.jobs.traces import TraceJobData
@@ -405,14 +413,35 @@ class ScenarioFactory:
         """The activation rule of a scenario with ``settings`` that runs ``recipe`` (``scenario_recipe``): the rule that
         the scenario sets (``ScenarioSettings.activation``), else the rule of the recipe that it mounts, else the
         rule that ``recipes`` gives a scenario without one, else the default, ``always`` (``build_activation_rule``).
+        For a scenario that trains a harness, ``always`` also reviews the parts that the adapter always reviews
+        (``with_reviewed_parts``).
         """
         own = None if settings.activation is None else scenario_activation_reference(settings.activation)
         if runs_recipe(recipe, settings):
-            return recipe.activation_rule(own)
-        return build_activation_rule(own or recipe.activation)
+            rule = recipe.activation_rule(own)
+        else:
+            rule = build_activation_rule(own or recipe.activation)
+        descriptor = self.trained_harness(recipe, settings)
+        return rule if descriptor is None else with_reviewed_parts(rule, descriptor)
+
+    def trained_harness(self, recipe: Recipe, settings: ScenarioSettings) -> AdapterDescriptor | None:
+        """The adapter of the harness that a scenario with ``settings`` that runs ``recipe`` trains: the deployment's.
+        None in a deployment without a harness, and for a recipe that trains no harness, such as a weight recipe. A
+        scenario that runs no recipe of its own can train the harness on request."""
+        facts = self.live.harness_facts
+        if not isinstance(facts, HarnessFacts):
+            return None
+        if runs_recipe(recipe, settings) and all(
+            child.trained_component != HARNESS_COMPONENT for _, child in component_recipes(recipe)
+        ):
+            return None
+        return facts.descriptor
 
     def effective_activation(self, recipe: Recipe, settings: ScenarioSettings) -> Mapping[str, object]:
         """The JSON form of the rule of ``activation_rule``."""
+        rule = self.activation_rule(recipe, settings)
+        if type(rule) is AlwaysActivate:
+            return built_in_setting(rule)
         if settings.activation is not None:
             return settings.activation
         return activation_setting(recipe.activation)

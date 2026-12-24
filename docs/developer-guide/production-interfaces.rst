@@ -1057,8 +1057,8 @@ choose the code that the service imports. For a decision of your own, give the r
      - Control
      - None
      - None
-     - A harness version that changes a kind of ``config.review_kinds`` waits for a person. A round cannot ask a person,
-       so Reef refuses its proposal of such a version.
+     - A harness version that changes a kind of ``config.review_kinds``, or a part with ``review: true`` in the harness
+       adapter, waits for a person. A round cannot ask a person, so Reef refuses its proposal of such a version.
      - `test_activation_rules.py <../../tests/evaluation/test_activation_rules.py>`__ needs no external service
    * - ``never``
      - Control

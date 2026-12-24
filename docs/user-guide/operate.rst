@@ -136,7 +136,8 @@ not read ``never`` or ``evaluated``.
    * - ``always``
      - At once. This is the default
      - ``review_kinds``: kinds of harness file, such as ``["skill"]``. A harness version that changes one of them waits
-       until you serve it, also when a round proposed it
+       until you serve it, also when a round proposed it. A change of a part with ``review: true`` always waits, so you
+       do not list it
    * - ``never``
      - When you `set what the scenario serves <#set-what-a-scenario-serves>`__
      - None
@@ -144,6 +145,8 @@ not read ``never`` or ``evaluated``.
      - When the mean score of its evaluation reaches ``min_mean_score``. It needs the evaluation of the next section
      - ``min_mean_score``. ``min_scored_share``: the share of rollouts that must have a score, from 0 to 1. The default
        0 sets no limit, so a mean score can come from few rollouts when most of them failed
+
+``evaluated`` decides by the score alone: it also serves a version that changes a part with ``review: true``.
 
 See `Activation rules <../reference/http-api-scenarios.rst#activation-rules>`__ for the setting in full.
 

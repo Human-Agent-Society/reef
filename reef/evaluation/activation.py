@@ -8,8 +8,8 @@ An ``activation`` section has this shape::
         review_kinds: [skill]
 
 - ``always`` (``AlwaysActivate``) activates every new artifact, except a harness tree that changes a reviewed
-  kind: a kind in ``review_kinds``. A harness recipe adds the parts its adapter always reviews. It is the
-  default.
+  kind: a kind in ``review_kinds``. A scenario that trains a harness adds the parts that its adapter always
+  reviews (``with_reviewed_parts``). It is the default.
 - ``never`` (``NeverActivate``) activates none; a person sets what the scenario serves
   (``served`` of ``POST /reef/scenarios/{scenario}/update``).
 - ``evaluated`` (``EvaluatedActivation``) activates an artifact once an evaluation of it finishes with a
@@ -32,6 +32,7 @@ from typing import Any, Literal, Self
 from reef.core.activation import ActivationRule, MadeArtifact
 from reef.core.evaluation.policy import PolicyEvaluation
 from reef.core.plugins import PluginConfigError, PluginReference, class_reference, import_plugin_class
+from reef.harness.adapters.descriptor import AdapterDescriptor
 from reef.protocol.evaluation.scores import RolloutScores
 from reef.protocol.evaluation.selection import Evaluation, VersionScores
 
@@ -336,7 +337,7 @@ def activation_setting(reference: PluginReference | None) -> dict[str, object]:
 def built_in_setting(rule: ActivationRule) -> dict[str, object]:
     """The ``activation`` setting (``scenario_activation_reference``) that gives a scenario the rule ``rule``.
 
-    It holds what the built rule does: ``review_kinds`` also names the parts that a harness recipe added to
+    It holds what the built rule does: ``review_kinds`` also names the parts that ``with_reviewed_parts`` added to
     ``always``. Raise ``PluginConfigError``, which names the class, for a rule that is none of ``BUILT_IN_RULES``,
     because a scenario cannot store it.
     """
@@ -360,6 +361,32 @@ def build_activation_rule(reference: PluginReference | None) -> ActivationRule:
     if reference is None:
         return AlwaysActivate()
     return ActivationRule.referenced_class(reference).from_config(reference.config)
+
+
+def with_reviewed_parts(rule: ActivationRule, descriptor: AdapterDescriptor) -> ActivationRule:
+    """``rule`` as it applies to the harness of the adapter ``descriptor``: an ``always`` rule also reviews each part of
+    the adapter's tree with ``review: true``. Any other rule decides alone and stays as it is: ``never`` activates
+    nothing, and ``evaluated`` activates by the score."""
+    if not isinstance(rule, AlwaysActivate):
+        return rule
+    return AlwaysActivate(rule.review_kinds | {name for name, part in descriptor.layout.parts.items() if part.review})
+
+
+def check_review_kinds(rule: ActivationRule, descriptor: AdapterDescriptor) -> None:
+    """Raise ``PluginConfigError``, which names the known parts, when an ``always`` rule reviews a name that is no part
+    of the tree of the adapter ``descriptor``: no change would ever wait for it.
+
+    A new setting is checked. A scenario that stored such a name still loads, so building the rule does not check it.
+    """
+    if not isinstance(rule, AlwaysActivate):
+        return
+    parts = descriptor.layout.parts
+    unknown = sorted(rule.review_kinds - set(parts))
+    if unknown:
+        raise PluginConfigError(
+            f"activation.config.review_kinds names {', '.join(unknown)}, not a part of the "
+            f"{descriptor.name} tree: {', '.join(parts)}"
+        )
 
 
 def check_rule_can_activate(rule: ActivationRule) -> None:
@@ -389,6 +416,8 @@ __all__ = [
     "activation_setting",
     "build_activation_rule",
     "built_in_setting",
+    "check_review_kinds",
     "check_rule_can_activate",
     "scenario_activation_reference",
+    "with_reviewed_parts",
 ]

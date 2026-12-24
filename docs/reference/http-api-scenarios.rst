@@ -237,7 +237,8 @@ Reads the settings of a scenario: the values that an update stored, and the valu
        The stored `activation rule <#activation-rules>`__; null when the scenario uses the default rule.
 
    ``effective_activation`` : object
-       The rule that applies: ``activation``, else the default, ``{"module": "always", "config": {}}``.
+       The rule that applies: ``activation``, else the default, ``{"module": "always", "config": {}}``. For a scenario
+       that trains a harness, ``review_kinds`` of ``always`` also names each part with ``review: true``.
 
    ``serving_config`` : object
        The stored serving fields of each component.
@@ -441,7 +442,8 @@ becomes active. ``activation`` is ``{"module": <rule>, "config": {...}}``, with 
    * - ``always``
      - At once. This is the default.
      - ``review_kinds``: a list of parts of the harness, such as ``["skill"]``. A harness that changes one of them
-       stays inactive until a person selects it.
+       stays inactive until a person selects it. A part with ``review: true`` in the harness adapter always counts as
+       listed. A name that is no part of the harness is refused with 400.
    * - ``never``
      - Never. A person selects it with ``served``.
      - None
