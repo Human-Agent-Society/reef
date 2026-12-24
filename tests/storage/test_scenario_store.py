@@ -10,6 +10,7 @@ import textwrap
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import closing, suppress
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from threading import Barrier, Event
 
@@ -32,6 +33,7 @@ from reef.storage.scenario.observer import CommitObserver, RecordObserver
 from reef.storage.scenario.record_items import record_item
 from reef.storage.scenario.records import AppendResult, RecordConflictError
 from reef.storage.scenario.store import ScenarioSettings, ScenarioStoreConflictError
+from reef.storage.sql.scenario.postgres import PostgresScenarioStorage
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioDatabase, SQLiteScenarioStorage
 
 
@@ -208,27 +210,55 @@ def test_close_is_idempotent_and_rejects_further_use(session, monkeypatch):
         session.tasks.open("tasks")
 
 
-def test_sqlite_storage_closes_observers_and_task_files_when_an_anchor_fails_to_close(monkeypatch):
+def test_a_storage_closes_each_resource_and_reports_each_failed_close(storage, monkeypatch, caplog):
     closed: list[str] = []
 
     class RecordingObserver(CommitObserver):
         def close(self) -> None:
             closed.append("observer")
 
-    storage = SQLiteScenarioStorage(observers=(RecordingObserver(),))
-    session = storage.open("math")
-    session.close()
-    monkeypatch.setattr(storage.task_files, "close", lambda: closed.append("task_files"))
-    _, anchor = next(iter(storage._memory_anchors.values()))
+    def close_and_fail(name: str) -> None:
+        closed.append(name)
+        raise RuntimeError(f"{name} close failed")
 
-    def fail_close() -> None:
-        raise RuntimeError("anchor close failed")
+    monkeypatch.setattr(storage, "observers", (RecordingObserver(),))
+    storage.open("math").close()
+    if isinstance(storage, PostgresScenarioStorage):
+        database = storage._database
+    else:
+        # The memory database of the scenario, or its cached settings database.
+        storage.read_settings("math")
+        kept = storage._memory_anchors or storage.settings_databases
+        _, database = next(iter(kept.values()))
+    resources = {"database": database, "data": storage.data, "task files": storage.task_files}
+    with monkeypatch.context() as patched:
+        for name, resource in resources.items():
+            patched.setattr(resource, "close", partial(close_and_fail, name))
+        with pytest.raises(RuntimeError, match="database close failed"):
+            storage.close()
+    for resource in resources.values():
+        resource.close()
+    assert closed == ["database", "data", "task files", "observer"]
+    logged = [str(record.exc_info[1]) for record in caplog.records if record.exc_info]
+    assert logged == ["data close failed", "task files close failed"]
 
-    monkeypatch.setattr(anchor, "close", fail_close)
 
-    with pytest.raises(RuntimeError, match="anchor close failed"):
+def test_a_storage_closes_each_observer_also_after_an_interrupt_of_another(storage, monkeypatch):
+    closed: list[str] = []
+
+    class InterruptedObserver(CommitObserver):
+        def close(self) -> None:
+            raise KeyboardInterrupt
+
+    class RecordingObserver(CommitObserver):
+        def close(self) -> None:
+            closed.append("observer")
+
+    monkeypatch.setattr(storage, "observers", (InterruptedObserver(), RecordingObserver()))
+    storage.open("math").close()
+    with pytest.raises(KeyboardInterrupt):
         storage.close()
-    assert closed == ["task_files", "observer"]
+    assert closed == ["observer"]
 
 
 def sqlite_session(*, database=None, initial_commit_number=0):

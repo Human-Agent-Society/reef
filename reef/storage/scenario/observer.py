@@ -12,6 +12,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Sequence
 
+from reef.core.closing import CloseErrors
 from reef.protocol.records import AgentRecord
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.records import AppendResult
@@ -63,12 +64,17 @@ def notify_accepted(observers: Sequence[RecordObserver], results: Sequence[Appen
 
 
 def close_observers(observers: Sequence[CommitObserver]) -> None:
-    """Close each of ``observers`` once, in order, even when an earlier close fails."""
+    """Close each of ``observers`` once, in order, even when an earlier close fails. Log each ``Exception`` of a close.
+    After the last close, raise the first other ``BaseException`` of a close, such as ``KeyboardInterrupt``."""
+    errors = CloseErrors()
     for observer in observers:
-        try:
-            observer.close()
-        except Exception:
-            logger.exception("record observer failed to close")
+        errors.attempt(observer.close)
+    interrupts = [error for error in errors.errors if not isinstance(error, Exception)]
+    for error in errors.errors:
+        if isinstance(error, Exception):
+            logger.error("record observer failed to close", exc_info=error)
+    if interrupts:
+        raise interrupts[0]
 
 
 __all__ = [
