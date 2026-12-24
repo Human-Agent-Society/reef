@@ -475,7 +475,7 @@ def test_transient_503_honors_retry_after_and_answers_at_once_past_deadline(monk
     assert len(handler.sent_at) == 2 and handler.sent_at[1] - handler.sent_at[0] >= 0.23
 
     # A 503 whose Retry-After passes inference_timeout_s answers at once without sleeping or resending.
-    runtime, handler = scripted(refused(503, retry_after_seconds=30.0), REPLY, inference_timeout_s=1.0)
+    runtime, handler = scripted(refused(503, retry_after_seconds=30.0), REPLY, inference_timeout_s=20.0)
     with ArtifactEndpoint(runtime, ARTIFACT) as endpoint:
         started = time.monotonic()
         status, body, retry_after = answered(endpoint.url, CHAT)
