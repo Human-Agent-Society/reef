@@ -24,7 +24,7 @@ import tomllib
 import unicodedata
 import uuid
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import InitVar, dataclass, field
 from pathlib import Path, PurePosixPath
 
 import tomli_w
@@ -93,8 +93,9 @@ class HarborTask:
     metadata: Mapping[str, object] = field(default_factory=dict)
     source_agent_record_ids: tuple[str, ...] = ()
     content_digest: str = field(init=False, repr=False, compare=False)
+    validated_directory: InitVar[Path | None] = None
 
-    def validate_fields(self) -> None:
+    def __post_init__(self, validated_directory: Path | None) -> None:
         if not isinstance(self.name, str) or not TASK_NAME_PATTERN.fullmatch(self.name) or ".." in self.name:
             raise HarborTaskError(
                 f"task name {self.name!r} must match {TASK_NAME_PATTERN.pattern} and never contain '..'"
@@ -120,18 +121,21 @@ class HarborTask:
             self.task_toml().encode("utf-8")
         except UnicodeEncodeError as exc:
             raise HarborTaskError(f"task.toml is not valid Unicode text: {exc.reason}") from exc
-
-    def __post_init__(self) -> None:
-        self.validate_fields()
         # Harbor decides what a task is: its own loader reads the directory this value lays out.
-        with tempfile.TemporaryDirectory() as scratch:
-            directory = Path(scratch) / self.name
-            directory.mkdir()
-            write_task_files(self, directory)
+        if validated_directory is not None:
             try:
-                HarborTaskLoader(directory)
+                HarborTaskLoader(validated_directory)
             except (OSError, ValueError, RuntimeError) as exc:
                 raise HarborTaskError(f"Harbor cannot load the task {self.name!r}: {exc}") from exc
+        else:
+            with tempfile.TemporaryDirectory() as scratch:
+                directory = Path(scratch) / self.name
+                directory.mkdir()
+                write_task_files(self, directory)
+                try:
+                    HarborTaskLoader(directory)
+                except (OSError, ValueError, RuntimeError) as exc:
+                    raise HarborTaskError(f"Harbor cannot load the task {self.name!r}: {exc}") from exc
 
     @classmethod
     def from_validated_directory(
@@ -145,18 +149,14 @@ class HarborTask:
         directory: Path,
     ) -> HarborTask:
         """Build a task validated directly against an existing on-disk directory without copying to scratch."""
-        task = object.__new__(cls)
-        object.__setattr__(task, "name", name)
-        object.__setattr__(task, "files", files)
-        object.__setattr__(task, "config", config)
-        object.__setattr__(task, "metadata", metadata)
-        object.__setattr__(task, "source_agent_record_ids", source_agent_record_ids)
-        task.validate_fields()
-        try:
-            HarborTaskLoader(directory)
-        except (OSError, ValueError, RuntimeError) as exc:
-            raise HarborTaskError(f"Harbor cannot load the task {task.name!r}: {exc}") from exc
-        return task
+        return cls(
+            name=name,
+            files=files,
+            config=config,
+            metadata=metadata,
+            source_agent_record_ids=source_agent_record_ids,
+            validated_directory=directory,
+        )
 
     def document(self) -> dict[str, object]:
         """Return the fields of the task as JSON values.

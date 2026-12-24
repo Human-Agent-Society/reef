@@ -101,7 +101,7 @@ def read_artifact_info(dest: Path) -> dict[str, Any]:
 
 def _without_v1(url: str) -> str:
     url = url.rstrip("/")
-    return url[:-3] if url.endswith("/v1") else url
+    return url.removesuffix("/v1")
 
 
 def _last_text(messages: Sequence[Mapping[str, Any]]) -> str:

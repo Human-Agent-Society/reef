@@ -1057,3 +1057,24 @@ def test_cached_task_identity_reuses_result_until_task_toml_changes(tmp_path: Pa
     (task_dir / "instruction.md").write_text("updated prompt\n", encoding="utf-8")
     runner.cached_task_identity(task_dir)
     assert calls == 3
+
+
+def test_concurrent_rollouts_share_one_capture_proxy_port_with_isolated_receipts(
+    reef: StandInReef, tmp_path: Path
+) -> None:
+    import threading
+    from urllib.parse import urlparse
+
+    paths = [written_task(tmp_path / "tasks", name) for name in ("t1", "t2", "t3")]
+    lab = StandInLab({"reward": 1.0})
+    before_threads = threading.active_count()
+    running = runner(reef, tmp_path, lab, concurrency=3)
+    rollouts = running.run_rollouts(
+        [RolloutRequest(running.harness, running.policy_model, str(path)) for path in paths]
+    )
+    api_bases = [call["agent"]["kwargs"]["api_base"] for call in lab.calls]
+    assert len({urlparse(url).port for url in api_bases}) == 1
+    assert len({urlparse(url).path for url in api_bases}) == 3
+    assert len({receipt for rollout in rollouts for receipt in rollout.receipts}) == 6
+    assert running.shared_proxy is None
+    assert threading.active_count() <= before_threads + 1

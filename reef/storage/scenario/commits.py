@@ -12,7 +12,7 @@ import time
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import InitVar, dataclass, field
 from typing import Any, Literal, get_args
 
 from reef.core.artifact_selection import ArtifactSelection
@@ -209,8 +209,16 @@ class CommitRecord:
     components: Mapping[str, str] | None = None
     #: Complete component selection for a locally materialized view. These IDs survive cache loss.
     selection: ArtifactSelection | None = None
+    #: True only when copying an already validated record in ``with_snapshot`` to skip JSON re-serialization.
+    already_normalized: InitVar[bool] = False
 
-    def __post_init__(self) -> None:
+    def __post_init__(self, already_normalized: bool) -> None:
+        if already_normalized:
+            if not isinstance(self.snapshot, SnapshotRef):
+                raise CommitHistoryError("commit record snapshot must be a SnapshotRef")
+            if self.snapshot.selection_view and self.selection is None:
+                raise CommitHistoryError("a materialized selection requires its component artifact IDs")
+            return
         if self.selection is not None:
             if not isinstance(self.selection, ArtifactSelection):
                 raise CommitHistoryError("commit record selection must be an ArtifactSelection")
@@ -457,31 +465,28 @@ class CommitRecord:
 
     def with_snapshot(self, snapshot: SnapshotRef) -> CommitRecord:
         """Return a copy of this normalized record with ``snapshot`` replaced, without re-serializing JSON fields."""
-        if not isinstance(snapshot, SnapshotRef):
-            raise CommitHistoryError("commit record snapshot must be a SnapshotRef")
-        if snapshot.selection_view and self.selection is None:
-            raise CommitHistoryError("a materialized selection requires its component artifact IDs")
-        copied = object.__new__(CommitRecord)
-        object.__setattr__(copied, "scenario", self.scenario)
-        object.__setattr__(copied, "commit_number", self.commit_number)
-        object.__setattr__(copied, "snapshot", snapshot)
-        object.__setattr__(copied, "checkpoint", self.checkpoint)
-        object.__setattr__(copied, "algorithm_state", self.algorithm_state)
-        object.__setattr__(copied, "high_water_sequence", self.high_water_sequence)
-        object.__setattr__(copied, "high_water_offset", self.high_water_offset)
-        object.__setattr__(copied, "consumed_ids", self.consumed_ids)
-        object.__setattr__(copied, "recorded_at", self.recorded_at)
-        object.__setattr__(copied, "operation", self.operation)
-        object.__setattr__(copied, "operation_verified", self.operation_verified)
-        object.__setattr__(copied, "activated", self.activated)
-        object.__setattr__(copied, "metrics", self.metrics)
-        object.__setattr__(copied, "training_job_id", self.training_job_id)
-        object.__setattr__(copied, "train_from", self.train_from)
-        object.__setattr__(copied, "isolated", self.isolated)
-        object.__setattr__(copied, "component", self.component)
-        object.__setattr__(copied, "components", self.components)
-        object.__setattr__(copied, "selection", self.selection)
-        return copied
+        return CommitRecord(
+            scenario=self.scenario,
+            commit_number=self.commit_number,
+            snapshot=snapshot,
+            checkpoint=self.checkpoint,
+            algorithm_state=self.algorithm_state,
+            high_water_sequence=self.high_water_sequence,
+            high_water_offset=self.high_water_offset,
+            consumed_ids=self.consumed_ids,
+            recorded_at=self.recorded_at,
+            operation=self.operation,
+            operation_verified=self.operation_verified,
+            activated=self.activated,
+            metrics=self.metrics,
+            training_job_id=self.training_job_id,
+            train_from=self.train_from,
+            isolated=self.isolated,
+            component=self.component,
+            components=self.components,
+            selection=self.selection,
+            already_normalized=True,
+        )
 
     def same_fields(self, other: CommitRecord, *, include_recorded_at: bool) -> bool:
         """Compare canonical fields directly without sorting ``consumed_ids`` or copying ``metrics``.
@@ -517,6 +522,8 @@ class CommitRecord:
         if not isinstance(other, CommitRecord):
             return NotImplemented
         return self.same_fields(other, include_recorded_at=True)
+
+    __hash__ = None  # type: ignore[assignment]
 
     def __repr__(self) -> str:
         return f"CommitRecord(scenario={self.scenario!r}, commit_number={self.commit_number}, snapshot={self.snapshot.revision!r})"

@@ -1,6 +1,7 @@
-"""Slime as a training component: each job runs in a driver process of its own, on Slime's own placement.
+"""Slime as a training component: jobs run in a driver process, on Slime's own placement.
 
-``component`` starts a driver for each job. ``driver`` runs the job through ``runner``. Both processes use
+``component`` starts a driver for a job, or keeps the driver and workers of the last job for a job that directly
+continues it (``can_keep_workers``). ``driver`` runs each job through ``runner``. Both processes use
 ``jobs`` for validation, checkpoint continuation and file names. ``launch`` defines the deployment.
 ``settings`` holds what the component is built from, and ``arguments`` builds Slime's arguments from it for each
 job. ``parameters`` says what a job asks for, and ``objectives/`` says how Slime trains it. ``preparation`` runs

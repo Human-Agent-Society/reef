@@ -116,6 +116,9 @@ class SGLangCluster:
         configured_port = self.config.router_port
         names = {item.name for item in fields(RouterArgs)}
         options = {key: value for key, value in self.config.router_options.items() if key in names}
+        if not self.config.options.get("disable_radix_cache") and self.config.engine_count > 1:
+            options.setdefault("policy", "cache_aware")
+            options.setdefault("model_path", self.config.model_path)
         start_port, metrics_start_port, attempt = 3000, 4000, 1
         while True:
             host, probed_port = node_address_and_port(start_port=start_port)

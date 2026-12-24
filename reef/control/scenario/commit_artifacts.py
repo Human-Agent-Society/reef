@@ -231,13 +231,16 @@ class CommitArtifacts:
             component = names[0]
         if component not in names:
             raise ValueError(f"scenario {self.commits.name!r} has no component {component!r}")
-        listed = self.commits.snapshot_queries.artifacts(self.commits.commit_number, names)
+        commit_number = self.commits.commit_number
+        queries = self.commits.snapshot_queries
+        records = queries.projection_records(commit_number)
+        listed = queries.artifacts(commit_number, names, records=records)
         row = next((row for row in listed if (row["artifact_id"], row["component"]) == (artifact_id, component)), None)
         if row is None:
             raise ArtifactNotFoundError(
                 f"scenario {self.commits.name!r} has no artifact {artifact_id!r} of component {component!r}"
             )
-        found = self.commits.snapshot_queries.find_snapshot(row["snapshot"].revision)
+        found = queries.find_snapshot(row["snapshot"].revision, commit_number=commit_number, records=records)
         if found is None or not found[1]:
             raise SnapshotNotRestorableError(
                 f"scenario {self.commits.name!r} artifact {artifact_id!r} has no durable bytes"

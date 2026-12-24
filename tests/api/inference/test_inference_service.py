@@ -21,7 +21,8 @@ from reef.core.serving import ServedArtifact
 from reef.core.snapshot import SnapshotRef
 from reef.core.work.inference import ACTIVE, SERVING_KIND, SERVING_QUEUE, WITHDRAWAL, ScenarioModel
 from reef.inference.api.service import KnownScenarios
-from reef.inference.contracts import EngineClients, FixedEngineClients, InferenceHandler
+from reef.inference.contracts import InferenceHandler
+from reef.inference.engine_contracts import EngineClients, FixedEngineClients
 from reef.inference.engines.sglang.chat import SGLangGenerateClient, SGLangInferenceHandler
 from reef.inference.http import HttpInferenceHandler
 from reef.inference.replicas import EngineReplica, EngineReplicaLoad, EngineReplicas, StartupStep, StartupSteps

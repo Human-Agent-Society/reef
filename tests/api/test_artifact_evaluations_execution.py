@@ -20,7 +20,7 @@ from tests.support.trajectory_uploads import dispatcher_for
 from reef.control.api.app import assemble_evaluations, create_app
 from reef.control.evaluation_progress import CANCELLED_ERROR, ROLLOUTS_LOST_ERROR
 from reef.control.evaluation_reads_calls import CALLS_SETTLE_SECONDS
-from reef.control.operations.evaluation_retries import RetrySelectionConflictError
+from reef.control.evaluations.retries import RetrySelectionConflictError
 from reef.control.recipe.base import Recipe
 from reef.control.workers import work_retention
 from reef.core.evaluation.calls import EvaluationCall, EvaluationCallSummary

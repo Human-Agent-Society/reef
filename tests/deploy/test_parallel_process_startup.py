@@ -25,8 +25,10 @@ def service(name, marker, **options):
         "command": [
             sys.executable,
             "-c",
-            "import os,time; from pathlib import Path; "
-            f"Path({str(marker)!r}).write_text(os.environ.get('PEER_URL', 'started')); time.sleep(120)",
+            (
+                "import os,time; from pathlib import Path; "
+                f"Path({str(marker)!r}).write_text(os.environ.get('PEER_URL', 'started')); time.sleep(120)"
+            ),
         ],
         "ready": f"test -f {marker}",
         "ready_timeout": 10,

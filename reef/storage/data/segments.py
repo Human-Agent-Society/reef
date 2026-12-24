@@ -224,17 +224,26 @@ class LocalSegmentStore(SegmentStore):
             staging.unlink(missing_ok=True)
 
     def read(self, partition: str, lines: Sequence[SegmentLine]) -> tuple[bytes, ...]:
-        found: list[bytes] = []
-        for line in lines:
+        if not lines:
+            return ()
+        grouped: dict[str, list[tuple[int, SegmentLine]]] = {}
+        for index, line in enumerate(lines):
+            grouped.setdefault(line.segment_id, []).append((index, line))
+        found: list[bytes] = [b""] * len(lines)
+        for segment_id, entries in grouped.items():
+            entries.sort(key=lambda pair: pair[1].offset)
             try:
-                with self.path(partition, line.segment_id).open("rb") as file:
-                    file.seek(line.offset)
-                    data = file.read(line.length)
+                with self.path(partition, segment_id).open("rb") as file:
+                    for index, line in entries:
+                        file.seek(line.offset)
+                        data = file.read(line.length)
+                        if len(data) != line.length:
+                            raise SegmentNotFoundError(
+                                f"segment {line.segment_id!r} ends before byte {line.offset + line.length}"
+                            )
+                        found[index] = data
             except FileNotFoundError:
-                raise SegmentNotFoundError(f"no segment {line.segment_id!r} in partition {partition!r}") from None
-            if len(data) != line.length:
-                raise SegmentNotFoundError(f"segment {line.segment_id!r} ends before byte {line.offset + line.length}")
-            found.append(data)
+                raise SegmentNotFoundError(f"no segment {segment_id!r} in partition {partition!r}") from None
         return tuple(found)
 
     def delete(self, partition: str, segment_id: str) -> None:

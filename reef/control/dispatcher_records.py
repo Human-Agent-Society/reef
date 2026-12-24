@@ -7,7 +7,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from reef.control import ingest
-from reef.control.recipe.round_store import running_report_schema
+from reef.control.recipe.rounds.store import running_report_schema
 from reef.control.scenario.registry import ScenarioDirectory
 from reef.control.scenario.scenario import Scenario
 from reef.control.workers.store_changes import ScenarioWork

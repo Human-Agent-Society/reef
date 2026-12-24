@@ -50,7 +50,7 @@ from reef.storage.sql.scenario.samples import SQLTrainingState, stage_record_log
 from reef.storage.sql.scenario.schema import SCENARIO_FIRST_VERSION, SCENARIO_SCHEMA_STEPS, SCENARIO_VERSION_TABLE
 from reef.storage.sql.scenario.tasks import SQLTaskStorage, task_tables
 from reef.storage.sql.schema_upgrades import upgrade_schema
-from reef.storage.sql.setup import enable_wal
+from reef.storage.sql.setup import configure_sqlite_wal
 from reef.storage.sql.tables import ScopedTable
 
 # Named memory databases share table locks; weak references release locks after their last store is gone.
@@ -154,8 +154,8 @@ class SQLiteScenarioDatabase(SQLScenarioDatabase):
         return self._database
 
     def _enable_wal(self) -> None:
-        """Switch the database to WAL, waiting out a concurrent opener (``enable_wal``)."""
-        enable_wal(
+        """Switch the database to WAL with tuned pragmas, waiting out a concurrent opener."""
+        configure_sqlite_wal(
             self._connection,
             self._database,
             timeout_seconds=self._WAL_SWITCH_TIMEOUT,
@@ -205,7 +205,6 @@ class SQLiteScenarioDatabase(SQLScenarioDatabase):
         with self.transaction_lock:
             if self._database != ":memory:":
                 self._enable_wal()
-                self._connection.exec_driver_sql("PRAGMA synchronous = FULL")
                 self._connection.commit()
             self.ensure_current()
 

@@ -23,12 +23,8 @@ from tests.support.running_rounds import RunningRounds
 from tests.support.serving import wait_for_serving
 from tests.support.stale_samples import StaleSampleTests, trained_calls
 
-from reef.control.recipe.round_store import (
-    MAX_REASON_CHARACTERS,
-    ScenarioRounds,
-    scenario_recipe_rounds,
-    scenario_recipe_runs,
-)
+from reef.control.recipe.rounds.models import MAX_REASON_CHARACTERS
+from reef.control.recipe.rounds.store import ScenarioRounds, scenario_recipe_rounds, scenario_recipe_runs
 from reef.control.scenario.scenario import Scenario
 
 DEMONSTRATION = {"teacher_context": "Answer: 4"}

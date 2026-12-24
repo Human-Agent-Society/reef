@@ -10,17 +10,32 @@ import logging
 import shutil
 from collections.abc import Mapping
 from contextlib import suppress
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from aiohttp import web
 
 from reef.core.http.remote import ENGINE_GROUP_NAME
-from reef.inference.contracts import InferenceBackend
 from reef.inference.deployment import InferenceResources, InferenceService, inference_service_for
+from reef.inference.engine_contracts import InferenceBackend
 from reef.inference.remote.pins import RequestPins
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class LoadedAdapter:
+    """One adapter loaded into an engine group and whether this component owns its directory.
+
+    Values: ``path`` is the directory passed to the engines. ``uploaded`` is True when this component extracted
+    the files under ``work_dir`` and removes them on unload, replace, or shutdown; False when ``path`` points at
+    a shared control-plane directory that the component must never delete.
+    Purpose: ``EngineGroup.adapters`` stores one entry per loaded adapter name.
+    """
+
+    path: Path
+    uploaded: bool
 
 
 class EngineGroup:
@@ -30,8 +45,8 @@ class EngineGroup:
     tracks the acknowledged bindings and the admitted requests of these engines; once a start turns pinning on, it
     stays on for the group until the component restarts. ``resources``, ``service``, ``backend`` and
     ``inference_url`` are all None (no engines run) or all set (one started engine stack). Each ``adapters``
-    entry maps the name of an adapter that the engines loaded to the directory under the component's
-    ``work_dir`` it was loaded from; the map is empty when no engines run. ``reserved_gpus`` is the number of the
+    entry maps the name of an adapter that the engines loaded to its ``LoadedAdapter``; the map is empty when no
+    engines run. ``reserved_gpus`` is the number of the
     component's GPUs that the group holds: from the check of a start until that start fails, it is the start's
     GPU count; otherwise it is the GPU count of the running stack, or 0 when no engines run. Only the event loop
     writes it, so the check of a start and its reservation happen with no other check between them.
@@ -50,7 +65,7 @@ class EngineGroup:
         self.service: InferenceService | None = None
         self.backend: InferenceBackend | None = None
         self.inference_url: str | None = None
-        self.adapters: dict[str, Path] = {}
+        self.adapters: dict[str, LoadedAdapter] = {}
         self.reserved_gpus = 0
 
     def running_backend(self) -> InferenceBackend:
@@ -102,6 +117,7 @@ class EngineGroup:
         finally:
             if resources is not None:
                 resources.close()
-            for directory in self.adapters.values():
-                shutil.rmtree(directory, ignore_errors=True)
+            for adapter in self.adapters.values():
+                if adapter.uploaded:
+                    shutil.rmtree(adapter.path, ignore_errors=True)
             self.adapters.clear()

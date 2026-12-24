@@ -39,18 +39,23 @@ class ScenarioArtifactCatalog:
         self.commit_artifacts = artifacts
         self.snapshot_queries = snapshot_queries
 
-    def artifact_rows(self) -> tuple[dict[str, Any], ...]:
+    def artifact_rows(self, *, records: tuple[CommitRecord, ...] | None = None) -> tuple[dict[str, Any], ...]:
         """Internal artifact catalog, including the storage locators needed to materialize each artifact."""
         with self.snapshot_queries.publication_lock:
             return self.snapshot_queries.artifacts(
-                self.commit_artifacts.commits.commit_number, self.commit_artifacts.component_names()
+                self.commit_artifacts.commits.commit_number,
+                self.commit_artifacts.component_names(),
+                records=records,
             )
 
-    def making_record(self, artifact_id: str) -> CommitRecord | None:
+    def making_record(
+        self, artifact_id: str, *, history: tuple[CommitRecord, ...] | None = None
+    ) -> CommitRecord | None:
         """The commit that made ``artifact_id``: the first one that bound it, as each later commit only carries it on.
         None for an artifact of the scenario's creation, and for one that no commit bound."""
-        number = self.artifact_commit_number(artifact_id)
-        return next((record for record in self.store.history() if record.commit_number == number), None)
+        records = self.store.history() if history is None else history
+        number = self.artifact_commit_number(artifact_id, history=records)
+        return next((record for record in records if record.commit_number == number), None)
 
     def isolated_artifact(self, artifact_id: str) -> bool:
         """Whether an isolated job published this artifact."""
@@ -60,10 +65,11 @@ class ScenarioArtifactCatalog:
     def training_request_id(self, artifact_id: str) -> str | None:
         """The ID of the training request whose job made ``artifact_id``, or None for an artifact of an automatic job or
         of no job, such as an import."""
-        record = self.making_record(artifact_id)
+        records = self.store.history()
+        record = self.making_record(artifact_id, history=records)
         if record is None or record.training_job_id is None:
             return None
-        return committed_jobs(self.store.history())[record.training_job_id].request_id
+        return committed_jobs(records)[record.training_job_id].request_id
 
     def source_uri(self, artifact_id: str) -> str | None:
         """The URI from which ``artifact_id`` was imported, or None for an artifact of no import."""
@@ -72,7 +78,13 @@ class ScenarioArtifactCatalog:
             return None
         return str(record.metrics["source"]["uri"])
 
-    def artifact_commit_number(self, artifact_id: str, component: str | None = None) -> int | None:
+    def artifact_commit_number(
+        self,
+        artifact_id: str,
+        component: str | None = None,
+        *,
+        history: tuple[CommitRecord, ...] | None = None,
+    ) -> int | None:
         """Return the earliest commit number that bound ``artifact_id`` for ``component``, or ``None``.
 
         Root artifacts from scenario creation have no commit record and resolve to commit ``0`` so a later
@@ -87,7 +99,8 @@ class ScenarioArtifactCatalog:
                 return 0
         elif self.snapshot_queries.creation_artifact.revision == artifact_id:
             return 0
-        for record in self.store.history():
+        records = self.store.history() if history is None else history
+        for record in records:
             ids = record.artifact_ids
             if not ids:
                 continue
@@ -100,7 +113,8 @@ class ScenarioArtifactCatalog:
 
     def active_commit_number(self, component: str | None = None) -> int | None:
         """Return the creation commit number of the active artifact for ``component``, or ``None``."""
-        active = active_record(self.store.history())
+        records = self.store.history()
+        active = active_record(records)
         if active is None or not (ids := active.artifact_ids):
             return None
         if component is not None and component in ids:
@@ -109,20 +123,22 @@ class ScenarioArtifactCatalog:
             active_artifact_id = next(iter(ids.values()))
         else:
             return None
-        return self.artifact_commit_number(active_artifact_id, component)
+        return self.artifact_commit_number(active_artifact_id, component, history=records)
 
-    def artifacts(self) -> tuple[dict[str, Any], ...]:
+    def artifacts(self, *, records: tuple[CommitRecord, ...] | None = None) -> tuple[dict[str, Any], ...]:
         """Public artifact catalog, with opaque artifact identities and component-specific parent links."""
         with self.snapshot_queries.publication_lock:
-            parents = self.snapshot_queries.artifact_parents(
-                self.commit_artifacts.commits.commit_number, self.commit_artifacts.component_names()
-            )
+            commit_number = self.commit_artifacts.commits.commit_number
+            components = self.commit_artifacts.component_names()
+            history = self.snapshot_queries.projection_records(commit_number) if records is None else records
+            parents = self.snapshot_queries.artifact_parents(commit_number, components, records=history)
+            rows = self.snapshot_queries.artifacts(commit_number, components, records=history)
             return tuple(
                 {
                     **{key: value for key, value in row.items() if key != "snapshot"},
                     "parent_artifact_id": parents.get(row["artifact_id"]),
                 }
-                for row in self.artifact_rows()
+                for row in rows
             )
 
     def harness_rows(self) -> list[dict[str, Any]]:
@@ -140,20 +156,24 @@ class ScenarioArtifactCatalog:
         The locators (``SNAPSHOT_ROW_KEYS``) serve the legacy HTTP catalog only, as ``artifact_rows`` does.
         """
         with self.snapshot_queries.publication_lock:
+            commit_number = self.commit_artifacts.commits.commit_number
+            components = self.commit_artifacts.component_names()
+            history = self.snapshot_queries.projection_records(commit_number)
             component = self.components.files_component
-            harness = [row for row in self.artifact_rows() if self.components.single or row["component"] == component]
+            rows = self.snapshot_queries.artifacts(commit_number, components, records=history)
+            harness = [row for row in rows if self.components.single or row["component"] == component]
             by_snapshot = {row["snapshot"].revision: row for row in harness}
             by_artifact = {row["artifact_id"]: row for row in harness}
-            manifests = self.snapshot_queries.manifests(self.commit_artifacts.commits.commit_number)
+            manifests = self.snapshot_queries.manifests(commit_number, records=history)
+            parents = self.snapshot_queries.artifact_parents(commit_number, components, records=history)
 
             def artifact_of(revision: str | None) -> dict[str, Any] | None:
                 if revision is None or revision in by_snapshot:
                     return None if revision is None else by_snapshot[revision]
                 return by_artifact.get((manifests.get(revision) or {}).get(str(component)))
 
-            parents = {row["artifact_id"]: row["parent_artifact_id"] for row in self.artifacts()}
             kept: list[dict[str, Any]] = []
-            for row in self.snapshot_queries.snapshot_rows(self.commit_artifacts.commits.commit_number):
+            for row in self.snapshot_queries.snapshot_rows(commit_number, records=history):
                 metrics = row.get("metrics") or {}
                 job = metrics.get("training_job")
                 if isinstance(job, Mapping) and (
@@ -172,7 +192,7 @@ class ScenarioArtifactCatalog:
                     {
                         **row,
                         "artifact_id": artifact["artifact_id"],
-                        "parent_artifact_id": parents[artifact["artifact_id"]],
+                        "parent_artifact_id": parents.get(artifact["artifact_id"]),
                         "component": artifact["component"],
                         "active": row["checkpoint"] and artifact["active"],
                         "activated": artifact["activated"],

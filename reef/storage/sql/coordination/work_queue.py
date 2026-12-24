@@ -47,13 +47,14 @@ from reef.storage.coordination.work_queue import FairGroup, WorkConflictError, W
 from reef.storage.sql.coordination.database import (
     WORK_SEQUENCE,
     CoordinationDatabase,
+    ReadTransactionCoordinationDatabase,
     SequenceCounter,
     TransactionCoordinationDatabase,
 )
 from reef.storage.sql.coordination.work_queue_logs import SQLWorkLogs
 from reef.storage.sql.coordination.work_queue_maintenance import SQLWorkMaintenance
 from reef.storage.sql.coordination.work_queue_rows import SQLWorkQueueBase, item_from_row, queue_operation
-from reef.storage.sql.tables import batches
+from reef.storage.sql.tables import batches, item_row_batches
 
 
 class SQLWorkQueue(SQLWorkQueueBase):
@@ -107,6 +108,22 @@ class SQLWorkQueue(SQLWorkQueueBase):
             finally:
                 database.close()
 
+    @contextmanager
+    def read_transaction(self) -> Iterator[SQLWorkQueue]:
+        """Run queue reads on one consistent read-only snapshot connection without taking ``WORK_SEQUENCE``."""
+        with self.database.connection(write=False, repeatable_read=True) as connection:
+            database = ReadTransactionCoordinationDatabase(self.database, connection)
+            bound = SQLWorkQueue(
+                database,
+                lease_seconds=self.lease_seconds,
+                max_attempts=self.max_attempts,
+                default_attempts=self.default_attempts,
+            )
+            try:
+                yield bound
+            finally:
+                database.close()
+
     def held(
         self,
         connection: Connection,
@@ -142,23 +159,87 @@ class SQLWorkQueue(SQLWorkQueueBase):
             return ()
         moment = clock(now)
         encoded = [canonical_json(dict(work.payload)) for work in works]
-        results: list[WorkItem] = []
+        by_queue: dict[str, list[str]] = {}
+        for work in works:
+            by_queue.setdefault(work.queue, []).append(work.id)
         seen: dict[tuple[str, str], tuple[str, WorkItem]] = {}
+        results: list[WorkItem] = []
         with self.database.write(WORK_SEQUENCE) as (connection, counter):
+            for queue_name, ids in by_queue.items():
+                for batch in batches(dict.fromkeys(ids)):
+                    rows = (
+                        connection.execute(
+                            select(self.table).where(self.table.c.queue == queue_name, self.table.c.item_id.in_(batch))
+                        )
+                        .mappings()
+                        .all()
+                    )
+                    for row in rows:
+                        existing = item_from_row(row)
+                        seen[(queue_name, existing.id)] = (canonical_json(dict(existing.payload)), existing)
+            new_rows: list[dict[str, object]] = []
             for work, payload in zip(works, encoded, strict=True):
                 key = (work.queue, work.id)
                 prior = seen.get(key)
                 if prior is None:
-                    item = self.row(connection, work.queue, work.id)
-                    if item is None:
-                        item = self.append_item(connection, work, counter.next(), moment)
-                        prior = (payload, item)
-                    else:
-                        prior = (canonical_json(dict(item.payload)), item)
+                    queue_name = require_text(work.queue, "queue")
+                    item_id = require_text(work.id, "id")
+                    scenario = require_text(work.scenario, "scenario")
+                    kind = require_text(work.kind, "kind")
+                    sequence = counter.next()
+                    available_at = moment if work.available_at is None else work.available_at
+                    new_rows.append(
+                        {
+                            "queue": queue_name,
+                            "item_id": item_id,
+                            "scenario": scenario,
+                            "kind": kind,
+                            "payload_json": payload,
+                            "state": "queued",
+                            "submission_mode": "append",
+                            "serial_key": work.serial_key,
+                            "available_at": available_at,
+                            "created_at": moment,
+                            "changed_at": moment,
+                            "attempt_count": 0,
+                            "progress_json": "[]",
+                            "metadata_json": "{}",
+                            "created_sequence": sequence,
+                            "changed_sequence": sequence,
+                        }
+                    )
+                    item = WorkItem(
+                        queue=queue_name,
+                        id=item_id,
+                        scenario=scenario,
+                        kind=kind,
+                        payload=dict(work.payload),
+                        state="queued",
+                        serial_key=work.serial_key,
+                        available_at=available_at,
+                        created_at=moment,
+                        started_at=None,
+                        ended_at=None,
+                        attempt_count=0,
+                        stopped_attempt_count=0,
+                        worker_id=None,
+                        lease_expires_at=None,
+                        progress=(),
+                        result=None,
+                        error=None,
+                        metadata={},
+                        created_sequence=sequence,
+                        changed_sequence=sequence,
+                        submission_mode="append",
+                        cancelled=False,
+                    )
+                    prior = (payload, item)
                     seen[key] = prior
-                if prior[0] != payload:
+                elif prior[0] != payload:
                     raise WorkConflictError(f"{work.queue}/{work.id} exists with a different payload")
                 results.append(prior[1])
+            for chunk in item_row_batches(new_rows):
+                connection.execute(insert(self.table).values(chunk))
         return tuple(results)
 
     @queue_operation
@@ -302,6 +383,24 @@ class SQLWorkQueue(SQLWorkQueueBase):
         """The query of a look for an item. Each idle worker runs it several times a second, and to build it takes
         longer than to run it."""
         return select(self.table.c.item_id).where(*self.takeable).limit(1)
+
+    def has_claimable(
+        self,
+        queue: str,
+        kinds: Sequence[str],
+        *,
+        now: float | None = None,
+        exclude_item_ids: Collection[str] = (),
+    ) -> bool:
+        """Whether at least one item in ``queue`` matches ``take`` without acquiring ``WORK_SEQUENCE``."""
+        if not kinds:
+            return False
+        any_takeable = self.any_takeable
+        if exclude_item_ids:
+            any_takeable = any_takeable.where(self.table.c.item_id.not_in(sorted(exclude_item_ids)))
+        look = {"look_queue": queue, "look_kinds": list(kinds), "look_moment": clock(now)}
+        with self.database.read() as connection:
+            return connection.execute(any_takeable, look).first() is not None
 
     @queue_operation
     def take(

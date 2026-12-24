@@ -10,7 +10,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 
 from aiohttp import web
 
-from reef.control.recipe.round_access import require_open_round
+from reef.control.recipe.rounds.access import require_open_round
 from reef.core.http.auth import round_credential
 from reef.core.http.errors import MODEL_ROUTES
 from reef.core.http.web import add_public_route
@@ -19,9 +19,10 @@ from reef.core.work.inference import ACTIVE
 from reef.inference.api.served_models import ServedModelsCache
 from reef.inference.api.service import INFERENCE_PATHS, InferenceReplica, KnownScenarios
 from reef.inference.connections import ProviderConnections
-from reef.inference.contracts import EngineClients, FixedEngineClients, InferenceHandler, InferenceRuntime
+from reef.inference.contracts import InferenceHandler, InferenceRuntime
 from reef.inference.dialects import load_litellm
 from reef.inference.engine_clients import DeploymentEngineClients
+from reef.inference.engine_contracts import EngineClients, FixedEngineClients
 from reef.inference.named_models import NamedModels
 from reef.storage.coordination.store import Coordination
 from reef.storage.scenario.store import ScenarioStorage

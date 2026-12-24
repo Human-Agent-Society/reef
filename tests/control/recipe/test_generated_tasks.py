@@ -1440,8 +1440,26 @@ def test_one_check_at_a_time_runs_in_candidate_order_with_copies_apart(tmp_path:
 
 
 @pytest.mark.unit
+class RaisesFirstGenerator(OverlapGenerator):
+    """An overlapping generator whose other checks end only after the failing check raised, whichever check's task
+    file was read first."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.raised = asyncio.Event()
+
+    async def validate(self, task: HarborTask) -> TaskValidationResult:
+        if task.name == self.failing:
+            try:
+                return await super().validate(task)
+            finally:
+                self.raised.set()
+        await self.raised.wait()
+        return await super().validate(task)
+
+
 def test_a_check_that_raises_ends_the_attempt_when_the_checks_that_run_with_it_end(tmp_path: Path) -> None:
-    task_generator = OverlapGenerator([generated(0, 0, 1, 2, 3)], failing="harbor-00000-000")
+    task_generator = RaisesFirstGenerator([generated(0, 0, 1, 2, 3)], failing="harbor-00000-000")
     p, _ = rounds(tmp_path, task_generator, rounds=1, validation_concurrency=2, generation_attempts=1)
     assert not looked(p), "a generation whose attempts ran out hands out none of its tasks"
     assert "the checks could not run" in p.status()["task_generation"]["last_error"]
