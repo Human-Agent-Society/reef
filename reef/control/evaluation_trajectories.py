@@ -184,22 +184,53 @@ def title_positions(calls: Sequence[EvaluationCall], positions: Sequence[int]) -
     return {position for position, call in read if is_title_generation_call(call)}
 
 
-def stored_call_links(calls: StoredCalls) -> dict[str, RecordLink]:
-    """The link of each call of ``calls`` with HTTP status 200 and a message list, by item ID, as ``calls.data`` made
-    it when it stored the call; empty when the store keeps no links. It reads no body.
+def stored_call_links(calls: StoredCalls, attempt_positions: Sequence[int]) -> dict[str, RecordLink] | None:
+    """The link of each call of ``calls`` at ``attempt_positions``, one attempt's positions in call order, that has
+    HTTP status 200 and a message list, by item ID, as ``calls.data`` made it when it stored the call. It reads no
+    body.
 
     The store links a failed call too, but a conversation has none. So a ``parent`` here is the nearest ancestor with
-    status 200, or None. Calls that a store linked have the same parents as calls that ``TrajectoryIndex`` links from
-    their bodies."""
-    links = calls.data.record_links(calls.owner, [item.item_id for item in calls.items])
-    answered = {item.item_id for item in calls.items if evaluation_call_summary(item).status == 200}
+    status 200, or None. The links give the same parents as ``TrajectoryIndex`` gives from the bodies. ``None`` when
+    only the bodies tell: the store keeps no links of the attempt, or a call follows a failed call and a call with
+    status 200 between them can be its parent, such as a retry of the failed call's own parent."""
+    items = [calls.items[position] for position in attempt_positions]
+    links = calls.data.record_links(calls.owner, [item.item_id for item in items])
+    order = {item.item_id: at for at, item in enumerate(items)}
+    answered = [item.item_id for item in items if evaluation_call_summary(item).status == 200]
+    answered_ids = set(answered)
+    # The first call of each call's tree. A parent is stored before its child.
+    roots: dict[str, str] = {}
+    for item_id in order:
+        if item_id in links:
+            parent = links[item_id].parent
+            roots[item_id] = item_id if parent is None else roots.get(parent, parent)
     found: dict[str, RecordLink] = {}
-    for item_id in answered & links.keys():
+    for item_id in answered:
+        if item_id not in links:
+            continue
+        failed = None
         parent = links[item_id].parent
-        while parent is not None and parent not in answered:
+        while parent is not None and parent not in answered_ids:
+            failed = parent if parent in links else failed
             parent = links[parent].parent if parent in links else None
+        if failed is not None:
+            # The failed call took the best parent of its time. A later call can be a better one for this call when it
+            # is as long as that parent or longer. It is in the same tree. Without that parent, it can also be in a tree
+            # that starts after the failed call.
+            shortest = 0 if parent is None else links[parent].entry_count
+            for other in answered:
+                if (
+                    order[failed] < order[other] < order[item_id]
+                    and other in links
+                    and shortest <= links[other].entry_count < links[item_id].entry_count
+                    and (
+                        roots[other] == roots[item_id]
+                        or (parent is None and order.get(roots[other], -1) > order[failed])
+                    )
+                ):
+                    return None
         found[item_id] = RecordLink(parent, links[item_id].entry_count)
-    return found
+    return found or None
 
 
 def conversation_positions(
@@ -212,37 +243,40 @@ def conversation_positions(
     A retry replaces its earlier call, which is then in no conversation. A prefix shared by branches belongs to the
     last branch. The first remaining call of each earlier branch still has its full request history.
 
-    The links that the data store keeps give the conversations without a body (``stored_call_links``). Calls without
-    stored links are linked from their bodies, one body at a time. Both follow the parent that a call declares
-    (``declared_parent``). Stored calls that all failed need neither."""
-    if isinstance(calls, StoredCalls) and all(evaluation_call_summary(item).status != 200 for item in calls.items):
-        return {}
-    links = stored_call_links(calls) if isinstance(calls, StoredCalls) else {}
+    The links that the data store keeps give the conversations without a body (``stored_call_links``). The calls of an
+    attempt for which they do not are linked from their bodies, one body at a time. Both follow the parent that a call
+    declares (``declared_parent``)."""
+    if isinstance(calls, StoredCalls):
+        summaries = [evaluation_call_summary(item) for item in calls.items]
+    else:
+        summaries = [call.summary for call in calls]
+    attempts: dict[int, list[int]] = {}
+    for position, summary in enumerate(summaries):
+        attempts.setdefault(summary.attempt, []).append(position)
     indexes: dict[int, TrajectoryIndex] = {}
     # The position of each HTTP 200 call of an attempt, by its ID in the attempt's index.
     positions: dict[int, dict[str, int]] = {}
-    if links and isinstance(calls, StoredCalls):
-        for position, item in enumerate(calls.items):
-            summary = evaluation_call_summary(item)
-            if summary.status != 200:
-                continue
-            index = indexes.setdefault(summary.attempt, TrajectoryIndex())
-            link = links.get(item.item_id)
-            # The store links each call that has a message list. Another call is a conversation of its own.
-            record = AgentRecord(item.item_id, scenario, RequestType.INFERENCE, {}, summary.started_at)
-            index.add(record, link=RecordLink(None, 0) if link is None else link)
-            positions.setdefault(summary.attempt, {})[item.item_id] = position
-    else:
-        # Each call resends the messages of the calls before it, so the rollout's calls share their request values.
-        request_values = RequestValues()
-        for position, call in enumerate(calls):
-            if call.summary.status != 200:
-                continue
-            record = call_record(scenario, evaluation_id, call)
-            indexes.setdefault(call.summary.attempt, TrajectoryIndex()).add(
-                record, request_values, named_parent=declared_parent(record.payload)
-            )
-            positions.setdefault(call.summary.attempt, {})[record.agent_record_id] = position
+    # Each call resends the messages of the calls before it, so the rollout's calls share their request values.
+    request_values = RequestValues()
+    for attempt, attempt_positions in attempts.items():
+        answered = [position for position in attempt_positions if summaries[position].status == 200]
+        if not answered:
+            continue
+        index = indexes[attempt] = TrajectoryIndex()
+        ids = positions[attempt] = {}
+        links = stored_call_links(calls, attempt_positions) if isinstance(calls, StoredCalls) else None
+        if links is not None and isinstance(calls, StoredCalls):
+            for position in answered:
+                item_id = calls.items[position].item_id
+                # The store links each call that has a message list. Another call is a conversation of its own.
+                record = AgentRecord(item_id, scenario, RequestType.INFERENCE, {}, summaries[position].started_at)
+                index.add(record, link=links.get(item_id, RecordLink(None, 0)))
+                ids[item_id] = position
+        else:
+            for position, call in zip(answered, calls_at(calls, answered), strict=True):
+                record = call_record(scenario, evaluation_id, call)
+                index.add(record, request_values, named_parent=declared_parent(record.payload))
+                ids[record.agent_record_id] = position
     conversations: dict[int, list[list[int]]] = {}
     for attempt in sorted(positions):
         ids = positions[attempt]

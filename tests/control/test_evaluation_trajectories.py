@@ -303,6 +303,25 @@ def test_a_declared_parent_and_failed_calls_give_the_same_conversations_with_and
 
 
 @pytest.mark.unit
+def test_a_call_after_a_failed_call_follows_the_retry_that_came_between_them() -> None:
+    question = [{"role": "user", "content": "question"}]
+    more = [*question, {"role": "assistant", "content": "same"}, {"role": "user", "content": "more"}]
+    other = [{"role": "user", "content": "another session"}]
+    first, stopped = chat_call(1, 0, question, "same"), chat_call(1, 1, more, "the engine stopped", status=502)
+    # The store links the last call to the failed one, whose parent is the replaced first call.
+    retried = [first, stopped, chat_call(1, 2, question, "same"), chat_call(1, 3, more, "done")]
+    # The failed call has no parent: its shorter prefix came later.
+    late = [replace(stopped, summary=replace(stopped.summary, index=0)), chat_call(1, 1, question, "same"), retried[3]]
+    # A call of another session between them changes nothing, so no body is read.
+    apart = [first, stopped, chat_call(1, 2, other, "hello"), chat_call(1, 3, more, "done")]
+    for calls, groups, reads in ((retried, [[2, 3]], 1), (late, [[1, 2]], 1), (apart, [[0, 3], [2]], None)):
+        stored = store_calls(calls)
+        assert conversation_positions("s", "e1", calls) == {1: groups}
+        assert conversation_positions("s", "e1", stored) == {1: groups}
+        assert (stored.data.reads > 0) == (reads is not None)
+
+
+@pytest.mark.unit
 def test_an_attempt_that_plays_two_roles_gives_one_trajectory_for_each_role_without_replaced_calls() -> None:
     rollout = EvaluationRollout(
         "s", "e1", "a1", "weights", 2, "add", 0, PolicyModel("m"), {"name": "terminus-2"}, "docker", {}
