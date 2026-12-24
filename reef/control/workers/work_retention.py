@@ -23,6 +23,7 @@ from reef.core.work.queue import FINAL_STATES
 from reef.core.work.training import JOB_KIND_CONTRACT, JOBS_QUEUE
 from reef.core.work.training_requests import TRAINING_REQUESTS_QUEUE
 from reef.execution.workers import IntervalWorker
+from reef.protocol.base import ReefError
 from reef.storage.coordination.work_queue import WorkQueue
 from reef.train.service.worker import discard_ended_content
 
@@ -44,8 +45,7 @@ class EndedWorkSweeper(IntervalWorker):
     of the training jobs among them (``reef.train.service.worker.discard_ended_content``), so the artifact store keeps
     no checkpoint that no commit took for longer than its job's item. A job item whose content could not be
     discarded stays for the next sweep, for at most one more retention time: then the sweep gives the content up.
-    An ended job stays with its content while its training request waits for a commit (``held_request_jobs``): the
-    trainer can still record it.
+    An ended job stays with its content until its trainer committed its end (``held_jobs``).
     The rollout and template items of an evaluation stay while the evaluation has not ended, and for
     ``retention_seconds`` after its end, as ``scenarios`` reads the evaluations; without ``scenarios``, they get no
     such hold. A settle of a running evaluation reads its items, so a deleted one would run again.
@@ -113,7 +113,7 @@ class EndedWorkSweeper(IntervalWorker):
                 logger.exception("could not clean up the deleted scenarios")
         try:
             ended_before = time.time() - self.retention_seconds
-            held = self.held_request_jobs(ended_before)
+            held = self.held_jobs(ended_before)
             kept = discard_ended_content(
                 self.queue,
                 self.backends,
@@ -132,29 +132,50 @@ class EndedWorkSweeper(IntervalWorker):
             logger.exception("could not free the storage of discarded content")
         return deleted
 
-    def held_request_jobs(self, ended_before: float) -> frozenset[str]:
-        """The IDs of the jobs that ended before ``ended_before`` and whose training request no commit consumed yet.
-        A deleted scenario consumes no request, so its jobs are not held."""
+    def held_jobs(self, ended_before: float) -> frozenset[str]:
+        """The IDs of the jobs that ended before ``ended_before`` and whose end a trainer can still commit: each job
+        that the stored state of a trainer names as running, and each job of a training request that no commit consumed
+        yet, which control can still record.
+
+        The requests are read before the states. The commit that records a job stores the state first, and only then
+        does its request count as consumed. So a job whose request is consumed here is in the state that is read
+        after it, or its end is committed. In the other order, a commit between the two reads would hide the job from
+        both.
+
+        A scenario that does not exist, such as a deleted one, holds nothing. Without ``scenarios``, only the requests
+        hold jobs. A scenario whose state cannot be read holds all its jobs until the next sweep. An
+        error of the database itself, which holds every scenario, propagates, and the sweep then deletes no item."""
+        ended: dict[str, list[str]] = defaultdict(list)
+        for item in self.queue.items(JOBS_QUEUE, states=FINAL_STATES, payload=False):
+            if item.ended_at is not None and item.ended_at < ended_before:
+                ended[item.scenario].append(item.id)
+        if not ended:
+            return frozenset()
         pending: dict[str, set[str]] = defaultdict(set)
-        for request_item in self.queue.items(TRAINING_REQUESTS_QUEUE, payload=False):
-            if not request_item.final:
-                pending[request_item.scenario].add(request_item.id)
+        for item in self.queue.items(TRAINING_REQUESTS_QUEUE, payload=False):
+            if not item.final:
+                pending[item.scenario].add(item.id)
         held: set[str] = set()
-        for scenario, request_ids in pending.items():
-            jobs = [
-                item
-                for item in self.queue.items(JOBS_QUEUE, scenario=scenario, states=FINAL_STATES)
-                if item.ended_at is not None and item.ended_at < ended_before
-            ]
-            if not jobs or (self.deletions is not None and self.deletions.registry.was_deleted(scenario)):
+        for scenario, job_ids in ended.items():
+            try:
+                if self.scenarios is not None:
+                    registry = self.scenarios.registry
+                    if not registry.directory.has(scenario):
+                        continue
+                    held.update(*registry.factory.running_jobs(scenario).values())
+            except (ReefError, OSError, ValueError):
+                logger.exception("could not read the running jobs of %s; its ended jobs stay", scenario)
+                held.update(job_ids)
                 continue
-            for item in jobs:
+            if scenario not in pending:
+                continue
+            for item in self.queue.items(JOBS_QUEUE, scenario=scenario, states=FINAL_STATES):
                 try:
                     request = JOB_KIND_CONTRACT.payload_of(item).request
                 except ValueError:
                     # Another release wrote it: no trainer can record it.
                     continue
-                if request is not None and request.id in request_ids:
+                if request is not None and request.id in pending[scenario]:
                     held.add(item.id)
         return frozenset(held)
 

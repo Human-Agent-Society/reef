@@ -9,6 +9,7 @@ from collections.abc import Callable, Iterator
 from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from aiohttp import web
@@ -28,6 +29,7 @@ from reef.control.dispatcher import Dispatcher
 from reef.control.recipe.classic import ClassicRecipe
 from reef.control.recipe.interface.algorithm import ControlQueries
 from reef.control.recipe.interface.decisions import RecipeDecision
+from reef.control.scenario.factory import ScenarioFactory
 from reef.control.scenario.live_objects import DeploymentChecks, LiveObjects
 from reef.control.scenario.scenario import Scenario
 from reef.control.trainers.job_loop import JobLoopState, RunningJob
@@ -734,6 +736,67 @@ def test_a_request_whose_start_the_component_refuses_fails_at_once(
     assert workers.process_step("math") is True
     [skipped] = dispatcher.lifecycle.registry.get_or_create("math").store.history()
     assert skipped.consumed_ids == {request} and "this artifact has no adapter" in skipped.metrics["error"]
+
+
+@pytest.mark.unit
+def test_the_sweep_keeps_an_ended_job_until_the_trainer_commits_its_end(
+    tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Control was down for longer than the retention time while its recorded job ended. The sweep runs before the
+    trainer polls: the job's checkpoint must still be there for the commit that publishes it."""
+    training = HeldJobs(tmp_path / "checkpoints")
+    dispatcher = deployment.open(training)
+    scenario = loaded(dispatcher)
+    queue_request(scenario, "t1")
+    submit_job(scenario)
+    [job] = submitted_jobs(training, 1)
+    training.finish(job)
+    queue = dispatcher.coordination.work_queue
+    assert became_true(lambda: queue.read(JOBS_QUEUE, job.job_id).final)
+    sweeper = dispatcher.lifecycle.sweeper
+    after_retention = SimpleNamespace(time=lambda: time.time() + sweeper.retention_seconds + 60)
+    monkeypatch.setattr("reef.control.workers.work_retention.time", after_retention)
+    # The request is consumed: only the trainer's stored state names the job.
+    scenario.refresh_requests()
+    assert queue.items(TRAINING_REQUESTS_QUEUE)[0].final
+
+    def fail(scenario: str) -> dict[str, frozenset[str]]:
+        raise OSError("the record store did not answer")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ScenarioFactory, "running_jobs", staticmethod(fail), raising=False)
+        sweeper.sweep()
+    assert queue.read(JOBS_QUEUE, job.job_id) is not None and "the record store did not answer" in caplog.text
+    sweeper.sweep()
+    settle_job(scenario)
+    assert job_events(scenario) == ["submitted", "checkpoint", "finished"]
+    checkpoint = scenario.store.history()[1]
+    assert dispatcher.artifacts.list_artifacts("math")[0]["operation"] == "training" and checkpoint.checkpoint
+    # The end is committed, so the next sweep deletes the item.
+    sweeper.sweep()
+    assert queue.items(JOBS_QUEUE) == ()
+
+
+@pytest.mark.unit
+def test_the_sweep_keeps_no_job_of_a_deleted_scenario(
+    tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Nothing consumes the request of a deleted scenario, and its stored state names the job for good."""
+    training = HeldJobs(tmp_path / "checkpoints")
+    dispatcher = deployment.open(training)
+    scenario = loaded(dispatcher)
+    queue_request(scenario, "t1")
+    submit_job(scenario)
+    [job] = submitted_jobs(training, 1)
+    queue_request(scenario, "t2")
+    dispatcher.lifecycle.delete_scenario("math")
+    queue = dispatcher.coordination.work_queue
+    assert became_true(lambda: (item := queue.read(JOBS_QUEUE, job.job_id)) is not None and item.final)
+    sweeper = dispatcher.lifecycle.sweeper
+    after_retention = SimpleNamespace(time=lambda: time.time() + sweeper.retention_seconds + 60)
+    monkeypatch.setattr("reef.control.workers.work_retention.time", after_retention)
+    sweeper.sweep()
+    assert queue.items(JOBS_QUEUE) == ()
 
 
 @pytest.mark.unit
