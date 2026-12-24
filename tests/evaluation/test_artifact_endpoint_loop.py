@@ -310,6 +310,11 @@ def test_a_stream_that_fails_or_never_ends_cuts_its_answer_alone(kind: str, monk
         pytest.param("/v1/messages", [b'event: message_stop\ndata: {"type": "message_stop"}\n\n'], id="messages"),
         pytest.param("/v1/responses", [b'data: {"type": "response.completed"}\n\n'], id="responses"),
         pytest.param("/v1/responses", [b'data: {"type": "response.failed"}\n\n'], id="responses-failed"),
+        pytest.param(
+            "/v1/responses",
+            [b'data: {"type": ["delta"]}\n\n', b'data: {"type": "response.completed"}\n\n'],
+            id="responses-after-a-type-that-is-not-text",
+        ),
     ],
 )
 def test_an_event_stream_is_complete_only_with_an_event_that_ends_it(route, final_chunks, caplog) -> None:
@@ -334,6 +339,23 @@ def test_an_event_stream_is_complete_only_with_an_event_that_ends_it(route, fina
         # Another content type has no event that ends it.
         answer_chunks(endpoint, chunks, "application/json")
         assert post_json(endpoint.url, {}, route) == (200, start)
+
+
+def test_a_stream_with_an_event_longer_than_the_limit_ends_as_its_chunks_end(monkeypatch, caplog) -> None:
+    monkeypatch.setattr(artifact_endpoint_server, "MAX_PENDING_FRAME_BYTES", 64)
+    sent = [b'data: {"type": "delta"}\n\n', b'data: {"text": "' + b"x" * 100, b'"}']
+
+    async def chunks() -> AsyncIterator[bytes]:
+        for chunk in sent:
+            yield chunk
+
+    endpoint = open_endpoint()
+    with endpoint:
+        answer_chunks(endpoint, chunks)
+        assert post_json(endpoint.url, {}, "/v1/responses") == (200, b"".join(sent))
+    assert [record.getMessage() for record in caplog.records] == [
+        "a stream of artifact art-1 has an event longer than 64 bytes; its end is not checked"
+    ]
 
 
 def test_the_capture_proxy_of_a_trial_keeps_a_cut_stream_as_a_failed_call() -> None:

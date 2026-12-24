@@ -81,7 +81,9 @@ def is_terminal_sse_payload(path: str, data: str, payload: Mapping[str, Any] | N
     if path == "/v1/messages":
         return payload.get("type") == "message_stop"
     if path == "/v1/responses":
-        return payload.get("type") in RESPONSES_TERMINAL_EVENTS
+        event_type = payload.get("type")
+        # A provider can send any JSON value here, and a list or an object cannot be looked up in a set.
+        return isinstance(event_type, str) and event_type in RESPONSES_TERMINAL_EVENTS
     return False
 
 

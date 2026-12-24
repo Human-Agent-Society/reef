@@ -33,6 +33,9 @@ CALL_TIMEOUT_SECONDS = 3600.0
 #: The largest request body that a listener reads, for aiohttp's ``client_max_size``. 0 sets no limit, as the
 #: earlier server had: a model call with a long conversation or images can be larger than aiohttp's 1 MiB default.
 REQUEST_BODY_MAX_BYTES = 0
+#: The largest part of one SSE event that the relay of a stream keeps to find the event that ends the stream. The relay
+#: does not check a longer event, so an upstream that never ends its event cannot grow the relay's memory.
+MAX_PENDING_FRAME_BYTES = 4 * 1024 * 1024
 
 
 class OpenedStream:
@@ -127,7 +130,8 @@ async def relay_opened_stream(
 
     A stream that fails, passes ``deadline``, or is cut because its rollout ended closes the connection: the client
     reads a transport error, not a complete answer. So does an SSE stream whose chunks end before an event that ends
-    it (``frame_ends_stream``). Any other stream whose chunks end normally gets a normal end of the body.
+    it (``frame_ends_stream``). Any other stream whose chunks end normally gets a normal end of the body. The relay
+    stops this check at an event longer than ``MAX_PENDING_FRAME_BYTES``: the stream then ends as its chunks end.
     """
     stream = opened.stream
     lowered = {name.lower(): value for name, value in stream.headers.items()}
@@ -155,7 +159,16 @@ async def relay_opened_stream(
                     if responder.closed.is_set():
                         break
                     await response.write(chunk)
-                    ended = ended or any(frame_ends_stream(route, frame) for frame in decoder.feed(chunk))
+                    if not ended:
+                        ended = any(frame_ends_stream(route, frame) for frame in decoder.feed(chunk))
+                        if not ended and len(decoder.buffer) > MAX_PENDING_FRAME_BYTES:
+                            logger.warning(
+                                "a stream of artifact %s has an event longer than %d bytes; its end is not checked",
+                                responder.sampled_artifact.artifact_id,
+                                MAX_PENDING_FRAME_BYTES,
+                            )
+                            ended = True
+                            decoder = SSEFrameDecoder()
                 else:
                     # The last event can lack the empty line that ends it.
                     complete = ended or frame_ends_stream(route, decoder.finish())

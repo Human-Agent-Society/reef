@@ -292,13 +292,63 @@ def test_rollout_calls_name_a_service_failure_that_took_the_last_call_or_much_of
 
 
 @pytest.mark.unit
-def test_a_call_that_fails_after_its_trial_ended_changes_no_count_of_the_trial() -> None:
+@pytest.mark.parametrize("late_status", [200, 429, 502])
+def test_a_call_that_ends_after_its_trial_ended_changes_no_count_of_the_trial(late_status: int) -> None:
     # A stream that the end of the rollout cut lands in the capture after the worker closed the calls.
     calls = RolloutCalls(UnreachableEndpoints(), rollout(), 1, PendingCalls())
     calls.call_captured(timed_turn(200, 1000.0, 10.0))
     calls.close()
-    calls.call_captured(timed_turn(502, 1011.0, 1.0))
-    assert (calls.next_index, calls.submitted, calls.answered, calls.service_failure()) == (1, 1, 1, None)
+    calls.call_captured(timed_turn(late_status, 1011.0, 1.0))
+    counts = (calls.next_index, calls.submitted, calls.answered, calls.service_failure(), calls.refusal(True))
+    assert counts == (1, 1, 1, None, None)
+
+
+@pytest.mark.unit
+def test_the_close_of_the_calls_waits_for_a_call_that_is_being_counted(monkeypatch) -> None:
+    calls = RolloutCalls(UnreachableEndpoints(), rollout(), 1, PendingCalls())
+    submit = calls.writer.submit
+    in_submit, release = threading.Event(), threading.Event()
+
+    def held_submit(*args):
+        in_submit.set()
+        assert release.wait(5)
+        return submit(*args)
+
+    monkeypatch.setattr(calls.writer, "submit", held_submit)
+    capture = threading.Thread(target=calls.call_captured, args=(timed_turn(200, 1000.0, 1.0),))
+    capture.start()
+    assert in_submit.wait(5)
+    submitted_at_close: list[int] = []
+    closing = threading.Thread(target=lambda: (calls.close(), submitted_at_close.append(calls.submitted)))
+    closing.start()
+    closing.join(0.2)
+    release.set()
+    closing.join(5)
+    capture.join(5)
+    assert submitted_at_close == [1]
+
+
+@pytest.mark.unit
+def test_a_call_whose_writer_thread_does_not_start_keeps_its_own_index(monkeypatch) -> None:
+    endpoints = UnreachableEndpoints()
+    pending = PendingCalls()
+    calls = RolloutCalls(endpoints, rollout(), 1, pending)
+    submit = calls.writer.submit
+
+    def queued_without_thread(*args):
+        # The executor queues the call, and then the start of its thread fails.
+        submit(*args)
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(calls.writer, "submit", queued_without_thread)
+    with pytest.raises(RuntimeError):
+        calls.call_captured(timed_turn(200, 1000.0, 1.0))
+    monkeypatch.undo()
+    calls.call_captured(timed_turn(200, 1002.0, 1.0))
+    calls.close()
+    calls.writer.shutdown(wait=True)
+    assert [call.summary.index for call in endpoints.calls] == [0, 1]
+    assert (calls.submitted, pending.count) == (2, 0)
 
 
 @pytest.mark.unit
