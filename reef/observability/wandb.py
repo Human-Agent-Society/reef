@@ -273,6 +273,12 @@ class WandbExperimentTracker(ExperimentTracker):
             return lock
 
     def submit_checkpoint_upload(self, run_id: str, run: Any, event: TrainingExperimentEvent) -> None:
+        """Upload the checkpoint of ``event`` as a version of its artifact name, without waiting.
+
+        A thread of the pool reads the files at once (``prepare_checkpoint``). The version is logged only once the
+        upload of the same name that was submitted before it is done, and a failed upload logs nothing but still waits,
+        so that the versions of one name keep the order of their commits. The wait holds no thread of the pool: the
+        version is logged in the thread that ends the later of the two."""
         name = checkpoint_artifact_name(event)
         with self._lock:
             if self.closed:
@@ -280,9 +286,28 @@ class WandbExperimentTracker(ExperimentTracker):
             if self.upload_executor is None:
                 self.upload_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="reef-wandb-upload")
             earlier = self.last_uploads.get(name)
-            future: Future[None] = self.upload_executor.submit(self._upload_checkpoint, run_id, run, event, earlier)
-            self.pending_uploads.setdefault(run_id, set()).add(future)
-            self.last_uploads[name] = future
+            # Done once the version is logged, or skipped after a failure, and never before ``earlier``.
+            logged: Future[None] = Future()
+            prepared = self.upload_executor.submit(self.prepare_checkpoint, event)
+            self.pending_uploads.setdefault(run_id, set()).add(logged)
+            self.last_uploads[name] = logged
+
+        def log_version(_: object = None) -> None:
+            try:
+                artifact = prepared.result()
+                if artifact is not None:
+                    with self._run_lock(run_id):
+                        run.log_artifact(artifact)
+            except Exception as exc:
+                logger.warning("W&B checkpoint upload failed (%s); training will continue", type(exc).__name__)
+            finally:
+                logged.set_result(None)
+
+        def after_prepare(_: object) -> None:
+            if earlier is None:
+                log_version()
+            else:
+                earlier.add_done_callback(log_version)
 
         def cleanup(done: Future[None]) -> None:
             with self._lock:
@@ -294,7 +319,8 @@ class WandbExperimentTracker(ExperimentTracker):
                 if self.last_uploads.get(name) is done:
                     self.last_uploads.pop(name)
 
-        future.add_done_callback(cleanup)
+        logged.add_done_callback(cleanup)
+        prepared.add_done_callback(after_prepare)
 
     def wait_for_uploads(self, run_id: str | None = None) -> None:
         while True:
@@ -740,30 +766,21 @@ class WandbExperimentTracker(ExperimentTracker):
             "produced_artifact_ids": produced.artifact_ids,
         }
 
-    def _upload_checkpoint(
-        self, run_id: str, run: Any, event: TrainingExperimentEvent, earlier: Future[None] | None
-    ) -> None:
-        """Upload the checkpoint of ``event`` as a version of its artifact name. The files are read at once, and the
-        version is logged after ``earlier``, the upload of the same name that was submitted before it, ends. The pool
-        starts uploads in the order of their submission, so ``earlier`` runs or has ended."""
-        try:
-            client = self._client
-            if client is None or event.checkpoint is None:
-                return
-            # The committed snapshot is read from the artifact store: the process that commits holds no checkpoint file.
-            component = event.context.component
-            files = event.checkpoint if component is None else event.checkpoint.component(component)
-            directory = files.materialize().local_path
-            if directory is None:
-                raise RuntimeError(f"snapshot {event.checkpoint.ref.revision} has no local files to upload")
-            artifact = client.Artifact(name=checkpoint_artifact_name(event), type="model")
-            artifact.add_dir(str(directory))
-            if earlier is not None:
-                wait([earlier])
-            with self._run_lock(run_id):
-                run.log_artifact(artifact)
-        except Exception as exc:
-            logger.warning("W&B checkpoint upload failed (%s); training will continue", type(exc).__name__)
+    def prepare_checkpoint(self, event: TrainingExperimentEvent) -> object | None:
+        """The W&B artifact of the checkpoint files of ``event``, read from the artifact store, or None without a
+        client or a checkpoint."""
+        client = self._client
+        if client is None or event.checkpoint is None:
+            return None
+        # The committed snapshot is read from the artifact store: the process that commits holds no checkpoint file.
+        component = event.context.component
+        files = event.checkpoint if component is None else event.checkpoint.component(component)
+        directory = files.materialize().local_path
+        if directory is None:
+            raise RuntimeError(f"snapshot {event.checkpoint.ref.revision} has no local files to upload")
+        artifact = client.Artifact(name=checkpoint_artifact_name(event), type="model")
+        artifact.add_dir(str(directory))
+        return artifact
 
 
 def checkpoint_artifact_name(event: TrainingExperimentEvent) -> str:
