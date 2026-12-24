@@ -2319,7 +2319,9 @@ def test_an_executable_lfs_file_stays_executable_on_every_host(tmp_path: Path, g
             )
             for name in ("storing", "other")
         )
-        root = root_tree(directory / "root", {"tool.bin": "#!/bin/sh\n", "run.sh": "#!/bin/sh\n", "model.bin": "w"})
+        # "copy.bin" is an LFS object with the bytes of "tool.bin", and has no execute permission.
+        files = {"tool.bin": "#!/bin/sh\n", "run.sh": "#!/bin/sh\n", "copy.bin": "#!/bin/sh\n", "model.bin": "w"}
+        root = root_tree(directory / "root", files)
         assert root.local_path is not None
         for name in ("tool.bin", "run.sh"):
             (root.local_path / name).chmod(0o755)
@@ -2327,9 +2329,12 @@ def test_an_executable_lfs_file_stays_executable_on_every_host(tmp_path: Path, g
         for backend in (storing, other):
             local = backend.materialize(snapshot).local_path
             assert local is not None
-            assert {name for name in ("tool.bin", "run.sh", "model.bin") if os.access(local / name, os.X_OK)} == {
-                "tool.bin",
-                "run.sh",
+            # A publication of the checkout reads these modes, so it keeps the file modes of the commit.
+            assert {name: stat.S_IMODE((local / name).stat().st_mode) & 0o111 != 0 for name in files} == {
+                "tool.bin": True,
+                "run.sh": True,
+                "copy.bin": False,
+                "model.bin": False,
             }
 
 

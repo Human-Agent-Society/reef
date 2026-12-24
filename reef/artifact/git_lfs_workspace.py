@@ -949,16 +949,22 @@ def link_lfs_object(objects: Path, path: Path, object_id: str, byte_count: int) 
     """Replace ``path`` by a read-only link to its LFS object in ``objects``, or by a copy across file systems; return
     whether ``objects`` holds the object with ``byte_count`` bytes. Another process can remove the object meanwhile.
 
-    All the links of an object have one file mode. So an object that an executable file names is executable, and stays
-    so for every other file that names it."""
+    ``path`` keeps the execute permission that its commit gives it, so a publication of the checkout keeps the file
+    modes of the commit. All the links of an object have one file mode. An object with no other link takes the mode
+    of ``path``. When the object has other links with the other mode, ``path`` becomes a read-only copy."""
     stored = lfs_object_path(objects, object_id)
     linked = path.with_name(f".{uuid.uuid4().hex}")
     try:
+        mode = 0o555 if path.stat().st_mode & stat.S_IXUSR else 0o444
         status = stored.stat()
         if status.st_size != byte_count:
             return False
-        stored.chmod(0o555 if (status.st_mode | path.stat().st_mode) & stat.S_IXUSR else 0o444)
-        link_or_copy(str(stored), str(linked))
+        if stat.S_IMODE(status.st_mode) != mode and status.st_nlink > 1:
+            shutil.copyfile(stored, linked)
+            linked.chmod(mode)
+        else:
+            stored.chmod(mode)
+            link_or_copy(str(stored), str(linked))
     except FileNotFoundError:
         return False
     linked.replace(path)
