@@ -623,7 +623,7 @@ def requested_tokens(chat: Mapping[str, Any]) -> dict[str, Any]:
 
 def event_bytes(event: Mapping[str, Any]) -> bytes:
     """The Server-Sent Events frame of ``event``, whose ``type`` names it."""
-    return sse_frame(event, event=event["type"], compact=True)
+    return sse_frame(event, event=str(event["type"]), compact=True)
 
 
 # -- Dialects -----------------------------------------------------------------

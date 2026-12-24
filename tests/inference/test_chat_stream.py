@@ -9,12 +9,14 @@ from reef.inference.chat_streaming import (
     StreamedToolCall,
     _AnthropicEventWriter,
     _OpenAIChunkWriter,
+    _sse_event,
     frame_ends_stream,
     sse_failure,
     sse_frame,
     sse_payloads,
     stream_error_frame,
 )
+from reef.inference.dialects import event_bytes
 
 
 @pytest.mark.unit
@@ -183,3 +185,16 @@ def test_sse_frame_writes_one_data_line_in_the_form_that_its_caller_asks_for(
     event: str | None, compact: bool, expected: bytes
 ) -> None:
     assert sse_frame({"a": [1, "\u00e9"], "b": None}, event=event, compact=compact) == expected
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("writer", "expected"),
+    [
+        (_sse_event, b'event: None\ndata: {"type": null}\n\n'),
+        (event_bytes, b'event: None\ndata: {"type":null}\n\n'),
+    ],
+)
+def test_a_frame_named_by_its_type_keeps_its_event_line_when_the_type_is_null(writer, expected: bytes) -> None:
+    # Both writers format the type as text, as they did before ``sse_frame``: no frame loses its event line.
+    assert writer({"type": None}) == expected

@@ -179,7 +179,7 @@ def sse_frame(data: object, *, event: str | None = None, compact: bool = False) 
 
 def _sse_event(event: Mapping[str, Any]) -> bytes:
     """One Anthropic-style SSE frame: the event type names the payload's ``type``."""
-    return sse_frame(event, event=event["type"])
+    return sse_frame(event, event=str(event["type"]))
 
 
 def stream_error_frame(path: str, message: str) -> bytes:
