@@ -595,7 +595,7 @@ def test_sglang_router_defaults_cache_aware_and_model_path_when_sharing_across_e
     class FakeProcess:
         pid = 123
 
-    monkeypatch.setattr(sglang_launch, "node_address_and_port", lambda start_port: ("127.0.0.1", next(ports)))
+    monkeypatch.setattr(sglang_launch, "node_address_and_port", lambda start_port, *, host: ("127.0.0.1", next(ports)))
     monkeypatch.setattr(sglang_launch, "launch_router", lambda opts: (captured.append(dict(opts)), FakeProcess())[1])
     monkeypatch.setattr(sglang_launch, "wait_ready", lambda *args, **kwargs: None)
     monkeypatch.setattr(sglang_launch, "check_server_owner", lambda *args, **kwargs: None)

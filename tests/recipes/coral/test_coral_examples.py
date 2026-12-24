@@ -31,6 +31,7 @@ def test_the_deployment_keeps_recipe_directories_and_gives_the_rounds_its_addres
     assert settings.recipe_sources is not None
     assert settings.recipe_api_url == "http://host.docker.internal:8900"
     assert settings.training_backend == "slime"
+    assert settings.inference_profiles["default"]["options"]["router-host"] == "127.0.0.1"
 
 
 @pytest.mark.unit
