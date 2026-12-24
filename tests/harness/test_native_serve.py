@@ -862,6 +862,24 @@ def test_an_older_mount_that_settles_late_does_not_lose_a_replaced_head(tmp_path
         assert server._watch._announced is None
 
 
+def test_an_older_head_that_fails_late_does_not_hide_the_newest_replaced_head(tmp_path: Path, reef: FakeReef) -> None:
+    reef.publish("r1", {**RULES, **tool_files("shout")})
+    with running(pulled_tree(tmp_path, reef, "r1"), follow="head", poll_interval_s=3600.0) as server:
+        wait_until(lambda: server._watch._announced == "r1")
+        server._watch._announced = "newer"
+        requests = [
+            serve._Pending("older", "release", watched=True),
+            serve._Pending("newer", "release", watched=True),
+            serve._Pending("manual", "release"),
+        ]
+        for number, request in enumerate(requests, 1):
+            request.generation = number
+        server._next_generation = 3
+        for number in (1, 0, 2):
+            server._settle(requests[number], {"mounted": False, "error": "refused"})
+        assert server._watch._announced is None
+
+
 def test_a_start_does_not_run_the_tree_of_another_artifact(tmp_path: Path, reef: FakeReef) -> None:
     reef.publish("r1", {**RULES, **tool_files("shout")})
     reef.publish("r2", {**RULES, **tool_files("whisper")})

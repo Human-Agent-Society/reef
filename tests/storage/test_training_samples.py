@@ -169,6 +169,25 @@ def test_a_stage_saves_trajectory_samples_in_bounded_lists_around_a_task_sample(
     assert [item.item_id for item in sorted(stored, key=lambda item: item.sequence)] == item_ids
 
 
+def test_a_trajectory_replaced_during_a_page_read_comes_once_under_its_new_use(scenario, monkeypatch):
+    data, samples = scenario.data, scenario.samples
+    samples.for_trainer("a").write_record_samples(None, (), (("a:r1:0", trajectory("a1")),))
+    item_id = stage_item_id("math", "a:r1:0")
+    read_many, reads = data.read_many, []
+
+    def raced(owner, item_ids, **values):
+        reads.append(item_ids)
+        if len(reads) == 1:
+            replacement = {**read_many(owner, item_ids)[0].content, "reward": 0.5}
+            data.replace_trajectory(owner, item_id, replacement)
+        return read_many(owner, item_ids, **values)
+
+    monkeypatch.setattr(data, "read_many", raced)
+    [stored] = samples.page(trainer="a")
+    assert stored.sample != trajectory("a1")
+    assert samples.page(trainer="a", after_sequence=stored.sequence) == ()
+
+
 def test_get_reads_the_samples_of_the_ids_that_the_scenario_uses_in_item_order(scenario):
     scenario.data.create("acme", [upload("t1", math="train"), upload("t2"), upload("t3", math="train")])
     assert [stored.sample_id for stored in scenario.samples.read(("t3", "t1", "t2", "missing"))] == ["t1", "t3"]

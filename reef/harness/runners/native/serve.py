@@ -413,7 +413,9 @@ class Server(ServeState, ArtifactUpdateListener):
                     self._replaced_head = None
             else:
                 self._failed_generation = max(self._failed_generation, pending.generation)
-                if pending.watched and self._mounted_generation < pending.generation < self._next_generation:
+                # A fetch of an older head can fail after a newer head was replaced: the newest one counts.
+                oldest_generation = max(self._mounted_generation, self._replaced_generation)
+                if pending.watched and oldest_generation < pending.generation < self._next_generation:
                     self._replaced_head, self._replaced_generation = pending.artifact_id, pending.generation
             lost_head = None
             if self._failed_generation == self._next_generation:

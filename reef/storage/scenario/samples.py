@@ -318,7 +318,12 @@ class SampleStore(SampleListing):
                                 hydrated_matched.append(use)
                             else:
                                 hydrated = hydrated_by_id.get(use.item.item_id)
-                                if hydrated is not None and hydrated.sequence == use.item.sequence:
+                                if (
+                                    hydrated is not None
+                                    and hydrated.sequence == use.item.sequence
+                                    # A replaced trajectory keeps its sequence, and comes again under its new use.
+                                    and hydrated.digest == use.item.digest
+                                ):
                                     hydrated_matched.append(ItemUse(use.sequence, hydrated, use.split, use.held_set))
                         matched = hydrated_matched
                 if matched:
