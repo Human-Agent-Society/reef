@@ -26,7 +26,7 @@ from reef.core.errors import ScenarioDeletedError
 from reef.core.trainer_stores import TrainerStores
 from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.data.store import DataStore
-from reef.storage.data.tasks import TaskFileStore
+from reef.storage.data.tasks import TaskFileStore, TaskReads
 from reef.storage.scenario.commit_history import CommitHistoryScenarioStore
 from reef.storage.scenario.item_storage import ItemScenarioStorage
 from reef.storage.scenario.observer import CommitObserver
@@ -312,8 +312,9 @@ class SQLiteScenarioStorage(ItemScenarioStorage):
 
     Values: ``settings_databases`` maps each cached scenario key (at most ``MAX_CACHED_SETTINGS_DATABASES`` entries,
     ordered from least to most recently used) to ``((st_dev, st_ino), database)``, where ``database`` is an open
-    ``SQLiteScenarioDatabase`` created for settings reads and writes on that file. Entries are closed and removed on
-    LRU eviction, file removal or replacement, ``ensure_current()`` failure, ``archive()``, and ``close()``.
+    ``SQLiteScenarioDatabase`` created for ``task_reads`` and for settings reads and writes on that file. Entries are
+    closed and removed on LRU eviction, file removal or replacement, ``ensure_current()`` failure, ``archive()``, and
+    ``close()``.
     """
 
     def __init__(
@@ -359,25 +360,57 @@ class SQLiteScenarioStorage(ItemScenarioStorage):
         return self._directory is not None
 
     def read_settings(self, scenario: str) -> ScenarioSettings:
+        settings = self.stored_settings(scenario)
+        return ScenarioSettings() if settings is None else settings
+
+    def stored_settings(self, scenario: str) -> ScenarioSettings | None:
+        """The settings in the database of ``scenario``, or None when it has no database. Without a directory, None
+        when none were written."""
         with self._lock:
             self._ensure_open()
             key = self._scenario_key(scenario)
             if self._directory is None:
-                return self._memory_settings.get(scenario, ScenarioSettings())
+                return self._memory_settings.get(scenario)
             database = self._directory / f"{key}.sqlite3"
             if not database.exists():
                 self.evict_settings_database(key)
-                return ScenarioSettings()
+                return None
             try:
                 opened = self.cached_settings_database(key, database)
-                if opened is None:
-                    return ScenarioSettings()
-                return opened.read_settings()
+                return None if opened is None else opened.read_settings()
             except OperationalError:
                 if not database.exists():
                     self.evict_settings_database(key)
-                    return ScenarioSettings()
+                    return None
                 raise
+
+    def holds_scenario(self, scenario: str) -> bool:
+        # The lock makes an archive of this storage end first.
+        with self._lock:
+            self._ensure_open()
+            if self._directory is None:
+                return scenario in self._memory_settings
+            return (self._directory / f"{self._scenario_key(scenario)}.sqlite3").exists()
+
+    def stored_records(self, scenario: str) -> ItemRecordStore | None:
+        with self._lock:
+            settings = self.stored_settings(scenario)
+            return None if settings is None else self.item_records(scenario, settings)
+
+    @contextmanager
+    def task_reads(self, scenario: str) -> Iterator[TaskReads]:
+        """Read the task stores in the cached settings database, under the lock of the storage. A scenario without a
+        database file is opened."""
+        with self._lock:
+            self._ensure_open()
+            if self._directory is not None:
+                key = self._scenario_key(scenario)
+                opened = self.cached_settings_database(key, self._directory / f"{key}.sqlite3")
+                if opened is not None:
+                    yield opened.task_storage(self.task_files, scenario)
+                    return
+        with super().task_reads(scenario) as reads:
+            yield reads
 
     def write_settings(self, scenario: str, settings: ScenarioSettings) -> None:
         with self._lock:
@@ -504,17 +537,15 @@ class SQLiteScenarioStorage(ItemScenarioStorage):
                     self._memory_anchors[key] = (name, SQLiteScenarioDatabase(memory_name=name))
                 # The anchor keeps the database.
                 database = SQLiteScenarioDatabase(memory_name=self._memory_anchors[key][0])
-                owner = self._memory_settings.get(scenario, ScenarioSettings()).owner or scenario
+                settings = self._memory_settings.get(scenario, ScenarioSettings())
             else:
                 database = SQLiteScenarioDatabase(self._directory / f"{key}.sqlite3")
             try:
                 if self._directory is not None:
-                    owner = database.read_settings().owner or scenario
-                generation = self.data.scenario_generation(owner, scenario)
-                records = ItemRecordStore(self.data, owner, scenario, generation, self.record_observers)
+                    settings = database.read_settings()
                 return CommitHistoryScenarioStore(
                     scenario,
-                    records,
+                    self.item_records(scenario, settings),
                     database.commit_history(),
                     tasks=database.task_storage(self.task_files, scenario),
                     training_state=database.training_state(),

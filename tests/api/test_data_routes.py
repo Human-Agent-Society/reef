@@ -1461,6 +1461,7 @@ def test_the_data_service_client_reads_a_task_store_as_the_store_does(tmp_path: 
         store.complete_generation(generation=0)
         store.write_document(key="rollout/task-a", document="{}")
         store.write_state_document(key="generator/cursor", document="7")
+        store.write_state_document(key="cursor", document="8")
         url = str(client.make_url("")).rstrip("/")
         reads = ServiceTaskReads(url, StaticDataServiceCredentials(TOKEN), "math").open("generated-tasks")
 
@@ -1475,6 +1476,9 @@ def test_the_data_service_client_reads_a_task_store_as_the_store_does(tmp_path: 
                 source.state_document("generator/cursor"),
                 source.state_document("missing"),
                 source.state_document_keys(prefix="generator/"),
+                source.state_documents(prefix="generator/"),
+                source.state_documents(nested=False),
+                source.latest_state_documents(prefix="", count=1),
             )
 
         # The client blocks, so it runs off the server's event loop.

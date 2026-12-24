@@ -164,7 +164,11 @@ class ServiceTaskStoreReads(TaskStoreReads):
         return found
 
     def state_document_keys(self, *, prefix: str = "") -> tuple[str, ...]:
-        return tuple(self.read("/state-documents", prefix=prefix)["documents"])
+        return tuple(self.state_documents(prefix=prefix))
+
+    def state_documents(self, *, prefix: str = "", nested: bool = True) -> Mapping[str, str]:
+        documents = self.read("/state-documents", prefix=prefix)["documents"]
+        return {key: document for key, document in documents.items() if nested or "/" not in key[len(prefix) :]}
 
 
 @dataclass(frozen=True)
