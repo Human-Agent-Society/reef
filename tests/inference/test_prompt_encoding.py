@@ -332,11 +332,17 @@ def test_a_handler_renders_the_ids_of_the_tokenizer_s_own_template_call(tmp_path
     supplied.load_tokenizers()
     assert supplied.prompt_encoder is None and supplied.decoding_tokenizer is tokenizer
 
-    class OtherEncode(transformers.PreTrainedTokenizerFast):
+    class OtherCall(transformers.PreTrainedTokenizerFast):
         def __call__(self, *args, **kwargs):
             return super().__call__(*args, **kwargs)
 
-    assert prompt_encoding.prompt_encoder(OtherEncode.from_pretrained(tmp_path)) is None
+    # CodeLlamaTokenizerFast of transformers 4 changes the text in encode_plus, which 5 does not have.
+    class OtherEncode(transformers.PreTrainedTokenizerFast):
+        def encode_plus(self, *args, **kwargs):
+            return self(*args, **kwargs)
+
+    for other in (OtherCall, OtherEncode):
+        assert prompt_encoding.prompt_encoder(other.from_pretrained(tmp_path)) is None
     assert prompt_encoding.prompt_encoder(transformers.AutoTokenizer.from_pretrained(tmp_path)) is not None
     split = transformers.AutoTokenizer.from_pretrained(tmp_path, split_special_tokens=True)
     assert prompt_encoding.prompt_encoder(split) is None

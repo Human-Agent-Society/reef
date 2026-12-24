@@ -60,6 +60,9 @@ TEXT_PRE_TOKENIZERS = {"ByteLevel", "Digits", "Punctuation", "Split"}
 
 #: The declared arguments of ``apply_chat_template`` that change only the rendered text.
 TEXT_ARGUMENTS = {"tools", "documents", "chat_template", "continue_final_message"}
+#: The methods that ``apply_chat_template`` runs to encode its text, in ``transformers`` 4 and 5. A version has some
+#: of them only.
+ENCODE_METHODS = ("apply_chat_template", "__call__", "_call_one", "encode_plus", "_encode_plus", "_batch_encode_plus")
 
 
 def pipeline_steps(step: Mapping[str, Any] | None, sequence_field: str) -> list[Mapping[str, Any]]:
@@ -264,19 +267,22 @@ def pipeline_encoder(backend: Tokenizer) -> PromptEncoder | None:
     return PromptEncoder(backend)
 
 
+def encode_method_owners(tokenizer_type: type) -> list[type | None]:
+    """The class that defines each of ``ENCODE_METHODS`` for ``tokenizer_type``, or None for a method that it lacks."""
+    return [next((owner for owner in tokenizer_type.__mro__ if name in vars(owner)), None) for name in ENCODE_METHODS]
+
+
 def prompt_encoder(tokenizer: object) -> PromptEncoder | None:
     """The encoder for the prompts that ``tokenizer.apply_chat_template`` renders, or None for a tokenizer that needs
-    the full encode: one that is not a ``transformers`` fast tokenizer with the library's own encode, or one that
-    ``pipeline_encoder`` refuses. The encoder takes ``tokenizer`` over, which may then only decode."""
+    the full encode: one that is not a ``transformers`` fast tokenizer, one whose class defines a method of
+    ``ENCODE_METHODS`` itself (``CodeLlamaTokenizerFast`` changes ``encode_plus``), one that splits special tokens, or
+    one that ``pipeline_encoder`` refuses. The encoder takes ``tokenizer`` over, which may then only decode."""
     from transformers import PreTrainedTokenizerFast
 
     if not isinstance(tokenizer, PreTrainedTokenizerFast):
         return None
-    tokenizer_type = type(tokenizer)
     if (
-        tokenizer_type.apply_chat_template is not PreTrainedTokenizerFast.apply_chat_template
-        or tokenizer_type.__call__ is not PreTrainedTokenizerFast.__call__
-        or tokenizer_type._encode_plus is not PreTrainedTokenizerFast._encode_plus
+        encode_method_owners(type(tokenizer)) != encode_method_owners(PreTrainedTokenizerFast)
         or tokenizer.split_special_tokens
     ):
         return None
