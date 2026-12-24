@@ -29,6 +29,7 @@ from typing import Any
 
 from reef_client.sse import synthesize_sse_events
 
+from reef.core.errors import inference_aborted
 from reef.core.evaluation.policy import RolloutRequest
 from reef.core.evaluation.requests import rename_legacy_sandbox_key
 from reef.core.http.wire import parse_content_length
@@ -454,10 +455,12 @@ class TrainingRolloutRunner(TaskRolloutRunner):
         overrides: Mapping[str, object],
         inference_url: str | None,
     ) -> tuple[RolloutRow, list[dict[str, Any]]]:
-        """``TaskRolloutRunner.captured_trial``, with the training capture of each answered call in its response.
+        """``TaskRolloutRunner.captured_trial``, with the training capture of each call in its response.
 
-        The captures of the other calls, such as an aborted one, end with the rollout. Raise ``TaskRolloutError`` when
-        an answered call has no capture: a rollout never trains without one of its calls.
+        Each turn whose response has the ``id`` of a capture gets it back, also when the call is not answered, so that
+        an engine abort that only the capture reports counts (``aborted_calls``). An answered call whose capture reports
+        an engine abort is not answered (``call_answered``). Raise ``TaskRolloutError`` when an answered call has no
+        capture: a rollout never trains without one of its calls.
         """
         self.captures.open(rollout_id)
         try:
@@ -465,12 +468,13 @@ class TrainingRolloutRunner(TaskRolloutRunner):
         finally:
             captures = self.captures.close(rollout_id)
         for turn in turns:
-            if turn["answered"]:
-                completion = turn["response"]
-                training = captures.get(completion["id"])
-                if training is None:
-                    raise TaskRolloutError(f"the model call {completion['id']} has no training capture")
+            completion = turn["response"]
+            training = captures.get(str(completion.get("id"))) if isinstance(completion, Mapping) else None
+            if training is not None:
                 turn["response"] = {**completion, "training": training}
+                turn["answered"] = turn["answered"] and not inference_aborted(turn["response"])
+            elif turn["answered"]:
+                raise TaskRolloutError(f"the model call {completion['id']} has no training capture")
         return row, turns
 
 

@@ -46,7 +46,7 @@ def test_run_train_tasks_stops_launching_new_task_batches_after_deadline(monkeyp
         harness = {"name": "terminus-2"}
         policy_model = SimpleNamespace()
 
-        def __init__(self, *args, **kwargs) -> None:
+        def __init__(self, *args: object, **kwargs: object) -> None:
             pass
 
         def run_rollouts(self, requests):

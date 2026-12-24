@@ -7,9 +7,11 @@ import json
 import socket
 import threading
 import urllib.request
+from collections.abc import Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlsplit
 
 import pytest
@@ -78,7 +80,9 @@ def test_a_rollout_needs_a_count_of_aborted_calls_of_at_least_zero() -> None:
 
 
 class NumberedChat(RolloutChat):
-    """Answers each call with an ID and tokens of its own, and finishes the call ``abort`` with an engine abort.
+    """Answers each call with an ID and tokens of its own, and finishes the call ``abort`` with an engine abort. The
+    calls ``hidden abort`` and ``unfinished abort`` report the engine abort only in their ``training`` capture; the
+    second has no ``finish_reason`` in its choice either.
 
     ``answers`` keeps each whole answer by its ID, with its ``training`` capture. The call ``wait`` sets ``waiting`` and
     is answered only when ``released`` is set.
@@ -89,7 +93,7 @@ class NumberedChat(RolloutChat):
         self.guard = threading.Lock()
         self.waiting, self.released = threading.Event(), threading.Event()
 
-    def answer(self, path: str, payload):
+    def answer(self, path: str, payload: Any) -> tuple[int, Mapping[str, Any]]:
         content = payload["messages"][-1]["content"]
         if content == "wait":
             self.waiting.set()
@@ -97,16 +101,22 @@ class NumberedChat(RolloutChat):
         with self.guard:
             number = len(self.answers)
             message = {"role": "assistant", "content": f"answer {number}"}
+            finish_reason = {"abort": "abort", "unfinished abort": None}.get(content, "stop")
+            training: dict[str, object] = {
+                "tokens": [1, 2, 100 + number],
+                "loss_mask": [1],
+                "rollout_log_probs": [-0.5],
+            }
+            if content.endswith(" abort"):
+                training["finish_reason"] = "abort"
             completion = {
                 "id": f"chatcmpl-{number}",
                 "object": "chat.completion",
                 "created": 1,
                 "model": "m",
-                "choices": [
-                    {"index": 0, "message": message, "finish_reason": "abort" if content == "abort" else "stop"}
-                ],
+                "choices": [{"index": 0, "message": message, "finish_reason": finish_reason}],
                 "usage": {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3},
-                "training": {"tokens": [1, 2, 100 + number], "loss_mask": [1], "rollout_log_probs": [-0.5]},
+                "training": training,
             }
             self.answers[completion["id"]] = completion
         return 200, completion
@@ -141,7 +151,15 @@ class CallingLab(TaskLab):
         with urllib.request.urlopen(request, timeout=10) as response:
             return response.read().decode()
 
-    async def run(self, task_path, agent, *, key, tags, overrides) -> RolloutRow:
+    async def run(
+        self,
+        task_path: Path,
+        agent: Mapping[str, object],
+        *,
+        key: str,
+        tags: Mapping[str, str],
+        overrides: Mapping[str, object],
+    ) -> RolloutRow:
         url = f"{agent['kwargs']['api_base']}/chat/completions"
         for content in self.contents:
             answer = self.threads.submit(self.post, url, content)
@@ -154,7 +172,7 @@ class CallingLab(TaskLab):
             raise self.ending
         return RolloutRow(rewards={"reward": 1.0})
 
-    async def build_environment(self, task_path, *, overrides) -> str:
+    async def build_environment(self, task_path: Path, *, overrides: Mapping[str, object]) -> str:
         return ""
 
 
@@ -204,6 +222,21 @@ def test_each_turn_gets_the_capture_of_its_own_call_and_the_agent_gets_no_captur
     assert len(lab.received) == 8 and not any("training" in body or "log_probs" in body for body in lab.received)
     # No capture outlives its rollout, not even the one of an aborted call, which no turn takes.
     assert endpoint.captures.rollouts == {}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("content", ["hidden abort", "unfinished abort"])
+def test_an_engine_abort_that_only_the_capture_reports_counts_and_trains_nothing(tmp_path: Path, content: str) -> None:
+    chat = NumberedChat()
+    lab = CallingLab(("first", content, "again"), chat)
+    with ChatEndpoint(chat) as endpoint:
+        runner, task_path = training_runner(tmp_path, endpoint, lab)
+        with runner.shared_capture_proxy():
+            rollout = runner.run(task_path)
+
+    assert rollout.aborted_calls == 1 and rollout.model_calls_answered == (True, False, True)
+    assert [turn.response["id"] for turn in rollout.turns] == ["chatcmpl-0", "chatcmpl-2"]
+    assert training_rollout(rollout).reward is None, "a rollout with an engine abort trains"
 
 
 @pytest.mark.unit
