@@ -366,8 +366,9 @@ def test_a_publisher_renews_its_lease_until_stop_then_releases_it_and_does_not_s
         interval_seconds=0.05,
     )
     publisher.start()
-    # The other workers of the process drain after begin_stop: the publisher still renews the lease.
+    # The other workers of the process drain: the publisher still renews the lease.
     publisher.begin_stop()
+    assert publisher.drain(0) is True
     assert not publisher.stopped.is_set()
     # Two renewals in a row: a round that ran before begin_stop can give only the first.
     for _ in range(2):

@@ -19,9 +19,9 @@ from tests.support.harness_jobs import (
     PI_FAKE,
     build_harness_backend,
     changed_rules,
-    harness_recipe,
+    harness_jobs,
     make_pi_binary,
-    rebuilt_recipe,
+    rebuilt_live,
 )
 from tests.support.harness_service import backend_step
 
@@ -260,8 +260,8 @@ def _backend(
     def method(workspace, services):
         return TreePatch(changed_rules("marker rules\n"))
 
-    recipe, live = rebuilt_recipe(*harness_recipe(tmp_path, method, binary=binary), **fields)
-    return build_harness_backend(recipe, live, "demo")
+    jobs, live = harness_jobs(tmp_path, method, binary=binary)
+    return build_harness_backend(jobs, rebuilt_live(live, jobs.settings, **fields), "demo")
 
 
 def _step(backend: HarnessBackend) -> TrainingCommit:
@@ -393,7 +393,7 @@ def test_an_explicit_binary_does_not_add_a_vendor_mount(monkeypatch, tmp_path) -
     sandbox = BwrapExecutor()
     explicit = str(make_pi_binary(tmp_path))
     _backend(tmp_path, explicit, executor=sandbox)
-    # The recipe binds the program as the executor does here: an explicit binary keeps the executor's own mounts.
+    # The harness component binds the program as the executor does here: an explicit binary keeps the executor's own mounts.
     assert sandbox.for_program(AdapterProgram(get_adapter("pi")), binary=explicit) == (sandbox, explicit)
     assert calls == []
 

@@ -7,9 +7,8 @@ from pathlib import Path
 from threading import Lock, Thread, current_thread, main_thread
 
 import pytest
-from tests.support.component_trainers import HARNESS, WEIGHTS, ComponentJobs, two_trainer_live, two_trainer_recipe
+from tests.support.component_trainers import HARNESS, WEIGHTS, ComponentJobs, two_trainer_live
 from tests.support.coordination import memory_coordination
-from tests.support.fixed_recipe import FixedRecipe
 
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control import dispatcher as dispatcher_module
@@ -45,10 +44,11 @@ def test_preloaded_training_waits_for_control_start(
         local_artifact_dir=tmp_path / "artifacts",
         scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
         coordination=memory_coordination(),
-        recipes=FixedRecipe(two_trainer_recipe()),
         hold_local_cycles=hold_local_cycles,
     ) as dispatcher:
+        # Each scenario has a trainer for each of its two components.
         dispatcher.lifecycle.registry.get_or_create("math")
+        dispatcher.lifecycle.registry.get_or_create("code")
         assert not dispatcher.lifecycle.local_workers.workers
         dispatcher.open_local_cycles()
         assert not dispatcher.lifecycle.local_workers.cycles_run()
@@ -58,7 +58,7 @@ def test_preloaded_training_waits_for_control_start(
             if hold_local_cycles:
                 dispatcher.open_local_cycles()
             assert dispatcher.lifecycle.local_workers.cycles_run()
-            assert len(dispatcher.lifecycle.local_workers.workers) == 2
+            assert len(dispatcher.lifecycle.local_workers.workers) == 4
             return
         if hold_local_cycles:
             dispatcher.start()
@@ -83,7 +83,7 @@ def test_preloaded_training_waits_for_control_start(
         if hold_local_cycles:
             dispatcher.open_local_cycles()
             assert dispatcher.lifecycle.local_workers.cycles_run()
-            assert len(dispatcher.lifecycle.local_workers.workers) == 2
+            assert len(dispatcher.lifecycle.local_workers.workers) == 4
         else:
             assert dispatcher.closed
             assert dispatcher.lifecycle.publisher is not None
@@ -280,6 +280,30 @@ def test_dispatcher_thread_start_failure_cleans_up_without_joining_unstarted_thr
 
 
 @pytest.mark.unit
+def test_dispatcher_close_runs_the_later_steps_after_the_experiment_reports_fail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dispatcher = make_dispatcher(tmp_path)
+    closed: list[str] = []
+    close_reports = dispatcher.lifecycle.registry.experiment_reports.close
+    close_coordination = dispatcher.coordination.close
+
+    def fail_after_close() -> None:
+        close_reports()
+        raise RuntimeError("the reports did not close")
+
+    def record_close() -> None:
+        close_coordination()
+        closed.append("coordination")
+
+    monkeypatch.setattr(dispatcher.lifecycle.registry.experiment_reports, "close", fail_after_close)
+    monkeypatch.setattr(dispatcher.coordination, "close", record_close)
+    with pytest.raises(RuntimeError, match="the reports did not close"):
+        dispatcher.close()
+    assert closed == ["coordination"]
+
+
+@pytest.mark.unit
 def test_dispatcher_close_skips_unstarted_background_thread(tmp_path: Path) -> None:
     dispatcher = make_dispatcher(tmp_path)
     assert dispatcher.lifecycle.publisher is not None
@@ -316,7 +340,6 @@ def test_scenario_serving_publishes_once_on_activate_and_set_served(
         local_artifact_dir=tmp_path / "artifacts",
         scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
         coordination=memory_coordination(),
-        recipes=FixedRecipe(two_trainer_recipe()),
     ) as dispatcher:
         dispatcher.start()
         current = dispatcher.lifecycle.registry.get_or_create("math")

@@ -20,7 +20,6 @@ from tests.support.trajectory_uploads import UploadComponent, dispatcher_for
 from reef.artifact.backend import DefaultStart
 from reef.cli import main as cli_main
 from reef.control.api.app import create_app
-from reef.control.recipe.base import Recipe
 from reef.control.recipe.sources import DirectorySources, source_digest
 from reef.core.errors import DeployConfigError
 from reef.deploy.recipe_cli import ReefServer, pack_recipe_directory, read_config, run_recipe
@@ -84,7 +83,7 @@ def test_run_uploads_the_directory_creates_the_scenario_and_starts_a_run(tmp_pat
     runtime = StubInferenceRuntime(shared_by_training_scenarios=True)
     live = live_objects(UploadComponent([], DefaultStart()), runtime)
     dispatcher = dispatcher_for(
-        tmp_path, Recipe(), live=replace(live, recipe_sources=sources, recipe_api_url="http://reef.test")
+        tmp_path, live=replace(live, recipe_sources=sources, recipe_api_url="http://reef.test")
     )
     dispatcher.lifecycle.round_loop.stop()
 

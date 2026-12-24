@@ -6,6 +6,7 @@ import asyncio
 import os
 import socket
 import threading
+from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import replace
@@ -90,7 +91,7 @@ from reef.inference.engine_groups import AdapterGroupsRuntime
 from reef.protocol.training.job_data import JobData
 from reef.samples.service.worker import SamplesWorker, request_selection
 from reef.storage.data.training_job import TrainingJob
-from reef.storage.sql.coordination.store import open_coordination
+from reef.storage.sql.coordination.store import Coordination, open_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.component import JobCheckPendingError, SnapshotStart, TrainingArtifactLayout
 from reef.train.harness_backend.component import HarnessTrainingComponent
@@ -208,7 +209,7 @@ def test_a_failed_admission_close_still_shuts_the_runtime_down() -> None:
 
     runtime = FailingAdmission()
     errors = close_runtimes((), LiveObjects(runtime=runtime).runtime_lifecycle)
-    assert [str(error) for error in errors] == ["admission close failed"]
+    assert [str(error) for error in errors.errors] == ["admission close failed"]
     assert runtime.shut_down
 
 
@@ -384,10 +385,47 @@ def test_the_process_that_trains_reads_the_key_of_the_multimodal_gateway(
     assembly.build_dispatcher(config, environ={}, components=frozenset(SERVICE_NAMES) - {"training"}).close()
 
 
+@pytest.mark.parametrize("service", ["training", "control"])
+def test_a_store_that_does_not_close_after_a_failed_start_keeps_the_error_of_the_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, service: str
+) -> None:
+    startup_error = RuntimeError("the queue transport is not configured")
+    module = {"training": service_apps, "control": assembly}[service]
+    closes: list[Callable[[], None]] = []
+
+    def fail_configuration(coordination: Coordination, environ: Mapping[str, str], **kwargs: object) -> None:
+        closes.append(coordination.close)
+
+        def fail_close() -> None:
+            raise OSError("the coordination store did not close")
+
+        monkeypatch.setattr(coordination, "close", fail_close)
+        raise startup_error
+
+    monkeypatch.setattr(module, "configure_queue_transport", fail_configuration)
+    config = replace(settings(tmp_path), training_backend="tests.support.training_deployment:LocalDeployment")
+    try:
+        with pytest.raises(RuntimeError) as raised:
+            if service == "training":
+                build_service_app("training", config, environ={})
+            else:
+                assembly.build_dispatcher(config, environ={}, components=frozenset({"control"}))
+        assert raised.value is startup_error
+        logged = [record.exc_info[1] for record in caplog.records if record.exc_info]
+        assert [str(error) for error in logged] == ["the coordination store did not close"]
+    finally:
+        for close in closes:
+            close()
+
+
 @pytest.mark.parametrize("failure_stage", ["jobs", "start"])
 @pytest.mark.parametrize("stop_fails", [False, True])
 def test_failed_assembly_stops_workers_before_closing_their_stores(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure_stage: str, stop_fails: bool
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    failure_stage: str,
+    stop_fails: bool,
 ) -> None:
     config = settings(tmp_path)
     startup_error = RuntimeError("data worker assembly failed")
@@ -437,6 +475,7 @@ def test_failed_assembly_stops_workers_before_closing_their_stores(
         with pytest.raises(RuntimeError) as raised:
             assembly.build_dispatcher(config, environ={}, components=frozenset({"control", "data"}))
         assert raised.value is startup_error
+        assert ("store watcher cleanup failed" in caplog.text) == stop_fails
         assert closed_with_running_workers == [False]
         assert all(not thread.is_alive() for thread in threads)
         coordination = assembly.open_service_coordination(config)

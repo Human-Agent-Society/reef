@@ -2,6 +2,7 @@ import dataclasses
 import hashlib
 import logging
 import math
+import random
 import threading
 import time
 import weakref
@@ -28,7 +29,7 @@ from reef.core.work.inference import (
     ScenarioModel,
     ScheduledStop,
 )
-from reef.core.work.queue import DEFERRED_ATTEMPTS, RUN_SCOPE, NewWork, WorkItem, WorkLogLine
+from reef.core.work.queue import DEFERRED_ATTEMPTS, OPEN_STATES, RUN_SCOPE, NewWork, WorkItem, WorkLogLine
 from reef.execution import workers
 from reef.execution.workers import (
     ItemAttemptFailedError,
@@ -43,6 +44,7 @@ from reef.storage.coordination.served_models import ControlLeaseConflictError
 from reef.storage.coordination.work_queue import (
     LEASE_RETRY_MAX_SECONDS,
     LeaseExtender,
+    WorkBacklog,
     WorkConflictError,
     WorkLeaseLostError,
     WorkQueue,
@@ -2179,22 +2181,17 @@ def test_append_many_batches_and_detects_conflicts(open_coordination):
         queue.append_many([NewWork("jobs", "bulk-0", "s", "job", {"index": 999})], now=11)
 
 
-def test_delete_final_handles_over_one_thousand_kept_ids(open_coordination):
+def test_delete_final_handles_over_one_thousand_kept_and_deleted_ids(open_coordination):
     queue = open_coordination().queue
-    works = [NewWork("jobs", f"kept-{i}", "s", "job", {}) for i in range(1050)]
-    works.append(NewWork("jobs", "drop-me", "s", "job", {}))
-    queue.append_many(works, now=0)
-    for _ in range(1051):
-        taken = queue.take("jobs", "w1", ["job"], now=1)
-        assert taken is not None
-        queue.finish("jobs", taken.id, "w1", {}, claim=taken, now=2)
-    deleted = queue.maintenance.delete_final(
-        finished_before=10,
-        keep={"jobs": [f"kept-{i}" for i in range(1050)]},
-    )
-    assert deleted == 1
-    assert queue.read("jobs", "drop-me") is None
-    assert queue.read("jobs", "kept-1049") is not None
+    kept, dropped = ([f"{name}-{index}" for index in range(1050)] for name in ("kept", "dropped"))
+    queue.append_many([NewWork("jobs", item_id, "s", "job", {}) for item_id in (*kept, *dropped)], now=0)
+    table = queue.database.tables.work_item
+    with queue.database.write(WORK_SEQUENCE) as (connection, _counter):
+        connection.execute(sqlalchemy.update(table).values(state="finished", ended_at=2))
+
+    assert queue.maintenance.delete_final(finished_before=10, keep={"jobs": kept}) == len(dropped)
+    with queue.database.read() as connection:
+        assert set(connection.execute(sqlalchemy.select(table.c.item_id)).scalars()) == set(kept)
 
 
 def test_take_fair_group_cte_handles_idle_and_active_groups(open_coordination):
@@ -2702,3 +2699,124 @@ def test_one_slot_worker_holds_slot_until_pending_renewal_ends_and_keeps_timed_d
     assert worker.run_once() is True
     assert b_started.is_set() and b_renewed.is_set()
     assert worker.drain(grace_seconds=2.0) is True
+
+
+@pytest.mark.parametrize(
+    "values",
+    [(-1, 0, 0, None), (0, 0, 0, 1.0), (1, 0, 0, None), (1, 0, 0, -1.0), (1, 0, 0, math.inf), (True, 0, 0, 1.0)],
+)
+def test_a_backlog_refuses_values_that_no_queue_has(values) -> None:
+    with pytest.raises(ValueError):
+        WorkBacklog(*values)
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_the_ready_items_of_a_backlog_are_those_that_workers_can_take(open_coordination, seed) -> None:
+    queue = open_coordination().queue
+    choices = random.Random(seed)
+    now = 1000.0
+    for number in range(60):
+        if choices.random() < 0.6:
+            queue.append(
+                NewWork(
+                    choices.choice(["jobs", "other"]),
+                    f"item-{number}",
+                    choices.choice(["math", "code"]),
+                    choices.choice(["first", "second"]),
+                    {},
+                    choices.choice([None, "serial-1", "serial-2"]),
+                    choices.choice([None, now - 5, now + 50]),
+                ),
+                now=now,
+            )
+        else:
+            item = queue.take("jobs", "w", ["first", "second"], now=now)
+            if item is not None and choices.random() < 0.5:
+                queue.finish("jobs", item.id, "w", {}, now=now)
+    for kinds in (None, ["first"], ["second", "first"], []):
+        found = queue.backlog("jobs", kinds=kinds, now=now)
+        # The default of the base class reads the items, so it checks the counts of the query.
+        assert found == WorkQueue.backlog(queue, "jobs", kinds=kinds, now=now)
+        open_items = [item for item in queue.items("jobs", states=OPEN_STATES) if kinds is None or item.kind in kinds]
+        assert found.ready + found.waiting + found.held == len(open_items)
+    before = queue.backlog("jobs", now=now)
+    taken = 0
+    while queue.take("jobs", "w", ["first", "second"], now=now) is not None:
+        taken += 1
+    assert taken == before.ready
+    assert queue.backlog("jobs", now=now) == WorkBacklog(0, before.waiting, before.held + taken, None)
+
+
+def test_a_backlog_follows_the_serial_order_the_time_and_the_lease(open_coordination) -> None:
+    queue = open_coordination(lease_seconds=10).queue
+    assert queue.backlog("jobs", now=0) == WorkBacklog(0, 0, 0, None)
+    with pytest.raises(ValueError, match="not a string"):
+        queue.backlog("jobs", kinds="job")
+    queue.append(job("a", kind="first"), now=0)
+    queue.append(job("b", kind="second"), now=0)
+    # An earlier item of another kind also blocks the serial key.
+    assert queue.backlog("jobs", kinds=["second"], now=4) == WorkBacklog(0, 1, 0, None)
+    assert queue.backlog("jobs", now=4) == WorkBacklog(1, 1, 0, 4.0)
+    queue.take("jobs", "w", ["first"], now=5)
+    # An expired lease still holds its item until a worker returns it.
+    assert queue.backlog("jobs", now=100) == WorkBacklog(0, 1, 1, None)
+    queue.maintenance.requeue_expired(now=100)
+    assert queue.backlog("jobs", now=100).ready == 1
+
+
+def test_the_postgres_backlog_view_gives_the_backlog_of_each_queue_at_the_database_s_time(postgres_config) -> None:
+    url, schema = postgres_config
+    choices = random.Random(7)
+    with closing(PostgresCoordinationDatabase(url, schema=schema)) as database:
+        queue = SQLWorkQueue(database)
+        with database.read() as connection:
+            now = float(connection.exec_driver_sql("SELECT extract(epoch FROM clock_timestamp())").scalar_one())
+        for number in range(60):
+            name = choices.choice(["jobs", "other"])
+            serial_key = choices.choice([None, "serial-1", "serial-2"])
+            available_at = choices.choice([now - 5, now - 90, now + 3600])
+            queue.append(NewWork(name, f"item-{number}", "math", "job", {}, serial_key, available_at), now=now - 100)
+        for _ in range(4):
+            assert queue.take("jobs", "w", ["job"], now=now) is not None
+        # An ended item, alone in its queue, gives no row.
+        queue.append(NewWork("ended", "item", "math", "job", {}), now=now)
+        assert queue.take("ended", "w", ["job"], now=now) is not None
+        queue.finish("ended", "item", "w", {}, now=now)
+        with database.read() as connection:
+            query = f"SELECT * FROM {schema}.reef_queue_backlog_v1 ORDER BY queue"
+            rows = connection.exec_driver_sql(query).mappings().all()
+            # Another service starts while this reader's transaction is open, and does not wait for it.
+            limited = sqlalchemy.make_url(url).update_query_dict({"options": "-c lock_timeout=2000"})
+            limited_url = limited.render_as_string(hide_password=False)
+            with closing(PostgresCoordinationDatabase(limited_url, schema=schema)):
+                pass
+        assert [row["queue"] for row in rows] == ["jobs", "other"]
+        for row in rows:
+            expected = queue.backlog(row["queue"], now=now)
+            assert expected.ready and expected.waiting
+            assert (row["ready"], row["waiting"], row["held"]) == (expected.ready, expected.waiting, expected.held)
+            assert expected.oldest_ready_age_seconds is not None
+            assert row["oldest_ready_age_seconds"] == pytest.approx(expected.oldest_ready_age_seconds, abs=30)
+
+
+def test_a_backlog_reads_only_the_open_items_of_its_queue() -> None:
+    with closing(SQLiteCoordinationDatabase(None)) as database:
+        queue = SQLWorkQueue(database)
+        queue.append(job("a"), now=0)
+        captured: list[tuple[str, tuple[object, ...]]] = []
+
+        def record_statement(conn, cursor, statement, parameters, context, executemany):
+            captured.append((statement, tuple(parameters)))
+
+        sqlalchemy.event.listen(database.engine, "before_cursor_execute", record_statement)
+        try:
+            queue.backlog("jobs", now=1)
+        finally:
+            sqlalchemy.event.remove(database.engine, "before_cursor_execute", record_statement)
+        [(statement, parameters)] = [entry for entry in captured if "work_item" in entry[0]]
+        with database.read() as connection:
+            plan = connection.exec_driver_sql("EXPLAIN QUERY PLAN " + statement, parameters).fetchall()
+        steps = "\n".join(str(row) for row in plan)
+        assert "work_item_by_queue_order (queue=? AND state=?)" in steps
+        assert "work_item_active_by_serial (queue=? AND serial_key=? AND created_sequence<?)" in steps
+        assert "SCAN" not in steps

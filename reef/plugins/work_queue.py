@@ -2,7 +2,8 @@
 
 The services of Reef talk only through queues: one service appends a work item, and a worker of another service takes
 it, runs it and writes its result. ``WorkQueue`` is Reef's store of the queues, in SQLite or PostgreSQL
-(``storage.coordination_backend``); a deployment's service appends and reads items through it. Its part ``logs``
+(``storage.coordination_backend``); a deployment's service appends and reads items through it, and
+reads the number of open items of a queue in all scenarios (``WorkQueue.backlog``). Its part ``logs``
 (``WorkLogs``) keeps the log lines of the attempts, and its part ``maintenance`` (``WorkMaintenance``) returns expired
 work and deletes old final items. Implement a
 ``QueueWorker`` to take the items of some kinds of one queue. Each payload, result and progress entry is a
@@ -44,6 +45,7 @@ from reef.execution.workers import (
 )
 from reef.storage.coordination.store import instance_id
 from reef.storage.coordination.work_queue import (
+    WorkBacklog,
     WorkConflictError,
     WorkLeaseLostError,
     WorkLogs,
@@ -88,6 +90,7 @@ __all__ = [
     "TaskTemplateWorker",
     "TrainingJob",
     "TrainingRequest",
+    "WorkBacklog",
     "WorkConflictError",
     "WorkItem",
     "WorkLeaseLostError",

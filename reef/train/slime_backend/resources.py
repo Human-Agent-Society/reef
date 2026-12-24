@@ -18,6 +18,7 @@ from uuid import uuid4
 
 import ray
 
+from reef.core.closing import CloseErrors
 from reef.execution.executor.placement import DeploymentResources, GpuBundles
 from reef.execution.executor.process_guard import DEPLOYMENT_ENV, retire
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
@@ -89,28 +90,18 @@ class SlimeDeploymentResources(DeploymentResources):
         if self._closed:
             return
         self._closed = True
-        errors = []
-        try:
-            if self._group is not None:
-                try:
-                    ray.util.remove_placement_group(self._group)
-                except Exception as exc:
-                    errors.append(exc)
-        finally:
-            self.placement_groups = {}
-            if self._owns_session:
-                # Disconnect this job; never stop an externally owned cluster.
-                # Job-scoped reservations also expire if a launch helper failed
-                # before returning its placement handles.
-                try:
-                    if self._nodes:
-                        self._retire_processes()
-                except Exception as exc:
-                    errors.append(exc)
-                finally:
-                    ray.shutdown()
-        if errors:
-            raise errors[0]
+        errors = CloseErrors()
+        if self._group is not None:
+            errors.attempt(ray.util.remove_placement_group, self._group)
+        self.placement_groups = {}
+        if self._owns_session:
+            # Disconnect this job; never stop an externally owned cluster.
+            # Job-scoped reservations also expire if a launch helper failed
+            # before returning its placement handles.
+            if self._nodes:
+                errors.attempt(self._retire_processes)
+            errors.attempt(ray.shutdown)
+        errors.raise_first()
 
     def _retire_processes(self) -> None:
         retire_lease(self._process_lease, self._nodes)

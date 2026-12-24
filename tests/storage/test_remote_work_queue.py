@@ -17,7 +17,7 @@ from reef.data.client import RemoteWorkQueue
 from reef.data.http_client import RemoteQueueSizeError, RemoteQueueUnavailableError
 from reef.data.wire import claim_for
 from reef.storage.coordination.served_models import ControlLeaseConflictError
-from reef.storage.coordination.work_queue import WorkConflictError
+from reef.storage.coordination.work_queue import WorkBacklog, WorkConflictError
 
 
 def remote_queue(respond: Callable[[httpx.Request], httpx.Response]) -> AbstractContextManager[RemoteWorkQueue]:
@@ -219,6 +219,32 @@ def test_items_sends_states_when_filtered_and_rejects_invalid_states():
     assert len(found) == 1
     assert requests[0]["states"] == ["assigned", "running"]
     assert len(requests) == 1
+
+
+def test_a_backlog_reads_the_counts_of_the_data_service_and_refuses_an_invalid_answer():
+    answers = [
+        {"ready": 2, "waiting": 1, "held": 3, "oldest_ready_age_seconds": 4.5},
+        {"ready": 0, "waiting": 0, "held": 0, "oldest_ready_age_seconds": None},
+        {"ready": 1, "waiting": 0, "held": 0, "oldest_ready_age_seconds": None},
+        {"ready": 1, "waiting": 0, "held": 0},
+        {},
+    ]
+    requests = []
+
+    def respond(request):
+        assert request.url.path == "/internal/v1/training/jobs/backlog"
+        requests.append(json.loads(request.content))
+        return httpx.Response(200, json=answers[len(requests) - 1])
+
+    with remote_queue(respond) as queue:
+        assert queue.backlog("jobs") == WorkBacklog(2, 1, 3, 4.5)
+        assert queue.backlog("jobs", kinds=["training_job:tinker"]) == WorkBacklog(0, 0, 0, None)
+        for _ in answers[2:]:
+            with pytest.raises(ValueError):
+                queue.backlog("jobs")
+        with pytest.raises(ValueError, match="not a string"):
+            queue.backlog("jobs", kinds="training_job:tinker")
+    assert requests == [{}, {"operations": ["tinker"]}, {}, {}, {}]
 
 
 def test_changes_uses_change_order_and_never_exceeds_the_total_requested_limit():

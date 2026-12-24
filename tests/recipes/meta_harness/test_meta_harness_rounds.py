@@ -35,7 +35,7 @@ from typing import Any
 from urllib.parse import urlencode
 
 import pytest
-from tests.support.harness_jobs import IdleMethod, harness_recipe
+from tests.support.harness_jobs import IdleMethod, harness_jobs
 from tests.support.harness_service import harness_dispatcher
 from tests.support.polling import wait_until
 from tests.support.recipe_sources import tar_gz
@@ -48,9 +48,8 @@ from reef.control.api.app import assemble_evaluations, create_app
 from reef.control.evaluations.admission import ModelNotReadyError
 from reef.control.operations import recipe_evaluations
 from reef.control.operations.recipe_actions import ActionConflictError
-from reef.control.recipe.base import Recipe
 from reef.control.recipe.rounds.loop import RoundLoop
-from reef.control.recipe.rounds.models import RoundRecord
+from reef.control.recipe.rounds.models import RecipeRun, RoundRecord
 from reef.control.recipe.rounds.store import scenario_recipe_rounds, scenario_recipe_runs
 from reef.control.recipe.rounds.worker import RoundTrialWorker, round_routes_url
 from reef.control.recipe.sources import DirectorySources, source_digest
@@ -61,7 +60,6 @@ from reef.core.recipe_rounds.manifest import read_recipe_manifest
 from reef.core.work.evaluation import RECIPE_ROUND_KIND_CONTRACT
 from reef.core.work.inference import ScenarioModel
 from reef.core.work.recipe_rounds import RECIPE_ROUND_KIND, RECIPE_ROUNDS_QUEUE, RoundTrialResult
-from reef.evaluation.activation import activation_reference
 from reef.evaluation.service.endpoints import LocalCandidateEndpoints
 from reef.evaluation.service.worker import EvaluationRolloutWorker
 from reef.harness.adapters import get_adapter
@@ -239,13 +237,10 @@ class MetaHarnessRounds:
     ) -> None:
         tmp_path.mkdir()
         self.tmp_path, self.endpoint, self.lab = tmp_path, endpoint, SearchLab(tmp_path / "trials")
-        reference = {"module": "always", "config": {"review_kinds": ["extension"]}}
-        _, live = harness_recipe(tmp_path, IdleMethod())
+        _, live = harness_jobs(tmp_path, IdleMethod())
         url = f"http://127.0.0.1:{endpoint.server_port}"
         self.dispatcher = harness_dispatcher(
-            tmp_path,
-            Recipe(activation=activation_reference(reference) if review else None),
-            replace(live, runtime=InferenceProxyRuntime(model_path="qwen", base_url=url)),
+            tmp_path, replace(live, runtime=InferenceProxyRuntime(model_path="qwen", base_url=url))
         )
         self.queue = self.dispatcher.coordination.work_queue
         self.dispatcher.lifecycle.round_loop.stop()
@@ -263,6 +258,9 @@ class MetaHarnessRounds:
         app = create_app(self.dispatcher, tokens=TOKEN, evaluations=assemble_evaluations(self.dispatcher))
         self.served = Served(app)
         self.request("POST", "/reef/scenarios", {"name": "s"})
+        if review:
+            rule = {"module": "always", "config": {"review_kinds": ["extension"]}}
+            self.dispatcher.settings.set_evaluation_and_activation("s", artifact_evaluation=None, activation=rule)
         self.current = self.registry.require("s")
         wait_for_serving(self.dispatcher, "s")
         if seed.files:
@@ -277,14 +275,15 @@ class MetaHarnessRounds:
         sources = DirectorySources(tmp_path / "sources")
         sources.put(source_digest(data), data)
         self.loop = RoundLoop(self.registry, self.queue, sources, self.dispatcher.serving)
-        given = {
-            "benchmark": "tasks",
-            "iterations": 0,
-            "model": "proposer",
-        }
+        self.source = source_digest(data)
+        self.run = self.start(**config)
+
+    def start(self, **config: Any) -> RecipeRun:
+        """Start a run of the recipe. A scenario has one run at a time."""
+        given = {"benchmark": "tasks", "iterations": 0, "model": "proposer"}
         with self.dispatcher.lifecycle.access.locked("s"):
-            self.run = scenario_recipe_runs(self.current).start(
-                source_digest(data),
+            return scenario_recipe_runs(self.current).start(
+                self.source,
                 "harness",
                 {**self.manifest.config, **given, **config},
                 actions=self.manifest.permissions.actions,
@@ -1066,32 +1065,37 @@ def test_long_replies_and_long_tasks_stay_within_the_state(rounds, endpoint: End
     assert "characters left out" in text["t1"] and text["t2"] == TASKS[1]
 
 
-@pytest.mark.integration
-@pytest.mark.parametrize(
-    ("options", "replies", "reason"),
-    [
-        ({"benchmark": ""}, [], "set benchmark to a benchmark"),
-        ({"benchmark": "missing"}, [], "does not use the benchmark 'missing'"),
-        ({"split": "eval"}, [], "must use each task of 'tasks' for training alone"),
-        ({"rollouts_per_task": 65}, [], "rollouts_per_task must be at most 64"),
-        ({"components": ["program"]}, [], "components names program, not a part of the pi harness"),
-        ({"mode": "greedy"}, [], "mode must be one of full_history, incumbent_only"),
-        ({"max_files": 0}, [], "max_files must be at least 1"),
-        ({"iterations": "many"}, [], "a limit of the config is no number"),
-        ({"model_timeout_s": 3001}, [], "at most 3000"),
-        ({"model": ""}, [], "must not propose its own improvements"),
-        ({"model": "active"}, [], "must not propose its own improvements"),
-        ({}, [400], "refused the prompt with HTTP 400: the test says so. When the prompt is too long"),
-        ({}, [401], "answered HTTP 401: the test says so"),
-        ({}, [404], "answered HTTP 404: the test says so. Check the entry of the model in inference.models"),
-    ],
+#: A config or an answer of the proposer that the search cannot run with, and the reason that ends the run.
+REFUSED_RUNS: tuple[tuple[dict[str, Any], tuple[int, ...], str], ...] = (
+    ({"benchmark": ""}, (), "set benchmark to a benchmark"),
+    ({"benchmark": "missing"}, (), "does not use the benchmark 'missing'"),
+    ({"rollouts_per_task": 65}, (), "rollouts_per_task must be at most 64"),
+    ({"components": ["program"]}, (), "components names program, not a part of the pi harness"),
+    ({"mode": "greedy"}, (), "mode must be one of full_history, incumbent_only"),
+    ({"max_files": 0}, (), "max_files must be at least 1"),
+    ({"iterations": "many"}, (), "a limit of the config is no number"),
+    ({"model_timeout_s": 3001}, (), "at most 3000"),
+    ({"model": ""}, (), "must not propose its own improvements"),
+    ({"model": "active"}, (), "must not propose its own improvements"),
+    ({}, (400,), "refused the prompt with HTTP 400: the test says so. When the prompt is too long"),
+    ({}, (401,), "answered HTTP 401: the test says so"),
+    ({}, (404,), "answered HTTP 404: the test says so. Check the entry of the model in inference.models"),
 )
-def test_a_deployment_that_cannot_run_the_search_ends_the_run_with_the_reason(
-    rounds, endpoint: Endpoint, options, replies, reason
-) -> None:
-    run = rounds(**options)
-    assert reason in run.finished(*replies)
-    assert run.lab.runs == [] and len(endpoint.requests) == len(replies)
+
+
+@pytest.mark.integration
+def test_a_deployment_that_cannot_run_the_search_ends_the_run_with_the_reason(rounds, endpoint: Endpoint) -> None:
+    held_out = rounds(split="eval")
+    assert "must use each task of 'tasks' for training alone" in held_out.finished()
+    # A scenario has one run at a time, and a new run starts with an empty state.
+    run = rounds(**REFUSED_RUNS[0][0])
+    assert REFUSED_RUNS[0][2] in run.finished()
+    for config, replies, reason in REFUSED_RUNS[1:]:
+        run.run = run.start(**config)
+        asked = len(endpoint.requests)
+        assert reason in run.finished(*replies), config
+        assert len(endpoint.requests) - asked == len(replies), config
+    assert held_out.lab.runs == run.lab.runs == []
 
 
 @pytest.mark.integration

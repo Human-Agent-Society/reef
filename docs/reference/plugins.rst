@@ -27,6 +27,9 @@ This page is generated from ``reef/plugins`` (``python .github/scripts/check_plu
    * - `evaluation`_
      - The evaluation of an artifact: the templates of its tasks, the run of one rollout, and what a deployment reads from each trial.
      - 2
+   * - `harbor_task`_
+     - A Harbor task: its directory, and the lab and the agent of its rollouts.
+     - 1
    * - `harness`_
      - A harness and its rollout: the adapter of an agent, the tree of a harness, and what runs one rollout of a task.
      - 2
@@ -213,6 +216,30 @@ Import from ``reef.plugins.evaluation``.
 
 ``PluginConfigError``, ``ScenarioLimitReachedError``, ``TaskRolloutError``, ``TemplateNotPreparedError``.
 
+harbor_task
+-----------
+
+``write_harbor_task`` writes a task (``HarborTask``) as the directory that Harbor loads, ``read_harbor_task`` reads such a directory back and checks its digest, and ``task_instruction`` reads the instruction of any task directory. A ``TaskLab`` runs the rollouts of a task. ``VerifiedTerminus2`` is an agent for them: Terminus 2 whose run ends for the verifier, instead of failing, when its context is full or its terminal is lost. A training job names it in the ``import_path`` of its agent.
+
+Import from ``reef.plugins.harbor_task``.
+
+**Base classes to implement**
+
+- ``TaskLab``: What runs one rollout of a Harbor task under one agent: reef-eval's Lab, behind an interface a test can stand in for.
+  Abstract: ``build_environment``, ``run``.
+
+**Functions**
+
+``read_harbor_task``, ``task_instruction``, ``write_harbor_task``.
+
+**Other classes and values**
+
+``HarborTask``, ``RolloutRow``, ``VerifiedTerminus2``.
+
+**Errors**
+
+``HarborTaskConflictError``, ``HarborTaskError``, ``TaskRolloutError``.
+
 harness
 -------
 
@@ -305,7 +332,7 @@ Import from ``reef.plugins.recipe_host``.
 
 **Other classes and values**
 
-``Plugin``, ``PluginReference``, ``PluginSettings``.
+``Activate``, ``KeepInactive``, ``Plugin``, ``PluginReference``, ``PluginSettings``.
 
 **Constants**
 
@@ -396,7 +423,7 @@ Import from ``reef.plugins.training_backend``.
 work_queue
 ----------
 
-The services of Reef talk only through queues: one service appends a work item, and a worker of another service takes it, runs it and writes its result. ``WorkQueue`` is Reef's store of the queues, in SQLite or PostgreSQL (``storage.coordination_backend``); a deployment's service appends and reads items through it. Its part ``logs`` (``WorkLogs``) keeps the log lines of the attempts, and its part ``maintenance`` (``WorkMaintenance``) returns expired work and deletes old final items. Implement a ``QueueWorker`` to take the items of some kinds of one queue. Each payload, result and progress entry is a ``Message``.
+The services of Reef talk only through queues: one service appends a work item, and a worker of another service takes it, runs it and writes its result. ``WorkQueue`` is Reef's store of the queues, in SQLite or PostgreSQL (``storage.coordination_backend``); a deployment's service appends and reads items through it, and reads the number of open items of a queue in all scenarios (``WorkQueue.backlog``). Its part ``logs`` (``WorkLogs``) keeps the log lines of the attempts, and its part ``maintenance`` (``WorkMaintenance``) returns expired work and deletes old final items. Implement a ``QueueWorker`` to take the items of some kinds of one queue. Each payload, result and progress entry is a ``Message``.
 
 Import from ``reef.plugins.work_queue``.
 
@@ -415,7 +442,7 @@ Import from ``reef.plugins.work_queue``.
 
 **Other classes and values**
 
-``DataExportRequest``, ``DeletedScenarioFollower``, ``EvaluationCall``, ``EvaluationCallSummary``, ``EvaluationRollout``, ``ItemCount``, ``JobPayload``, ``JobRequestSummary``, ``Message``, ``NewWork``, ``PostgresDataStore``, ``RolloutResult``, ``SQLiteDataStore``, ``SampleWork``, ``ServiceWorker``, ``SetToMake``, ``StartupReport``, ``TrainingJob``, ``TrainingRequest``, ``WorkItem``, ``WorkLogLine``, ``WorkLogs``, ``WorkMaintenance``, ``WorkQueue``.
+``DataExportRequest``, ``DeletedScenarioFollower``, ``EvaluationCall``, ``EvaluationCallSummary``, ``EvaluationRollout``, ``ItemCount``, ``JobPayload``, ``JobRequestSummary``, ``Message``, ``NewWork``, ``PostgresDataStore``, ``RolloutResult``, ``SQLiteDataStore``, ``SampleWork``, ``ServiceWorker``, ``SetToMake``, ``StartupReport``, ``TrainingJob``, ``TrainingRequest``, ``WorkBacklog``, ``WorkItem``, ``WorkLogLine``, ``WorkLogs``, ``WorkMaintenance``, ``WorkQueue``.
 
 **Constants**
 

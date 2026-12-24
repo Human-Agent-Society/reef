@@ -7,7 +7,8 @@ the scenario's storage session.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+import logging
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
 from typing import Any
@@ -36,6 +37,8 @@ from reef.storage.scenario.records import RecordStore
 from reef.storage.scenario.samples import SampleListing, SampleStore, TrainerSamples
 from reef.train.component import ScenarioRoot, TrainingComponent, component_root
 from reef.train.harness_backend.job_values import CommittedArtifacts, ComponentArtifacts
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -72,6 +75,11 @@ class TrainerSpec:
     recipe_calls: RecipeCalls | None = None
     #: Where the trainer's recipe runs; None runs it in this process.
     recipe_host: RecipeHost | None = None
+    #: Whether the trainer must start from the scenario's root. When it is false and the job component refuses the
+    #: root, the trainer has no start: it trains the requests that name ``train_from``, until a person sets a start.
+    needs_root_start: bool = True
+    #: The component that the trainer's committed states name (``JobLoopState.component``), or None.
+    state_component: str | None = None
 
     def __post_init__(self) -> None:
         if self.training_mode not in ("auto", "manual"):
@@ -80,14 +88,14 @@ class TrainerSpec:
 
 @dataclass(frozen=True)
 class ComponentTrainerSpecs:
-    """The trainer specs of a composite recipe.
+    """The trainer specs of a scenario of several trainers.
 
     Values: ``specs`` holds the spec of each component's trainer under the component's name, in the order that the
     trainers are built. ``report_type`` is the report contract that the scenario's ingress checks, or None for any
     report.
 
-    Purpose: the scenario factory reads one from a composite recipe, and ``build_trainers`` builds one trainer
-    for each component.
+    Purpose: the scenario factory reads one from a composite recipe, or makes one for a scenario that trains several
+    components on training requests, and ``build_trainers`` builds one trainer for each component.
     """
 
     specs: Mapping[str, TrainerSpec]
@@ -134,6 +142,7 @@ def build_trainer(
             scenario_model=model,
             data_store=spec.data_store,
             training_slot=training_slot,
+            state_component=spec.state_component,
         )
     return Trainer.build(
         scenario,
@@ -151,6 +160,7 @@ def build_trainer(
         algorithm_state=algorithm_state,
         report_type=spec.report_type,
         admitted_report_type=admitted_report_type,
+        needs_root_start=spec.needs_root_start,
         experiment_logger=experiment_logger,
         training_mode=spec.training_mode,
         task_storage=task_storage,
@@ -175,6 +185,16 @@ def trainer_component(trained: str | None, components: ScenarioComponents) -> st
     return RECORDS_COMPONENT
 
 
+def close_trainers(trainers: Sequence[ComponentTrainer]) -> None:
+    """Close ``trainers`` after the build of their scenario failed. An error of one close is logged, so each other
+    trainer still closes and the caller raises the error of the build."""
+    for component_trainer in trainers:
+        try:
+            component_trainer.trainer.close()
+        except Exception:
+            logger.exception("the trainer of %r did not close", component_trainer.component)
+
+
 def build_trainers(
     specs: TrainerSpec | ComponentTrainerSpecs,
     scenario: str,
@@ -182,6 +202,7 @@ def build_trainers(
     *,
     components: ScenarioComponents,
     algorithm_states: Mapping[str, Mapping[str, Any] | None],
+    trainer_keys: Mapping[str, str] | None = None,
     experiment_logger: ExperimentLogger | None = None,
     task_storage: TaskStorage | None = None,
     task_reads: TaskReads | None = None,
@@ -196,14 +217,19 @@ def build_trainers(
     """Build every trainer of the scenario ``scenario`` with ``build_trainer``, each bound to the component that
     it evolves.
 
-    ``specs`` is the recipe's one spec, or the specs of a composite recipe:
+    ``specs`` is the scenario's one spec, or the specs of its several components:
 
     - ``ComponentTrainerSpecs`` give one trainer for each component, in the order of ``specs``. Each trainer gets its
-      own view of the scenario's objects: the task stores under ``<component>/``, the committed artifacts and the
-      samples of the component, and the component's directory of ``root``. Each trainer releases the reports that
+      own view of the scenario's objects: the committed artifacts of the component, and the component's directory of
+      ``root``. Each trainer releases the reports that
       ``ComponentTrainerSpecs.report_type`` admits and its own contract refuses.
     - One ``TrainerSpec`` gives one trainer. It is bound to the scenario's only component, or to ``records`` when
-      the scenario serves none, and it reads the samples as the trainer ``""``.
+      the scenario serves none.
+
+    ``trainer_keys`` gives the key of each trainer in the scenario's stores, by component (``TrainerStores.key_of``).
+    Without one, the key is the component's name with ``ComponentTrainerSpecs``, and ``""`` with one ``TrainerSpec``. A
+    trainer reads the samples of its key, and the task stores under ``<key>/``; with the key ``""``, the task stores
+    without a prefix.
 
     A spec with a ``sample_queue`` has its trainer's stage send its record sets there (``send_samples``).
 
@@ -217,49 +243,58 @@ def build_trainers(
     ``training_slot`` to the scenario when it is given (``JobLoop``). The scenario runs
     the trainers as separate workers that take turns, one step at a time.
 
-    Raise ``ValueError`` when one ``TrainerSpec`` is given for a scenario that serves several components.
+    Raise ``ValueError`` when one ``TrainerSpec`` is given for a scenario that serves several components. When a
+    trainer fails to build, the ones that were built before it are closed.
 
     Purpose: the scenario factory calls it once for each scenario that it recovers, with the specs that it reads
     from the scenario's recipe (``reef.control.scenario.factory.read_trainer_specs``).
     """
     if isinstance(specs, ComponentTrainerSpecs):
-        trainers = []
-        for component, spec in specs.specs.items():
-            trainer = build_trainer(
-                spec,
-                scenario,
-                records,
-                algorithm_state=algorithm_states.get(component),
-                experiment_logger=experiment_logger,
-                task_storage=None if task_storage is None else ComponentTaskStorage(task_storage, component),
-                task_reads=None if task_reads is None else ComponentTaskReads(task_reads, component),
-                sample_listing=sample_listing,
-                data_service=data_service,
-                artifacts=None if artifacts is None else ComponentArtifacts(artifacts, component),
-                samples=None if samples is None else samples.for_trainer(component),
-                root=None if root is None else component_root(root, component),
-                model=model,
-                training_slot=training_slot,
-                # Ingress admits what any component accepts; each trainer then releases the reports shaped for
-                # another.
-                admitted_report_type=specs.report_type,
-            )
-            send_samples(spec, trainer, scenario, component, component)
-            trainers.append(ComponentTrainer(component, trainer))
+        trainers: list[ComponentTrainer] = []
+        try:
+            for component, spec in specs.specs.items():
+                key = component if trainer_keys is None else trainer_keys[component]
+                trainer = build_trainer(
+                    spec,
+                    scenario,
+                    records,
+                    algorithm_state=algorithm_states.get(component),
+                    experiment_logger=experiment_logger,
+                    task_storage=(
+                        task_storage if task_storage is None or not key else ComponentTaskStorage(task_storage, key)
+                    ),
+                    task_reads=task_reads if task_reads is None or not key else ComponentTaskReads(task_reads, key),
+                    sample_listing=sample_listing,
+                    data_service=data_service,
+                    artifacts=None if artifacts is None else ComponentArtifacts(artifacts, component),
+                    samples=None if samples is None else samples.for_trainer(key),
+                    root=None if root is None else component_root(root, component),
+                    model=model,
+                    training_slot=training_slot,
+                    # Ingress admits what any component accepts; each trainer then releases the reports shaped for
+                    # another.
+                    admitted_report_type=specs.report_type,
+                )
+                trainers.append(ComponentTrainer(component, trainer, key))
+                send_samples(spec, trainer, scenario, component, key)
+        except BaseException:
+            close_trainers(trainers)
+            raise
         return tuple(trainers)
     component = trainer_component(specs.component, components)
+    key = "" if trainer_keys is None else trainer_keys[component]
     trainer = build_trainer(
         specs,
         scenario,
         records,
         algorithm_state=algorithm_states.get(component),
         experiment_logger=experiment_logger,
-        task_storage=task_storage,
-        task_reads=task_reads,
+        task_storage=task_storage if task_storage is None or not key else ComponentTaskStorage(task_storage, key),
+        task_reads=task_reads if task_reads is None or not key else ComponentTaskReads(task_reads, key),
         sample_listing=sample_listing,
         data_service=data_service,
         artifacts=None if artifacts is None else ComponentArtifacts(artifacts, component),
-        samples=None if samples is None else samples.for_trainer(""),
+        samples=None if samples is None else samples.for_trainer(key),
         root=(
             root
             if root is None or components.single or component not in components.names
@@ -268,8 +303,13 @@ def build_trainers(
         model=model,
         training_slot=training_slot,
     )
-    send_samples(specs, trainer, scenario, component, "")
-    return (ComponentTrainer(component, trainer),)
+    trainers = [ComponentTrainer(component, trainer, key)]
+    try:
+        send_samples(specs, trainer, scenario, component, key)
+    except BaseException:
+        close_trainers(trainers)
+        raise
+    return tuple(trainers)
 
 
 def send_samples(spec: TrainerSpec, trainer: Trainer, scenario: str, component: str, trainer_key: str) -> None:

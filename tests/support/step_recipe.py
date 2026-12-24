@@ -18,7 +18,8 @@ from reef.core.reports.scored_rollout import ScoredRolloutReport
 from reef.protocol.samples import Sample, TrajectorySample
 from reef.protocol.training.job_data import JobData
 from reef.samples.recorded import SampleAssembly, SampleAssemblySettings
-from reef.samples.reports import GroupDecision, ReportContext, ReportGrouping, ReportSamples
+from reef.samples.report_context import ReportContext
+from reef.samples.reports import GroupDecision, ReportGrouping, ReportSamples
 from reef.train.jobs.base import Jobs
 
 

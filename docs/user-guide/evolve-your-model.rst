@@ -630,8 +630,10 @@ For another weight recipe, `choose it <recipes.rst>`__ and start from the deploy
 
 To train a LoRA adapter instead of full weights, start from the
 `TTT-Discover example <../../recipes/tttd/examples/tttd/README.md>`__. Reef's SGLang integration serves adapters; its
-vLLM integration serves full weights only. Each adapter load pauses generation, and
-``inference.max-loaded-adapters`` (default 1) sets how many stay loaded. An imported adapter must hold
+vLLM integration serves full weights only. ``inference.max-loaded-adapters`` (default 1) sets how many adapters
+stay loaded. Set it to the number of scenarios plus one, so that a new adapter loads while the engines generate.
+Without a free slot, each load first waits for the running requests, and the engines refuse new ones until it ends.
+An imported adapter must hold
 its weights and ``adapter/adapter_config.json`` in ``adapter/``, with a rank and target modules within the training
 settings (`artifact imports <../reference/http-api-artifacts.rst#post-reef-scenarios-scenario-artifacts>`__). Poll
 ``inference/status`` until the new artifact is ``ready``.

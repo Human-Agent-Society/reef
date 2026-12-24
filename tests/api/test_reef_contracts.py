@@ -11,33 +11,27 @@ import pytest
 from aiohttp import ClientPayloadError, web
 from aiohttp.test_utils import TestClient, TestServer
 from tests.support.coordination import memory_coordination
-from tests.support.fixed_recipe import FixedRecipe
 from tests.support.inference import wait_for_inference
-from tests.support.runtime_stubs import StubInferenceRuntime, live_objects
+from tests.support.runtime_stubs import StubInferenceRuntime, live_objects, served_weights_live
 
 from reef.artifact.artifact import Artifact, ArtifactError, ArtifactPublicationError
-from reef.artifact.backend import DefaultStart
-from reef.artifact.components import ComponentSpec, ScenarioComponents
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.artifact.repository import Repository
 from reef.control.api.app import create_app
 from reef.control.api.request_handling import RequestHandling
 from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
-from reef.control.recipe.base import Recipe
-from reef.control.recipe.stages import PipelineSettings, PipelineSpec
 from reef.control.scenario.live_objects import LiveObjects
 from reef.core.http.wire import ROLLOUT_HEADER
 from reef.core.work.samples import SAMPLES_QUEUE
 from reef.harness.adapters import get_adapter
-from reef.harness.sync import HARNESS_COMPONENT, HarnessFiles
 from reef.inference.contracts import InferenceHandler
 from reef.inference.http import HttpInferenceHandler
 from reef.inference.types import InferenceArtifact, InferenceStream, RuntimeLoadMismatchError
 from reef.protocol.base import ReefError
 from reef.protocol.records import RequestType
-from reef.samples.base import NoSamples
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+from reef.train.harness_backend.facts import HarnessFacts
 from reef.train.types.results import TrainingCommit
 
 #: The longest wait for a part of a proxied stream. It only ends a test that would hang: the order in which the
@@ -52,21 +46,6 @@ class ContractInferenceHandler(InferenceHandler):
 
     async def inference(self, artifact, path, payload):
         return await self._handler(artifact, path, payload)
-
-
-class WeightRecipe(Recipe):
-    """A recipe whose scenarios serve weights (the core ``recipe`` implementation serves none)."""
-
-    def build_components(self, scenario: str) -> ScenarioComponents:
-        return ScenarioComponents({"weights": ComponentSpec(kind="model")})
-
-    def default_start(self) -> DefaultStart:
-        return DefaultStart(files={"model.txt": "base"})
-
-
-class ServedRecipeSamples(NoSamples):
-    """A samples class that only the recipe of one test names, so the test can tell whose stages a trainer
-    runs."""
 
 
 class RegisterFailingBackend(InMemoryRepositoryBackend):
@@ -94,7 +73,6 @@ def weight_dispatcher(tmp_path, *, training: bool = False):
         local_artifact_dir=tmp_path / "local",
         scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
         coordination=memory_coordination(),
-        recipes=FixedRecipe(WeightRecipe()),
     ).start()
 
 
@@ -186,24 +164,6 @@ def test_dispatcher_isolates_agent_record_and_trainer_state_by_scenario(dispatch
         dispatcher.lifecycle.registry.get_or_create("math").repository.current_artifact.revision
         != dispatcher.lifecycle.registry.get_or_create("code").repository.current_artifact.revision
     )
-
-
-@pytest.mark.unit
-def test_the_dispatcher_builds_a_scenarios_trainers_from_the_served_recipe(tmp_path) -> None:
-    stages = PipelineSettings.from_setting(None, spec=PipelineSpec(samples=ServedRecipeSamples), environ={})
-    with closing(
-        assemble_dispatcher(
-            InMemoryRepositoryBackend.factory(),
-            scenario_storage=SQLiteScenarioStorage(),
-            coordination=memory_coordination(),
-            recipes=FixedRecipe(Recipe(name="tttd", pipeline_stages=stages)),
-        ).start()
-    ) as dispatcher:
-        scenario = dispatcher.lifecycle.registry.get_or_create("discovery")
-
-        # The scenario's one trainer runs the stages that the served recipe names.
-        [component_trainer] = scenario.trainers
-        assert type(component_trainer.trainer.pipeline.classic_recipe.samples) is ServedRecipeSamples
 
 
 @pytest.mark.unit
@@ -1099,42 +1059,35 @@ def test_any_accepted_token_authenticates_and_rotation_keeps_scenarios_reachable
     asyncio.run(run())
 
 
-class HarnessRecipe(Recipe):
-    """A recipe whose clients pull a file tree: the served exchange is the same on every snapshot. A stub runtime
-    answers its model calls."""
-
-    def build_components(self, scenario: str) -> ScenarioComponents:
-        return ScenarioComponents(
-            {HARNESS_COMPONENT: ComponentSpec(files=HarnessFiles(get_adapter("pi")), kind="harness")}
-        )
-
-
 @pytest.mark.unit
-@pytest.mark.parametrize(
-    "recipe",
-    [HarnessRecipe(), WeightRecipe()],
-    ids=["harness", "weights"],
-)
-def test_a_record_names_the_served_artifact_and_keeps_the_artifact_the_client_runs_as_a_tag(tmp_path, recipe) -> None:
+@pytest.mark.parametrize("component", ["harness", "weights"])
+def test_a_record_names_the_served_artifact_and_keeps_the_artifact_the_client_runs_as_a_tag(
+    tmp_path, component
+) -> None:
     """The inference service records every call against the snapshot that served it: it reads served_models only,
     never the catalog. The snapshot that a session says it runs stays in the record's tags."""
 
     async def backend(artifact: InferenceArtifact, path: str, payload: dict) -> dict:
         return {"ok": True}
 
+    # A deployment that serves weights, or one whose clients pull a harness while a stub runtime answers their calls.
+    live = (
+        served_weights_live(serving_runtime())
+        if component == "weights"
+        else LiveObjects(runtime=serving_runtime(), harness=HarnessFacts(get_adapter("pi")))
+    )
     with closing(
         assemble_dispatcher(
             InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
-            live=LiveObjects(runtime=serving_runtime()),
+            live=live,
             local_artifact_dir=tmp_path / "local",
             scenario_storage=SQLiteScenarioStorage(tmp_path / "agent-record"),
             coordination=memory_coordination(),
-            recipes=FixedRecipe(recipe),
         ).start()
     ) as dispatcher:
         artifacts = [dispatcher.lifecycle.registry.get_or_create("chat").serving_artifact_id()]
         for version in (1, 2):
-            if isinstance(recipe, WeightRecipe):
+            if component == "weights":
                 commit_saved_version(dispatcher, "chat", f"sglang-v{version}", tmp_path)
             else:
                 candidate = tmp_path / f"candidate-{version}"
