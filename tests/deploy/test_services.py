@@ -18,11 +18,8 @@ import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from tests.support.artifact_versions import ImportingComponent
 from tests.support.coordination import memory_coordination
-from tests.support.fixed_recipe import FixedRecipe
 from tests.support.harness_jobs import runtime
-from tests.support.policy_recipe import TestPolicyRecipe
 from tests.support.polling import async_wait_until, became_true
-from tests.support.recipe_files import SDFT_MOUNT
 from tests.support.runtime_stubs import (
     VERSION_FILE,
     DeclaredFacts,
@@ -30,7 +27,6 @@ from tests.support.runtime_stubs import (
     StubTrainingComponent,
     live_objects,
 )
-from tests.support.slime_builtin_recipe import SLIME_BUILTIN_RECIPE
 from tests.support.training_deployment import LocalFacts, LocalServingFactory, facts_component_factory
 from tests.support.trajectories import policy_trajectory
 
@@ -46,21 +42,15 @@ from reef.control.dispatcher import Dispatcher
 from reef.control.operations.data_transfer import ArchiveWriters
 from reef.control.operations.scenario_files import artifact_directory
 from reef.control.recipe.errors import RecipeConfigError
-from reef.control.recipe.rounds.loop import RoundLoop
+from reef.control.recipe.rounds.loop import RoundActivation, RoundLoop
 from reef.control.recipe.rounds.worker import RoundTrialWorker
-from reef.control.scenario.live_objects import (
-    LiveObjects,
-    check_recipe_components,
-    check_recipe_objects,
-    close_runtimes,
-    scenario_components,
-)
+from reef.control.scenario.live_objects import LiveObjects, close_runtimes, scenario_components
 from reef.control.trainers.job_loop import JobLoopState
 from reef.control.training_requests import TrainingRequestQueue
 from reef.control.workers.data_sync import DataSyncWorker
 from reef.control.workers.scenario_deletes import DeletedScenarioFollower
 from reef.control.workers.served_models import ServedModelsPublisher
-from reef.control.workers.store_changes import StoreChanges, StoreChangesWatcher
+from reef.control.workers.store_changes import ROUNDS_PER_READ, StoreChanges, StoreChangesWatcher
 from reef.control.workers.work_retention import EndedWorkSweeper
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.serving import ServedArtifact
@@ -74,9 +64,11 @@ from reef.core.work.inference import (
     ServeRequest,
     ServeResult,
 )
-from reef.core.work.queue import NewWork
+from reef.core.work.queue import NewWork, WorkItem
+from reef.core.work.recipe_rounds import RECIPE_ROUND_KIND, RECIPE_ROUNDS_QUEUE, RoundTrialResult
 from reef.core.work.samples import RECORD_SELECTION_KIND, SAMPLES_QUEUE
-from reef.core.work.training import JOBS_QUEUE
+from reef.core.work.training import ANSWER_READ_KEY, ASKED_AT_KEY, CHECKS_QUEUE, JOBS_QUEUE
+from reef.core.work.training_requests import REQUEST_KIND_PREFIX, TRAINING_REQUESTS_QUEUE
 from reef.data.app import create_data_app
 from reef.data.worker import DataJob, DataWorker
 from reef.deploy.cli import build_serve_parser
@@ -515,6 +507,15 @@ class Changes(StoreChanges):
         self.woken.append(scenario)
 
 
+class RefusedActivation(RoundActivation):
+    """The activation of a round loop that decides nothing: each call is an error of the test."""
+
+    def activate_round_artifact(
+        self, scenario: str, artifact_id: str, component: str | None, replaces: str | None
+    ) -> None:
+        raise AssertionError(f"no round of {scenario} was decided")
+
+
 @pytest.mark.unit
 @pytest.mark.parametrize("initial_sequence", [0, 3])
 def test_control_learns_of_records_samples_and_jobs_that_other_processes_add(initial_sequence) -> None:
@@ -523,7 +524,8 @@ def test_control_learns_of_records_samples_and_jobs_that_other_processes_add(ini
     registry = SimpleNamespace(loaded_scenarios=lambda: (scenario,))
     queue = memory_coordination().work_queue
     changes = Changes()
-    watcher = StoreChangesWatcher(registry, queue, changes)
+    round_loop = RoundLoop(registry, queue, None, RefusedActivation())
+    watcher = StoreChangesWatcher(registry, queue, changes, round_loop)
 
     watcher.run_round()
     first_records = [] if initial_sequence == 0 else ["math"]
@@ -557,6 +559,36 @@ def test_control_learns_of_records_samples_and_jobs_that_other_processes_add(ini
     assert changes.woken == ["math", "math"]
     changes.woken.clear()
 
+    # The answer of a job check wakes control until control read it. Control's own changes to the item do not.
+    queue.append(NewWork(CHECKS_QUEUE, "job:1", "math", "check:stub"))
+    queue.write_metadata(CHECKS_QUEUE, "job:1", ASKED_AT_KEY, 1.0)
+    watcher.run_round()
+    assert changes.woken == []
+    queue.take(CHECKS_QUEUE, "training-1", ["check:stub"])
+    queue.finish(CHECKS_QUEUE, "job:1", "training-1", {})
+    watcher.run_round()
+    assert changes.woken == ["math"]
+    queue.write_metadata(CHECKS_QUEUE, "job:1", ANSWER_READ_KEY, True)
+    queue.write_metadata(CHECKS_QUEUE, "job:1", ASKED_AT_KEY, 2.0)
+    watcher.run_round()
+    assert changes.woken == ["math"]
+    changes.woken.clear()
+
+    # A recipe round's trial that ran to its end wakes the round loop, not training. A failed one does not: the next
+    # attempt waits for the loop's interval.
+    for name, result in (
+        ("round-1", RoundTrialResult("the sandbox did not start")),
+        ("round-2", RoundTrialResult(None)),
+    ):
+        queue.append(NewWork(RECIPE_ROUNDS_QUEUE, name, "math", RECIPE_ROUND_KIND))
+        queue.take(RECIPE_ROUNDS_QUEUE, "evaluation-1", [RECIPE_ROUND_KIND])
+        watcher.run_round()
+        assert not round_loop.woken.is_set()
+        queue.finish(RECIPE_ROUNDS_QUEUE, name, "evaluation-1", result.to_json())
+        watcher.run_round()
+        assert round_loop.woken.is_set() is (result.error is None)
+    assert changes.woken == []
+
     # Only a serving request that published routes wakes training.
     payload = ServePayload(ServeRequest("a", ArtifactSelection({"weights": "a"}), (), {}, {}))
     for name, routes in (("superseded", {}), ("published", {"active": ServedArtifact("a", "http://engine", "m")})):
@@ -565,6 +597,76 @@ def test_control_learns_of_records_samples_and_jobs_that_other_processes_add(ini
         queue.finish(SERVING_QUEUE, serving.id, "inference", ServeResult(routes).to_json())
         watcher.run_round()
         assert changes.woken == (["math"] if routes else [])
+
+
+@pytest.mark.unit
+def test_the_watcher_reads_the_rounds_that_the_queue_holds_in_small_parts(monkeypatch) -> None:
+    # The item of a round holds its carried files, so one read of a long history would fill the memory of control.
+    registry = SimpleNamespace(loaded_scenarios=lambda: ())
+    queue = memory_coordination().work_queue
+    round_count = 2 * ROUNDS_PER_READ + 1
+    for number in range(round_count):
+        queue.append(NewWork(RECIPE_ROUNDS_QUEUE, f"round-{number}", "math", RECIPE_ROUND_KIND))
+        queue.take(RECIPE_ROUNDS_QUEUE, "evaluation-1", [RECIPE_ROUND_KIND])
+        queue.finish(RECIPE_ROUNDS_QUEUE, f"round-{number}", "evaluation-1", RoundTrialResult(None).to_json())
+    read_counts: list[int] = []
+    read_changes = queue.read_changes
+
+    def counted(name: str, after_sequence: int, **options: int):
+        items = read_changes(name, after_sequence, **options)
+        if name == RECIPE_ROUNDS_QUEUE:
+            read_counts.append(len(items))
+        return items
+
+    monkeypatch.setattr(queue, "read_changes", counted)
+    round_loop = RoundLoop(registry, queue, None, RefusedActivation())
+    watcher = StoreChangesWatcher(registry, queue, Changes(), round_loop)
+    # One round of the watcher reads one part, so a long history does not hold back the other queues or a stop.
+    for _ in range(3):
+        watcher.run_round()
+    assert round_loop.woken.is_set()
+    assert read_counts == [ROUNDS_PER_READ, ROUNDS_PER_READ, 1]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("failed_queue", [CHECKS_QUEUE, RECIPE_ROUNDS_QUEUE])
+def test_a_failed_read_of_checks_or_rounds_does_not_stop_the_wake_of_a_request_or_a_route(
+    monkeypatch: pytest.MonkeyPatch, failed_queue: str
+) -> None:
+    # An idle trainer waits for these wakes alone. The workers that wait for a job check or a round also poll.
+    registry = SimpleNamespace(loaded_scenarios=lambda: ())
+    queue = memory_coordination().work_queue
+    queue.append(NewWork(TRAINING_REQUESTS_QUEUE, "one", "math", REQUEST_KIND_PREFIX + "math"))
+    payload = ServePayload(ServeRequest("a", ArtifactSelection({"weights": "a"}), (), {}, {}))
+    queue.append(SERVE_KIND_CONTRACT.new_work(SERVING_QUEUE, "published", "code", SERVING_KIND, payload))
+    serving = queue.take(SERVING_QUEUE, "inference", [SERVING_KIND])
+    routes = {"active": ServedArtifact("a", "http://engine", "m")}
+    queue.finish(SERVING_QUEUE, serving.id, "inference", ServeResult(routes).to_json())
+    queue.append(NewWork(CHECKS_QUEUE, "job:1", "check", "check:stub"))
+    queue.take(CHECKS_QUEUE, "training-1", ["check:stub"])
+    queue.finish(CHECKS_QUEUE, "job:1", "training-1", {})
+    queue.append(NewWork(RECIPE_ROUNDS_QUEUE, "round-1", "round", RECIPE_ROUND_KIND))
+    queue.take(RECIPE_ROUNDS_QUEUE, "evaluation-1", [RECIPE_ROUND_KIND])
+    queue.finish(RECIPE_ROUNDS_QUEUE, "round-1", "evaluation-1", RoundTrialResult(None).to_json())
+    read_changes = queue.read_changes
+    store_fails = True
+
+    def failing(name: str, after_sequence: int, **options: int) -> tuple[WorkItem, ...]:
+        if store_fails and name == failed_queue:
+            raise OSError("the store did not answer")
+        return read_changes(name, after_sequence, **options)
+
+    monkeypatch.setattr(queue, "read_changes", failing)
+    changes = Changes()
+    round_loop = RoundLoop(registry, queue, None, RefusedActivation())
+    watcher = StoreChangesWatcher(registry, queue, changes, round_loop)
+    with pytest.raises(OSError):
+        watcher.run_round()
+    assert changes.woken[:2] == ["math", "code"] and not round_loop.woken.is_set()
+    # The next round after the store recovers reads what the failed read held back, once.
+    store_fails = False
+    watcher.run_round()
+    assert changes.woken == ["math", "code", "check"] and round_loop.woken.is_set()
 
 
 @pytest.mark.unit
@@ -638,14 +740,6 @@ def test_the_inference_service_alone_answers_the_model_routes_of_a_split_deploym
     asyncio.run(run())
 
 
-#: The recipe that the scenarios of a weight deployment mount: SAO's built-in algorithm, with jobs of one sample.
-SAO_RECIPE = {
-    "implementation": "reef.plugins.samples:WeightTrainingRecipe",
-    "config": {"job-parameters": {"objective": "sao"}},
-    "jobs": {"job-samples": 1},
-}
-
-
 def weight_settings(tmp_path: Path, training: dict, inference: dict | None = None) -> ServiceSettings:
     """The settings of a deployment that trains weights on the ``training`` section's backend, with its stores
     under ``tmp_path``."""
@@ -686,7 +780,7 @@ def test_control_of_a_split_deployment_serves_its_routes_without_a_training_comp
 
     async def run() -> None:
         async with TestClient(TestServer(app)) as client:
-            created = await client.post("/reef/scenarios", headers=auth, json={"name": "math", "recipe": SAO_RECIPE})
+            created = await client.post("/reef/scenarios", headers=auth, json={"name": "math"})
             assert created.status == 201, await created.text()
             # The root holds the default start that the facts write, and the trainer's start names that root.
             scenario = get_dispatcher(app).lifecycle.registry.get_or_create("math")
@@ -738,7 +832,7 @@ def test_the_inference_service_serves_an_activated_artifact_without_a_training_c
         control_runtime, inference_runtime = runtimes
         async with TestClient(TestServer(app)) as client:
             auth = {"Authorization": f"Bearer {TOKEN}"}
-            created, _ = await asyncio.to_thread(control.lifecycle.create_scenario, "math", recipe=SAO_RECIPE)
+            created, _ = await asyncio.to_thread(control.lifecycle.create_scenario, "math")
             artifact_id = created.serving_artifact_id()
             deadline = asyncio.get_running_loop().time() + 20
             while True:
@@ -773,19 +867,6 @@ def test_the_inference_service_of_a_tinker_deployment_builds_its_engines_from_th
 
     live = startup_recipes.deployment_objects(deployment, {}, runs_training=False)
     try:
-        # A recipe whose algorithm has a Slime class only cannot train on Tinker, nor can a recipe that names an
-        # algorithm that only Slime has. The built-in tttd can, and so can a class that a job names.
-        recipes = startup_recipes.DeploymentRecipes(deployment, {})
-        with pytest.raises(RecipeConfigError, match=r"SlimeOnlyRecipe cannot train on the tinker training backend"):
-            check_recipe_objects(recipes.load({"implementation": "tests.support.grouped_pg:SlimeOnlyRecipe"}), live)
-        unknown = "cannot train on the tinker training backend: unknown tinker objective '{}': the built-in ones are group_mean_baseline, sft"
-        with pytest.raises(RecipeConfigError, match="SlimeBuiltinRecipe " + unknown.format("openclawrl")):
-            check_recipe_objects(recipes.load({"implementation": SLIME_BUILTIN_RECIPE}), live)
-        with pytest.raises(RecipeConfigError, match="WeightTrainingRecipe " + unknown.format("sdft")):
-            check_recipe_objects(recipes.load(SDFT_MOUNT), live)
-        check_recipe_objects(recipes.load({"implementation": "tests.support.step_recipe:StepRecipe"}), live)
-        reference = {"job_parameters": {"objective": "my_methods.losses:MyLoss"}}
-        check_recipe_objects(recipes.load({**SDFT_MOUNT, "config": reference}), live)
         assert built == [] and live.training_component is None
         assert isinstance(live.training_facts, TinkerFacts)
         # Tinker's snapshots hold no weight files, so the engines load what the deployment's weights plugin fetches.
@@ -814,14 +895,8 @@ def test_live_objects_hold_the_facts_of_the_training_backend_with_or_without_its
     assert facts_alone.job_components() == ()
     with pytest.raises(TypeError, match="training must be a TrainingComponent or TrainingBackendFacts"):
         LiveObjects(training=object())  # type: ignore[arg-type]
-    recipe = TestPolicyRecipe()
-    # A deployment without the facts of a training backend declares no weights, which a weight recipe trains.
-    with pytest.raises(RecipeConfigError, match="trains the weights component, which the deployment does not declare"):
-        check_recipe_components(recipe, LiveObjects(runtime=runtime()))
     with pytest.raises(RecipeConfigError, match="inference runtime"):
         scenario_components(LiveObjects(training=LocalFacts()))
-    with pytest.raises(RecipeConfigError, match="inference runtime"):
-        check_recipe_objects(recipe, LiveObjects(training=LocalFacts()))
     from_facts = scenario_components(LiveObjects(runtime=runtime(), training=LocalFacts()))
     from_component = scenario_components(live_objects())
     assert from_facts.loaded_component == from_component.loaded_component == "weights"
@@ -894,7 +969,7 @@ def test_the_one_process_app_begins_to_stop_its_workers_in_its_first_shutdown_ho
 
 
 @pytest.mark.unit
-def test_the_harness_service_needs_a_recipe_that_evolves_a_harness(tmp_path: Path) -> None:
+def test_the_harness_service_needs_a_deployment_that_evolves_a_harness(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="has no harness section, so it has no harness service"):
         build_service_app("harness", settings(tmp_path))
 
@@ -945,7 +1020,6 @@ def _control_and_data(tmp_path: Path) -> tuple[Dispatcher, Dispatcher]:
             scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
             coordination=open_coordination("sqlite", agent_record_dir=str(tmp_path), record_database_url=None),
             components=components,
-            recipes=FixedRecipe(TestPolicyRecipe()),
         ).start()
 
     return dispatcher(frozenset({"control"})), dispatcher(frozenset({"data"}))

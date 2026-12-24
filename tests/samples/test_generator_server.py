@@ -20,6 +20,7 @@ from pathlib import Path
 import pytest
 from aiohttp.test_utils import TestServer
 from reef_client.client import ReefClientError
+from tests.support.cancellation import cancel_twice
 from tests.support.proposing_generator import ProposingGenerator, tinker_deployment
 
 from reef.config.parsing import service_config_from_mapping
@@ -63,6 +64,7 @@ from reef.samples.generator.client import (
 from reef.samples.generator.designer import Designer, DesignerAnswer, DesignerError
 from reef.samples.generator.harbor import OracleUnavailableError
 from reef.samples.generator.server import (
+    CheckJob,
     GeneratorRollouts,
     GeneratorServer,
     HarborChecks,
@@ -1127,7 +1129,7 @@ def test_worker_scope_stops_harbor_without_a_shared_registry(tmp_path: Path, mon
 
 def test_generator_contracts_decode_without_a_task_loader():
     from reef.core.http import generator
-    from reef.core.http.generator import task_document
+    from reef.core.tasks.document import task_document
     from reef.protocol.samples.generator import DesignerRequest, TaskGenerationRequest
 
     request = DesignerRequest(TaskGenerationRequest((), "compare two rows", asset_files={"table.txt": "a"}))
@@ -1202,3 +1204,22 @@ def test_a_failed_task_delete_keeps_the_hash_of_the_task_that_stays(
             await client.write_task(replace(server_module.read_harbor_task(first.path), name="second-copy"))
 
     run_with(built, body)
+
+
+@pytest.mark.parametrize("raises", [False, True])
+def test_a_check_that_is_cancelled_twice_ends_after_its_thread(tmp_path: Path, raises: bool) -> None:
+    release = threading.Event()
+    checks = StandInChecks(gate=release, raises=raises)
+
+    async def run() -> None:
+        check = asyncio.create_task(CheckJob(checks, tmp_path).run())
+        while not checks.calls:
+            await asyncio.sleep(0.01)
+        try:
+            await cancel_twice(check)
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await check
+
+    asyncio.run(run())

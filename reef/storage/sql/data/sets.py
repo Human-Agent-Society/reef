@@ -11,8 +11,18 @@ from sqlalchemy.engine import Connection
 
 from reef.core.work.data import check_owner
 from reef.storage.data.items import ItemGroup
-from reef.storage.data.sets import HOLD_ITEM_KINDS, ScenarioHold, ScenarioHolds, check_held, check_hold, held_sets
+from reef.storage.data.sets import (
+    HOLD_ITEM_KINDS,
+    ScenarioHold,
+    ScenarioHolds,
+    SetRevisionConflictError,
+    check_expected_instance_id,
+    check_held,
+    check_hold,
+    held_sets,
+)
 from reef.storage.data.task_collections import CollectionNotFoundError, TaskCollection, collection_benchmarks
+from reef.storage.data.tasks import SPLIT_NAMES
 from reef.storage.sql.data.database import SQLDataDatabase
 from reef.storage.sql.tables import IN_LIST_SIZE, batches
 
@@ -131,6 +141,28 @@ class ItemSets(ScenarioHolds):
                     found.setdefault(("benchmark", benchmark), set()).add((row.scenario, row.split))
         return found
 
+    def check_instances(
+        self, connection: Connection, owner: str, expected_instance_ids: Mapping[str, Mapping[str, str]]
+    ) -> None:
+        """Raise ``SetRevisionConflictError`` unless ``owner`` has, for each set kind and set name of
+        ``expected_instance_ids``, a stored set whose ``instance_id`` is the one that it maps the name to (RFC #2953).
+        The caller holds ``HOLDS_LOCK``, so no stored set is made or deleted until its write commits."""
+        table = self.database.stored_sets_table
+        for kind, expected in sorted(expected_instance_ids.items()):
+            found: dict[str, str] = {}
+            for chunk in batches(sorted(expected)):
+                statement = select(table.c.name, table.c.instance_id).where(
+                    table.c.owner == owner, table.c.kind == kind, table.c.name.in_(chunk)
+                )
+                found.update((str(row.name), str(row.instance_id)) for row in connection.execute(statement))
+            for name, instance_id in sorted(expected.items()):
+                actual = found.get(name)
+                if actual != instance_id:
+                    state = "absent" if actual is None else f"instance {actual!r}"
+                    raise SetRevisionConflictError(
+                        f"{kind} {name!r} of {owner!r} is {state}, not instance {instance_id!r}"
+                    )
+
     def collections_of(self, connection: Connection, owner: str) -> dict[str, TaskCollection]:
         """The collections of ``owner`` by name, in name order, read in the caller's transaction."""
         table = self.database.collections_table
@@ -237,6 +269,53 @@ class ItemSets(ScenarioHolds):
                     found[benchmark].append(item_id)
         return {benchmark: tuple(item_ids) for benchmark, item_ids in found.items()}
 
+    def benchmark_counts(self, owner: str, benchmarks: Sequence[str]) -> dict[str, int]:
+        """Map each requested benchmark to its current task count using ``set_counts`` in one read-only snapshot."""
+        check_owner(owner)
+        wanted = list(dict.fromkeys(benchmarks))
+        if not wanted:
+            return {}
+        with self.database.transaction(read_only=True) as connection:
+            counts = self.set_counts(connection, owner, "benchmark", wanted)
+        return {benchmark: counts.get(benchmark, 0) for benchmark in benchmarks}
+
+    def collection_task_counts(self, owner: str, collections: Mapping[str, Sequence[str]]) -> dict[str, int]:
+        """Map each collection name to its distinct task count, in one read-only snapshot.
+
+        The number of queries does not grow with the number of collections. ``set_counts`` counts the collections of
+        one benchmark. The others share one read of the members of their benchmarks, because a task of two benchmarks
+        counts once."""
+        check_owner(owner)
+        expanded = {name: set(benchmarks) for name, benchmarks in collections.items()}
+        single = {benchmark for benchmarks in expanded.values() if len(benchmarks) == 1 for benchmark in benchmarks}
+        shared = {benchmark for benchmarks in expanded.values() if len(benchmarks) > 1 for benchmark in benchmarks}
+        members: dict[str, set[str]] = {benchmark: set() for benchmark in shared}
+        item_sets = self.database.item_sets_table
+        with self.database.transaction(read_only=True) as connection:
+            counts = self.set_counts(connection, owner, "benchmark", single)
+            for chunk in batches(sorted(shared)):
+                statement = select(item_sets.c.name, item_sets.c.item_id).where(
+                    item_sets.c.owner == owner, item_sets.c.kind == "benchmark", item_sets.c.name.in_(chunk)
+                )
+                for benchmark, item_id in connection.execute(statement):
+                    members[benchmark].add(item_id)
+        return {
+            name: (
+                sum(counts.get(benchmark, 0) for benchmark in benchmarks)
+                if len(benchmarks) <= 1
+                else len(set().union(*(members[benchmark] for benchmark in benchmarks)))
+            )
+            for name, benchmarks in expanded.items()
+        }
+
+    def collection_counts(self, owner: str, benchmarks: Sequence[str]) -> tuple[dict[str, int], int]:
+        """``DataStore.collection_counts``: ``set_counts`` and ``collection_count`` in one read-only snapshot."""
+        check_owner(owner)
+        with self.database.transaction(read_only=True) as connection:
+            counts = self.set_counts(connection, owner, "benchmark", benchmarks)
+            total = self.collection_count(connection, owner, benchmarks)
+        return {benchmark: counts.get(benchmark, 0) for benchmark in benchmarks}, total
+
     def set_count(self, connection: Connection, owner: str, kind: str, name: str) -> int:
         """The number of items of ``owner`` in the set ``name`` of ``kind``."""
         return self.set_counts(connection, owner, kind, [name]).get(name, 0)
@@ -281,14 +360,20 @@ class ItemSets(ScenarioHolds):
             seen.update(connection.execute(id_statement).scalars())
         return len(seen)
 
-    def hold(self, owner: str, scenario: str, kind: str, name: str, split: str) -> ScenarioHold:
+    def hold(
+        self, owner: str, scenario: str, kind: str, name: str, split: str, *, expected_instance_id: str | None = None
+    ) -> ScenarioHold:
         check_owner(owner)
         check_hold(scenario, kind, name, split)
+        if expected_instance_id is not None:
+            check_expected_instance_id(kind, expected_instance_id)
         holds = self.database.holds_table
         with self.database.transaction() as connection:
-            # No item joins or leaves the set, and no collection changes, until this commits, and each new use gets
-            # its sequence under the scenario's lock (RFC #1219).
+            # No item joins or leaves the set, no stored set is made or deleted, and no collection changes, until
+            # this commits, and each new use gets its sequence under the scenario's lock (RFC #1219).
             self.database.lock_scenarios(connection, owner, [HOLDS_LOCK])
+            if expected_instance_id is not None:
+                self.check_instances(connection, owner, {kind: {name: expected_instance_id}})
             self.database.lock_scenarios(connection, owner, [scenario])
             collections = self.collections_of(connection, owner)
             if kind == "collection" and name not in collections:
@@ -361,11 +446,22 @@ class ItemSets(ScenarioHolds):
             ScenarioHold(scenario, row.kind, row.name, row.split, counts[row.kind].get(row.name, 0)) for row in rows
         )
 
-    def holders(self, owner: str, kind: str, names: Sequence[str]) -> tuple[str, ...]:
+    def holders(self, owner: str, kind: str, names: Sequence[str], *, split: str | None = None) -> tuple[str, ...]:
         check_owner(owner)
+        if split is not None and split not in SPLIT_NAMES:
+            raise ValueError(f"a hold's split is one of {', '.join(SPLIT_NAMES)}")
         with self.database.transaction(read_only=True) as connection:
             holds = self.holds_of(connection, owner, {kind: names})
-        return tuple(sorted({scenario for held in holds.values() for scenario, _ in held}))
+        return tuple(
+            sorted(
+                {
+                    scenario
+                    for held in holds.values()
+                    for scenario, hold_split in held
+                    if split is None or hold_split == split
+                }
+            )
+        )
 
     def holds_of_set_in(
         self,

@@ -32,8 +32,10 @@ from reef.storage.scenario.record_items import (
 )
 from reef.storage.scenario.records import AppendResult, RecordConflictError
 from reef.storage.scenario.store import ScenarioSettings
+from reef.storage.sql.data import reads
 from reef.storage.sql.data.store import SQLiteDataStore
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+from reef.storage.sql.tables import batches
 
 
 def record(record_id: str, request_type: RequestType = RequestType.REPORT, **payload) -> AgentRecord:
@@ -422,29 +424,54 @@ def test_append_many_hashes_fresh_record_once_and_skips_empty_read_many(item_rec
 
 
 @pytest.mark.unit
-def test_append_new_record_hashes_once_and_skips_empty_read_many(item_records, monkeypatch: pytest.MonkeyPatch):
-    from reef.storage.scenario import record_items as record_items_module
+def test_trajectory_reads_use_constant_queries_and_skip_content_json(
+    item_records, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sqlalchemy.event
 
-    digest_calls = 0
-    original_digest = record_items_module.record_digest
+    for turns in range(1, 7):
+        item_records.append(conversation(f"call-{turns}", turns))
+    statements: list[str] = []
 
-    def counting_digest(content):
-        nonlocal digest_calls
-        digest_calls += 1
-        return original_digest(content)
+    def capture(conn, cursor, statement, parameters, context, executemany):
+        statements.append(statement)
 
-    read_many_calls: list[list[str]] = []
-    original_read_many = item_records.data.read_many
+    engine = item_records.data.engine
+    sqlalchemy.event.listen(engine, "before_cursor_execute", capture)
+    try:
+        statements.clear()
+        links = item_records.links("math", ["call-6"])
+        assert links["call-6"].parent == "call-5"
+        assert not any("content_json" in sql for sql in statements)
 
-    def spy_read_many(owner: str, item_ids, *, content: bool = True):
-        batch = list(item_ids)
-        read_many_calls.append(batch)
-        return original_read_many(owner, batch, content=content)
+        statements.clear()
+        one = item_records.trajectory("math", "call-2")
+        one_count = len(statements)
+        assert one == ("call-1", "call-2")
+        assert not any("content_json" in sql for sql in statements)
 
-    monkeypatch.setattr(record_items_module, "record_digest", counting_digest)
-    monkeypatch.setattr(item_records.data, "read_many", spy_read_many)
+        statements.clear()
+        deep = item_records.trajectory("math", "call-6")
+        assert deep == ("call-1", "call-2", "call-3", "call-4", "call-5", "call-6")
+        assert len(statements) == one_count
+        assert not any("content_json" in sql for sql in statements)
 
-    item_records.append(plain("fresh"))
-    assert digest_calls == 0
-    assert read_many_calls == []
-    assert item_records.data.read_many("acme", []) == ()
+        statements.clear()
+        batched = item_records.trajectories("math", ["call-3", "call-6", "missing"])
+        assert batched == {
+            "call-3": ("call-1", "call-2", "call-3"),
+            "call-6": ("call-1", "call-2", "call-3", "call-4", "call-5", "call-6"),
+        }
+        assert len(statements) == one_count
+
+        # An ancestor that retention removed is left out, and its lookup takes no query of its own.
+        monkeypatch.setattr(reads, "batches", lambda values: batches(values, 1))
+        assert item_records.data.delete(item_records.owner, "math/call-3")
+        statements.clear()
+        assert item_records.trajectory("math", "call-2") == ("call-1", "call-2")
+        short_count = len(statements)
+        statements.clear()
+        assert item_records.trajectory("math", "call-6") == ("call-1", "call-2", "call-4", "call-5", "call-6")
+        assert len(statements) == short_count
+    finally:
+        sqlalchemy.event.remove(engine, "before_cursor_execute", capture)

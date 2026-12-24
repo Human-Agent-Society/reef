@@ -565,6 +565,22 @@ def test_harness_training_backend_does_not_require_gpu_dependencies() -> None:
     )
 
 
+def test_client_commands_do_not_load_the_service_stack() -> None:
+    # A client command calls a running Reef over HTTP, or signs a token. Only ``reef serve`` runs the services.
+    _assert_isolated_import(
+        "import sys\n"
+        "from reef.cli import main\n"
+        "for command in ('token', 'recipe', 'scenario'):\n"
+        "    try:\n"
+        "        main([command, '--help'])\n"
+        "    except SystemExit as stopped:\n"
+        "        assert stopped.code == 0, command\n"
+        "    assert f'reef.deploy.{command}_cli' in sys.modules\n"
+        "    stack = ('reef.config.settings', 'reef.control', 'reef.train', 'reef.deploy.orchestrator', 'sqlalchemy')\n"
+        "    assert not [name for name in sys.modules if name.startswith(stack)], command\n"
+    )
+
+
 def test_public_service_assembly_and_local_execution_do_not_load_cloud_sandbox_providers() -> None:
     _assert_isolated_import(
         "import sys\n"
@@ -925,17 +941,12 @@ def test_task_generation_contracts_do_not_depend_on_their_consumers() -> None:
             assert _imports_of(imported, dependency) == [], module_name
 
 
-def test_execution_package_has_no_legacy_entry_points() -> None:
-    for name in ("sandbox", "background_jobs.py", "processes.py"):
-        assert not (REPO_ROOT / "reef" / name).exists()
-    assert module_imports(source_of("reef.execution")) == ()
-
-
-def test_execution_jobs_depend_only_on_processes_and_lifecycle() -> None:
+def test_execution_jobs_depend_only_on_processes_lifecycle_and_the_cancellation_wait() -> None:
     # Keep the shared worker independent of the sandbox subsystem.
     assert all(
         target.split(".")[0] in sys.stdlib_module_names
         or target.startswith(("reef.execution.processes.", "reef.execution.lifecycle."))
+        or target == "reef.core.cancellation.wait_ended"
         for target in module_imports(source_of("reef.execution.jobs"))
     )
 

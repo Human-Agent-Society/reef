@@ -13,8 +13,9 @@ from types import SimpleNamespace
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from tests.support.artifact_evaluations import AUTH, TOKEN, ArtifactRuntime, created, finished, taken
+from tests.support.harbor_tasks import task_for
+from tests.support.polling import WAIT_SECONDS
 from tests.support.runtime_stubs import served_weights_live
-from tests.support.task_service_stubs import task_for
 from tests.support.trajectory_uploads import dispatcher_for
 
 from reef.control.api.app import assemble_evaluations, create_app
@@ -638,8 +639,17 @@ def test_retention_keeps_the_items_of_an_evaluation_until_the_retention_after_it
     sweeper.retention_seconds = 100.0
 
     def sweep_at(now: float) -> set[str]:
-        monkeypatch.setattr(work_retention, "time", SimpleNamespace(time=lambda: now))
-        sweeper.sweep()
+        # The queue's clock is an hour ahead of this process's clock, which gives an evaluation its end.
+        with monkeypatch.context() as patched:
+            patched.setattr(work_retention, "time", SimpleNamespace(time=lambda: now))
+            # Only the sweep sees that time: a worker would find its lease expired.
+            sweeping = threading.get_ident()
+            patched.setattr(
+                queue.database,
+                "current_time",
+                lambda: now + 3600 if threading.get_ident() == sweeping else time.time(),
+            )
+            sweeper.sweep()
         return {item.id for item in queue.items(EVALUATIONS_QUEUE, scenario="s")}
 
     async def run() -> None:
@@ -681,24 +691,37 @@ def test_a_rollout_refused_for_capacity_lets_a_ready_sibling_run_and_runs_after_
             artifact_id = await created(client, tmp_path, "large", "small")
             body = {"artifact_id": artifact_id, "harness": {"name": "terminus-2"}, "max_concurrent_rollouts": 1}
             evaluation_id = evaluations.start("s", body).evaluation_id
-            large = await taken(queue, "refused")
-            worker.defer(large, "waiting for sandbox capacity: no node has 12 vCPUs free")
-            wait_ends = queue.read(EVALUATIONS_QUEUE, large.id).available_at
-            assert wait_ends >= large.started_at + worker.first_deferral_seconds
-            # The refused rollout holds no place of the limit, so the ready sibling runs during its wait.
-            evaluations.results.settle("s", evaluation_id)
-            small = await taken(queue, "sibling")
+            large = small = await taken(queue, "refused")
+            deferrals = 0
+            while small.id == large.id:
+                # On a slow machine, the wait can end before the sibling is taken. A new refusal waits twice as long.
+                large = small
+                worker.defer(large, "waiting for sandbox capacity: no node has 12 vCPUs free")
+                deferrals += 1
+                wait_ends = queue.read(EVALUATIONS_QUEUE, large.id).available_at
+                assert wait_ends >= large.started_at + worker.first_deferral_seconds
+                # The refused rollout holds no place of the limit, so the ready sibling runs during its wait.
+                evaluations.results.settle("s", evaluation_id)
+                small = await taken(queue, "refused")
+                assert small.id != large.id or time.time() >= wait_ends
             assert small.id == rollout_item_id(evaluation_id, 1, 0)
             assert queue.take(EVALUATIONS_QUEUE, "competing", [EVALUATION_ROLLOUT_KIND]) is None
-            queue.finish(EVALUATIONS_QUEUE, small.id, "sibling", {"score": RolloutScore(0.0).to_json()})
+            queue.finish(EVALUATIONS_QUEUE, small.id, "refused", {"score": RolloutScore(0.0).to_json()})
             evaluations.results.settle("s", evaluation_id)
-            # On a slow machine, the wait can be over here. Whoever takes the rollout gets it after its wait, as below.
-            early = queue.take(EVALUATIONS_QUEUE, "placed", [EVALUATION_ROLLOUT_KIND])
-            # No rollout changes when the wait ends: the results thread settles at that time by itself.
-            again = early or await taken(queue, "placed")
+            # No rollout changes when the wait ends: the results thread settles at that time by itself. The polls go on
+            # during the wait, so that a take before its end fails here.
+            again = queue.take(EVALUATIONS_QUEUE, "placed", [EVALUATION_ROLLOUT_KIND])
+            while again is None:
+                assert time.time() < wait_ends + WAIT_SECONDS, "the refused rollout does not come back"
+                await asyncio.sleep(0.05)
+                again = queue.take(EVALUATIONS_QUEUE, "placed", [EVALUATION_ROLLOUT_KIND])
             assert time.time() >= wait_ends
-            assert (again.id, again.attempt_count, again.stopped_attempt_count) == (large.id, 2, 1)
-            assert again.deferred_attempt_count == 1, "the wait keeps its deferral count"
+            assert (again.id, again.attempt_count, again.stopped_attempt_count) == (
+                large.id,
+                deferrals + 1,
+                deferrals,
+            )
+            assert again.deferred_attempt_count == deferrals, "the wait keeps its deferral count"
             queue.finish(EVALUATIONS_QUEUE, again.id, "placed", {"score": RolloutScore(1.0).to_json()})
             ended = await finished(client, evaluation_id)
             assert (ended["state"], ended["mean_score"]) == ("finished", 0.5)

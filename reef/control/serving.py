@@ -9,7 +9,6 @@ from typing import Any
 from reef.artifact.artifact import ArtifactNotFoundError, SnapshotNotRestorableError
 from reef.control.recipe.rounds.loop import RoundActivation, RoundChoiceError, RoundKeepsActiveError
 from reef.control.scenario.commit_artifacts import ComponentArtifact
-from reef.control.scenario.harness_parts import unreviewed_changes
 from reef.control.scenario.registry import ScenarioRegistry
 from reef.control.scenario.scenario import Scenario
 from reef.control.workers.served_models import ServedModelsPublisher
@@ -57,9 +56,7 @@ class ScenarioServing(RoundActivation):
     ) -> None:
         """Serve the candidate that a round of the scenario's recipe run chose (``RoundLoop``).
 
-        The errors of ``Scenario.resolve_artifact``, for the choice or for the active artifact that it is compared
-        with, become ``RoundChoiceError``. For an artifact of files, ``unreviewed_changes`` compares it with the active
-        one: ``propose`` compared it with the one that was active then, which can be another one. The checks and the
+        The errors of ``Scenario.resolve_artifact`` for the choice become ``RoundChoiceError``. The checks and the
         activation are in one hold of the scenario's lock and of its operation lock, so neither a person nor a
         training commit activates an artifact in between.
         """
@@ -71,20 +68,10 @@ class ScenarioServing(RoundActivation):
                 active = status[name]["active"]
                 if active not in (replaces, artifact_id):
                     raise RoundKeepsActiveError(f"another artifact, {active}, was activated while the round was open")
-                before = None
-                has_files = name == current.components.files_component
                 try:
-                    after = current.resolve_artifact(artifact_id, name)[1]
-                    if has_files and active is not None:
-                        before = current.resolve_artifact(active, name)[1]
+                    current.resolve_artifact(artifact_id, name)
                 except (ValueError, ArtifactNotFoundError, SnapshotNotRestorableError) as exc:
                     raise RoundChoiceError(str(exc)) from exc
-                waiting = unreviewed_changes(current, name, before, after) if has_files else []
-                if waiting:
-                    raise RoundKeepsActiveError(
-                        f"it changes {', '.join(waiting)} of the artifact that is active now: such a change waits for "
-                        "a person's review"
-                    )
                 current.artifact_changes.activate(artifact_id, name)
             self.publish_selection(current)
 

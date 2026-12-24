@@ -477,9 +477,9 @@ def test_a_replica_has_the_writers_copy_when_the_writer_replaces_the_file_while_
 
     # The replica writes nothing, also after a rollout whose steps were all skipped.
     files = {file.name: file.read_bytes() for file in tmp_path.iterdir()}
-    replica.record_skipped_rollout(restarted_actor(2))
+    replica.record_skipped_rollout(restarted_actor(2).weights_backuper.get)
     assert {file.name: file.read_bytes() for file in tmp_path.iterdir()} == files
-    writer.record_skipped_rollout(restarted_actor(2))
+    writer.record_skipped_rollout(restarted_actor(2).weights_backuper.get)
     assert json.loads(metadata_path(path).read_text())["held_rollouts"] == [2, 3]
 
 
@@ -549,7 +549,7 @@ def test_a_rollout_whose_steps_were_all_skipped_moves_the_copy_in_no_worker(
         # Every step of the rollout is skipped, so its checkpoint will hold the same weights. The record does not write
         # the weights of the copy again.
         weights_file = path.stat().st_ino, path.stat().st_mtime_ns, path.read_bytes()
-        copy.record_skipped_rollout(actor)
+        copy.record_skipped_rollout(actor.weights_backuper.get)
         assert (path.stat().st_ino, path.stat().st_mtime_ns, path.read_bytes()) == weights_file
         assert sorted(file.name for file in path.parent.iterdir()) == ["rank-0.pt", "rank-0.pt.meta.json"]
         # The next job starts from the checkpoint before the rollout if the save fails, if the job is cancelled, or if
@@ -583,7 +583,7 @@ def test_a_retry_that_trains_a_skipped_rollout_moves_the_copy_after_it(
     teacher_weight(worker.KeptCopy(0.5, path), JobActor(weight=1.0, trained_samples=0, **options))
     copy, actor = worker.KeptCopy(0.5, path), restarted_actor(0, **options)
     assert teacher_weight(copy, actor) == 1.5
-    copy.record_skipped_rollout(actor)
+    copy.record_skipped_rollout(actor.weights_backuper.get)
 
     # The save fails. The job trains rollout 1 again from rollout 0, and no step is skipped this time.
     retry = restarted_actor(0, **options)
@@ -609,7 +609,7 @@ def save_skipped_rollouts(path: Path, last_rollout: int, **options: Any) -> None
     for rollout_id in range(1, last_rollout + 1):
         actor.training_rollout_id = rollout_id
         assert teacher_weight(copy, actor) == 1.5
-        copy.record_skipped_rollout(actor)
+        copy.record_skipped_rollout(actor.weights_backuper.get)
 
 
 @pytest.mark.unit
@@ -639,7 +639,7 @@ def test_a_retry_replaces_the_rollouts_whose_numbers_it_trains_again(
     for rollout_id in range(1, skipped_retries + 1):
         actor.training_rollout_id = rollout_id
         assert teacher_weight(copy, actor) == 1.5
-        copy.record_skipped_rollout(actor)
+        copy.record_skipped_rollout(actor.weights_backuper.get)
     trained_rollout = skipped_retries + 1
     actor.training_rollout_id = trained_rollout
     assert teacher_weight(copy, actor) == 1.5
@@ -684,13 +684,13 @@ def test_skipped_rollouts_leave_every_bit_of_the_copy(tmp_path, update_rate: flo
     expected = copy.weights["w"].clone()
 
     for rollout_id in range(2, 12):
-        copy.record_skipped_rollout(actor)
+        copy.record_skipped_rollout(actor.weights_backuper.get)
         actor.training_rollout_id = rollout_id
         teacher_weight(copy, actor)
     assert torch.equal(copy.weights["w"], expected)
 
     # A new worker has the same copy.
-    copy.record_skipped_rollout(actor)
+    copy.record_skipped_rollout(actor.weights_backuper.get)
     new_copy = worker.KeptCopy(update_rate, path)
     new_actor = JobActor(weight=0.0, trained_samples=8, loaded_rollout=11, trains_rollout=12)
     new_actor.model["w"].copy_(actor.model["w"])
@@ -753,7 +753,7 @@ def test_a_skipped_rollout_moves_the_copy_only_if_it_changed_an_expert_bias(
         actor.model[EXPERT_BIAS].fill_(saved_biases[rollout_id])
         # Slime does this at the end of each rollout.
         actor.weights_backuper.backup(worker.ACTOR_TAG)
-        copy.record_skipped_rollout(actor)
+        copy.record_skipped_rollout(actor.weights_backuper.get)
         # A new worker goes on as the live one does. If the training service refused the new checkpoint, it trains the
         # rollout again with the same copy.
         assert new_worker_pass(rollout_id) == expected[rollout_id - 1]
@@ -772,7 +772,7 @@ def pipeline_stage(rank: int, root: str) -> None:
     rendezvous, limit = f"file://{root}/ranks", timedelta(seconds=60)
     torch.distributed.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=limit)
     slime_groups = ModuleType("slime.utils.distributed_utils")
-    slime_groups.get_gloo_group = lambda: torch.distributed.group.WORLD  # type: ignore[attr-defined]
+    vars(slime_groups)["get_gloo_group"] = lambda: torch.distributed.group.WORLD
     sys.modules[slime_groups.__name__] = slime_groups
     biases = {EXPERT_BIAS: torch.tensor([0.0])} if rank == 0 else {}
     path = Path(root) / f"rank-{rank}.pt"
@@ -788,7 +788,7 @@ def pipeline_stage(rank: int, root: str) -> None:
             for bias in biases.values():
                 bias.fill_(2.0)
             actor.weights_backuper.backup(worker.ACTOR_TAG)
-            copy.record_skipped_rollout(actor)
+            copy.record_skipped_rollout(actor.weights_backuper.get)
             # A new worker reads the same decision from its own file, without the other stage.
             new_actor = restarted_actor(rollout_id, skipped_rollouts=rollout_id)
             new_actor.model.update({name: bias.clone() for name, bias in biases.items()})
@@ -1237,7 +1237,7 @@ def test_kept_copy_zero_rate_writes_weights_once_and_skips_torch_load_on_mismatc
 
     monkeypatch.setattr(torch, "load", forbid_load)
     other_branch = JobActor(weight=9.0, trained_samples=40, loaded_rollout=7, trains_rollout=8)
-    assert not worker.KeptCopy(0.5, path).read_kept(other_branch, 40)
+    assert not worker.KeptCopy(0.5, path).read_kept(other_branch.args, other_branch.training_rollout_id, 40)
     assert other_branch.model["w"][0].item() == 9.0
 
     # A replica rank with writes_kept=False never writes to disk.

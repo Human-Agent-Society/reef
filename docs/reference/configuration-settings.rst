@@ -56,7 +56,7 @@ The Reef server: its address, authentication and scenario limits.
        Unload a scenario that is idle for this many seconds. The next request loads it again. Default: never.
 
    ``reef.max-loaded-scenarios`` : integer : unset
-       Maximum loaded scenarios. At the limit, the idle scenario with the oldest use unloads. Default: no limit.
+       Maximum loaded scenarios. At the limit, the idle scenario with the oldest use unloads. Default: no limit. With SQLite, each loaded scenario keeps about four files open.
 
    ``reef.max-scenarios`` : integer : unset
        Maximum registered scenarios. Default: no limit.
@@ -259,10 +259,10 @@ Request providers and engines that serve trained weights.
        The settings of a module:Factory serving runtime; refused without one.
 
    ``inference.max-loaded-adapters`` : integer : 1
-       Adapters the serving engines keep resident when the snapshots are PEFT adapters. Set at least the number of training scenarios; one more lets a new adapter load beside the served one.
+       Adapters the serving engines keep resident when the snapshots are PEFT adapters. Set at least the number of training scenarios; one more lets a new adapter load beside the served one, without a pause of generation.
 
    ``inference.prefix-sharing`` : boolean : unset
-       Share the engines' prefix cache among requests on the same snapshot. Default: true for serving engines; false turns the prefix cache off. The engines finish their requests and clear the cache before each snapshot load.
+       Share the engines' prefix cache among requests on the same snapshot. Default: true for serving engines; false turns the prefix cache off. The engines finish their requests and clear the cache before each load that pauses them. An adapter that loads beside the others keeps the cache, which holds the prefixes of each adapter apart.
 
    ``inference.upstream-url`` : string : unset
        Upstream provider base URL, without the /v1 suffix.

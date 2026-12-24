@@ -130,10 +130,18 @@ Starts an evaluation and returns at once. `Read an evaluation`_ gives its state 
 
    ``start_id`` : string
        An idempotency key of at most 256 characters. The same body returns the same evaluation, also after a restart.
-       IDs that start with ``recipe:`` are reserved for recipes.
+       IDs that start with ``recipe:`` are reserved for recipes. The ``labels`` are part of the body.
+
+   ``labels`` : object : {}
+       Your own names and values, such as ``{"title": "Nightly math", "team": "evals"}``. At most 16. A name has 1 to 64
+       lowercase letters, digits, ``_``, ``.`` or ``-``, with a letter or a digit first. A value is one line of 1 to 256
+       characters, not all spaces and without a control character such as a tab. Reef returns the labels and does not
+       read them. It does not check that they are true, so do not use a label to decide who may do something. They
+       cannot change after the start.
 
 ``supersede_older`` is a field of automatic evaluations only (``artifact_evaluation`` of `POST .../update
-<http-api-scenarios.rst#post-reef-scenarios-scenario-update>`__). Here, Reef refuses it with 400.
+<http-api-scenarios.rst#post-reef-scenarios-scenario-update>`__). Here, Reef refuses it with 400. An automatic
+evaluation takes no ``labels``.
 
 An evaluation without an artifact takes no ``component``, ``serving_config`` or ``stop_when_decided``. With ``oracle``
 or ``nop``, it takes no ``log_probs`` either.
@@ -172,6 +180,9 @@ or ``nop``, it takes no ``log_probs`` either.
        ``{trainer, call_id}`` when a script of a recipe round started it; null for a client and for an automatic
        evaluation. ``trainer`` is ``round/<component>``, and ``call_id`` the ID of the call. A client cannot set it.
 
+   ``labels`` : object
+       The labels of the request, ``{}`` without any.
+
 **Errors:**
 
 .. container:: errors
@@ -205,7 +216,7 @@ or ``nop``, it takes no ``log_probs`` either.
                    "task_names": ["sum-391"], "rollouts_per_task": 2, "sandbox": "docker", "max_concurrent_rollouts": null,
                    "max_failed_fraction": null, "collection": null, "log_probs": false},
        "created_at": 1767000000.0, "finished_at": null, "policy_evaluation": null, "mean_score": null,
-       "benchmark_scores": [], "error": null, "recipe_call": null}
+       "benchmark_scores": [], "error": null, "recipe_call": null, "labels": {}}
 
 Harnesses
 ~~~~~~~~~
@@ -682,7 +693,7 @@ In progress that an older Reef kept, ``failed_by_cause`` is null, and ``trial_en
                    "task_names": ["sum-391"], "rollouts_per_task": 2, "sandbox": "docker", "max_concurrent_rollouts": null,
                    "max_failed_fraction": null, "collection": null, "log_probs": false},
        "created_at": 1767000000.0, "finished_at": null, "policy_evaluation": null, "mean_score": null,
-       "benchmark_scores": [], "error": null, "recipe_call": null,
+       "benchmark_scores": [], "error": null, "recipe_call": null, "labels": {},
        "progress": {"total": 2, "ended": 1, "scored": 1, "failed": 0, "failed_by_cause": {}, "scored_share": 0.5,
                     "cancelled": 0, "running": 1, "trial_end_known": 1, "timed_out": 0, "truncated": 0, "mean_score": 1.0,
                     "eta_seconds": 340.0, "benchmarks": []}}
@@ -935,12 +946,15 @@ List a rollout's calls
 Lists the model calls of a rollout without their bodies, by attempt and by the time they ended. An agent call appears
 when it ends, a verifier call after its attempt.
 
-**Request:** no body. Query parameter:
+**Request:** no body. Query parameters:
 
 .. container:: config
 
    ``caller`` : string : agent
-       ``agent`` or ``verifier``.
+       ``agent`` or ``verifier`` (`Calls that a verifier writes`_).
+
+   ``conversations`` : boolean : false
+       Whether each call has its ``conversation``.
 
 **Response:** 200 with ``scenario``, ``evaluation_id``, ``task_index``, ``repeat`` and ``calls``. A call has:
 
@@ -979,12 +993,17 @@ when it ends, a verifier call after its attempt.
    ``tool_calls`` : integer or null
        The tool calls of the reply.
 
+   ``conversation`` : integer or null
+       The number of its conversation in the attempt, from 0, as in `Build a rollout's trajectories`_. Null for a call
+       that failed or that a retry replaced. Only with ``conversations=true``. The number of a call can change while
+       the rollout runs.
+
 **Errors:**
 
 .. container:: errors
 
    400
-       Another ``caller``, or a path number that is not an integer.
+       Another ``caller`` or ``conversations``, or a path number that is not an integer.
    404
        An unknown evaluation.
 
@@ -1060,6 +1079,63 @@ Reads one call with its request and its response.
        "response": {"choices": [{"message": {"role": "assistant", "content": "I run them now."},
                                  "finish_reason": "stop"}]}}
 
+Calls that a verifier writes
+----------------------------
+
+The verifier of a task can ask a model of its own, such as a judge. Reef does not see these calls. To show them with the
+rollout, the verifier writes them to ``/logs/verifier/judge/``. Both files are optional:
+
+- ``calls.jsonl`` holds one JSON object on each line, in the order in which the calls ended.
+- ``trajectory*.json`` holds one ATIF document in each file, such as the trajectory of a judge that is an agent.
+
+Reef reads the files after each attempt, also when the verifier failed. They are for people to read and never change
+the score. Reef does not find the files of a task with ``[[steps]]``: Harbor moves them to a directory of each step.
+
+A line of ``calls.jsonl`` has these keys. Reef ignores other keys:
+
+.. container:: config
+
+   ``request`` : object : required
+       The JSON body that the verifier sent.
+
+   ``response`` : object or null : null
+       The JSON body that it got, also of an error. For an answer that is no JSON object, write ``{"raw": "<text>"}``.
+
+   ``started_at`` : number : required
+       When the call started, in Unix seconds.
+
+   ``duration_s`` : number : required
+       How long it took, in seconds from 0.
+
+   ``status`` : integer : 200
+       The HTTP status of the answer, from 100.
+
+   ``path`` : string : /v1/chat/completions
+       The path of the model API. It says how Reef reads the reply and the token counts.
+
+   ``label`` : string or null : null
+       A name for the reader, of 1 to 200 characters, such as ``judge:quality``.
+
+.. container:: example
+
+   .. code:: json
+
+      {"request": {"model": "judge", "messages": [{"role": "user", "content": "Grade the answer from 1 to 5."}]},
+       "response": {"choices": [{"index": 0, "message": {"role": "assistant", "content": "4"}, "finish_reason": "stop"}]},
+       "started_at": 1767000120.5, "duration_s": 1.4, "status": 200, "label": "judge:quality"}
+
+Write each object on one line. Escape every character that is not ASCII, as ``json.dumps`` of Python does by default.
+Reef also ends a line at some other characters, such as U+2028. It cannot keep a call with a lone surrogate, such as
+``"\ud83d"``.
+
+Reef reads at most 32 MiB of these files for each attempt, ``calls.jsonl`` first and then the trajectory files by name.
+It keeps at most 2000 calls. It skips these, and logs their number:
+
+- a line that is no such call, and each call after the first 2000;
+- a file that is larger than what is left of the 32 MiB, as a whole;
+- a trajectory file that is no ATIF document;
+- a symbolic link.
+
 Build a rollout's trajectories
 ------------------------------
 
@@ -1072,16 +1148,22 @@ Build a rollout's trajectories
 Builds the ATIF trajectories of a rollout from its calls with status 200. A call continues a conversation when its
 messages start with all messages of an earlier call. A retry that replaced a call drops the replaced one.
 
-**Request:** no body. Query parameter:
+**Request:** no body. Query parameters:
 
 .. container:: config
 
    ``caller`` : string : agent
        ``agent`` or ``verifier``.
 
+   ``attempt``, ``conversation`` : integer
+       Build only this conversation of this attempt. Give both or neither. `List a rollout's calls`_ with
+       ``conversations=true`` gives the numbers. Use them for a rollout with many calls: the whole answer grows with
+       its calls.
+
 **Response:** 200 with ``scenario``, ``evaluation_id``, ``task_index``, ``repeat`` and ``trajectories``, by attempt and
-conversation. The list is empty when the queue no longer holds the rollout. With ``caller=verifier``, the trajectory
-files that the verifier of an attempt wrote come before its calls. Each trajectory has these fields in ``extra.reef``:
+conversation. The list is empty when the queue no longer holds the rollout, or when the attempt has no such
+conversation. With ``caller=verifier``, the trajectory files that the verifier of an attempt wrote come before its
+calls; a read of one conversation leaves these files out. Each trajectory has these fields in ``extra.reef``:
 
 .. container:: config
 
@@ -1121,7 +1203,8 @@ files that the verifier of an attempt wrote come before its calls. Each trajecto
 .. container:: errors
 
    400
-       Another ``caller``, or a path number that is not an integer.
+       Another ``caller``, a path number that is not an integer, or an ``attempt`` below 1, a ``conversation`` below 0
+       or one of them without the other.
    404
        An unknown evaluation.
 

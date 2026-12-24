@@ -30,9 +30,10 @@ from tests.control.recipe.support import (
     train_job,
 )
 from tests.support.conversations import conversation
+from tests.support.harbor_tasks import task_for
 from tests.support.recipe_files import GENERATED_TASKS_MOUNT, flat_config, generated_task_recipe
 from tests.support.runtime_stubs import STUB_ROOT, StubTrainingComponent
-from tests.support.task_service_stubs import StandInGenerator, task_for
+from tests.support.task_service_stubs import StandInGenerator
 
 from reef.control.recipe.base import WeightTrainingRecipe
 from reef.control.recipe.errors import RecipeConfigError
@@ -81,7 +82,6 @@ from reef.storage.scenario.record_items import ItemRecordStore, used_records_nam
 from reef.storage.scenario.records import RecordStore
 from reef.storage.scenario.samples import consumed_sample_id, stage_item_id
 from reef.storage.scenario.store import ScenarioStore
-from reef.train.component import TrainingComponent
 from reef.train.jobs.generated_tasks import GeneratedTaskJobData
 
 MODULE = "tests.control.recipe.test_generated_tasks"
@@ -1018,10 +1018,7 @@ def test_a_round_reads_the_stored_calls_of_each_session_at_once_and_leaves_out_o
     # The round reads the stored calls of each session in one read, in session order and call order. The trainer
     # reads only each report's reference alone, to check that it is stored.
     assert counted.batches == [
-        ("other/x-1", "other/x-2"),
-        ("other/y-1", "other/y-2"),
-        ("a-1", "a-2", "a-3"),
-        ("b-1", "b-2"),
+        ("other/x-1", "other/x-2", "other/y-1", "other/y-2", "a-1", "a-2", "a-3", "b-1", "b-2"),
     ]
     assert counted.reads == ["other/x-2", "other/y-2", "a-3", "b-2"]
     # Session x is left out, and the other sessions go to the generator in order, y with the IDs of its origin.
@@ -1112,11 +1109,10 @@ def training_recipe(**fields: Any) -> WeightTrainingRecipe:
     return generated_task_recipe({"data": {"job_parameters": {"rollout": ROLLOUT}, **fields}})
 
 
-def training_live(component: TrainingComponent | None = None) -> LiveObjects:
-    """The live objects that ``training_recipe`` runs on: a proxy runtime and ``component``, a stub by default."""
+def training_live() -> LiveObjects:
+    """The live objects that ``training_recipe`` runs on: a proxy runtime and the facts of a stub component."""
     runtime = InferenceProxyRuntime(model_path="Qwen/Qwen3-8B", base_url="http://127.0.0.1:8000")
-    training_component = StubTrainingComponent() if component is None else component
-    return LiveObjects(runtime=runtime, training=training_component)
+    return LiveObjects(runtime=runtime, training=StubTrainingComponent().facts)
 
 
 def test_the_recipe_binds_the_objective_and_its_stages() -> None:
@@ -1137,20 +1133,6 @@ def test_the_recipe_binds_the_objective_and_its_stages() -> None:
     assert isinstance(classic.jobs, GeneratedTaskJobData)
     assert (built.facts.job_samples, built.facts.buffer_size) == (1, 4), "a job takes one to four tasks"
     built.close()
-
-
-@pytest.mark.parametrize("job_parameters", [None, {}, {"rollout": 4}])
-def test_the_recipe_refuses_jobs_without_the_rollout_job_parameter(job_parameters: Any) -> None:
-    with pytest.raises(RecipeConfigError, match=r"needs the rollout parameter as an object"):
-        check_recipe_objects(training_recipe(job_parameters=job_parameters), training_live())
-
-
-def test_the_recipe_refuses_a_training_component_that_runs_no_task_jobs() -> None:
-    class TrajectoryOnly(StubTrainingComponent):
-        check_task_jobs = TrainingComponent.check_task_jobs
-
-    with pytest.raises(RecipeConfigError, match="the stub training component trains no task jobs"):
-        check_recipe_objects(training_recipe(), training_live(TrajectoryOnly()))
 
 
 def generated_pipeline_recipe(environ: Mapping[str, str], pipeline: Mapping[str, Any]) -> WeightTrainingRecipe:

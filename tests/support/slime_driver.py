@@ -229,7 +229,7 @@ def stub_slime_parser(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> list[t
     )
     # The LoRA module loads Megatron's LoRA stack; the component reads only whether the actor trains one.
     lora = types.ModuleType("reef.train.slime_backend.reef_adapters.megatron.lora")
-    lora.megatron_lora_enabled = lambda args: False  # type: ignore[attr-defined]
+    vars(lora)["megatron_lora_enabled"] = lambda args: False
     monkeypatch.setitem(sys.modules, lora.__name__, lora)
     return calls
 

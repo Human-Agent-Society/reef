@@ -16,9 +16,9 @@ from typing import Any
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
+from tests.support.harbor_tasks import task_for
 from tests.support.job_data import job_data_ref
 from tests.support.polling import async_wait_for_value
-from tests.support.task_service_stubs import task_for
 from tests.support.trajectory_uploads import (
     TOKEN,
     atif,
@@ -135,6 +135,40 @@ def test_an_import_from_a_uri_stores_tasks_and_trajectories_and_an_export_writes
         # An export's scenario is a string or null: another value is refused before the export is queued.
         refused = await client.post(f"{DATA}/exports", headers=AUTH, json={"uri": exported.as_uri(), "scenario": 5})
         assert refused.status == 400 and "scenario is a string or null" in await refused.text()
+
+    served(dispatcher, check)
+
+
+def test_an_import_stores_its_items_only_while_each_expected_set_instance_is_current(tmp_path: Path) -> None:
+    tasks = tmp_path / "source-tasks"
+    for name in ("task-a", "task-b"):
+        write_harbor_task(task_for(name, "record-1", 9000), tasks)
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
+
+    async def check(client: TestClient) -> None:
+        made = await client.post(f"{DATA}/sets/benchmark", headers=AUTH, json={"name": "math"})
+        math = (await made.json())["instance_id"]
+        metadata = {"kind": "task", "benchmarks": ["math"]}
+        stale = {"uri": tasks.as_uri(), "metadata": metadata, "set_instances": {"benchmark": {"math": "other"}}}
+        started = await client.post(f"{DATA}/imports", headers=AUTH, json=stale)
+        assert started.status == 202, await started.text()
+        assert (await started.json())["request"] == stale
+        failed = await finished(client, f"{DATA}/imports/{(await started.json())['id']}")
+        assert failed["state"] == "failed" and "SetRevisionConflictError" in failed["error"], failed
+        assert dispatcher.coordination.work_queue.read(DATA_QUEUE, failed["id"]).attempt_count == 1
+        listing = await (await client.get(DATA, params={"kind": "task"}, headers=AUTH)).json()
+        assert listing["items"] == []
+
+        current = {**stale, "set_instances": {"benchmark": {"math": math}}}
+        started = await client.post(f"{DATA}/imports", headers=AUTH, json=current)
+        status = await finished(client, f"{DATA}/imports/{(await started.json())['id']}")
+        assert status["state"] == "finished" and status["result"] == {"items": 2}, status
+        # A set that the metadata does not name, or a value of another form, is refused before the import is queued.
+        for set_instances in ({"benchmark": {"lite": math}}, {"benchmark": {"math": "a b"}}, {}):
+            refused = await client.post(
+                f"{DATA}/imports", headers=AUTH, json={**stale, "set_instances": set_instances}
+            )
+            assert refused.status == 400, set_instances
 
     served(dispatcher, check)
 

@@ -15,17 +15,13 @@ from typing import Any
 
 import pytest
 from tests.support.chat_templates import CharTemplate
-from tests.support.component_trainers import advance_job
 from tests.support.conversations import conversation
 from tests.support.coordination import memory_coordination
 from tests.support.fixed_recipe import FixedRecipe
 from tests.support.polling import became_true
 from tests.support.records import report
-from tests.support.runtime_stubs import STUB_ROOT, StubInferenceRuntime, StubTrainingComponent, live_objects
-from tests.support.samples import sample_store
-from tests.support.samples_service import make_samples
+from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent, live_objects
 from tests.support.serving import wait_for_serving
-from tests.support.stored_checkpoints import store_checkpoints
 
 from reef.artifact.backend import ArtifactBackend
 from reef.artifact.memory import InMemoryRepositoryBackend
@@ -35,12 +31,10 @@ from reef.control.recipe.base import WeightTrainingRecipe
 from reef.control.recipe.errors import RecipeConfigError
 from reef.control.recipe.loading import load_recipe
 from reef.control.scenario.live_objects import LiveObjects
-from reef.control.trainers.job_loop import JobLoop, JobLoopState
+from reef.control.trainers.job_loop import JobLoopState
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.pipeline_job_data import PipelineStores
-from reef.control.trainers.trainer import Trainer
 from reef.core.plugins import PluginConfigError
-from reef.core.snapshot import SnapshotRef
 from reef.core.training_jobs import SavedCheckpoint
 from reef.core.trajectory.atif import source_record_id, trajectory_reward
 from reef.core.trajectory.rendering import rendered_job_data
@@ -119,14 +113,6 @@ def test_sao_recipe_defaults_are_reef_side_only() -> None:
     # Without a configured buffer_size the buffer holds the data of one job.
     sized = sao_recipe({"jobs": {"config": {"job_samples": 128}}})
     assert TrainingPipeline.of(sized.stages(), PipelineContext("math")).facts.buffer_size == 128
-
-
-@pytest.mark.unit
-def test_sao_recipe_reads_reef_side_config() -> None:
-    recipe = sao_recipe({"jobs": {"config": {"job_samples": 2, "buffer_size": 16}}})
-
-    jobs = TrainingPipeline.of(recipe.stages(), PipelineContext("math")).classic_recipe.jobs
-    assert (jobs.job_samples, jobs.buffer_size) == (2, 16)
 
 
 @pytest.mark.unit
@@ -371,78 +357,3 @@ def test_sao_recovers_its_job_state_from_the_commit_log_after_restart(tmp_path) 
         assert source_record_id(component.submitted[-1].data.read().samples[0]) == "i2"
     finally:
         second.close()
-
-
-@pytest.mark.integration
-def test_sao_train_step_recovers_across_a_restart(tmp_path) -> None:
-    # Restore the job state and record progress as scenario recovery does;
-    # retained records from the first rollout must not train again. The
-    # samples service stores the samples of both rollouts before the first
-    # job, as items of the scenario, so the second one survives the
-    # restart.
-    component = _SAOComponent(tmp_path / "checkpoints")
-
-    def _trainer(storage, session, algorithm_state: Mapping[str, Any] | None = None) -> Trainer:
-        return Trainer.build(
-            "math",
-            session.records,
-            pipeline_factory=lambda context, stores: sao_processor(context, job_samples=1, stores=stores),
-            job_loop=JobLoop(store_checkpoints(component, "math", None), scenario="math"),
-            job_parameters=sao_recipe().parameters_by_kind("slime"),
-            root=STUB_ROOT,
-            algorithm_state=algorithm_state,
-            samples=sample_store(storage, "math", session).for_trainer(""),
-        )
-
-    first_storage = SQLiteScenarioStorage(tmp_path / "records")
-    first_session = first_storage.open("math")
-    for item in (
-        _sao_inference("i1"),
-        report("r1", "i1", score=1.0),
-        _sao_inference("i2"),
-        report("r2", "i2", score=0.5),
-    ):
-        first_session.records.append(item)
-    first = _trainer(first_storage, first_session)
-    make_samples(first)
-    consumed: set[str] = set()
-    # Submission, the checkpoint decision and the job's end are one commit each.
-    for step in range(1, 4):
-        result = advance_job(first.jobs)
-        assert result is not None
-        prepared = first.jobs.prepare_commit(result)
-        first_session.append_commit(
-            expected_commit_number=step - 1,
-            commit=CommitRecord(
-                scenario="math",
-                commit_number=step,
-                snapshot=SnapshotRef("snapshot:base", "base"),
-                checkpoint=False,
-                algorithm_state=prepared.algorithm_state,
-                high_water_sequence=prepared.high_water_sequence,
-                high_water_offset=prepared.high_water_offset,
-                consumed_ids=prepared.consumed_ids,
-            ),
-        )
-        first.jobs.settle_commit(prepared)
-        consumed |= prepared.consumed_ids
-    assert JobLoopState.from_dict(first.state).finished_jobs == 1
-    assert first_session.records.count("math") == 4
-    first_session.close()
-    first_storage.close()
-
-    second_storage = SQLiteScenarioStorage(tmp_path / "records")
-    second_session = second_storage.open("math")
-    try:
-        second = _trainer(second_storage, second_session, prepared.algorithm_state)
-        second.data.restore_consumed_records(frozenset(consumed))
-        make_samples(second)
-        assert JobLoopState.from_dict(second.state).finished_jobs == 1
-        assert advance_job(second.jobs) is not None
-        assert [source_record_id(job.data.read().samples[0]) for job in component.submitted] == [
-            "i1",
-            "i2",
-        ]
-    finally:
-        second_session.close()
-        second_storage.close()

@@ -39,7 +39,7 @@ testable with CPU torch alone.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from functools import partial
 from typing import Any
 
@@ -82,8 +82,10 @@ class TeacherWeights(ABC):
     def switch_out(self, actor: Any) -> None:
         """Put the actor's weights back."""
 
-    def record_skipped_rollout(self, actor: Any) -> None:
-        """Record that no optimizer step updated the weights in the rollout that ``actor`` just trained.
+    def record_skipped_rollout(self, backed_up_weights: Callable[[str], Mapping[str, torch.Tensor]]) -> None:
+        """Record that no optimizer step updated the weights in the rollout that the actor just trained.
+
+        ``backed_up_weights`` gives the actor's backup of a tag (``weights_backuper.get``).
 
         The actor calls it on its ``self_teacher``, after it backed up its weights and before the rollout is saved. By
         default there is nothing to record: only a teacher that a new worker reads from a file needs it.

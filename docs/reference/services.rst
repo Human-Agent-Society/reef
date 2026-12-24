@@ -407,7 +407,7 @@ Metadata keys:
 ``training_requests``
 ~~~~~~~~~~~~~~~~~~~~~
 
-The training requests that wait for a commit, in the order they came, one serial key per scenario.
+The training requests that wait for a commit, in the order they came. The serial key is the scenario, with ``/<component>`` for a request that names its component.
 
 - **Added by:** `control`_
 - **Run by:** `control`_
@@ -441,6 +441,8 @@ Train once on what the person asked for; the item ID is the request ID, and the 
        the distinct zero-based indices in ``samples`` of the members that train one time more than the integer part of their source's ``repeat``. Left out when empty.
    ``train_from`` : string
        the non-empty ID of the artifact that the request's job starts from. Left out when null; when it is missing, the job starts from the scenario's training start.
+   ``component`` : string
+       the scenario component that the request's job trains, a non-empty name such as ``weights`` or ``harness``. Left out when null: the scenario's one trainer takes the request.
    ``isolated`` : boolean
        true for a job that leaves the training start as it is. Requires ``train_from``. Its checkpoints never activate automatically. Left out when false, the default.
 
@@ -741,6 +743,8 @@ Import the files at a URI as task or trajectory items of one owner; each progres
        where the files are, such as ``s3://bucket/prefix`` or ``file:///path``; it holds ``://``.
    ``metadata`` : object
        the metadata of each item that the import stores. Its ``kind`` is ``"task"`` (each Harbor task directory becomes a task item) or ``"trajectory"`` (each line of a JSON Lines file becomes a trajectory item).
+   ``set_instances`` : object, optional
+       the instance ID that the client read for each of some stored sets of the items, by set kind and set name (``check_set_instances``, RFC #2953). Each named set is of the kind of the sets of the items (``IMPORT_SET_KEYS``), and its name is in the list of sets of ``metadata``. Each transaction of the import stores its items only when each named set exists with this instance ID. The key is absent when the client sent none.
 
 **Result**
 

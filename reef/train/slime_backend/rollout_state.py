@@ -5,6 +5,7 @@ The Harbor rollout session runner that uses them is ``reef.train.slime_backend.r
 
 from __future__ import annotations
 
+import fcntl
 import json
 import math
 import random
@@ -15,10 +16,11 @@ from pathlib import Path
 from typing import Any, Generic, TypeVar
 
 from reef.core.evaluation.requests import rename_legacy_sandbox_key
+from reef.core.evaluation.scores import OTHER_FAILURE_CAUSE, ROLLOUT_FAILURE_CAUSES
 from reef.protocol.samples import TrajectorySample
 from reef.protocol.samples.generator import TaskRollout
 from reef.train.slime_backend.parameters import without_step_deadline
-from reef.train.task_rollouts import HarborSettings
+from reef.train.task_rollouts import HarborSettings, TooManyRolloutsFailedError
 
 #: The result of each rollout of a task job, one JSON object per line, in the job's directory.
 TASK_ROLLOUTS_FILE = "task-rollouts.jsonl"
@@ -40,9 +42,9 @@ class TaskJobSource:
     defined by ``tasks``, ``rollout_seed``, and ``rollout_shuffle``. When ``cursor_state`` is present, it is the
     authoritative resume position and ``ReefDatasetSource.refresh()`` ignores ``skip_rollouts``; when it is None,
     ``refresh()`` resumes after ``skip_rollouts * rollout_batch_size`` prompts. ``to_record()`` omits
-    ``"cursor_state"`` when it is None to keep legacy records byte-compatible, and ``from_record()`` maps a missing
-    or None field to None. Purpose: the driver makes it; ``ReefDatasetSource`` and ``task_session`` read it from the
-    record in the rollout manager's process.
+    ``"cursor_state"`` when it is None and omits ``harbor["max_failed_fraction"]`` when it is None to keep legacy
+    records byte-compatible, and ``from_record()`` maps missing or None fields to None. Purpose: the driver makes it;
+    ``ReefDatasetSource`` and ``task_session`` read it from the record in the rollout manager's process.
     """
 
     job_id: str
@@ -71,11 +73,14 @@ class TaskJobSource:
 
     def to_record(self) -> dict[str, Any]:
         """This value as the JSON object of ``DATASET_FILE``, which ``from_record`` reads back."""
+        harbor_record = asdict(self.harbor)
+        if self.harbor.max_failed_fraction is None:
+            harbor_record.pop("max_failed_fraction", None)
         record: dict[str, Any] = {
             "job_id": self.job_id,
             "token": self.token,
             "tasks": [list(task) for task in self.tasks],
-            "harbor": asdict(self.harbor),
+            "harbor": harbor_record,
             "job_directory": self.job_directory,
             "timeout_seconds": self.timeout_seconds,
             "skip_rollouts": self.skip_rollouts,
@@ -483,8 +488,10 @@ class TaskRolloutResult:
     completed without a score. An unscored trial contributes no sample and no value to the reward mean.
     ``assembled`` holds exactly when the rollout's sample trains, which requires a score.
     ``error`` explains why the sample did not train and is empty for a sample that trains.
-    ``HarborRolloutSession`` appends the result to ``TASK_ROLLOUTS_FILE``. The driver reads it to check each
-    Slime rollout and report ``rollout_rewards``.
+    ``cause`` is a name of ``ROLLOUT_FAILURE_CAUSES`` giving why an unscored rollout failed, or None (including
+    records written before ``cause`` existed); an assembled rollout always has ``cause`` None.
+    Purpose: ``HarborRolloutSession`` appends the result to ``TASK_ROLLOUTS_FILE``. The driver reads it to check each
+    Slime rollout, enforce ``max_failed_fraction``, and report ``rollout_rewards`` and ``failed_by_cause``.
     """
 
     token: str
@@ -493,31 +500,117 @@ class TaskRolloutResult:
     reward: float | None
     assembled: bool
     error: str
+    cause: str | None = None
 
     def __post_init__(self) -> None:
         if self.assembled and (self.reward is None or self.error):
             raise ValueError("a sample that trains has a reward and no error")
+        if self.assembled and self.cause is not None:
+            raise ValueError("a sample that trains has no failure cause")
         if not self.assembled and not self.error:
             raise ValueError("a sample that does not train needs its error")
+        if self.cause is not None and self.cause not in ROLLOUT_FAILURE_CAUSES:
+            raise ValueError(f"cause must be one of {ROLLOUT_FAILURE_CAUSES} or None, got {self.cause!r}")
 
 
 def read_task_rollout_results_since(directory: Path, offset: int) -> tuple[tuple[TaskRolloutResult, ...], int]:
-    """The results appended to ``TASK_ROLLOUTS_FILE`` at or after byte ``offset``, and the new byte offset."""
+    """The results appended to ``TASK_ROLLOUTS_FILE`` at or after byte ``offset``, and the new byte offset.
+
+    A last line without its newline is not read, and the new offset is its start: a driver is still writing it, or
+    stopped during the write. A cause outside ``ROLLOUT_FAILURE_CAUSES``, which a later Reef can write, reads as ``OTHER_FAILURE_CAUSE``.
+    """
     path = directory / TASK_ROLLOUTS_FILE
     if not path.exists():
         return (), offset
     with path.open("rb") as handle:
         handle.seek(offset)
-        chunk = handle.read()
-    if not chunk:
-        return (), offset
-    results = tuple(TaskRolloutResult(**json.loads(line)) for line in chunk.decode("utf-8").splitlines() if line)
-    return results, offset + len(chunk)
+        appended = handle.read()
+    chunk = appended[: appended.rfind(b"\n") + 1]
+    results: list[TaskRolloutResult] = []
+    for line in chunk.decode("utf-8").splitlines():
+        if not line:
+            continue
+        record = json.loads(line)
+        if not isinstance(record, dict):
+            raise ValueError(f"expected a JSON object in each line of {path}")
+        cause = record.get("cause")
+        if isinstance(cause, str) and cause and cause not in ROLLOUT_FAILURE_CAUSES:
+            record = {**record, "cause": OTHER_FAILURE_CAUSE}
+        results.append(TaskRolloutResult(**record))
+    return tuple(results), offset + len(chunk)
+
+
+def remove_unfinished_rollout_row(directory: Path) -> None:
+    """Remove a last line without its newline from ``TASK_ROLLOUTS_FILE``.
+
+    A driver that stopped during a write leaves such a line, and the next row would join it. Only the driver that holds
+    the job calls this, before it generates rollouts. The rollout manager of the serving session can outlive a driver
+    and still append the rows of its rollouts. It writes each row under the lock of the file (``append_rollout_row``),
+    so this repair, which takes the same lock, never removes a complete row.
+    A session that an earlier Reef started writes without the lock, so the repair changes nothing in a file whose last
+    line is complete.
+    """
+    path = directory / TASK_ROLLOUTS_FILE
+    if not path.exists():
+        return
+    with path.open("r+b") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        content = handle.read()
+        if content and not content.endswith(b"\n"):
+            handle.truncate(content.rfind(b"\n") + 1)
+
+
+def append_rollout_row(directory: Path, row: Mapping[str, Any]) -> None:
+    """Append ``row`` as one JSON line to ``TASK_ROLLOUTS_FILE``, under the lock of the file.
+
+    The lock ends when the file closes, after the line is written, or when the process ends.
+    """
+    with (directory / TASK_ROLLOUTS_FILE).open("a", encoding="utf-8") as results:
+        fcntl.flock(results, fcntl.LOCK_EX)
+        results.write(json.dumps(row) + "\n")
 
 
 def read_task_rollout_results(directory: Path) -> tuple[TaskRolloutResult, ...]:
-    """The results in the job directory's ``TASK_ROLLOUTS_FILE``, in the order the rollouts ended."""
+    """The results in the job directory's ``TASK_ROLLOUTS_FILE``, in the order the rollouts ended.
+
+    Causes read as in ``read_task_rollout_results_since``.
+    """
     return read_task_rollout_results_since(directory, 0)[0]
+
+
+def check_rollout_failure_rate(
+    results: Sequence[TaskRolloutResult],
+    *,
+    max_failed_fraction: float | None,
+    task_names: Sequence[str],
+) -> None:
+    """Raise ``TooManyRolloutsFailedError`` when unscored rollouts exceed ``max_failed_fraction``.
+
+    Returns without raising when ``max_failed_fraction`` is None or ``results`` is empty. Otherwise counts results
+    with ``reward is None`` and raises when ``failed / len(results) > max_failed_fraction``. The error carries the
+    metrics of ``untrained_rollout_metrics(task_names, results)``.
+    """
+    if max_failed_fraction is None or not results:
+        return
+    failed = sum(result.reward is None for result in results)
+    fraction = failed / len(results)
+    if fraction <= max_failed_fraction:
+        return
+    # Each rollout's error stays in its trial: the job's error is the reason of every task of the job.
+    raise TooManyRolloutsFailedError(
+        f"too many rollouts failed: {failed} of {len(results)} ({fraction:.0%}), over the limit of {max_failed_fraction:.0%}",
+        untrained_rollout_metrics(task_names, results),
+    )
+
+
+def untrained_rollout_metrics(task_names: Sequence[str], results: Sequence[TaskRolloutResult]) -> dict[str, Any]:
+    """``task_job_metrics`` for a job that stops before its last rollout trains: without the keys that count trained
+    samples and tokens (``TooManyRolloutsFailedError.TRAINING_METRICS``)."""
+    return {
+        key: value
+        for key, value in task_job_metrics(task_names, results).items()
+        if key not in TooManyRolloutsFailedError.TRAINING_METRICS
+    }
 
 
 def check_rollout_can_train(results: Sequence[TaskRolloutResult], *, group_size: int) -> None:
@@ -537,12 +630,18 @@ def check_rollout_can_train(results: Sequence[TaskRolloutResult], *, group_size:
 
 def task_job_metrics(task_names: Sequence[str], results: Sequence[TaskRolloutResult]) -> dict[str, Any]:
     """The job's metrics: each task's rewards of the rollouts that ran, the samples that trained, and the others.
-    ``failed_rollouts`` counts the rollouts with no reward, and ``scored_share`` is the share of the rollouts that
-    have one, or None when no rollout ended."""
+
+    ``failed_rollouts`` counts the rollouts with no reward, ``failed_by_cause`` counts those unscored rollouts by
+    ``result.cause`` (or ``OTHER_FAILURE_CAUSE`` when None) sorted by cause name, and ``scored_share`` is the share
+    of the rollouts that have a reward, or None when no rollout ended.
+    """
     rewards: dict[str, list[float]] = {name: [] for name in task_names}
+    cause_counts: Counter[str] = Counter()
     for result in results:
         if result.reward is not None:
             rewards[result.task].append(result.reward)
+        else:
+            cause_counts[result.cause or OTHER_FAILURE_CAUSE] += 1
     samples = sum(result.assembled for result in results)
     failed = sum(result.reward is None for result in results)
     return {
@@ -550,5 +649,6 @@ def task_job_metrics(task_names: Sequence[str], results: Sequence[TaskRolloutRes
         "rollout_samples": samples,
         "removed_rollouts": len(results) - samples,
         "failed_rollouts": failed,
+        "failed_by_cause": dict(sorted(cause_counts.items())),
         "scored_share": (len(results) - failed) / len(results) if results else None,
     }

@@ -776,8 +776,15 @@ def test_the_first_sandbox_stops_only_the_ones_its_own_deployment_left(tmp_path:
         SimpleNamespace(sandbox_id="left-2", metadata={"reef": "sandbox", "reef_owner": mine}),
         # A filter the API does not honour must not cost another deployment its sandbox.
         SimpleNamespace(sandbox_id="other", metadata={"reef": "sandbox", "reef_owner": theirs}),
+        # A sandbox that this process started after a failed sweep is no leftover.
+        SimpleNamespace(
+            sandbox_id="live",
+            metadata={"reef": "sandbox", "reef_owner": mine, "reef_process": remote_executor.PROCESS_ID},
+        ),
     ]
-    queries, killed = [], []
+    queries, killed, unreachable = [], [], {"left-1"}
+    # A stop waits for the other one: Reef sends them at the same time.
+    stopping = threading.Barrier(2)
 
     class Pages:
         has_next = True
@@ -790,16 +797,29 @@ def test_the_first_sandbox_stops_only_the_ones_its_own_deployment_left(tmp_path:
         queries.append((query.metadata, opts["api_key"]))
         return Pages()
 
+    def kill(sandbox_id, **opts):
+        stopping.wait(timeout=10)
+        if sandbox_id in unreachable:
+            raise OSError("connection lost")
+        killed.append(sandbox_id)
+        return True
+
     monkeypatch.setattr(e2b.Sandbox, "list", staticmethod(listing))
-    monkeypatch.setattr(
-        e2b.Sandbox, "kill", staticmethod(lambda sandbox_id, **opts: killed.append(sandbox_id) or True)
-    )
+    monkeypatch.setattr(e2b.Sandbox, "kill", staticmethod(kill))
 
     executor = E2BExecutor(api_key="k", owner=mine)
     assert executor.labels() == {"reef": "sandbox", "reef_owner": mine}
     monkeypatch.setattr(remote_executor, "REAPED_OWNERS", set())
+    # After a stop that failed, the next sandbox looks for the leftovers again.
+    with pytest.raises(OSError, match="connection lost"):
+        executor.reap()
     executor.reap_once()
-    assert killed == ["left-1", "left-2"]
+    assert killed == ["left-2", "left-2"] and len(queries) == 2
+    unreachable.clear()
+    killed.clear()
+    queries.clear()
+    executor.reap_once()
+    assert sorted(killed) == ["left-1", "left-2"]
     # Once per process: the sandboxes it starts itself are never taken for leftovers.
     executor.reap_once()
     assert len(queries) == 1
@@ -807,6 +827,27 @@ def test_the_first_sandbox_stops_only_the_ones_its_own_deployment_left(tmp_path:
     # No owner, no deployment to speak for: nothing is listed or stopped.
     E2BExecutor(api_key="k").reap_once()
     assert E2BExecutor(api_key="k").reap() == 0 and len(queries) == 1
+
+
+@pytest.mark.unit
+def test_a_listing_that_fails_on_a_later_page_still_stops_the_leftovers_it_found(monkeypatch) -> None:
+    e2b = pytest.importorskip("e2b")
+    killed = []
+
+    class Pages:
+        has_next, read = True, 0
+
+        def next_items(self):
+            self.read += 1
+            if self.read == 2:
+                raise OSError("the second page failed")
+            return [SimpleNamespace(sandbox_id="left-1", metadata={"reef": "sandbox", "reef_owner": "team"})]
+
+    monkeypatch.setattr(e2b.Sandbox, "list", staticmethod(lambda query=None, **opts: Pages()))
+    monkeypatch.setattr(e2b.Sandbox, "kill", staticmethod(lambda sandbox_id, **opts: killed.append(sandbox_id)))
+    with pytest.raises(OSError, match="the second page failed"):
+        E2BExecutor(api_key="k", owner="team").reap()
+    assert killed == ["left-1"]
 
 
 def test_a_run_longer_than_e2bs_ceiling_opens_within_it_and_keeps_its_sandbox_alive(monkeypatch) -> None:

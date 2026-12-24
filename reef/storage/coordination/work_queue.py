@@ -206,6 +206,14 @@ class WorkQueue(ABC):
         ended otherwise than by ``give_back``. The attempt that holds a held item counts."""
         return item.attempt_count - item.stopped_attempt_count < self.attempts_allowed(item.queue)
 
+    def current_time(self) -> float:
+        """The time that this queue compares ``available_at`` and the leases with, in seconds since the epoch.
+
+        A caller that delays an item adds the delay to this time, not to its own clock: the clocks of two hosts can
+        differ. Each operation uses it when its ``now`` is None. The default is this process's clock.
+        """
+        return time.time()
+
     @abstractmethod
     def append(self, work: NewWork, *, now: float | None = None) -> WorkItem:
         """Add ``work`` as a queued item and return it. When an item with the same queue and ID exists, return it
@@ -213,7 +221,7 @@ class WorkQueue(ABC):
 
     def append_many(self, works: Sequence[NewWork], *, now: float | None = None) -> tuple[WorkItem, ...]:
         """Add each item of ``works`` as ``append`` does and return the stored items in the same order."""
-        moment = clock(now)
+        moment = self.current_time() if now is None else float(now)
         return tuple(self.append(work, now=moment) for work in works)
 
     @abstractmethod
@@ -248,11 +256,13 @@ class WorkQueue(ABC):
         now: float | None = None,
         run_scope: str | None = None,
         fair_group: FairGroup | None = None,
+        item_ids: Collection[str] | None = None,
     ) -> WorkItem | None:
         """Assign a queued item of ``queue`` that ``worker_id`` can take and return it, or None when there is none.
 
         A worker can take an item when its ``kind`` is in ``kinds``, its ``available_at`` is not after ``now``,
-        and every item with the same ``serial_key`` and a lower ``created_sequence`` is final. When ``fair_group``
+        and every item with the same ``serial_key`` and a lower ``created_sequence`` is final. With ``item_ids``,
+        its ``id`` must also be one of them. When ``fair_group``
         is None, takes the eligible item with the lowest queue order (``created_sequence``, or the requeue sequence
         set by ``requeue_at_back``). When ``fair_group`` is ``"scenario"``
         or ``"id_prefix"`` (the substring before the first ``":"`` of ``item_id``), prefers the group with the fewest
@@ -266,8 +276,9 @@ class WorkQueue(ABC):
     def extend_lease(
         self, queue: str, item_id: str, worker_id: str, *, claim: WorkItem | None = None, now: float | None = None
     ) -> WorkItem:
-        """Set ``lease_expires_at = now + lease_seconds`` when ``worker_id`` holds the item, without changing
-        ``changed_sequence``; else raise ``WorkLeaseLostError``."""
+        """Set ``lease_expires_at`` to the later of its value and ``now + lease_seconds`` when ``worker_id`` holds the
+        item, without changing ``changed_sequence``; else raise ``WorkLeaseLostError``. So an extension never shortens
+        a lease, also when the clock was set back."""
 
     @abstractmethod
     def start(
@@ -445,8 +456,11 @@ class WorkQueue(ABC):
         return tuple(item if payload else replace(item, payload={}) for item in found if item is not None)
 
     @abstractmethod
-    def read_changes(self, queue: str, after_sequence: int, *, limit: int = 1000) -> tuple[WorkItem, ...]:
-        """The items of ``queue`` with ``changed_sequence > after_sequence``, in that order, at most ``limit``."""
+    def read_changes(
+        self, queue: str, after_sequence: int, *, limit: int = 1000, payload: bool = True
+    ) -> tuple[WorkItem, ...]:
+        """The items of ``queue`` with ``changed_sequence > after_sequence``, in that order, at most ``limit``.
+        Without ``payload``, each item has an empty payload, as for ``items``."""
 
     @abstractmethod
     def items(
@@ -529,7 +543,7 @@ class WorkQueue(ABC):
         with one query.
         """
         check_kinds(kinds)
-        moment = clock(now)
+        moment = self.current_time() if now is None else float(now)
         ready = waiting = held = 0
         ages: list[float] = []
         open_serial_keys: set[str] = set()

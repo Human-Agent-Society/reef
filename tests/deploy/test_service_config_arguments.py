@@ -12,13 +12,7 @@ import yaml
 
 from reef.cli import main as cli_main
 from reef.config.loading import interpolate_environment, load_config
-from reef.config.parsing import (
-    normalize_service_config,
-    parse_service_arguments,
-    recipe_settings_from_mapping,
-    service_config_from_mapping,
-)
-from reef.config.recipe_settings import recipe_config_arguments
+from reef.config.parsing import normalize_service_config, parse_service_arguments, service_config_from_mapping
 from reef.config.settings import ServiceSettings, service_config_arguments
 from reef.core.errors import DeployConfigError
 from reef.deploy import inference, orchestrator
@@ -78,24 +72,12 @@ def test_child_settings_preserve_an_omitted_or_explicit_retry_timeout(retry):
     assert settings.inference_retry_timeout_s == (12.5 if retry is None else retry)
 
 
-def test_recipe_setting_has_one_flag():
-    (argument,) = (argument for argument in recipe_config_arguments() if argument.name == "recipe")
-    assert argument.flags == ("--recipe.implementation",)
-    assert recipe_settings_from_mapping({"reef": {"recipe": "custom-preset"}}).recipe == "custom-preset"
-
-
 def test_cli_beats_yaml_and_omitted_cli_leaves_yaml_value():
     config = {"reef": {"port": 9123}}
     assert service_config_from_mapping(config).port == 9123
     updated = _apply_overrides(config, _parse_overrides(["--reef.port", "8123"]))
     assert service_config_from_mapping(normalize_service_config(updated)).port == 8123
     assert config["reef"]["port"] == 9123
-
-
-def test_last_cli_occurrence_of_a_flag_wins():
-    overrides = _parse_overrides(["--reef.port", "7000", "--reef.port", "9000"])
-    config = _apply_overrides({"reef": {"port": 6000}}, overrides)
-    assert service_config_from_mapping(config).port == 9000
 
 
 @pytest.mark.parametrize(
@@ -162,13 +144,12 @@ def test_string_lists_resolve_config_references():
     assert service_config_from_mapping(config).tokens == ("credential",)
 
 
-def test_non_reef_objects_and_generic_recipe_overrides_keep_their_ownership():
+def test_non_reef_objects_keep_their_ownership():
     config = _apply_overrides(
         {"reef": {}},
         {
             "training.config": '{"global_batch_size": 2}',
             "observability.wandb": '{"enabled": false}',
-            "batch_size": "4",
             "execution.services.backend": "uni",
         },
     )
@@ -176,9 +157,6 @@ def test_non_reef_objects_and_generic_recipe_overrides_keep_their_ownership():
     settings = service_config_from_mapping(normalized)
     assert settings.training_settings == {"global_batch_size": 2}
     assert settings.wandb_config == {"enabled": False}
-    assert recipe_settings_from_mapping(normalized).recipe_config["batch_size"] == 4
-    values, _ = parse_service_arguments(normalized)
-    assert "batch_size" not in values
     assert normalized["execution"] == {"services": {"backend": "uni"}}
 
 

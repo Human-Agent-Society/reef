@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import batched
 from typing import Any
 
 from reef.control.recipe.classic import REQUEST_BATCH_SAMPLES
 from reef.control.recipe.interface.algorithm import RecipeFacts
-from reef.control.recipe.interface.decisions import RecipeDecision, StartJob
+from reef.control.recipe.interface.decisions import RecipeAnswer, StartJob
 from reef.control.recipe.interface.events import JobSlotFree, TrainingRequested
 from reef.control.recipe.interface.plan import JobPlan, JobPlanEntry
 from reef.control.trainers.pipeline_requests import PipelineRequests
@@ -145,7 +145,7 @@ class PipelineStores:
     job_directories: JobDirectories | None = None
 
 
-type PlanJob = Callable[[JobSlotFree | TrainingRequested], tuple[RecipeDecision, ...]]
+type PlanJob = Callable[[JobSlotFree | TrainingRequested], tuple[RecipeAnswer, ...]]
 """Deliver one free slot or explicit training request to the pipeline's recipe.
 
 Finish pending task writes and refresh queries before handling the event. Apply the recipe's
@@ -383,6 +383,15 @@ class PipelineJobData:
         if self.pending is None or self.pending.data.data_id != data_id:
             raise ValueError(f"unknown data_id {data_id!r}")
         return self.pending
+
+    def reserve_whole_request(self, data_id: str) -> None:
+        """Reserve every sample that the request of the handed out data names, so that ``acknowledge`` consumes them.
+        ``ValueError``: ``data_id`` is not the handed out data, or it trains no request."""
+        held = self.reservation(data_id)
+        request = held.data.request
+        if not isinstance(request, TrainingRequest):
+            raise ValueError(f"job data {data_id!r} trains no queued request")
+        self.pending = replace(held, reserved_sample_ids=request.samples)
 
     def acknowledge(self, data_id: str) -> frozenset[str]:
         """The commit that submits the job data's job consumed it: return the consumed IDs, ``sample:<id>`` for each

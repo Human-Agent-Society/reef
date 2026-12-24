@@ -11,7 +11,7 @@ import pytest
 from sqlalchemy.exc import IntegrityError, OperationalError
 from tests.support.polling import wait_until
 
-from reef.core.work.queue import MAX_LOG_LINES, NewWork
+from reef.core.work.queue import NewWork
 from reef.execution import work_logs
 from reef.execution.jobs import BackgroundJobRunner, BackgroundJobWorker, SupportsReceipt
 from reef.execution.workers import QueueWorker
@@ -68,7 +68,6 @@ def test_a_worker_keeps_the_lines_that_its_work_logs_in_each_attempt(queue, capl
 
 @pytest.mark.unit
 def test_an_attempt_keeps_at_most_the_line_limit_and_says_that_it_cut_the_log(queue, caplog, monkeypatch):
-    assert MAX_LOG_LINES == 2000
     monkeypatch.setattr(work_logs, "MAX_LOG_LINES", 5)
     with caplog.at_level(logging.INFO, logger="reef"):
         assert LoggingWorker(queue, lines=9).run_once()

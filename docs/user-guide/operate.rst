@@ -91,7 +91,8 @@ recipe, the scenario keeps its records, and trains only when you `ask for it
 Hold new versions back
 ----------------------
 
-Keep new versions from serving at once. What decides depends on what made the version.
+Keep new versions from serving at once. What decides depends on what made the version. It is the same for a harness and
+for weights: what a version changes plays no role.
 
 **A recipe.** Each round decides which of its candidates serves. To hold them back, give the recipe `tests
 <recipes/recipe-scripts.rst#the-tests-script>`__ that activate none:
@@ -107,16 +108,9 @@ Keep new versions from serving at once. What decides depends on what made the ve
 Each candidate then stays in the artifact list with ``active: false``. Read it, and `set what the scenario serves
 <#set-what-a-scenario-serves>`__ when you accept it.
 
-For a harness recipe, you can hold back only the changes of some parts, such as its extensions. Reef refuses with 400 a
-proposal that changes one of these parts. The artifact stays in the list until a person activates it. Name the parts in
-one of two places:
-
-- ``review: true`` of the part in the harness adapter;
-- ``review_kinds`` of the scenario's ``always`` activation rule, below.
-
 **A training request.** For an artifact of `POST /reef/train <../reference/http-api-training.rst#post-reef-train>`__,
-the activation rule of the scenario decides. Set it with ``POST .../update``. This rule keeps each new version inactive
-until you choose it:
+the activation rule of the scenario decides. Set it with ``POST .../update``, or with ``activation`` when you
+create the scenario. This rule keeps each new version inactive until you choose it:
 
 .. code:: bash
 
@@ -125,7 +119,7 @@ until you choose it:
      "$REEF_URL/reef/scenarios/demo/update"
 
 Result: after the next requested job, the new artifact has ``active: false`` in the artifact list. A recipe's rounds do
-not read ``never`` or ``evaluated``.
+not read the rule.
 
 .. list-table::
    :header-rows: 1
@@ -135,8 +129,7 @@ not read ``never`` or ``evaluated``.
      - Config
    * - ``always``
      - At once. This is the default
-     - ``review_kinds``: kinds of harness file, such as ``["skill"]``. A harness version that changes one of them waits
-       until you serve it, also when a round proposed it
+     - None
    * - ``never``
      - When you `set what the scenario serves <#set-what-a-scenario-serves>`__
      - None

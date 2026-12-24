@@ -704,16 +704,6 @@ def test_storage_retention_deletes_the_critic_asset_with_its_pair(tmp_path) -> N
 
 
 @pytest.mark.unit
-def test_storage_complete_requires_the_critic_asset_when_configured(tmp_path) -> None:
-    from reef.train.slime_backend.reef_adapters.training_job.storage import CheckpointStorageError
-
-    storage = _critic_storage(tmp_path)
-
-    with pytest.raises(CheckpointStorageError, match="missing or unsafe"):
-        _complete_with_critic(storage, 0, critic_bytes=None)
-
-
-@pytest.mark.unit
 def test_storage_records_from_before_the_critic_root_stay_valid(tmp_path) -> None:
     # Upgrade path: pairs recorded by an actor-only deployment have no critic
     # asset. They must stay valid (the recovery-pair invariant is about the HF

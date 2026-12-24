@@ -7,7 +7,6 @@ Responses contain no lease secret; the wrapper signs committed claim receipts.
 
 from __future__ import annotations
 
-import time
 from collections.abc import Collection
 from itertools import pairwise
 from typing import Any, cast
@@ -181,7 +180,7 @@ def worker_operation(
     if action == "logs":
         return append_worker_logs(queue, item, body, secret)
 
-    worker = held_claim_worker(item, action, body, secret)
+    worker = held_claim_worker(item, action, body, secret, now=queue.current_time())
     if action == "complete" and name == SERVING_QUEUE and item.kind in {SERVING_KIND, STOP_SERVING_KIND}:
         raise PermissionError("serving routes and stops require their atomic publication operation")
     if action == "start":
@@ -251,15 +250,15 @@ def worker_operation(
 
 def parse_claim_request(
     queue: SQLWorkQueue, contract: QueueContract, body: dict[str, Any]
-) -> tuple[str, list[str], int, str | None, FairGroup | None]:
-    """Validate a claims request body and return ``(worker, kinds, limit, run_scope, fair_group)``."""
+) -> tuple[str, list[str], int, str | None, FairGroup | None, tuple[str, ...] | None]:
+    """Validate a claims request body and return ``(worker, kinds, limit, run_scope, fair_group, item_ids)``."""
     name = contract.name
     resource = RESOURCES[name]
     body = object_value(body, "request")
     closed_fields(
         body,
         {"worker_id", resource.filter_field},
-        {"limit", "wait_seconds", "lease_seconds", "run_scope", "fair_group"},
+        {"limit", "wait_seconds", "lease_seconds", "run_scope", "fair_group", resource.ids_field},
     )
     worker = read_text(body, "worker_id")
     kinds = [resource.kind(operation) for operation in read_texts(body, resource.filter_field)]
@@ -278,7 +277,8 @@ def parse_claim_request(
     fair_group_text = read_optional_text(body, "fair_group")
     if fair_group_text is not None and fair_group_text not in ("scenario", "id_prefix"):
         raise ValueError(f"unknown fair_group {fair_group_text!r}")
-    return worker, kinds, limit, run_scope, cast(FairGroup | None, fair_group_text)
+    item_ids = read_texts(body, resource.ids_field) if resource.ids_field in body else None
+    return worker, kinds, limit, run_scope, cast(FairGroup | None, fair_group_text), item_ids
 
 
 def claim_work(
@@ -287,12 +287,12 @@ def claim_work(
     """Take up to ``limit`` (1 to 16) tasks of ``contract``'s queue for the worker of the claims request ``body``.
 
     The tasks are of the distinct supported operations that the body's filter field names, and none of
-    ``exclude_item_ids``. Each taken task's payload is validated by its kind. The response holds the task
+    ``exclude_item_ids``. With the resource's ``ids_field`` in the body, each is one of the tasks that it names. Each taken task's payload is validated by its kind. The response holds the task
     responses, the server time, and a poll delay of 0.2 s when no task was taken. Raise ``ValueError`` for an
     unsupported field, an unknown operation or fair group, a ``wait_seconds`` above 25, or a ``lease_seconds``
     other than the queue's lease."""
     name = contract.name
-    worker, kinds, limit, run_scope, fair_group = parse_claim_request(queue, contract, body)
+    worker, kinds, limit, run_scope, fair_group, item_ids = parse_claim_request(queue, contract, body)
     assignments: list[dict[str, JsonValue]] = []
     excluded = set(exclude_item_ids)
     while len(assignments) < limit:
@@ -303,6 +303,7 @@ def claim_work(
             run_scope=run_scope,
             exclude_item_ids=excluded,
             fair_group=fair_group,
+            item_ids=item_ids,
         )
         if taken is None:
             break
@@ -311,14 +312,14 @@ def claim_work(
         excluded.add(taken.id)
     return {
         "assignments": assignments,
-        "server_time": utc_time(time.time()),
+        "server_time": utc_time(queue.current_time()),
         "poll_after_seconds": 0 if assignments else 0.2,
     }
 
 
-def held_claim_worker(item: WorkItem, action: str, body: dict[str, Any], secret: str) -> str:
+def held_claim_worker(item: WorkItem, action: str, body: dict[str, Any], secret: str, *, now: float) -> str:
     """The worker ID of the signed claim in ``body``, a request of ``action`` on ``item``, after checking that the
-    claim still holds the task's current lease. Raise ``ValueError`` for an unknown action or an unsupported field,
+    claim still holds the task's current lease at ``now``, a time of the queue. Raise ``ValueError`` for an unknown action or an unsupported field,
     ``WorkLeaseLostError`` for a claim that is not valid, a lease that expired, or another attempt,
     and ``WorkConflictError`` for another ``expected_revision``."""
     fields = {
@@ -334,7 +335,7 @@ def held_claim_worker(item: WorkItem, action: str, body: dict[str, Any], secret:
         raise ValueError(f"unknown worker operation {action!r}")
     closed_fields(body, {"claim"}, {"expected_revision", "attempt"} | fields[action])
     verify_claim(item, body.get("claim"), secret)
-    if item.lease_expires_at is None or item.lease_expires_at <= time.time():
+    if item.lease_expires_at is None or item.lease_expires_at <= now:
         raise WorkLeaseLostError("task lease expired")
     worker = read_text(object_value(body["claim"], "claim"), "worker_id")
     if "attempt" in body and read_int(body, "attempt", minimum=1) != item.attempt_count:

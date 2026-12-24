@@ -22,6 +22,7 @@ from sqlalchemy.engine import Connection
 from sqlalchemy.schema import CreateSchema
 
 from reef.core.errors import ScenarioDeletedError
+from reef.core.trainer_stores import TrainerStores
 from reef.protocol.base import ReefError
 from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.data.store import DataStore
@@ -38,6 +39,7 @@ from reef.storage.sql.scenario.database import SQLScenarioDatabase
 from reef.storage.sql.scenario.evaluations import (
     SQLEvaluationStore,
     evaluation_digest_table,
+    evaluation_labels_table,
     evaluation_model_table,
     evaluation_pending_activation_table,
     evaluation_progress_table,
@@ -47,14 +49,16 @@ from reef.storage.sql.scenario.evaluations import (
     evaluation_table,
 )
 from reef.storage.sql.scenario.samples import SQLTrainingState, stage_record_log_table, stage_record_table
-from reef.storage.sql.scenario.schema import SCENARIO_FIRST_VERSION, SCENARIO_SCHEMA_STEPS, SCENARIO_VERSION_TABLE
+from reef.storage.sql.scenario.schema import (
+    SCENARIO_FIRST_VERSION,
+    SCENARIO_SCHEMA_STEPS,
+    SCENARIO_VERSION_TABLE,
+    create_added_indexes,
+)
 from reef.storage.sql.scenario.tasks import SQLTaskStorage, task_tables
 from reef.storage.sql.schema_upgrades import upgrade_schema
 from reef.storage.sql.setup import postgres_url, validate_postgres_schema
-from reef.storage.sql.tables import ScopedTable, batches
-
-#: The most parameters that one PostgreSQL statement takes.
-MAX_PARAMETERS = 65535
+from reef.storage.sql.tables import ScopedTable
 
 
 class PostgresRecordDatabase:
@@ -93,6 +97,7 @@ class PostgresRecordDatabase:
         self.evaluation_digest_table = evaluation_digest_table(metadata)
         self.evaluation_progress_table = evaluation_progress_table(metadata)
         self.evaluation_model_table = evaluation_model_table(metadata)
+        self.evaluation_labels_table = evaluation_labels_table(metadata)
         self.evaluation_recipe_call_table = evaluation_recipe_call_table(metadata)
         self.evaluation_stop_reason_table = evaluation_stop_reason_table(metadata)
         self.evaluation_pending_activation_table = evaluation_pending_activation_table(metadata)
@@ -117,6 +122,7 @@ class PostgresRecordDatabase:
                     first_table=self._stores.name,
                     first_version=SCENARIO_FIRST_VERSION,
                 )
+                create_added_indexes(connection, metadata)
         except BaseException:
             self._engine.dispose()
             raise
@@ -127,15 +133,25 @@ class PostgresRecordDatabase:
 
     def read_settings(self, name: str) -> ScenarioSettings:
         """Read the active generation and its settings in one snapshot. Missing or archived names use defaults."""
-        key = hashlib.sha256(name.encode("utf-8")).hexdigest()
         with self.transaction(read_only=True) as connection:
-            storage_id = connection.execute(
-                select(self._stores.c.storage_id).where(self._stores.c.active_key == key, self._stores.c.name == name)
-            ).scalar_one_or_none()
-            if storage_id is None:
-                return ScenarioSettings()
-            settings = ScopedTable(self.settings_table, {"storage_id": str(storage_id)})
-            return SQLScenarioDatabase.read_settings_in(connection, settings)
+            settings = self.active_settings(connection, name)
+            return (
+                ScenarioSettings() if settings is None else SQLScenarioDatabase.read_settings_in(connection, settings)
+            )
+
+    def read_trainer_stores(self, name: str) -> TrainerStores | None:
+        """Read the ``TrainerStores`` of the active generation. A missing or archived name has none."""
+        with self.transaction(read_only=True) as connection:
+            settings = self.active_settings(connection, name)
+            return None if settings is None else SQLScenarioDatabase.read_trainer_stores_in(connection, settings)
+
+    def active_settings(self, connection: Connection, name: str) -> ScopedTable | None:
+        """The settings rows of the active generation of ``name``, or None without one. It creates no generation."""
+        key = hashlib.sha256(name.encode("utf-8")).hexdigest()
+        storage_id = connection.execute(
+            select(self._stores.c.storage_id).where(self._stores.c.active_key == key, self._stores.c.name == name)
+        ).scalar_one_or_none()
+        return None if storage_id is None else ScopedTable(self.settings_table, {"storage_id": str(storage_id)})
 
     def lock_generation(self, connection: Connection, name: str) -> tuple[str, str | None]:
         """Lock this schema's name until commit. Return the active key and the current ID, if any."""
@@ -261,13 +277,11 @@ class PostgresScenarioDatabase(SQLScenarioDatabase):
         self, connection: Connection, table: Table, values: Mapping[str, object] | Sequence[Mapping[str, object]]
     ) -> bool:
         rows = [dict(values)] if isinstance(values, Mapping) else [dict(row) for row in values]
-        inserted = False
-        # One statement takes at most MAX_PARAMETERS parameters, and each row gives one for each of its columns.
-        for batch in batches(rows, MAX_PARAMETERS // len(rows[0]) if rows else 1):
-            statement = insert(table).values(batch).on_conflict_do_nothing().returning(next(iter(table.primary_key)))
-            if connection.execute(statement).first() is not None:
-                inserted = True
-        return inserted
+        if not rows:
+            return False
+        # SQLAlchemy sends the rows in as many statements as the limit of one statement's parameters needs.
+        statement = insert(table).on_conflict_do_nothing().returning(next(iter(table.primary_key)))
+        return connection.execute(statement, rows).first() is not None
 
     def task_storage(self, files: TaskFileStore, scenario: str) -> SQLTaskStorage:
         """Open the task stores of this store generation, with their task files in ``files``."""
@@ -297,6 +311,7 @@ class PostgresScenarioDatabase(SQLScenarioDatabase):
             self._database.evaluation_stop_reason_table,
             self._database.evaluation_pending_activation_table,
             self._database.evaluation_model_table,
+            self._database.evaluation_labels_table,
         )
 
     def commit_history(self) -> SQLCommitHistory:
@@ -408,6 +423,14 @@ class PostgresScenarioStorage(ItemScenarioStorage):
     def write_settings(self, scenario: str, settings: ScenarioSettings) -> None:
         with self.operation(scenario), closing(PostgresScenarioDatabase(self._database, name=scenario)) as database:
             database.write_settings(settings)
+
+    def read_trainer_stores(self, scenario: str) -> TrainerStores | None:
+        with self.operation(scenario):
+            return self._database.read_trainer_stores(scenario)
+
+    def keep_trainer_stores(self, scenario: str, stores: TrainerStores) -> TrainerStores:
+        with self.operation(scenario), closing(PostgresScenarioDatabase(self._database, name=scenario)) as database:
+            return database.keep_trainer_stores(stores)
 
     def advance_owner_change(self, scenario: str, expected: ScenarioSettings) -> ScenarioSettings | None:
         with self.operation(scenario), self._database.transaction() as connection:

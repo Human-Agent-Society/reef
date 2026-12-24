@@ -45,7 +45,6 @@ from tests.support.trajectories import recorded_trajectory
 from reef.control.recipe.errors import RecipeConfigError
 from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.control.recipe.loading import load_recipe
-from reef.control.recipe.registry import recipe_class_for
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.pipeline_job_data import PipelineStores
@@ -69,7 +68,6 @@ from reef.samples.reports import ReportSamples
 from reef.storage.data.items import NewItem
 from reef.storage.scenario.samples import StoredSample
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
-from reef.train.harness_backend.backend import HarnessBackend
 from reef.train.harness_backend.component import HarnessTrainingComponent
 from reef.train.harness_backend.job_values import ComponentArtifacts
 from reef.train.harness_backend.settings import EvolutionSettings, HarnessJobSettings
@@ -106,10 +104,6 @@ def artifacts_for(recipe: HarnessEvolutionRecipe) -> ComponentArtifacts:
     return ComponentArtifacts(TreeArtifacts(recipe.seed), COMPONENT)
 
 
-def backend_of(recipe: HarnessEvolutionRecipe, live: LiveObjects) -> HarnessBackend:
-    return build_harness_backend(recipe, live)
-
-
 def write_task(root: Path, name: str) -> Path:
     return write_harbor_task(
         HarborTask(
@@ -125,11 +119,6 @@ def write_task(root: Path, name: str) -> Path:
 
 
 # -- the evolution section and its plugins -------------------------------------------------------
-
-
-def test_recipe_resolves_by_dotted_reference() -> None:
-    assert recipe_class_for("reef.control.recipe.harness:HarnessEvolutionRecipe") is HarnessEvolutionRecipe
-    assert recipe_class_for("harness_evolve") is None
 
 
 def test_a_deployment_names_its_plugins_by_reference_or_by_module_and_config() -> None:
@@ -239,19 +228,10 @@ def test_the_activation_section_names_the_rule_that_decides_whether_a_kept_tree_
             built["activation"] = activation
         return built
 
-    reviewed, _ = from_config(config({"module": "always", "config": {"review_kinds": ["extension"]}}))
-    rule = reviewed.activation_rule()
-    assert isinstance(rule, AlwaysActivate) and rule.review_kinds == {"extension"}
-    default = from_config(config())[0].activation_rule()
-    assert isinstance(default, AlwaysActivate) and default.review_kinds == frozenset()
+    assert isinstance(from_config(config())[0].activation_rule(), AlwaysActivate)
     assert isinstance(from_config(config({"module": "never"}))[0].activation_rule(), NeverActivate)
-    with pytest.raises(RecipeConfigError, match="review_kinds must be a list"):
-        from_config(config({"module": "always", "config": {"review_kinds": "rules"}}))
-    # review_kinds names parts of the adapter's tree; a name the tree does not have is refused.
-    with pytest.raises(
-        RecipeConfigError, match=r"activation\.config\.review_kinds names plugin, not a part of the pi tree"
-    ):
-        from_config(config({"module": "always", "config": {"review_kinds": ["plugin"]}}))[0].activation_rule()
+    with pytest.raises(RecipeConfigError, match="takes no config, got review_kinds"):
+        from_config(config({"module": "always", "config": {"review_kinds": ["rules"]}}))
 
 
 class OtherMethod(IdleMethod):

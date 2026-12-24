@@ -49,7 +49,7 @@ from reef.protocol.samples import TaskSample, TrajectorySample
 from reef.protocol.training.job_data import JobData, trajectories
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.durable_files import read_json, write_json
-from reef.train.component import ScenarioRoot
+from reef.train.component import JobFailedWithMetricsError, ScenarioRoot
 from reef.train.learning_rate import LearningRateSchedule, LearningRateScheduleState
 from reef.train.local_jobs import CHECKPOINTS_FILE
 from reef.train.objectives import TrainingSignal, next_steps
@@ -64,7 +64,7 @@ from reef.train.slime_backend.checkpoints import (
     published_start,
     write_published_start,
 )
-from reef.train.slime_backend.jobs import ROLLOUT_FILE, continued_rollout_id
+from reef.train.slime_backend.jobs import DRIVER_ERROR_FILE, ROLLOUT_FILE, continued_rollout_id
 from reef.train.slime_backend.objectives.base import SlimeAlgorithm, TrainResult
 from reef.train.slime_backend.objectives.distill import algorithm as distill_algorithm
 from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
@@ -274,6 +274,87 @@ def test_a_save_interval_trains_each_run_of_steps_as_its_own_rollout_and_checkpo
     assert SlimeStart.read(starts / "rollout_0") == SlimeStart(0, None, {}, None)
     assert SlimeStart.read(starts / "rollout_1") == SlimeStart(1, "sft", {"steps": 1}, None)
     assert stack.component.loaded_rollout_id == 1
+
+
+@pytest.mark.unit
+def test_an_ordinary_trajectory_failure_after_a_step_records_trained_steps(tmp_path, stacks, monkeypatch) -> None:
+    stack = stacks(tmp_path)
+    original_train_and_save = stack.component.train_and_save
+
+    def fail_on_second(job, directory, rollout, payload):
+        if rollout.step == 2:
+            raise RuntimeError("workers crashed")
+        return original_train_and_save(job, directory, rollout, payload)
+
+    monkeypatch.setattr(stack.component, "train_and_save", fail_on_second)
+    job = TrainingJob(
+        "job-0",
+        "slime",
+        stack.component.base_start,
+        job_data_ref(batch_for(0)),
+        {**parameters("sft"), "save_interval": 1},
+        scenario="s",
+    )
+    directory = stack.component.job_directory(job.job_id)
+    directory.mkdir(parents=True)
+    with pytest.raises(RuntimeError, match="workers crashed"):
+        stack.component.run(job, directory)
+    assert [checkpoint.step for checkpoint in stack.component.saved(directory)] == [1]
+    assert read_json(directory / DRIVER_ERROR_FILE) == {"metrics": {"trained_steps": 1}}
+
+
+@pytest.mark.unit
+def test_trajectory_metrics_failure_after_a_step_merges_trained_steps(tmp_path, stacks, monkeypatch) -> None:
+    stack = stacks(tmp_path)
+    original_train_and_save = stack.component.train_and_save
+
+    def fail_on_second(job, directory, rollout, payload):
+        if rollout.step == 2:
+            raise JobFailedWithMetricsError("hook failed", {"custom_metric": 7})
+        return original_train_and_save(job, directory, rollout, payload)
+
+    monkeypatch.setattr(stack.component, "train_and_save", fail_on_second)
+    job = TrainingJob(
+        "job-0",
+        "slime",
+        stack.component.base_start,
+        job_data_ref(batch_for(0)),
+        {**parameters("sft"), "save_interval": 1},
+        scenario="s",
+    )
+    directory = stack.component.job_directory(job.job_id)
+    directory.mkdir(parents=True)
+    with pytest.raises(JobFailedWithMetricsError, match="hook failed") as caught:
+        stack.component.run(job, directory)
+    assert [checkpoint.step for checkpoint in stack.component.saved(directory)] == [1]
+    assert caught.value.metrics == {"custom_metric": 7, "trained_steps": 1}
+
+
+@pytest.mark.unit
+def test_trajectory_post_train_failure_counts_completed_training_step(tmp_path, stacks, monkeypatch) -> None:
+    stack = stacks(tmp_path)
+    original_save_model = stack.group.save_model
+
+    def fail_on_second_save(rollout_id: int, force_sync: bool = False) -> None:
+        if rollout_id == 1:
+            raise RuntimeError("save failed")
+        original_save_model(rollout_id, force_sync=force_sync)
+
+    monkeypatch.setattr(stack.group, "save_model", fail_on_second_save)
+    job = TrainingJob(
+        "job-0",
+        "slime",
+        stack.component.base_start,
+        job_data_ref(batch_for(0)),
+        {**parameters("sft"), "save_interval": 1},
+        scenario="s",
+    )
+    directory = stack.component.job_directory(job.job_id)
+    directory.mkdir(parents=True)
+    with pytest.raises(RuntimeError, match="save failed"):
+        stack.component.run(job, directory)
+    assert [checkpoint.step for checkpoint in stack.component.saved(directory)] == [1]
+    assert read_json(directory / DRIVER_ERROR_FILE) == {"metrics": {"trained_steps": 2}}
 
 
 @pytest.mark.unit
@@ -1043,6 +1124,9 @@ def test_a_restarted_component_resumes_its_unfinished_job_without_training_a_sav
         assert status.state == "failed" and errors[progress] in status.error
         assert status.checkpoints == ()
         assert stack.group.train_calls == []
+        # The workers hold the trained rollout, also when its start record is wrong, unless another job owns it.
+        trained_steps = 0 if progress == "foreign_owner" else 2
+        assert read_json(jobs / DRIVER_ERROR_FILE) == {"metrics": {"trained_steps": trained_steps}}
         return
     assert status.state == "finished"
     (checkpoint,) = status.checkpoints
@@ -1074,7 +1158,11 @@ def test_a_skipped_job_saves_no_checkpoint_and_the_next_job_continues_the_start(
     for step, data_id in ((0, "plain"), (1, "count-1")):
         status = stack.run(SKIP_OBJECTIVE, step=step, batch=JobData(data_id, batch_for(step).samples))
         # A skip trains nothing and saves nothing, whatever state the objective proposed.
-        assert (status.state, status.checkpoints, status.metrics) == ("finished", (), {"skipped": 1})
+        assert (status.state, status.checkpoints, status.metrics) == (
+            "finished",
+            (),
+            {"skipped": 1, "trained_steps": 0},
+        )
     assert (stack.group.train_calls, stack.group.saved) == ([], [])
 
 
@@ -1084,7 +1172,8 @@ def test_a_skipped_job_saves_no_checkpoint_and_the_next_job_continues_the_start(
 @pytest.mark.unit
 def test_the_workers_of_a_runner_train_only_their_own_loss_family(tmp_path, stacks) -> None:
     supervised = stacks(tmp_path)
-    assert supervised.run("sft", step=0).state == "finished"
+    trained = supervised.run("sft", step=0)
+    assert trained.state == "finished" and trained.metrics["trained_steps"] == trained.checkpoints[-1].step
     job = TrainingJob(
         "job-1", "slime", supervised.start, job_data_ref(batch_for(1)), parameters(REWARD_OBJECTIVE), scenario="s"
     )

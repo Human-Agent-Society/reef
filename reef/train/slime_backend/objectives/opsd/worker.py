@@ -37,7 +37,7 @@ import json
 import logging
 import os
 from argparse import Namespace
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -238,11 +238,10 @@ class KeptCopy(TeacherWeights):
             return None
         return meta if isinstance(meta, dict) else None
 
-    def read_kept(self, actor: Any, trained_samples: int) -> bool:
+    def read_kept(self, args: Namespace, training_rollout_id: int, trained_samples: int) -> bool:
         """Load the kept copy when it belongs to the checkpoint that this worker loaded (the class docstring)."""
         if self.path is None or not self.path.is_file():
             return False
-        args = actor.args
         loaded_rollout = args.ckpt_step
         # The data-parallel replicas share the file, and their writer can replace it while another rank reads it. The
         # writer replaces the weights first and then the metadata. So this rank reads the metadata first, and takes
@@ -295,7 +294,7 @@ class KeptCopy(TeacherWeights):
                 *(
                     rollout
                     for rollout in held_rollouts
-                    if rollout != loaded_rollout and (rollout is None or rollout < actor.training_rollout_id)
+                    if rollout != loaded_rollout and (rollout is None or rollout < training_rollout_id)
                 ),
                 loaded_rollout,
             ]
@@ -333,9 +332,9 @@ class KeptCopy(TeacherWeights):
             partial_meta.write_text(json.dumps(meta, sort_keys=True) + "\n", encoding="utf-8")
             os.replace(partial_meta, meta_file)
 
-    def expert_bias_changed(self, actor: Any) -> bool:
-        """Whether an expert bias changed on any rank since the last pass, by the backup that ``actor`` made since."""
-        biases = actor.weights_backuper.get(ACTOR_TAG)
+    def expert_bias_changed(self, backed_up_weights: Callable[[str], Mapping[str, torch.Tensor]]) -> bool:
+        """Whether an expert bias changed on any rank since the last pass, by the backup that the actor made since."""
+        biases = backed_up_weights(ACTOR_TAG)
         changed = any(not torch.equal(bias, biases[name]) for name, bias in self.expert_biases.items())
         if torch.distributed.is_initialized():
             # A pipeline stage without a router, or with an unchanged one, must move its part of the copy too. All
@@ -347,13 +346,13 @@ class KeptCopy(TeacherWeights):
             changed = bool(on_any_rank.item())
         return changed
 
-    def record_skipped_rollout(self, actor: Any) -> None:
+    def record_skipped_rollout(self, backed_up_weights: Callable[[str], Mapping[str, torch.Tensor]]) -> None:
         """Name ``trained_rollout`` in the metadata as one of the rollouts whose checkpoints have the model's weights,
         unless the rollout changed an expert bias.
 
         The weights file stays as it is: the copy already moved toward these weights.
         """
-        if self.has_expert_bias and self.expert_bias_changed(actor):
+        if self.has_expert_bias and self.expert_bias_changed(backed_up_weights):
             self.moved_at = None
             return
         self.write_kept(weights_changed=False, held_rollouts=[*self.held_rollouts, self.trained_rollout])
@@ -368,7 +367,7 @@ class KeptCopy(TeacherWeights):
         if TEACHER_TAG not in backuper.backup_tags:
             backuper.backup(TEACHER_TAG)
             self.held_rollouts = [actor.args.ckpt_step]
-            if not self.read_kept(actor, trained_samples):
+            if not self.read_kept(actor.args, actor.training_rollout_id, trained_samples):
                 self.weights = {
                     name: tensor.float() if tensor.is_floating_point() else tensor.clone()
                     for name, tensor in backuper.get(TEACHER_TAG).items()

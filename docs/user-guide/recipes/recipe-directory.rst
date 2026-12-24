@@ -68,8 +68,7 @@ starts new containers from the image and goes through these stages:
 - A **candidate** is an artifact that ``src`` proposed: one that a job trained, or a harness that the script edited.
 - Without ``tests/``, the last candidate of the round serves.
 - A script sets the condition of the next round, such as "when this job ends" or "after 10 new reports".
-- The artifact that serves stays when a person activated another one during the round, or when the candidate waits for
-  a `person's review <../operate.rst#hold-new-versions-back>`__ (`How a run runs
+- The artifact that serves stays when a person activated another one during the round (`How a run runs
   <../../reference/http-api-recipe-runs.rst#how-a-run-runs>`__).
 - When ``src`` fails, the round runs again, up to three attempts. Then the run fails.
 

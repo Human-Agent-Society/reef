@@ -1,6 +1,6 @@
 """Readers of recorded inferences, and the policy sample builders that samples classes use.
 
-The report reader ``report_score`` lives in ``reef.samples.reports``.
+The report reader ``report_score`` lives in ``reef.samples.report_context``.
 ``recorded_response_message`` reads the final assistant message of a
 recorded inference; the sample builders turn one inference
 record — or an ordered multi-call rollout — into a ``TrajectorySample`` with the
@@ -12,7 +12,7 @@ calls of each rollout.
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -22,7 +22,7 @@ from reef.core.trajectory.atif import make_trajectory
 from reef.core.trajectory.rendering import flatten_content
 from reef.protocol.records import AgentRecord
 from reef.protocol.samples import TrajectorySample
-from reef.samples.reports import ReportContext, SkippedReport, reported_task
+from reef.samples.report_context import ReportContext, reported_task
 
 #: One response position's sampler top-k: token ids and their log-probs.
 TopkRow = tuple[list[int], list[float]]
@@ -66,24 +66,22 @@ def recorded_response(payload: Mapping[str, Any]) -> str:
     return "" if message is None else flatten_content(message.get("content"))
 
 
-def last_call_sample(context: ReportContext, score: float) -> TrajectorySample | SkippedReport:
-    """The one call that a report references, as a trajectory with ``score`` whose last step is the recorded reply.
-    ``SkippedReport`` when the report references several calls, or when the call has no recorded reply."""
-    if len(context.ends) != 1:
-        return SkippedReport(f"it must reference one recorded request, and it references {len(context.ends)}")
-    sample = make_trajectory(context.ends, score)
-    last = sample.trajectory["steps"][-1]
-    if last["source"] != "agent" or last.get("is_copied_context"):
-        return SkippedReport("the recorded request that it references has no reply")
-    return sample
-
-
 def common_prefix_length(left: list[int], right: list[int]) -> int:
-    """The number of leading tokens that ``left`` and ``right`` share."""
-    for index, (left_token, right_token) in enumerate(zip(left, right, strict=False)):
-        if left_token != right_token:
-            return index
-    return min(len(left), len(right))
+    """The number of leading tokens that ``left`` and ``right`` share.
+
+    Both can be a whole prompt, so the function compares slices and not one token at a time. ``right`` usually starts
+    with all of ``left``; otherwise a binary search finds the first difference.
+    """
+    if right[: len(left)] == left:
+        return len(left)
+    shared, end = 0, min(len(left), len(right))
+    while shared < end:
+        middle = (shared + end + 1) // 2
+        if left[shared:middle] == right[shared:middle]:
+            shared = middle
+        else:
+            end = middle - 1
+    return shared
 
 
 def drift_is_realignable(
@@ -101,27 +99,79 @@ def drift_is_realignable(
     return previous_call_length - common_prefix <= realign_threshold
 
 
-def policy_turn_tokens(turn: TrajectorySample) -> tuple[list[int], list[int]] | None:
+@dataclass(frozen=True)
+class PolicyTensors:
+    """The policy tensors of one recorded call, which its inference backend attached in ``response.training``.
+
+    Values: ``tokens`` is a list of ints, the prompt and then the output. ``loss_mask`` is a list of ints and
+    ``rollout_log_probs`` a list of floats. ``topk_indices`` holds one list of ints and ``topk_log_probs`` one list of
+    floats for each row. A list that the call did not record is empty. The lengths and the numbers are those of the
+    record, so they can disagree or be out of range: ``policy_turn_tokens`` checks them. ``artifact_id`` is the
+    non-empty ID of the artifact that sampled the call, or None when the call names none.
+    Purpose: ``recorded_tensors`` makes it. ``make_policy_trajectory`` writes it into a sample, and
+    ``make_multi_turn_policy_trajectory`` reads one for each call of a rollout.
+    """
+
+    tokens: list[int]
+    loss_mask: list[int]
+    rollout_log_probs: list[float]
+    artifact_id: str | None
+    topk_indices: list[list[int]]
+    topk_log_probs: list[list[float]]
+
+    def __post_init__(self) -> None:
+        if self.artifact_id == "":
+            raise ValueError("PolicyTensors.artifact_id must be a non-empty string or None")
+
+
+def int_list(values: Iterable[Any]) -> list[int]:
+    """A new list of ``int(value)`` for each of ``values``, in order. Values that are all ints already are copied at
+    once: each call of a rollout records its whole prompt, so a rollout holds many times its own number of tokens."""
+    copied = list(values)
+    return copied if set(map(type, copied)) <= {int} else [int(value) for value in copied]
+
+
+def recorded_tensors(item: AgentRecord) -> PolicyTensors:
+    """The policy tensors of the inference ``item``.
+
+    ``response.training`` attached by an inference backend is authoritative
+    for policy tensors. The record's ``artifact_id``, which the inference
+    service writes, names the artifact that produced the tokens; a rollout of
+    Reef's own names it in its ``training`` block. Missing tensors stay empty and are
+    rejected at the training boundary; Reef never reconstructs sampled ids from
+    decoded text. A value that ``int`` or ``float`` refuses raises the error of that call: ``ValueError``,
+    ``TypeError`` or, for an infinite token, ``OverflowError``.
+    """
+    training = recorded_training(item.payload)
+    artifact_id = item.artifact_id or training.get("artifact_id")
+    return PolicyTensors(
+        tokens=int_list(training.get("tokens", ())),
+        loss_mask=int_list(training.get("loss_mask", ())),
+        rollout_log_probs=[float(value) for value in training.get("rollout_log_probs", ())],
+        artifact_id=artifact_id if isinstance(artifact_id, str) and artifact_id else None,
+        topk_indices=[int_list(row) for row in training.get("topk_indices") or ()],
+        topk_log_probs=[[float(value) for value in row] for row in training.get("topk_log_probs") or ()],
+    )
+
+
+def policy_turn_tokens(turn: PolicyTensors) -> tuple[list[int], list[int]] | None:
     """The prompt and the output tokens of one call of a multi-turn rollout, or None when the call cannot train.
 
-    Input: ``turn``, the single-call sample of the call (``make_policy_trajectory``). Output: the call's tokens split
-    before its last ``len(loss_mask)`` tokens, the output. None when the loss mask is empty or holds a value other than
-    0 and 1, when no prompt token comes before the output, or when the call has log probabilities that are not one
-    finite value for each output token.
+    Input: ``turn``, the tensors of the call. Output: the call's tokens split before its last ``len(loss_mask)``
+    tokens, the output. None when the loss mask is empty or holds a value other than 0 and 1, when no prompt token
+    comes before the output, or when the call has log probabilities that are not one finite value for each output
+    token.
     """
-    tokens = turn.training.get("tokens", [])
-    loss_mask = turn.training.get("loss_mask", [])
-    rollout_log_probs = turn.training.get("rollout_log_probs", [])
-    response_length = len(loss_mask)
+    response_length = len(turn.loss_mask)
     if (
         response_length == 0
-        or len(tokens) <= response_length
-        or any(value not in (0, 1) for value in loss_mask)
-        or (rollout_log_probs and len(rollout_log_probs) != response_length)
-        or any(not math.isfinite(value) for value in rollout_log_probs)
+        or len(turn.tokens) <= response_length
+        or any(value not in (0, 1) for value in turn.loss_mask)
+        or (turn.rollout_log_probs and len(turn.rollout_log_probs) != response_length)
+        or any(not math.isfinite(value) for value in turn.rollout_log_probs)
     ):
         return None
-    return list(tokens[:-response_length]), list(tokens[-response_length:])
+    return turn.tokens[:-response_length], turn.tokens[-response_length:]
 
 
 class PolicyTranscript:
@@ -129,9 +179,10 @@ class PolicyTranscript:
 
     Values: ``tokens``, ``token_mask`` and, when ``retain_log_probs``, ``token_log_probs`` have one entry for each
     transcript token; so does ``token_topk`` when it is not None. A masked context token has mask 0, log probability
-    0.0 and an empty top-k row. ``previous_prompt`` and ``previous_output`` are the previous call as its sampler saw
-    it. The transcript also keeps the scaffold that later prompts dropped: from index ``aligned_start`` on, transcript
-    token ``i`` is the previous call's token ``i - offset``.
+    0.0 and an empty top-k row. ``previous_call`` is the previous call as its sampler saw it: its first
+    ``previous_prompt_length`` tokens are the prompt, and the rest are the output. The transcript also keeps the
+    scaffold that later prompts dropped: from index ``aligned_start`` on, transcript token ``i`` is the previous call's
+    token ``i - offset``.
     Purpose: ``make_multi_turn_policy_trajectory`` makes one for each rollout and reads its lists into the sample.
     """
 
@@ -141,8 +192,8 @@ class PolicyTranscript:
         self.token_mask: list[int] = []
         self.token_log_probs: list[float] = []
         self.token_topk: list[TopkRow] | None = [] if retain_topk else None
-        self.previous_prompt: list[int] = []
-        self.previous_output: list[int] = []
+        self.previous_call: list[int] = []
+        self.previous_prompt_length = 0
         self.offset = 0
         self.aligned_start = 0
 
@@ -159,31 +210,31 @@ class PolicyTranscript:
     def append_prompt(self, prompt: list[int], realign_threshold: int, scaffold_tolerance: int) -> bool:
         """Add the part of a later call's ``prompt`` that the transcript does not hold yet, as masked context.
 
-        Input: the prompt of the call after ``previous_prompt`` and ``previous_output``. Output: True when the prompt
-        continues the transcript, False when it is a fork. A prompt that repeats the whole previous call appends the
-        rest. A prompt that drops 1 to ``scaffold_tolerance`` tokens at the end of the previous prompt and then
-        repeats the previous output also appends only the rest: the transcript keeps the dropped tokens. Other drift
-        that ``drift_is_realignable`` accepts replaces the end of the transcript, from the first difference or from
-        the latest output, whichever comes first, with the prompt's tokens as masked context. Any other drift, or drift
-        that reaches tokens which an earlier prompt dropped, is a fork.
+        Input: the prompt of the call after ``previous_call``. Output: True when the prompt continues the transcript,
+        False when it is a fork. A prompt that repeats the whole previous call appends the rest. A prompt that drops 1
+        to ``scaffold_tolerance`` tokens at the end of the previous prompt and then repeats the previous output also
+        appends only the rest: the transcript keeps the dropped tokens. Other drift that ``drift_is_realignable``
+        accepts replaces the end of the transcript, from the first difference or from the latest output, whichever
+        comes first, with the prompt's tokens as masked context. Any other drift, or drift that reaches tokens which an
+        earlier prompt dropped, is a fork.
         """
-        previous_call = self.previous_prompt + self.previous_output
-        common_prefix = common_prefix_length(previous_call, prompt)
-        dropped = len(self.previous_prompt) - common_prefix
-        history_end = common_prefix + len(self.previous_output)
-        if common_prefix == len(previous_call):
+        previous_output = self.previous_call[self.previous_prompt_length :]
+        common_prefix = common_prefix_length(self.previous_call, prompt)
+        dropped = self.previous_prompt_length - common_prefix
+        history_end = common_prefix + len(previous_output)
+        if common_prefix == len(self.previous_call):
             self.append_context(prompt[common_prefix:])
             return True
-        if 0 < dropped <= scaffold_tolerance and prompt[common_prefix:history_end] == self.previous_output:
+        if 0 < dropped <= scaffold_tolerance and prompt[common_prefix:history_end] == previous_output:
             # The history dropped the end of the previous prompt and repeats its output: keep both, so the output
             # trains.
-            self.aligned_start = self.offset + len(self.previous_prompt)
+            self.aligned_start = self.offset + self.previous_prompt_length
             self.offset += dropped
             self.append_context(prompt[history_end:])
             return True
-        realign_start = min(len(self.previous_prompt), common_prefix)
+        realign_start = min(self.previous_prompt_length, common_prefix)
         if self.offset + realign_start < self.aligned_start or not drift_is_realignable(
-            common_prefix, len(self.previous_prompt), len(previous_call), realign_threshold, scaffold_tolerance
+            common_prefix, self.previous_prompt_length, len(self.previous_call), realign_threshold, scaffold_tolerance
         ):
             # A genuine fork: the divergence reaches further back than the tolerance, into scaffold that an earlier
             # prompt dropped, or past the realign budget.
@@ -200,52 +251,32 @@ class PolicyTranscript:
             self.token_topk[start:] = [([], []) for _ in replacement]
         return True
 
-    def append_output(self, turn: TrajectorySample, prompt: list[int], output: list[int]) -> None:
+    def append_output(self, turn: PolicyTensors, output: list[int]) -> None:
         """Append the ``output`` of the call ``turn`` with its loss mask, log probabilities and top-k rows, and make
-        the call, with its ``prompt``, the previous call."""
-        self.previous_prompt, self.previous_output = prompt, output
+        the call the previous call."""
+        self.previous_call, self.previous_prompt_length = turn.tokens, len(turn.tokens) - len(output)
         self.tokens.extend(output)
-        self.token_mask.extend(turn.training.get("loss_mask", []))
+        self.token_mask.extend(turn.loss_mask)
         if self.retain_log_probs:
-            self.token_log_probs.extend(turn.training.get("rollout_log_probs", []))
+            self.token_log_probs.extend(turn.rollout_log_probs)
         if self.token_topk is not None:
-            self.token_topk.extend(
-                zip(turn.training.get("topk_indices", []), turn.training.get("topk_log_probs", []), strict=True)
-            )
+            self.token_topk.extend(zip(turn.topk_indices, turn.topk_log_probs, strict=True))
 
 
 def make_policy_trajectory(
     item: AgentRecord,
     reward: float,
 ) -> TrajectorySample:
-    """Convert inference data and its evaluated reward into a sample.
-
-    ``response.training`` attached by an inference backend is authoritative
-    for policy tensors. The record's ``artifact_id``, which the inference
-    service writes, names the artifact that produced the tokens; a rollout of
-    Reef's own names it in its ``training`` block. Missing tensors stay empty and are
-    rejected at the training boundary; Reef never reconstructs sampled ids from
-    decoded text.
-    """
-    payload = item.payload
-    training = recorded_training(payload)
-
-    def field(name: str) -> Any:
-        return training.get(name, ())
-
-    tokens = field("tokens")
-    loss_mask = field("loss_mask")
-    rollout_log_probs = field("rollout_log_probs")
-    artifact_id = item.artifact_id or training.get("artifact_id")
-    topk_indices = field("topk_indices") or ()
-    topk_log_probs = field("topk_log_probs") or ()
-    return make_trajectory((item,), reward).with_training(
-        tokens=[int(token) for token in tokens],
-        loss_mask=[int(value) for value in loss_mask],
-        rollout_log_probs=[float(value) for value in rollout_log_probs],
-        artifact_id=artifact_id if isinstance(artifact_id, str) and artifact_id else None,
-        topk_indices=[[int(v) for v in row] for row in topk_indices],
-        topk_log_probs=[[float(v) for v in row] for row in topk_log_probs],
+    """Convert inference data and its evaluated reward into a sample that holds its tensors (``recorded_tensors``)."""
+    sample = make_trajectory((item,), reward)
+    tensors = recorded_tensors(item)
+    return sample.with_training(
+        tokens=tensors.tokens,
+        loss_mask=tensors.loss_mask,
+        rollout_log_probs=tensors.rollout_log_probs,
+        artifact_id=tensors.artifact_id,
+        topk_indices=tensors.topk_indices,
+        topk_log_probs=tensors.topk_log_probs,
     )
 
 
@@ -278,24 +309,18 @@ def make_multi_turn_policy_trajectory(
     if not items or not math.isfinite(reward) or realign_threshold < 0 or scaffold_tolerance < 0:
         return None
 
-    turns = [make_policy_trajectory(item, reward) for item in items]
+    turns = [recorded_tensors(item) for item in items]
     # One rollout is one policy: every turn must come from the same artifact.
-    versions = {turn.training.get("artifact_id", None) for turn in turns}
-    if len(versions) != 1 or None in versions or "" in versions:
+    versions = {turn.artifact_id for turn in turns}
+    if len(versions) != 1 or None in versions:
         return None
-    has_log_probs = [bool(turn.training.get("rollout_log_probs", [])) for turn in turns]
+    has_log_probs = [bool(turn.rollout_log_probs) for turn in turns]
     if any(has_log_probs) and not all(has_log_probs):
         return None
     retain_log_probs = all(has_log_probs)
     # Sampler top-k rows ride along only when every turn recorded them, one
     # row per response token; a masked context position gets an empty row.
-    retain_topk = all(
-        0
-        < len(turn.training.get("topk_indices", []))
-        == len(turn.training.get("topk_log_probs", []))
-        == len(turn.training.get("loss_mask", []))
-        for turn in turns
-    )
+    retain_topk = all(0 < len(turn.topk_indices) == len(turn.topk_log_probs) == len(turn.loss_mask) for turn in turns)
 
     transcript = PolicyTranscript(retain_log_probs, retain_topk)
     leading_prompt_length = 0
@@ -309,7 +334,7 @@ def make_multi_turn_policy_trajectory(
             leading_prompt_length = len(prompt)
         elif not transcript.append_prompt(prompt, realign_threshold, scaffold_tolerance):
             return None
-        transcript.append_output(turn, prompt, output)
+        transcript.append_output(turn, output)
 
     loss_mask = transcript.token_mask[leading_prompt_length:]
     if not loss_mask or sum(loss_mask) == 0:

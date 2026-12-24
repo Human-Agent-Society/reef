@@ -10,6 +10,7 @@ from typing import Any
 
 import pytest
 from tests.support.component_trainers import advance_job
+from tests.support.harbor_tasks import task_for
 from tests.support.record_stage import counting_jobs, inference, report
 from tests.support.record_stages import EachRecordSamples, EachRecordStage
 from tests.support.records import memory_records
@@ -17,7 +18,6 @@ from tests.support.runtime_stubs import STUB_ROOT
 from tests.support.sample_entries import request_entries
 from tests.support.samples import made_task, open_sample_store, sample_store
 from tests.support.samples_service import make_samples
-from tests.support.task_service_stubs import task_for
 from tests.support.threshold_pipeline import ThresholdSamples, threshold_pipeline
 from tests.support.trajectories import policy_trajectory
 
@@ -33,14 +33,8 @@ from reef.protocol.samples import Sample, SampleResult, TaskSample, TrajectorySa
 from reef.protocol.training.job_data import JobData, JobOutcome
 from reef.samples.base import NoSamples, Samples, SampleStage
 from reef.samples.context import PipelineContext
-from reef.samples.reports import (
-    GroupDecision,
-    ReportContext,
-    ReportGrouping,
-    ReportSamples,
-    ReportStage,
-    SkippedReport,
-)
+from reef.samples.report_context import ReportContext
+from reef.samples.reports import GroupDecision, ReportGrouping, ReportSamples, ReportStage, SkippedReport
 from reef.samples.service.worker import Selection
 from reef.samples.sets import RecordSet, SingleRecordSet
 from reef.samples.staleness import ServedArtifacts

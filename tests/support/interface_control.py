@@ -7,8 +7,6 @@ from dataclasses import dataclass, field
 
 from reef.control.recipe.interface.algorithm import ControlQueries, RecipeAlgorithm, SampleSummary
 from reef.control.recipe.interface.decisions import (
-    Activate,
-    KeepInactive,
     MakeNamedSample,
     MakeSamples,
     MarkStale,
@@ -17,6 +15,7 @@ from reef.control.recipe.interface.decisions import (
     StartJob,
 )
 from reef.control.recipe.interface.events import JobSlotFree, RecipeEvent, RecordArrived
+from reef.core.activation import Activate, KeepInactive
 from reef.protocol.base import JsonValue
 from reef.protocol.records import AgentRecord
 from reef.protocol.samples import Sample, TrajectorySample

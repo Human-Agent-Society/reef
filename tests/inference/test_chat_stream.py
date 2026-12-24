@@ -115,7 +115,7 @@ def test_sse_relay_parses_each_frame_json_once(monkeypatch) -> None:
 
     monkeypatch.setattr(streaming_module.json, "loads", counting_loads)
     response = StubResponse()
-    relay = streaming_module.SSERelay("/v1/chat/completions", response, for_codex=False, captured_stream=True)
+    relay = streaming_module.SSERelay("/v1/chat/completions", response, for_codex=False, captured_stream=False)
     chunk = (
         b'data: {"id":"chat-1","object":"chat.completion.chunk","created":1,"model":"m",'
         b'"choices":[{"index":0,"delta":{"content":"hi"}}]}\n\n'

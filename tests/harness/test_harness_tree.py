@@ -156,7 +156,6 @@ def test_a_part_of_one_name_has_one_tree_path_on_every_bundled_adapter() -> None
                 part.path.rsplit(".", 1)[0] if part.name == "extension" else part.path
             )
     assert {name: len(found) for name, found in paths.items()} == dict.fromkeys(paths, 1)
-    assert [part.name for part in NATIVE.layout.parts.values() if part.review] == ["native_loop"]
 
 
 @pytest.mark.parametrize(

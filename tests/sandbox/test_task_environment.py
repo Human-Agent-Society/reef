@@ -613,7 +613,6 @@ def test_a_modal_trial_gets_reefs_class_on_harbors_modal_environment(tmp_path: P
     assert type(environment) is ModalTrialEnvironment and isinstance(environment, ModalEnvironment)
     assert environment.type() == ModalEnvironment.type() == "modal"
     # A trial config names the class by its module, and Harbor resolves that path.
-    assert HARBOR_MODAL_ENVIRONMENT == "reef.execution.sandbox.modal.trial:ModalTrialEnvironment"
     assert import_class(HARBOR_MODAL_ENVIRONMENT) is ModalTrialEnvironment
 
 

@@ -2,6 +2,9 @@
 
 import json
 import shlex
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -9,9 +12,10 @@ from unittest.mock import MagicMock, Mock
 
 import pytest
 
+from reef.execution.processes import CURRENT_PROCESS_SCOPE, ProcessScope
 from reef.execution.sandbox.bwrap import TOOL_ISOLATION
 from reef.execution.sandbox.config import build_executor
-from reef.execution.sandbox.e2b.executor import E2BExecutor, E2BSession
+from reef.execution.sandbox.e2b.executor import E2BExecutor, E2BSession, ensure_template
 from reef.execution.sandbox.process import (
     ProgramLaunchError,
     SandboxCapacityError,
@@ -19,7 +23,14 @@ from reef.execution.sandbox.process import (
     SandboxRequestError,
     SandboxUnavailableError,
 )
-from reef.execution.sandbox.remote import TUNNEL_PORT_BASE, probe_command, protected_command, remote_root, unpack
+from reef.execution.sandbox.remote import (
+    PROCESS_ID,
+    TUNNEL_PORT_BASE,
+    probe_command,
+    protected_command,
+    remote_root,
+    unpack,
+)
 from reef.harness.adapters import get_adapter
 from reef.harness.runs.run import run_task
 from reef.harness.runs.vendor_install import AdapterProgram
@@ -246,6 +257,7 @@ def e2b_sdk(monkeypatch):
     # Only the executor's own ``time``: a patch of the module itself would record the sleeps of other threads.
     monkeypatch.setattr(e2b_executor, "time", SimpleNamespace(monotonic=lambda: clock.now, sleep=sleep))
     monkeypatch.setattr(e2b_executor.random, "uniform", lambda low, high: 1.0)
+    monkeypatch.setattr(e2b_executor, "CONFIRMED_TEMPLATES", set())
     return SimpleNamespace(module=e2b, clock=clock)
 
 
@@ -321,12 +333,14 @@ class RecordingSession(E2BSession):
     def __init__(self, sandbox, *, env=None):
         super().__init__(sandbox, env=env)
         self.forwarded: list[tuple[int, int]] = []
+        self.threads: list[int] = []
         self.close_calls = 0
 
     def forward(self, port, target):
         if port == 0:
             raise ProgramLaunchError("the relay refused the port")
         self.forwarded.append((port, target))
+        self.threads.append(threading.get_ident())
 
     def close(self):
         self.close_calls += 1
@@ -348,8 +362,65 @@ def test_open_forwards_the_ports_to_the_session_that_new_session_returns(monkeyp
     try:
         assert isinstance(session, RecordingSession) and session.sandbox is sandbox
         assert session.env == {"SETTING": "on"}
-        assert session.forwarded == [(9000, TUNNEL_PORT_BASE), (9001, TUNNEL_PORT_BASE + 1)]
+        assert sorted(session.forwarded) == [(9000, TUNNEL_PORT_BASE), (9001, TUNNEL_PORT_BASE + 1)]
         assert len(fake.create_calls) == 2
+    finally:
+        session.close()
+
+
+class Pump:
+    """Stands in for ``TunnelPump``: a start waits until every port's start runs, then port 9001's relay fails while
+    the others still start."""
+
+    started: threading.Barrier
+    running: set[int]
+    scopes: set[ProcessScope | None]
+
+    def __init__(self, url, secret, port, *, tunnel_headers):
+        self.port = port
+
+    def start(self):
+        self.started.wait(timeout=10)
+        self.scopes.add(CURRENT_PROCESS_SCOPE.get())
+        if self.port == 9001:
+            raise ProgramLaunchError("the relay of port 9001 did not answer")
+        time.sleep(0.05)
+        self.running.add(self.port)
+
+    def stop(self):
+        self.running.discard(self.port)
+
+
+def test_a_session_starts_its_ports_together_and_stops_them_all_when_one_fails(monkeypatch):
+    monkeypatch.setattr("reef.execution.sandbox.remote.TunnelPump", Pump)
+    Pump.running, Pump.scopes = set(), set()
+    sandbox = Mock(traffic_access_token=None)
+    session = E2BSession(sandbox)
+    job_processes = ProcessScope()
+    token = CURRENT_PROCESS_SCOPE.set(job_processes)
+    try:
+        Pump.started = threading.Barrier(3)
+        session.forward_all((9000, 9002, 9003))
+        assert Pump.running == {9000, 9002, 9003}
+        written = [call.args[0] for call in sandbox.files.write.call_args_list]
+        assert written.count("/root/reef-relay.py") == 1 and len(set(written)) == len(written) == 4
+        # A provider that starts local processes attaches them to the job's scope, whichever thread it runs in.
+        assert Pump.scopes == {job_processes}
+        Pump.started = threading.Barrier(3)
+        with pytest.raises(ProgramLaunchError, match="port 9001 did not answer"):
+            session.forward_all((9000, 9001, 9002))
+        assert Pump.running == set()
+    finally:
+        CURRENT_PROCESS_SCOPE.reset(token)
+        session.close()
+
+
+def test_a_session_forwards_one_port_in_the_thread_of_its_caller():
+    session = RecordingSession(Mock())
+    try:
+        session.forward_all(())
+        session.forward_all((9000,))
+        assert session.forwarded == [(9000, TUNNEL_PORT_BASE)] and session.threads == [threading.get_ident()]
     finally:
         session.close()
 
@@ -431,6 +502,7 @@ def test_open_retries_capacity_refusals_with_one_idempotency_key(monkeypatch, e2
         assert fake.create_calls[0]["metadata"] == {
             "reef": "sandbox",
             "reef_owner": "deployment",
+            "reef_process": PROCESS_ID,
             "reef_create_key": key,
         }
         assert sandbox.connection_config.request_timeout == 60.0
@@ -482,21 +554,132 @@ def test_open_does_not_retry_a_final_answer(monkeypatch, e2b_sdk, status, error_
     assert len(fake.create_calls) == 1 and e2b_sdk.clock.sleeps == []
 
 
-def test_open_uses_the_sandbox_of_its_key_when_e2b_does_not_know_the_outcome(monkeypatch, e2b_sdk):
+class Templates:
+    """The template service: the aliases that exist for each API key, and the calls it got."""
+
+    def __init__(self) -> None:
+        self.existing: set[tuple[str, str]] = set()
+        self.looks: list[tuple[str, str]] = []
+        self.builds: list[tuple[str, str]] = []
+        self.build_error: Exception | None = None
+
+    def __call__(self):
+        return MagicMock()
+
+    def alias_exists(self, alias, *, api_key):
+        self.looks.append((api_key, alias))
+        # Long enough for the other opens to look too, if nothing makes them wait.
+        time.sleep(0.05)
+        return (api_key, alias) in self.existing
+
+    def build(self, template, *, alias, api_key, **options):
+        self.builds.append((api_key, alias))
+        if self.build_error is not None:
+            raise self.build_error
+        self.existing.add((api_key, alias))
+
+
+def test_opens_look_for_a_template_once_and_build_it_once(monkeypatch, e2b_sdk):
+    templates = Templates()
+    monkeypatch.setattr(e2b_sdk.module, "Template", templates)
+    monkeypatch.setattr(e2b_sdk.module, "Sandbox", fake_sandbox_class([Mock() for _ in range(20)]))
+    executor = E2BExecutor(api_key="test-key", template="pi-1", npm_package="pi@1")
+    templates.build_error = RuntimeError("the build failed")
+    with pytest.raises(ProgramLaunchError, match="the build failed"):
+        executor.open()
+    # A failed build is not remembered.
+    templates.build_error = None
+    templates.builds.clear()
+    templates.looks.clear()
+    with ThreadPoolExecutor(4) as pool:
+        for session in pool.map(lambda _: executor.open(), range(8)):
+            session.close()
+    assert templates.builds == templates.looks == [("test-key", "pi-1")]
+    # Another account and another alias are other templates.
+    replace(executor, api_key="other-key").open().close()
+    replace(executor, template="pi-2").open().close()
+    assert templates.builds == [("test-key", "pi-1"), ("other-key", "pi-1"), ("test-key", "pi-2")]
+
+
+def test_ensure_template_asks_e2b_also_after_an_open_confirmed_the_template(monkeypatch, e2b_sdk):
+    templates = Templates()
+    monkeypatch.setattr(e2b_sdk.module, "Template", templates)
+    monkeypatch.setattr(e2b_sdk.module, "Sandbox", fake_sandbox_class([Mock()]))
+    E2BExecutor(api_key="test-key", template="pi-1", npm_package="pi@1").open().close()
+    templates.existing.clear()
+    # A caller that prepares the template without an open gets a template that exists when the call returns.
+    ensure_template("pi-1", "pi@1", "test-key")
+    assert templates.looks == [("test-key", "pi-1")] * 2 and templates.builds == [("test-key", "pi-1")] * 2
+
+
+def test_an_open_after_e2b_lost_the_template_builds_it_again(monkeypatch, e2b_sdk):
+    e2b = e2b_sdk.module
+    templates = Templates()
+    monkeypatch.setattr(e2b, "Template", templates)
+    missing = e2b.SandboxException("404: template 'pi-1' not found", status_code=404)
+    broken = e2b.SandboxException("500: internal error", status_code=500)
+    monkeypatch.setattr(e2b, "Sandbox", fake_sandbox_class([Mock(), broken, missing, Mock()]))
+    executor = E2BExecutor(api_key="test-key", template="pi-1", npm_package="pi@1")
+    executor.open().close()
+    templates.existing.clear()
+    # Only the answer that the template does not exist makes the next open look for it.
+    for message in ("internal error", "not found"):
+        with pytest.raises(ProgramLaunchError, match=message):
+            executor.open()
+    assert len(templates.looks) == 1
+    executor.open().close()
+    assert len(templates.looks) == len(templates.builds) == 2
+
+
+def unknown_outcome(e2b):
+    return e2b.SandboxException("the outcome of the original request is unknown", status_code=422)
+
+
+@pytest.mark.parametrize(
+    ("answers", "create_calls", "sleeps"),
+    [
+        pytest.param(lambda e2b: [unknown_outcome(e2b)], 1, [], id="unknown outcome"),
+        pytest.param(
+            lambda e2b: [ConnectionError("connection dropped"), unknown_outcome(e2b)],
+            2,
+            [1.0],
+            id="connection drop, then unknown outcome",
+        ),
+        pytest.param(
+            lambda e2b: [
+                e2b.TimeoutException("timed out"),
+                e2b.SandboxException("internal server error", status_code=500),
+            ],
+            2,
+            [1.0],
+            id="timeout, then server error",
+        ),
+        # The window of 60 s ends after seven calls.
+        pytest.param(lambda e2b: [e2b.TimeoutException("timed out")] * 10, 7, None, id="timeouts only"),
+        pytest.param(
+            lambda e2b: [e2b.TimeoutException("timed out"), *[e2b.ServiceBusyException("busy")] * 9],
+            7,
+            None,
+            id="timeout, then no capacity",
+        ),
+    ],
+)
+def test_open_uses_the_sandbox_of_its_key_when_a_call_may_have_made_it(
+    monkeypatch, e2b_sdk, answers, create_calls, sleeps
+):
     e2b = e2b_sdk.module
     sandbox = Mock()
-    unknown = e2b.SandboxException("the outcome of the original request is unknown", status_code=422)
-    fake = fake_sandbox_class([unknown], sandbox=sandbox, running=[SimpleNamespace(sandbox_id="sandbox-1")])
+    fake = fake_sandbox_class(answers(e2b), sandbox=sandbox, running=[SimpleNamespace(sandbox_id="sandbox-1")])
     monkeypatch.setattr(e2b, "Sandbox", fake)
     session = E2BExecutor(api_key="test-key", template="custom").open()
     try:
         assert session.sandbox is sandbox
-        key = fake.create_calls[0]["idempotency_key"]
-        assert len(fake.create_calls) == 1
+        assert len(fake.create_calls) == create_calls
+        assert sleeps is None or e2b_sdk.clock.sleeps == sleeps
+        [key] = {call["idempotency_key"] for call in fake.create_calls}
         assert fake.list_queries[0].metadata == {"reef_create_key": key}
         assert fake.list_queries[0].state == [e2b.SandboxState.RUNNING]
-        assert fake.connect_calls[0][0] == "sandbox-1"
-        assert fake.connect_calls[0][1]["api_key"] == "test-key"
+        assert fake.connect_calls[0][0] == "sandbox-1" and fake.connect_calls[0][1]["api_key"] == "test-key"
     finally:
         session.close()
 
@@ -562,71 +745,6 @@ def test_open_retries_timeout_and_transport_error_with_one_idempotency_key(monke
         session.close()
 
 
-def test_open_attaches_after_connection_drop_and_422(monkeypatch, e2b_sdk):
-    e2b = e2b_sdk.module
-    sandbox = Mock()
-    unknown = e2b.SandboxException("the outcome of the original request is unknown", status_code=422)
-    fake = fake_sandbox_class(
-        [ConnectionError("connection dropped"), unknown],
-        sandbox=sandbox,
-        running=[SimpleNamespace(sandbox_id="sandbox-1")],
-    )
-    monkeypatch.setattr(e2b, "Sandbox", fake)
-    session = E2BExecutor(api_key="test-key", template="custom").open()
-    try:
-        assert session.sandbox is sandbox
-        assert e2b_sdk.clock.sleeps == [1.0]
-        assert len(fake.create_calls) == 2
-        key = fake.create_calls[0]["idempotency_key"]
-        assert fake.create_calls[1]["idempotency_key"] == key
-        assert fake.list_queries[0].metadata == {"reef_create_key": key}
-        assert fake.list_queries[0].state == [e2b.SandboxState.RUNNING]
-        assert fake.connect_calls[0][0] == "sandbox-1"
-    finally:
-        session.close()
-
-
-def test_open_attaches_when_repeated_timeouts_exhaust_window_and_sandbox_exists(monkeypatch, e2b_sdk):
-    e2b = e2b_sdk.module
-    sandbox = Mock()
-    fake = fake_sandbox_class(
-        [e2b.TimeoutException("timed out")] * 10,
-        sandbox=sandbox,
-        running=[SimpleNamespace(sandbox_id="sandbox-1")],
-    )
-    monkeypatch.setattr(e2b, "Sandbox", fake)
-    session = E2BExecutor(api_key="test-key", template="custom").open()
-    try:
-        assert session.sandbox is sandbox
-        assert len(fake.create_calls) == 7
-        keys = {call["idempotency_key"] for call in fake.create_calls}
-        assert len(keys) == 1
-        assert fake.list_queries[0].metadata == {"reef_create_key": keys.pop()}
-        assert fake.list_queries[0].state == [e2b.SandboxState.RUNNING]
-        assert fake.connect_calls[0][0] == "sandbox-1"
-    finally:
-        session.close()
-
-
-def test_open_checks_running_sandboxes_when_timeout_is_followed_by_service_busy(monkeypatch, e2b_sdk):
-    e2b = e2b_sdk.module
-    sandbox = Mock()
-    answers = [e2b.TimeoutException("timed out")] + [e2b.ServiceBusyException("busy")] * 9
-    fake = fake_sandbox_class(answers, sandbox=sandbox, running=[SimpleNamespace(sandbox_id="sandbox-1")])
-    monkeypatch.setattr(e2b, "Sandbox", fake)
-    session = E2BExecutor(api_key="test-key", template="custom").open()
-    try:
-        assert session.sandbox is sandbox
-        assert len(fake.create_calls) == 7
-        keys = {call["idempotency_key"] for call in fake.create_calls}
-        assert len(keys) == 1
-        assert fake.list_queries[0].metadata == {"reef_create_key": keys.pop()}
-        assert fake.list_queries[0].state == [e2b.SandboxState.RUNNING]
-        assert fake.connect_calls[0][0] == "sandbox-1"
-    finally:
-        session.close()
-
-
 def test_open_raises_timeout_when_window_expires_and_no_running_sandbox_exists(monkeypatch, e2b_sdk):
     e2b = e2b_sdk.module
     timeouts = [e2b.TimeoutException(f"timeout {index}") for index in range(10)]
@@ -636,30 +754,6 @@ def test_open_raises_timeout_when_window_expires_and_no_running_sandbox_exists(m
         E2BExecutor(api_key="test-key", template="custom").open()
     assert len(fake.create_calls) == 7 and len(fake.list_queries) == 1
     assert raised.value.__cause__ is timeouts[6]
-
-
-def test_open_recovers_running_sandbox_when_timeout_is_followed_by_server_error(monkeypatch, e2b_sdk):
-    e2b = e2b_sdk.module
-    sandbox = Mock()
-    server_error = e2b.SandboxException("internal server error", status_code=500)
-    fake = fake_sandbox_class(
-        [e2b.TimeoutException("timed out"), server_error],
-        sandbox=sandbox,
-        running=[SimpleNamespace(sandbox_id="sandbox-1")],
-    )
-    monkeypatch.setattr(e2b, "Sandbox", fake)
-    session = E2BExecutor(api_key="test-key", template="custom").open()
-    try:
-        assert session.sandbox is sandbox
-        assert e2b_sdk.clock.sleeps == [1.0]
-        assert len(fake.create_calls) == 2
-        key = fake.create_calls[0]["idempotency_key"]
-        assert fake.create_calls[1]["idempotency_key"] == key
-        assert fake.list_queries[0].metadata == {"reef_create_key": key}
-        assert fake.list_queries[0].state == [e2b.SandboxState.RUNNING]
-        assert fake.connect_calls[0][0] == "sandbox-1"
-    finally:
-        session.close()
 
 
 def test_open_raises_create_error_when_timeout_is_followed_by_server_error_and_no_sandbox_exists(monkeypatch, e2b_sdk):

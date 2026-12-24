@@ -270,8 +270,10 @@ class SavedWeightServingRuntime(InferenceRuntime):
                 backend.initialize_version(self.loaded_version)
             self.prepare_generation(opened)
             self._opened = backend
-            self._watcher = threading.Thread(target=self.watch_engines, name="reef-serving-health", daemon=True)
-            self._watcher.start()
+            watcher = threading.Thread(target=self.watch_engines, name="reef-serving-health", daemon=True)
+            watcher.start()
+            # Only a thread that runs: ``shutdown`` joins it.
+            self._watcher = watcher
 
     def prepare_generation(self, opened: OpenedEngines) -> None:
         """Resume the opened engines. Full-weight serving keeps them paused until its first verified activation."""
@@ -309,11 +311,17 @@ class SavedWeightServingRuntime(InferenceRuntime):
         """
         return False
 
+    @property
+    def replaces_unbound_engines(self) -> bool:
+        """Whether the watcher replaces failed engines while the runtime ``awaits_first_activation``. True, the
+        default."""
+        return True
+
     def watch_engines(self) -> None:
         """Recover failed engines or retry an unfinished restoration, until the runtime shuts down.
 
         A runtime that awaits its first activation has nothing to restore. The watcher then only replaces failed
-        engines, and the replacements stay paused for that activation.
+        engines (``replaces_unbound_engines``), and the replacements stay paused for that activation.
         """
         while not self.stopping.wait(self.health_interval_s):
             try:
@@ -329,7 +337,7 @@ class SavedWeightServingRuntime(InferenceRuntime):
                     if not self.awaits_first_activation:
                         if not healthy or self.recovery_pending:
                             self.recover_engines()
-                    elif not healthy:
+                    elif not healthy and self.replaces_unbound_engines:
                         # Nothing loads into the replacements, so they stay paused and no route serves.
                         self.recovery_pending = True
                         self.backend.pause()
@@ -400,8 +408,8 @@ class AdapterServingRuntime(SavedWeightServingRuntime):
     that restarts the engines, sets it to ``residency.current_adapters()`` of that moment: one adapter for each
     scenario that has one, in activation order, possibly none. ``restart_engines`` loads exactly these adapters into
     new engines and keeps the value after a partial restore, so a retry restores every scenario and not only those
-    that loaded. The value is None again when generation resumes (``resume_restored``). ``recovery_pending`` is true
-    whenever the value is set.
+    that loaded. The value is None again once every binding is known (``finish_restoration``). ``recovery_pending``
+    is true whenever the value is set.
     """
 
     def __init__(
@@ -508,14 +516,18 @@ class AdapterServingRuntime(SavedWeightServingRuntime):
         artifact. Any other artifact loads its adapter under a new version; a root snapshot of an older Reef, which
         holds an untrained adapter, loads in the same way. Raise ``ReefError`` without ``scenario``.
 
+        Generation goes on during the load when the engines allow it (``can_load_adapters_while_serving``) and one more
+        adapter fits beside every scenario's current one (``has_room``). Otherwise the load pauses generation, and the
+        scenario's own adapter can make room for its new one.
+
         A capacity refusal that changed no adapter resumes generation as before. Any other failure leaves generation
-        paused and ``recovery_pending`` true, so no scenario runs on an adapter that the runtime cannot name.
+        refused and ``recovery_pending`` true, so no scenario runs on an adapter that the runtime cannot name.
         ``recover_engines``, which the next activation calls first, then restores the adapters that were current
         before the failed activation.
 
-        When the recovery before a load replaced the engines, the replacements hold no adapter. The runtime then
-        loads each scenario's current adapter again (``restart_engines``). A scenario keeps its base root through a
-        failed load and a recovery, since no adapter load changes the base model.
+        When the recovery before a paused load replaced the engines, the replacements hold no adapter. The runtime
+        then loads each scenario's current adapter again (``restart_engines``). A scenario keeps its base root through
+        a failed load and a recovery, since no adapter load changes the base model.
         """
         if scenario is None:
             raise ReefError("per-scenario adapters are served for a named scenario")
@@ -547,14 +559,19 @@ class AdapterServingRuntime(SavedWeightServingRuntime):
             version = self.next_version()
             self.restore_adapters = self.residency.current_adapters()
             self.recovery_pending = True
-            self.backend.pause()
+            serving = self.residency.has_room() and self.backend.can_load_adapters_while_serving()
+            if not serving:
+                self.backend.pause()
             try:
-                if self.backend.recover():
+                if not serving and self.backend.recover():
                     self.restart_engines(engines_replaced=True)
-                # Generation is paused, so the scenario's own adapter may make room for its new one.
-                self.residency.activate(scenario, version, self.adapter_engine, files=files, supersede=True)
+                # Only while generation is paused may the scenario's own adapter make room for its new one.
+                self.residency.activate(scenario, version, self.adapter_engine, files=files, supersede=not serving)
                 self.loaded_artifact_ids[version] = artifact_id
-                self.resume_restored()
+                if serving:
+                    self.finish_restoration()
+                else:
+                    self.resume_restored()
                 # The base root stays bound until the adapter serves. After a failed resume, recovery restores no
                 # adapter for the scenario, which then serves its base root again.
                 self.base_artifact_ids.pop(scenario, None)
@@ -569,8 +586,12 @@ class AdapterServingRuntime(SavedWeightServingRuntime):
             return version
 
     def resume_restored(self) -> None:
-        """Resume generation once every binding is known, and forget the artifacts of adapters that are gone."""
+        """Resume generation once every binding is known (``finish_restoration``)."""
         self.backend.resume()
+        self.finish_restoration()
+
+    def finish_restoration(self) -> None:
+        """Record that every binding is known, and forget the artifacts of adapters that are gone."""
         self.recovery_pending = False
         self.restore_adapters = None
         resident = {adapter.runtime_load_id for adapter in self.residency.current_adapters()}
@@ -684,6 +705,13 @@ class FullWeightServingRuntime(SavedWeightServingRuntime):
         """True until the first verified activation, and again after ``release_checkpoint``: no artifact is known,
         so recovery has nothing to restore."""
         return self.served_files is None
+
+    @property
+    def replaces_unbound_engines(self) -> bool:
+        """False after ``release_checkpoint``. An engine start can take an hour, and a shutdown waits for the
+        watcher, so the start would keep the GPUs from the group that needs them. The next activation
+        replaces lost engines itself (``backend.recover``) before it loads."""
+        return self.release_count == 0
 
     def served_model_name(self, scenario: str) -> str:
         """The route name of the current load (``full_weight_name``), which the receiver admits only while the

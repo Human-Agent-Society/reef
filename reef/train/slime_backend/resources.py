@@ -20,6 +20,7 @@ from typing import Any
 from uuid import uuid4
 
 import ray
+from ray.util.placement_group import PlacementGroup
 
 from reef.core.closing import CloseErrors
 from reef.execution.executor.placement import DeploymentResources, GpuBundles
@@ -61,7 +62,7 @@ class SlimeDeploymentResources(DeploymentResources):
         self._group: Any = None
         #: Whether ``start`` asked Slime for the placement group. Without ``_group``, a reservation can then exist that
         #: this object does not know.
-        self._has_requested_group = False
+        self.has_requested_group = False
         self._started = False
         self._closed = False
         self._owns_session = False
@@ -84,7 +85,7 @@ class SlimeDeploymentResources(DeploymentResources):
             return
         from slime.ray.placement_group import create_placement_groups
 
-        self._has_requested_group = True
+        self.has_requested_group = True
         groups = create_placement_groups(self.args)
         self._group = groups["actor"][0]
         self.placement_groups = {
@@ -126,7 +127,7 @@ class SlimeDeploymentResources(DeploymentResources):
         if self._group is not None:
             ray.util.remove_placement_group(self._group)
             wait_until_removed(self._group)
-        elif self._has_requested_group:
+        elif self.has_requested_group:
             raise RuntimeError(
                 "Slime returned no placement group for the driver's GPUs, so Ray cannot confirm the removal of a "
                 "reservation that Slime may have made"
@@ -136,35 +137,33 @@ class SlimeDeploymentResources(DeploymentResources):
         retire_lease(self._process_lease, self._nodes)
 
 
-def wait_until_removed(group: Any) -> None:
+def wait_until_removed(group: PlacementGroup) -> None:
     """Wait until Ray reports the placement ``group`` as removed, which ``remove_placement_group`` only requests.
 
     ``RuntimeError``: Ray does not report it within ``REMOVAL_TIMEOUT_S``. An answer without a known state, such as
     the empty one for a group that Ray does not know, confirms nothing.
     """
-    state: Any = None
-    error: Exception | None = None
+    state: str | None = None
+    errors = CloseErrors()
 
     def _ask_ray() -> None:
-        nonlocal state, error
+        nonlocal state
         deadline = time.monotonic() + REMOVAL_TIMEOUT_S
-        try:
-            while True:
-                entry = ray.util.placement_group_table(group)
-                state = entry.get("state") if isinstance(entry, Mapping) else None
-                if state == "REMOVED" or time.monotonic() >= deadline:
-                    return
-                time.sleep(REMOVAL_POLL_S)
-        except Exception as exc:
-            error = exc
+        while True:
+            entry = ray.util.placement_group_table(group)
+            state = entry.get("state") if isinstance(entry, Mapping) else None
+            if state == "REMOVED" or time.monotonic() >= deadline:
+                return
+            time.sleep(REMOVAL_POLL_S)
 
     # One request to Ray has no time limit. In a daemon thread, a request that hangs delays neither the rest of the
     # release nor the end of the process.
-    requests = threading.Thread(target=_ask_ray, name="reef-placement-group-removal", daemon=True)
+    requests = threading.Thread(
+        target=errors.attempt, args=(_ask_ray,), name="reef-placement-group-removal", daemon=True
+    )
     requests.start()
     requests.join(REMOVAL_TIMEOUT_S)
-    if error is not None:
-        raise error
+    errors.raise_first()
     if state != "REMOVED":
         raise RuntimeError(
             f"Ray did not confirm the removal of the driver's placement group within {REMOVAL_TIMEOUT_S:g} s "

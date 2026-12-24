@@ -78,7 +78,7 @@ the section.
      - integer
      - ``1``
      - The adapters that an engine keeps loaded. Set at least the number of training scenarios. One more lets a new
-       adapter load beside the served one.
+       adapter load beside the served one, without a pause of generation.
    * - ``inference.prefix-sharing``
      - boolean
      - ``false``
@@ -165,8 +165,9 @@ An engine group is the engines that serve one set of weights on GPUs of their ow
 its scenario (`The model of a scenario <http-api-scenarios.rst#the-model-of-a-scenario>`__).
 
 - With full-weight snapshots, Reef starts a group for each version that a scenario serves: its active version, and
-  each version that it serves beside that one. A group starts when its version first serves, and stops when no
-  route uses the version any more. So scenarios that train full weights share one deployment, each on its own
+  each version that it serves beside that one. When no route uses a version any more, its group stays paused on its
+  GPUs. The next version of the same model loads into that group, without an engine start. A paused group stops when
+  a version of another model needs its GPUs. So scenarios that train full weights share one deployment, each on its own
   engines.
 - With adapter snapshots, Reef starts a group for each model when a scenario of that model first serves. The group
   serves the adapters of every scenario of its model, and runs until Reef stops.
@@ -208,6 +209,15 @@ prefix but keep ``router-``. On the command line:
 - Set the model, the parallel sizes, the bind address and the API key with Reef settings, not with options.
 - A flag such as ``--inference.options.mem-fraction-static`` changes one option. A whole object, such as
   ``--inference.options '{}'``, replaces all options.
+- With SGLang, ``router-*`` options set the router in front of the engines, such as
+  ``router-balance-abs-threshold: 64`` in the deployment file. Set a whole number there, without quotes: a single
+  flag of the command line gives text, and the router refuses it. Reef sets these when you do not:
+
+  - With several engines, the router sends a request to the engine that holds its prompt prefix. It takes the engine with
+    the fewest requests when the loads differ by more than ``router-balance-abs-threshold`` (10) and
+    ``router-balance-rel-threshold`` (1.2). Without a prefix cache, it always takes the engine with the fewest requests.
+  - ``router-request-timeout-secs`` is 14400, or 60 seconds more than ``inference.timeout-s`` when that is longer. Keep
+    it above the time of your longest generation, also of one whose client gave up.
 - External KV stores are not supported.
 - For prefix caching of SGLang adapter snapshots, the adapters need adapter-specific cache keys.
 

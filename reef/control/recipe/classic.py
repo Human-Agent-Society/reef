@@ -32,6 +32,7 @@ from reef.control.recipe.interface.decisions import (
     MakeNamedSample,
     MakeSamples,
     MarkStale,
+    RecipeAnswer,
     RecipeDecision,
     RequestSamples,
     SampleSet,
@@ -43,16 +44,14 @@ from reef.control.recipe.interface.decisions import (
     WriteTaskDocuments,
 )
 from reef.control.recipe.interface.events import (
-    ArtifactEvaluated,
-    ArtifactMade,
     CallFinished,
     JobEnded,
     JobSlotFree,
-    RecipeEvent,
     RecordArrived,
     RecordsConsumed,
     SampleServiceStarted,
     SamplesMade,
+    ScenarioEvent,
     ServedChanged,
     TimePassed,
     TrainingModeChanged,
@@ -60,7 +59,7 @@ from reef.control.recipe.interface.events import (
 )
 from reef.control.recipe.interface.plan import JobPlan, JobPlanEntry, SamplePatch
 from reef.control.recipe.stages import NamedStage, PipelineSettings
-from reef.core.activation import ActivationRule
+from reef.core.activation import Activate, ActivationRule, ArtifactEvaluated, ArtifactMade, KeepInactive
 from reef.core.plugins import PluginConfigError, class_reference
 from reef.core.training_request import TrainingRequest
 from reef.execution.jobs import Failed
@@ -191,10 +190,10 @@ class ClassicRecipe(RecipeAlgorithm):
         lag = None if jobs.task_jobs_only else stages.max_artifact_lag
         return cls(samples, jobs, context, rule, max_artifact_lag=lag)
 
-    def handle(self, event: RecipeEvent, control: ControlQueries) -> tuple[RecipeDecision, ...]:
+    def handle(self, event: ScenarioEvent, control: ControlQueries) -> tuple[RecipeAnswer, ...]:
         if isinstance(event, (ArtifactMade, ArtifactEvaluated)):
             return (self.activation(event),)
-        decisions: list[RecipeDecision] = []
+        decisions: list[RecipeAnswer] = []
         if isinstance(event, RecordArrived):
             self.stage.push(event.record, event.link)
         elif isinstance(event, TimePassed):
@@ -259,7 +258,7 @@ class ClassicRecipe(RecipeAlgorithm):
         decisions.extend(LogMetrics(namespace, values) for namespace, values in self.jobs.take_metrics())
         return tuple(decisions)
 
-    def activation(self, event: ArtifactMade | ArtifactEvaluated) -> RecipeDecision:
+    def activation(self, event: ArtifactMade | ArtifactEvaluated) -> Activate | KeepInactive:
         """``Activate`` or ``KeepInactive`` of the event's artifact, as the rule decides (``ScenarioActivation``).
         ``ValueError``: the recipe has no rule."""
         if self.rule is None:

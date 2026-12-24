@@ -13,6 +13,7 @@ from uuid import uuid4
 
 from aiohttp import ClientSession, ClientTimeout, TCPConnector, web
 
+from reef.core.cancellation import wait_ended
 from reef.core.http import remote
 from reef.core.http.remote import ENGINE_GROUPS_PATH
 from reef.core.http.wire import SERVED_MODEL_HEADER
@@ -220,6 +221,10 @@ class RemoteInferenceServer:
                     group.pins.enabled = True
                     group.pins.layout = start.weight_layout
                     group.pins.drain_timeout_s = start.drain_timeout_s
+                    # SGLang keys its prefix cache by adapter, and its load and unload leave the other adapters alone.
+                    group.pins.changes_adapters_while_serving = (
+                        start.weight_layout == "adapter" and backend_name == "sglang"
+                    )
                 try:
                     await control_call(group, partial(group.start_stack, backend_name, config, num_gpus))
                     self.control.check_owner(request, group)
@@ -230,7 +235,14 @@ class RemoteInferenceServer:
             except BaseException:
                 group.settle_reserved_gpus()
                 raise
-        return web.json_response({"ok": True, "instance": self.instance_id, "request_pinning": pinning})
+        return web.json_response(
+            {
+                "ok": True,
+                "instance": self.instance_id,
+                "request_pinning": pinning,
+                "adapter_loads_while_serving": pinning and group.pins.changes_adapters_while_serving,
+            }
+        )
 
     async def stop_engines(self, request: web.Request) -> web.StreamResponse:
         group = self.control.authorized_group(request)
@@ -403,15 +415,11 @@ class RemoteInferenceServer:
         relay_task = asyncio.create_task(relay_pinned())
         relay_pin = pins.transfer(relay_pin, relay_task)
         relay_task.add_done_callback(pins.release)
-        while not relay_task.done():
-            try:
-                await asyncio.shield(relay_task)
-            except asyncio.CancelledError:
-                client_gone = True
-            except Exception:
-                break
-        if client_gone:
+        try:
+            return await asyncio.shield(relay_task)
+        except asyncio.CancelledError:
+            client_gone = True
+            await wait_ended(relay_task)
             with suppress(BaseException):
                 relay_task.result()
-            raise asyncio.CancelledError
-        return relay_task.result()
+            raise

@@ -33,6 +33,7 @@ from tests.support.rollout_worker import (
     OwnedEndpoints,
     OwnerBuilder,
     RecordedBuilder,
+    RecordingPreparer,
     ServedWorker,
     ServingRefusedWorker,
     TemplateBuilds,
@@ -475,6 +476,17 @@ def test_the_verifier_output_keeps_valid_calls_and_trajectories_and_skips_the_re
 
 
 @pytest.mark.unit
+def test_the_verifier_output_skips_json_that_python_cannot_read_or_convert(tmp_path):
+    judge = tmp_path / "verifier" / "judge"
+    judge.mkdir(parents=True)
+    nested = "[" * 100_000
+    (judge / "calls.jsonl").write_text("\n".join([nested, judge_call(started_at=10**400), judge_call()]))
+    (judge / "trajectory.json").write_text(nested)
+    calls, trajectories, skipped = verifier_output(tmp_path, rollout(), 1)
+    assert (len(calls), trajectories, skipped) == (1, [], 3)
+
+
+@pytest.mark.unit
 def test_the_verifier_output_skips_a_file_over_the_byte_limit(tmp_path, monkeypatch):
     judge = tmp_path / "verifier" / "judge"
     judge.mkdir(parents=True)
@@ -773,9 +785,13 @@ def test_a_rollout_that_requires_prepared_templates_runs_no_trial_without_them(t
     queue.append(NewWork(EVALUATIONS_QUEUE, value.item_id(), "s", EVALUATION_ROLLOUT_KIND, value.to_json()))
     # No candidate is served and the lab runs no trial, which would write under ``trials``.
     lab = NoSandboxLab(tmp_path / "trials")
-    worker = ServingRefusedWorker(queue, UnreachableEndpoints(), worker_id="evaluation-1", lab=lab)
+    preparer = RecordingPreparer()
+    worker = ServingRefusedWorker(
+        queue, UnreachableEndpoints(), worker_id="evaluation-1", lab=lab, rollout_preparer=preparer
+    )
     assert worker.run_once() is True
     failed = queue.read(EVALUATIONS_QUEUE, value.item_id())
     assert (failed.state, failed.attempt_count) == ("failed", 1)
     assert failed.error == f"the templates of task 'add' were not prepared: {reason}"
     assert not (tmp_path / "trials").exists()
+    assert preparer.events == [], "an attempt that cannot run opens no preparation"

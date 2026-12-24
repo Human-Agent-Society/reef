@@ -1425,6 +1425,10 @@
           "type": "string",
           "minLength": 1
         },
+        "component": {
+          "type": "string",
+          "minLength": 1
+        },
         "isolated": {
           "const": true
         }
@@ -2317,6 +2321,27 @@
           ],
           "additionalProperties": {
             "$ref": "#/$defs/JsonValue"
+          }
+        },
+        "set_instances": {
+          "type": "object",
+          "minProperties": 1,
+          "propertyNames": {
+            "enum": [
+              "benchmark",
+              "trajectory_set"
+            ]
+          },
+          "additionalProperties": {
+            "type": "object",
+            "minProperties": 1,
+            "propertyNames": {
+              "minLength": 1
+            },
+            "additionalProperties": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]+$"
+            }
           }
         }
       },

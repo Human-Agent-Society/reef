@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import io
 import json
 import ssl
 import tarfile
 import threading
+import weakref
 from collections.abc import Iterable, Sequence
 from dataclasses import replace
 from pathlib import Path
@@ -18,9 +20,16 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 from tests.support.coordination import memory_coordination
+from tests.support.harbor_tasks import task_for
 from tests.support.runtime_stubs import StubFacts
-from tests.support.task_service_stubs import task_for
-from tests.support.trajectory_uploads import TOKEN, dispatcher_for, served, upload_live, upload_trajectories
+from tests.support.trajectory_uploads import (
+    TOKEN,
+    dispatcher_for,
+    served,
+    trajectory_lines,
+    upload_live,
+    upload_trajectories,
+)
 
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.config.settings import ServiceSettings
@@ -39,7 +48,7 @@ from reef.deploy.server.startup import data_credentials
 from reef.protocol.records import AgentRecord, RequestType
 from reef.samples.service.records import ServiceRecordReader, TrainerRecords
 from reef.storage.coordination.work_queue import WorkQueue
-from reef.storage.data.items import StoredItem
+from reef.storage.data.items import ItemNotFoundError, StoredItem
 from reef.storage.data.queries import ItemFilter
 from reef.storage.data.store import DataStore
 from reef.storage.data.tasks import GenerationState, TaskStoreError, TaskStoreReads
@@ -985,7 +994,7 @@ def test_a_stored_set_is_made_found_by_its_source_and_updated(tmp_path: Path) ->
         stored_instance, stored_rev = stored_etag.strip('"').split(":")
         assert stored_etag == f'"{stored_instance}:1"' and stored_rev == "1"
         stored = await made.json()
-        assert "instance_id" not in stored
+        assert stored["instance_id"] == stored_instance
         assert stored["owner"] == "acme" and stored["kind"] == "trajectory_set" and len(stored["name"]) == 36
         assert stored["source_key"] == "evaluation:e1" and stored["attributes"] == body["attributes"]
         assert stored["revision"] == 1
@@ -1179,6 +1188,91 @@ def test_a_stored_set_is_made_found_by_its_source_and_updated(tmp_path: Path) ->
     served(dispatcher, check)
 
 
+def test_an_item_write_and_a_hold_answer_412_for_a_set_instance_that_is_not_current(tmp_path: Path) -> None:
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:gz") as tar:
+        tar.add(write_harbor_task(task_for("task-a", "record-1", 9000), tmp_path / "tasks"), arcname="task-a")
+
+    async def check(client: TestClient) -> None:
+        base = "/reef/namespaces/acme/data"
+        await client.post("/reef/scenarios", headers=AUTH, json={"name": "math", "owner": "acme"})
+        made = await client.post(f"{base}/sets/trajectory_set", headers=AUTH, json={"name": "day-1"})
+        day = (await made.json())["instance_id"]
+        assert made.headers["ETag"] == f'"{day}:1"'
+        listed = await (await client.get(f"{base}/sets/trajectory_set", headers=AUTH)).json()
+        assert [each["instance_id"] for each in listed["sets"]] == [day]
+
+        async def upload(item_id: str, sets: list[str], set_instances: object) -> web.Response:
+            metadata = {"kind": "trajectory", "trajectory_sets": sets}
+            return await client.post(
+                f"{base}/trajectories",
+                headers={**AUTH, "Content-Type": "application/x-ndjson"},
+                params={"metadata": json.dumps(metadata), "set_instances": json.dumps(set_instances)},
+                data=trajectory_lines(item_id),
+            )
+
+        stored = await upload("t1", ["day-1"], {"trajectory_set": {"day-1": day}})
+        assert stored.status == 201, await stored.text()
+        for sets, set_instances in (
+            (["day-1"], {"trajectory_set": {"day-1": "other"}}),
+            (["day-2"], {"trajectory_set": {"day-2": day}}),
+        ):
+            refused = await upload("t2", sets, set_instances)
+            assert refused.status == 412, await refused.text()
+            error = (await refused.json())["error"]
+            assert error["code"] == "precondition_failed" and error["retryable"] is False
+        for sets, set_instances in (
+            (["day-1"], {"trajectory_set": {"day-2": day}}),
+            (["day-1"], {"group": {}}),
+            (["day-1"], None),
+        ):
+            assert (await upload("t2", sets, set_instances)).status == 400
+        listing = await (await client.get(base, params={"kind": "trajectory"}, headers=AUTH)).json()
+        assert [item["id"] for item in listing["items"]] == ["t1"]
+        # A record or an artifact is in no set, so a create of them names no set instance.
+        record = {**record_item_body("r1", "q", {}), "set_instances": {"trajectory_set": {"day-1": day}}}
+        refused = await client.post(base, headers=AUTH, json=record)
+        assert refused.status == 400 and "no item of the write is in" in await refused.text()
+
+        lite = (await (await client.post(f"{base}/sets/benchmark", headers=AUTH, json={"name": "lite"})).json())[
+            "instance_id"
+        ]
+        # A malformed list of benchmarks is refused as without set_instances.
+        for benchmarks, instance_id, status in ((None, lite, 400), (["lite"], "other", 412), (["lite"], lite, 201)):
+            uploaded = await client.post(
+                f"{base}/tasks",
+                headers={**AUTH, "Content-Type": "application/gzip"},
+                params={
+                    "metadata": json.dumps({"kind": "task", "benchmarks": benchmarks}),
+                    "set_instances": json.dumps({"benchmark": {"lite": instance_id}}),
+                },
+                data=buffer.getvalue(),
+            )
+            assert uploaded.status == status, await uploaded.text()
+        holds = "/reef/namespaces/acme/scenarios/math"
+        held = await client.put(
+            f"{holds}/benchmarks/lite", headers=AUTH, json={"split": "eval", "set_instance_id": lite}
+        )
+        assert held.status == 200, await held.text()
+        for path, body, status in (
+            ("benchmarks/lite", {"split": "train", "set_instance_id": "other"}, 412),
+            ("benchmarks/full", {"split": "eval", "set_instance_id": lite}, 412),
+            ("trajectory-sets/day-1", {"set_instance_id": "other"}, 412),
+            ("benchmarks/lite", {"split": "train", "set_instance_id": "a b"}, 400),
+            ("collections/all", {"split": "eval", "set_instance_id": lite}, 400),
+            ("benchmarks/lite", {"split": "train", "set_instance_id": None}, 400),
+        ):
+            answer = await client.put(f"{holds}/{path}", headers=AUTH, json=body)
+            assert answer.status == status, (path, body, await answer.text())
+        found = await (await client.get(f"{holds}/benchmarks", headers=AUTH)).json()
+        assert [(hold["name"], hold["split"], hold["item_count"]) for hold in found["holds"]] == [("lite", "eval", 1)]
+        held = await client.put(f"{holds}/trajectory-sets/day-1", headers=AUTH, json={"set_instance_id": day})
+        assert held.status == 200, await held.text()
+
+    served(dispatcher, check)
+
+
 def test_a_deployment_without_a_data_store_serves_no_data_route(tmp_path: Path) -> None:
     (tmp_path / "initial").mkdir()
     dispatcher = assemble_dispatcher(
@@ -1236,7 +1330,7 @@ def record_item_body(record_id: str, content: object, scenarios: dict[str, str])
     return {"items": [{"id": f"old/{record_id}", "content": record, "metadata": metadata}]}
 
 
-def test_a_weight_recipe_refuses_each_new_item_that_holds_an_image(tmp_path: Path) -> None:
+def test_a_deployment_that_trains_weights_refuses_each_new_item_that_holds_an_image(tmp_path: Path) -> None:
     dispatcher = dispatcher_for(tmp_path, live=upload_live())
     data = "/reef/namespaces/acme/data"
     image_step = {"step_id": 1, "source": "user", "message": [{"type": "image", "source": {"path": "a.png"}}]}
@@ -1284,14 +1378,14 @@ def test_a_backend_that_trains_on_images_takes_a_trajectory_with_its_images(tmp_
             refused = await upload_trajectories(client, AUTH, lines=document("u", path), base=data)
             assert refused.status == 400
             assert "item 'u' holds an image that cannot train" in await refused.text()
-        # A record keeps no image, because the recipes read its text only.
+        # A record keeps no image, because training reads its text only.
         refused = await client.post(data, headers=AUTH, json=record_item_body("r1", [IMAGE_PART], {}))
         assert refused.status == 400 and "does not train on images of records" in await refused.text()
 
     served(dispatcher, check)
 
 
-def test_a_recipe_that_trains_no_weights_stores_an_item_with_an_image(tmp_path: Path) -> None:
+def test_a_deployment_that_trains_no_weights_stores_an_item_with_an_image(tmp_path: Path) -> None:
     dispatcher = dispatcher_for(tmp_path)
 
     async def check(client: TestClient) -> None:
@@ -1545,50 +1639,6 @@ def test_each_read_sends_the_credential_that_the_deployment_gives_for_its_scenar
     served(dispatcher, check)
 
 
-def test_a_recipe_in_its_own_process_reads_its_task_store_through_the_data_service(tmp_path: Path) -> None:
-    from tests.support.recipe_files import generated_task_recipe
-
-    from reef.control.recipe.classic import ClassicRecipe
-    from reef.control.recipe.host import SubprocessHost
-    from reef.samples.context import PipelineContext
-
-    dispatcher = dispatcher_for(tmp_path, live=upload_live())
-    stages = generated_task_recipe({"pipeline": {"samples": {"config": {"rounds": 0}}}}).stages()
-
-    async def check(client: TestClient) -> None:
-        assert (await client.post("/reef/scenarios", headers=AUTH, json={"name": "math"})).status == 201
-        session = dispatcher.storage.open("math")
-        store = session.tasks.open("generated-tasks")
-        store.begin_generation(generation=0, source_record_ids=("r1",))
-        store.write_candidates(
-            generation=0, directories=(write_harbor_task(task_for("task-a", "r1", 9000), tmp_path / "candidates"),)
-        )
-        store.publish_task(generation=0, index=0, split="train")
-        store.complete_generation(generation=0)
-        url = str(client.make_url("")).rstrip("/")
-        asked: list[str] = []
-
-        class CountedCredentials(StaticDataServiceCredentials):
-            def credential(self, scenario: str) -> str | None:
-                asked.append(scenario)
-                return super().credential(scenario)
-
-        reads = DataServiceReads(url, CountedCredentials(TOKEN))
-        context = PipelineContext("math")
-        local = ClassicRecipe.from_stages(stages, replace(context, task_reads=session.tasks))
-        # The recipe process asks control for each credential, and reads the store through the data service. The
-        # client blocks, so it runs off the server's event loop.
-        channel = await asyncio.to_thread(SubprocessHost().start, stages, context, reads)
-        try:
-            remote_status = await asyncio.to_thread(channel.status)
-        finally:
-            await asyncio.to_thread(channel.close)
-        assert remote_status["task_store"] == local.status()["task_store"] != {}
-        assert asked and set(asked) == {"math"}
-
-    served(dispatcher, check)
-
-
 @pytest.mark.parametrize(
     ("url", "error"),
     [
@@ -1661,3 +1711,157 @@ def test_a_data_service_read_ignores_proxies_and_trusts_the_configured_certifica
     certificates = options["verify"]
     assert isinstance(certificates, ssl.SSLContext)
     assert len(certificates.get_ca_certs()) == 1
+
+
+@pytest.mark.unit
+def test_collections_use_aggregate_counts_and_batched_export_and_sync(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from contextlib import closing
+    from types import SimpleNamespace
+
+    from reef.control.operations import data_transfer
+    from reef.control.operations.collections import add_to_scenario, list_collections, read_collection, save_collection
+    from reef.control.operations.data import delete_item, delete_items, sync_touched
+    from reef.control.operations.data_transfer import run_export
+    from reef.core.work.data import DataExportRequest
+    from reef.protocol.records import AgentRecord, RequestType
+    from reef.storage.data.items import NewItem
+    from reef.storage.data.local_tasks import LocalTaskFileStore
+    from reef.storage.scenario.record_items import record_item
+    from reef.storage.sql.data.store import SQLiteDataStore
+
+    t1_dir = tmp_path / "t1"
+    t1_dir.mkdir()
+    (t1_dir / "task.toml").write_text("[metadata]\n")
+    (t1_dir / "instruction.md").write_text("hi\n")
+    t2_dir = tmp_path / "t2"
+    t2_dir.mkdir()
+    (t2_dir / "task.toml").write_text("[metadata]\n")
+    (t2_dir / "instruction.md").write_text("hi\n")
+
+    with closing(LocalTaskFileStore(tmp_path / "tasks")) as files, closing(SQLiteDataStore(tmp_path, files)) as store:
+        store.create("acme", [NewItem("t1", t1_dir, {"kind": "task", "benchmarks": ["b1", "b2"]})])
+        store.create("acme", [NewItem("t2", t2_dir, {"kind": "task", "benchmarks": ["b2"]})])
+        rec1 = record_item(
+            AgentRecord.create(
+                scenario="s", request_type=RequestType.REPORT, payload={"k": 1}, agent_record_id="rec-1"
+            )
+        )
+        rec2 = record_item(
+            AgentRecord.create(
+                scenario="s", request_type=RequestType.REPORT, payload={"k": 2}, agent_record_id="rec-2"
+            )
+        )
+        store.create("acme", [rec1, rec2])
+
+        class FakeQueue:
+            """A work queue whose items are final as soon as ``request`` makes them. ``states`` has the final state of
+            each item by ID, and ``read_items_calls`` the arguments of each ``read_items`` call, in order. The test
+            gives it to ``sync_touched`` and checks that the polls are batched and read no payload."""
+
+            def __init__(self) -> None:
+                self.read_items_calls: list[tuple[str, list[str], bool]] = []
+                self.seq = 0
+                self.states: dict[str, bool] = {}
+
+            def request(self, queue_name, scenario, kind, item_id, payload, **kwargs):
+                self.seq += 1
+                self.states[item_id] = True
+                return SimpleNamespace(id=item_id)
+
+            def read(self, queue_name, item_id):
+                raise AssertionError("sync_touched must use batched read_items()")
+
+            def read_items(self, queue_name, item_ids, *, payload=True):
+                self.read_items_calls.append((queue_name, list(item_ids), payload))
+                return tuple(SimpleNamespace(id=item_id, final=self.states[item_id]) for item_id in item_ids)
+
+        queue = FakeQueue()
+        scenarios = SimpleNamespace(scenario_owner=lambda scenario: "acme", check_use=lambda *args: None)
+        data = SimpleNamespace(require_store=lambda: store, queue=queue, scenarios=scenarios)
+
+        monkeypatch.setattr(
+            store,
+            "benchmark_item_ids",
+            lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("unexpected benchmark_item_ids call")),
+        )
+        monkeypatch.setattr(
+            store.holds,
+            "of_scenario",
+            lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("unexpected of_scenario call")),
+        )
+
+        save_collection(data, "acme", "col", {"benchmarks": ["b1", "b2"], "collections": [], "average": "task"})
+        assert add_to_scenario(data, "acme", "col", {"scenario": "s1", "split": "train"})["task_count"] == 2
+        save_collection(data, "acme", "col", {"benchmarks": ["b1", "b2"], "collections": [], "average": "task"})
+        listed = list_collections(data, "acme", counts=True)["collections"]
+        assert (listed[0]["benchmark_count"], listed[0]["task_count"]) == (2, 2)
+        read_out = read_collection(data, "acme", "col")
+        assert read_out["task_count"] == 2
+        assert read_out["benchmark_task_counts"] == [
+            {"benchmark": "b1", "task_count": 1},
+            {"benchmark": "b2", "task_count": 2},
+        ]
+        assert queue.read_items_calls and all(payload is False for _, _, payload in queue.read_items_calls)
+        assert sync_touched(data, "acme", ["s1", "s2"]) is True
+
+        read_many_calls: list[list[str]] = []
+        original_read_many = store.read_many
+
+        def spy_read_many(owner, item_ids, *, content=True):
+            read_many_calls.append(list(item_ids))
+            return original_read_many(owner, item_ids, content=content)
+
+        monkeypatch.setattr(store, "read_many", spy_read_many)
+        monkeypatch.setattr(
+            store, "read", lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("unexpected store.read call"))
+        )
+        written: list[bytes] = []
+
+        class FakeWriters:
+            """An archive writer: ``write`` adds the bytes of ``source`` to ``written``, and writes nothing to ``uri``."""
+
+            def write(self, uri, source):
+                written.append(Path(source).read_bytes())
+
+        export_req = DataExportRequest(owner="acme", uri="file:///out.tar.gz", ids=("s/rec-2", "s/rec-1"))
+        result = run_export(data, FakeWriters(), export_req)
+        assert result.items == 2
+        assert read_many_calls == [["s/rec-2", "s/rec-1"]]
+        assert written
+        # The export reads ``EXPORT_READ_ITEMS`` items at a time. When it reads the next ones, it holds only the item
+        # that it wrote last of the earlier ones.
+        read_many_calls.clear()
+        earlier: list[weakref.ref[StoredItem]] = []
+        held: list[int] = []
+
+        def lifetime_read_many(owner, item_ids, *, content=True):
+            gc.collect()
+            held.append(sum(reference() is not None for reference in earlier))
+            found = spy_read_many(owner, item_ids, content=content)
+            earlier.extend(weakref.ref(item) for item in found)
+            return found
+
+        monkeypatch.setattr(store, "read_many", lifetime_read_many)
+        monkeypatch.setattr(data_transfer, "EXPORT_READ_ITEMS", 2)
+        three = DataExportRequest(owner="acme", uri="file:///out.tar.gz", ids=("s/rec-2", "s/rec-1", "s/rec-2"))
+        assert run_export(data, FakeWriters(), three).items == 3
+        assert read_many_calls == [["s/rec-2", "s/rec-1"], ["s/rec-2"]]
+        assert held == [0, 1]
+
+        # A delete that another write overlapped answers not found, after it syncs the scenario that uses the item.
+        monkeypatch.setattr(store, "delete", lambda owner, item_id: False)
+        requested = queue.seq
+        with pytest.raises(ItemNotFoundError, match="another write deleted or replaced item 's/rec-1'"):
+            delete_item(data, "acme", "s/rec-1")
+        assert queue.seq == requested + 1
+
+        def overlapped_delete_many(owner, item_ids):
+            raise ItemNotFoundError("another write deleted or replaced item 's/rec-2'")
+
+        # So does a bulk delete, which deletes nothing then.
+        monkeypatch.setattr(store, "delete_many", overlapped_delete_many)
+        with pytest.raises(ItemNotFoundError, match="replaced item 's/rec-2'"):
+            delete_items(data, "acme", {"ids": ["s/rec-1", "s/rec-2"]})
+        assert queue.seq == requested + 2

@@ -15,7 +15,9 @@ which records its checkpoints in the directory, and writes the job's metrics to
 The component can send another job ID as a JSON string on one line of standard input. The driver switches to
 that job's directory and log and trains on the same workers. On EOF or SIGTERM it releases its workers and
 placement or detaches from the serving session. The exit status is then 0 after EOF and the signal's number, 15,
-after SIGTERM. After a failed job or start, the driver releases them too, logs the error and exits with status 1.
+after SIGTERM. After a failed job or start, the driver writes the failure to ``driver-error.json``, or to
+``driver-refusal.json`` when too many of the job's rollouts failed. It releases the workers too, logs the error and
+exits with status 1.
 When the release fails or does not run to its end, it logs the error and exits with ``RELEASE_FAILED_EXIT_STATUS``.
 Only a complete release takes that status away, so repeated signals that prevent the release keep it.
 
@@ -33,26 +35,31 @@ import signal
 import sys
 import time
 import traceback
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 from types import FrameType
+from typing import Any
 
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.durable_files import fsync_dir, read_json, write_json
-from reef.train.local_jobs import JOB_FILE, submitted_job
+from reef.train.component import JobFailedWithMetricsError
+from reef.train.local_jobs import JOB_FILE, saved_checkpoints, submitted_job
 from reef.train.slime_backend.arguments import NO_ROLLOUT_ENGINES
 from reef.train.slime_backend.jobs import (
+    DRIVER_ERROR_FILE,
     DRIVER_FILE,
     DRIVER_LOG,
+    DRIVER_REFUSAL_FILE,
     DRIVER_RESULT_FILE,
     RELEASE_FAILED_EXIT_STATUS,
     ROLE_CONFIG_FILE,
     UNRELEASED_DRIVER_FILE,
 )
 from reef.train.slime_backend.rollout_group import SERVING_FILE
-from reef.train.slime_backend.runner import SlimeWorkers
-from reef.train.slime_backend.settings import settings_from_json
+from reef.train.slime_backend.runner import SlimeJobRunner, SlimeWorkers
+from reef.train.slime_backend.settings import SlimeSettings, settings_from_json
+from reef.train.task_rollouts import TooManyRolloutsFailedError
 
 
 def main(argv: Sequence[str] | None = None) -> None:
@@ -98,17 +105,19 @@ def main(argv: Sequence[str] | None = None) -> None:
             closing = True
             raise SystemExit(RELEASE_FAILED_EXIT_STATUS)
 
+    # The failures of a start, a job and a release are recorded in functions of their own. A ``try`` statement of its own
+    # here would have a line that the outer ones do not cover, and an interruption there would skip the release.
     try:
         try:
             # SIGTERM unwinds through ``close``, which releases the workers, the engines and the GPUs.
             signal.signal(signal.SIGTERM, stop)
             # The component blocked SIGTERM at the process's start, so a signal that it sent since arrives now.
             signal.pthread_sigmask(signal.SIG_UNBLOCK, (signal.SIGTERM,))
-            runner = workers.start(settings, job, directory, serving=serving)
+            runner = start_runner(workers, settings, job, directory, serving=serving)
             # Ray can install a handler of its own while the runner starts, and it raises 15 or 1.
             signal.signal(signal.SIGTERM, stop)
             while True:
-                metrics = {**runner.run(job, directory), "driver_uptime_s": time.monotonic() - started_at}
+                metrics = {**run_job(runner, job, directory), "driver_uptime_s": time.monotonic() - started_at}
                 # The result tells the component that the job ended, so the job's log is complete before it.
                 sys.stdout.flush()
                 write_json(directory / DRIVER_RESULT_FILE, {"metrics": metrics})
@@ -124,7 +133,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             closing = True
             # After a failed start, Ray's handler can still be there, and it would interrupt the release.
             signal.signal(signal.SIGTERM, stop)
-            workers.close()
+            close_workers(workers, directory)
     except BaseException as exc:
         try:
             closing = True
@@ -151,6 +160,66 @@ def main(argv: Sequence[str] | None = None) -> None:
             unreleased.unlink(missing_ok=True)
             fsync_dir(unreleased.parent)
             atexit.unregister(os._exit)
+
+
+def start_runner(
+    workers: SlimeWorkers, settings: SlimeSettings, job: TrainingJob, directory: Path, *, serving: bool
+) -> SlimeJobRunner:
+    """``workers.start``. A failed start is recorded (``record_failure``)."""
+    try:
+        return workers.start(settings, job, directory, serving=serving)
+    except Exception as exc:
+        record_failure(directory, exc)
+        raise
+
+
+def run_job(runner: SlimeJobRunner, job: TrainingJob, directory: Path) -> Mapping[str, Any]:
+    """The metrics of ``job``, which ``runner`` trains. A failure is recorded (``record_failure``)."""
+    try:
+        return runner.run(job, directory)
+    except Exception as exc:
+        # The error file tells the component why the job failed, so the job's log is complete before it.
+        sys.stdout.flush()
+        record_failure(directory, exc)
+        raise
+
+
+def close_workers(workers: SlimeWorkers, directory: Path) -> None:
+    """``workers.close``. A failed release joins the error that the job in ``directory`` recorded, if it has one: the
+    component reports a recorded error in place of the end of the log, so that error names both."""
+    try:
+        workers.close()
+    except Exception as cleanup:
+        for path in (directory / DRIVER_REFUSAL_FILE, directory / DRIVER_ERROR_FILE):
+            recorded = read_json(path)
+            if recorded is not None and "error" in recorded:
+                error = f"{recorded['error']}; then closing the Slime runner failed: {cleanup}"
+                write_json(path, {**recorded, "error": error})
+        raise
+
+
+def record_failure(directory: Path, failure: Exception) -> None:
+    """Record that the job in ``directory`` failed with ``failure``.
+
+    A ``TooManyRolloutsFailedError`` goes to ``DRIVER_REFUSAL_FILE``. Every other failure goes to ``DRIVER_ERROR_FILE``:
+
+    - ``error`` and ``metrics`` of a ``JobFailedWithMetricsError``.
+    - ``metrics`` that the runner wrote there when its training loop failed.
+    - ``metrics`` with ``trained_steps`` alone, for a failure before the loop.
+
+    Each record has ``trained_steps``. When the failure does not give the count, it is the step of the job's last saved
+    checkpoint, or 0.
+    """
+    saved = saved_checkpoints(directory)
+    metrics = {"trained_steps": saved[-1].step if saved else 0}
+    if isinstance(failure, JobFailedWithMetricsError):
+        metrics.update(failure.metrics)
+    if isinstance(failure, TooManyRolloutsFailedError):
+        write_json(directory / DRIVER_REFUSAL_FILE, {"error": str(failure), "metrics": metrics})
+    elif isinstance(failure, JobFailedWithMetricsError):
+        write_json(directory / DRIVER_ERROR_FILE, {"error": str(failure), "metrics": metrics})
+    elif not (directory / DRIVER_ERROR_FILE).exists():
+        write_json(directory / DRIVER_ERROR_FILE, {"metrics": metrics})
 
 
 def read_job(directory: Path) -> TrainingJob:

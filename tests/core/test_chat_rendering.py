@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import pytest
@@ -15,6 +16,7 @@ from reef.core.trajectory.rendering import (
     render_trajectory,
     rendered_job_data,
 )
+from reef.plugins import training_backend
 from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.samples import TrajectorySample
 from reef.protocol.training.job_data import JobData
@@ -27,6 +29,38 @@ def step(source: str, message: str, **fields: Any) -> dict[str, Any]:
 def trajectory(*steps: dict[str, Any], tools: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     agent = {"name": "a", **({"tool_definitions": tools} if tools else {})}
     return {"schema_version": "ATIF-v1.7", "agent": agent, "steps": list(steps)}
+
+
+class NumberedTemplate(training_backend.ChatTemplate):
+    """A template of a training backend outside Reef, imported from ``reef.plugins`` alone.
+
+    ``render`` maps each message to one role token, 2 for the role ``assistant`` and 1 for every other role, and
+    then to the code point of each character of its string ``content``. With ``prompt``, it adds the token 2 at the
+    end, the prompt of the next assistant turn. It ignores ``tools``, and ``with_arguments`` returns the same
+    template. The template has no state, so the same messages always give the same tokens.
+    """
+
+    def render(
+        self, messages: Sequence[Mapping[str, Any]], tools: Sequence[Mapping[str, Any]] | None, *, prompt: bool
+    ) -> list[int]:
+        tokens = []
+        for message in messages:
+            tokens += [2 if message["role"] == "assistant" else 1, *map(ord, message["content"])]
+        return [*tokens, 2] if prompt else tokens
+
+    def with_arguments(self, arguments: Mapping[str, Any]) -> NumberedTemplate:
+        return self
+
+
+def test_a_training_backend_outside_reef_renders_a_trajectory_with_its_own_template() -> None:
+    template = NumberedTemplate()
+    (rendered,) = training_backend.render_trajectory(
+        template, trajectory(step("user", "q"), step("agent", "ab"), step("user", "r"), step("agent", "c"))
+    )
+    assert isinstance(rendered, training_backend.RenderedTrajectory)
+    assert rendered.tokens == [1, ord("q"), 2, ord("a"), ord("b"), 1, ord("r"), 2, ord("c")]
+    assert rendered.loss_mask == [1, 1, 0, 0, 0, 1]
+    assert training_backend.TeacherRequest().teacher_tokens(template, rendered) == rendered.tokens
 
 
 def test_every_agent_turn_trains_and_the_turns_between_are_masked() -> None:
@@ -95,6 +129,8 @@ def test_the_agent_tools_render_with_every_part() -> None:
         (({**step("user", "q"), "message": [{"type": "image", "source": "a"}]}, step("agent", "a")), "source.path"),
         (({**step("user", "q"), "message": ["a.png"]}, step("agent", "a")), "content parts must be objects"),
         (({**step("user", "q"), "message": [{"type": "text", "text": None}]}, step("agent", "a")), "string text"),
+        (({"message": "no source"},), "string source"),
+        ((step("user", "q"), step("agent", "a", tool_calls=[{"tool_call_id": "c1"}])), "tool_calls must be objects"),
     ],
 )
 def test_a_trajectory_that_cannot_train_is_refused(steps, error) -> None:
