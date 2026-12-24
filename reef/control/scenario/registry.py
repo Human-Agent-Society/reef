@@ -644,7 +644,8 @@ class ScenarioRegistry:
         """Store ``changed`` in place of ``settings``, and load the scenario with it in place of ``current``, the loaded
         instance or None. The trainers of ``current`` stop first (``stop_trainers``).
 
-        After any failure, ``settings`` are stored again, and ``current`` stays and trains as before. The caller holds
+        After a failure, ``current`` stays and trains as before, and ``settings`` are stored again. When that write
+        fails too, its error is raised, and ``changed`` can stay stored until the next change or load. The caller holds
         the scenario's lock."""
         stopped = self.stop_trainers(scenario, changed, current)
         try:

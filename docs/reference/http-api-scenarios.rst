@@ -422,7 +422,8 @@ When a key fails, the keys before it stay changed.
    409
        ``served`` while a training commit waits. Try again after the commit.
        ``training_job_running``: a new ``recipe`` or ``samples_config`` while a job is being submitted, or a ``recipe``
-       that does not train the component of a running job. Nothing changes. Try again later, or cancel the job.
+       that does not train the component of a running job. That setting stays as it was; the keys before it stay
+       changed. Try again later, or cancel the job.
 
 Activation rules
 ~~~~~~~~~~~~~~~~
