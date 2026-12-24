@@ -32,6 +32,23 @@ QUICK_WORKERS = (
 QUICK_SECONDS = 0.05
 
 
+@pytest.hookimpl(tryfirst=True)
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    """Refuse a sandbox test that the sandbox suite of CI does not collect.
+
+    That suite collects only the files whose text has ``mark.sandbox``, and the source suite leaves every sandbox test
+    out. A test that gets the marker in another way would run in neither."""
+    hidden = sorted(
+        {
+            item.path.as_posix()
+            for item in items
+            if item.get_closest_marker("sandbox") and "mark.sandbox" not in item.path.read_text(encoding="utf-8")
+        }
+    )
+    if hidden:
+        raise pytest.UsageError(f"write pytest.mark.sandbox in the file of each sandbox test: {', '.join(hidden)}")
+
+
 def pytest_collection_finish() -> None:
     """Free what the collection no longer uses, and take the rest out of every later garbage collection.
 
