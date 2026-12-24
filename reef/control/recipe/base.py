@@ -18,6 +18,7 @@ from reef.control.recipe.config_fields import ConfigReader, config_field, reader
 from reef.control.recipe.errors import RecipeConfigError
 from reef.control.recipe.stages import NamedStage, PipelineSettings, PipelineSpec, check_max_artifact_lag
 from reef.core.activation import ActivationRule
+from reef.core.components import WEIGHTS_COMPONENT
 from reef.core.config import Settings
 from reef.core.plugins import Plugin, PluginConfigError, PluginReference
 from reef.evaluation.activation import AlwaysActivate, EvaluationActivation, build_activation_rule
@@ -207,8 +208,6 @@ class Recipe(Plugin):
         return DefaultStart()
 
 
-#: The component of a weight-training recipe's weights.
-WEIGHTS_COMPONENT = "weights"
 #: The config section that holds a weight recipe's ``algorithm_options``.
 ALGORITHM_SECTION = "algorithm"
 #: The option of the ``algorithm`` section that control reads itself: the algorithm's staleness bound

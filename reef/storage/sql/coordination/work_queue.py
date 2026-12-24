@@ -11,21 +11,7 @@ from functools import cached_property
 from typing import ClassVar, Literal
 
 import sqlalchemy
-from sqlalchemy import (
-    ColumnElement,
-    Select,
-    and_,
-    bindparam,
-    case,
-    exists,
-    func,
-    insert,
-    literal_column,
-    not_,
-    select,
-    union_all,
-    update,
-)
+from sqlalchemy import ColumnElement, Select, bindparam, case, func, insert, select, union_all, update
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.engine import Connection
 from sqlalchemy.exc import InterfaceError, OperationalError
@@ -60,10 +46,11 @@ from reef.storage.sql.coordination.database import (
     SequenceCounter,
     TransactionCoordinationDatabase,
 )
+from reef.storage.sql.coordination.schema import ready_item
 from reef.storage.sql.coordination.work_queue_logs import SQLWorkLogs
 from reef.storage.sql.coordination.work_queue_maintenance import SQLWorkMaintenance
 from reef.storage.sql.coordination.work_queue_rows import SQLWorkQueueBase, item_from_row, queue_operation
-from reef.storage.sql.tables import batches, item_row_batches
+from reef.storage.sql.tables import batches
 
 
 class SQLWorkQueue(SQLWorkQueueBase):
@@ -247,8 +234,8 @@ class SQLWorkQueue(SQLWorkQueueBase):
                 elif prior[0] != payload:
                     raise WorkConflictError(f"{work.queue}/{work.id} exists with a different payload")
                 results.append(prior[1])
-            for chunk in item_row_batches(new_rows):
-                connection.execute(insert(self.table).values(chunk))
+            if new_rows:
+                connection.execute(insert(self.table), new_rows)
         return tuple(results)
 
     @queue_operation
@@ -367,23 +354,7 @@ class SQLWorkQueue(SQLWorkQueueBase):
     def ready(self) -> ColumnElement[bool]:
         """Whether an item waits for no more than a worker: it is queued, available at ``look_moment``, and has no
         earlier open item of its serial key."""
-        item = self.table
-        earlier = self.table.alias("earlier")
-        blocked = exists(
-            select(earlier.c.item_id).where(
-                earlier.c.queue == item.c.queue,
-                earlier.c.serial_key == item.c.serial_key,
-                earlier.c.serial_key.is_not(None),
-                earlier.c.created_sequence < item.c.created_sequence,
-                # Literal predicate lets SQLite and PostgreSQL match the partial index at prepare time.
-                literal_column("earlier.state IN ('queued', 'assigned', 'running')"),
-            )
-        )
-        return and_(
-            item.c.state == "queued",
-            item.c.available_at <= bindparam("look_moment"),
-            not_(and_(item.c.serial_key.is_not(None), blocked)),
-        )
+        return ready_item(self.table, bindparam("look_moment"))
 
     @cached_property
     def takeable(self) -> tuple[ColumnElement[bool], ...]:
@@ -455,6 +426,7 @@ class SQLWorkQueue(SQLWorkQueueBase):
         run_scope: str | None = None,
         exclude_item_ids: Collection[str] = (),
         fair_group: FairGroup | None = None,
+        item_ids: Collection[str] | None = None,
     ) -> WorkItem | None:
         """Claim an eligible item, keeping earlier serial predecessors in the blocking query."""
         require_text(worker_id, "worker_id")
@@ -472,6 +444,10 @@ class SQLWorkQueue(SQLWorkQueueBase):
             not_excluded = item.c.item_id.not_in(sorted(exclude_item_ids))
             conditions.append(not_excluded)
             any_takeable = any_takeable.where(not_excluded)
+        if item_ids is not None:
+            named = item.c.item_id.in_(sorted(item_ids))
+            conditions.append(named)
+            any_takeable = any_takeable.where(named)
         look = {"look_queue": queue, "look_kinds": list(kinds), "look_moment": moment}
         # Most looks find nothing: read first, so that an idle worker takes no write lock. The write runs the query
         # again, so an item that another worker took meanwhile is not taken twice.

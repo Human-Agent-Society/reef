@@ -336,6 +336,35 @@ def test_concurrent_openers_all_upgrade_a_rollback_mode_database(
 
 
 @pytest.mark.unit
+def test_an_open_adds_the_evaluation_indexes_without_a_new_version(tmp_path: Path) -> None:
+    expected = {
+        "artifact_evaluation_created_seq",
+        "artifact_evaluation_state_created_seq",
+        "artifact_evaluation_start_pending",
+    }
+    path = tmp_path / "scenario.sqlite3"
+    with SQLiteScenarioDatabase(path):
+        pass
+    with closing(sqlite3.connect(path)) as connection:
+        names = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'index'")}
+        assert expected <= names
+        # A database of an earlier Reef: the same version, without the indexes.
+        for name in expected:
+            connection.execute(f"DROP INDEX {name}")
+        connection.commit()
+        (version,) = connection.execute("SELECT version FROM schema_version").fetchone()
+
+    with SQLiteScenarioDatabase(path):
+        pass
+    with closing(sqlite3.connect(path)) as connection:
+        names = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'index'")}
+        # The version stays, so the earlier Reef still opens the database.
+        assert connection.execute("SELECT version FROM schema_version").fetchone() == (version,)
+    assert expected <= names
+    assert version == SCENARIO_FIRST_VERSION + len(SCENARIO_SCHEMA_STEPS)
+
+
+@pytest.mark.unit
 def test_repeated_read_settings_reuses_cached_database(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     expected = ScenarioSettings(owner="acme", owner_change_step="reload")
     with closing(SQLiteScenarioStorage(tmp_path)) as storage:

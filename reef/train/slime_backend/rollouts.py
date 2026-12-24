@@ -24,7 +24,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-import os
 import threading
 from collections.abc import Callable, Coroutine, Mapping
 from concurrent.futures import ThreadPoolExecutor
@@ -39,8 +38,7 @@ from litellm.litellm_core_utils.logging_worker import LoggingWorker
 from reef.core.evaluation.scores import OTHER_FAILURE_CAUSE, TRIAL_EXCEPTION_CAUSES
 from reef.core.tasks.harbor import primary_reward
 from reef.execution.sandbox.process import SANDBOX_CAPACITY_ERRORS, SANDBOX_REQUEST_ERRORS
-from reef.execution.sandbox.task_environment import task_images_from_environ
-from reef.harness.harbor.rollouts import CONTEXT_ENDED_TERMINUS, TaskLab, TaskRolloutRunner, trial_exception_type
+from reef.harness.harbor.rollouts import CONTEXT_ENDED_TERMINUS, TaskLab, trial_exception_type
 from reef.observability.wandb import release_console_writes
 from reef.protocol.samples.generator import TaskRollout
 from reef.storage.durable_files import read_json
@@ -64,8 +62,8 @@ from reef.train.slime_backend.rollout_state import (
 )
 from reef.train.task_rollouts import (
     NO_VERIFIER_REWARD_ERROR,
-    ROLLOUT_SCENARIO,
     ChatEndpoint,
+    TrainingRolloutRunner,
     rollout_assembly,
     rollout_sample,
 )
@@ -340,20 +338,13 @@ class HarborRolloutSession:
         self.builds: dict[Path, tuple[int, asyncio.Future[tuple[str, str | None]]]] = {}
         self.endpoint = ChatEndpoint(chat)
         self.endpoint.__enter__()
-        self.runner = TaskRolloutRunner(
-            reef_url=self.endpoint.url,
-            scenario=ROLLOUT_SCENARIO,
+        self.runner = TrainingRolloutRunner(
+            settings,
+            self.endpoint,
             model=model,
             work_dir=Path(source.job_directory) / "rollouts",
-            agent=settings.agent if settings.agent is not None else TRAINING_AGENT,
-            agent_host=settings.agent_host,
-            environment=settings.sandbox,
-            is_reporting=False,
-            is_unrecorded=True,
-            verifier_timeout_reward=settings.verifier_timeout_reward,
             lab=lab,
-            concurrency=settings.concurrency,
-            task_images=task_images_from_environ(settings.sandbox, os.environ),
+            agent=TRAINING_AGENT,
         )
 
     def close(self) -> None:
@@ -410,7 +401,7 @@ class HarborRolloutSession:
         try:
             # The trial's own chat records how the rollout's last call ended, apart from the session's other rollouts.
             trial = TrialEngineChat(self.chat, sampling_params or {})
-            with ChatEndpoint(trial) as endpoint:
+            with ChatEndpoint(trial, self.endpoint.captures) as endpoint:
                 rollout = await self.runner.run_async(task_path, inference_url=endpoint.url)
         # Harbor and the agent raise their own types, and one rollout must not stop the Slime rollout's other samples.
         except Exception as exc:

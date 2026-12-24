@@ -147,6 +147,10 @@ def register_scenario_changes(
     to unmount it. A mounted recipe runs in the control process, so only a request with the service token sets it
     (``holds_service_token``); another request gets 403.
 
+    Removing a mounted recipe is one stored change (``DispatcherSettings.remove_recipe``): the scenario keeps the
+    activation rule of the recipe, unless the request gives ``activation``, and loses its ``samples_config``. Create takes
+    ``activation`` too, checked as in an update and stored with the new scenario; an existing scenario keeps its rule.
+
     Create also takes ``recipe_run``, the body of ``POST /reef/scenarios/{scenario}/recipe-runs``, with the service
     token. The run is checked before anything changes (``check_recipe_run``) and starts last. The request holds the
     scenario's lock from the creation to the start, so a run that Reef refuses creates no scenario and changes no
@@ -171,6 +175,9 @@ def register_scenario_changes(
             require_service_token(request)
             # A refused recipe registers no scenario.
             await asyncio.to_thread(dispatcher.settings.check_recipe, name, payload["recipe"])
+        activation = await asyncio.to_thread(
+            dispatcher.settings.creation_activation, name, payload.get("activation"), payload.get("recipe")
+        )
         run_start = None
         if "recipe_run" in payload:
             if not holds_service_token(request):
@@ -193,7 +200,7 @@ def register_scenario_changes(
             # that refuses this one after it changed the scenario.
             with dispatcher.lifecycle.registry.lock_for(name):
                 scenario, created = dispatcher.lifecycle.create_scenario(
-                    name, start, serves=serves, recipe=payload.get("recipe"), owner=owner
+                    name, start, serves=serves, recipe=payload.get("recipe"), owner=owner, activation=activation
                 )
                 if isinstance(start, ModelStart) and scenario.model != start.model:
                     # An existing scenario keeps the model of its root.
@@ -236,16 +243,19 @@ def register_scenario_changes(
         component = update_component(payload)
         name = request.match_info["scenario"]
         result: dict[str, object] = {"scenario": name}
-        if "recipe" in payload:
-            # First, so that the other settings apply to the scenario that runs the new recipe.
-            result.update(
-                await asyncio.to_thread(request_handling.dispatcher.settings.set_recipe, name, payload["recipe"])
-            )
         changes: dict[str, object] = {
             key: payload[key] for key in ("artifact_evaluation", "activation") if key in payload
         }
-        if changes:
-            result.update(await asyncio.to_thread(evaluations.configure, name, changes))
+        if "recipe" in payload and payload["recipe"] is None:
+            result.update(await asyncio.to_thread(evaluations.remove_recipe, name, changes))
+        else:
+            if "recipe" in payload:
+                # First, so that the other settings apply to the scenario that runs the new recipe.
+                result.update(
+                    await asyncio.to_thread(request_handling.dispatcher.settings.set_recipe, name, payload["recipe"])
+                )
+            if changes:
+                result.update(await asyncio.to_thread(evaluations.configure, name, changes))
         if "serving_config" in payload:
             result.update(
                 await asyncio.to_thread(

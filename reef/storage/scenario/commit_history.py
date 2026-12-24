@@ -36,9 +36,7 @@ def commit_at(records: tuple[CommitRecord, ...], number: int) -> CommitRecord | 
 
 def same_commit(left: CommitRecord, right: CommitRecord) -> bool:
     """Whether two commits are identical apart from ``recorded_at``, the identical-retry rule."""
-    return {key: value for key, value in left.to_dict().items() if key != "recorded_at"} == {
-        key: value for key, value in right.to_dict().items() if key != "recorded_at"
-    }
+    return left.same_fields(right, include_recorded_at=False)
 
 
 class CommitHistory(ABC):
@@ -329,7 +327,13 @@ class CommitHistoryScenarioStore(ScenarioStore):
                     f"commit history {self._commit_history.label} holds records for {record.scenario!r}, "
                     f"not {self._scenario!r}"
                 )
-        located = records if self._snapshots is None else self._snapshots.locate(records)
+        if self._snapshots is None:
+            located = records
+        elif appended and len(self._cached_history) == len(previous):
+            # Preserve already-located prefix entries so appends only locate the new suffix.
+            located = self._snapshots.locate((*self._cached_history, *records[len(previous) :]))
+        else:
+            located = self._snapshots.locate(records)
         self._read_history = records
         self._cached_history = located
         return located

@@ -170,9 +170,11 @@ class SQLWorkQueueBase(WorkQueue, SQLWorkPart):
         return tuple(found[item_id] for item_id in item_ids if item_id in found)
 
     @queue_operation
-    def read_changes(self, queue: str, after_sequence: int, *, limit: int = 1000) -> tuple[WorkItem, ...]:
+    def read_changes(
+        self, queue: str, after_sequence: int, *, limit: int = 1000, payload: bool = True
+    ) -> tuple[WorkItem, ...]:
         query = (
-            select(self.table)
+            item_columns(self.table, payload)
             .where(self.table.c.queue == queue, self.table.c.changed_sequence > after_sequence)
             .order_by(self.table.c.changed_sequence)
             .limit(limit)

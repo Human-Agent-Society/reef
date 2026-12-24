@@ -93,7 +93,8 @@ def verifier_call(line: str, rollout: EvaluationRollout, attempt: int, index: in
     ``request`` is a JSON object, ``response`` a JSON object or null, ``status`` an HTTP status (default 200),
     ``started_at`` and ``duration_s`` numbers of seconds, ``path`` the called path (default ``/v1/chat/completions``)
     and ``label`` a short string or absent. Other keys are ignored. The summary fields come from the response of a
-    200 call (``reply_summary``). Raise ``ValueError`` or ``TypeError`` for a line that is no such call.
+    200 call (``reply_summary``). Raise ``ValueError`` or ``TypeError`` for a line that is no such call,
+    ``RecursionError`` for JSON that nests too deep, and ``OverflowError`` for a time that no float can hold.
     """
     value = json.loads(line)
     if not isinstance(value, dict):
@@ -166,7 +167,7 @@ def verifier_output(
                         rollout.task_index, rollout.repeat, attempt, len(trajectories), path.name, document
                     )
                 )
-            except (ValueError, TypeError):
+            except (ValueError, TypeError, RecursionError):
                 skipped += 1
             continue
         for line in text.splitlines():
@@ -177,7 +178,7 @@ def verifier_output(
                 continue
             try:
                 calls.append(verifier_call(line, rollout, attempt, len(calls)))
-            except (ValueError, TypeError):
+            except (ValueError, TypeError, RecursionError, OverflowError):
                 skipped += 1
     return calls, trajectories, skipped
 

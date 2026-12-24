@@ -46,7 +46,7 @@ def test_run_train_tasks_stops_launching_new_task_batches_after_deadline(monkeyp
         harness = {"name": "terminus-2"}
         policy_model = SimpleNamespace()
 
-        def __init__(self, **kwargs) -> None:
+        def __init__(self, *args: object, **kwargs: object) -> None:
             pass
 
         def run_rollouts(self, requests):
@@ -59,9 +59,8 @@ def test_run_train_tasks_stops_launching_new_task_batches_after_deadline(monkeyp
             return RolloutScore(None)
 
     monkeypatch.setattr(task_rollouts, "ChatEndpoint", FakeChatEndpoint)
-    monkeypatch.setattr(task_rollouts, "TaskRolloutRunner", FakeRunner)
+    monkeypatch.setattr(task_rollouts, "TrainingRolloutRunner", FakeRunner)
     monkeypatch.setattr(task_rollouts, "RolloutRequest", lambda *args: args)
-    monkeypatch.setattr(task_rollouts, "task_images_from_environ", lambda sandbox, env: None)
     monkeypatch.setattr(task_rollouts, "training_rollout", lambda rollout: rollout)
     monkeypatch.setattr(task_rollouts, "task_name", lambda task: task.files.digest)
     monkeypatch.setattr(task_rollouts.time, "monotonic", lambda: clock[0])

@@ -102,6 +102,10 @@ class JobLoopState:
     continues the training start. ``finished_jobs`` is the number of jobs that ended, finished or
     failed, a non-negative int. ``last_job`` is the outcome of the last of them, and it is ``None`` exactly when
     ``finished_jobs`` is 0.
+    ``component`` is the non-empty name of the component whose jobs the state tracks, or None. The trainer beside the
+    owner of the scenario's unnamed stores (``TrainerStores``) names it: a Reef from before such trainers reads the
+    newest training commit for its one trainer, and it refuses a state with this key, so it does not go on from the
+    jobs and the start of another component.
     Purpose: ``JobLoop`` makes each next value, and the commit history stores it as ``to_dict()``; ``from_dict`` reads
     it back.
     """
@@ -110,8 +114,11 @@ class JobLoopState:
     jobs: tuple[RunningJob, ...] = ()
     finished_jobs: int = 0
     last_job: JobOutcome | None = None
+    component: str | None = None
 
     def __post_init__(self) -> None:
+        if self.component is not None and (not isinstance(self.component, str) or not self.component):
+            raise ValueError("JobLoopState.component must be a non-empty string or None")
         if self.start is not None and (not isinstance(self.start, str) or not self.start):
             raise ValueError("JobLoopState.start must be a non-empty string or None")
         if not isinstance(self.jobs, tuple) or not all(isinstance(job, RunningJob) for job in self.jobs):
@@ -140,6 +147,7 @@ class JobLoopState:
             "jobs": [job.to_dict() for job in self.jobs],
             "finished_jobs": self.finished_jobs,
             "last_job": None if self.last_job is None else self.last_job.to_dict(),
+            **({"component": self.component} if self.component is not None else {}),
         }
 
     @classmethod
@@ -150,14 +158,15 @@ class JobLoopState:
         that job, which continues ``start``.
         """
         keys = {"start", "finished_jobs", "last_job"}
-        if set(value) == keys | {"job"}:
+        given = set(value) - {"component"}
+        if given == keys | {"job"}:
             job = value["job"]
             if job is not None and (not isinstance(job, Mapping) or set(job) != {"job_id", "checkpoints_handled"}):
                 raise ValueError("a job loop state's job has the keys job_id and checkpoints_handled")
             jobs: tuple[RunningJob, ...] = (
                 () if job is None else (RunningJob(job["job_id"], value["start"], job["checkpoints_handled"]),)
             )
-        elif set(value) == keys | {"jobs"}:
+        elif given == keys | {"jobs"}:
             job_keys = {"job_id", "start", "checkpoints_handled", "train_from"}
             if not isinstance(value["jobs"], list) or not all(
                 isinstance(job, Mapping) and set(job) - {"isolated", "cancelled"} == job_keys for job in value["jobs"]
@@ -171,6 +180,7 @@ class JobLoopState:
             jobs=jobs,
             finished_jobs=value["finished_jobs"],
             last_job=None if value["last_job"] is None else JobOutcome.from_dict(value["last_job"]),
+            component=value.get("component"),
         )
 
 
@@ -213,6 +223,7 @@ class JobLoop:
         scenario_model: str | None = None,
         data_store: DataStore | None = None,
         training_slot: TrainingSlot | None = None,
+        state_component: str | None = None,
     ) -> None:
         if not isinstance(component, TrainingComponent):
             raise TypeError(f"component must be a TrainingComponent, got {type(component).__name__}")
@@ -222,6 +233,8 @@ class JobLoop:
         self.scenario = scenario
         self.scenario_component = scenario_component
         self.scenario_model = scenario_model
+        #: The component that the loop's states name (``JobLoopState.component``), or None.
+        self.state_component = state_component
         #: The store that the loop made, which it closes (``close``); None when the caller gave one.
         self.own_data_store: DataStore | None = None
         if data_store is None:
@@ -435,7 +448,6 @@ class JobLoop:
                 training_job_id=job.job_id,
                 train_from=job.train_from,
                 isolated=job.isolated,
-                changed_kinds=self.component.changed_parts(job.start, checkpoint),
             )
         )
 
@@ -454,11 +466,11 @@ class JobLoop:
             outcome = JobOutcome(job.job_id, self.component.facts.name, "failed", status.metrics, error)
         else:
             outcome = JobOutcome(job.job_id, self.component.facts.name, status.state, status.metrics, status.error)
-        ended = JobLoopState(
-            state.start,
-            tuple(running for running in state.jobs if running is not job),
-            state.finished_jobs + 1,
-            outcome,
+        ended = replace(
+            state,
+            jobs=tuple(running for running in state.jobs if running is not job),
+            finished_jobs=state.finished_jobs + 1,
+            last_job=outcome,
         )
         event = {key: value for key, value in outcome.to_dict().items() if key != "metrics"}
         return JobCommit(

@@ -2,7 +2,7 @@
 
 The simplest recipe: it reads the reports of a scenario and ends with their mean score. It trains nothing, so it needs
 no GPU and no training backend. Its example runs one task through Reef. Copy it to start a recipe or an example
-([How to write a new recipe or example](../AGENTS.md#a-new-example)).
+([How to write a new recipe or example](../README.md#start-from-a-small-example)).
 
 - **You will:** run one task through Reef, see Reef record the call and the report, and read the result of a recipe run.
 - **You need:** the Reef environment of this checkout, Docker, and a key for the provider in

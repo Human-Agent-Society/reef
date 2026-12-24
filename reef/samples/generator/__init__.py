@@ -12,9 +12,6 @@ it uses no shared store and no work queue.
 - ``harbor``: the reply held to the authoring rules, the task written with ``reef.core.tasks``, tasks
   deduplicated by content, Harbor's oracle and nop agents run through the ``harbor`` command line, a split
   per generation.
-- ``terminus``: Terminus 2 for the generator's rollouts, whose rollout is still verified when the agent fills its
-  context or a send-keys to its terminal fails (selected by ``import_path``; the only module here that imports
-  harbor).
 - ``inputs``: reads the assets and records for a ``reef.protocol.samples.generator.TaskGenerationRequest``.
 - ``server``: the HTTP API and its job runner; ``client``: the same steps as asynchronous calls; ``wire``:
   the Harbor adapter for the JSON forms in ``reef.core.http.generator``. The ``generator`` section that starts the generator is parsed in

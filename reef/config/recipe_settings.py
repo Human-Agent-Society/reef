@@ -50,8 +50,8 @@ class RecipeSettings:
         metadata=config_metadata(
             (
                 "Activation rule of new artifacts as a JSON/YAML object: module (always, never, evaluated"
-                " or a package.module:ClassName) and config (review_kinds for always, min_mean_score for "
-                "evaluated). A recipe file without it activates each new artifact at once, unless the evaluation "
+                " or a package.module:ClassName) and config (min_mean_score for evaluated). "
+                "A recipe file without it activates each new artifact at once, unless the evaluation "
                 "class of a weight recipe decides otherwise."
             ),
             path=("activation",),

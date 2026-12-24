@@ -239,7 +239,6 @@ def test_the_workspace_holds_the_head_the_material_and_the_step_record(tmp_path:
         "format": "text",
         "renders": "plugin/rules.md",
         "holds": "the instructions that Reef's extension adds to pi's system prompt in every session",
-        "review": False,
     }
     job_dir = Path(result.metrics["step_record"])
     assert job_dir == (tmp_path / "harness" / "demo" / "harness" / "steps" / "1").resolve()

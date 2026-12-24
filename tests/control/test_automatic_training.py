@@ -16,18 +16,14 @@ from typing import Any, Literal
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from tests.support.artifact_versions import ImportingComponent, finished_jobs, inference, report
-from tests.support.component_trainers import _records, stop_workers
+from tests.support.component_recipes import step_records
+from tests.support.component_trainers import stop_workers
 from tests.support.coordination import memory_coordination
 from tests.support.fixed_recipe import FixedRecipe
 from tests.support.policy_recipe import TestPolicyRecipe
 from tests.support.polling import became_true
-from tests.support.runtime_stubs import (
-    StubFacts,
-    StubInferenceRuntime,
-    StubTrainingComponent,
-    job_sized_stages,
-    live_objects,
-)
+from tests.support.recipe_stages import job_sized_stages
+from tests.support.runtime_stubs import StubFacts, StubInferenceRuntime, StubTrainingComponent, live_objects
 from tests.support.samples import made_task
 from tests.support.samples_service import make_samples, without_samples_worker
 from tests.support.serving import wait_for_serving
@@ -245,7 +241,7 @@ def test_training_waits_for_the_selected_artifact_then_excludes_old_samples(auto
             ServedArtifact("previous-artifact", "http://engine", "previous-model"),
             control_lease_number=lease.number,
         )
-        for record in _records(1, "previous-artifact", "math"):
+        for record in step_records(1, "previous-artifact", "math"):
             scenario.records.append(record)
         make_samples(scenario)
 
@@ -261,7 +257,7 @@ def test_training_waits_for_the_selected_artifact_then_excludes_old_samples(auto
             ServedArtifact(selected, "http://engine", "selected-model"),
             control_lease_number=lease.number,
         )
-        for record in _records(2, selected, "math"):
+        for record in step_records(2, selected, "math"):
             scenario.records.append(record)
         make_samples(scenario)
         result = scenario.next_commit()

@@ -1,17 +1,32 @@
-"""Which task rollouts training scores: ``training_rollout`` reads the outcome of the rollout's model calls."""
+"""Which task rollouts training scores (``training_rollout``), and how each turn gets its training capture."""
 
 from __future__ import annotations
 
+import asyncio
 import json
 import socket
+import threading
+import urllib.request
+from collections.abc import Mapping
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlsplit
 
 import pytest
 
+from reef.core.evaluation.policy import PolicyModel, RolloutRequest
+from reef.harness.harbor.rollouts import RolloutRow, TaskLab, TaskRolloutError
 from reef.protocol.samples.generator import TaskRollout
-from reef.train.task_rollouts import ChatEndpoint, HarborSettings, RolloutChat, RolloutSettings, training_rollout
+from reef.train.task_rollouts import (
+    ChatEndpoint,
+    HarborSettings,
+    RolloutChat,
+    RolloutSettings,
+    TrainingRolloutRunner,
+    training_rollout,
+)
 
 
 def rollout(statuses: tuple[int, ...], answered: tuple[bool, ...]) -> TaskRollout:
@@ -71,6 +86,209 @@ def test_a_rollout_needs_a_count_of_aborted_calls_of_at_least_zero() -> None:
         replace(rollout((), ()), aborted_calls=-1)
 
 
+class NumberedChat(RolloutChat):
+    """Answers each call with an ID and tokens of its own, and finishes the call ``abort`` with an engine abort. The
+    calls ``hidden abort`` and ``unfinished abort`` report the engine abort only in their ``training`` capture; the
+    second has no ``finish_reason`` in its choice either.
+
+    ``answers`` keeps each whole answer by its ID, with its ``training`` capture. The call ``wait`` sets ``waiting`` and
+    is answered only when ``released`` is set.
+    """
+
+    def __init__(self) -> None:
+        self.answers: dict[str, dict[str, object]] = {}
+        self.guard = threading.Lock()
+        self.waiting, self.released = threading.Event(), threading.Event()
+
+    def answer(self, path: str, payload: Any) -> tuple[int, Mapping[str, Any]]:
+        content = payload["messages"][-1]["content"]
+        if content == "wait":
+            self.waiting.set()
+            assert self.released.wait(timeout=10)
+        with self.guard:
+            number = len(self.answers)
+            message = {"role": "assistant", "content": f"answer {number}"}
+            finish_reason = {"abort": "abort", "unfinished abort": None}.get(content, "stop")
+            training: dict[str, object] = {
+                "tokens": [1, 2, 100 + number],
+                "loss_mask": [1],
+                "rollout_log_probs": [-0.5],
+            }
+            if content.endswith(" abort"):
+                training["finish_reason"] = "abort"
+            completion = {
+                "id": f"chatcmpl-{number}",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "m",
+                "choices": [{"index": 0, "message": message, "finish_reason": finish_reason}],
+                "usage": {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3},
+                "training": training,
+            }
+            self.answers[completion["id"]] = completion
+        return 200, completion
+
+
+class CallingLab(TaskLab):
+    """An agent that sends one call for each of ``contents``, one after another, and gets reward 1.
+
+    With ``ending``, the trial raises it after the calls instead. ``received`` keeps the body of each answer that the
+    agent got. The agent does not wait for the answer of the call ``wait``: ``late_answers`` holds the future of it.
+    """
+
+    def __init__(
+        self,
+        contents: tuple[str, ...],
+        chat: NumberedChat,
+        *,
+        streams: bool = False,
+        ending: BaseException | None = None,
+    ) -> None:
+        self.contents = contents
+        self.chat = chat
+        self.streams = streams
+        self.ending = ending
+        self.received: list[str] = []
+        self.late_answers: list[Future[str]] = []
+        self.threads = ThreadPoolExecutor(max_workers=4)
+
+    def post(self, url: str, content: str) -> str:
+        body = {"model": "m", "messages": [{"role": "user", "content": content}], "stream": self.streams}
+        request = urllib.request.Request(url, data=json.dumps(body).encode(), method="POST")
+        with urllib.request.urlopen(request, timeout=10) as response:
+            return response.read().decode()
+
+    async def run(
+        self,
+        task_path: Path,
+        agent: Mapping[str, object],
+        *,
+        key: str,
+        tags: Mapping[str, str],
+        overrides: Mapping[str, object],
+    ) -> RolloutRow:
+        url = f"{agent['kwargs']['api_base']}/chat/completions"
+        for content in self.contents:
+            answer = self.threads.submit(self.post, url, content)
+            if content == "wait":
+                self.late_answers.append(answer)
+                assert await asyncio.to_thread(self.chat.waiting.wait, 10)
+            else:
+                self.received.append(await asyncio.wrap_future(answer))
+        if self.ending is not None:
+            raise self.ending
+        return RolloutRow(rewards={"reward": 1.0})
+
+    async def build_environment(self, task_path: Path, *, overrides: Mapping[str, object]) -> str:
+        return ""
+
+
+def training_runner(tmp_path: Path, endpoint: ChatEndpoint, lab: TaskLab) -> tuple[TrainingRolloutRunner, Path]:
+    """A runner on ``endpoint`` that runs two rollouts at a time, and a task directory for it."""
+    task_path = tmp_path / "add"
+    task_path.mkdir()
+    (task_path / "task.toml").write_text('version = "1.0"\n')
+    settings = HarborSettings(concurrency=2)
+    return TrainingRolloutRunner(settings, endpoint, model="m", work_dir=tmp_path / "work", lab=lab), task_path
+
+
+@pytest.mark.unit
+def test_a_training_runner_takes_each_setting_of_its_job_and_reports_nothing(tmp_path: Path) -> None:
+    agent = {"name": "own-agent"}
+    settings = HarborSettings(agent, sandbox="modal", agent_host="host", concurrency=3, verifier_timeout_reward=0.5)
+    chat = NumberedChat()
+    with ChatEndpoint(chat) as endpoint:
+        runner = TrainingRolloutRunner(
+            settings, endpoint, model="m", work_dir=tmp_path, lab=CallingLab((), chat), model_adapter="a"
+        )
+
+    assert (runner.agent, runner.environment, runner.agent_host) == (agent, "modal", "host")
+    assert (runner.concurrency, runner.verifier_timeout_reward) == (3, 0.5)
+    assert runner.policy_model == PolicyModel("m", "a")
+    assert (runner.is_reporting, runner.is_unrecorded, runner.keeps_turns) == (False, True, True)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("streams", [False, True])
+def test_each_turn_gets_the_capture_of_its_own_call_and_the_agent_gets_no_capture(
+    tmp_path: Path, streams: bool
+) -> None:
+    chat = NumberedChat()
+    # The agent sends its last call twice, so two answers belong to equal requests.
+    lab = CallingLab(("first", "abort", "again", "again"), chat, streams=streams)
+    with ChatEndpoint(chat) as endpoint:
+        runner, task_path = training_runner(tmp_path, endpoint, lab)
+        request = RolloutRequest(runner.harness, runner.policy_model, str(task_path))
+        rollouts = runner.run_rollouts([request, request])
+
+    assert [(len(rollout.turns), rollout.aborted_calls, rollout.error) for rollout in rollouts] == [(3, 1, "")] * 2
+    turns = [turn for rollout in rollouts for turn in rollout.turns]
+    # A turn is the whole answer of the chat to that call, streamed or not.
+    assert [turn.response for turn in turns] == [chat.answers[turn.response["id"]] for turn in turns]
+    assert len({turn.response["id"] for turn in turns}) == 6
+    assert len(lab.received) == 8 and not any("training" in body or "log_probs" in body for body in lab.received)
+    # No capture outlives its rollout, not even the one of an aborted call, which no turn takes.
+    assert endpoint.captures.rollouts == {}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("content", ["hidden abort", "unfinished abort"])
+def test_an_engine_abort_that_only_the_capture_reports_counts_and_trains_nothing(tmp_path: Path, content: str) -> None:
+    chat = NumberedChat()
+    lab = CallingLab(("first", content, "again"), chat)
+    with ChatEndpoint(chat) as endpoint:
+        runner, task_path = training_runner(tmp_path, endpoint, lab)
+        with runner.shared_capture_proxy():
+            rollout = runner.run(task_path)
+
+    assert rollout.aborted_calls == 1 and rollout.model_calls_answered == (True, False, True)
+    assert [turn.response["id"] for turn in rollout.turns] == ["chatcmpl-0", "chatcmpl-2"]
+    assert training_rollout(rollout).reward is None, "a rollout with an engine abort trains"
+
+
+@pytest.mark.unit
+def test_a_call_that_is_answered_after_its_rollout_ended_leaves_no_capture(tmp_path: Path) -> None:
+    chat = NumberedChat()
+    lab = CallingLab(("first", "wait"), chat)
+    with ChatEndpoint(chat) as endpoint:
+        runner, task_path = training_runner(tmp_path, endpoint, lab)
+        with runner.shared_capture_proxy():
+            rollout = runner.run(task_path)
+            chat.released.set()
+            [late_answer] = lab.late_answers
+            assert "answer 1" in late_answer.result(timeout=10)
+
+    assert [turn.response["training"]["tokens"] for turn in rollout.turns] == [[1, 2, 100]]
+    assert endpoint.captures.rollouts == {}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "ending", [RuntimeError("the agent failed"), asyncio.CancelledError()], ids=["fails", "cancelled"]
+)
+def test_a_rollout_that_fails_or_is_cancelled_leaves_no_capture(tmp_path: Path, ending: BaseException) -> None:
+    chat = NumberedChat()
+    lab = CallingLab(("first",), chat, ending=ending)
+    with ChatEndpoint(chat) as endpoint:
+        runner, task_path = training_runner(tmp_path, endpoint, lab)
+        with pytest.raises(type(ending)):
+            asyncio.run(runner.run_async(task_path))
+
+    assert len(lab.received) == 1
+    assert endpoint.captures.rollouts == {}
+
+
+@pytest.mark.unit
+def test_an_answered_call_without_a_capture_fails_its_rollout(tmp_path: Path) -> None:
+    chat = NumberedChat()
+    with ChatEndpoint(chat) as endpoint, ChatEndpoint(chat) as other_captures:
+        runner, task_path = training_runner(tmp_path, endpoint, CallingLab(("first",), chat))
+        with pytest.raises(TaskRolloutError, match="chatcmpl-0 has no training capture"):
+            asyncio.run(runner.run_async(task_path, inference_url=other_captures.url))
+
+    assert endpoint.captures.rollouts == {}
+
+
 @pytest.mark.unit
 @pytest.mark.parametrize(
     "header_lines",
@@ -118,9 +336,7 @@ def test_chat_endpoint_rejects_invalid_content_length_with_400(header_lines: byt
 def test_harbor_and_rollout_settings_validate_max_failed_fraction(fraction: object, valid: bool) -> None:
     if valid:
         assert HarborSettings(max_failed_fraction=fraction).max_failed_fraction == fraction
-        assert (
-            RolloutSettings(rollouts_per_task=2, max_failed_fraction=fraction).max_failed_fraction == fraction
-        )
+        assert RolloutSettings(rollouts_per_task=2, max_failed_fraction=fraction).max_failed_fraction == fraction
     else:
         with pytest.raises(ValueError, match="max_failed_fraction must be a number between 0 and 1"):
             HarborSettings(max_failed_fraction=fraction)
