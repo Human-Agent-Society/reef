@@ -12,7 +12,7 @@ from reef.artifact.sources import SourceFiles
 from reef.control.scenario.commit_artifacts import ComponentArtifact
 from reef.control.workers.store_changes import ScenarioWork
 from reef.core.artifact_selection import ArtifactSelection
-from reef.core.errors import ScenarioDeletedError, ScenarioNotFoundError
+from reef.core.errors import ResourceConflictError, ScenarioDeletedError, ScenarioNotFoundError
 from reef.core.snapshot import ItemIdentity
 from reef.protocol.base import JsonValue
 
@@ -107,7 +107,8 @@ class ArtifactOperations:
 
         The artifact receives an independent ID, also when its bytes match an existing artifact, unless the files are
         those of the artifact item ``item`` with an artifact ID (RFC #1218). The artifact keeps that ID then, and when
-        ``component`` lists the ID already, this call returns the listed artifact and reads nothing.
+        ``component`` lists the ID already, this call returns the listed artifact and reads nothing. The item is one of
+        the scenario's owner, so ``publish_import`` refuses it when that owner changed meanwhile.
 
         Raise ``ValueError`` for an unknown component, a component that takes no import, or files that the layout or
         the admission check refuses; ``ArtifactSourceError`` when the copy fails; and the errors of
@@ -116,11 +117,12 @@ class ArtifactOperations:
         with self.registry.lock_for(scenario):
             changes = self.registry.require(scenario).artifact_changes
             listed = changes.listed_import(component, item)
+            item_owner = None if item is None else self.registry.storage.read_settings(scenario).owner or scenario
         if listed is not None:
             self.work.request_artifact_copy(scenario, artifact_ids=(listed.artifact_id,))
             return listed
         component, local = changes.read_import(files, component, directory=directory, item=item)
-        return self.publish_import(scenario, local, component, source=source)
+        return self.publish_import(scenario, local, component, source=source, item_owner=item_owner)
 
     def publish_import(
         self,
@@ -130,6 +132,7 @@ class ArtifactOperations:
         *,
         source: Mapping[str, str],
         parent_artifact_id: str | None = None,
+        item_owner: str | None = None,
     ) -> ComponentArtifact:
         """Publish ``imported``, an unpublished local artifact that ``component``'s layout or the caller checked, in
         ``scenario``, and return it as ``component``'s artifact, with the ID that ``imported`` has.
@@ -148,6 +151,10 @@ class ArtifactOperations:
         reloaded meanwhile: its loaded instance then makes the commit. It can also be deleted: the call raises
         ``ScenarioNotFoundError`` and leaves no content. Raise ``CommitPendingError`` when a training result waits for
         its commit after the files are stored.
+
+        ``item_owner`` is the owner of the scenario when the files came from an item of that owner, else None. When
+        the scenario has another owner at the commit, raise ``ResourceConflictError`` and leave no content: the item
+        is not one of the new owner.
         """
         with self.registry.lock_for(scenario):
             changes = self.registry.require(scenario).artifact_changes
@@ -155,7 +162,14 @@ class ArtifactOperations:
             stored = changes.store_import(imported, component)
             try:
                 with self.registry.lock_for(scenario):
-                    published = self.registry.require(scenario).artifact_changes.commit_import(
+                    current = self.registry.require(scenario)
+                    # An owner changes under this lock (``DispatcherSettings.set_scenario_owner``).
+                    owner = None if item_owner is None else self.registry.storage.read_settings(scenario).owner
+                    if item_owner is not None and (owner or scenario) != item_owner:
+                        raise ResourceConflictError(
+                            f"scenario {scenario!r} changed its owner from {item_owner!r} during the import"
+                        )
+                    published = current.artifact_changes.commit_import(
                         stored, component, source=source, parent_artifact_id=parent_artifact_id
                     )
             finally:

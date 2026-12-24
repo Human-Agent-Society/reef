@@ -269,6 +269,7 @@ class TrainingCommits:
         *,
         expected: SnapshotRef,
         expected_checkpoint: SnapshotRef,
+        read_head: bool = False,
     ) -> None:
         """Complete the commit of ``record``, which is on file already; callers hold both commit locks.
 
@@ -276,6 +277,7 @@ class TrainingCommits:
         ``expected_checkpoint`` are the active snapshot and the chain tip before the commit. A failed completion
         retries the same record. A step that made no artifact records the active one and moves no head. A made
         artifact becomes the chain tip. It also becomes the active artifact when the record is ``activated``.
+        ``read_head`` makes the move of the backend's head read the head first (``synchronize_checkpoint``).
         """
         if record.trained_artifact:
             installed = self.commits.repository.require_checkpoint_artifact() != record.snapshot
@@ -290,7 +292,7 @@ class TrainingCommits:
                 # The commit is on file. A failure to move the backend's head shows in commit_status, and the
                 # caller does not repeat a step that succeeded. The next commit synchronizes first and raises.
                 with suppress(ArtifactPublicationError, ArtifactConflictError):
-                    self.synchronize_checkpoint()
+                    self.synchronize_checkpoint(read_head=read_head)
             elif record.activated:
                 # Publication moved the chain tip alone; the snapshot serves now that its record landed.
                 self.commits.repository.activate(record.snapshot, expected=expected)
@@ -299,7 +301,8 @@ class TrainingCommits:
 
     def finish_recorded_retry(self, record: CommitRecord, prepared: PreparedCommit, trainer: Trainer) -> None:
         """Append ``record`` again, which an earlier attempt left on file, so that the store settles it; then
-        complete the commit of its snapshot (``finish_commit``)."""
+        complete the commit of its snapshot (``finish_commit``). The earlier attempt's view of the backend's head can
+        be old, so the completion reads the head again."""
         record = self.commits.append(record)
         previous = active_snapshot(self.commits.store.history()[:-1], self.commits.snapshot_queries.creation_artifact)
         self.finish_commit(
@@ -308,6 +311,7 @@ class TrainingCommits:
             trainer,
             expected=previous,
             expected_checkpoint=self.commits.repository.require_checkpoint_artifact(),
+            read_head=True,
         )
 
     def recorded_retry(

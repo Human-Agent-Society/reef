@@ -33,7 +33,7 @@ from reef.control.operations.artifact_imports import ArtifactImports
 from reef.control.scenario.artifact_changes import ArtifactChanges
 from reef.control.trainers.job_loop import JobLoopState
 from reef.control.trainers.trainer import Trainer
-from reef.core.errors import CommitPendingError, ScenarioNotFoundError
+from reef.core.errors import CommitPendingError, ResourceConflictError, ScenarioNotFoundError
 from reef.core.snapshot import ItemIdentity
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.component import SnapshotStart
@@ -487,6 +487,37 @@ def test_an_import_into_a_scenario_that_is_deleted_meanwhile_leaves_no_content(t
                 held.release.set()
             with pytest.raises(ScenarioNotFoundError):
                 running.result(timeout=30)
+        assert scenario.repository.backend.contents.by_name == {}
+    finally:
+        value.close()
+
+
+@pytest.mark.unit
+def test_an_import_of_an_item_stops_when_the_scenario_changes_its_owner_meanwhile(tmp_path, monkeypatch) -> None:
+    value, _, _ = dispatcher(tmp_path)
+    scenario = value.lifecycle.registry.get_or_create("math")
+    files = weights(tmp_path / "files")
+    held = HeldStore(monkeypatch)
+    try:
+        with ThreadPoolExecutor(1) as pool:
+            running = pool.submit(
+                value.artifacts.import_artifact,
+                "math",
+                opened(files),
+                None,
+                source=source(files),
+                directory=store(tmp_path),
+                item=ItemIdentity("item-1", "artifact:of-the-item"),
+            )
+            try:
+                assert held.started.acquire(timeout=30)
+                # The item is one of the default owner, the scenario's own name.
+                value.settings.set_scenario_owner("math", "acme")
+            finally:
+                held.release.set()
+            with pytest.raises(ResourceConflictError, match="changed its owner"):
+                running.result(timeout=30)
+        assert [row["operation"] for row in value.artifacts.list_artifacts("math")] == ["creation"]
         assert scenario.repository.backend.contents.by_name == {}
     finally:
         value.close()
