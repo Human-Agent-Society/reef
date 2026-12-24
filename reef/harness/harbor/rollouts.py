@@ -536,7 +536,8 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
         Raise ``ValueError`` before any rollout runs when a request names another harness or model than this
         runner's, a record directory, or a task that ``task_images`` does not list: Harbor keeps each trial under
         ``work_dir``. Raise ``TaskRolloutError`` before any rollout runs when a request's task directory has no
-        ``task.toml``.
+        ``task.toml``. When a rollout raises, cancel the other rollouts and builds, wait for their cleanup, and raise
+        its error.
         """
         for request in requests:
             if request.harness != self.harness:
@@ -580,10 +581,16 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
             async with slots:
                 return await self.run_async(task_path)
 
-        if self.policy_model is not None:
-            with self.shared_capture_proxy():
-                return list(await asyncio.gather(*(run_one(task_path) for task_path in task_paths)))
-        return list(await asyncio.gather(*(run_one(task_path) for task_path in task_paths)))
+        with contextlib.nullcontext() if self.policy_model is None else self.shared_capture_proxy():
+            rollouts = [asyncio.ensure_future(run_one(task_path)) for task_path in task_paths]
+            try:
+                return list(await asyncio.gather(*rollouts))
+            finally:
+                # When one rollout raises, the batch has no result: the others stop before the caller goes on.
+                left = [task for task in (*rollouts, *builds.values()) if not task.done()]
+                for task in left:
+                    task.cancel()
+                await asyncio.gather(*left, return_exceptions=True)
 
     def trial_environment(self, task_path: Path) -> HarborEnvironmentConfig:
         """The environment config of each trial and environment build of the task at ``task_path``: the time limits

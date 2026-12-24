@@ -248,6 +248,44 @@ def test_a_runner_lets_the_logging_callbacks_end_also_when_a_trial_raises(tmp_pa
     assert lab.ended == 1
 
 
+class FailingBatchLab(LoggingLab):
+    """A ``LoggingLab`` whose first trial raises. Each later trial waits in ``running`` until it is cancelled."""
+
+    def __init__(self) -> None:
+        super().__init__(error=RuntimeError("the lab is gone"))
+        self.running = 0
+        self.running_at_callback_end: list[int] = []
+        self.trials = 0
+
+    async def run(self, task_path, agent, *, key, tags, overrides) -> RolloutRow:
+        self.trials += 1
+        if self.trials > 1:
+            self.running += 1
+            try:
+                await asyncio.Event().wait()
+            finally:
+                self.running -= 1
+
+        async def success_callback() -> None:
+            await asyncio.sleep(0.05)
+            self.running_at_callback_end.append(self.running)
+
+        use_rollout_loops()
+        logging_worker.GLOBAL_LOGGING_WORKER.ensure_initialized_and_enqueue(success_callback())
+        return await super().run(task_path, agent, key=key, tags=tags, overrides=overrides)
+
+
+def test_the_other_rollouts_of_a_failed_batch_stop_before_the_wait_for_logging_callbacks(tmp_path: Path) -> None:
+    # They would call the model, and could report a score, for a batch that has already failed.
+    lab = FailingBatchLab()
+    runner, task = logging_runner(tmp_path, lab)
+    runner.concurrency = 2
+    request = RolloutRequest(runner.harness, runner.policy_model, str(task))
+    with pytest.raises(RuntimeError, match="the lab is gone"):
+        runner.run_rollouts([request] * 3)
+    assert (lab.running_at_callback_end, lab.ended) == ([0], 1)
+
+
 def test_a_runner_returns_its_rollout_when_a_logging_callback_runs_past_the_limit(
     tmp_path: Path, monkeypatch, caplog
 ) -> None:
@@ -275,6 +313,40 @@ def test_an_evaluation_worker_lets_the_logging_callbacks_of_a_trial_end_before_i
     assert lab.ended == 1
     [item] = worker.queue.items(EVALUATIONS_QUEUE)
     assert item.state == "finished"
+
+
+def test_an_evaluation_worker_lets_the_logging_callbacks_end_also_when_a_trial_raises(tmp_path: Path) -> None:
+    lab = LoggingLab(error=RuntimeError("the lab is gone"))
+    worker = logging_worker_of(tmp_path, lab)
+    assert worker.run_once()
+    assert lab.ended == 1
+    [item] = worker.queue.items(EVALUATIONS_QUEUE)
+    assert (item.state, item.error) == ("queued", "RuntimeError: the lab is gone")
+
+
+def test_a_stop_ends_the_wait_for_logging_callbacks_and_keeps_the_finished_rollout(
+    tmp_path: Path, monkeypatch
+) -> None:
+    # A process manager can kill the worker once its finish timeout has passed, and the score is not stored yet.
+    monkeypatch.setattr("reef.evaluation.service.worker.LEASE_CHECK_S", 0.01)
+    waiting, ended = threading.Event(), []
+
+    async def endless_flush() -> None:
+        waiting.set()
+        try:
+            await asyncio.wait_for(asyncio.Event().wait(), 30)
+        finally:
+            ended.append(asyncio.current_task().cancelling())
+
+    monkeypatch.setattr(event_loops, "flush_logging_callbacks", endless_flush)
+    worker = logging_worker_of(tmp_path, LoggingLab())
+    worker.start()
+    try:
+        assert waiting.wait(30)
+    finally:
+        worker.stop()
+    [item] = worker.queue.items(EVALUATIONS_QUEUE)
+    assert (item.state, ended) == ("finished", [1])
 
 
 def test_a_stopped_evaluation_worker_hands_its_rollout_back_without_a_wait_for_logging_callbacks(

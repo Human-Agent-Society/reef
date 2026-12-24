@@ -630,16 +630,27 @@ class EvaluationRolloutWorker(QueueWorker):
         movable: MovableAttempt | None,
     ) -> list[TaskRollout]:
         """Run the one trial of ``request`` while the worker holds the rollout (``run_while_held``), then let the
-        logging callbacks of its model calls end. A trial that the worker cancels raises before that wait, so its
-        rollout goes back to the queue at once; a stop during the wait keeps the result."""
+        logging callbacks of its model calls end, also when the trial raises. A trial that the worker cancels gets no
+        such wait, so its rollout goes back to the queue at once. What would cancel a trial also ends the wait, and
+        the result stays: a stop never waits for callbacks past ``finish_timeout_s``."""
         # litellm takes a second or more to import, so a worker imports it with its first trial.
         from reef.harness.harbor import event_loops
 
-        result = await run_while_held(
-            runner.run_rollouts_async([request], asyncio.Semaphore(1)), lease_lost, self.rollouts_cancelled, movable
-        )
-        await event_loops.flush_logging_callbacks()
-        return result
+        is_cancelled = False
+        try:
+            return await run_while_held(
+                runner.run_rollouts_async([request], asyncio.Semaphore(1)),
+                lease_lost,
+                self.rollouts_cancelled,
+                movable,
+            )
+        except (WorkLeaseLostError, WorkerStoppedError, ItemHandedBackError):
+            is_cancelled = True
+            raise
+        finally:
+            if not is_cancelled:
+                with contextlib.suppress(WorkLeaseLostError, WorkerStoppedError):
+                    await run_while_held(event_loops.flush_logging_callbacks(), lease_lost, self.rollouts_cancelled)
 
     def prepared_template(self, rollout: EvaluationRollout) -> WorkItem | None:
         """The template item of ``rollout``'s task on ``e2b``; None on another sandbox, or when the queue no longer
