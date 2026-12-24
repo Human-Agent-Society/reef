@@ -862,7 +862,13 @@ def test_a_dedicated_start_survives_control_restart_and_cannot_admit_after_cance
                 # The endpoint is still needed even after its own queue retention window.
                 with monkeypatch.context() as patched:
                     patched.setattr(work_retention, "time", SimpleNamespace(time=lambda: time.time() + 1000000))
-                    patched.setattr(queue.database, "current_time", lambda: time.time() + 1000000)
+                    # Only the sweep sees the later time: the serving worker would find its lease expired.
+                    sweeping = threading.get_ident()
+                    patched.setattr(
+                        queue.database,
+                        "current_time",
+                        lambda: time.time() + (1000000 if threading.get_ident() == sweeping else 0),
+                    )
                     dispatcher.lifecycle.sweeper.sweep()
                 assert evaluations.reads.preparation(evaluation_id).state == "finished"
                 evaluations.cancel("s", evaluation_id)

@@ -670,6 +670,29 @@ def test_a_fresh_owner_opens_the_runtime_before_cleanup(startup, tmp_path):
 
 
 @pytest.mark.unit
+def test_a_due_stop_runs_when_the_queue_time_goes_back_before_its_item_starts(startup, monkeypatch):
+    control, worker, runtime, _ = startup
+    control.lifecycle.create_scenario("math")
+    runtime.release.set()
+    assert worker.run_once()
+    [served] = set(control.coordination.served_models.read_scenario("math").values())
+    control.lifecycle.delete_scenario("math")
+    routes = control.coordination.served_models
+    stop = ScheduledStop(served, time.time() - 1)
+    routes.schedule_stop(stop, control_lease_number=control.lifecycle.publisher.lease_number)
+    append_many = worker.queue.append_many
+
+    def append_and_go_back(works):
+        appended = append_many(works)
+        monkeypatch.setattr(worker.queue, "current_time", lambda: stop.stop_after - 1)
+        return appended
+
+    monkeypatch.setattr(worker.queue, "append_many", append_and_go_back)
+    assert worker.run_once()
+    assert runtime.stops == [served] and routes.due_stops(float("inf")) == ()
+
+
+@pytest.mark.unit
 def test_a_stop_item_whose_stop_after_is_no_number_fails_before_it_stops_an_engine(startup):
     # A stored true once equalled the due stop's 1.0: the worker stopped the engine and then failed the item.
     control, worker, runtime, _ = startup
