@@ -217,10 +217,9 @@ def test_probe_runs_with_service_environment_and_cwd_and_has_a_deadline(tmp_path
     try:
         worker.start()
         assert worker.probe("worker")
-        service["ready"] = "sleep 60"
-        start = time.monotonic()
+        # The command ends well before the default limit, so only the requested limit makes this probe fail.
+        service["ready"] = "sleep 2"
         assert not worker.probe("worker", timeout=0.1)
-        assert time.monotonic() - start < 30
     finally:
         worker.shutdown(grace=0)
 

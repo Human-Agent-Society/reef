@@ -562,6 +562,10 @@ def test_a_section_sets_its_setting_and_refuses_a_value_outside_the_domain(secti
     for other in refused:
         with pytest.raises(ValueError, match=rf"{section}\.{setting}"):
             service_config_from_mapping(translate_layout({section: {setting: other}}))
+    if value is True:
+        # An application that builds its settings in code passes no parser, which refuses such a value first.
+        with pytest.raises(ValueError, match=rf"{section}\.{setting} must be true or false"):
+            ServiceSettings(**{declared.name: "yes"})
 
 
 @pytest.mark.parametrize(("num_gpus", "tensor_parallel_size"), [(4, 2), (0, 1)])
