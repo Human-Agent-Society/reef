@@ -119,9 +119,8 @@ class Jobs(ABC, Plugin):
     #: (``POST /reef/namespaces/{owner}/data/tasks``, ``task-import``) when no trainer of the scenario trains them.
     accepts_imported_tasks: bool = False
     #: Whether every job that the class makes is a task job: its data holds tasks, which the training component rolls
-    #: out. The deployment's training component must then take task parameters
-    #: (``reef.control.scenario.live_objects.check_recipe_objects``), and no sample of the job lags behind the served
-    #: weights: a task rolls out with the weights that train it.
+    #: out. The component checks the task parameters of each job (``reef.train.component.TrainingComponent.check_job``).
+    #: No sample of the job lags behind the served weights: a task rolls out with the weights that train it.
     task_jobs_only: bool = False
     #: Whether ``make_job_data`` reads each sample on its own, so that the data of one job is the data of its
     #: batches, in order: ``make_job_data(first + second).samples`` equals

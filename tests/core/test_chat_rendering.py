@@ -95,6 +95,8 @@ def test_the_agent_tools_render_with_every_part() -> None:
         (({**step("user", "q"), "message": [{"type": "image", "source": "a"}]}, step("agent", "a")), "source.path"),
         (({**step("user", "q"), "message": ["a.png"]}, step("agent", "a")), "content parts must be objects"),
         (({**step("user", "q"), "message": [{"type": "text", "text": None}]}, step("agent", "a")), "string text"),
+        (({"message": "no source"},), "string source"),
+        ((step("user", "q"), step("agent", "a", tool_calls=[{"tool_call_id": "c1"}])), "tool_calls must be objects"),
     ],
 )
 def test_a_trajectory_that_cannot_train_is_refused(steps, error) -> None:

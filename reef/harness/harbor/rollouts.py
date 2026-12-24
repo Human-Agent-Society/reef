@@ -288,6 +288,30 @@ def unrecorded_call_failure(turns: Sequence[Mapping[str, object]]) -> str:
     return f"{len(failed)} model calls failed; the first answered {first.get('status')}: {detail}"
 
 
+def task_directory_stamp(task_path: Path) -> tuple[tuple[str, int, int], ...] | None:
+    """Sorted ``(relative_path, mtime_ns, size)`` entries for all files and directories in ``task_path``, or ``None`` if unreadable."""
+    if not (task_path / "task.toml").is_file():
+        return None
+    entries: list[tuple[str, int, int]] = []
+    pending: list[Path] = [task_path]
+    try:
+        while pending:
+            current = pending.pop()
+            with os.scandir(current) as children:
+                for child in children:
+                    child_path = Path(child.path)
+                    if child.is_dir(follow_symlinks=False):
+                        entries.append((f"{child_path.relative_to(task_path).as_posix()}/", -1, 0))
+                        pending.append(child_path)
+                    else:
+                        info = child.stat(follow_symlinks=False)
+                        entries.append((child_path.relative_to(task_path).as_posix(), info.st_mtime_ns, info.st_size))
+    except OSError:
+        return None
+    entries.sort()
+    return tuple(entries)
+
+
 class TaskRolloutRunner(RolloutRunner[TaskRollout]):
     """Runs rollouts of task directories with one agent against one Reef scenario, and reports every scored rollout.
 
@@ -395,9 +419,27 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
         self.work_dir.mkdir(parents=True, exist_ok=True)
         self.lab: TaskLab = lab if lab is not None else ReefEvalLab(self.work_dir / "lab")
         self.client = ReefClient(self.reef_url, token=token)
+        self.task_identities: dict[str, tuple[tuple[tuple[str, int, int], ...], dict[str, str]]] = {}
+        self.task_identities_lock = threading.Lock()
         self.shared_proxy: SharedCaptureProxy | None = None
         self.shared_proxy_lock = threading.Lock()
         self.shared_proxy_users = 0
+
+    def cached_task_identity(self, task_path: Path) -> dict[str, str]:
+        """``task_identity``, whose digest is read again only when the task directory changed. The name and the path are
+        always the ones of ``task_path`` itself."""
+        cache_key = os.path.abspath(task_path)
+        stamp = task_directory_stamp(task_path)
+        with self.task_identities_lock:
+            cached = self.task_identities.get(cache_key)
+            if cached is not None and stamp is not None and cached[0] == stamp:
+                return {**cached[1], "name": task_path.name, "path": str(task_path)}
+        identity = task_identity(task_path)
+        # A read that failed gives no digest and can succeed later, also when the directory stays as it is.
+        if stamp is not None and "digest" in identity:
+            with self.task_identities_lock:
+                self.task_identities[cache_key] = (stamp, identity)
+        return dict(identity)
 
     @contextlib.contextmanager
     def shared_capture_proxy(self) -> Iterator[SharedCaptureProxy]:
@@ -633,7 +675,9 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
         report_ids: tuple[str, ...] = ()
         if self.is_reporting and reward is not None and receipts:
             try:
-                report_ids = self.report(task_path, rollout_id, reward, row, receipts, extra_instructions)
+                report_ids = await asyncio.to_thread(
+                    self.report, task_path, rollout_id, reward, row, receipts, extra_instructions
+                )
             except TaskRolloutError as exc:
                 # A refused report is this rollout's failure, not the caller's: the rollout comes back unreported
                 # with the reason, and the other rollouts in flight go on.
@@ -723,7 +767,7 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
             "score": reward,
             "feedback": f"verifier reward {reward} on {task_path.name}",
             "metadata": {
-                "task": task_identity(task_path),
+                "task": self.cached_task_identity(task_path),
                 "rollout": rollout,
             },
         }

@@ -201,5 +201,37 @@ class EvaluationSandbox(SchemaStep):
 #: ``SCENARIO_FIRST_VERSION``.
 SCENARIO_SCHEMA_STEPS: tuple[SchemaStep, ...] = (SamplesConfigName(), RecipeReferences(), EvaluationSandbox())
 
+#: The indexes of the scenario tables that a database of an earlier Reef can lack. An index changes no stored value,
+#: so it needs no new version: each open makes the missing ones (``create_added_indexes``), and an earlier Reef still
+#: opens the database. The names of both layouts are here: the SQLite layout and the PostgreSQL layout, whose tables
+#: have a ``storage_id`` column.
+SCENARIO_ADDED_INDEXES = frozenset(
+    {
+        "artifact_evaluation_created_seq",
+        "artifact_evaluation_state_created_seq",
+        "artifact_evaluation_storage_created_seq",
+        "artifact_evaluation_storage_state_created_seq",
+        "artifact_evaluation_start_pending",
+    }
+)
 
-__all__ = ["SCENARIO_FIRST_VERSION", "SCENARIO_SCHEMA_STEPS", "SCENARIO_VERSION_TABLE"]
+
+def create_added_indexes(connection: Connection, metadata: MetaData) -> None:
+    """Make each index of ``metadata`` in ``SCENARIO_ADDED_INDEXES`` that the database does not have.
+
+    ``upgrade_schema`` makes the missing tables only, so a table that an earlier Reef made gets the later indexes
+    here. Runs in the caller's transaction, after ``upgrade_schema``.
+    """
+    for table in metadata.tables.values():
+        for index in table.indexes:
+            if index.name in SCENARIO_ADDED_INDEXES:
+                index.create(connection, checkfirst=True)
+
+
+__all__ = [
+    "SCENARIO_ADDED_INDEXES",
+    "SCENARIO_FIRST_VERSION",
+    "SCENARIO_SCHEMA_STEPS",
+    "SCENARIO_VERSION_TABLE",
+    "create_added_indexes",
+]

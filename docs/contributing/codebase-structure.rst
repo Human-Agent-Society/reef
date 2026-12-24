@@ -49,25 +49,4 @@ A recipe runs in rounds, across the services:
 .. figure:: ../assets/recipe-by-service-light.svg
    :alt: One round of a recipe through the services. Control opens the round. The evaluation service runs src, which registers a set and starts a job. The training service trains the job, and control commits the result as a new version. The script src proposes the version, and tests picks one version or none. Control makes the picked version active, and inference serves it.
 
-The code of each part:
-
-.. list-table::
-   :header-rows: 1
-   :widths: 42 58
-
-   * - Package or module
-     - What it holds
-   * - ``reef/core/recipe_rounds/``
-     - The format ``reef.recipe/1``: the manifest, the schema of the reports, the Harbor task of a round, and the
-       result of its tests
-   * - ``reef/control/recipe/rounds/``
-     - The runs of a scenario, their rounds and the state of their scripts, the loop that opens and decides rounds, and
-       the worker that runs a round in the evaluation service
-   * - ``reef/control/operations/``
-     - What each round route does, in the modules ``recipe_*.py``
-   * - ``reef/control/api/routes/recipe_rounds.py``
-     - The HTTP routes of runs and rounds
-   * - ``third_party/reef-client/``
-     - ``reef_client.recipe``, the Python client of the round routes, in a repository of its own
-
 `HTTP API: recipe runs <../reference/http-api-recipe-runs.rst>`__ gives the contract.

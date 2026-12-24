@@ -12,25 +12,16 @@ from collections.abc import Hashable, Mapping
 from dataclasses import dataclass, replace
 from typing import Any, ClassVar
 
+from tests.support.step_report import StepReport
+
 from reef.control.recipe.base import WeightTrainingRecipe
 from reef.core.config import config_option
-from reef.core.reports.scored_rollout import ScoredRolloutReport
 from reef.protocol.samples import Sample, TrajectorySample
 from reef.protocol.training.job_data import JobData
 from reef.samples.recorded import SampleAssembly, SampleAssemblySettings
 from reef.samples.report_context import ReportContext
 from reef.samples.reports import GroupDecision, ReportGrouping, ReportSamples
 from reef.train.jobs.base import Jobs
-
-
-@dataclass(frozen=True)
-class StepReport(ScoredRolloutReport):
-    """One rollout's score and its place in its step."""
-
-    score: float
-    step: int
-    group: int
-    rollout: int
 
 
 @dataclass(frozen=True)

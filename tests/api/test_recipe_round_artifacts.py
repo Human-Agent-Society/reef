@@ -30,7 +30,6 @@ from reef.control.api.app import create_app
 from reef.control.dispatcher import Dispatcher
 from reef.control.evaluations.results import EvaluationResults
 from reef.control.operations import recipe_artifacts
-from reef.control.recipe.base import Recipe
 from reef.control.recipe.rounds.access import RoundClosedError
 from reef.control.recipe.rounds.loop import RoundLoop
 from reef.control.recipe.rounds.models import RecipeRun
@@ -665,7 +664,7 @@ def test_a_choice_without_a_reviewed_change_serves_and_no_activation_comes_betwe
 
 @pytest.mark.integration
 def test_a_scenario_without_a_file_component_gives_no_tree(tmp_path: Path) -> None:
-    dispatcher = dispatcher_for(tmp_path, Recipe())
+    dispatcher = dispatcher_for(tmp_path)
     dispatcher.lifecycle.round_loop.stop()
     try:
         dispatcher.lifecycle.registry.get_or_create("s")

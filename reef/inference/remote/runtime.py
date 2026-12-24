@@ -11,6 +11,7 @@ that format; no training backend takes part.
 
 from __future__ import annotations
 
+import logging
 import math
 import threading
 from collections import OrderedDict
@@ -27,6 +28,7 @@ from reef.core.weight_layout import ArtifactFormat, ArtifactWeights, WeightLayou
 from reef.inference.contracts import InferenceHandler, InferenceRuntime
 from reef.inference.deployment import BUILTIN_ENGINES, InferenceConnection
 from reef.inference.engine_groups import (
+    ENGINE_CONTROL_ERRORS,
     AdapterGroupsRuntime,
     EngineGroupLauncher,
     EngineGroupsRuntime,
@@ -43,7 +45,14 @@ from reef.inference.serving import (
     SavedWeightServingRuntime,
     ServingEngines,
 )
+from reef.inference.types import InferenceOwnerLostError
 from reef.protocol.base import ReefError
+
+logger = logging.getLogger(__name__)
+
+#: Bound on one stop of a group's engines, which kills their processes. A load can wait for it, so a component that does
+#: not answer must not hold the load for the hours of an upload (``CONTROL_TIMEOUT_S``). The stop is sent again later.
+STOP_TIMEOUT_S = 600.0
 
 
 #: The least time that the SGLang router gives one request, in seconds. Slime sets the same value for this router.
@@ -285,7 +294,9 @@ class RemoteEngineGroupLauncher(EngineGroupLauncher):
     ``inference_handler`` is the handler of the deployment's model at the first component's default group, which
     the launcher builds at construction, so a handler that refuses its configuration fails before any engine starts.
     ``placements`` maps the name of each group that this launcher started and did not stop to the index of its
-    component. ``owner_sequence`` is None before ``set_owner_sequence``, else the positive serving-owner sequence
+    component. ``unstarted`` maps the name of each group whose start and stop both failed to its runtime: its engines
+    may still hold their GPUs, so it keeps its placement until ``stop_unstarted`` stops it.
+    ``owner_sequence`` is None before ``set_owner_sequence``, else the positive serving-owner sequence
     that every control call carries. ``group_handlers`` maps a group's URL to the handler that ``handler_for`` built
     for it, least recently used first, and holds at most twice ``capacity`` URLs; ``group_handlers_lock`` guards it.
 
@@ -331,6 +342,7 @@ class RemoteEngineGroupLauncher(EngineGroupLauncher):
         self._inference_timeout_s = inference_timeout_s
         self.weights = weights
         self.placements: dict[str, int] = {}
+        self.unstarted: dict[str, SavedWeightServingRuntime] = {}
         self.owner_sequence: int | None = None
         self.group_handlers: OrderedDict[str, InferenceHandler] = OrderedDict()
         self.group_handlers_lock = threading.Lock()
@@ -402,17 +414,48 @@ class RemoteEngineGroupLauncher(EngineGroupLauncher):
 
     def stop_all(self) -> None:
         """Stop the engines of every group on the components. ``RuntimeError`` before ``set_owner_sequence``: only
-        a serving owner changes the engines."""
+        a serving owner changes the engines.
+
+        A new owner must stop every group of an earlier one, because it takes over none and needs their GPUs. So one
+        component that does not stop its engines in ``STOP_TIMEOUT_S`` fails the call.
+
+        A component refuses the requests of an earlier owner's groups from its first call by this owner. So the call
+        lists the groups of every component before it stops one, and a failure at one component does not keep the
+        others from their listing and their stops. The first failure is raised at the end, and each later one is
+        logged. ``InferenceOwnerLostError`` is raised at once."""
         if self.owner_sequence is None:
             raise RuntimeError("the engine groups need a serving-owner sequence before they stop or start engines")
+        failures: list[Exception] = []
+        group_urls: list[str] = []
         for component in self.remote.components:
-            with closing(self.control(component.url)) as listing_control:
-                listing = listing_control.call(*remote.LIST_GROUPS, timeout_s=self.remote.startup_timeout_s)
-            for group in listing["groups"]:
-                if group["engines"]:
-                    with closing(self.control(engine_group_url(component.url, group["name"]))) as group_control:
-                        group_control.call(*remote.STOP)
+            try:
+                with closing(self.control(component.url)) as listing_control:
+                    listing = listing_control.call(*remote.LIST_GROUPS, timeout_s=self.remote.startup_timeout_s)
+            except InferenceOwnerLostError:
+                raise
+            except ENGINE_CONTROL_ERRORS as error:
+                logger.warning("the inference component %s did not list its engine groups: %s", component.url, error)
+                failures.append(error)
+            else:
+                # A group whose stop still runs has no engines any more, but holds its GPUs until that stop ends.
+                group_urls += [
+                    engine_group_url(component.url, group["name"])
+                    for group in listing["groups"]
+                    if group["engines"] or group["num_gpus"]
+                ]
+        for group_url in group_urls:
+            try:
+                with closing(self.control(group_url)) as group_control:
+                    group_control.call(*remote.STOP, timeout_s=STOP_TIMEOUT_S)
+            except InferenceOwnerLostError:
+                raise
+            except ENGINE_CONTROL_ERRORS as error:
+                logger.warning("the engine group at %s did not stop: %s", group_url, error)
+                failures.append(error)
+        if failures:
+            raise failures[0]
         self.placements.clear()
+        self.unstarted.clear()
 
     def start_group(self, name: str, model: str) -> SavedWeightServingRuntime:
         held = [list(self.placements.values()).count(index) for index in range(len(self.remote.components))]
@@ -461,12 +504,35 @@ class RemoteEngineGroupLauncher(EngineGroupLauncher):
         try:
             group.open()
         except BaseException:
-            self.stop_group(name, group)
+            # No caller knows this group, so the launcher stops it again when the stop fails (``stop_unstarted``).
+            self.unstarted[name] = group
+            self.stop_unstarted_group(name)
             raise
         return group
 
+    @property
+    def unstarted_group_count(self) -> int:
+        return len(self.unstarted)
+
+    def stop_unstarted(self) -> None:
+        for name in tuple(self.unstarted):
+            self.stop_unstarted_group(name)
+            if name not in self.unstarted:
+                return
+
+    def stop_unstarted_group(self, name: str) -> None:
+        """Stop the group ``name`` of ``unstarted`` and forget it, or log why it did not stop. Raise
+        ``InferenceOwnerLostError`` when another owner took the engines."""
+        try:
+            self.stop_group(name, self.unstarted[name])
+        except InferenceOwnerLostError:
+            raise
+        except ENGINE_CONTROL_ERRORS:
+            logger.exception("the engine group %s, whose start failed, did not stop", name)
+        else:
+            self.unstarted.pop(name)
+
     def stop_group(self, name: str, group: SavedWeightServingRuntime) -> None:
-        self.placements.pop(name, None)
         try:
             group.shutdown()
         finally:
@@ -475,7 +541,9 @@ class RemoteEngineGroupLauncher(EngineGroupLauncher):
                 raise TypeError(f"engine group {name} runs no component engines")
             # A group's engines hold its GPUs until they stop; the component then frees them for the next group.
             with closing(self.control(engines.base_url)) as control:
-                control.call(*remote.STOP)
+                control.call(*remote.STOP, timeout_s=STOP_TIMEOUT_S)
+            # Only after the stop: until then the component's GPUs are not free for another group.
+            self.placements.pop(name, None)
 
 
 class RemoteServingRuntimeFactory(RuntimeFactory):

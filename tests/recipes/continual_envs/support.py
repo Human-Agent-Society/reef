@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
-from tests.support.task_service_stubs import task_for
+from tests.support.harbor_tasks import task_for
 
 from recipes.beta.continual_envs.recipe.src.service import Publication, RefusedError, Run
 from reef.core.tasks.harbor import write_harbor_task
