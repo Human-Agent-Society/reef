@@ -23,9 +23,10 @@ from reef.control.trainers.trainer_types import committed_jobs
 from reef.control.training_requests import ScenarioTrainingRequests
 from reef.core.activation import ActivationRule
 from reef.core.artifact_selection import ArtifactSelection
-from reef.core.components import RECORDS_COMPONENT
+from reef.core.components import RECORDS_COMPONENT, WEIGHTS_COMPONENT
 from reef.core.serving_config import ServingConfig
 from reef.core.snapshot import RootSource, SnapshotRef
+from reef.core.trainer_stores import TrainerStores
 from reef.core.work.inference import ScenarioModel
 from reef.core.work.samples import ProducedSamples
 from reef.inference.contracts import InferenceRuntime
@@ -61,6 +62,7 @@ class Scenario:
     """Scenario aggregate owning one runtime binding, one artifact repository, and one trainer per component.
 
     ``store`` is one session that a ``ScenarioStorage`` opened. Each trainer of ``trainers`` must use its ``records``.
+    ``trainer_stores`` says which component owns the commits that name none; it is None in a scenario of one component.
     """
 
     def __init__(
@@ -79,6 +81,7 @@ class Scenario:
         training_requests: ScenarioTrainingRequests | None = None,
         samples_config: Mapping[str, Mapping[str, Any]] | None = None,
         recipe_setting: Mapping[str, Any] | None = None,
+        trainer_stores: TrainerStores | None = None,
     ) -> None:
         #: The scenario's training requests; None for a scenario built without a training request queue, which takes
         #: no request.
@@ -122,9 +125,9 @@ class Scenario:
         self._repository = repository
         #: Serializes changes to artifacts, serving and training history.
         self.commits = CommitSequence(
-            name, repository, store, root_source, root_artifacts, commit_number, recovered_head_record
+            name, repository, store, root_source, root_artifacts, commit_number, recovered_head_record, trainer_stores
         )
-        self.commit_artifacts = CommitArtifacts(self.commits, binding, self.trainers)
+        self.commit_artifacts = CommitArtifacts(self.commits, binding, self.trainers, trainer_stores)
         self.training_commits = TrainingCommits(
             self.commit_artifacts, ScenarioActivation(binding.activation_rule), experiment_observer
         )
@@ -160,6 +163,12 @@ class Scenario:
     def training_component(self) -> TrainingComponent | None:
         """The training component the scenario's weight trainer submits jobs to, if it trains weights."""
         return self._binding.training_component
+
+    @property
+    def request_objectives(self) -> Mapping[str, frozenset[str] | None]:
+        """The components that the scenario trains on training requests alone, each with the built-in objectives of
+        its backend (``ScenarioBinding.request_objectives``)."""
+        return self._binding.request_objectives
 
     @property
     def runtime(self) -> InferenceRuntime | None:
@@ -324,13 +333,12 @@ class Scenario:
         control can run in another process. The caller runs one step of the trainer at a time.
         """
         component_trainer = self.commit_artifacts.component_trainer(component)
-        name = self.commit_artifacts.component_on_record(component_trainer.component)
         trainer = component_trainer.trainer
         records = self._store.history() if self._store.durable else ()
         read_commit_number = self.job_ends_read_commit_number.get(
             component_trainer.component, self.loaded_commit_number
         )
-        own = [record for record in records if self.commit_artifacts.own_record(record, name)]
+        own = self.commit_artifacts.own_records(records, component_trainer.component)
         new = [record for record in own if record.commit_number > read_commit_number]
         before_replay_samples = trainer.pipeline.stored_sample_count
         trainer.data.read_commits(new, committed_jobs(own))
@@ -403,8 +411,13 @@ class Scenario:
             return None
         component = component_trainer.component
         request = data.request
+        failure = None if request is None else trainer.pipeline.requests.failure(request.id)
+        if request is not None and failure is not None and self.training_requests is not None:
+            # A submission can add the job and lose the answer, so the job of a failed request may be in the queue.
+            recorded = {job.job_id for each in self.trainers for job in each.trainer.running_jobs}
+            self.training_requests.cancel_unrecorded_jobs(request.id, failure, recorded)
         # A failed request submits no job, so it takes no start: an import that failed must not fail again.
-        if request is None or request.train_from is None or trainer.pipeline.requests.failure(request.id) is not None:
+        if request is None or request.train_from is None or failure is not None:
             # The job listing names the artifact of the training start, which the commit history holds.
             return trainer.jobs.submit_job(
                 data, train_from_artifact_id=self.artifact_status()[component]["training_start"]
@@ -455,12 +468,15 @@ class Scenario:
 
     def fail_pending_request(self, error: str, component: str | None = None) -> bool:
         """Store that ``component``'s reserved request failed with ``error``, so that its next job data is a skip row,
-        also after a reload or a restart; return whether a request was reserved."""
-        request_id = self.trainer_for(component).fail_pending_request(error)
+        also after a reload or a restart; return whether a request was reserved. When the store cannot keep the
+        failure, this raises and the request stays queued."""
+        trainer = self.trainer_for(component)
+        request_id = trainer.reserved_request_id
         if request_id is None:
             return False
         if self.training_requests is not None:
             self.training_requests.mark_failed(request_id, error)
+        trainer.fail_pending_request(error)
         return True
 
     def pending_requests(self) -> int:
@@ -473,10 +489,28 @@ class Scenario:
             consumed |= component_trainer.trainer.consumed_among(ids)
         return len(set(ids) - consumed)
 
+    def unnamed_request_component(self) -> str | None:
+        """The component that trains a queued request without a component, in a scenario that trains several components
+        on requests alone: the owner of the unnamed stores (``TrainerStores.owner``). None in any other scenario, where
+        every trainer takes it."""
+        stores = self.commit_artifacts.stores
+        if stores is None or len(self.request_objectives) < 2:
+            return None
+        # With an unknown owner: an older Reef trained weights on requests alone.
+        return stores.owner or WEIGHTS_COMPONENT
+
     def refresh_requests(self) -> None:
-        """Give every trainer the queued requests that none of the trainers consumed, and finish the items of those
+        """Give each trainer its queued requests that none of the trainers consumed, and finish the items of those
         that one consumed (``ScenarioTrainingRequests.settle``). A trainer's commit, or its recovery, consumes a
-        request."""
+        request.
+
+        A request goes to the trainer of its component. One that names none goes to every trainer of a recipe. In a
+        scenario that trains several components on requests alone, it goes to the owner of the unnamed stores
+        (``TrainerStores.owner``), which took every request before the scenario had another trainer. A request whose
+        component no trainer trains any more, such as after the mount of another recipe, fails, and a trainer that
+        trains consumes it with a skip row: it does not hold the requests behind it. Without such a trainer, the
+        failed request stays queued.
+        """
         if self.training_requests is None:
             return
         queued = self.training_requests.queued()
@@ -487,8 +521,22 @@ class Scenario:
         self.training_requests.settle(consumed)
         pending = tuple(request for request in queued if request.id not in consumed)
         failures = self.training_requests.failures()
+        unnamed = self.unnamed_request_component()
+        trained = [entry.component for entry in self.trainers if entry.trainer.trains]
+        components = {request.id: request.component or unnamed for request in pending}
+        for request_id, component in components.items():
+            if component is None or component in trained:
+                continue
+            if trained:
+                components[request_id] = trained[0]
+            if request_id not in failures:
+                failures[request_id] = f"the scenario does not train the component {component!r} any more"
+                self.training_requests.mark_failed(request_id, failures[request_id])
         for component_trainer in self.trainers:
-            component_trainer.trainer.queue_requests(pending, failures)
+            own = (None, component_trainer.component)
+            component_trainer.trainer.queue_requests(
+                [request for request in pending if components[request.id] in own], failures
+            )
 
     def served_component(self) -> str | None:
         """The loaded component, the pulled file component, or the sole component; None when several could serve."""

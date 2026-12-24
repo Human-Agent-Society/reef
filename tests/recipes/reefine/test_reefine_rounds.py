@@ -24,15 +24,15 @@ from typing import Any
 from urllib.parse import quote
 
 import pytest
-from tests.support.harness_jobs import IdleMethod, harness_recipe
+from tests.support.harness_jobs import IdleMethod, harness_jobs
 from tests.support.harness_service import harness_dispatcher
+from tests.support.polling import became_true, wait_until
 from tests.support.records import inference
 from tests.support.script_process import run_script
 from tests.support.served_app import Served
 from tests.support.serving import wait_for_serving
 
 from reef.control.api.app import assemble_evaluations, create_app
-from reef.control.recipe.base import Recipe
 from reef.control.recipe.rounds.loop import RoundLoop
 from reef.control.recipe.rounds.store import scenario_recipe_runs
 from reef.control.recipe.rounds.worker import RoundTrialWorker, round_routes_url
@@ -46,7 +46,6 @@ from reef.core.work.evaluation import RECIPE_ROUND_KIND_CONTRACT
 from reef.core.work.queue import WorkItem
 from reef.core.work.recipe_rounds import RECIPE_ROUND_KIND, RECIPE_ROUNDS_QUEUE, RoundTrialResult
 from reef.deploy.recipe_cli import pack_recipe_directory
-from reef.evaluation.activation import activation_reference
 from reef.evaluation.service.endpoints import LocalCandidateEndpoints
 from reef.evaluation.service.worker import EvaluationRolloutWorker
 from reef.harness.harbor.rollouts import RolloutRow, TaskLab
@@ -66,18 +65,22 @@ Answer = Mapping[str, str | None] | Exception
 
 class ScriptedMethod:
     """Stands for ``ReefineMethod.run``. ``answers`` maps the text of a request to what its job does. ``jobs`` holds
-    the text, the files that the job started from, and the number of its traces, for each job that ran."""
+    the text, the files that the job started from, and the number of its traces, for each job that ran. A job ends only
+    while ``may_end`` is set."""
 
     def __init__(self) -> None:
         self.answers: dict[str, Answer] = {}
         self.jobs: list[tuple[str, dict[str, str], int]] = []
         self.trial_timeouts: list[float] = []
+        self.may_end = threading.Event()
+        self.may_end.set()
 
     def run(self, method: ReefineMethod, job: HarnessJob) -> None:
         request, tree = job.workspace.request(), job.workspace.tree()
         assert request is not None
         self.jobs.append((request.text, dict(tree.files), len(job.workspace.traces())))
         self.trial_timeouts.append(method.trial_timeout_s)
+        assert self.may_end.wait(60), "the test did not let the job end"
         answer = self.answers[request.text]
         if isinstance(answer, Exception):
             raise answer
@@ -137,20 +140,15 @@ class ReefineRounds:
     """A run of the recipe directory on the scenario ``s``, which has an empty pi harness. The round loop opens and
     decides each round; ``attempt`` runs its two scripts, and the worker of the app the evaluations."""
 
-    def __init__(
-        self, tmp_path: Path, method: ScriptedMethod, *, review_kinds: list[str] | None = None, **config: Any
-    ) -> None:
+    def __init__(self, tmp_path: Path, method: ScriptedMethod, **config: Any) -> None:
         tmp_path.mkdir()
         self.tmp_path, self.method, self.lab = tmp_path, method, HealthLab()
-        rule = None
-        if review_kinds is not None:
-            rule = activation_reference({"module": "always", "config": {"review_kinds": review_kinds}})
-        _, live = harness_recipe(tmp_path, IdleMethod())
+        _, live = harness_jobs(tmp_path, IdleMethod())
         self.model = ThreadingHTTPServer(("127.0.0.1", 0), OneReply)
         threading.Thread(target=self.model.serve_forever, daemon=True).start()
         runtime = InferenceProxyRuntime(model_path="qwen", base_url=f"http://127.0.0.1:{self.model.server_port}")
         live = replace(live, runtime=runtime)
-        self.dispatcher = harness_dispatcher(tmp_path, Recipe(activation=rule), live)
+        self.dispatcher = harness_dispatcher(tmp_path, live)
         self.dispatcher.lifecycle.round_loop.stop()
         self.queue = self.dispatcher.coordination.work_queue
         self.dispatcher.workers.add(
@@ -283,8 +281,19 @@ class ReefineRounds:
         return self.rounds()[-1]
 
     def serve(self, artifact_id: str) -> None:
-        """Serve ``artifact_id``, as a person does."""
-        self.call("POST", "/reef/scenarios/s/update", {"served": {artifact_id: 100}})
+        """Serve ``artifact_id``, as a person does. Reef refuses it while the result of a job waits for its commit, so
+        the person tries again."""
+
+        def served() -> bool:
+            try:
+                self.call("POST", "/reef/scenarios/s/update", {"served": {artifact_id: 100}})
+            except urllib.error.HTTPError as error:
+                if error.code != 409:
+                    raise
+                return False
+            return True
+
+        wait_until(served, message=f"Reef does not serve {artifact_id}")
 
     def made(self) -> str:
         """The newest harness that a job made."""
@@ -450,16 +459,11 @@ def test_the_recipe_refuses_review_parts_that_are_no_list(rounds) -> None:
     assert script.returncode == 1 and "review_parts is all, or a list" in script.stderr
 
 
-def test_the_config_and_the_rule_of_the_scenario_name_more_parts_that_wait(rounds) -> None:
+def test_the_config_names_other_parts_that_wait(rounds) -> None:
     run = rounds(review_parts=["rules"])
     run.ask("rules", answer={"rules.md": "Rules.\n"})
     assert "waits for a person, since it changes rules.md" in run.finished()
     assert run.files() == {}
-
-    ruled = rounds(review_kinds=["rules"])
-    ruled.ask("rules", answer={"rules.md": "Rules.\n"})
-    assert ", and waits for a person: " in ruled.finished()
-    assert ruled.files() == {}
 
 
 @pytest.mark.parametrize(
@@ -527,11 +531,14 @@ def test_a_request_starts_again_when_a_person_serves_another_harness(rounds) -> 
     run.ask("speak", answer={EXTENSION: EXTENSION_TEXT})
     run.finished()
     held = run.call("GET", "/reef/harness/artifacts")["artifacts"][-1]["artifact_id"]
+    run.method.may_end.clear()
     report = run.ask("rules", answer={"rules.md": "Rules.\n"})
     item = run.due()
     assert item is not None and run.attempt(item)["decision"]["reason"].endswith("is under way")
     # The person serves the change that waited, while the job of the next request runs from the harness before it.
-    run.call("POST", "/reef/scenarios/s/update", {"served": {held: 100}})
+    assert became_true(lambda: len(run.method.jobs) == 2)
+    run.serve(held)
+    run.method.may_end.set()
     reason = run.finished()
     assert [tree for text, tree, _ in run.method.jobs if text == "rules"] == [{}, {EXTENSION: EXTENSION_TEXT}]
     assert f"recipe:round:{run.run.run_id}:again-2-request-{report}" in reason
@@ -567,20 +574,6 @@ def test_a_request_that_reef_did_not_serve_starts_again_from_the_harness_of_the_
     assert end_of(run.rounds(), report)["result"] == "served"
     assert run.finished() == "no request waits"
     assert [text for text, _, _ in run.method.jobs] == ["speak", "rules", "rules"]
-
-
-def test_a_proposal_that_the_harness_of_a_person_refuses_starts_the_request_again(rounds) -> None:
-    """The scenario's own rule reviews extensions. A person serves one while the round that proposes runs. The harness
-    of the request does not have it, so Reef refuses to remove it."""
-    run = rounds(review_kinds=["extension"])
-    other = run.waiting()
-    report = run.ask("rules", answer={"rules.md": "Rules.\n"})
-    item = run.last_of_request()
-    run.serve(other)
-    decision = run.attempt(item)["decision"]
-    assert decision["reason"].endswith("is under way") and decision["feedback"] == {}
-    assert f":again-2-request-{report}: " in run.finished()
-    assert run.files() == {EXTENSION: EXTENSION_TEXT, "rules.md": "Rules.\n"}
 
 
 def test_a_filed_job_goes_on_when_its_report_is_gone(rounds) -> None:

@@ -4,7 +4,8 @@ A training request (``POST /reef/train``) is control's work, not an observed rec
 of the ``training_requests`` work queue (``reef.storage.coordination.work_queue``):
 
 - ``id`` is the request ID: the client's ``agent_record_id``, or a new one;
-- ``scenario`` and ``serial_key`` are its scenario, so the requests of one scenario settle in the order they came;
+- ``scenario`` is its scenario, and ``serial_key`` its scenario and component, so the requests of one component settle
+  in the order they came;
 - ``kind`` is ``training_request_kind(scenario)``, so control takes only the items of the scenario that it settles;
 - ``payload`` is the request without its ID (``TrainingRequest.to_json``);
 - ``result`` is ``{"consumed": true}`` once a commit consumed the request (``RequestConsumed``).
@@ -17,11 +18,12 @@ control deletes after the work retention.
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 from dataclasses import dataclass
 
 from reef.core.training_request import TrainingRequest
 from reef.core.work.queue import WorkItem
+from reef.core.work.training import JOBS_QUEUE
 from reef.core.work.training_requests import (
     REQUEST_CANCELLED_ERROR,
     REQUEST_FAILURE_KEY,
@@ -34,6 +36,7 @@ from reef.core.work.training_requests import (
 )
 from reef.storage.coordination.work_queue import WorkConflictError, WorkQueue
 from reef.storage.scenario.records import RecordConflictError
+from reef.train.service.job_queue import unended_jobs
 
 logger = logging.getLogger(__name__)
 
@@ -88,8 +91,12 @@ class ScenarioTrainingRequests:
 
     def queued(self) -> tuple[TrainingRequest, ...]:
         """The requests that no commit consumed yet, oldest first."""
+        return tuple(request_of(item) for item in self.queued_items())
+
+    def queued_items(self) -> tuple[WorkItem, ...]:
+        """The items of the requests that no commit consumed yet, oldest first."""
         return tuple(
-            request_of(item)
+            item
             for item in self.queue.items(
                 TRAINING_REQUESTS_QUEUE, scenario=self.scenario, kind=training_request_kind(self.scenario)
             )
@@ -111,35 +118,45 @@ class ScenarioTrainingRequests:
             self.mark_failed(request_id, REQUEST_CANCELLED_ERROR)
         return item
 
+    def cancel_unrecorded_jobs(self, request_id: str, error: str, recorded: Collection[str]) -> None:
+        """Cancel each job of the request ``request_id`` that has not ended and whose ID is not in ``recorded``, the
+        running jobs that the scenario's trainers committed; the job fails with ``error``."""
+        for item, payload in unended_jobs(self.queue, self.scenario):
+            if payload.request is not None and payload.request.id == request_id and item.id not in recorded:
+                self.queue.cancel(JOBS_QUEUE, item.id, error)
+
     def failures(self) -> dict[str, str]:
         """What the failed step of each queued request said, by ID; a request whose step did not fail has none."""
-        return {
-            item.id: failure
-            for item in self.queue.items(
-                TRAINING_REQUESTS_QUEUE, scenario=self.scenario, kind=training_request_kind(self.scenario)
-            )
-            if not item.final and (failure := request_failure(item)) is not None
-        }
+        return {item.id: failure for item in self.queued_items() if (failure := request_failure(item)) is not None}
 
     def settle(self, consumed: Iterable[str]) -> None:
         """Finish the items of the queued requests whose IDs are in ``consumed``, oldest first.
 
-        Requests train in the order they came, so the consumed ones are the oldest queued; settling stops at
-        the first queued request that is not consumed.
+        The requests of one serial key (``request_work``) train in the order they came, so the consumed ones are its
+        oldest queued: a queued request that is not consumed keeps the later ones of its serial key, and no other.
+        Each take names the request that it finishes, so it assigns no request that still waits.
         """
         consumed_ids = set(consumed)
-        for request in self.queued():
-            if request.id not in consumed_ids:
-                return
-            item = self.queue.take(TRAINING_REQUESTS_QUEUE, self.worker_id, (training_request_kind(self.scenario),))
-            if item is None or item.id != request.id:
-                # Another control holds it; its lease returns it, and the next settle finishes it.
-                logger.warning(
-                    "scenario %r: request %s is held elsewhere; it settles later", self.scenario, request.id
-                )
-                return
+        waiting_keys: set[str | None] = set()
+        for item in self.queued_items():
+            if item.id not in consumed_ids:
+                waiting_keys.add(item.serial_key)
+                continue
+            if item.serial_key in waiting_keys:
+                continue
+            taken = self.queue.take(
+                TRAINING_REQUESTS_QUEUE,
+                self.worker_id,
+                (training_request_kind(self.scenario),),
+                item_ids=(item.id,),
+            )
+            if taken is None:
+                # Another settle finished it or holds it; a lease that ends returns it, and the next settle finishes it.
+                logger.warning("scenario %r: request %s is held elsewhere; it settles later", self.scenario, item.id)
+                waiting_keys.add(item.serial_key)
+                continue
             self.queue.finish(
-                TRAINING_REQUESTS_QUEUE, item.id, self.worker_id, RequestConsumed().to_json(), claim=item
+                TRAINING_REQUESTS_QUEUE, taken.id, self.worker_id, RequestConsumed().to_json(), claim=taken
             )
 
 

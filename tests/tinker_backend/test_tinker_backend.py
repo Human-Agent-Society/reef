@@ -15,7 +15,6 @@ from pathlib import Path
 import pytest
 import yaml
 from tests.support.coordination import memory_coordination
-from tests.support.fixed_recipe import FixedRecipe
 from tests.support.job_data import job_data_ref
 from tests.support.local_rounds import run_rounds
 from tests.support.round_scripts import TOKEN
@@ -29,7 +28,6 @@ from reef.artifact.base_root import BASE_FILE, BaseRoot
 from reef.artifact.files import DirectoryFiles
 from reef.cli import main
 from reef.control.api.app import create_app
-from reef.control.recipe.base import Recipe
 from reef.control.recipe.sources import DirectorySources
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.trainers.job_loop import JobLoopState
@@ -896,7 +894,7 @@ def test_deployment_needs_no_local_model_and_discovers_without_sdk(tmp_path, mon
             sys.executable,
             "-c",
             (
-                "import sys; import reef.train.tinker_backend.launch; import tests.support.step_recipe; "
+                "import sys; import reef.train.tinker_backend.launch; "
                 "assert 'tinker' not in sys.modules; assert 'torch' not in sys.modules"
             ),
         ],
@@ -981,27 +979,14 @@ def test_tinker_serves_its_snapshots_with_the_training_options_as_cli_text_gives
 
 
 def test_scenario_commits_recovers_activates_and_trains_from_remote_checkpoint(dispatcher_stack, tmp_path, objective):
-    from dataclasses import dataclass
-
-    from tests.support.runtime_stubs import job_sized_stages
-    from tests.support.threshold_pipeline import ThresholdJobData, ThresholdSamples
+    from tests.support.request_training import request_body, scenario_samples
 
     from reef.artifact.memory import InMemoryRepositoryBackend
     from reef.control.assembly import assemble_dispatcher
-    from reef.control.recipe.base import WeightTrainingRecipe
-    from reef.control.recipe.stages import PipelineSpec
     from reef.protocol.records import AgentRecord, RequestType
+    from reef.samples.recorded import SampleAssembly, SampleAssemblySettings
+    from reef.storage.data.items import NewItem
     from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
-
-    @dataclass(frozen=True)
-    class PolicyRecipe(WeightTrainingRecipe):
-        @classmethod
-        def default_parameters(cls, algorithm_backend):
-            return {kind: {"objective": reference(objective)} for kind in ("trajectory", "task")}
-
-        @classmethod
-        def pipeline_spec(cls):
-            return PipelineSpec(samples=ThresholdSamples, jobs=ThresholdJobData)
 
     factory = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
     settings = TinkerSettings(state_dir=str(tmp_path / "runtime"))
@@ -1017,7 +1002,6 @@ def test_scenario_commits_recovers_activates_and_trains_from_remote_checkpoint(d
                 local_artifact_dir=tmp_path / "staged",
                 scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
                 coordination=memory_coordination(),
-                recipes=FixedRecipe(PolicyRecipe(pipeline_stages=job_sized_stages(PolicyRecipe.pipeline_spec()))),
             ).start()
         )
         return dispatcher, component, inference
@@ -1041,23 +1025,20 @@ def test_scenario_commits_recovers_activates_and_trains_from_remote_checkpoint(d
                 ),
             )
         )
-        first.records.accept_record(
-            AgentRecord.create(
-                scenario="math",
-                request_type=RequestType.INFERENCE,
-                # As the inference service records it: the payload names the artifact that answered.
-                payload={"artifact_id": scenario.serving_artifact_id(), "response": response},
-                agent_record_id="i1",
-            )
+        # As the inference service records it: the payload names the artifact that answered.
+        record = AgentRecord.create(
+            scenario="math",
+            request_type=RequestType.INFERENCE,
+            payload={"artifact_id": scenario.serving_artifact_id(), "response": response},
+            agent_record_id="i1",
         )
-        first.records.accept_record(
-            AgentRecord.create(
-                scenario="math",
-                request_type=RequestType.REPORT,
-                payload={"score": 1.0, "references": ["i1"]},
-                references=("i1",),
-                agent_record_id="r1",
-            )
+        # The request trains the answered call, with its score, from a trajectory set.
+        scored = SampleAssembly(SampleAssemblySettings()).single_sample(record, 1.0)
+        samples = scenario_samples(first, "math")
+        metadata = {"kind": "trajectory", "scenarios": {"math": "train"}, "trajectory_sets": ["scored"]}
+        samples.data.create(samples.owner, [NewItem("t1", scored.trajectory, metadata)])
+        first.records.accept_request(
+            "math", request_body("scored", parameters={"objective": reference(objective)}), request_id="r1"
         )
         # The samples service, the jobs queue and the training worker each take a turn: wait longer.
         deadline = time.monotonic() + 30
@@ -1122,7 +1103,7 @@ def test_documented_smoke_runs_the_tttd_recipe_directory_over_http(tmp_path, mon
     live = LiveObjects(
         runtime=inference, training=component, recipe_sources=sources, recipe_api_url="http://reef.test"
     )
-    dispatcher = dispatcher_for(tmp_path, Recipe(), live=live)
+    dispatcher = dispatcher_for(tmp_path, live=live)
     served = Served(create_app(dispatcher, tokens=TOKEN))
     url = f"http://127.0.0.1:{served.port}"
     run_rounds(dispatcher, url, tmp_path / "rounds", monkeypatch)

@@ -15,9 +15,7 @@ import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from tests.support.artifact_backend_plugin import TestArtifactBackend
 from tests.support.coordination import memory_coordination
-from tests.support.fixed_recipe import FixedRecipe
 from tests.support.inference_app import build_inference_app
-from tests.support.policy_recipe import TestPolicyRecipe
 from tests.support.polling import wait_until
 from tests.support.runtime_stubs import (
     DeclaredFacts,
@@ -34,8 +32,6 @@ from reef.artifact.components import ComponentSpec, TextFileTree
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.api.app import create_app
 from reef.control.assembly import assemble_dispatcher
-from reef.control.recipe.base import Recipe
-from reef.control.recipe.composite import CompositeRecipe
 from reef.control.scenario.live_objects import LiveObjects, close_runtimes
 from reef.control.scenario.registration import ModelStart
 from reef.control.workers import serving
@@ -162,14 +158,13 @@ def test_service_copies_close_each_runtime_once():
     replacement = replace(live, runtime=second)
 
     for service in (shared, live, replacement):
-        assert close_runtimes((), service.runtime_lifecycle) == []
+        assert close_runtimes((), service.runtime_lifecycle).errors == []
     assert first.shutdowns == second.shutdowns == 1
 
 
 @pytest.fixture
 def startup(tmp_path):
     runtime = PausedRuntime()
-    recipe = TestPolicyRecipe()
     live = live_objects(StubTrainingComponent(tmp_path / "checkpoints"), runtime)
     backends = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
     coordination = memory_coordination()
@@ -181,7 +176,6 @@ def startup(tmp_path):
         coordination=coordination,
         components=frozenset({"control"}),
         local_artifact_dir=tmp_path / "control",
-        recipes=FixedRecipe(recipe),
     ).start()
     worker = ServingWorker(
         live, backends, coordination, worker_id="inference", local_artifact_dir=tmp_path / "inference"
@@ -286,8 +280,8 @@ def test_an_activation_that_leaves_no_weight_binding_fails_despite_an_endpoint_m
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("composite", [False, True])
-def test_full_weight_worker_restores_its_component_after_a_failed_load_and_takeover(tmp_path, composite):
+@pytest.mark.parametrize("with_harness", [False, True])
+def test_full_weight_worker_restores_its_component_after_a_failed_load_and_takeover(tmp_path, with_harness):
     class AttachedEngines(RunningEngines):
         """Attach to the same backend and signal ``checked_twice`` after two healthy ticks."""
 
@@ -320,14 +314,12 @@ def test_full_weight_worker_restores_its_component_after_a_failed_load_and_takeo
 
     engines = Engines()
     runtime = FullWeightServingRuntime(RunningEngines(engines), Answer(), model_path="test-model")
-    weights = TestPolicyRecipe()
-    recipe = CompositeRecipe(components={"weights": weights, "harness": Recipe()}) if composite else weights
     # Control and inference hold the facts of the training backend, and no training component. A composite's
     # deployment also declares a harness, which no job trains.
     live = LiveObjects(
         runtime=runtime,
         training=StubTrainingComponent().facts,
-        harness=DeclaredFacts(ComponentSpec(files=TextFileTree()), name="harness") if composite else None,
+        harness=DeclaredFacts(ComponentSpec(files=TextFileTree()), name="harness") if with_harness else None,
     )
     backends = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
     coordination = memory_coordination()
@@ -338,7 +330,6 @@ def test_full_weight_worker_restores_its_component_after_a_failed_load_and_takeo
         coordination=coordination,
         components=frozenset({"control"}),
         local_artifact_dir=tmp_path / "control",
-        recipes=FixedRecipe(recipe),
     ).start()
     worker = ServingWorker(
         live, backends, coordination, worker_id="inference", local_artifact_dir=tmp_path / "inference"
@@ -966,7 +957,6 @@ def test_a_release_that_the_receiver_fences_stops_the_owner(startup, monkeypatch
 @pytest.mark.unit
 def test_an_offline_training_runtime_has_no_startup_request(tmp_path):
     runtime = NullInferenceRuntime()
-    recipe = TestPolicyRecipe()
     live = live_objects(StubTrainingComponent(tmp_path / "checkpoints"), runtime)
     coordination = memory_coordination()
     control = assemble_dispatcher(
@@ -975,7 +965,6 @@ def test_an_offline_training_runtime_has_no_startup_request(tmp_path):
         scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
         coordination=coordination,
         components=frozenset({"control"}),
-        recipes=FixedRecipe(recipe),
     ).start()
     try:
         control.lifecycle.create_scenario("math")
@@ -987,8 +976,8 @@ def test_an_offline_training_runtime_has_no_startup_request(tmp_path):
 
 
 @contextmanager
-def served_scenarios(tmp_path, recipe, live, *scenarios, models=None):
-    """Create ``scenarios`` on a control dispatcher over ``recipe`` and ``live``, each with its model of ``models``
+def served_scenarios(tmp_path, live, *scenarios, models=None):
+    """Create ``scenarios`` on a control dispatcher over ``live``, each with its model of ``models``
     when that names one, and run an inference worker until no serving work is left; yield coordination, the record
     storage and an inference app that answers each route with ``Answer``."""
     models = models or {}
@@ -1002,7 +991,6 @@ def served_scenarios(tmp_path, recipe, live, *scenarios, models=None):
         coordination=coordination,
         components=frozenset({"control"}),
         local_artifact_dir=tmp_path / "control",
-        recipes=FixedRecipe(recipe),
     ).start()
     worker = ServingWorker(
         live, backends, coordination, worker_id="inference", local_artifact_dir=tmp_path / "inference"
@@ -1040,7 +1028,7 @@ def test_a_proxy_routes_each_snapshot_without_weights_to_its_configured_model(tm
     artifact at the proxy's configured model. The proxy still binds no weights to any artifact."""
     runtime = InferenceProxyRuntime(base_url="http://provider.invalid", model_path="configured-model")
     live = LiveObjects(runtime=runtime)
-    with served_scenarios(tmp_path, Recipe(), live, "math", "code") as (coordination, storage, inference):
+    with served_scenarios(tmp_path, live, "math", "code") as (coordination, storage, inference):
         selected = {
             scenario: coordination.serving_requests.current_request(scenario).payload["artifact_id"]
             for scenario in ("math", "code")
@@ -1067,7 +1055,7 @@ def test_a_proxy_answers_a_scenario_with_the_model_that_the_scenario_names(tmp_p
     runtime = InferenceProxyRuntime(base_url="http://provider.invalid", model_path="configured-model")
     live = LiveObjects(runtime=runtime)
     models = {"math": "provider/small"}
-    with served_scenarios(tmp_path, Recipe(), live, "math", "code", models=models) as (coordination, _, inference):
+    with served_scenarios(tmp_path, live, "math", "code", models=models) as (coordination, _, inference):
         for scenario, model in (("math", "provider/small"), ("code", "configured-model")):
             request = coordination.serving_requests.current_request(scenario)
             assert request.payload.get("model") == models.get(scenario)
@@ -1077,10 +1065,10 @@ def test_a_proxy_answers_a_scenario_with_the_model_that_the_scenario_names(tmp_p
 
 
 @pytest.mark.unit
-def test_a_proxy_refuses_a_recipe_that_loads_weights_even_with_a_configured_model(tmp_path):
+def test_a_proxy_refuses_weights_even_with_a_configured_model(tmp_path):
     runtime = InferenceProxyRuntime(base_url="http://provider.invalid", model_path="configured-model")
     live = LiveObjects(runtime=runtime, training=StubTrainingComponent().facts)
-    with served_scenarios(tmp_path, TestPolicyRecipe(), live, "math") as served:
+    with served_scenarios(tmp_path, live, "math") as served:
         coordination, inference = served[0], served[2]
         failed = coordination.serving_requests.current_request("math")
         # The weights cannot load, and the configured model is no route for them.
@@ -1093,7 +1081,7 @@ def test_a_proxy_refuses_a_recipe_that_loads_weights_even_with_a_configured_mode
 @pytest.mark.unit
 def test_a_weight_runtime_gives_no_route_to_a_snapshot_without_weights(tmp_path):
     runtime = FullWeightServingRuntime(RunningEngines(Engines()), Answer(), model_path="test-model")
-    with served_scenarios(tmp_path, Recipe(), LiveObjects(runtime=runtime), "math") as served:
+    with served_scenarios(tmp_path, LiveObjects(runtime=runtime), "math") as served:
         coordination = served[0]
         failed = coordination.serving_requests.current_request("math")
         assert failed.state == "failed" and "provides no route for the selected artifact" in failed.error
@@ -1159,7 +1147,6 @@ def stoppable(tmp_path, monkeypatch, request):
     monkeypatch.setattr(serving, "REPLACED_CHECK_SECONDS", 0.05)
     runtime = StoppableRuntime(getattr(request, "param", 1))
     training = StubTrainingComponent(tmp_path / "checkpoints", shares_scenarios=True)
-    recipe = TestPolicyRecipe()
     live = live_objects(training, runtime)
     backends = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
     coordination = memory_coordination()
@@ -1170,7 +1157,6 @@ def stoppable(tmp_path, monkeypatch, request):
         coordination=coordination,
         components=frozenset({"control"}),
         local_artifact_dir=tmp_path / "control",
-        recipes=FixedRecipe(recipe),
     ).start()
     worker = ServingWorker(
         live, backends, coordination, worker_id="inference", local_artifact_dir=tmp_path / "inference"
@@ -1309,7 +1295,6 @@ def test_lease_loss_stops_the_start_of_a_candidate(tmp_path, monkeypatch, lost_q
     # Two slots, so that each item runs on its own thread.
     runtime = StoppableRuntime(2)
     runtime.release.set()
-    recipe = TestPolicyRecipe()
     live = live_objects(StubTrainingComponent(tmp_path / "checkpoints", shares_scenarios=True), runtime)
     backends = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
     # A lease short enough that the worker finds the cancellation within the test, and long enough that a
@@ -1322,7 +1307,6 @@ def test_lease_loss_stops_the_start_of_a_candidate(tmp_path, monkeypatch, lost_q
         coordination=coordination,
         components=frozenset({"control"}),
         local_artifact_dir=tmp_path / "control",
-        recipes=FixedRecipe(recipe),
     ).start()
     worker = ServingWorker(
         live, backends, coordination, worker_id="inference", local_artifact_dir=tmp_path / "inference"
@@ -1555,7 +1539,6 @@ def test_a_redeploy_of_a_scenario_that_serves_nothing_starts_no_engine(startup):
 def deployment(tmp_path, runtime, backends=None):
     """Control and an inference worker on the record and coordination files of ``tmp_path``, as one start of the
     service has them. ``backends`` is the artifact store that a start before this one left."""
-    recipe = TestPolicyRecipe()
     live = live_objects(StubTrainingComponent(tmp_path / "checkpoints"), runtime)
     if backends is None:
         backends = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
@@ -1567,7 +1550,6 @@ def deployment(tmp_path, runtime, backends=None):
         coordination=coordination,
         components=frozenset({"control"}),
         local_artifact_dir=tmp_path / "control",
-        recipes=FixedRecipe(recipe),
     ).start()
     worker = ServingWorker(
         live, backends, coordination, worker_id="inference", local_artifact_dir=tmp_path / "inference"
@@ -1702,16 +1684,17 @@ def test_engine_groups_keep_a_withdrawn_checkpoint_until_its_stop_and_then_load_
         assert not worker.run_once()
         assert not worker.release_due and list(runtime.bindings) == [full(1)]
 
-        # The stop stops the group, and the worker forgets its activation. The same artifact then loads again into
-        # a new group, under the route of the new load.
+        # The stop releases the group, and the worker forgets its activation. The same artifact then loads again
+        # into the idle group, under the route of the new load.
         routes.schedule_stop(ScheduledStop(served, 0), control_lease_number=control.lifecycle.publisher.lease_number)
         assert worker.run_once()
-        assert runtime.bindings == {} and worker.activated == {} and launcher.stopped == [full(1)]
+        assert runtime.bindings == {} and worker.activated == {} and list(runtime.idle) == [full(1)]
         control.serving.set_served("math", {artifact_id: 100})
         assert worker.run_once()
         restored = routes.read_scenario("math")["active"]
-        assert restored == runtime.bindings[full(2)].route and restored.url.endswith(f"/groups/{full(2)}")
-        assert len(launcher.engines[full(2)].backend.loads()) == 1
+        assert restored == runtime.bindings[full(1)].route and restored.url == served.url
+        assert restored.model_name != served.model_name
+        assert len(launcher.engines[full(1)].backend.loads()) == 2 and launcher.stopped == []
     finally:
         worker.stop()
         control.close()

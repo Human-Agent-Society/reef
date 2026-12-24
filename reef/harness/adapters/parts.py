@@ -4,8 +4,8 @@ An adapter lists what Reef may evolve in the ``evolve`` section of its
 ``adapter.yaml``: each kind of file (``KINDS``), at the path where the agent
 reads it. The kind decides the rest of the part: the tree path a method
 writes (``path``), what Reef checks the file as (``format``), what the file
-holds (``holds``), whether a change to it always waits for a person
-(``review``), and how a person's change to it merges with Reef's (``merge``).
+holds (``holds``), and how a person's change to it merges with Reef's
+(``merge``).
 Every adapter also takes the ``config`` kind: ``config/<target>.json`` merges
 into the config file of that target. A ``{name}`` in a path is one name that
 matches ``NAME_PATTERN``, such as a skill's name. A tree path that no part
@@ -81,8 +81,7 @@ class Part:
     ``{name}`` exactly when ``path`` has it; it is ``None`` exactly for a
     ``config`` part, whose file merges into the config target its name
     names. ``holds`` says in one line what the file holds, for methods and
-    people. ``review`` is True when a change to the part always waits for a
-    person, whatever the ``activation`` section's ``review_kinds`` says.
+    people.
     ``merge`` is one of ``MERGE_MODES``.
     Purpose: ``layout_from_evolve`` makes one per kind an adapter's ``evolve`` lists, and one for ``config``;
     validation, rendering and the host facts a method reads use it.
@@ -93,7 +92,6 @@ class Part:
     format: Format
     renders: str | None
     holds: str
-    review: bool = False
     merge: str = "file"
     #: The full match pattern of ``path``.
     matcher: re.Pattern[str] = field(init=False, repr=False, compare=False)
@@ -150,7 +148,6 @@ class Part:
             "format": self.format.value,
             "renders": self.renders,
             "holds": self.holds,
-            "review": self.review,
         }
 
 
@@ -249,9 +246,8 @@ class Kind:
     """One kind of file that an adapter may let Reef evolve.
 
     Values: ``path`` is the tree path template; an ``extension``'s is ``extensions/{name}`` and takes the suffix
-    of its render path. ``format`` is what Reef checks the file as, ``merge`` one of ``MERGE_MODES``, and
-    ``review`` whether a change to it always waits for a person. ``holds`` says what the file holds; ``{agent}``
-    in it is the adapter's name.
+    of its render path. ``format`` is what Reef checks the file as, and ``merge`` one of
+    ``MERGE_MODES``. ``holds`` says what the file holds; ``{agent}`` in it is the adapter's name.
     Purpose: ``KINDS`` defines each kind once; ``layout_from_evolve`` makes a ``Part`` of each kind an adapter
     lists.
     """
@@ -260,7 +256,6 @@ class Kind:
     format: Format
     holds: str
     merge: str = "file"
-    review: bool = False
 
 
 #: The kinds an adapter's ``evolve`` may list. Text kinds merge by line; code merges by file.
@@ -304,13 +299,11 @@ KINDS: Mapping[str, Kind] = {
         "native/loops/{name}.py",
         Format.NATIVE_LOOP,
         "the loop itself as code: run_turn(ctx), which runs the root turn in place of the graph",
-        review=True,
     ),
     "program": Kind(
         "program/{name}.py",
         Format.PROGRAM,
         "a module of the Python program that {agent} runs, whose entry point is main.py",
-        review=True,
     ),
 }
 
@@ -344,7 +337,7 @@ def layout_from_evolve(raw: object, config_paths: Mapping[str, str], agent: str)
             ) from exc
         path = kind.path + PurePosixPath(renders).suffix if name == "extension" else kind.path
         holds = entry.get("holds", kind.holds.replace("{agent}", agent))
-        parts[str(name)] = Part(str(name), path, format, renders, holds, kind.review, kind.merge)
+        parts[str(name)] = Part(str(name), path, format, renders, holds, kind.merge)
     if config_paths:
         files = [f"{path} ({target})" for target, path in config_paths.items()]
         merged = files[0] if len(files) == 1 else f"{', '.join(files[:-1])} or {files[-1]}"

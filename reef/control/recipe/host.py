@@ -215,7 +215,7 @@ class SubprocessHost(ProcessHost):
 
     def connect(self, context: PipelineContext, *, include_tls_trust: bool = False) -> ProcessConnection:
         environment = self.child_environment(include_tls_trust=include_tls_trust)
-        # Unbuffered pipes: a frame wait (``select``) sees every byte that the recipe wrote.
+        # Unbuffered pipes: a frame wait (``read_frame``) sees every byte that the recipe wrote.
         process = subprocess.Popen(
             [sys.executable, "-m", "reef.control.recipe.host"],
             stdin=subprocess.PIPE,

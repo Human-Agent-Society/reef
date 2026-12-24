@@ -27,15 +27,12 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
-from threading import Event
 
 import pytest
-from tests.support.fixed_recipe import FixedRecipe
-from tests.support.harness_jobs import changed_rules, harness_recipe
-from tests.support.harness_service import report_records
-from tests.support.policy_recipe import TestPolicyRecipe
+from tests.support.harness_jobs import TEST_METHOD, changed_rules, harness_deployment, harness_jobs, harness_live
+from tests.support.harness_service import create_harness_scenario, train_request
 from tests.support.polling import became_true, wait_until
-from tests.support.records import report, token_inference
+from tests.support.request_training import file_request
 from tests.support.runtime_stubs import VERSION_FILE, StubFacts, StubInferenceRuntime, StubTrainingComponent
 
 from reef.artifact.artifact import Artifact, ArtifactValidator
@@ -47,14 +44,12 @@ from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.harness import harness_import, harness_manifest, harness_step_records, step_progress
 from reef.control.operations.scenario_files import artifact_directory
-from reef.control.recipe.base import Recipe
-from reef.control.recipe.composite import CompositeRecipe
 from reef.control.scenario.live_objects import LiveObjects, deployment_checks
 from reef.control.scenario.registration import ItemStart
 from reef.control.workers.work_retention import EndedWorkSweeper
 from reef.core.snapshot import ItemIdentity
 from reef.core.training_jobs import SavedCheckpoint
-from reef.core.work.samples import MAKE_SAMPLES_KIND, SAMPLES_QUEUE
+from reef.core.work.samples import SAMPLES_QUEUE
 from reef.core.work.scenario import DELETES_QUEUE
 from reef.core.work.training import CHECKS_QUEUE, JOBS_QUEUE
 from reef.execution.workers import SERVICE_NAMES, QueueWorker
@@ -63,6 +58,7 @@ from reef.storage.data.training_job import TrainingJob
 from reef.storage.sql.coordination.store import open_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.component import TrainingComponent
+from reef.train.harness_backend.settings import HarnessJobSettings
 from reef.train.service.job_queue import scenario_jobs
 from reef.train.service.worker import TrainingCheckWorker, TrainingJobWorker, discard_ended_content
 
@@ -78,17 +74,13 @@ POLL_SECONDS = 0.2
 
 class SentinelWeights(StubTrainingComponent):
     """A training component whose every checkpoint holds a weight file with ``SENTINEL``, the job's number and
-    ``marker``. A job trains only while ``may_train`` is set, which it is unless a test clears it."""
+    ``marker``."""
 
     def __init__(self, checkpoint_root: Path) -> None:
         super().__init__(checkpoint_root)
-        self.may_train = Event()
-        self.may_train.set()
         self.marker = b""
 
     def train(self, job: TrainingJob) -> tuple[SavedCheckpoint, ...]:
-        if not self.may_train.wait(WAIT_SECONDS):
-            raise RuntimeError("the test did not let the weights train")
         (checkpoint,) = super().train(job)
         (Path(checkpoint.path) / MODEL).write_bytes(SENTINEL + str(len(self.submitted)).encode() + self.marker)
         return (checkpoint,)
@@ -171,7 +163,6 @@ def stored_content_refs(tmp_path: Path) -> list[str]:
 @contextmanager
 def split(
     tmp_path: Path,
-    recipe: Recipe,
     live: LiveObjects,
     components: tuple[TrainingComponent, ...],
     *,
@@ -181,7 +172,7 @@ def split(
     samples_apart: bool = False,
     services: dict[str, Dispatcher] | None = None,
 ) -> Iterator[Dispatcher]:
-    """Control over ``recipe`` with the facts of ``live`` and no training component, while the training service
+    """Control with the facts of ``live`` and no training component, while the training service
     runs ``components`` from the same queue. The control process also runs the other services. With
     ``inference_apart``, ``data_apart``, ``harness_apart`` or ``samples_apart``, that service is a dispatcher of its
     own, with its own directory ``tmp_path / <service>``; with ``inference_apart`` it has its own runtime, so the weights that it
@@ -206,7 +197,6 @@ def split(
         scenario_storage=storage,
         coordination=coordination,
         components=frozenset(SERVICE_NAMES) - {"training"} - names,
-        recipes=FixedRecipe(recipe),
     )
     publisher = control.lifecycle.publisher
     assert publisher is not None
@@ -227,7 +217,6 @@ def split(
                 "sqlite", agent_record_dir=str(tmp_path / "records"), record_database_url=None
             ),
             components=frozenset({name}),
-            recipes=FixedRecipe(recipe),
         ).start()
     training_backends = git_backends(tmp_path / "training")
     workers: list[TrainingJobWorker | TrainingCheckWorker] = []
@@ -289,21 +278,16 @@ def test_a_weight_scenario_trains_serves_and_is_deleted_with_no_weight_byte_in_c
     live = LiveObjects(runtime=StubInferenceRuntime(), training=component.facts)
     # The inference service of this process is the reader of the weights; control's own steps are checked before
     # anything serves, with the services that load weights left out.
-    with split(tmp_path, TestPolicyRecipe(max_artifact_lag=4), live, (component,), samples_apart=True) as control:
+    with split(tmp_path, live, (component,)) as control:
         scenario = control.lifecycle.registry.get_or_create("math")
         root = scenario.serving_artifact_id()
-        control.records.accept_record(token_inference("i1", artifact_id=root))
-        control.records.accept_record(report("r1", "i1"))
+        file_request(control, "math")
         wait_until(
             lambda: scenario.trainer.state["finished_jobs"] == 1,
             timeout_seconds=WAIT_SECONDS,
             interval_seconds=POLL_SECONDS,
             message="the job did not train to a commit",
         )
-        # Control formed the report's set, and the samples service made its sample.
-        (made,) = control.coordination.work_queue.items(SAMPLES_QUEUE, scenario="math", kind=MAKE_SAMPLES_KIND)
-        assert made.state == "finished"
-
         # The checkpoint was committed by name, from a directory that only the training service has.
         (job,) = scenario_jobs(control.coordination.work_queue, "math")
         assert job["state"] == "finished"
@@ -348,7 +332,6 @@ def test_a_check_that_reads_the_weights_runs_where_they_are_and_brings_no_weight
     # The facts of the training backend declare the weights that ``check`` admits.
     check = SentinelCheck()
     live = LiveObjects(runtime=StubInferenceRuntime(), training=StubFacts(component, ComponentSpec(validator=check)))
-    recipe = TestPolicyRecipe(max_artifact_lag=4)
     control_directory = tmp_path / "control"
     done: list[str] = []
 
@@ -356,11 +339,10 @@ def test_a_check_that_reads_the_weights_runs_where_they_are_and_brings_no_weight
         assert weight_bytes_in(control_directory) == [], f"after {operation} (before it: {done})"
         done.append(operation)
 
-    with split(tmp_path, recipe, live, (component,), inference_apart=True) as control:
+    with split(tmp_path, live, (component,), inference_apart=True) as control:
         scenario = control.lifecycle.registry.get_or_create("math")
         root = scenario.serving_artifact_id()
-        control.records.accept_record(token_inference("i1", artifact_id=root))
-        control.records.accept_record(report("r1", "i1"))
+        file_request(control, "math")
         wait_until(
             lambda: scenario.trainer.state["finished_jobs"] == 1,
             timeout_seconds=WAIT_SECONDS,
@@ -374,8 +356,7 @@ def test_a_check_that_reads_the_weights_runs_where_they_are_and_brings_no_weight
         checked("a training commit")
 
         component.marker = REFUSED
-        control.records.accept_record(token_inference("i2", artifact_id=trained))
-        control.records.accept_record(report("r2", "i2"))
+        file_request(control, "math")
         wait_until(
             lambda: scenario.trainer.state["finished_jobs"] == 2,
             timeout_seconds=WAIT_SECONDS,
@@ -469,8 +450,8 @@ def test_a_deleted_scenario_leaves_nothing_in_any_service_after_the_sweep(tmp_pa
     own disk."""
     for service in ("control", "training"):
         (tmp_path / service).mkdir()
-    recipe, control_live = harness_recipe(tmp_path / "control", changing_rules)
-    _, training_live = harness_recipe(tmp_path / "training", changing_rules)
+    jobs, control_live = harness_jobs(tmp_path / "control", changing_rules)
+    _, training_live = harness_jobs(tmp_path / "training", changing_rules)
     component = training_live.harness_component
     assert component is not None
     control_state, training_state = (tmp_path / service / "harness" for service in ("control", "training"))
@@ -478,7 +459,6 @@ def test_a_deleted_scenario_leaves_nothing_in_any_service_after_the_sweep(tmp_pa
     services: dict[str, Dispatcher] = {}
     with split(
         tmp_path,
-        recipe,
         control_live,
         (component,),
         data_apart=True,
@@ -487,9 +467,8 @@ def test_a_deleted_scenario_leaves_nothing_in_any_service_after_the_sweep(tmp_pa
         samples_apart=True,
         services=services,
     ) as control:
-        scenario = control.lifecycle.registry.get_or_create("demo")
-        for record in report_records("demo", "1"):
-            control.records.accept_record(record)
+        scenario = create_harness_scenario(control, "demo")
+        control.records.accept_request("demo", train_request("add a rule", jobs))
         wait_until(
             lambda: scenario.trainer.state["finished_jobs"] == 1,
             timeout_seconds=WAIT_SECONDS,
@@ -565,19 +544,27 @@ def test_a_deleted_scenario_leaves_nothing_in_any_service_after_the_sweep(tmp_pa
 
 
 @pytest.mark.integration
-def test_no_operation_of_control_on_a_composite_brings_a_weight_byte_to_control(
+def test_no_operation_of_control_on_weights_and_a_harness_brings_a_weight_byte_to_control(
     tmp_path: Path, real_lfs: None
 ) -> None:
     """The inference service runs apart here, with its own directory, so every weight byte under control's
     directory would be one that control fetched. After each operation, none is there."""
     for service in ("control", "training"):
         (tmp_path / service).mkdir()
-    harness, control_live = harness_recipe(tmp_path / "control", changing_rules)
-    _, training_live = harness_recipe(tmp_path / "training", changing_rules)
+    # Beside a weights trainer, a request names the harness method alone: its job runs no evaluation.
+    parameters = {"objective": TEST_METHOD}
+    control_live, training_live = (
+        harness_live(
+            HarnessJobSettings.of_parameters(parameters),
+            changing_rules,
+            score=None,
+            deployment=harness_deployment(tmp_path / service, {}),
+        )
+        for service in ("control", "training")
+    )
     evolving = training_live.harness_component
     assert evolving is not None
     weights = SentinelWeights(tmp_path / "training" / "checkpoints")
-    recipe = CompositeRecipe(components={"weights": TestPolicyRecipe(max_artifact_lag=8), "harness": harness})
     runtime = StubInferenceRuntime()
     # The stub answers each call from the artifact that the call names, so it serves an artifact beside the active.
     runtime.answers_each_artifact = True
@@ -590,40 +577,25 @@ def test_no_operation_of_control_on_a_composite_brings_a_weight_byte_to_control(
         assert weight_bytes_in(control_directory) == [], f"after {operation} (before it: {done})"
         done.append(operation)
 
-    with split(tmp_path, recipe, live, (weights, evolving), inference_apart=True) as control:
+    with split(tmp_path, live, (weights, evolving), inference_apart=True) as control:
         scenario = control.lifecycle.registry.get_or_create("agent")
         root = dict(scenario.artifact_selection().components)
 
         def trained(component: str) -> bool:
             return scenario.trainer_for(component).state["finished_jobs"] >= 1
 
-        def quiet() -> bool:
-            """No sample is being made, no job or check waits or runs, and no trainer has anything to train."""
-            queues = (SAMPLES_QUEUE, CHECKS_QUEUE, JOBS_QUEUE)
-            items = [
-                item for queue in queues for item in control.coordination.work_queue.items(queue, scenario="agent")
-            ]
-            trainers = [component_trainer.trainer for component_trainer in scenario.trainers]
-            return all(item.final for item in items) and not any(
-                trainer.holds_untrained_records() or trainer.needs_polling() or trainer.has_pending_commit
-                for trainer in trainers
-            )
-
         def state() -> object:
             return control.training_status.build(), scenario_jobs(control.coordination.work_queue, "agent")
 
-        # One record trains both components, and the harness trains first: the weights job waits, so that each
-        # operation below sees both components trained in one order. A harness trace never goes stale, so the
-        # other order would train the harness too.
-        weights.may_train.clear()
-        control.records.accept_record(token_inference("i1", scenario="agent", artifact_id=root["weights"]))
-        control.records.accept_record(report("r1", "i1", scenario="agent"))
+        # The harness trains first, so that each operation below sees both components trained in one order.
+        control.records.accept_request(
+            "agent",
+            {**train_request("add a rule"), "component": "harness", "parameters": parameters},
+        )
         if not became_true(lambda: trained("harness"), timeout_seconds=WAIT_SECONDS, interval_seconds=POLL_SECONDS):
             raise AssertionError(f"the harness did not train: {state()}")
-        weights.may_train.set()
-        if not became_true(
-            lambda: trained("weights") and quiet(), timeout_seconds=WAIT_SECONDS, interval_seconds=POLL_SECONDS
-        ):
+        file_request(control, "agent", component="weights")
+        if not became_true(lambda: trained("weights"), timeout_seconds=WAIT_SECONDS, interval_seconds=POLL_SECONDS):
             raise AssertionError(f"the weights did not train: {state()}")
         # The training service does hold the weights, so the check can find them.
         assert weight_bytes_in(tmp_path / "training") and weight_bytes_in(tmp_path / "artifacts.git")
@@ -635,8 +607,6 @@ def test_no_operation_of_control_on_a_composite_brings_a_weight_byte_to_control(
             message="the inference service loaded no weights",
         )
         checked("two training commits")
-        # Control made and stored the samples itself: it queued nothing for a samples service of another process.
-        assert control.coordination.work_queue.items(SAMPLES_QUEUE, scenario="agent", kind=MAKE_SAMPLES_KIND) == ()
         jobs = scenario_jobs(control.coordination.work_queue, "agent")
         assert sorted(len(job["checkpoints"]) for job in jobs) == [1, 1]
         status = scenario.artifact_status()
@@ -696,8 +666,7 @@ def test_no_operation_of_control_on_a_composite_brings_a_weight_byte_to_control(
 
         # A scenario that is deleted while a job runs or waits in the queue, also a job that its trainer submitted
         # and has not committed yet: the job is cancelled, and nothing that it stored stays.
-        control.records.accept_record(token_inference("i2", scenario="agent", artifact_id=root["weights"]))
-        control.records.accept_record(report("r2", "i2", scenario="agent"))
+        file_request(control, "agent", component="weights")
         if not became_true(
             lambda: len(control.coordination.work_queue.items(JOBS_QUEUE, scenario="agent")) > 0,
             timeout_seconds=WAIT_SECONDS,
@@ -732,14 +701,12 @@ def test_a_service_that_was_down_past_the_work_retention_drops_a_deleted_scenari
 ) -> None:
     """The cleanup item of a delete goes after the work retention. A service that was down meanwhile still drops
     its clone and cached snapshots of the scenario when it starts: it checks the mark of what it keeps."""
-    recipe = Recipe()
     storage = SQLiteScenarioStorage(tmp_path / "records")
     control = assemble_dispatcher(
         git_backends(tmp_path / "control"),
         live=LiveObjects(data_store=storage.data),
         scenario_storage=storage,
         coordination=open_coordination("sqlite", agent_record_dir=str(tmp_path / "records"), record_database_url=None),
-        recipes=FixedRecipe(recipe),
     ).start()
     try:
         assert control.lifecycle.registry.get_or_create("demo") is not None
@@ -762,7 +729,6 @@ def test_a_service_that_was_down_past_the_work_retention_drops_a_deleted_scenari
                 "sqlite", agent_record_dir=str(tmp_path / "records"), record_database_url=None
             ),
             components=frozenset({"data"}),
-            recipes=FixedRecipe(recipe),
         ).start()
         try:
             if not became_true(

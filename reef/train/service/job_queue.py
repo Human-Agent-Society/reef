@@ -336,11 +336,12 @@ class JobQueueComponent(TrainingComponent):
       makes the component's start of the snapshot when it takes a job that names it (``resolved_job``).
     - ``submit(job)`` adds ``job`` to the jobs queue after the training service accepted it
       (``component.check_job``). The view keeps no state of its own: the check of a job is the item
-      ``job:<job ID>`` of the ``training_checks`` queue. A call adds the item when there is none, and raises
+      ``JobCheckPayload.item_id`` of the ``training_checks`` queue. A call adds the item when there is none, and raises
       ``JobCheckPendingError`` until the item has an answer that no call read. The call that reads the answer adds
       the job, or raises ``ValueError`` with the component's message for a refused job, or ``RuntimeError`` when
       the training service could not run the check; that error says so and is no refusal. A call after an answer
       was read, or after the check worker dropped the check as no longer asked for, queues the check again.
+    - ``accepted_job(job_id)`` is the payload of the job's queue item, in any state of the item.
     - ``status(job_id)`` is the status of the job's queue item. An item that does not parse, such as one that
       another release wrote, is a failed job whose error names what does not parse; the view cancels the item, so
       no worker runs it further. ``cancel`` cancels the item.
@@ -380,7 +381,7 @@ class JobQueueComponent(TrainingComponent):
         raise InternalError("the training service checks a job; control asks it in submit")
 
     def check_task_jobs(self, parameters: Mapping[str, Any]) -> None:
-        raise InternalError("the training service checks the recipe's task jobs when it starts")
+        raise InternalError("the training service checks the parameters of a task job in check_job")
 
     def changed_parts(self, start: str, checkpoint: SavedCheckpoint) -> frozenset[str]:
         return checkpoint.changed_parts
@@ -421,7 +422,8 @@ class JobQueueComponent(TrainingComponent):
 
     def require_checked(self, job: TrainingJob) -> None:
         """Return when the training service accepted ``job``; raise as ``submit`` does otherwise."""
-        item_id = f"job:{job.job_id}"
+        check = JobCheckPayload.of(job)
+        item_id = check.item_id
         pending = JobCheckPendingError(f"the {self.facts.name} training service has not checked job {job.job_id} yet")
         item = self.queue.read(CHECKS_QUEUE, item_id)
         if item is None:
@@ -431,7 +433,7 @@ class JobQueueComponent(TrainingComponent):
                     item_id,
                     job.scenario,
                     check_kind(self.facts.name),
-                    CheckPayload(JobCheckPayload.of(job)),
+                    CheckPayload(check),
                     serial_key=scenario_checks_key(job.scenario),
                 )
             )
@@ -502,6 +504,10 @@ class JobQueueComponent(TrainingComponent):
             held = self.queue.read(TRAINING_REQUESTS_QUEUE, job.request_id)
             if held is not None and request_failure(held) is not None:
                 self.queue.cancel(JOBS_QUEUE, job.job_id, REQUEST_CANCELLED_ERROR)
+
+    def accepted_job(self, job_id: str) -> JobPayload | None:
+        item = self.queue.read(JOBS_QUEUE, job_id)
+        return None if item is None else JOB_KIND_CONTRACT.payload_of(item)
 
     def status(self, job_id: str) -> JobStatus:
         item = self.queue.read(JOBS_QUEUE, job_id)

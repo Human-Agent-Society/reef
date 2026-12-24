@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 from pathlib import Path
 
-from tests.support.trajectory_uploads import UploadRecipe, dispatcher_for
+from tests.support.trajectory_uploads import dispatcher_for, upload_live
 
 from reef.control.dispatcher import Dispatcher
 from reef.core.evaluation.calls import EvaluationCall, EvaluationCallSummary
@@ -31,7 +31,7 @@ def record_item_ids(dispatcher: Dispatcher, count: int) -> list[str]:
 
 
 def test_each_accepted_report_becomes_a_record_item(tmp_path: Path) -> None:
-    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
     try:
         dispatcher.lifecycle.registry.get_or_create("s")
         dispatcher.records.accept_record(report("r1"))
@@ -44,7 +44,7 @@ def test_each_accepted_report_becomes_a_record_item(tmp_path: Path) -> None:
 
 
 def test_another_scenario_of_the_owner_trains_on_an_item_that_names_it_and_stores_no_copy(tmp_path: Path) -> None:
-    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
     try:
         for scenario in ("s", "t"):
             dispatcher.lifecycle.registry.get_or_create(scenario)
@@ -104,7 +104,7 @@ def evaluation_call(index: int) -> EvaluationCall:
 def test_the_calls_of_an_evaluation_read_the_scenarios_generation_once_and_again_after_its_end(
     tmp_path: Path, monkeypatch
 ) -> None:
-    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
     try:
         for scenario in ("s", "t"):
             dispatcher.lifecycle.registry.get_or_create(scenario)

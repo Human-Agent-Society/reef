@@ -21,7 +21,8 @@ from reef.samples.distill import DemonstrationSamples
 from reef.samples.generated_tasks.samples import GeneratedTaskSamples
 from reef.samples.generator.inputs import record_document
 from reef.samples.recorded import recorded_response
-from reef.samples.reports import ReportContext, ReportSamples, SkippedReport, report_score
+from reef.samples.report_context import ReportContext, report_score
+from reef.samples.reports import ReportSamples, SkippedReport
 from reef.samples.scored_rollout import ScoredRolloutSamples
 from reef.samples.sets import RecordSet, RecordSetUnit
 from reef.samples.sft import SFTSamples

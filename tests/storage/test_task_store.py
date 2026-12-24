@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import tempfile
+import tracemalloc
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
@@ -22,6 +23,7 @@ from reef.storage.data.local_tasks import (
     FilesDigest,
     LocalTaskFileStore,
     TaskDirectoryDigest,
+    TaskLimitChecker,
     TaskLimitError,
     files_digest,
     task_file_order,
@@ -418,11 +420,87 @@ def test_task_limits_count_files_sizes_and_the_entries_of_each_directory():
         "environment/assets has 10,001 entries. The limit is 10,000.",
         "The task has 100,001 files. The limit is 100,000.",
     ]
+    # A path given twice has its last size.
+    assert task_limit_errors([huge, ("huge", 1)]) == []
     for entries, reason in (([("../x", 1)], "not a relative path"), ([("x", -1)], "non-negative")):
         with pytest.raises(ValueError, match=reason):
             task_limit_errors(entries)
     with pytest.raises(ValueError, match="code"):
         TaskLimitError("too_big", "x", "x is too big.")  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("entries", "messages"),
+    [
+        (
+            [("a", 5), ("b/c", 5), ("b/c", 5), ("d", 6)],
+            ["d has 6 bytes. The limit is 5 bytes."],
+        ),
+        (
+            # "a" is an entry that no path gives itself.
+            [("a/x", 1), ("b", None), ("c", None), ("a/y", 1), ("a", None), ("d/z", 1)],
+            ["The task directory has 4 entries. The limit is 3."],
+        ),
+        (
+            [("a/b/1", 1), ("a/b/2", 1), ("a/b/3", 1), ("a/3", 1), ("a/b/4", 7)],
+            [
+                "a/b/4 has 7 bytes. The limit is 5 bytes.",
+                "a/b has 4 entries. The limit is 3.",
+                "The task has 5 files. The limit is 4.",
+            ],
+        ),
+    ],
+    ids=["file", "entries", "every-limit"],
+)
+def test_a_limit_checker_gives_the_errors_at_the_entry_that_breaks_the_limits(monkeypatch, entries, messages) -> None:
+    for name, limit in (("MAX_TASK_FILES", 4), ("MAX_TASK_DIRECTORY_ENTRIES", 3), ("MAX_TASK_FILE_BYTES", 5)):
+        monkeypatch.setattr(local_tasks, name, limit)
+    checker = TaskLimitChecker(max_files=4, max_directory_entries=3, max_file_bytes=5)
+    assert [checker.add(*entry) for entry in entries[:-1]] == [[]] * (len(entries) - 1) and checker.errors() == []
+    for refused in (("../x", 1), ("x", -1)):
+        with pytest.raises(ValueError, match=r"relative path|non-negative"):
+            checker.add(*refused)
+    errors = checker.add(*entries[-1])
+    assert [error.message for error in errors] == messages
+    assert errors == checker.errors() == task_limit_errors(entries)
+
+
+def test_a_limit_checker_counts_the_entries_after_an_error() -> None:
+    checker = TaskLimitChecker(max_files=2, max_directory_entries=2, max_file_bytes=5)
+    added = [checker.add(*entry) for entry in (("a", 9), ("b", 1), ("c", 1), ("d", 1), ("a", 9), ("a", None))]
+    # Each error is new once; its message has the count at that time.
+    assert [[error.message for error in errors] for errors in added] == [
+        ["a has 9 bytes. The limit is 5 bytes."],
+        [],
+        ["The task directory has 3 entries. The limit is 2.", "The task has 3 files. The limit is 2."],
+        [],
+        [],
+        [],
+    ]
+    assert [error.message for error in checker.errors()] == [
+        "The task directory has 4 entries. The limit is 2.",
+        "The task has 3 files. The limit is 2.",
+    ]
+    # "b" is a directory now, so the task has two files.
+    assert checker.add("b", None) == []
+    assert [error.code for error in checker.errors()] == ["too_many_entries"]
+
+
+def test_the_task_limits_take_little_memory_for_a_path_of_many_parts() -> None:
+    tracemalloc.start()
+    try:
+        assert task_limit_errors([("/".join("a" * 4_000), 1)]) == []
+        # One tuple for each parent directory of the path took 65 MB.
+        assert tracemalloc.get_traced_memory()[1] < 5_000_000
+    finally:
+        tracemalloc.stop()
+
+
+@pytest.mark.parametrize("limit", [0, -1, True, 1.5])
+@pytest.mark.parametrize("name", ["max_files", "max_directory_entries", "max_file_bytes"])
+def test_a_limit_checker_refuses_a_limit_that_is_not_a_positive_integer(name: str, limit: Any) -> None:
+    with pytest.raises(ValueError, match="positive integer"):
+        TaskLimitChecker(**{name: limit})
 
 
 def test_the_local_file_store_contains_a_complete_directory_by_partition_digest_and_name(tmp_path):

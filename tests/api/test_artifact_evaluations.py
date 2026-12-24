@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import threading
 import time
@@ -25,15 +26,14 @@ from tests.support.artifact_evaluations import (
     evaluating_server,
     finished,
 )
+from tests.support.harbor_tasks import task_for
 from tests.support.runtime_stubs import served_weights_live
-from tests.support.task_service_stubs import task_for
 from tests.support.trajectory_uploads import dispatcher_for
 
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.api.app import assemble_evaluations, create_app
 from reef.control.evaluation_progress import CANCELLED_ERROR, STOPPED_ERROR, rollout_work
 from reef.control.evaluation_reads import EvaluationReads
-from reef.control.recipe.base import Recipe
 from reef.core.evaluation.calls import EvaluationCall, EvaluationCallSummary
 from reef.core.evaluation.policy import PolicyModel
 from reef.core.evaluation.requests import ArtifactEvaluationRequest
@@ -55,7 +55,7 @@ from reef.evaluation.service.template_worker import TaskTemplateWorker
 from reef.protocol.base import ReefError
 from reef.protocol.evaluation.scores import RolloutScore
 from reef.storage.data.local_tasks import files_digest
-from reef.storage.scenario.evaluations import EvaluationStateConflictError, EvaluationStore
+from reef.storage.scenario.evaluations import EvaluationStateConflictError, EvaluationStore, KeyedEvaluationStore
 from reef.storage.scenario.record_items import evaluation_call_item
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioDatabase
 
@@ -64,9 +64,7 @@ from reef.storage.sql.scenario.sqlite import SQLiteScenarioDatabase
 def test_package_capabilities_use_no_model_or_work(
     dispatcher_stack, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    dispatcher = dispatcher_stack.enter_context(
-        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
-    )
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
     path = "/reef/scenarios/s/evaluation-capabilities?harbor_packages="
 
     async def run() -> None:
@@ -99,9 +97,7 @@ def test_package_capabilities_use_no_model_or_work(
 def test_evaluation_start_id_replays_one_evaluation_and_rejects_a_different_request(
     dispatcher_stack, tmp_path: Path
 ) -> None:
-    dispatcher = dispatcher_stack.enter_context(
-        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
-    )
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
     route = "/reef/scenarios/s/evaluations"
 
     async def run() -> None:
@@ -148,6 +144,70 @@ def test_evaluation_start_id_replays_one_evaluation_and_rejects_a_different_requ
 
 
 @pytest.mark.integration
+def test_an_evaluation_answers_the_labels_of_its_start(
+    dispatcher_stack, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runtime = ArtifactRuntime()
+    monkeypatch.setattr(runtime, "serving_config", dict)
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(runtime)))
+    route = "/reef/scenarios/s/evaluations"
+
+    async def run() -> None:
+        async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
+
+            async def answered(status: int, method: str, path: str, body: object = None) -> dict[str, Any]:
+                response = await client.request(method, path, headers=AUTH, json=body)
+                assert response.status == status, await response.text()
+                return await response.json()
+
+            base = {"artifact_id": await created(client, tmp_path, "add"), "harness": {"name": "terminus-2"}}
+            for invalid in (None, {"Title": "Nightly math"}, {"title": 1}):
+                await answered(400, "POST", route, {**base, "labels": invalid})
+            assert (await answered(200, "GET", route))["evaluations"] == []
+            assert dispatcher.coordination.work_queue.items(EVALUATIONS_QUEUE, scenario="s") == ()
+
+            labels = {"team": "evals", "title": "Nightly math"}
+            body = {**base, "start_id": "labelled", "labels": labels}
+            first = await answered(202, "POST", route, body)
+            assert first["labels"] == labels
+            # The start ID identifies the labels too, in any order of their names.
+            reordered = dict(reversed(tuple(labels.items())))
+            again = await answered(202, "POST", route, {**body, "labels": reordered})
+            assert again["evaluation_id"] == first["evaluation_id"]
+            for other in ({"title": "Nightly math"}, {**labels, "run": "2"}, {**labels, "team": "math"}):
+                await answered(409, "POST", route, {**body, "labels": other})
+            await answered(409, "POST", route, {**base, "start_id": "labelled"})
+            assert len(dispatcher.coordination.work_queue.items(EVALUATIONS_QUEUE, scenario="s")) == 1
+
+            evaluation = f"{route}/{first['evaluation_id']}"
+            assert (await answered(200, "GET", evaluation))["labels"] == labels
+            assert (await answered(200, "POST", f"{evaluation}/cancel"))["labels"] == labels
+            # The second summary comes from the cache of ended evaluations.
+            for query in ("", "?summary=true", "?summary=true"):
+                assert (await answered(200, "GET", route + query))["evaluations"][0]["labels"] == labels
+            await answered(400, "POST", f"{evaluation}/resume", {"labels": {}})
+            assert (await answered(202, "POST", f"{evaluation}/resume"))["labels"] == labels
+
+            # Without labels, the start keeps the fingerprint of a Reef that knows none.
+            plain = await answered(202, "POST", route, {**base, "start_id": "plain"})
+            assert plain["labels"] == {}
+            canonical = json.dumps(base, sort_keys=True, separators=(",", ":"))
+            with dispatcher.lifecycle.access.locked("s") as current:
+                evaluations = current.store.evaluations
+                assert isinstance(evaluations, KeyedEvaluationStore)
+                started = evaluations.read_started("plain", hashlib.sha256(canonical.encode()).hexdigest())
+            assert started is not None and started[0].evaluation_id == plain["evaluation_id"]
+            # A start without an ID keeps its labels too, with a shared server and with its own.
+            for serving in ({}, {"serving_config": {"dedicated_evaluation": True}}):
+                unkeyed = await answered(202, "POST", route, {**base, **serving, "labels": labels})
+                assert (await answered(200, "GET", f"{route}/{unkeyed['evaluation_id']}"))["labels"] == labels
+            automatic = {"harness": {"name": "terminus-2"}, "labels": labels}
+            await answered(400, "POST", "/reef/scenarios/s/update", {"artifact_evaluation": automatic})
+
+    asyncio.run(run())
+
+
+@pytest.mark.integration
 def test_a_store_without_keyed_starts_keeps_unkeyed_evaluations(
     dispatcher_stack, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -169,9 +229,7 @@ def test_a_store_without_keyed_starts_keeps_unkeyed_evaluations(
         return LegacyStore()
 
     monkeypatch.setattr(SQLiteScenarioDatabase, "evaluation_store", open_legacy_store)
-    dispatcher = dispatcher_stack.enter_context(
-        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
-    )
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
 
     async def run() -> None:
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
@@ -201,7 +259,7 @@ def test_a_pending_evaluation_start_recovers_after_an_interrupted_append(
 ) -> None:
     factory = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
     dispatcher = dispatcher_stack.enter_context(
-        dispatcher_for(tmp_path, Recipe(), factory, live=served_weights_live(ArtifactRuntime()))
+        dispatcher_for(tmp_path, factory=factory, live=served_weights_live(ArtifactRuntime()))
     )
     if interruption == "expired":
         monkeypatch.setattr(dispatcher, "work_retention_seconds", 0.000001)
@@ -270,7 +328,7 @@ def test_a_pending_evaluation_start_recovers_after_an_interrupted_append(
         return
 
     restarted = dispatcher_stack.enter_context(
-        dispatcher_for(tmp_path, Recipe(), factory, live=served_weights_live(ArtifactRuntime()))
+        dispatcher_for(tmp_path, factory=factory, live=served_weights_live(ArtifactRuntime()))
     )
 
     async def after_restart() -> None:
@@ -298,7 +356,7 @@ def test_a_model_artifact_is_evaluated_with_the_configured_harness_on_the_snapsh
     dispatcher_stack, tmp_path: Path
 ) -> None:
     runtime = ArtifactRuntime()
-    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, Recipe(), live=served_weights_live(runtime)))
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(runtime)))
     lab = ModelCallingLab({"add": 1.0, "sort": 0.0}, failing=frozenset({"broken"}))
 
     async def run() -> None:
@@ -446,9 +504,7 @@ def test_a_model_artifact_is_evaluated_with_the_configured_harness_on_the_snapsh
 def test_an_evaluation_keeps_the_calls_and_trajectories_that_its_verifier_wrote(
     dispatcher_stack, tmp_path: Path
 ) -> None:
-    dispatcher = dispatcher_stack.enter_context(
-        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
-    )
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
     lab = JudgingLab({"add": 1.0}, tmp_path / "trials")
 
     async def run() -> None:
@@ -490,9 +546,22 @@ def test_an_evaluation_keeps_the_calls_and_trajectories_that_its_verifier_wrote(
             trajectories_route = f"{rollouts_route}/0/0/trajectories"
             [agent] = (await (await client.get(trajectories_route, headers=AUTH)).json())["trajectories"]
             assert agent["extra"]["reef"]["reward"] == 1.0
+            [numbered] = (await (await client.get(f"{calls_route}?conversations=true", headers=AUTH)).json())["calls"]
+            assert numbered == {**agent_calls[0], "conversation": 0}
+            judge_calls = await client.get(f"{calls_route}?caller=verifier&conversations=true", headers=AUTH)
+            assert [call["conversation"] for call in (await judge_calls.json())["calls"]] == [0, None]
+            one = await client.get(f"{trajectories_route}?attempt=1&conversation=0", headers=AUTH)
+            assert (await one.json())["trajectories"] == [agent]
+            none = await client.get(f"{trajectories_route}?attempt=1&conversation=1", headers=AUTH)
+            assert (await none.json())["trajectories"] == []
+            for query in ("attempt=1", "conversation=0", "attempt=0&conversation=0", "attempt=1&conversation=-1"):
+                assert (await client.get(f"{trajectories_route}?{query}", headers=AUTH)).status == 400
+            assert (await client.get(f"{calls_route}?conversations=1", headers=AUTH)).status == 400
             written, stitched = (
                 await (await client.get(f"{trajectories_route}?caller=verifier", headers=AUTH)).json()
             )["trajectories"]
+            chosen = await client.get(f"{trajectories_route}?caller=verifier&attempt=1&conversation=0", headers=AUTH)
+            assert (await chosen.json())["trajectories"] == [stitched], "a file of the verifier has no conversation"
             assert written["agent"] == {"name": "judge"}
             assert written["extra"]["reef"]["evaluation"] == {
                 "evaluation_id": accepted["evaluation_id"],
@@ -530,9 +599,7 @@ def test_an_evaluation_keeps_the_calls_and_trajectories_that_its_verifier_wrote(
 def test_a_rollout_page_materializes_only_its_range_of_a_large_waiting_evaluation(
     dispatcher_stack, tmp_path: Path
 ) -> None:
-    dispatcher = dispatcher_stack.enter_context(
-        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
-    )
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
 
     async def run() -> None:
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
@@ -569,9 +636,7 @@ def test_a_rollout_page_materializes_only_its_range_of_a_large_waiting_evaluatio
 
 @pytest.mark.integration
 def test_filtered_rollout_pages_keep_numeric_repeat_order(dispatcher_stack, tmp_path: Path) -> None:
-    dispatcher = dispatcher_stack.enter_context(
-        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
-    )
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
     queue = dispatcher.coordination.work_queue
     evaluations = assemble_evaluations(dispatcher)
 
@@ -665,9 +730,7 @@ def test_a_rollout_view_counts_the_attempts_that_waited_for_sandbox_capacity_or_
     dispatcher_stack,
     tmp_path: Path,
 ) -> None:
-    dispatcher = dispatcher_stack.enter_context(
-        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
-    )
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
     queue = dispatcher.coordination.work_queue
 
     async def run() -> None:
@@ -712,9 +775,7 @@ def test_a_rollout_view_counts_the_attempts_that_waited_for_sandbox_capacity_or_
 def test_an_evaluation_keeps_at_most_its_max_concurrent_rollouts_in_the_queue(
     dispatcher_stack, tmp_path: Path
 ) -> None:
-    dispatcher = dispatcher_stack.enter_context(
-        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
-    )
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
     queue = dispatcher.coordination.work_queue
 
     def scored(item: WorkItem, value: float) -> None:
@@ -811,9 +872,7 @@ def test_an_evaluation_keeps_at_most_its_max_concurrent_rollouts_in_the_queue(
 def test_an_evaluation_on_e2b_adds_the_rollouts_of_each_task_whose_template_item_is_final(
     dispatcher_stack, tmp_path: Path
 ) -> None:
-    dispatcher = dispatcher_stack.enter_context(
-        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
-    )
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
     queue = dispatcher.coordination.work_queue
 
     def scored(item: WorkItem, value: float) -> None:
@@ -896,9 +955,7 @@ def test_an_evaluation_on_e2b_adds_the_rollouts_of_each_task_whose_template_item
 def test_a_failed_template_item_still_adds_its_tasks_rollouts_and_a_cancel_ends_the_others(
     dispatcher_stack, tmp_path: Path
 ) -> None:
-    dispatcher = dispatcher_stack.enter_context(
-        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
-    )
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
     queue = dispatcher.coordination.work_queue
 
     async def run() -> None:
@@ -938,9 +995,7 @@ def test_a_failed_template_item_still_adds_its_tasks_rollouts_and_a_cancel_ends_
 def test_a_resume_of_an_e2b_evaluation_needs_the_rollouts_of_the_tasks_before_its_first_template_item(
     dispatcher_stack, tmp_path: Path, rollout_kept: bool
 ) -> None:
-    dispatcher = dispatcher_stack.enter_context(
-        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
-    )
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
     queue = dispatcher.coordination.work_queue
 
     async def run() -> None:
@@ -979,9 +1034,7 @@ def test_an_evaluation_on_e2b_builds_the_templates_of_the_next_tasks_ahead(
     dispatcher_stack, tmp_path: Path, monkeypatch
 ) -> None:
     monkeypatch.setattr("reef.control.evaluations.scheduling.TEMPLATE_TASKS_AHEAD", 1)
-    dispatcher = dispatcher_stack.enter_context(
-        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
-    )
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
     queue = dispatcher.coordination.work_queue
 
     async def run() -> None:
@@ -1011,9 +1064,7 @@ def test_an_evaluation_on_e2b_builds_the_templates_of_the_next_tasks_ahead(
 def test_the_template_worker_builds_for_the_owner_of_the_scenarios_record_not_its_name(
     dispatcher_stack, tmp_path: Path
 ) -> None:
-    dispatcher = dispatcher_stack.enter_context(
-        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
-    )
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
     queue = dispatcher.coordination.work_queue
     builder = OwnerTemplates()
     dispatcher.workers.add(
@@ -1047,9 +1098,7 @@ def test_with_prepared_templates_required_a_failed_template_runs_no_trial_and_a_
     dispatcher_stack,
     tmp_path: Path,
 ) -> None:
-    dispatcher = dispatcher_stack.enter_context(
-        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
-    )
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
     queue = dispatcher.coordination.work_queue
     lab = EnvironmentCallingLab({"add": 1.0, "sort": 0.5})
     unprepared = "the templates of task 'add' were not prepared: the registry holds no image of task add"
@@ -1126,9 +1175,7 @@ def test_with_prepared_templates_required_a_retry_that_waits_for_its_template_ho
     dispatcher_stack,
     tmp_path: Path,
 ) -> None:
-    dispatcher = dispatcher_stack.enter_context(
-        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
-    )
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
     queue = dispatcher.coordination.work_queue
 
     async def rollout_of(task: str) -> WorkItem:
@@ -1210,9 +1257,7 @@ def test_with_prepared_templates_required_a_retry_that_waits_for_its_template_ho
 def test_an_evaluation_on_a_collection_runs_its_eval_tasks_and_scores_each_benchmark(
     dispatcher_stack, tmp_path: Path
 ) -> None:
-    dispatcher = dispatcher_stack.enter_context(
-        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
-    )
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
     queue = dispatcher.coordination.work_queue
 
     async def run() -> None:
@@ -1305,9 +1350,7 @@ def test_collection_average_controls_progress_and_activation(
     expected_score: float | None,
     activates: bool,
 ) -> None:
-    dispatcher = dispatcher_stack.enter_context(
-        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
-    )
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
     queue = dispatcher.coordination.work_queue
 
     async def run() -> None:
@@ -1376,9 +1419,7 @@ def test_collection_average_controls_progress_and_activation(
 def test_a_retry_that_arrives_while_an_evaluation_ends_runs_after_the_end_and_reopens_it(
     dispatcher_stack, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    dispatcher = dispatcher_stack.enter_context(
-        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
-    )
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
     queue = dispatcher.coordination.work_queue
 
     async def run() -> None:
@@ -1439,9 +1480,7 @@ def test_a_retry_that_arrives_while_an_evaluation_ends_runs_after_the_end_and_re
 def test_an_evaluation_with_num_samples_runs_that_many_tasks_chosen_by_their_names(
     dispatcher_stack, tmp_path: Path
 ) -> None:
-    dispatcher = dispatcher_stack.enter_context(
-        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
-    )
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
 
     async def run() -> None:
         # No worker runs: the test reads the accepted requests only.

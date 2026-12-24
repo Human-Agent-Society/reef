@@ -148,6 +148,97 @@ If you manage an ``AppRunner``, call ``await runner.cleanup()`` in a ``finally``
 even if ``await runner.setup()`` fails. You own any inference handler you pass
 to the combined app.
 
+To let running work end before you stop the app, drain its service workers first. The app still answers requests
+during the drain, but new work waits in the queues. Keep the app reachable, because its running work can call it. If
+another instance already serves the same routes, send new client requests there first. A standby control does not
+serve yet: it starts only after this one stops and releases the control lease.
+
+
+.. code-block:: python
+
+   import asyncio
+
+   from reef.assembly import get_dispatcher
+
+   drained = await asyncio.to_thread(get_dispatcher(app).workers.drain, 60.0)
+   await runner.cleanup()
+
+Reef's workers take no new work, and the call waits at most 60 seconds for the work that they run. ``drained`` is
+``True`` when none of it is left. It does not cover other work in the process, such as a local training cycle, which
+``runner.cleanup()`` stops. A worker class of your own must implement ``begin_stop`` and ``drain``. A drain is the
+first part of a stop: the workers do not take work again.
+``get_dispatcher`` works with the combined app and with the control app.
+
+Authorize requests with your own users
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+By default a request needs a token of ``reef.tokens``. To let your own users in, pass a ``RequestAuthorizer`` to
+``build_app``. Reef calls ``authorize`` with the request, its route and the scenario or owner that it acts on. Return
+a ``Caller`` to accept the request. Raise ``RequestStatusError`` with status 401, 403 or 503 to refuse it.
+
+Reef checks the credentials that it signs itself, such as `client tokens <../reference/http-api.rst#client-tokens>`__
+and page links, before it calls ``authorize``. A valid one opens its own routes without your authorizer. So a user whom
+your authorizer refuses can still use a client token until the token ends.
+
+.. code-block:: python
+
+   from aiohttp import web
+   from reef.assembly import (
+       BearerTokenAuthorizer,
+       Caller,
+       PublicRoute,
+       RequestAuthorizer,
+       RouteTarget,
+       ServiceSettings,
+       build_app,
+   )
+
+
+   class UserAuthorizer(RequestAuthorizer):
+       def __init__(self, user_scenarios: dict[str, str], service_tokens: tuple[str, ...]) -> None:
+           self.user_scenarios = user_scenarios  # The scenario that each user key may read.
+           self.services = BearerTokenAuthorizer(service_tokens)
+
+       async def authorize(self, request: web.Request, route: PublicRoute | None, target: RouteTarget) -> Caller:
+           user_key = request.headers.get("x-user-key")
+           # Without this check, an empty key in user_scenarios would accept an empty header.
+           scenario = self.user_scenarios.get(user_key) if user_key else None
+           if scenario is not None and route is not None and route.access == "read" and target.scenario == scenario:
+               return Caller(principal=f"user:{scenario}")
+           return await self.services.authorize(request, route, target)
+
+
+   def data_service(settings: ServiceSettings, user_scenarios: dict[str, str]) -> web.Application:
+       if not any(settings.tokens):
+           raise ValueError("Set reef.tokens: without tokens, BearerTokenAuthorizer accepts every request.")
+       authorizer = UserAuthorizer(user_scenarios, settings.tokens)
+       return build_app(settings, service="data", authorizer=authorizer)
+
+Your authorizer also decides about the tokens of ``reef.tokens``. The example accepts them with
+``BearerTokenAuthorizer``, which accepts every request when it has no token. So the example refuses to start without
+one. Reef also needs ``reef.tokens`` to sign page links and download URLs.
+
+In a split deployment that sets ``data.url``, the other services read the data service with the first token of
+``reef.tokens``, or with the token that the ``data.credentials`` plugin gives for the scenario. Your authorizer must
+accept that token on each route that they read. If it refuses a read, that read fails with ``TaskStoreError``.
+
+Before you send traffic to the new data service, check these routes with the token that the other services send. Use
+the HTTPS address of ``data.url``, because the request carries the token:
+
+.. code:: bash
+
+   # DATA_URL: the value of data.url. DATA_TOKEN: the token that the other services send for this scenario.
+   for route in "task-store?name=generated-tasks" "task-store/documents?name=generated-tasks" \
+       "task-store/state-documents?name=generated-tasks&prefix=" "samples" "record-reads?record_id=none"; do
+     printf 'Authorization: Bearer %s' "$DATA_TOKEN" |
+       curl -q -sS -o /dev/null -w "%{http_code} $route\n" -H @- "${DATA_URL%/}/reef/scenarios/<scenario>/$route"
+   done
+
+``curl`` reads the header from its standard input, so the token is not in the list of processes. ``-q`` skips your
+``curl`` configuration file, which could write the header to a trace file. Each line must start with 200. A 401 or a
+403 means that your authorizer refused the read. If ``data.credentials`` gives a different token for each scenario,
+repeat the check for a scenario of each kind that your authorizer treats differently.
+
 Route the requests
 ~~~~~~~~~~~~~~~~~~
 
@@ -240,7 +331,27 @@ things:
      - A shared disk under ``storage.agent-record-dir``. Put the path of ``reef.recipe-sources`` on it too
 
 For PostgreSQL, install ``reef-infra[postgres]`` and give the database role the right to create schemas. At the
-start, Reef creates the schemas ``reef_records``, ``reef_records_coordination`` and ``reef_data``.
+start, Reef creates the schemas ``reef_records``, ``reef_records_coordination`` and ``reef_data``. The role must also
+own the tables in them, because a start can add a column or an index to a table that an earlier Reef made.
+
+With PostgreSQL, an autoscaler can read the open work of each queue from the view
+``reef_records_coordination.reef_queue_backlog_v1``. Give its database role the ``USAGE`` right on the schema and the
+``SELECT`` right on the view only. For example, the number of evaluation slots that have work now:
+
+.. code:: sql
+
+   SELECT coalesce(sum(ready + held), 0)
+   FROM reef_records_coordination.reef_queue_backlog_v1 WHERE queue = 'evaluations';
+
+A queue without open work has no row. The view counts all scenarios, at the database's time:
+
+- ``ready``: items that a worker can take now.
+- ``waiting``: queued items that must wait for a later time or for an earlier item.
+- ``held``: items that a worker has.
+- ``oldest_ready_age_seconds``: how long the oldest ready item has been available, or null without a ready item.
+
+`Services <../reference/services.rst>`__ lists the queues. The services write these times with their own clocks, so
+keep the clocks of the hosts in step.
 
 The versions can live on a shared disk or on Hugging Face. A shared disk must support file locks, as NFS does; a FUSE
 mount of an object store does not. A repository on Hugging Face:

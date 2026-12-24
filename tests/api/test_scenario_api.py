@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import threading
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import ANY
@@ -9,12 +8,9 @@ from unittest.mock import ANY
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from tests.support.coordination import memory_coordination
-from tests.support.fixed_recipe import FixedRecipe
-from tests.support.policy_recipe import TestPolicyRecipe
-from tests.support.polling import became_true
-from tests.support.records import report, token_inference
+from tests.support.records import token_inference
 from tests.support.runtime_stubs import StubFacts, StubInferenceRuntime, StubTrainingComponent
-from tests.support.trajectory_uploads import UploadRecipe, atif, dispatcher_for, upload_trajectories
+from tests.support.trajectory_uploads import atif, dispatcher_for, upload_live, upload_trajectories
 
 from reef.artifact.artifact import ArtifactNotFoundError, ArtifactPublicationError
 from reef.artifact.backend import DefaultStart
@@ -26,24 +22,18 @@ from reef.control.api.app import create_app
 from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
 from reef.control.dispatcher_lifecycle import DispatcherLifecycle
-from reef.control.recipe.base import Recipe
 from reef.control.scenario.admission import ScenarioLimits
-from reef.control.scenario.live_objects import DeploymentChecks, LiveObjects, default_start
+from reef.control.scenario.live_objects import DeploymentChecks, LiveObjects
 from reef.control.scenario.registration import ModelStart
-from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.workers.scenario_deletes import request_cleanup
 from reef.control.workers.work_retention import EndedWorkSweeper
 from reef.core.errors import ScenarioDeletedError, ScenarioNotFoundError
-from reef.core.reports.scored_rollout import ScoredRolloutReport
 from reef.core.work.queue import NewWork
-from reef.core.work.samples import SAMPLES_QUEUE
 from reef.core.work.scenario import DELETES_QUEUE
 from reef.core.work.training import CHECKS_QUEUE, JOBS_QUEUE
 from reef.inference.http import InferenceProxyRuntime
 from reef.protocol.base import ReefError
-from reef.protocol.reports import Report
 from reef.storage.data.items import NewItem
-from reef.storage.data.queries import ItemFilter
 from reef.storage.scenario.store import ScenarioSettings
 from reef.storage.sql.coordination.store import open_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
@@ -81,7 +71,7 @@ def test_list_scenarios_shows_loaded_bindings(dispatcher_stack, tmp_path) -> Non
 
 @pytest.mark.unit
 def test_list_scenarios_includes_owner_and_filters_by_owner(dispatcher_stack, tmp_path) -> None:
-    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, Recipe()))
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path))
 
     async def run() -> None:
         async with TestClient(TestServer(create_app(dispatcher))) as client:
@@ -130,36 +120,8 @@ def test_scenario_contract_returns_processor_and_request_types(dispatcher_stack,
     assert "recipe" not in contract
     assert contract["jobs"] == "NoJobData"
     assert contract["required_request_types"] == ["inference", "report"]
-    assert contract["parameters_schema"] == {}, "a recipe without a training component declares no schema"
-    assert contract["report_schema"] is None, "a recipe without a report type takes any report body"
-
-
-def test_scenario_contract_route_serves_the_report_types_schema(tmp_path) -> None:
-    class Scored(Recipe):
-        @property
-        def report_type(self) -> type[Report]:
-            return ScoredRolloutReport
-
-    dispatcher = assemble_dispatcher(
-        InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
-        scenario_storage=SQLiteScenarioStorage(None),
-        coordination=memory_coordination(),
-        recipes=FixedRecipe(Scored()),
-    ).start()
-    dispatcher.lifecycle.registry.get_or_create("math")
-
-    async def run() -> None:
-        async with TestClient(TestServer(create_app(dispatcher))) as client:
-            response = await client.get("/reef/scenarios/math/contract")
-            assert response.status == 200
-            contract = await response.json()
-            assert contract["report_schema"] == ScoredRolloutReport.json_schema()
-            assert contract["jobs"] and "sample2job" not in contract and "processor" not in contract
-
-    try:
-        asyncio.run(run())
-    finally:
-        dispatcher.close()
+    assert contract["parameters_schema"] == {}, "a scenario without a training component declares no schema"
+    assert contract["report_schema"] is None, "a scenario without a report type takes any report body"
 
 
 def test_scenario_contract_serves_the_training_components_schema_by_sample_kind(dispatcher_stack, tmp_path) -> None:
@@ -471,7 +433,6 @@ def test_a_deployment_that_trains_weights_starts_each_scenario_from_its_backends
         live=live,
         scenario_storage=SQLiteScenarioStorage(),
         coordination=memory_coordination(),
-        recipes=FixedRecipe(TestPolicyRecipe()),
     ).start()
     try:
         # The stub backend trains only its own model.
@@ -518,18 +479,29 @@ class ModelFacts(StubFacts):
 
 
 @pytest.mark.unit
-def test_a_fixed_runtime_accepts_its_explicit_model_without_providing_a_training_default() -> None:
+def test_a_fixed_runtime_accepts_its_explicit_model_without_providing_a_training_default(
+    dispatcher_stack, tmp_path
+) -> None:
     class NoDefault(ModelFacts):
         @property
         def default_start_inputs(self):
             return {}
 
     live = LiveObjects(runtime=StubInferenceRuntime(model_path="fixed"), training=NoDefault(StubTrainingComponent()))
-    recipe = TestPolicyRecipe()
-    assert MODEL_INPUT not in default_start(recipe, live).inputs
+    dispatcher = dispatcher_stack.enter_context(
+        assemble_dispatcher(
+            InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
+            live=live,
+            scenario_storage=SQLiteScenarioStorage(),
+            coordination=memory_coordination(),
+        ).start()
+    )
+    lifecycle = dispatcher.lifecycle
+    assert lifecycle.create_scenario("plain")[0].model is None
+    lifecycle.delete_scenario("plain")
     with pytest.raises(ReefError, match="only"):
-        default_start(recipe, live, "another")
-    assert default_start(recipe, live, "fixed").inputs == {MODEL_INPUT: "fixed"}
+        lifecycle.create_scenario("other", ModelStart("another"))
+    assert lifecycle.create_scenario("named", ModelStart("fixed"))[0].model == "fixed"
 
 
 class ModelRuntime(StubInferenceRuntime):
@@ -553,7 +525,6 @@ def test_a_deployment_that_trains_each_scenarios_model_starts_a_scenario_from_th
         live=live,
         scenario_storage=SQLiteScenarioStorage(),
         coordination=memory_coordination(),
-        recipes=FixedRecipe(TestPolicyRecipe()),
     ).start()
     try:
         if not runtime_serves_models:
@@ -609,74 +580,6 @@ def test_scenario_limits_answer_409_and_503_over_http(dispatcher_stack, tmp_path
     asyncio.run(run())
 
 
-def test_a_selection_between_its_read_and_its_write_when_the_mark_lands_stores_no_sample(
-    tmp_path, monkeypatch, swept_by_the_test
-) -> None:
-    """The samples service read the scenario's records and is about to write their samples when a delete marks the
-    scenario. The write checks the mark and stores nothing. Control's sweep, which runs meanwhile, archives the
-    storage only after the selection ended, so a write that passed its check before the mark would be archived too."""
-    component = StubTrainingComponent()
-    dispatcher = dispatcher_for(
-        tmp_path,
-        TestPolicyRecipe(),
-        live=LiveObjects(runtime=StubInferenceRuntime(), training=component.facts),
-    )
-    # No training service runs: the sweep stops waiting for its archive soon, and the test answers it below.
-    dispatcher.lifecycle.sweeper.deletions.answer_seconds = 2.0
-    sweeping: list[threading.Thread] = []
-    # The test joins the sweep only after it started: the list holds the thread before its start.
-    sweep_started = threading.Event()
-    original = TrainingPipeline.write_record_samples
-
-    def marked_then_written(pipeline, group, record_ids, samples, *, stale):
-        if not sweeping:
-            request_cleanup(dispatcher.coordination.work_queue, "math")
-            dispatcher.lifecycle.registry.archive_registration("math")
-            sweeping.append(threading.Thread(target=dispatcher.lifecycle.sweeper.sweep))
-            sweeping[0].start()
-            sweep_started.set()
-            # The sweep holds the cleanup item and waits for the selections, the delete selection among them.
-            assert became_true(
-                lambda: any(
-                    "trigger:delete" in item.metadata
-                    for item in dispatcher.coordination.work_queue.items(SAMPLES_QUEUE, scenario="math")
-                ),
-                timeout_seconds=20.0,
-                interval_seconds=0.02,
-            )
-            assert [item.state for item in dispatcher.coordination.work_queue.items(DELETES_QUEUE)] in (
-                ["assigned"],
-                ["running"],
-            )
-        return original(pipeline, group, record_ids, samples, stale=stale)
-
-    monkeypatch.setattr(TrainingPipeline, "write_record_samples", marked_then_written)
-    try:
-        current = dispatcher.lifecycle.registry.get_or_create("math")
-        assert current is not None
-        root = current.serving_artifact_id()
-        dispatcher.records.accept_record(token_inference("i1", artifact_id=root))
-        dispatcher.records.accept_record(report("r1", "i1"))
-        assert sweep_started.wait(30)
-        sweeping[0].join(30)
-        assert not sweeping[0].is_alive()
-        assert dispatcher.data.store.query("math", ItemFilter(kind="trajectory")) == ()
-        assert dispatcher.data.store.query("math", ItemFilter(kind="task")) == ()
-        assert dispatcher.data.store.query("math", ItemFilter(scenario="math")) == ()
-        selections = dispatcher.coordination.work_queue.items(SAMPLES_QUEUE, scenario="math")
-        assert SCENARIO_DELETED_ERROR in [item.error for item in selections]
-        # The storage was archived after the selection ended; the cleanup waits for the training service only.
-        assert not list((tmp_path / "records").glob("*.sqlite3"))
-        (archive,) = dispatcher.coordination.work_queue.items(CHECKS_QUEUE, scenario="math")
-        taken = dispatcher.coordination.work_queue.take(CHECKS_QUEUE, "training", [archive.kind])
-        dispatcher.coordination.work_queue.finish(CHECKS_QUEUE, taken.id, "training", {"refusal": None})
-        dispatcher.lifecycle.sweeper.sweep()
-        ((state, result),) = cleanup_items(dispatcher, "math")
-        assert state == "finished" and result["deleted"] is True
-    finally:
-        dispatcher.close()
-
-
 def test_a_process_forgets_only_a_deleted_scenario(tmp_path) -> None:
     """A service may forget a scenario on any hint of a delete: a scenario that was not deleted keeps its backend."""
     factory = InMemoryRepositoryBackend.factory(directory=tmp_path / "artifacts")
@@ -721,7 +624,6 @@ def test_the_cleanup_ends_only_after_the_training_service_archived_and_a_failed_
     component = StubTrainingComponent()
     value = dispatcher_for(
         tmp_path,
-        TestPolicyRecipe(),
         live=LiveObjects(runtime=StubInferenceRuntime(), training=component.facts),
     )
     value.lifecycle.sweeper.deletions.answer_seconds = 0.2
@@ -769,7 +671,7 @@ def test_a_control_instance_without_the_lease_fails_the_withdraw_step(tmp_path, 
 
 def test_an_owner_that_a_new_scenario_cannot_have_creates_no_scenario(tmp_path) -> None:
     """The namespace of the default owner already holds a trajectory of the scenario, so no other owner fits it."""
-    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
 
     async def run() -> None:
         async with TestClient(TestServer(create_app(dispatcher))) as client:
@@ -792,7 +694,7 @@ def test_an_owner_that_a_new_scenario_cannot_have_creates_no_scenario(tmp_path) 
 
 def test_an_item_stored_after_the_request_began_still_holds_the_owner_of_a_new_scenario(tmp_path, monkeypatch) -> None:
     """The creation checks the owner itself, so an upload that ends just before it counts."""
-    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
     create = DispatcherLifecycle.create_scenario
 
     def upload_then_create(lifecycle, scenario, *args, **kwargs):
@@ -844,7 +746,7 @@ def test_a_creation_that_a_stop_interrupted_decides_nothing_of_the_next_one(tmp_
 
 
 def test_a_first_load_that_fails_keeps_the_scenario_and_the_repeated_request_loads_it(tmp_path, monkeypatch) -> None:
-    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
     request = {"name": "s", "owner": "acme", "serves": False}
 
     def fail(*args, **kwargs):

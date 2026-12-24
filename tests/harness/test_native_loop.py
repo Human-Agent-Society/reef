@@ -1,4 +1,4 @@
-"""The native_loop kind end to end: validation, render, host, backend review, the context API and the serve form."""
+"""The native_loop kind end to end: validation, render, host, backend, the context API and the serve form."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from tests.support.harness_jobs import MODEL, harness_backend, harness_recipe
+from tests.support.harness_jobs import MODEL, harness_backend
 from tests.support.harness_render import NATIVE_SEED_FILES, NATIVE_SEED_TOOLS, native_loop, native_tool, write_rendered
 from tests.support.harness_service import backend_step
 from tests.support.native_harness import CHECKER, FakeModel
@@ -32,9 +32,6 @@ from tests.support.polling import wait_until
 from tests.support.strategies import resolve_task_scorer
 from tests.support.trajectories import recorded_trajectory
 
-from reef.core.activation import MadeArtifact
-from reef.core.plugins import PluginReference
-from reef.evaluation.activation import AlwaysActivate
 from reef.evaluation.harness.runner import TaskEvaluationWorker
 from reef.execution.sandbox.process import LocalExecutor
 from reef.harness.adapters import get_adapter
@@ -54,6 +51,7 @@ from reef.protocol.evaluation.scores import RolloutScore
 from reef.protocol.training.job_data import JobData
 from reef.train.harness_backend.backend import HarnessBackend
 from reef.train.harness_backend.state import HarnessState
+from reef.train.types.results import TrainingCommit
 
 NATIVE = get_adapter("native")
 # The seed graph as code: ask the model, run its tool calls while it asks for them, return on text.
@@ -337,29 +335,20 @@ def batch() -> JobData:
     return JobData("demo:trace:1", (recorded_trajectory("a1", {"messages": []}, 0.0),))
 
 
-def test_a_win_that_changes_a_loop_waits_for_a_person_whatever_review_kinds_lists(tmp_path: Path) -> None:
-    """A kept tree names the parts it changes; the recipe's always rule holds a loop change, a ``review: true``
-    part, whatever review_kinds lists."""
-    loop = TreePatch(LOOP_FILE)
+def test_a_win_names_the_parts_that_it_changes(tmp_path: Path) -> None:
+    """A kept tree names the part of a loop or a skill that the step adds, changes or removes."""
+
+    def changed_parts(result: TrainingCommit) -> frozenset[str]:
+        assert result.metrics["selected"] is True
+        return frozenset(result.metrics["patch_parts"].values())
+
+    held = loop_backend(tmp_path, "held", lambda workspace, services: TreePatch(LOOP_FILE))
+    with_loop = changed_parts(backend_step(held, batch(), HarnessState().to_json()))
+    assert with_loop == {"native_loop"}
     skill = TreePatch({"skills/marker/SKILL.md": "# marker"})
-    recipe, _ = harness_recipe(
-        tmp_path, lambda workspace, services: skill, adapter="native", seed=HarnessTree(NATIVE_SEED_FILES)
-    )
-    default = recipe.activation_rule()
-    skill_reviewed = recipe.activation_rule(PluginReference(AlwaysActivate, {"review_kinds": ["skill"]}))
-    held = loop_backend(tmp_path, "held", lambda workspace, services: loop)
-    with_loop = backend_step(held, batch(), HarnessState().to_json())
-    assert with_loop.metrics["selected"] is True and frozenset(with_loop.metrics["patch_parts"].values()) == {
-        "native_loop"
-    }
-    # A list that names another part holds the loop just the same.
-    assert not default.activates(MadeArtifact(None, frozenset(with_loop.metrics["patch_parts"].values())))
-    assert not skill_reviewed.activates(MadeArtifact(None, frozenset(with_loop.metrics["patch_parts"].values())))
     free = loop_backend(tmp_path, "free", lambda workspace, services: skill)
-    result = backend_step(free, batch(), HarnessState().to_json())
-    assert result.metrics["selected"] is True and frozenset(result.metrics["patch_parts"].values()) == {"skill"}
-    assert default.activates(MadeArtifact(None, frozenset(result.metrics["patch_parts"].values())))
-    assert not skill_reviewed.activates(MadeArtifact(None, frozenset(result.metrics["patch_parts"].values())))
+    with_skill = changed_parts(backend_step(free, batch(), HarnessState().to_json()))
+    assert with_skill == {"skill"}
     # The step that takes the loop out changes it too.
     without = loop_backend(
         tmp_path,
@@ -369,11 +358,7 @@ def test_a_win_that_changes_a_loop_waits_for_a_person_whatever_review_kinds_list
         seed={**NATIVE_SEED_FILES, **LOOP_FILE},
     )
     removed = backend_step(without, batch(), HarnessState().to_json())
-    assert removed.metrics["selected"] is True and frozenset(removed.metrics["patch_parts"].values()) == {
-        "native_loop"
-    }
-    assert not default.activates(MadeArtifact(None, frozenset(removed.metrics["patch_parts"].values())))
-    assert removed.metrics["patch"] == {"native/loops/main.py": None}
+    assert changed_parts(removed) == {"native_loop"} and removed.metrics["patch"] == {"native/loops/main.py": None}
 
 
 # -- the context API and the serve form (the interpreter half) --------------------------------------------
@@ -803,7 +788,7 @@ def test_harness_try_refuses_a_native_loop_patch_on_a_served_loop(tmp_path: Path
     results = typed(streamed, "tool/result")
     rejected, accepted = results[:-1], results[-1]
     assert [r.get("error", {}).get("code") for r in rejected] == ["TOOL_FAILED"] * 3
-    assert all("is reviewed code: a person activates it" in r["content"] for r in rejected)
+    assert all("is a native loop: a trial does not change" in r["content"] for r in rejected)
     assert accepted["is_error"] is False, accepted["content"]
     trial = json.loads(accepted["content"])
     assert trial["mounted"] is True

@@ -34,7 +34,7 @@ from reef.inference.residency import (
     parse_adapter_name,
 )
 from reef.inference.serving import AdapterServingRuntime, FullWeightServingRuntime, OpenedEngines, ServingEngines
-from reef.inference.types import RuntimeContractError, full_weight_name
+from reef.inference.types import InferenceOwnerLostError, RuntimeContractError, full_weight_name
 from reef.protocol.base import ReefError
 
 
@@ -610,7 +610,8 @@ class GroupLauncher(EngineGroupLauncher):
 
     ``engines`` maps the name of each group that started to its engines, and ``stopped`` lists the names of the
     groups that stopped, in order. ``stops_of_all`` counts the calls of ``stop_all``. ``refuse_start`` makes a start
-    raise before it reaches an engine, and ``fail_loads`` makes every load of a group that starts later fail.
+    raise before it reaches an engine, and ``fail_loads`` makes every load of a group that starts later fail. ``fail_stops``
+    makes a stop raise before it reaches the engines.
     """
 
     def __init__(self, capacity: int = 2) -> None:
@@ -621,6 +622,7 @@ class GroupLauncher(EngineGroupLauncher):
         self.owner_sequence: int | None = None
         self.refuse_start = False
         self.fail_loads = False
+        self.fail_stops = False
         self.handlers: dict[str, Handler] = {}
 
     @property
@@ -665,6 +667,8 @@ class GroupLauncher(EngineGroupLauncher):
         return group
 
     def stop_group(self, name: str, group: FullWeightServingRuntime) -> None:
+        if self.fail_stops:
+            raise OSError("the component does not answer")
         self.stopped.append(name)
         group.shutdown()
 
@@ -761,16 +765,184 @@ def test_engine_groups_serve_each_scenario_in_groups_of_its_own(tmp_path):
     assert len(launcher.engines[full(1)].backend.loads()) == loads and list(launcher.engines) == [full(1), full(2)]
     route_c = group_route(full(1), "c", loaded_c)
     assert serving.served_artifact("c", "math") == route_c and serving.served_artifact("a", "math") is None
-    # Only the route of a group's last verified load stops the group: the route of the replaced load stops nothing.
+    # Only the route of a group's last verified load releases the group: the route of the replaced load does nothing.
     serving.stop_serving(route_a)
-    assert launcher.stopped == [] and serving.served_artifact("c", "math") == route_c
+    assert serving.idle == {} and serving.served_artifact("c", "math") == route_c
 
-    # A stopped group frees its GPUs: the active checkpoint of its scenario is gone, and a new group can start.
+    # A released group is idle: the active checkpoint of its scenario is gone, and its engines run paused.
+    released = launcher.engines[full(2)].backend
     serving.stop_serving(route_b)
-    assert launcher.stopped == [full(2)] and serving.served_model_name("code") == "test-model"
+    assert list(serving.idle) == [full(2)] and serving.served_model_name("code") == "test-model"
+    with pytest.raises(RuntimeError, match="paused"):
+        released.generate()
+    # The next checkpoint of the model loads into the idle group, under a new load ID and without an engine start.
     route_beside = serving.serve_artifact(b, scenario="math", serving_config={})
-    assert route_beside is not None and route_beside.url == f"{GROUPS_URL}/groups/{full(3)}"
+    assert route_beside is not None and route_beside.url == route_b.url
+    assert route_beside.model_name != route_b.model_name and released.generate() == (b.local_path, b.local_path)
+    assert serving.idle == {} and launcher.stopped == [] and list(launcher.engines) == [full(1), full(2)]
     assert serving.served_model_name("math") == route_c.model_name
+
+
+def test_an_idle_group_stops_only_when_a_group_of_another_model_needs_its_gpus(tmp_path):
+    launcher = GroupLauncher(capacity=3)
+    serving = opened(EngineGroupsRuntime(launcher))
+    a, b, c = checkpoints(tmp_path)
+    serving.set_scenario_model("code", "org/coder")
+    for artifact in (a, b):
+        serving.serve_artifact(artifact, scenario="math", serving_config={})
+    serving.release_unreferenced_artifacts([])
+    assert list(serving.idle) == [full(1), full(2)] and serving.groups == {}
+    # The GPUs have room for a third group, so both idle groups stay.
+    serving.activate_checkpoint(a, scenario="code")
+    assert launcher.stopped == [] and list(serving.groups) == [engine_group_name("full", 3, "org/coder")]
+    # Then the group that is idle for the longest time stops for the next one of the other model.
+    serving.serve_artifact(b, scenario="code", serving_config={})
+    assert launcher.stopped == [full(1)] and list(serving.idle) == [full(2)]
+    # The last idle group serves its model again, and a further checkpoint has no group.
+    serving.activate_checkpoint(c, scenario="math")
+    assert launcher.stopped == [full(1)] and serving.idle == {} and serving.active["math"] == full(2)
+    with pytest.raises(ReefError, match="each of the 3 engine groups"):
+        serving.serve_artifact(a, scenario="math", serving_config={})
+
+
+def test_a_group_that_did_not_stop_keeps_its_gpus_until_a_later_stop_succeeds(tmp_path):
+    launcher = GroupLauncher(capacity=1)
+    serving = opened(EngineGroupsRuntime(launcher))
+    a, b, _ = checkpoints(tmp_path)
+    serving.set_scenario_model("code", "org/coder")
+    serving.stop_serving(group_route(full(1), "a", serving.activate_checkpoint(a, scenario="math")))
+    launcher.fail_stops = True
+    for _ in range(2):
+        with pytest.raises(ReefError, match="did not stop"):
+            serving.activate_checkpoint(b, scenario="code")
+    # The group serves no checkpoint again, also not one of its own model.
+    with pytest.raises(ReefError, match="did not stop"):
+        serving.activate_checkpoint(a, scenario="math")
+    assert list(serving.retiring) == [full(1)] and serving.idle == {} and list(launcher.engines) == [full(1)]
+    launcher.fail_stops = False
+    serving.activate_checkpoint(b, scenario="code")
+    assert launcher.stopped == [full(1)] and serving.retiring == {}
+    assert list(serving.groups) == [engine_group_name("full", 2, "org/coder")]
+
+
+def test_a_stop_that_finds_another_owner_raises_and_keeps_the_group(tmp_path, monkeypatch):
+    launcher = GroupLauncher(capacity=1)
+    serving = opened(EngineGroupsRuntime(launcher))
+    a, b, _ = checkpoints(tmp_path)
+    serving.set_scenario_model("code", "org/coder")
+    serving.stop_serving(group_route(full(1), "a", serving.activate_checkpoint(a, scenario="math")))
+
+    def superseded(name, group):
+        raise InferenceOwnerLostError("another owner took the engines")
+
+    monkeypatch.setattr(launcher, "stop_group", superseded)
+    # The serving worker must see the loss to stop serving, so no other error replaces it.
+    with pytest.raises(InferenceOwnerLostError):
+        serving.activate_checkpoint(b, scenario="code")
+    assert list(serving.retiring) == [full(1)] and serving.idle == {}
+
+
+def test_a_release_that_finds_another_owner_raises_also_when_no_stop_reaches_the_engines(tmp_path, monkeypatch):
+    launcher = GroupLauncher()
+    serving = opened(EngineGroupsRuntime(launcher))
+    a, _, _ = checkpoints(tmp_path)
+    route = group_route(full(1), "a", serving.activate_checkpoint(a, scenario="math"))
+    launcher.fail_stops = True
+
+    def superseded():
+        raise InferenceOwnerLostError("another owner took the engines")
+
+    monkeypatch.setattr(launcher.engines[full(1)].backend, "pause", superseded)
+    with pytest.raises(InferenceOwnerLostError):
+        serving.stop_serving(route)
+    assert list(serving.retiring) == [full(1)] and serving.idle == {} and serving.bindings == {}
+
+
+def test_a_release_that_reaches_no_engines_raises_and_blocks_no_other_group(tmp_path, monkeypatch):
+    launcher = GroupLauncher()
+    serving = opened(EngineGroupsRuntime(launcher))
+    a, b, _ = checkpoints(tmp_path)
+    route = group_route(full(1), "a", serving.activate_checkpoint(a, scenario="math"))
+    launcher.fail_stops = True
+
+    def unreachable():
+        raise OSError("the component does not answer")
+
+    monkeypatch.setattr(launcher.engines[full(1)].backend, "pause", unreachable)
+    with pytest.raises(ReefError, match="neither paused nor stopped"):
+        serving.release_unreferenced_artifacts(())
+    # The next round of the worker goes on, and the other GPUs serve.
+    serving.release_unreferenced_artifacts(())
+    serving.activate_checkpoint(b, scenario="code")
+    assert list(serving.retiring) == [full(1)] and list(serving.groups) == [full(2)]
+    # A stop of the route that may still answer gives no success before the group stopped.
+    with pytest.raises(ReefError, match="may still answer"):
+        serving.stop_serving(route)
+    launcher.fail_stops = False
+    serving.stop_serving(route)
+    assert not serving.retiring and not serving.unconfirmed and launcher.stopped == [full(1)]
+    serving.stop_serving(route)
+
+
+class FailedStartLauncher(GroupLauncher):
+    """A launcher with ``failed_starts`` groups whose start and stop failed. A cleanup stops them all, and
+    ``cleanups`` counts the cleanups."""
+
+    def __init__(self, capacity: int) -> None:
+        super().__init__(capacity)
+        self.failed_starts = 1
+        self.cleanups = 0
+
+    @property
+    def unstarted_group_count(self) -> int:
+        return self.failed_starts
+
+    def stop_unstarted(self) -> None:
+        self.cleanups += 1
+        self.failed_starts = 0
+
+
+@pytest.mark.parametrize(
+    ("capacity", "released", "cleanups", "stopped"),
+    [
+        pytest.param(3, True, 0, [], id="free-gpus"),
+        pytest.param(2, True, 0, [full(1)], id="an-idle-group-stops"),
+        pytest.param(2, False, 1, [], id="no-idle-group"),
+    ],
+)
+def test_a_load_waits_for_the_cleanup_of_a_failed_start_only_when_nothing_else_frees_gpus(
+    tmp_path, capacity, released, cleanups, stopped
+):
+    launcher = FailedStartLauncher(capacity)
+    serving = opened(EngineGroupsRuntime(launcher))
+    a, b, _ = checkpoints(tmp_path)
+    serving.set_scenario_model("code", "org/coder")
+    route = group_route(full(1), "a", serving.activate_checkpoint(a, scenario="math"))
+    if released:
+        serving.stop_serving(route)
+    serving.activate_checkpoint(b, scenario="code")
+    assert (launcher.cleanups, launcher.stopped) == (cleanups, stopped)
+
+
+def test_a_group_that_fails_its_release_or_its_next_load_stops(tmp_path, monkeypatch):
+    launcher = GroupLauncher()
+    serving = opened(EngineGroupsRuntime(launcher))
+    a, b, _ = checkpoints(tmp_path)
+    route_a = group_route(full(1), "a", serving.activate_checkpoint(a, scenario="math"))
+    serving.stop_serving(route_a)
+    launcher.engines[full(1)].backend.fail_load = True
+    with pytest.raises(RuntimeError, match="one replica changed"):
+        serving.activate_checkpoint(b, scenario="math")
+    assert launcher.stopped == [full(1)] and serving.named_groups() == () and serving.active == {}
+    # The retry starts new engines.
+    route_b = group_route(full(2), "b", serving.activate_checkpoint(b, scenario="math"))
+
+    def refused_pause():
+        raise RuntimeError("the engines did not pause")
+
+    monkeypatch.setattr(launcher.engines[full(2)].backend, "pause", refused_pause)
+    serving.stop_serving(route_b)
+    assert launcher.stopped == [full(1), full(2)] and serving.named_groups() == () and serving.bindings == {}
 
 
 def test_a_load_that_fails_in_a_new_group_stops_the_group_and_binds_nothing(tmp_path):
@@ -806,10 +978,10 @@ def test_an_in_place_load_that_fails_keeps_the_last_verified_route_as_the_group_
     assert serving.served_artifact("a", "math") is None and serving.served_artifact("b", "math") is None
     assert serving.bindings[full(1)].route == route_a and serving.active == {"math": full(1)}
     serving.stop_serving(route_a)
-    assert launcher.stopped == [full(1)] and serving.active == {}
+    assert list(serving.idle) == [full(1)] and serving.active == {}
 
 
-def test_engine_groups_stop_only_the_groups_that_no_retained_route_uses(tmp_path):
+def test_engine_groups_release_only_the_groups_that_no_retained_route_uses(tmp_path):
     launcher = GroupLauncher(capacity=3)
     serving = opened(EngineGroupsRuntime(launcher))
     a, b, c = checkpoints(tmp_path)
@@ -819,7 +991,7 @@ def test_engine_groups_stop_only_the_groups_that_no_retained_route_uses(tmp_path
     assert route_b is not None
     # A route uses a group through its URL and model name, whatever artifact it names.
     serving.release_unreferenced_artifacts([ServedArtifact("alias", route_a.url, route_a.model_name), route_c])
-    assert launcher.stopped == [full(2)] and serving.served_artifact("b", "math") is None
+    assert list(serving.idle) == [full(2)] and serving.served_artifact("b", "math") is None
     assert serving.served_artifact("a", "math") == route_a and serving.served_artifact("c", "code") == route_c
 
 
@@ -828,11 +1000,13 @@ def test_a_shutdown_shuts_every_group_down_and_starts_no_group_after_it(tmp_path
     serving = opened(EngineGroupsRuntime(launcher))
     a, b, _ = checkpoints(tmp_path)
     serving.activate_checkpoint(a, scenario="math")
-    serving.activate_checkpoint(b, scenario="code")
+    serving.stop_serving(group_route(full(2), "b", serving.activate_checkpoint(b, scenario="code")))
     serving.shutdown()
     serving.shutdown()
-    # The groups shut down, and their engines keep running until the next owner stops them (``stop_all``).
-    assert launcher.stopped == [] and all(group.stopping.is_set() for group in serving.groups.values())
+    # The groups shut down, also the idle one, and their engines keep running until the next owner stops them
+    # (``stop_all``).
+    assert launcher.stopped == [] and list(serving.idle) == [full(2)]
+    assert all(group.stopping.is_set() for _, group in serving.named_groups())
     with pytest.raises(ReefError, match="shut down"):
         serving.activate_checkpoint(a, scenario="other")
     with pytest.raises(ReefError, match="shut down"):
@@ -1023,7 +1197,9 @@ class CountedService(WatchedService):
             assert self.checked.wait_for(lambda: self.checks >= target, timeout=5)
 
 
-@pytest.mark.parametrize("state", ["new_engines", "failed_first_activation", "released_checkpoint", "lost_engine"])
+@pytest.mark.parametrize(
+    "state", ["new_engines", "failed_first_activation", "released_checkpoint", "lost_engine", "lost_after_release"]
+)
 def test_the_health_watcher_restores_nothing_before_the_first_verified_full_weight_activation(tmp_path, caplog, state):
     engines = PartialFullWeightEngines()
     service = CountedService(engines, lost=1)
@@ -1036,19 +1212,20 @@ def test_the_health_watcher_restores_nothing_before_the_first_verified_full_weig
             with pytest.raises(RuntimeError, match="one replica changed"):
                 serving.activate_checkpoint(candidate)
             engines.fail_load = False
-        elif state == "released_checkpoint":
+        elif state in ("released_checkpoint", "lost_after_release"):
             # A released checkpoint is no recovery target: the runtime is as before its first activation.
             serving.activate_checkpoint(published_snapshot(saved_full_weights(tmp_path / "released"), "released"))
             serving.release_checkpoint()
         calls = len(engines.events)
-        if state == "lost_engine":
+        if state in ("lost_engine", "lost_after_release"):
             service.restart()
         service.wait_for_a_whole_check()
-        # No verified artifact exists. Healthy engines get no call; a lost engine is replaced, and nothing loads.
+        # No verified artifact exists. Healthy engines get no call; a lost engine is replaced, and nothing loads. After
+        # a release nothing starts engines, so a shutdown that needs the GPUs does not wait for a start.
         assert engines.events[calls:] == (["pause", ("recover", 1)] if state == "lost_engine" else [])
         # The log reports the failed health check only, and no failed recovery.
         logged = [record.levelno for record in caplog.records if record.name == "reef.inference.serving"]
-        assert logged == ([logging.WARNING] if state == "lost_engine" else [])
+        assert logged == ([logging.WARNING] if state in ("lost_engine", "lost_after_release") else [])
         # Admission stays closed until a later explicit activation, which serves as usual.
         assert serving.recovery_pending and serving.served_artifact("candidate", "math") is None
         with pytest.raises(RuntimeError, match="generation is paused"):
@@ -1056,6 +1233,8 @@ def test_the_health_watcher_restores_nothing_before_the_first_verified_full_weig
         serving.activate_checkpoint(candidate)
         assert engines.generate() == (candidate.local_path, candidate.local_path)
         assert serving.served_artifact("candidate", "math") is not None
+        # The load itself replaced the engines that were lost after the release.
+        assert (("recover", 1) in engines.events) == (state in ("lost_engine", "lost_after_release"))
     finally:
         serving.shutdown()
 
@@ -1235,3 +1414,86 @@ def test_a_runtime_that_control_did_not_open_changes_no_engine(engines, tmp_path
         serving.activate_checkpoint(published_snapshot(saved_adapter(tmp_path / "math"), "m"), scenario="math")
     serving.shutdown()
     assert engines.events == []
+
+
+def test_a_shutdown_while_the_weights_are_sent_leaves_the_engines_alone(tmp_path, monkeypatch):
+    engines = Engines()
+    runtime = opened(FullWeightServingRuntime(RunningEngines(engines), Handler()))
+    stage = engines.stage_weight_files
+
+    def shut_down_meanwhile(files, *, runtime_load_id):
+        staged = stage(files, runtime_load_id=runtime_load_id)
+        runtime.shutdown()
+        return staged
+
+    monkeypatch.setattr(engines, "stage_weight_files", shut_down_meanwhile)
+    calls = len(engines.events)
+    with pytest.raises(ReefError, match="shut down while the weights were sent"):
+        runtime.activate_checkpoint(published_snapshot(saved_full_weights(tmp_path / "w1"), "w1"), scenario="math")
+    assert engines.events[calls:] == []
+    assert runtime.served_artifact("w1", "math") is None
+
+
+class SignallingLock:
+    """A lock that sets ``contended`` when a caller asks for it while another one holds it."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.contended = threading.Event()
+
+    def __enter__(self) -> None:
+        if not self.lock.acquire(blocking=False):
+            self.contended.set()
+            self.lock.acquire()
+
+    def __exit__(self, *error: object) -> None:
+        self.lock.release()
+
+
+@pytest.mark.parametrize("later", ["activate the served artifact", "release"])
+def test_the_later_call_decides_what_serves_while_an_activation_sends_its_files(tmp_path, monkeypatch, later):
+    engines = Engines()
+    runtime = opened(FullWeightServingRuntime(RunningEngines(engines), Handler(), model_path="toy"))
+    first = published_snapshot(saved_full_weights(tmp_path / "w1"), "w1")
+    second = published_snapshot(saved_full_weights(tmp_path / "w2"), "w2")
+    runtime.activate_checkpoint(first, scenario="math")
+    lock = runtime.activation_lock = SignallingLock()
+    stage = engines.stage_weight_files
+    sending, release = threading.Event(), threading.Event()
+
+    def held_stage(files, *, runtime_load_id):
+        sending.set()
+        assert release.wait(10)
+        return stage(files, runtime_load_id=runtime_load_id)
+
+    monkeypatch.setattr(engines, "stage_weight_files", held_stage)
+    try:
+        with ThreadPoolExecutor(3) as pool:
+            newer = pool.submit(runtime.activate_checkpoint, second, scenario="math")
+            try:
+                assert sending.wait(5)
+                last = pool.submit(runtime.activate_checkpoint, first, scenario="math")
+                assert lock.contended.wait(5)
+                assert not last.done()
+                if later == "release":
+                    # The release pauses the engines at once and does not wait for the files.
+                    pool.submit(runtime.release_checkpoint).result(timeout=5)
+                    assert not newer.done() and engines.events[-1] == "pause"
+            finally:
+                release.set()
+            if later == "release":
+                for ended in (newer, last):
+                    with pytest.raises(ReefError, match="a release of the checkpoint ended this activation"):
+                        ended.result(timeout=5)
+            else:
+                newer.result(timeout=5)
+                last.result(timeout=5)
+        assert runtime.served_artifact("w2", "math") is None
+        assert (runtime.served_artifact("w1", "math") is None) is (later == "release")
+        assert engines.events[-1] == ("pause" if later == "release" else "resume")
+        if later == "release":
+            runtime.activate_checkpoint(second, scenario="math")
+            assert runtime.served_artifact("w2", "math") is not None
+            assert engines.events[-1] == "resume"
+    finally:
+        runtime.shutdown()

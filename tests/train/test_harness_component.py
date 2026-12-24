@@ -1,6 +1,6 @@
 """The harness training component: each training job as one run of the method, its starts, and its state across jobs.
 
-Each job runs on the component's own job thread over the pi recipe of ``tests.support.harness_jobs``, whose fake
+Each job runs on the component's own job thread over the pi deployment of ``tests.support.harness_jobs``, whose fake
 binary scores rules that hold the marker higher.
 """
 
@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from tests.support.harness_jobs import COMPONENT, PI_SEED, UNCHANGED, IdleMethod, changed_rules, harness_recipe
+from tests.support.harness_jobs import COMPONENT, PI_SEED, UNCHANGED, IdleMethod, changed_rules, harness_jobs
 from tests.support.job_data import job_data_ref
 from tests.support.polling import wait_for_value
 from tests.support.trajectories import recorded_trajectory
@@ -33,7 +33,7 @@ MARKER = TreePatch(changed_rules("marker rules\n"))
 
 
 class ComparingMethod(IdleMethod):
-    """A method that refuses a recipe whose evaluation does not compare the candidate with the served tree."""
+    """A method that refuses a job whose evaluation does not compare the candidate with the served tree."""
 
     @classmethod
     def check_recipe(
@@ -44,7 +44,7 @@ class ComparingMethod(IdleMethod):
 
 
 def component_of(tmp_path: Path, method) -> HarnessTrainingComponent:
-    _, live = harness_recipe(tmp_path, method)
+    _, live = harness_jobs(tmp_path, method)
     component = live.harness_component
     assert isinstance(component, HarnessTrainingComponent)
     return component
@@ -59,13 +59,13 @@ def seed_start(component: HarnessTrainingComponent, tmp_path: Path) -> str:
 
 
 def harness_parameter(component: HarnessTrainingComponent) -> dict[str, Any]:
-    """The ``harness`` parameter of the jobs of the recipe whose objects ``component_of`` gave ``component``."""
+    """The ``harness`` parameter of the jobs whose objects ``component_of`` gave ``component``."""
     (objects,) = component.built_objects.values()
     return objects.settings.to_json()
 
 
 def job(component: HarnessTrainingComponent, name: str, *, start: str, previous: str | None = None):
-    """The job ``name`` of scenario ``demo``: one trace from ``start``, after ``previous``, with the recipe's
+    """The job ``name`` of scenario ``demo``: one trace from ``start``, after ``previous``, with the component's
     ``harness`` parameter."""
     return TrainingJob(
         name,
@@ -111,7 +111,7 @@ def test_a_kept_tree_is_the_jobs_checkpoint_and_names_the_parts_it_changed(
         assert "head_release_id" not in checkpoint.metrics
         assert checkpoint.path == checkpoint.artifact_path
         assert HarnessTree.read(Path(checkpoint.path)) == PI_SEED.apply(MARKER)
-        # The training worker records these parts with the checkpoint, and the activation rule reads them.
+        # The training worker records these parts with the checkpoint.
         assert component.changed_parts(first.start, checkpoint) == {"rules"}
         assert component.changed_parts(checkpoint.path, checkpoint) == frozenset()
         # The next job starts from the checkpoint and continues the state after this job.
@@ -176,7 +176,7 @@ def test_a_failed_step_ends_its_job_with_its_error_and_keeps_the_state(tmp_path:
 def test_starts_and_jobs_are_checked_before_a_job_runs(tmp_path: Path) -> None:
     component = component_of(tmp_path, lambda workspace, services: None)
     assert component.facts.artifact_format is None and component.facts.shares_scenarios
-    # The seed tree is the recipe's (``HarnessEvolutionRecipe.default_start``): the backend alone starts empty.
+    # A scenario that starts from no artifact starts from the empty tree.
     assert component.facts.default_start().files == {}
     # An imported start is a copy of the snapshot's tree, under its checksum, without the repository's own files.
     artifact_dir = tmp_path / "snapshot"

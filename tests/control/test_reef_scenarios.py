@@ -6,8 +6,6 @@ from pathlib import Path
 
 import pytest
 from tests.support.coordination import memory_coordination
-from tests.support.fixed_recipe import FixedRecipe
-from tests.support.policy_recipe import TestPolicyRecipe
 from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent, live_objects
 from tests.support.serving import wait_for_serving
 
@@ -17,21 +15,15 @@ from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.artifact.sources import DirectorySource
 from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
-from reef.control.recipe.base import Recipe
-from reef.control.recipe.errors import RecipeConfigError
-from reef.control.recipe.stages import PipelineSettings
 from reef.control.scenario.registration import ItemStart
 from reef.control.scenario.registry import InstanceState
 from reef.control.trainers.job_loop import JobLoopState
-from reef.core.plugins import PluginReference
 from reef.core.snapshot import SCENARIO_METADATA_KEY, ItemIdentity, RootSource
 from reef.harness.adapters import get_adapter
 from reef.protocol.records import AgentRecord, RequestType
-from reef.samples.base import NoSamples
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.component import ScenarioRoot, SnapshotStart, TrainingComponent
 from reef.train.harness_backend.facts import HarnessFacts
-from reef.train.jobs.base import NoJobData
 
 
 def test_scenario_metadata_round_trips() -> None:
@@ -357,7 +349,6 @@ def weights_dispatcher(tmp_path, backend_factory, model: str) -> Dispatcher:
         local_artifact_dir=tmp_path / "staged",
         scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
         coordination=memory_coordination(),
-        recipes=FixedRecipe(TestPolicyRecipe()),
     ).start()
 
 
@@ -471,7 +462,6 @@ def test_composite_item_roots_are_checked_before_registration(
         live_objects(training, StubInferenceRuntime(shared_by_training_scenarios=True)),
         harness=HarnessFacts(get_adapter("pi")),
     )
-    recipe = TestPolicyRecipe()
     backend_factory = InMemoryRepositoryBackend.factory()
     directory = tmp_path / "item"
     directory.mkdir()
@@ -491,7 +481,6 @@ def test_composite_item_roots_are_checked_before_registration(
         live=live,
         scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
         coordination=memory_coordination(),
-        recipes=FixedRecipe(recipe),
     ).start()
     try:
         if accepts_item:
@@ -551,7 +540,6 @@ def test_an_item_root_is_checked_by_the_layout_and_the_training_start_before_it_
         live=live_objects(component, StubInferenceRuntime(shared_by_training_scenarios=True)),
         scenario_storage=SQLiteScenarioStorage(),
         coordination=memory_coordination(),
-        recipes=FixedRecipe(TestPolicyRecipe()),
     ).start()
     try:
         with pytest.raises(ValueError, match="trains only its configured weights"):
@@ -559,22 +547,3 @@ def test_an_item_root_is_checked_by_the_layout_and_the_training_start_before_it_
         assert not pinned.scenarios.has("refused")
     finally:
         pinned.close()
-
-
-@pytest.mark.unit
-def test_a_stage_that_refuses_its_config_fails_the_scenario_with_a_recipe_config_error(tmp_path: Path) -> None:
-    """The scenario factory builds the trainers from the recipe's stages, and reports a stage's refusal as an error
-    of the recipe's config."""
-    stages = PipelineSettings(samples=PluginReference(NoSamples, {"typo": 1}), jobs=PluginReference(NoJobData, {}))
-    dispatcher = assemble_dispatcher(
-        InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
-        scenario_storage=SQLiteScenarioStorage(),
-        coordination=memory_coordination(),
-        recipes=FixedRecipe(Recipe(pipeline_stages=stages)),
-    ).start()
-    try:
-        with pytest.raises(RecipeConfigError, match="typo"):
-            dispatcher.lifecycle.registry.get_or_create("math")
-        assert dispatcher.lifecycle.registry.get_optional("math") is None
-    finally:
-        dispatcher.close()

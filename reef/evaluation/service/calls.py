@@ -93,7 +93,8 @@ def verifier_call(line: str, rollout: EvaluationRollout, attempt: int, index: in
     ``request`` is a JSON object, ``response`` a JSON object or null, ``status`` an HTTP status (default 200),
     ``started_at`` and ``duration_s`` numbers of seconds, ``path`` the called path (default ``/v1/chat/completions``)
     and ``label`` a short string or absent. Other keys are ignored. The summary fields come from the response of a
-    200 call (``reply_summary``). Raise ``ValueError`` or ``TypeError`` for a line that is no such call.
+    200 call (``reply_summary``). Raise ``ValueError`` or ``TypeError`` for a line that is no such call,
+    ``RecursionError`` for JSON that nests too deep, and ``OverflowError`` for a time that no float can hold.
     """
     value = json.loads(line)
     if not isinstance(value, dict):
@@ -166,7 +167,7 @@ def verifier_output(
                         rollout.task_index, rollout.repeat, attempt, len(trajectories), path.name, document
                     )
                 )
-            except (ValueError, TypeError):
+            except (ValueError, TypeError, RecursionError):
                 skipped += 1
             continue
         for line in text.splitlines():
@@ -177,7 +178,7 @@ def verifier_output(
                 continue
             try:
                 calls.append(verifier_call(line, rollout, attempt, len(calls)))
-            except (ValueError, TypeError):
+            except (ValueError, TypeError, RecursionError, OverflowError):
                 skipped += 1
     return calls, trajectories, skipped
 
@@ -286,7 +287,8 @@ class PendingCalls:
 
     Values: ``count`` is their number, an integer from 0. ``changed`` guards it and wakes the threads that wait for a
     lower count. Operations: ``add`` counts one more call; ``done`` counts one less and wakes the waiting threads;
-    ``wait_at_most(limit)`` returns when ``count`` is at most ``limit``.
+    ``wait_at_most(limit)`` returns True when ``count`` is at most ``limit``, or False when ``timeout_seconds`` ends
+    first.
 
     Purpose: the worker gives one to each ``RolloutCalls``. A rollout that ends waits while more than
     ``MAX_PENDING_CALLS`` calls wait, and the worker's ``stop`` waits until none waits, before its process closes
@@ -306,9 +308,9 @@ class PendingCalls:
             self.count -= 1
             self.changed.notify_all()
 
-    def wait_at_most(self, limit: int) -> None:
+    def wait_at_most(self, limit: int, *, timeout_seconds: float | None = None) -> bool:
         with self.changed:
-            self.changed.wait_for(lambda: self.count <= limit)
+            return self.changed.wait_for(lambda: self.count <= limit, timeout=timeout_seconds)
 
 
 class RolloutCalls(CaptureObserver):

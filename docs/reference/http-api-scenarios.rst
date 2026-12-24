@@ -46,13 +46,18 @@ Creates a scenario, or returns the existing one of that name.
    ``serves`` : boolean : true
        ``false``: the scenario trains but serves nothing until an update sets ``served``.
 
+   ``activation`` : object : ``always``
+       Which new artifacts become active, such as ``{"module": "never"}``. See `Activation rules
+       <#activation-rules>`__. Reef stores it with the scenario, so no artifact becomes active under another rule first.
+       ``evaluated`` needs ``artifact_evaluation``, so set both with an `update <#update-settings>`__.
+
    ``recipe_run`` : object : none
        A `recipe run <http-api-recipe-runs.rst#start-a-recipe-run>`__ to start on the scenario, ``{source, config}``:
        the body of that route. Reef checks it first, so a refused run creates no scenario. Only the service token
        starts one.
 
-An existing scenario ignores ``artifact_id``, ``component`` and ``serves``, and applies ``owner`` and ``recipe_run``.
-A ``model`` must be its own model.
+An existing scenario ignores ``artifact_id``, ``component``, ``serves`` and ``activation``, and applies ``owner`` and
+``recipe_run``. A ``model`` must be its own model.
 
 **Response:** 201 for a new scenario, 200 for an existing one, with:
 
@@ -92,8 +97,9 @@ The first artifacts are also the training starts. The `artifact list
        "artifact_id": "artifact:a1"}
 
 **Errors:** A refused request creates no scenario. When the new scenario is registered but its first load fails, the
-scenario exists, with its start, ``owner`` and ``serves``. Correct the cause and send the request again: Reef loads the
-scenario, starts ``recipe_run``, and answers 200. You can also delete the scenario, but its name is then not free again.
+scenario exists, with its start, ``owner``, ``serves`` and ``activation``. Correct the cause and send the request again:
+Reef loads the scenario, starts ``recipe_run``, and answers 200. You can also delete the scenario, but its name is then
+not free again.
 
 A refused ``recipe_run`` changes nothing of an existing scenario either.
 
@@ -101,8 +107,8 @@ A refused ``recipe_run`` changes nothing of an existing scenario either.
 
    400
        An unknown key or a wrong type; ``model`` with ``artifact_id``; an item that is not an artifact or has no
-       ``source_uri``; an invalid layout; an owner that cannot change; a refused ``recipe_run``; no ``model``
-       when a provider proxy needs one; or a ``model`` that the deployment cannot train or serve.
+       ``source_uri``; an invalid layout; an owner that cannot change; a refused ``activation`` or ``recipe_run``; no
+       ``model`` when a provider proxy needs one; or a ``model`` that the deployment cannot train or serve.
    403
        ``recipe_run`` without the service token.
    404
@@ -231,7 +237,8 @@ Reads the settings of a scenario: the values that an update stored, and the valu
        The stored `activation rule <#activation-rules>`__; null when the scenario uses the default rule.
 
    ``effective_activation`` : object
-       The rule that applies: ``activation``, else the default, ``{"module": "always", "config": {}}``.
+       The rule that applies: ``activation``, or ``never`` when Reef refuses the stored rule; else the default,
+       ``{"module": "always", "config": {}}``.
 
    ``serving_config`` : object
        The stored serving fields of each component.
@@ -415,12 +422,16 @@ When a key fails, the keys before it stay changed.
        An unknown scenario, or an unknown artifact in ``served``.
    409
        ``served`` while a training commit waits. Try again after the commit.
+       ``training_job_running``: a new ``recipe`` or ``samples_config`` while a job is being submitted, or a ``recipe``
+       that does not train the component of a running job. That setting stays as it was; the keys before it stay
+       changed. Try again later, or cancel the job.
 
 Activation rules
 ~~~~~~~~~~~~~~~~
 
 An activation rule decides whether the artifact of a `training request <http-api-training.rst#post-reef-train>`__
-becomes active. ``activation`` is ``{"module": <rule>, "config": {...}}``, with one of these rules:
+becomes active. The rule alone decides, for a harness as for weights: what the artifact changes plays no role.
+``activation`` is ``{"module": <rule>, "config": {...}}``, with one of these rules:
 
 .. list-table::
    :header-rows: 1
@@ -431,8 +442,7 @@ becomes active. ``activation`` is ``{"module": <rule>, "config": {...}}``, with 
      - ``config``
    * - ``always``
      - At once. This is the default.
-     - ``review_kinds``: a list of parts of the harness, such as ``["skill"]``. A harness that changes one of them
-       stays inactive until a person selects it.
+     - None
    * - ``never``
      - Never. A person selects it with ``served``.
      - None
@@ -454,13 +464,13 @@ only on a runtime that serves any artifact on request, such as Tinker (`What an 
         -d '{"activation": {"module": "evaluated", "config": {"min_mean_score": 0.8}},
              "artifact_evaluation": {"harness": {"name": "terminus-2"}, "rollouts_per_task": 2}}'
 
-A change applies to later artifacts and evaluations.
+A change applies to later artifacts and evaluations. When Reef refuses the stored rule of a scenario at its load, for
+example after an update removed a key of ``config``, the rule is ``never`` until you set another one: the scenario goes
+on serving its active artifact, ``activation`` of its settings keeps the stored value, and the log has the error.
 
 **In a recipe run.** The rule does not activate an artifact that a round trained or imported: the decision of the round
-does (`How a run runs <http-api-recipe-runs.rst#how-a-run-runs>`__). ``review_kinds`` of ``always`` still has an effect:
-a round cannot propose a harness that changes one of these parts, compared with the active harness (`Propose a candidate
-<http-api-recipe-runs.rst#propose-a-candidate>`__). Reef also evaluates an artifact that a round trained when
-``artifact_evaluation`` is set.
+does (`How a run runs <http-api-recipe-runs.rst#how-a-run-runs>`__). Reef also evaluates an artifact that a round
+trained when ``artifact_evaluation`` is set.
 
 Serving fields
 ~~~~~~~~~~~~~~

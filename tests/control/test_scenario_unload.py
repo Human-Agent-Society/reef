@@ -10,35 +10,29 @@ from threading import Event, Thread
 
 import pytest
 from tests.support.coordination import memory_coordination
-from tests.support.fixed_recipe import FixedRecipe
 from tests.support.harness_jobs import TEST_METHOD
 from tests.support.polling import wait_until
-from tests.support.runtime_stubs import StubTrainingComponent, harness_live_objects, job_sized_stages
+from tests.support.runtime_stubs import StubTrainingComponent, harness_live_objects
 from tests.support.serving import publish_loaded
-from tests.support.threshold_pipeline import ThresholdJobData, ThresholdSamples
 
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control import dispatcher_lifecycle
 from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
-from reef.control.recipe.base import Recipe
-from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.control.recipe.rounds.store import scenario_recipe_rounds, scenario_recipe_runs
-from reef.control.recipe.stages import PipelineSpec
 from reef.control.scenario.admission import LoadAdmission, LoadedScenario, ScenarioAdmission, ScenarioLimits
 from reef.control.scenario.scenario import Scenario
 from reef.core.errors import ScenarioCapacityFullError, ScenarioLimitReachedError
 from reef.core.training_jobs import SavedCheckpoint
-from reef.evaluation.harness.settings import EvaluationSettings
+from reef.core.training_request import TrainingRequest
 from reef.protocol.records import AgentRecord, RequestType
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.scenario.store import ScenarioSettings
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
-from reef.train.harness_backend.settings import EvolutionSettings
 
 
 class StepJobs(StubTrainingComponent):
-    """A training component whose ``n``-th job saves one checkpoint holding ``model.txt`` = ``step <n>``. With
+    """A harness training component whose ``n``-th job saves one checkpoint holding ``model.txt`` = ``step <n>``. With
     ``block``, a job waits in ``submit``, on the thread of the training worker, so the job keeps running."""
 
     def __init__(self, artifact_dir: Path) -> None:
@@ -56,16 +50,6 @@ class StepJobs(StubTrainingComponent):
         path.mkdir(parents=True)
         (path / "model.txt").write_text(f"step {step}", encoding="utf-8")
         return (SavedCheckpoint(0, str(path), str(path)),)
-
-
-def step_recipe() -> HarnessEvolutionRecipe:
-    """A harness recipe whose trainer makes one job of each scored report. A scenario of it can be idle; a scenario
-    that trains weights never is."""
-    return HarnessEvolutionRecipe(
-        evolution=EvolutionSettings(method=TEST_METHOD),
-        evaluation_settings=EvaluationSettings(policy="none"),
-        pipeline_stages=job_sized_stages(PipelineSpec(ThresholdSamples, ThresholdJobData)),
-    )
 
 
 def make_dispatcher(
@@ -87,7 +71,6 @@ def make_dispatcher(
         scenario_idle_unload_seconds=idle_unload_seconds,
         coordination=memory_coordination(),
         live=None if backend is None else harness_live_objects(backend),
-        recipes=FixedRecipe(Recipe() if backend is None else step_recipe()),
     ).start()
 
 
@@ -108,16 +91,22 @@ def scored_pair(scenario: str, index: int) -> tuple[AgentRecord, AgentRecord]:
     return inference, report
 
 
+def train_body() -> dict[str, object]:
+    """A training request, which the harness trainer of a scenario without a recipe answers with one job."""
+    return {"text": "train", "session": "", "artifact_id": "", "parameters": {"objective": TEST_METHOD}}
+
+
 def loaded_names(dispatcher: Dispatcher) -> list[str]:
     return [row["scenario"] for row in dispatcher.scenarios.list() if row["loaded"]]
 
 
 def trained(dispatcher: Dispatcher, name: str, step: int) -> Scenario:
-    """Accept one scored pair, and wait until the local worker commits the job of ``step``: its submission, its
+    """Accept one call with its report and one training request, and wait until the local worker commits the job of ``step``: its submission, its
     checkpoint and its end, commit number ``3 * step``."""
     current = dispatcher.lifecycle.registry.get_or_create(name)
     assert current is not None
     dispatcher.records.accept_records(scored_pair(name, step))
+    dispatcher.records.accept_request(name, train_body(), request_id=f"request-{step}")
     wait_until(lambda: current.commit_number == 3 * step and not current.trainer.holds_untrained_records())
     return current
 
@@ -172,15 +161,20 @@ def test_publishing_serving_requests_is_not_a_use_of_the_scenario(tmp_path) -> N
 
 
 @pytest.mark.unit
-def test_scenario_with_untrained_records_stays_loaded(tmp_path) -> None:
+def test_scenario_with_a_queued_request_stays_loaded(tmp_path, monkeypatch) -> None:
     dispatcher = make_dispatcher(tmp_path, backend=StepJobs(tmp_path / "candidates"))
     try:
+        # The load wakes a worker. None of its cycles trains, so the request stays queued.
+        monkeypatch.setattr(dispatcher.lifecycle.local_workers, "cycles_run", lambda: False)
         current = dispatcher.lifecycle.registry.get_or_create("math")
-        assert current is not None
-        # The rows go around the dispatcher. No worker reads them, so they stay untrained.
-        for item in scored_pair("math", 1):
-            current.records.append(item)
+        assert current is not None and current.training_requests is not None
+        assert not current.trainer.holds_untrained_records()
+        current.training_requests.file(TrainingRequest.from_json(train_body(), request_id="request-1"))
+        current.refresh_requests()
 
+        # The trainer holds the request, so the refusal does not come from a lock that a cycle holds.
+        assert current.trainer.holds_untrained_records()
+        assert not dispatcher.lifecycle.scenario_is_idle(current)
         assert not dispatcher.lifecycle.unload_if_idle("math")
         assert loaded_names(dispatcher) == ["math"]
     finally:
@@ -193,7 +187,8 @@ def test_scenario_with_a_running_job_stays_loaded(tmp_path) -> None:
     dispatcher = make_dispatcher(tmp_path, backend=backend)
     try:
         backend.block = True
-        dispatcher.records.accept_records(scored_pair("math", 1))
+        dispatcher.lifecycle.registry.get_or_create("math")
+        dispatcher.records.accept_request("math", train_body())
         assert backend.started.wait(10)
 
         assert not dispatcher.lifecycle.unload_if_idle("math")
@@ -222,7 +217,7 @@ def test_scenario_stays_loaded_until_the_round_loop_closes_its_recipe_runs(tmp_p
         assert not dispatcher.lifecycle.unload_if_idle("math")
         with dispatcher.lifecycle.registry.lock_for("math"):
             rounds.advance(record, "decided")
-        assert dispatcher.lifecycle.unload_if_idle("math")
+        wait_until(lambda: dispatcher.lifecycle.unload_if_idle("math"))
     finally:
         dispatcher.close()
 
@@ -233,7 +228,7 @@ def test_preload_loads_a_scenario_once_a_load_slot_frees(tmp_path, monkeypatch) 
     dispatcher = make_dispatcher(tmp_path, admission=ScenarioLimits(max_loaded_scenarios=1))
     try:
         dispatcher.lifecycle.registry.get_or_create("b")
-        assert dispatcher.lifecycle.unload_if_idle("b")
+        wait_until(lambda: dispatcher.lifecycle.unload_if_idle("b"))
         busy = dispatcher.lifecycle.registry.get_or_create("a")
         assert busy is not None
         measurement = busy.operations.start("ingest/write")
@@ -321,7 +316,8 @@ def test_registration_limit_refuses_a_new_scenario_and_stores_nothing(tmp_path) 
     dispatcher = make_dispatcher(tmp_path, admission=ScenarioLimits(max_scenarios=1), storage=storage)
     try:
         dispatcher.lifecycle.registry.get_or_create("a")
-        assert dispatcher.lifecycle.unload_if_idle("a")
+        # A worker of the dispatcher can hold a lock of the scenario for a moment, and it is then not idle.
+        wait_until(lambda: dispatcher.lifecycle.unload_if_idle("a"))
 
         # A registered scenario loads again. The limit counts registrations, not loads.
         assert dispatcher.lifecycle.registry.get_or_create("a") is not None
@@ -358,7 +354,7 @@ def test_unload_returns_without_waiting_for_scenario_locks(tmp_path, held_lock) 
             with lock:
                 assert pool.submit(dispatcher.lifecycle.unload_if_idle, "math").result(timeout=2) is False
                 assert loaded_names(dispatcher) == ["math"]
-            assert pool.submit(dispatcher.lifecycle.unload_if_idle, "math").result(timeout=2) is True
+            wait_until(lambda: pool.submit(dispatcher.lifecycle.unload_if_idle, "math").result(timeout=2))
         assert loaded_names(dispatcher) == []
     finally:
         dispatcher.close()
@@ -439,7 +435,7 @@ def test_get_or_create_existing_unloaded_scenario_skips_duplicate_has_registrati
     try:
         registry = dispatcher.lifecycle.registry
         registry.get_or_create("math")
-        assert dispatcher.lifecycle.unload_if_idle("math") is True
+        wait_until(lambda: dispatcher.lifecycle.unload_if_idle("math"))
 
         has_calls = 0
         original_has = registry.factory.backend_factory.has_registration

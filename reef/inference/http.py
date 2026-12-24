@@ -7,6 +7,7 @@ streamed responses retain the provider's format.
 
 from __future__ import annotations
 
+import asyncio
 import email.utils
 import gzip
 import json
@@ -14,7 +15,8 @@ import math
 import time
 import zlib
 from abc import ABC, abstractmethod
-from collections.abc import Mapping, Sequence
+from collections.abc import AsyncIterator, Mapping, Sequence
+from contextlib import AbstractAsyncContextManager, AsyncExitStack
 from dataclasses import dataclass
 from datetime import UTC
 from typing import Any
@@ -74,6 +76,9 @@ OPENROUTER_BUDGET_LIMITS = ("openrouter_guardrail_budget", "openrouter_workspace
 OPENAI_QUOTA_CODE = "insufficient_quota"
 #: The ``error.metadata`` field of OpenRouter's 403 for an input that its moderation flagged.
 OPENROUTER_MODERATION_FIELD = "flagged_input"
+
+#: The error of a call whose ``UpstreamCallPolicy`` broke its contract.
+SUPPRESSED_CALL_ERROR = "an UpstreamCallPolicy suppressed the error of a call; its scope must let the error pass"
 
 # -- Provider refusals --------------------------------------------------------
 
@@ -146,7 +151,20 @@ def upstream_limit(status: int, body: str, *, retry_after: float | None) -> Upst
 
 
 class UpstreamRequestHeaders(ABC):
-    """Produce request headers for one artifact-bound upstream call."""
+    """Produce request headers for one artifact-bound upstream call.
+
+    ``HttpInferenceHandler`` asks for the headers of each call just before it sends the call, on the event loop and in
+    the context of the call. So a method must not block, and it can return other values for each call:
+
+    - ``REQUEST_SESSION_KEY.get()`` is the session key of the call, or None.
+    - A context variable that the deployment's ``RequestAuthorizer`` set in ``authorize`` has its value here, for a
+      request that the inference service answers. A call of an evaluation has no client request, so it reads the
+      default.
+    - An implementation with a credential that expires refreshes it outside this call, and returns the current one.
+
+    The handler itself writes no header value to an error or a log. It passes on the provider's error text, which can
+    repeat a credential.
+    """
 
     @abstractmethod
     def headers(self, artifact: InferenceArtifact, path: str) -> Mapping[str, str]:
@@ -203,7 +221,104 @@ class ProviderRequestHeaders(UpstreamRequestHeaders):
         return provider_headers(path, self._api_key)
 
 
+# -- Call policy --------------------------------------------------------------
+
+
+class UpstreamCallPolicy(ABC):
+    """Decide when each upstream call of an ``HttpInferenceHandler`` starts, and learn when and how it ends.
+
+    A call is one ``post_json`` or one ``post_stream`` of the handler. It lasts until the JSON answer is read, or until
+    the returned stream is closed. One client request can make several calls, and each call gets its own scope. The one
+    automatic send on another connection (``HttpInferenceHandler.send``) stays in the scope of its call.
+
+    Purpose: a deployment limits its concurrent calls, or stops the calls to a provider that fails. The policy gets no
+    payload and no credential. A handler refuses a request for its content in ``InferenceHandler.request_payload``.
+    One handler can run calls on several event loops, so a policy must not share an ``asyncio`` lock or semaphore
+    among them.
+    """
+
+    @abstractmethod
+    def admit(self, artifact: InferenceArtifact | None, path: str) -> AbstractAsyncContextManager[None]:
+        """The scope of one call to ``path`` under the handler's upstream URL. ``artifact`` is None for a model outside
+        Reef.
+
+        The handler enters the scope before it makes the headers of the call, in the context of the request, so
+        ``REQUEST_SESSION_KEY.get()`` is the session key of the call, or None.
+
+        The entry returns when the call may start. It may wait. The handler's ``timeout_s`` does not count this wait,
+        and not every caller has a limit of its own, so an entry that waits needs one. A cancellation can end the wait.
+        An error that the entry raises refuses the call: nothing is sent, the caller gets that error, and the exit does
+        not run, so the entry must hold nothing then. An ``UpstreamStatusError`` with status 429, ``limit``
+        ``UpstreamLimit.RATE`` and ``retry_after_seconds`` gives the client a 429 with ``Retry-After``. An evaluation
+        then holds its calls to that model for the wait, and fails the call after a few refusals. So a limit that
+        evaluations reach should wait instead of refuse.
+
+        After an entry that returned, the exit runs once, when the call ends. It gets the exception that ended the
+        call, or none. For a buffered call that is what ``post_json`` raises, also a cancellation. For a stream it is
+        the failure before the stream opened, also a cancellation, or the error that the last read of its body raised.
+        It is none for a stream that was read to its end, that its owner closed earlier, or whose read was cancelled.
+        A cancellation of the close can take the place of each. An error event in a stream with a 2xx status is not
+        reported.
+
+        The exit must let the exception pass and raise none of its own. It can run in another task than the entry, and
+        that task can be cancelled, so the exit releases what the entry took before it awaits anything.
+        """
+
+
 # -- HTTP handler -------------------------------------------------------------
+
+
+class UpstreamChunks(AsyncIterator[bytes]):
+    """The body of one open provider response, in chunks as they arrive.
+
+    Values: ``content`` reads the body. ``idle_timeout_s`` is None or the positive seconds that one read waits for the
+    next bytes. ``failure`` is the error that the last read raised, or None. The constructor refuses any other
+    ``idle_timeout_s``.
+    Purpose: ``HttpInferenceHandler.post_stream`` gives it as the ``chunks`` of the stream, and the stream's ``close``
+    gives ``failure`` to the ``UpstreamCallPolicy``.
+
+    A read returns the next non-empty chunk, or ends the iteration at the end of the body. It raises ``TimeoutError``
+    when no byte arrives in ``idle_timeout_s`` seconds, and the reader's own error for a body that fails. A read that
+    is cancelled or times out takes no bytes, so the next read goes on from the same place.
+    """
+
+    def __init__(self, content: aiohttp.StreamReader, idle_timeout_s: float | None) -> None:
+        if idle_timeout_s is not None and not 0 < idle_timeout_s < math.inf:
+            raise ValueError("idle_timeout_s must be None or a positive finite number")
+        self.content = content
+        self.idle_timeout_s = idle_timeout_s
+        self.failure: Exception | None = None
+
+    async def __anext__(self) -> bytes:
+        self.failure = None
+        try:
+            if self.idle_timeout_s is None:
+                chunk = await self.content.readany()
+            else:
+                chunk = await self.read_within(self.idle_timeout_s)
+        except Exception as exc:
+            self.failure = exc
+            raise
+        if not chunk:
+            raise StopAsyncIteration
+        return chunk
+
+    async def read_within(self, idle_timeout_s: float) -> bytes:
+        """The next non-empty chunk, or no bytes at the end of the body. ``TimeoutError`` when neither arrives in
+        ``idle_timeout_s`` seconds."""
+        limit = asyncio.timeout(idle_timeout_s)
+        try:
+            async with limit:
+                return await self.content.readany()
+        except TimeoutError as exc:
+            if not limit.expired():
+                raise
+            # A loop that stood still sees the end of the limit together with what arrived before it.
+            chunk = self.content.read_nowait()
+            if chunk or self.content.is_eof():
+                return chunk
+            # A converted call shows this text to its client; asyncio's own error has none.
+            raise TimeoutError(f"the provider's stream sent nothing for {idle_timeout_s:g} seconds") from exc
 
 
 class HttpInferenceHandler(InferenceHandler):
@@ -228,6 +343,18 @@ class HttpInferenceHandler(InferenceHandler):
     ``close`` releases the response, which gives a completely read connection back to the shared session, and closes
     a session of its own.
     ``native_apis`` are the dialects that the provider is known to serve (``InferenceHandler.native_apis``), or None.
+
+    ``connect_timeout_s`` is None or the positive seconds of one attempt to open a connection: the TCP connect, which
+    can try several addresses of the host at once, and the TLS handshake. It does not count the DNS lookup or the wait
+    for a free connection of the pool. A host with several addresses can get several attempts, each with this limit.
+    When the last attempt times out, the call raises ``aiohttp.ConnectionTimeoutError``.
+    ``stream_idle_timeout_s`` is None or the positive seconds that a read of an open stream waits for the next bytes; a
+    longer silence raises ``TimeoutError``. It starts after the response headers, so ``timeout_s`` alone limits a
+    buffered call and the wait for the headers of a stream: a provider sends nothing before a buffered generation ends.
+    For a provider that sends its headers before its first token, the value must exceed the longest time to the first
+    token. ``timeout_s`` still limits the whole call. ``allow_redirects`` False makes a redirect an
+    ``UpstreamStatusError`` with status 502. ``call_policy`` is the ``UpstreamCallPolicy`` of the calls, or None to
+    start each call at once.
     """
 
     def __init__(
@@ -238,17 +365,29 @@ class HttpInferenceHandler(InferenceHandler):
         timeout_s: float = 300.0,
         error_label: str = "inference upstream",
         native_apis: tuple[str, ...] | None = None,
+        connect_timeout_s: float | None = None,
+        stream_idle_timeout_s: float | None = None,
+        allow_redirects: bool = True,
+        call_policy: UpstreamCallPolicy | None = None,
     ) -> None:
         upstream = upstream_url.rstrip("/")
         if not upstream:
             raise ValueError("upstream_url must be non-empty")
         if not timeout_s > 0:
             raise ValueError("timeout_s must be positive")
+        if connect_timeout_s is not None and not 0 < connect_timeout_s < math.inf:
+            raise ValueError("connect_timeout_s must be None or a positive finite number")
+        if stream_idle_timeout_s is not None and not 0 < stream_idle_timeout_s < math.inf:
+            raise ValueError("stream_idle_timeout_s must be None or a positive finite number")
         self._upstream_url = upstream
         self._request_headers = request_headers if request_headers is not None else ArtifactRequestHeaders()
         self._timeout_s = timeout_s
         self._error_label = error_label
         self._native_apis = native_apis
+        self.connect_timeout_s = connect_timeout_s
+        self.stream_idle_timeout_s = stream_idle_timeout_s
+        self.allow_redirects = allow_redirects
+        self.call_policy = call_policy
         self.connections: ProviderConnections | None = None
 
     @property
@@ -269,7 +408,7 @@ class HttpInferenceHandler(InferenceHandler):
 
     def post_arguments(self, artifact: InferenceArtifact | None, path: str, payload: dict[str, Any]) -> dict[str, Any]:
         """The keyword arguments of one ``session.post`` call: the upstream URL of ``path``, ``payload`` as JSON,
-        and the headers for ``artifact``, or only the provider's headers without one."""
+        ``allow_redirects``, and the headers for ``artifact``, or only the provider's headers without one."""
         headers = (
             self._request_headers.external_headers(path)
             if artifact is None
@@ -279,6 +418,7 @@ class HttpInferenceHandler(InferenceHandler):
             "url": f"{self._upstream_url}{path}",
             "json": payload,
             "headers": dict(headers),
+            "allow_redirects": self.allow_redirects,
         }
 
     def status_error(self, status: int, body: str, retry_after: str | None = None) -> UpstreamStatusError:
@@ -312,13 +452,17 @@ class HttpInferenceHandler(InferenceHandler):
         use = ConnectionUse()
         try:
             return await session.post(
-                **arguments, timeout=aiohttp.ClientTimeout(total=self._timeout_s), trace_request_ctx=use
+                **arguments,
+                timeout=aiohttp.ClientTimeout(total=self._timeout_s, sock_connect=self.connect_timeout_s),
+                trace_request_ctx=use,
             )
         except (aiohttp.ServerDisconnectedError, aiohttp.ClientOSError):
             remaining_seconds = deadline - time.monotonic()
             if not use.reused or use.redirected or remaining_seconds <= 0 or REQUEST_SENDS_ONCE.get():
                 raise
-        return await session.post(**arguments, timeout=aiohttp.ClientTimeout(total=remaining_seconds))
+        return await session.post(
+            **arguments, timeout=aiohttp.ClientTimeout(total=remaining_seconds, sock_connect=self.connect_timeout_s)
+        )
 
     def _shared_session(self) -> aiohttp.ClientSession | None:
         shared = None if self.connections is None else self.connections.session_on_running_loop()
@@ -327,15 +471,33 @@ class HttpInferenceHandler(InferenceHandler):
         scoped = REQUEST_PROVIDER_CONNECTIONS.get()
         return None if scoped is None else scoped.session_on_running_loop()
 
+    async def open_call(
+        self,
+        scope: AsyncExitStack[bool | None],
+        artifact: InferenceArtifact | None,
+        path: str,
+        payload: dict[str, Any],
+        *,
+        auto_decompress: bool,
+    ) -> aiohttp.ClientResponse:
+        """Admit one call and send it (``send``). ``scope`` then holds the scope of ``call_policy`` and, without a
+        shared session, the session of this call; it closes the session first. The caller owns the response."""
+        if self.call_policy is not None:
+            await scope.enter_async_context(self.call_policy.admit(artifact, path))
+        session = self._shared_session()
+        if session is None:
+            session = await scope.enter_async_context(aiohttp.ClientSession())
+        # The headers are made after the admission, whose wait can outlive a credential.
+        return await self.send(
+            session, {**self.post_arguments(artifact, path, payload), "auto_decompress": auto_decompress}
+        )
+
     async def post_json(
         self, path: str, payload: dict[str, Any], *, artifact: InferenceArtifact | None = None
     ) -> dict[str, Any]:
         """POST to the provider. External models omit the Reef artifact."""
-        shared = self._shared_session()
-        session = shared if shared is not None else aiohttp.ClientSession()
-        try:
-            response = await self.send(session, self.post_arguments(artifact, path, payload))
-            async with response:
+        async with AsyncExitStack() as scope:
+            async with await self.open_call(scope, artifact, path, payload, auto_decompress=True) as response:
                 if response.status >= 300:
                     # An error body that is not UTF-8 keeps the provider's status, as a stream's error body does.
                     body = (await response.read()).decode(errors="replace")
@@ -347,14 +509,12 @@ class HttpInferenceHandler(InferenceHandler):
                     raise UpstreamStatusError(
                         f"{self._error_label} returned a body that is not JSON", status=502, is_unusable_answer=True
                     ) from exc
-        finally:
-            if shared is None:
-                await session.close()
-        if not isinstance(value, dict):
-            raise UpstreamStatusError(
-                f"{self._error_label} response must be a JSON object", status=502, is_unusable_answer=True
-            )
-        return value
+            if not isinstance(value, dict):
+                raise UpstreamStatusError(
+                    f"{self._error_label} response must be a JSON object", status=502, is_unusable_answer=True
+                )
+            return value
+        raise RuntimeError(SUPPRESSED_CALL_ERROR)
 
     async def inference_stream(
         self, artifact: InferenceArtifact, path: str, payload: dict[str, Any]
@@ -365,40 +525,34 @@ class HttpInferenceHandler(InferenceHandler):
         self, path: str, payload: dict[str, Any], *, artifact: InferenceArtifact | None = None
     ) -> InferenceStream:
         """Open the provider stream. Its owner closes it after consuming or cancelling it."""
-        shared = self._shared_session()
-        # A session of this call outlives it: the stream owns it until closed.
-        session = shared if shared is not None else aiohttp.ClientSession()
-        try:
-            response = await self.send(
-                session, {**self.post_arguments(artifact, path, payload), "auto_decompress": False}
-            )
-        except BaseException:
-            # Cancelled while waiting for the provider's headers, too: nothing else owns this session yet.
-            if shared is None:
-                await session.close()
-            raise
-
-        async def close() -> None:
+        async with AsyncExitStack() as scope:
+            response = await self.open_call(scope, artifact, path, payload, auto_decompress=False)
             # A stream read to its end gives its connection back to the pool; any other closes its connection.
-            response.release()
-            if shared is None:
-                await session.close()
-
-        if response.status >= 300:
-            retry_after = response.headers.get("Retry-After")
-            try:
+            scope.callback(response.release)
+            if response.status >= 300:
                 body = error_text(await response.read(), response.headers.get("Content-Encoding"))
-            finally:
-                await close()
-            raise self.status_error(response.status, body, retry_after)
-        return InferenceStream(
-            status=response.status,
-            headers={
-                name: value for name, value in response.headers.items() if name.lower() not in HOP_BY_HOP_HEADERS
-            },
-            chunks=response.content.iter_any(),
-            close=close,
-        )
+                raise self.status_error(response.status, body, response.headers.get("Retry-After"))
+            # The stream owns the call from here on: its close leaves the scope.
+            stream_scope = scope.pop_all()
+            chunks = UpstreamChunks(response.content, self.stream_idle_timeout_s)
+
+            async def close() -> None:
+                failure = chunks.failure
+                if failure is None:
+                    await stream_scope.__aexit__(None, None, None)
+                else:
+                    # A policy written as a generator sets this traceback on the error, which the reader still holds.
+                    await stream_scope.__aexit__(type(failure), failure, failure.__traceback__)
+
+            return InferenceStream(
+                status=response.status,
+                headers={
+                    name: value for name, value in response.headers.items() if name.lower() not in HOP_BY_HOP_HEADERS
+                },
+                chunks=chunks,
+                close=close,
+            )
+        raise RuntimeError(SUPPRESSED_CALL_ERROR)
 
 
 def error_text(body: bytes, content_encoding: str | None) -> str:
@@ -600,6 +754,7 @@ __all__ = [
     "InferenceProxyRuntimeFactory",
     "InferenceProxySettings",
     "ProviderRequestHeaders",
+    "UpstreamCallPolicy",
     "UpstreamRequestHeaders",
     "artifact_identity_headers",
     "resolve_proxy_runtime",

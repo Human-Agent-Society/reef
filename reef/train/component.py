@@ -39,6 +39,7 @@ from reef.core.errors import InternalError, RuntimeConfigError
 from reef.core.snapshot import RootSource
 from reef.core.training_jobs import JobStatus, SavedCheckpoint
 from reef.core.weight_layout import ADAPTER_DIR, ArtifactFormat
+from reef.core.work.jobs import JobPayload
 from reef.protocol.base import JsonValue, ReefError
 from reef.protocol.samples import SampleKind
 from reef.protocol.training.modalities import TEXT_ONLY, check_modalities
@@ -517,10 +518,9 @@ class TrainingComponent(ABC):
     def check_task_jobs(self, parameters: Mapping[str, Any]) -> None:
         """Raise ``ValueError`` unless the component can train jobs whose data are ``TaskSample`` values, with ``parameters``.
 
-        The training service calls it at its start for a recipe whose jobs train tasks
-        (``reef.control.scenario.live_objects.check_recipe_objects``), so a deployment that cannot run them fails before
-        any job. ``parameters`` are the recipe's parameters of a task job. The default refuses: the
-        component trains trajectories only. ``check_job`` still checks each job.
+        No service calls it: a component that trains task jobs calls it in its own ``check_job``, so the backends
+        state the conditions of a task job in one place. ``parameters`` are the parameters of the job. The default
+        refuses: the component trains trajectories only.
         """
         raise ValueError(f"the {self.facts.name} training component trains no task jobs")
 
@@ -534,8 +534,8 @@ class TrainingComponent(ABC):
         raise InternalError(f"the {self.facts.name} training component checks no artifact on a service")
 
     def changed_parts(self, start: str, checkpoint: SavedCheckpoint) -> frozenset[str]:
-        """The parts of the scenario component that ``checkpoint`` changed from ``start``, which the scenario's
-        activation rule reads (``TrainingCommit.changed_kinds``). The default is none."""
+        """The parts of the scenario component that ``checkpoint`` changed from ``start``, which the
+        training service records with the checkpoint for the job listing. The default is none."""
         return frozenset()
 
     @abstractmethod
@@ -557,8 +557,19 @@ class TrainingComponent(ABC):
         start it cannot continue from, or parameters it does not accept), and
         ``RuntimeError`` after ``close``; nothing is recorded then. A component that asks another process to check
         the job raises ``JobCheckPendingError`` while the answer is not there; nothing is recorded then either, and
-        the trainer submits the same job again later.
+        the trainer submits the same job again later. The trainer also does so after any error but ``ValueError``,
+        since it cannot know whether the component recorded the job: it first asks ``accepted_job``.
         """
+
+    def accepted_job(self, job_id: str) -> JobPayload | None:
+        """The job that this component accepted under ``job_id``, in any state, or None when it accepted none.
+
+        The trainer calls it before ``submit`` and records an accepted job with the start that this value names, which
+        can differ from the start that the trainer has now. In a Reef service the trainer calls control's queue
+        (``JobQueueComponent``), which implements this. A component that the training service runs gets each job from
+        that queue and need not implement it: the default is None.
+        """
+        return None
 
     @abstractmethod
     def status(self, job_id: str) -> JobStatus:

@@ -19,9 +19,8 @@ from reef.config.parsing import service_config_from_mapping
 from reef.config.settings import ServiceSettings
 from reef.config.training import training_deployment_for
 from reef.deploy.orchestrator import resolve_deployment_config
-from reef.deploy.scenario_cli import recipe_object
 from reef.deploy.server.serving import serving_mode, serving_runtime_config
-from reef.deploy.server.startup_recipes import DeploymentRecipes
+from reef.evaluation.activation import activation_reference, build_activation_rule
 from reef.execution.sandbox.config import build_executor
 from reef.harness.adapters import get_adapter
 from reef.inference.registry import RuntimeFactory
@@ -101,10 +100,9 @@ def test_the_weights_deployment_names_a_class_that_reef_accepts_at_each_plug_poi
     assert isinstance(RuntimeFactory.named(serving), LocalServingFactory)
     assert serving_runtime_config(settings, backend, None)["replicas"] == 2
 
-    # The activation section of the recipe file names the rule, and its config goes to from_config. The rule is the
-    # recipe's, as a scenario that mounts the recipe file loads it.
-    recipe = DeploymentRecipes(settings, {}).load(recipe_object(DEPLOYMENTS / "weights.recipe.yaml"))
-    rule = recipe.activation_rule()
+    # The activation setting of a scenario names the rule, and its config goes to from_config.
+    section = yaml.safe_load((DEPLOYMENTS / "weights.recipe.yaml").read_text(encoding="utf-8"))["activation"]
+    rule = build_activation_rule(activation_reference(section))
     assert isinstance(rule, ComponentRule) and rule.component == "weights"
 
     # storage.artifact-backend names the factory of the artifact backend, with its config.

@@ -10,15 +10,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
-from tests.support.component_trainers import (
-    HARNESS,
-    WEIGHTS,
-    ComponentJobs,
-    WeightsRecipe,
-    _dispatcher,
-    two_trainer_live,
-    two_trainer_recipe,
-)
+from tests.support.component_trainers import HARNESS, WEIGHTS, ComponentJobs, _dispatcher, two_trainer_live
 
 from reef.artifact.artifact import Artifact, ArtifactNotFoundError, ArtifactValidator
 from reef.artifact.backend import ArtifactBackend
@@ -27,7 +19,6 @@ from reef.artifact.files import ArtifactFiles
 from reef.artifact.git_lfs import GitLFSRepositoryBackend
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.artifact.sources import DirectorySource
-from reef.control.recipe.base import Recipe
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.scenario.scenario import Scenario
 from reef.train.types.results import TrainingCommit
@@ -60,18 +51,16 @@ CHECKED_HARNESS = ComponentSpec(files=TextFileTree(), validator=RefuseUnvetted()
 @contextmanager
 def control(
     tmp_path: Path,
-    recipe: Recipe | None = None,
     backends: ArtifactBackend | None = None,
     harness_spec: ComponentSpec | None = None,
     live: LiveObjects | None = None,
 ) -> Iterator[Scenario]:
-    """The scenario ``agent`` in a control process with no training service: a dispatcher over ``recipe`` (the two
-    trainer recipe by default) that runs no local cycle, so the test commits each result itself. The deployment's
+    """The scenario ``agent`` in a control process with no training service: a dispatcher that runs no local
+    cycle, so the test commits each result itself. Its scenarios have no recipe. The deployment's
     harness component is ``harness_spec``, by default a tree of text files; ``live`` replaces the deployment's live
     objects."""
     dispatcher, _ = _dispatcher(
         tmp_path / "control-state",
-        recipe=recipe,
         backend_factory=backends,
         harness_spec=harness_spec,
         live=live,
@@ -107,17 +96,58 @@ def git_backends(tmp_path: Path, name: str) -> ArtifactBackend:
 
 
 @pytest.mark.integration
+def test_control_commits_stored_weights_and_holds_no_byte_of_them(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A scenario without a recipe over a shared Git LFS store: control commits a stored checkpoint and selects
+    artifacts by their metadata, and the weights never reach its directories."""
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_SYSTEM", os.devnull)
+    training = git_backends(tmp_path, "training")("agent")
+    model = os.urandom(4096)
+    live = two_trainer_live({WEIGHTS: ComponentJobs(WEIGHTS, tmp_path / "candidates")})
+    with control(tmp_path, git_backends(tmp_path, "control"), live=live) as scenario:
+        root = scenario.artifact_selection().components
+        parent = scenario.repository.require_current_artifact().revision
+        directory = checkpoint(tmp_path / "job-1", {MODEL: model, "adapter_config.json": b'{"r": 8}'})
+        training.contents.store("job-1:1", directory)
+        # Control has no volume of the training service: the directory is gone before it commits.
+        shutil.rmtree(directory)
+        result = stored_commit(scenario, "job-1:1", WEIGHTS)
+        scenario.training_commits.commit(result)
+        weights = result.artifact.artifact_id
+        committed = scenario.store.history()[-1]
+        assert committed.snapshot.parent_revision == parent
+        assert scenario.artifact_selection().components == {WEIGHTS: weights}
+        # A commit discards the content that it took.
+        with pytest.raises(ArtifactNotFoundError):
+            training.contents.materialize("job-1:1")
+
+        after_training = scenario.commit_number
+        scenario.artifact_changes.activate(root[WEIGHTS], WEIGHTS)
+        assert scenario.artifact_selection().components == root
+        assert scenario.artifact_changes.restore(after_training) == {WEIGHTS: weights}
+
+        # The control process never held the weights: no file of them, and no LFS object.
+        assert not list((tmp_path / "control").rglob(MODEL))
+        assert not [path for path in (tmp_path / "control").rglob("lfs/objects/*/*/*") if path.is_file()]
+        # The reader of the weights, such as the inference service, makes them local from the store.
+        view = git_backends(tmp_path, "inference")("agent").resolve_artifact(weights)
+        assert view.local_path is not None and (view.local_path / MODEL).read_bytes() == model
+
+
+@pytest.mark.integration
 def test_control_commits_selects_syncs_and_imports_by_name_and_holds_no_byte_of_the_weights(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """One composite scenario over a shared Git LFS store. Control commits stored checkpoints, selects artifacts by
+    """One scenario that trains both components over a shared Git LFS store. Control commits stored checkpoints, selects artifacts by
     their metadata, and composes the snapshots of a sync and of an import. It reads the harness tree alone: the
     weights never reach its directories. Each Git command costs CPU, so the steps share one repository."""
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
     monkeypatch.setenv("GIT_CONFIG_SYSTEM", os.devnull)
     training = git_backends(tmp_path, "training")("agent")
     model = os.urandom(4096)
-    with control(tmp_path, backends=git_backends(tmp_path, "control"), harness_spec=CHECKED_HARNESS) as scenario:
+    with control(tmp_path, git_backends(tmp_path, "control"), harness_spec=CHECKED_HARNESS) as scenario:
         root = scenario.artifact_selection().components
         parent = scenario.repository.require_current_artifact().revision
         results = {}
@@ -210,7 +240,7 @@ def test_a_commit_that_fails_after_the_snapshot_is_stored_commits_once_also_afte
 
     # A deployment that trains weights alone: its snapshots are flat.
     weights_only = two_trainer_live({WEIGHTS: ComponentJobs(WEIGHTS, tmp_path / "candidates")})
-    with control(tmp_path, WeightsRecipe(), backends, live=weights_only) as scenario:
+    with control(tmp_path, backends, live=weights_only) as scenario:
         commits = scenario.commit_number
         append_commit = scenario.store.append_commit
         # The backend stored the snapshot, and the record did not land.
@@ -233,7 +263,7 @@ def test_a_commit_that_fails_after_the_snapshot_is_stored_commits_once_also_afte
         with pytest.raises(OSError, match="before the record"):
             scenario.training_commits.commit(stored_commit(scenario, "job-2:1", WEIGHTS))
         monkeypatch.undo()
-    with control(tmp_path, WeightsRecipe(), backends, live=weights_only) as restarted:
+    with control(tmp_path, backends, live=weights_only) as restarted:
         assert restarted.commit_number == commits + 1
         restarted.training_commits.commit(stored_commit(restarted, "job-2:1", WEIGHTS))
         assert restarted.commit_number == commits + 2
@@ -249,16 +279,16 @@ def test_control_commits_stored_content_by_name_and_reads_none_of_it_to_check_it
     on stored content and makes none of it local: content that the component's check would refuse commits here."""
     backends = InMemoryRepositoryBackend.factory(directory=tmp_path / "artifacts")
     backend = backends("agent")
-    backend.contents.store("job-1:0", checkpoint(tmp_path / "trained", {"AGENTS.md": b"unvetted"}))
-    with control(tmp_path, two_trainer_recipe(), backends, CHECKED_HARNESS) as scenario:
+    backend.contents.store("job-1:0", checkpoint(tmp_path / "trained", {"weights.txt": b"unvetted"}))
+    checked = ComponentJobs(WEIGHTS, tmp_path / "candidates", spec=ComponentSpec(validator=RefuseUnvetted()))
+    with control(tmp_path, backends, live=two_trainer_live({WEIGHTS: checked})) as scenario:
         commits = scenario.commit_number
-        scenario.training_commits.commit(stored_commit(scenario, "job-1:0", HARNESS), component=HARNESS)
+        scenario.training_commits.commit(stored_commit(scenario, "job-1:0", WEIGHTS))
         assert scenario.commit_number == commits + 1
         assert not scenario.repository.materialized_stored
         committed = scenario.repository.materialize(scenario.store.history()[-1].snapshot)
-        assert (committed.local_path / HARNESS / "AGENTS.md").read_text() == "unvetted"
-        assert (committed.local_path / WEIGHTS / "weights.txt").read_text() == "weights seed"
+        assert (committed.local_path / "weights.txt").read_text() == "unvetted"
         # A commit of content that the store does not hold fails, and the scenario stays.
         with pytest.raises(ArtifactNotFoundError):
-            scenario.training_commits.commit(stored_commit(scenario, "missing:0", HARNESS), component=HARNESS)
+            scenario.training_commits.commit(stored_commit(scenario, "missing:0", WEIGHTS))
         assert scenario.commit_number == commits + 1

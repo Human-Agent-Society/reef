@@ -30,10 +30,7 @@ from reef.storage.data.items import NewItem
 from reef.train.jobs.distill import DistillJobData
 from reef.train.jobs.sft import SFTJobData
 from reef.train.slime_backend.objectives import resolve_objective
-from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
 from reef.train.slime_backend.objectives.sft import SftAlgorithm
-from reef.train.slime_backend.preparation import prepare_slime_job, to_slime_rollout_data
-from reef.train.step_scheduling import StepScheduling
 
 GENERATION_PROMPT = 900
 END_OF_TURN = 901
@@ -388,40 +385,6 @@ def test_the_removed_sft_class_names_the_recipe_file_values() -> None:
 
 
 # --- algorithm and Slime wire payload ----------------------------------------
-
-
-@pytest.mark.unit
-def test_algorithm_trains_every_batch_without_advantages_and_allows_several_epochs(tokenizer: TurnTokenizer) -> None:
-    signal = SftAlgorithm().prepare_job(_rendered(_pipeline_with_report().build_job_data(1), tokenizer), {"steps": 2})
-
-    assert (signal.action, signal.next_algorithm_state, signal.advantages) == ("train", {"steps": 3}, None)
-    assert signal.metrics == {"steps": 3, "samples": 1}
-    SftAlgorithm().validate_scheduling(StepScheduling(epochs=3))
-    # Another recipe selects the algorithm for a job by its name.
-    assert type(resolve_objective("sft")) is SftAlgorithm
-
-
-@pytest.mark.unit
-def test_slime_payload_trains_the_target_tokens_without_log_probs(tokenizer: TurnTokenizer) -> None:
-    payload = prepare_slime_job(
-        _rendered(_pipeline_with_report().build_job_data(1), tokenizer),
-        "sft",
-        {},
-        StepScheduling(),
-        step_size=1,
-    ).payload
-
-    assert payload is not None
-    assert payload["loss"] == "sft"
-    assert "advantages" not in payload
-    data = to_slime_rollout_data(payload, resolve_loss_family("sft"))
-    target_length = len("100 C") + 1
-    assert data["response_lengths"] == [target_length]
-    assert data["loss_masks"] == [[1] * target_length]
-    assert "rollout_log_probs" not in data
-    family = resolve_loss_family("sft")
-    assert isinstance(family, SftAlgorithm)
-    assert family.loss_type == "sft_loss"
 
 
 # --- uploaded trajectories ----------------------------------------------------

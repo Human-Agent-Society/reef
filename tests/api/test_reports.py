@@ -12,21 +12,17 @@ from typing import Any
 import jsonschema
 import pytest
 from tests.support.coordination import memory_coordination
-from tests.support.fixed_recipe import FixedRecipe
-from tests.support.step_recipe import StepJobData, StepReport, StepSamples
+from tests.support.step_report import StepReport
 
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
-from reef.control.recipe.base import Recipe
-from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core.http.records import normalize_request_payload
 from reef.core.reports.any_component import AnyComponentReport, any_component_report
 from reef.core.reports.scored_rollout import ScoredRolloutReport
 from reef.core.reports.teacher_context import TeacherContextReport
 from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.reports import JSON_SCHEMA_DIALECT, Report, ReportValidationError
-from reef.samples.context import PipelineContext
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 
@@ -287,12 +283,11 @@ def test_json_schema_agrees_with_control_for_each_shipped_report_type() -> None:
 # ------------------------------------------------------------ ingress (mandatory)
 
 
-def _dispatcher(recipe: Recipe) -> Dispatcher:
+def _dispatcher() -> Dispatcher:
     return assemble_dispatcher(
         InMemoryRepositoryBackend.factory(),
         scenario_storage=SQLiteScenarioStorage(),
         coordination=memory_coordination(),
-        recipes=FixedRecipe(recipe),
     ).start()
 
 
@@ -305,60 +300,8 @@ def _report_record(agent_record_id: str, payload: dict) -> AgentRecord:
     )
 
 
-def test_declared_schema_is_enforced_at_ingress(dispatcher_stack) -> None:
-    class _ScoredRecipe(Recipe):
-        @property
-        def report_type(self) -> type[Report]:
-            return ScoredRolloutReport
-
-    dispatcher = dispatcher_stack.enter_context(_dispatcher(_ScoredRecipe(name="scored")))
-    with pytest.raises(ReportValidationError, match="score must be a number"):
-        dispatcher.records.accept_record(_report_record("bad", {"score": "high"}))
-    # A compliant report on the same scenario still lands.
-    stored = dispatcher.records.accept_record(_report_record("good", {"score": 1.0}))
-    assert stored.agent_record_id == "good"
-    scenario = dispatcher.lifecycle.registry.get_or_create("workload")
-    assert scenario is not None
-    assert scenario.trainer.pipeline.context.report_type is ScoredRolloutReport
-
-
-# ------------------------------------------------- processors parse and name
-
-
-# openclawrl is absent: its processor consumes the (already
-# ingress-validated) hint text directly and derives every verdict itself, so
-# there is no report parse for it to name a violation against.
-
-
-def test_a_pipeline_refuses_a_report_that_breaks_the_recipes_schema() -> None:
-    context = PipelineContext("discovery", report_type=StepReport)
-    samples = StepSamples(context)
-    processor = TrainingPipeline(
-        context,
-        samples=samples,
-        jobs=StepJobData(context, None, None),
-    )
-    processor.push(
-        AgentRecord.create(
-            scenario="discovery",
-            request_type=RequestType.INFERENCE,
-            agent_record_id="inference-a",
-            payload={},
-        )
-    )
-    with pytest.raises(ReportValidationError, match="metadata"):
-        processor.push(
-            AgentRecord.create(
-                scenario="discovery",
-                request_type=RequestType.REPORT,
-                agent_record_id="uncoordinated",
-                payload={"score": 1.0, "references": ["inference-a"]},
-            )
-        )
-
-
 def test_a_refused_report_is_not_stored_and_its_id_stays_free(dispatcher_stack) -> None:
-    dispatcher = dispatcher_stack.enter_context(_dispatcher(Recipe()))
+    dispatcher = dispatcher_stack.enter_context(_dispatcher())
     for scenario_name, record_id, request_type in (
         ("other", "foreign", RequestType.INFERENCE),
         ("workload", "report-source", RequestType.REPORT),
@@ -386,7 +329,7 @@ def test_a_refused_report_is_not_stored_and_its_id_stays_free(dispatcher_stack) 
         with pytest.raises(ReportValidationError, match=message):
             dispatcher.records.accept_record(_report_record("feedback", {"score": 1.0, **payload}))
         assert scenario.records.read_for_audit("workload", "feedback") is None, payload
-    # A recipe without a report type takes a report without a score.
+    # A scenario without a report type takes a report without a score.
     stored = dispatcher.records.accept_record(
         _report_record("feedback", {"feedback": "no score at all", "references": ["source"]})
     )

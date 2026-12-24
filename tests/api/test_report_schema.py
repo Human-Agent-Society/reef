@@ -16,7 +16,7 @@ from reef_client.client import ReportCheckError, check_schema_value
 from tests.api.test_domain_records import control_client, record_app, record_dispatchers
 from tests.api.test_recipe_directory_runs import AUTH, MANIFEST, RUNS, deployment
 from tests.support.recipe_sources import tar_gz
-from tests.support.record_import import LearningRecipe, dispatcher_for, imported
+from tests.support.record_import import dispatcher_for, imported
 
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.config.settings import ServiceSettings
@@ -172,7 +172,7 @@ def test_a_run_of_an_older_reef_and_a_refused_schema_check_nothing(tmp_path: Pat
 
     serve(deployment(tmp_path), run)
 
-    dispatcher = dispatcher_for(tmp_path / "older", LearningRecipe())
+    dispatcher = dispatcher_for(tmp_path / "older")
     with closing(dispatcher):
         dispatcher.lifecycle.round_loop.stop()
         current = dispatcher.lifecycle.registry.get_or_create("s")
@@ -185,31 +185,6 @@ def test_a_run_of_an_older_reef_and_a_refused_schema_check_nothing(tmp_path: Pat
             runs.store.write_state_document(key=f"{RUN_KEY_PREFIX}{started.run_id}", document=json.dumps(stored))
             older = runs.read(started.run_id)
             assert older is not None and older.report_schema is None and older.state == "running"
-
-
-@pytest.mark.integration
-def test_a_report_type_and_a_running_recipe_both_check(tmp_path: Path) -> None:
-    dispatcher = dispatcher_for(tmp_path, LearningRecipe())
-    dispatcher.lifecycle.round_loop.stop()
-    needs_step = {"required": ["metadata"], "properties": {"metadata": {"required": ["step"]}}}
-
-    async def run() -> None:
-        async with TestClient(TestServer(create_app(dispatcher))) as client:
-            current = await asyncio.to_thread(dispatcher.lifecycle.registry.get_or_create, "s")
-            assert current is not None and current.report_type is not None
-            with dispatcher.lifecycle.access.locked("s") as current:
-                scenario_recipe_runs(current).start("0" * 64, "weights", {}, report_schema=needs_step)
-            contract = await (await client.get("/reef/scenarios/s/contract")).json()
-            assert contract["report_schema"] == {"allOf": [current.report_type.json_schema(), needs_step]}
-            for body, message in (
-                ({"score": 1}, "metadata.step is required"),
-                ({"metadata": {"step": 1}}, "score is"),
-            ):
-                answer = await client.post("/reef/report", headers={"x-reef-scenario": "s"}, json=body)
-                assert answer.status == 400 and message in await answer.text()
-
-    with closing(dispatcher):
-        asyncio.run(run())
 
 
 @pytest.mark.integration
