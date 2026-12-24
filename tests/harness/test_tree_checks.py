@@ -5,7 +5,6 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-import yaml
 
 from reef.harness.adapters import get_adapter
 from reef.harness.tree.checks import directive_shaped, redact_secret_shaped
@@ -14,10 +13,7 @@ from reef.harness.tree.validate import validate_tree
 
 PI = get_adapter("pi")
 REPO_ROOT = Path(__file__).resolve().parents[2]
-TASK_SOURCES = (
-    "recipes/beta/reefine/examples/configs/recipe-demo.yaml",
-    "recipes/beta/reefine/examples/configs/recipe.yaml",
-)
+TASK_PROMPTS = ("recipes/beta/reefine/recipe/src/health/instruction.md",)
 
 CREDENTIAL_BODIES = [
     "sk-abcdef1234567890ABCDEFGH",
@@ -109,30 +105,13 @@ def test_an_extension_keeps_console_output_for_the_session_without_a_ui() -> Non
         assert not problems({"extensions/voice.ts": code})
 
 
-def task_prompts(node: object) -> list[str]:
-    if isinstance(node, dict):
-        found: list[str] = []
-        for key, value in node.items():
-            if key == "tasks" and isinstance(value, list):
-                found.extend(item for item in value if isinstance(item, str))
-            else:
-                found.extend(task_prompts(value))
-        return found
-    if isinstance(node, list):
-        return [prompt for item in node for prompt in task_prompts(item)]
-    return []
-
-
 @pytest.mark.parametrize("text", DIRECTIVE_BODIES)
 def test_instruction_overrides_and_control_tokens_trip(text: str) -> None:
     assert directive_shaped(text)
 
 
 def test_repo_task_prompts_and_topic_prose_pass() -> None:
-    corpus = list(BENIGN_BODIES)
-    for relative in TASK_SOURCES:
-        corpus.extend(task_prompts(yaml.safe_load((REPO_ROOT / relative).read_text(encoding="utf-8"))))
-    assert len(corpus) > len(BENIGN_BODIES)
+    corpus = [*BENIGN_BODIES, *((REPO_ROOT / path).read_text(encoding="utf-8") for path in TASK_PROMPTS)]
     assert [text for text in corpus if directive_shaped(text)] == []
 
 

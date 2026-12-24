@@ -1,19 +1,26 @@
-# Run from the repository root:
-# reef serve -c recipes/beta/reefine/examples/configs/serve-demo.yaml
-# reef scenario mount reefine-demo recipes/beta/reefine/examples/configs/recipe-demo.yaml \
-#   --url http://127.0.0.1:8901 --token reef-local
-# The Reefine recipe (beta) of recipe-demo.yaml, with its state under recipes/beta/reefine/examples/work/,
-# training_mode manual and the recipe's floor evaluation. ./run.sh starts it, mounts the recipe on the demo's
-# scenario, installs the served tree and runs run.py <demo>.
+# The deployment of the scripted demos of Reefine (beta), with its state under recipes/beta/reefine/examples/work/.
+# ./run.sh starts it, runs the recipe directory on the demo's scenario, installs the served tree and runs
+# run.py <demo>. By hand, from the repository root, with REEF_TOKEN and REEF_UPSTREAM_URL set:
+#   reef serve -c recipes/beta/reefine/examples/configs/serve-demo.yaml
+#   reef recipe run reefine-demo recipes/beta/reefine/recipe --model gemma4:26b --url http://127.0.0.1:8901 \
+#     --config @recipes/beta/reefine/examples/configs/config-demo.json
 reef:
   host: 127.0.0.1
   port: 8901
-  tokens: ["reef-local"]
+  # The container of each round calls Reef with a token of its round, so Reef needs a service token.
+  tokens: ["${REEF_TOKEN:?}"]
   run-dir: recipes/beta/reefine/examples/work/deployment/stack
+  # Reef keeps each uploaded recipe directory here (reef recipe run uploads it).
+  recipe-sources:
+    module: reef.plugins.recipe_host:DirectorySources
+    config:
+      path: recipes/beta/reefine/examples/work/deployment/recipe-sources
+  # The Docker container of each round reaches Reef here.
+  recipe-api-url: http://host.docker.internal:8901
 
 harness:
   adapter: pi
-  # No agent: the recipe's method, the built-in reefine, answers a request in text, with the
+  # No agent: the method of the recipe's jobs, the built-in reefine, answers a request in text, with the
   # skills, rules, commands and extensions a request may write on pi.
   agent: null
   # Each step's workspace (its tree, material, calls and output) and the history of every candidate, one

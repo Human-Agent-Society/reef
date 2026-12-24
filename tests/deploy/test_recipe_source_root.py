@@ -1,7 +1,7 @@
 """``reef serve`` puts the recipe cookbook on every service's import path.
 
-A cookbook recipe such as ``recipes.beta.reefine.recipe:ReefineRecipe``, which a scenario
-mounts, is not pip-installed; the ``recipes`` package lives above the
+A cookbook class such as ``recipes.beta.spade:SpadeTaskGenerator``, which a mounted recipe
+file names, is not pip-installed; the ``recipes`` package lives above the
 ``serve.yaml`` of the deployment. The orchestrator resolves that directory
 from the config file and exports it, so example launchers no longer hand-roll
 ``PYTHONPATH``.
