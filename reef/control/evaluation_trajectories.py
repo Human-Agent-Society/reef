@@ -194,7 +194,11 @@ def stored_call_links(calls: StoredCalls, attempt_positions: Sequence[int]) -> d
     status 200, or None. The links give the same parents as ``TrajectoryIndex`` gives from the bodies. ``None`` when
     only the bodies tell: the store keeps no links of the attempt, or a call follows a failed call and another
     earlier call with status 200 can be its parent or the call that it replaces, such as a retry of the failed call's
-    own parent."""
+    own parent.
+
+    One case differs from the bodies: a call declares a failed call as its parent, and its best answered prefix is in
+    a tree that started before the failed call's tree. The two calls then stay in separate conversations. A check for
+    it would read the bodies of many attempts with concurrent sessions."""
     items = [calls.items[position] for position in attempt_positions]
     links = calls.data.record_links(calls.owner, [item.item_id for item in items])
     order = {item.item_id: at for at, item in enumerate(items)}
