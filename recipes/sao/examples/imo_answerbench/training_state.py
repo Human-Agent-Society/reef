@@ -4,6 +4,7 @@ Each job of the recipe is one optimizer step and makes one version. The round af
 Reef serves it when it decides that round. So a step is done here when its version serves, not when its job ends.
 """
 
+import http.client
 import json
 import os
 import time
@@ -15,12 +16,16 @@ from typing import Any
 #: The Reef that ``run.sh`` starts, with the token that it makes, and the drivers' scenario.
 SERVICE_URL = "http://127.0.0.1:8900"
 SCENARIO = "sao-smoke"
+#: The seconds without a listener on Reef's port after which Reef is gone.
+GONE_AFTER_S = 60
 
 
 def read_scenario(path: str) -> dict[str, Any] | None:
-    """The JSON answer of ``/reef/scenarios/<SCENARIO>/<path>``, or None while Reef is busy (a timeout or a 503).
+    """The JSON answer of ``/reef/scenarios/<SCENARIO>/<path>``, or None for a read that failed for now: a timeout, a
+    lost connection, or an HTTP status from 500.
 
-    ``RuntimeError`` when Reef is gone or refuses the request: waiting does not help then.
+    ``ConnectionRefusedError`` when nothing listens on Reef's port. ``RuntimeError`` when Reef refuses the request:
+    another read does not help then.
     """
     request = urllib.request.Request(
         f"{SERVICE_URL}/reef/scenarios/{SCENARIO}/{path}",
@@ -30,14 +35,14 @@ def read_scenario(path: str) -> dict[str, Any] | None:
         with urllib.request.urlopen(request, timeout=30) as response:
             return json.loads(response.read())
     except urllib.error.HTTPError as error:
-        if error.code == 503:
+        if error.code >= 500:
             return None
         raise RuntimeError(f"Reef refused to read {path} of {SCENARIO}: HTTP {error.code}") from error
     except urllib.error.URLError as error:
         if isinstance(error.reason, ConnectionRefusedError):
-            raise RuntimeError("The Reef server is not reachable") from error
+            raise error.reason from error
         return None
-    except TimeoutError:
+    except (OSError, http.client.HTTPException):
         return None
 
 
@@ -59,22 +64,25 @@ def training_step_count() -> int | None:
     return None if listed is None or status is None else served_steps(listed["artifacts"], status)
 
 
-def failed_rounds() -> dict[tuple[str, int], str]:
-    """The error of each failed job among the newest rounds of the running recipe run, by run and round.
+def failed_rounds() -> dict[tuple[str, int], str] | None:
+    """The error of each failed job among the newest rounds of the running recipe run, by run and round, or None while
+    Reef is busy.
 
     ``RuntimeError`` when no recipe run trains the scenario.
     """
     listed = read_scenario("recipe-runs")
     if listed is None:
-        return {}
+        return None
     running = [run["run_id"] for run in listed["runs"] if run["state"] == "running"]
     if not running:
         ended = "; ".join(f"run {run['run_id']} {run['state']}: {run['reason']}" for run in listed["runs"])
         raise RuntimeError(f"No recipe run trains {SCENARIO} ({ended or 'it has no run'})")
     run = read_scenario(f"recipe-runs/{running[0]}")
+    if run is None:
+        return None
     return {
         (running[0], played["round"]): played["training"]["error"]
-        for played in ([] if run is None else run["rounds"])
+        for played in run["rounds"]
         if played["training"] is not None and played["training"]["state"] == "failed"
     }
 
@@ -82,42 +90,63 @@ def failed_rounds() -> dict[tuple[str, int], str]:
 class TrainingProgress:
     """The steps that the recipe run trains from now on: a scenario of an earlier start already has versions.
 
+    ``trained`` is the number of the versions that served since the start, as the last read gave it. Reef lists only the
+    newest rounds of a run, so a driver calls ``check`` again and again while it works, and learns of each failed job.
+
     Making one blocks until the engines answer the scenario. They start after Reef does, and refuse calls before.
     """
 
     def __init__(self, timeout_s: float, poll_s: float) -> None:
         self.timeout_s = timeout_s
         self.poll_s = poll_s
-        self.base = self.first_count()
-        self.known_failures = failed_rounds()
-
-    def first_count(self) -> int:
-        """The count once the scenario serves; ``TimeoutError`` when it does not within the timeout."""
+        self.trained = 0
+        self.base: int | None = None
+        self.known_failures: frozenset[tuple[str, int]] | None = None
+        self.refused_since: float | None = None
+        self.read_at: float | None = None
         deadline = time.time() + self.timeout_s
-        while time.time() < deadline:
-            count = training_step_count()
-            if count is not None:
-                return count
+        while self.base is None or self.known_failures is None:
+            if time.time() >= deadline:
+                raise TimeoutError(f"{SCENARIO} does not serve within {self.timeout_s:.0f}s")
+            self.check()
             time.sleep(self.poll_s)
-        raise TimeoutError(f"{SCENARIO} does not serve within {self.timeout_s:.0f}s")
+
+    def check(self) -> int:
+        """``trained``, read again when the last read is ``poll_s`` old. A read that fails for a moment changes nothing.
+
+        ``RuntimeError`` when a job failed since the start, for its rollouts do not train again, when the recipe run
+        ended, when Reef refuses the read, or when nothing listened on its port for ``GONE_AFTER_S``.
+        """
+        now = time.time()
+        if self.read_at is not None and now - self.read_at < self.poll_s:
+            return self.trained
+        self.read_at = now
+        try:
+            count, failures = training_step_count(), failed_rounds()
+        except ConnectionRefusedError as error:
+            self.refused_since = now if self.refused_since is None else self.refused_since
+            if now - self.refused_since >= GONE_AFTER_S:
+                raise RuntimeError("The Reef server is not reachable") from error
+            return self.trained
+        self.refused_since = None
+        if failures is not None:
+            if self.known_failures is None:
+                self.known_failures = frozenset(failures)
+            new = [error for job, error in failures.items() if job not in self.known_failures]
+            if new:
+                raise RuntimeError(f"A training job failed: {new[0]}")
+        if count is not None:
+            self.base = count if self.base is None else self.base
+            self.trained = count - self.base
+        return self.trained
 
     def wait(self, expected: int) -> None:
-        """Block until ``expected`` steps since the start serve.
-
-        ``RuntimeError`` when a job failed since the start, for its rollouts do not train again, or when the recipe
-        run ended.
-        """
+        """Block until ``expected`` steps since the start serve, or raise what ``check`` raises; ``TimeoutError`` after
+        ``timeout_s``."""
         deadline = time.time() + self.timeout_s
-        trained = None
         while time.time() < deadline:
-            count = training_step_count()
-            if count is not None:
-                trained = count - self.base
-                if trained >= expected:
-                    print(f"    trained: {trained}/{expected} steps served", flush=True)
-                    return
-            failures = [error for key, error in failed_rounds().items() if key not in self.known_failures]
-            if failures:
-                raise RuntimeError(f"A training job failed: {failures[0]}")
+            if self.check() >= expected:
+                print(f"    trained: {self.trained}/{expected} steps served", flush=True)
+                return
             time.sleep(self.poll_s)
-        raise TimeoutError(f"Only {trained}/{expected} training steps served within {self.timeout_s:.0f}s")
+        raise TimeoutError(f"Only {self.trained}/{expected} training steps served within {self.timeout_s:.0f}s")

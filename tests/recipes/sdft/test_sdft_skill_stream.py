@@ -106,7 +106,7 @@ def stream(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     reef_eval = ModuleType("reef_eval")
     reef_eval.Lab = object
     monkeypatch.setitem(sys.modules, "reef_eval", reef_eval)
-    for name in ("SDFT_STEPS", "SDFT_EPOCHS", "SDFT_PROMPTS_PER_STEP", "CUDA_VISIBLE_DEVICES", "REEF_PORT"):
+    for name in ("SDFT_STEPS", "SDFT_EPOCHS", "CUDA_VISIBLE_DEVICES", "REEF_PORT"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.delenv("DOCKER_BRIDGE", raising=False)
     monkeypatch.setenv("RUN_DIR", str(tmp_path))
@@ -114,10 +114,17 @@ def stream(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
 
 
 @pytest.mark.unit
-def test_a_stage_runs_the_recipe_with_the_settings_of_the_experiment(stream) -> None:
+def test_a_stage_runs_the_recipe_with_the_settings_of_the_experiment(
+    stream, skills, monkeypatch: pytest.MonkeyPatch
+) -> None:
     assert [stream.stage_steps(task) for task in stream.STAGES] == [252, 167]
     config = deep_merge(read_recipe_manifest(RECIPE).config, stream.run_config(167))
 
+    # The stage's runner, which has no config.json in its container, fills one job with each step.
+    monkeypatch.setenv("JUDGE_URL", "http://judge")
+    for task in stream.STAGES:
+        stage = _load("skill_stream_stage", EXAMPLE / "harbor" / task / "environment" / "stage.py")
+        assert config["job_samples"] == stage.PROMPTS_PER_STEP
     # One job is one optimizer step on the 32 reports of a step; the trainer's seq-length bounds the teacher.
     assert config == {
         "job_samples": 32,
@@ -300,11 +307,15 @@ def test_the_harness_ends_a_stage_whose_step_cannot_train(
     trial.logger = logging.getLogger("test")
     assert "service-token" not in trial.stage_environment.values()
     runs = "/reef/scenarios/s/recipe-runs"
-    answers = {
-        runs: {"runs": [{"run_id": "r", "state": state}]},
-        f"{runs}/r": {"rounds": [{"training": None}, {"training": training}]},
-    }
-    trial.reef = SimpleNamespace(get=answers.__getitem__)
+    # The job of round 3 failed before this start of the stage: that alone does not end it.
+    old = {"round": 3, "training": {"state": "failed", "error": "an old failure"}}
+    rounds = iter([[old], [old, {"round": 4, "training": None}], [old, {"round": 5, "training": training}]])
+
+    def get(path: str) -> dict:
+        return {"runs": [{"run_id": "r", "state": state}]} if path == runs else {"rounds": next(rounds)}
+
+    monkeypatch.setattr(importlib.import_module("_skill_stream_harness.recipe_run"), "WATCH_INTERVAL_S", 0.001)
+    trial.reef = SimpleNamespace(get=get)
     ended = []
 
     async def endless_stage(command: str, env: dict[str, str], timeout_sec: int) -> None:

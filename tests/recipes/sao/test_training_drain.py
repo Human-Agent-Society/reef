@@ -3,8 +3,10 @@
 A wait must fail, rather than report success, when a step does not come.
 """
 
+import http.client
 import importlib.util
 import json
+import urllib.error
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
@@ -38,22 +40,40 @@ def ready(artifact_id: str, state: str = "ready") -> dict:
     return {"state": state, "artifact_id": artifact_id}
 
 
-def progress(monkeypatch: pytest.MonkeyPatch, answers: dict[str, list]):
-    """A ``TrainingProgress`` of 5 clock steps. ``answers`` holds the answers of each route, given one after the
-    other; the last one stays."""
+def progress(monkeypatch: pytest.MonkeyPatch, answers: dict[str, list], *, timeout_s: float = 20):
+    """A ``TrainingProgress`` on a clock that each sleep moves by one second. ``answers`` holds the answers of each
+    route, given one after the other; the last one stays, and an exception is raised."""
     state = load("training_state")
-    clock = iter(range(1000))
+    clock = [0.0]
     given = {
         "inference/status": [ready("a0")],
         "recipe-runs": [RUNNING],
         "recipe-runs/r1": [{"rounds": []}],
         **{path: list(values) for path, values in answers.items()},
     }
-    monkeypatch.setattr(state, "time", SimpleNamespace(time=lambda: next(clock), sleep=lambda _: None))
-    monkeypatch.setattr(
-        state, "read_scenario", lambda path: given[path].pop(0) if len(given[path]) > 1 else given[path][0]
-    )
-    return state.TrainingProgress(5, poll_s=0)
+
+    def sleep(_seconds: float) -> None:
+        clock[0] += 1
+
+    def read(path: str) -> dict | None:
+        answer = given[path].pop(0) if len(given[path]) > 1 else given[path][0]
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    monkeypatch.setattr(state, "time", SimpleNamespace(time=lambda: clock[0], sleep=sleep))
+    monkeypatch.setattr(state, "read_scenario", read)
+    return state.TrainingProgress(timeout_s, poll_s=0)
+
+
+def rounds(*failed: int) -> dict:
+    """The answer of a recipe run whose jobs of the rounds ``failed`` failed."""
+    return {
+        "rounds": [
+            {"round": number, "training": {"state": "failed", "error": f"job {number} is out of memory"}}
+            for number in failed
+        ]
+    }
 
 
 @pytest.mark.unit
@@ -83,19 +103,61 @@ def test_a_step_that_does_not_serve_ends_the_wait_with_an_error(monkeypatch) -> 
 
 @pytest.mark.unit
 def test_a_failed_job_ends_the_wait_but_not_one_of_an_earlier_start(monkeypatch) -> None:
-    def failed(*rounds: int) -> dict:
-        return {
-            "rounds": [
-                {"round": number, "training": {"state": "failed", "error": f"job {number} is out of memory"}}
-                for number in rounds
-            ]
-        }
-
     waited = progress(
-        monkeypatch, {"artifacts": [artifacts("created")], "recipe-runs/r1": [failed(3), failed(3), failed(3, 4)]}
+        monkeypatch, {"artifacts": [artifacts("created")], "recipe-runs/r1": [rounds(3), rounds(3), rounds(3, 4)]}
     )
     with pytest.raises(RuntimeError, match="job 4 is out of memory"):
         waited.wait(1)
+
+
+@pytest.mark.unit
+def test_an_old_failure_is_known_also_when_reef_is_busy_at_the_start(monkeypatch) -> None:
+    listed = [artifacts("created"), artifacts("created"), artifacts("trained", "created")]
+    waited = progress(monkeypatch, {"artifacts": listed, "recipe-runs/r1": [None, rounds(3)]})
+    waited.wait(1)
+
+
+@pytest.mark.unit
+def test_a_read_that_fails_for_a_moment_does_not_end_the_wait(monkeypatch) -> None:
+    refused = ConnectionRefusedError()
+    listed = [artifacts("created"), None, refused, refused, artifacts("trained", "created")]
+    progress(monkeypatch, {"artifacts": listed}).wait(1)
+
+
+@pytest.mark.unit
+def test_a_reef_that_is_gone_ends_the_wait(monkeypatch) -> None:
+    listed = [artifacts("created"), ConnectionRefusedError()]
+    waited = progress(monkeypatch, {"artifacts": listed}, timeout_s=1000)
+    with pytest.raises(RuntimeError, match="not reachable"):
+        waited.wait(1)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("failure", "raised"),
+    [
+        (urllib.error.HTTPError("u", 502, "bad gateway", {}, None), None),
+        (urllib.error.HTTPError("u", 503, "busy", {}, None), None),
+        (urllib.error.URLError(TimeoutError()), None),
+        (http.client.RemoteDisconnected(), None),
+        (ConnectionResetError(), None),
+        (urllib.error.HTTPError("u", 401, "no", {}, None), RuntimeError),
+        (urllib.error.URLError(ConnectionRefusedError()), ConnectionRefusedError),
+    ],
+    ids=["502", "503", "timeout", "disconnected", "reset", "401", "refused"],
+)
+def test_only_a_refusal_ends_a_read_of_reef(monkeypatch, failure: Exception, raised: type | None) -> None:
+    def fail(*_: object, **__: object) -> None:
+        raise failure
+
+    state = load("training_state")
+    monkeypatch.setenv("REEF_TOKEN", "token")
+    monkeypatch.setattr(state.urllib.request, "urlopen", fail)
+    if raised is None:
+        assert state.read_scenario("artifacts") is None
+    else:
+        with pytest.raises(raised):
+            state.read_scenario("artifacts")
 
 
 @pytest.mark.unit

@@ -20,6 +20,7 @@ so the adapter on disk is the one the rollout ended with.
 """
 
 import asyncio
+import http.client
 import os
 import time
 import urllib.error
@@ -51,16 +52,16 @@ SERVICE_GONE = -1
 def training_step_count(steps: ScenarioStatus) -> int | None:
     """The trained versions that served so far; ``None`` while the service is busy or loads a version.
 
-    A timeout and a 503 are "try again". A refused connection or another HTTP rejection is terminal: the stack is
-    gone, or this loop is talking to something that is not its deployment.
+    A timeout, a lost connection and an HTTP status from 500 are "try again". A refused connection or an HTTP rejection
+    is terminal: the stack is gone, or this loop is talking to something that is not its deployment.
     """
     try:
         return steps.served_steps()
     except urllib.error.HTTPError as error:
-        return None if error.code == 503 else SERVICE_GONE
+        return None if error.code >= 500 else SERVICE_GONE
     except urllib.error.URLError as error:
         return SERVICE_GONE if isinstance(error.reason, ConnectionRefusedError) else None
-    except TimeoutError:
+    except (OSError, http.client.HTTPException):
         return None
 
 

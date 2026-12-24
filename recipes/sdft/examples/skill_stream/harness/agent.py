@@ -26,7 +26,7 @@ from .recipe_run import watch_recipe_run
 STAGE_COMMAND = (
     "bash -c 'set -o pipefail; mkdir -p /logs/agent; python3 /opt/skills/stage.py 2>&1 | tee -a /logs/agent/stage.log'"
 )
-#: Host environment forwarded into the stage: the runner's settings (epochs, prompts per step, ...).
+#: Host environment forwarded into the stage: the runner's settings (epochs, the most steps, ...).
 FORWARDED_PREFIX = "SDFT_"
 #: A stage is up to 252 steps, each a checkpoint save; the ceiling matches the task's agent timeout.
 DEFAULT_STAGE_TIMEOUT_S = 172_800.0

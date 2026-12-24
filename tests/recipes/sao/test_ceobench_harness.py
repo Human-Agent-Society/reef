@@ -11,6 +11,7 @@ import runpy
 import subprocess
 import sys
 import threading
+import urllib.error
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
@@ -18,7 +19,6 @@ import httpx
 import openai
 import pytest
 import yaml
-
 from tests.support.example_entrypoints import EXAMPLE_DIRS, load_harness
 
 EXAMPLE_DIR = EXAMPLE_DIRS["ceobench"]
@@ -833,9 +833,9 @@ def test_week_records_close_weeks_over_the_credit_window(monkeypatch) -> None:
         pytest.approx(((value_1 - 1e6) + 0.5 * (value_2 - value_1)) / 1e6),
     )
     assert records.turns == [
-        {"receipt": "r-1", "tokens": 13, "week": 0, "decision": None},
-        {"receipt": "r-2", "tokens": 25, "week": 0, "decision": "next_week"},
-        {"receipt": "r-3", "tokens": 37, "week": 1, "decision": "next_week"},
+        {"receipt": "r-1", "tokens": 13, "week": 0, "decision": None, "finish_reason": None},
+        {"receipt": "r-2", "tokens": 25, "week": 0, "decision": "next_week", "finish_reason": None},
+        {"receipt": "r-3", "tokens": 37, "week": 1, "decision": "next_week", "finish_reason": None},
     ]
     # The last weeks close with the rollout's final cash, valued as cash alone.
     closed = {week: (cash_end, value_end) for week, cash_end, value_end, _credit in records.finished_weeks(970_000.0)}
@@ -1088,6 +1088,33 @@ def test_gate_reads_the_engine_books_for_a_new_week_and_holds_for_training(monke
     assert harness.pacer.expected_steps(1) == 1
 
 
+@pytest.mark.unit
+def test_a_turn_at_the_token_limit_is_not_reported_and_the_pacer_does_not_count_it(monkeypatch, tmp_path) -> None:
+    modules = load_modules(monkeypatch)
+    harness = create_harness(monkeypatch, modules, tmp_path)
+    counted = []
+    harness.pacer = SimpleNamespace(wait=lambda week, posted: counted.append(posted) or 0.0)
+    task = Task(Simulation())
+    harness.enter_week(task, 0, 0)
+    cut = turn("r-1", 10, 3)
+    cut["response"]["choices"][0]["finish_reason"] = "length"
+    harness.records.add_turns(0, [cut, turn("r-2", 10, 3)])
+    harness.enter_week(task, 1, 7)
+    assert [payload["references"] for _s, payload in harness.client.calls] == [["r-2"]]
+    assert counted == [0, 1]
+
+
+@pytest.mark.unit
+def test_a_lost_connection_gives_no_step_count(monkeypatch) -> None:
+    steps = load_modules(monkeypatch).report.ScenarioStatus("http://reef", "s", "token")
+
+    def read(_path: str) -> dict:
+        raise ConnectionResetError
+
+    monkeypatch.setattr(steps, "read", read)
+    assert steps.training_steps() is None
+
+
 # ---------------------------------------------------------------------------
 # The task and the entry point
 
@@ -1149,6 +1176,40 @@ def test_entrypoint_runs_one_rollout_and_drains_training(monkeypatch, capsys) ->
     assert lab == EXAMPLE_DIR / "work" / "lab"
     out = capsys.readouterr().out
     assert "reward" in out and "not reachable" in out
+
+
+@pytest.mark.unit
+def test_the_drain_reads_again_after_an_error_that_passes(monkeypatch) -> None:
+    provide_harness(monkeypatch)
+
+    class Lab:
+        def __init__(self, _path):
+            pass
+
+        async def run(self, _task, _agent, tags=None):
+            return SimpleNamespace(rewards={}, tags={}, uri="file:///trial")
+
+    reef_eval = ModuleType("reef_eval")
+    reef_eval.Lab = Lab
+    monkeypatch.setitem(sys.modules, "reef_eval", reef_eval)
+    monkeypatch.setenv("REEF_SERVICE_URL", "http://127.0.0.1:1/")
+    monkeypatch.setenv("REEF_TOKEN", "test-token")
+    monkeypatch.setenv("CEOBENCH_REPORTS", "0")
+    driver = runpy.run_path(str(EXAMPLE_DIR / "run.py"))
+
+    def count(error: Exception | None) -> int | None:
+        def served_steps() -> int:
+            if error is not None:
+                raise error
+            return 2
+
+        return driver["training_step_count"](SimpleNamespace(served_steps=served_steps))
+
+    assert count(None) == 2
+    for error in (urllib.error.HTTPError("u", 502, "bad gateway", {}, None), ConnectionResetError()):
+        assert count(error) is None
+    for error in (urllib.error.HTTPError("u", 401, "no", {}, None), urllib.error.URLError(ConnectionRefusedError())):
+        assert count(error) == driver["SERVICE_GONE"]
 
 
 @pytest.mark.unit

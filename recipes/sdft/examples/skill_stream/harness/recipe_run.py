@@ -15,29 +15,38 @@ from reef_client import ReefClient, ReefClientError
 WATCH_INTERVAL_S = 30.0
 
 
-def check_recipe_run(client: ReefClient, scenario: str) -> None:
-    """``RuntimeError`` when no recipe run trains ``scenario``, or when a job of the run failed: the step's artifact
-    never comes. An error of Reef that can pass, such as 503 or no answer, raises nothing."""
+def failed_jobs(client: ReefClient, scenario: str) -> dict[tuple[str, int], str] | None:
+    """The error of each failed job among the newest rounds of the running recipe run, by run and round. None for an
+    error of Reef that can pass, such as 503 or no answer. ``RuntimeError`` when no recipe run trains ``scenario``."""
     path = f"/reef/scenarios/{quote(scenario, safe='')}/recipe-runs"
     try:
-        running = [run for run in client.get(path)["runs"] if run["state"] == "running"]
+        running = [run["run_id"] for run in client.get(path)["runs"] if run["state"] == "running"]
         if not running:
             raise RuntimeError(f"no recipe run trains {scenario}")
-        rounds = client.get(f"{path}/{running[0]['run_id']}")["rounds"]
+        rounds = client.get(f"{path}/{running[0]}")["rounds"]
     except ReefClientError as error:
         if error.status in (401, 403, 404):
             raise
-        return
+        return None
     except OSError:
-        return  # no answer: the stage notices a service that is gone
-    for played in rounds:
-        training = played["training"]
-        if training is not None and training["state"] == "failed":
-            raise RuntimeError(f"training failed: {training['error']}")
+        return None  # no answer: the stage notices a service that is gone
+    return {
+        (running[0], played["round"]): played["training"]["error"]
+        for played in rounds
+        if played["training"] is not None and played["training"]["state"] == "failed"
+    }
 
 
 async def watch_recipe_run(client: ReefClient, scenario: str) -> None:
-    """``check_recipe_run`` again and again. It ends only with an error."""
+    """Read the recipe's run again and again. It ends only with an error: a job failed since the first answer, so the
+    step's artifact never comes, or no recipe run trains ``scenario``. A stage that goes on after a crash may have
+    older failed jobs. Its steps do not wait for them."""
+    known = None
     while True:
-        await asyncio.to_thread(check_recipe_run, client, scenario)
+        failed = await asyncio.to_thread(failed_jobs, client, scenario)
+        if failed is not None:
+            known = failed.keys() if known is None else known
+            new = [error for job, error in failed.items() if job not in known]
+            if new:
+                raise RuntimeError(f"training failed: {new[0]}")
         await asyncio.sleep(WATCH_INTERVAL_S)

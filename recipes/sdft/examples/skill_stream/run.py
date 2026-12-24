@@ -71,12 +71,16 @@ CONTAINER_PORT = 28902
 RUN_DIR = Path(os.environ.get("RUN_DIR", HERE / "work")).resolve()
 
 
+def stage_config() -> dict[str, Any]:
+    """``config.json``, the config of the recipe's run on every stage."""
+    return json.loads((HERE / "config.json").read_text())
+
+
 def stage_steps(task: str) -> int:
     """Optimizer steps the stage runs: the runner's schedule over the split, capped like the runner."""
     epochs = int(os.environ.get("SDFT_EPOCHS", "2"))
-    prompts_per_step = int(os.environ.get("SDFT_PROMPTS_PER_STEP", "32"))
     cap = int(os.environ.get("SDFT_STEPS", "0"))
-    steps = epochs * TRAINING_PROMPTS[task] // prompts_per_step
+    steps = epochs * TRAINING_PROMPTS[task] // stage_config()["job_samples"]
     return min(steps, cap) if cap else steps
 
 
@@ -87,7 +91,7 @@ def run_config(steps: int) -> dict[str, Any]:
     A smoke run's few steps still get a schedule longer than the warmup, as Megatron insists; its learning rate then
     never leaves the warmup ramp.
     """
-    config = json.loads((HERE / "config.json").read_text())
+    config = stage_config()
     options = config["job_parameters"]["options"]
     options["lr-decay-iters"] = max(steps, options["lr-warmup-iters"] + 1)
     return config

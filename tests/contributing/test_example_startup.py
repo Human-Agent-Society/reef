@@ -195,3 +195,21 @@ raise SystemExit(0 if mode in ('ready', 'workload-error') and Path('work/service
         with suppress(ProcessLookupError):
             os.killpg(process.pid, signal.SIGKILL)
         process.communicate(timeout=5)
+
+
+@pytest.mark.parametrize(
+    "example",
+    ["recipes/sao/examples/imo_answerbench", "recipes/sao/examples/ceobench", "recipes/sdft/examples/skill_stream"],
+)
+def test_only_the_owner_reads_the_token_that_a_launcher_makes(tmp_path: Path, example: str) -> None:
+    [command] = [line for line in (ROOT / example / "run.sh").read_text().splitlines() if "openssl rand" in line]
+    (tmp_path / "work").mkdir()
+    subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", f"umask 022\n{command}"],
+        cwd=tmp_path,
+        env={**os.environ, "RUN_DIR": str(tmp_path / "work")},
+        check=True,
+    )
+    token = tmp_path / "work" / "token"
+    assert token.read_text().strip()
+    assert token.stat().st_mode & 0o777 == 0o600
