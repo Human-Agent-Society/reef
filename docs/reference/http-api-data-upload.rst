@@ -490,7 +490,7 @@ Start an export
 
 Starts a background export of items to one tar.gz. `Read an export`_ gives its state.
 
-**Request:** JSON body with ``uri``, and either ``ids`` or a filter. Without both, every item:
+**Request:** JSON body with ``uri``, and one of ``ids``, a filter, or ``set``. Without any, every item:
 
 .. container:: config
 
@@ -502,10 +502,18 @@ Starts a background export of items to one tar.gz. `Read an export`_ gives its s
        1 to 1000 item IDs. An unknown ID fails the export.
 
    ``kind`` : string
-       The items of this kind. Not with ``ids``.
+       The items of this kind. Not with ``ids`` or ``set``.
 
    ``scenario`` : string
-       The items that this scenario uses. Not with ``ids``.
+       The items that this scenario uses. Not with ``ids`` or ``set``.
+
+   ``set`` : object
+       ``{"kind": "benchmark", "name": "<name>"}`` or ``{"kind": "trajectory_set", "name": "<name>"}``: every item
+       in that set. Not with ``ids``, ``kind``, or ``scenario``. The export reads the members of the set while it
+       runs, one page at a time. An item that joins or leaves the set during the export can be in the archive or not.
+       Each item that stays in the set for the whole export is in the archive once. A data service of an earlier
+       Reef refuses an export with ``set``: it fails the export and cannot show its status. Upgrade every data
+       service before clients send ``set``.
 
 **Response:** 202 with the status of the transfer:
 
@@ -537,8 +545,9 @@ Starts a background export of items to one tar.gz. `Read an export`_ gives its s
 .. container:: errors
 
    400
-       A ``uri`` without ``://``, ``ids`` with ``kind`` or ``scenario``, or another key. Another scheme or an existing
-       file fails the export later.
+       A ``uri`` without ``://``, ``ids`` with ``kind``, ``scenario``, or ``set``, ``set`` with ``ids``, ``kind``,
+       or ``scenario``, an invalid ``set``, or another key. Another scheme or an existing file fails the export
+       later.
 
 **Example:**
 
