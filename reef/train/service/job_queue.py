@@ -243,6 +243,14 @@ def listed_checkpoints(item: WorkItem) -> list[StoredCheckpoint]:
     return checkpoints
 
 
+def scenario_job(queue: WorkQueue, scenario: str, job_id: str) -> dict[str, JsonValue] | None:
+    """The training job ``job_id`` of ``scenario`` in ``queue``, as ``job_json`` gives it, or None when absent."""
+    item = queue.read(JOBS_QUEUE, job_id)
+    if item is None or item.scenario != scenario:
+        return None
+    return job_json(item)
+
+
 def scenario_jobs(queue: WorkQueue, scenario: str) -> list[dict[str, JsonValue]]:
     """The training jobs of ``scenario`` in ``queue``, oldest first, each as ``job_json`` gives it."""
     return [job_json(item) for item in queue.items(JOBS_QUEUE, scenario=scenario)]
@@ -587,6 +595,7 @@ __all__ = [
     "listed_checkpoints",
     "resolved_job",
     "scenario_checks_key",
+    "scenario_job",
     "scenario_jobs",
     "scenario_requests",
     "status_from_item",

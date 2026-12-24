@@ -713,6 +713,13 @@
     "credentials": []
   },
   {
+    "operation": "scenario_files.get_job",
+    "method": "GET",
+    "path": "/reef/scenarios/{scenario}/jobs/{job_id}",
+    "access": "read",
+    "credentials": []
+  },
+  {
     "operation": "scenario_files.get_requests",
     "method": "GET",
     "path": "/reef/scenarios/{scenario}/requests",

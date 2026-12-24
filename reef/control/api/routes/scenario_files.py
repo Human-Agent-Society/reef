@@ -12,10 +12,10 @@ from aiohttp import web
 from reef.control.api.request_handling import RequestHandling
 from reef.control.api.routes.data import download_seconds
 from reef.control.operations.scenario_files import artifact_file, artifact_files
-from reef.core.errors import ScenarioNotFoundError
+from reef.core.errors import MissingResourceError, ScenarioNotFoundError
 from reef.core.http.auth import signed_download_url
 from reef.core.http.web import add_public_route
-from reef.train.service.job_queue import scenario_jobs, scenario_requests
+from reef.train.service.job_queue import scenario_job, scenario_jobs, scenario_requests
 
 
 def register_scenario_file_routes(app: web.Application, *, request_handling: RequestHandling) -> None:
@@ -45,6 +45,15 @@ def register_scenario_file_routes(app: web.Application, *, request_handling: Req
         listing = await asyncio.to_thread(scenario_jobs, dispatcher.coordination.work_queue, scenario)
         return web.json_response({"scenario": scenario, "jobs": listing}, headers={"Cache-Control": "no-store"})
 
+    async def job(request: web.Request) -> web.Response:
+        scenario, job_id = request.match_info["scenario"], request.match_info["job_id"]
+        if not await asyncio.to_thread(dispatcher.scenarios.has, scenario):
+            raise ScenarioNotFoundError(f"unknown scenario {scenario!r}")
+        found = await asyncio.to_thread(scenario_job, dispatcher.coordination.work_queue, scenario, job_id)
+        if found is None:
+            raise MissingResourceError(f"scenario {scenario!r} has no job {job_id!r}")
+        return web.json_response(found, headers={"Cache-Control": "no-store"})
+
     async def requests(request: web.Request) -> web.Response:
         scenario = request.match_info["scenario"]
         if not await asyncio.to_thread(dispatcher.scenarios.has, scenario):
@@ -54,6 +63,7 @@ def register_scenario_file_routes(app: web.Application, *, request_handling: Req
 
     add_public_route(app, "scenario_files.get_files", files)
     add_public_route(app, "scenario_files.get_jobs", jobs)
+    add_public_route(app, "scenario_files.get_job", job)
     add_public_route(app, "scenario_files.get_requests", requests)
 
 
