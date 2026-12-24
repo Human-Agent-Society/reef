@@ -7,7 +7,6 @@ from dataclasses import dataclass
 from typing import Any
 
 from reef.protocol.records import AgentRecord
-from reef.protocol.reports import Report
 
 
 @dataclass(frozen=True)
@@ -16,14 +15,13 @@ class ReportContext:
 
     Values: ``inferences`` holds the calls of the trajectory of each of the report's references, oldest first,
     in reference order, each call once (``reef.core.trajectory.index``). ``score`` is the report's score
-    (``report_score``) and ``parsed_report`` its payload parsed by the recipe's report type, when it has one.
+    (``report_score``).
     Purpose: a recipe round's ``register_set`` makes one for each record of its set, and ``SampleAssembly.with_report`` reads it.
     """
 
     report: AgentRecord
     score: float | None
     inferences: tuple[AgentRecord, ...]
-    parsed_report: Report | None = None
 
     @property
     def references(self) -> tuple[str, ...]:

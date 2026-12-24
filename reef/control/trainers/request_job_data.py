@@ -322,7 +322,8 @@ class RequestJobData:
 
         The commit consumes every sample of the data. Raise ``RequestDataError`` when the content of the request gives
         no data: as ``listed_samples`` and ``RequestBatches.of`` do, for a sample that the data store refuses to encode
-        (``ValueError``), and for a task whose files the task file store does not hold.
+        (``ValueError``), and for a task whose files the task file store does not hold. Raise ``InternalError`` when a
+        sample changed during the call, so the job never trains a state of a sample that was not checked.
         """
         # The digest reads no content, so an unchanged request costs one query for each batch and no sample.
         identity = self.samples.identity_digest(request.samples)
@@ -346,6 +347,9 @@ class RequestJobData:
             ) from None
         except ValueError as exc:
             raise RequestDataError(f"the samples of the request give no job data: {exc}") from exc
+        if self.samples.identity_digest(request.samples) != identity:
+            # The checks above and the written rows can be of different states; the next pass checks and writes again.
+            raise InternalError(f"the samples of training request {request.id!r} changed while its data was written")
         data = StoredJobData(
             data_id, (), request=request, written_samples=WrittenSamples(directory.kind, directory.sample_count)
         )

@@ -160,7 +160,7 @@ def method_parameters(settings: HarnessJobSettings) -> dict[str, Any]:
     """The parameters of a job that name the method of ``settings``, and its config when it has one."""
     if isinstance(settings.method, str):
         return {"objective": settings.method}
-    return {"objective": settings.method["module"], "algorithm_options": dict(settings.method["config"])}
+    return {"objective": settings.method["module"], "algorithm_options": dict(settings.method.get("config", {}))}
 
 
 def harness_jobs(

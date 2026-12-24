@@ -10,7 +10,7 @@ The declaration is shared by every party that touches the wire:
 - Producers build the exact report body with :meth:`Report.to_dict`.
 - The service parses a recipe's declared type before durable storage.
 - Clients read its JSON Schema (:meth:`Report.json_schema`) in ``GET /reef/scenarios/{scenario}/contract``.
-- The reader of a stored report parses the same type again (``ReportContext``).
+- A stored report is read as its payload (``ReportContext``), not parsed into the type again.
 
 Parsing validates declared fields and ignores extra feedback and metadata.
 Shared concrete reports live in ``reef.core.reports``. A method can declare

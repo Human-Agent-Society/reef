@@ -41,7 +41,7 @@ from reef.control.trainers.job_loop import JobLoopState, RunningJob
 from reef.control.trainers.request_job_data import JobReservation, RequestDataError, RequestJobData
 from reef.control.workers.training import SUBMISSION_RETRY_SECONDS, LocalTrainingWorkers, SubmissionRepeatedError
 from reef.control.workers.work_retention import EndedWorkSweeper
-from reef.core.errors import CommitPendingError, TrainingStartRefusedError
+from reef.core.errors import CommitPendingError, InternalError, TrainingStartRefusedError
 from reef.core.tasks.harbor import write_harbor_task
 from reef.core.training_jobs import JobStatus
 from reef.core.training_request import TrainingRequest
@@ -55,7 +55,7 @@ from reef.storage.data.items import NewItem
 from reef.storage.data.tasks import TaskFileStore, TaskStoreError
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.scenario.commits import CommitRecord
-from reef.storage.scenario.samples import SampleStore, consumed_sample_id
+from reef.storage.scenario.samples import ListedSample, SampleStore, consumed_sample_id
 from reef.storage.scenario.store import ScenarioStore
 from reef.storage.sql.coordination.store import open_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
@@ -907,6 +907,36 @@ def test_a_request_that_gives_no_job_data_fails_once_and_the_next_one_runs(
     run_until_submitted(dispatcher, workers)
     [job] = submitted_jobs(training, 1)
     assert (job.request_id, trained_sessions(job)) == ("next", ["next"])
+
+
+@pytest.mark.unit
+def test_a_task_that_leaves_the_train_split_while_its_data_is_written_trains_no_job(
+    tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    training = HeldJobs(tmp_path / "checkpoints")
+    dispatcher = deployment.open(training)
+    scenario = loaded(dispatcher)
+    samples = queue_named(scenario, tmp_path, ("task",), "r1")
+    queue_request(scenario, "next", request_id="next")
+    workers = manual_cycles(dispatcher, monkeypatch)
+    listed_samples = RequestJobData.listed_samples
+
+    def change_after_the_check(
+        self: RequestJobData, request: TrainingRequest, *, all_stored: bool
+    ) -> tuple[ListedSample, ...]:
+        listed = listed_samples(self, request, all_stored=all_stored)
+        make_eval_task(samples, tmp_path)
+        return listed
+
+    with monkeypatch.context() as patched:
+        patched.setattr(RequestJobData, "listed_samples", change_after_the_check)
+        with pytest.raises(InternalError, match="changed while its data was written"):
+            workers.process_step("math")
+    with pytest.raises(RequestDataError, match="cannot train the samples"):
+        workers.process_step("math")
+    run_until_submitted(dispatcher, workers)
+    [job] = submitted_jobs(training, 1)
+    assert job.request_id == "next"
 
 
 @pytest.mark.unit
