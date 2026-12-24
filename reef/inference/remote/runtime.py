@@ -273,7 +273,7 @@ class RemoteEngineGroupLauncher(EngineGroupLauncher):
     the launcher builds at construction, so a handler that refuses its configuration fails before any engine starts.
     ``placements`` maps the name of each group that this launcher started and did not stop to the index of its
     component. ``unstarted`` maps the name of each group whose start and stop both failed to its runtime: its engines
-    may still hold their GPUs, so it keeps its placement, and the next start stops it first.
+    may still hold their GPUs, so it keeps its placement until ``stop_unstarted`` stops it.
     ``owner_sequence`` is None before ``set_owner_sequence``, else the positive serving-owner sequence
     that every control call carries. ``group_handlers`` maps a group's URL to the handler that ``handler_for`` built
     for it, least recently used first, and holds at most twice ``capacity`` URLs; ``group_handlers_lock`` guards it.
@@ -406,7 +406,6 @@ class RemoteEngineGroupLauncher(EngineGroupLauncher):
         self.unstarted.clear()
 
     def start_group(self, name: str, model: str) -> SavedWeightServingRuntime:
-        self.stop_unstarted()
         held = [list(self.placements.values()).count(index) for index in range(len(self.remote.components))]
         free = [
             index

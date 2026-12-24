@@ -869,6 +869,18 @@ def test_an_idle_group_stops_when_a_failed_start_still_holds_gpus(tmp_path, monk
     assert launcher.stopped == [full(1)] and serving.idle == {}
 
 
+def test_a_failed_start_that_stops_now_frees_its_gpus_before_another_group_stops(tmp_path, monkeypatch):
+    launcher = GroupLauncher(capacity=2)
+    serving = opened(EngineGroupsRuntime(launcher))
+    a, b, _ = checkpoints(tmp_path)
+    serving.set_scenario_model("code", "org/coder")
+    serving.stop_serving(group_route(full(1), "a", serving.activate_checkpoint(a, scenario="math")))
+    monkeypatch.setattr(GroupLauncher, "unstarted_group_count", 1)
+    monkeypatch.setattr(launcher, "stop_unstarted", lambda: setattr(GroupLauncher, "unstarted_group_count", 0))
+    serving.activate_checkpoint(b, scenario="code")
+    assert launcher.stopped == [] and list(serving.idle) == [full(1)]
+
+
 def test_a_group_that_fails_its_release_or_its_next_load_stops(tmp_path, monkeypatch):
     launcher = GroupLauncher()
     serving = opened(EngineGroupsRuntime(launcher))

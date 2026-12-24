@@ -141,6 +141,11 @@ class EngineGroupLauncher(ABC):
         Raise ``ReefError`` when no GPUs are free for one more group. A start that fails stops what it started.
         """
 
+    def stop_unstarted(self) -> None:
+        """Stop again the groups that ``unstarted_group_count`` counts; one that does not stop stays counted.
+        ``InferenceOwnerLostError`` when another owner took the engines. The default has no such group."""
+        return
+
     @abstractmethod
     def stop_group(self, name: str, group: SavedWeightServingRuntime) -> None:
         """Shut ``group``, which ``start_group(name)`` returned, down and stop its engines, which frees its GPUs.
@@ -372,6 +377,7 @@ class EngineGroupsRuntime(LaunchedGroupsRuntime[FullWeightServingRuntime]):
         for name in reversed(self.idle):
             if self.idle[name].model_path == model:
                 return name, self.idle.pop(name)
+        self.launcher.stop_unstarted()
         for name in (*self.retiring, *self.idle):
             if self.held_group_count() < self.launcher.capacity:
                 break
@@ -596,6 +602,7 @@ class AdapterGroupsRuntime(LaunchedGroupsRuntime[AdapterServingRuntime]):
             group = self.group_of(scenario)
             if group is None:
                 model = self.model_of(scenario)
+                self.launcher.stop_unstarted()
                 name, group = self.start_group(
                     model, f"base model, so scenario {scenario!r} of {model!r} has no group"
                 )
