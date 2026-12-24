@@ -1437,7 +1437,9 @@ class UserAuthorizer(RequestAuthorizer):
         self.services = BearerTokenAuthorizer(service_tokens)
 
     async def authorize(self, request: web.Request, route: PublicRoute | None, target: RouteTarget) -> Caller:
-        scenario = self.user_scenarios.get(request.headers.get("x-user-key", ""))
+        user_key = request.headers.get("x-user-key")
+        # Without this check, an empty key in user_scenarios would accept an empty header.
+        scenario = self.user_scenarios.get(user_key) if user_key else None
         if scenario is not None and route is not None and route.access == "read" and target.scenario == scenario:
             return Caller(principal=f"user:{scenario}")
         return await self.services.authorize(request, route, target)
@@ -1451,13 +1453,15 @@ def test_the_reads_of_other_services_need_an_authorizer_that_accepts_their_crede
     dispatcher.lifecycle.registry.get_or_create("math")
     dispatcher.lifecycle.registry.get_or_create("other")
     credentials = data_credentials(ServiceSettings(tokens=(TOKEN,)), {})
-    authorizer = UserAuthorizer({"key-1": "math"}, (TOKEN,) if accepts_service_tokens else ())
+    authorizer = UserAuthorizer({"key-1": "math", "": "math"}, (TOKEN,) if accepts_service_tokens else ())
 
     async def run() -> None:
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN, authorizer=authorizer))) as client:
             user = {"x-user-key": "key-1"}
             assert (await client.get("/reef/scenarios/math/samples", headers=user)).status == 200
             assert (await client.get("/reef/scenarios/other/samples", headers=user)).status == 401
+            for keyless in ({}, {"x-user-key": ""}):
+                assert (await client.get("/reef/scenarios/math/samples", headers=keyless)).status == 401
             assert (await client.post("/reef/scenarios", headers=user, json={"name": "new"})).status == 401
             # The check of the guide reads each route that the other services read.
             for route in (

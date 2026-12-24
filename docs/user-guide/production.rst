@@ -175,7 +175,9 @@ a ``Caller`` to accept the request. Raise ``RequestStatusError`` with status 401
            self.services = BearerTokenAuthorizer(service_tokens)
 
        async def authorize(self, request: web.Request, route: PublicRoute | None, target: RouteTarget) -> Caller:
-           scenario = self.user_scenarios.get(request.headers.get("x-user-key", ""))
+           user_key = request.headers.get("x-user-key")
+           # Without this check, an empty key in user_scenarios would accept an empty header.
+           scenario = self.user_scenarios.get(user_key) if user_key else None
            if scenario is not None and route is not None and route.access == "read" and target.scenario == scenario:
                return Caller(principal=f"user:{scenario}")
            return await self.services.authorize(request, route, target)
