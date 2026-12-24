@@ -268,7 +268,8 @@ def test_a_reader_sees_only_whole_trajectory_revisions(open_durable_store, monke
 
 
 def test_a_replacement_deletes_only_the_rows_that_it_checked(open_durable_store, monkeypatch, tmp_path):
-    """Another writer cannot put an item of another kind in the place of a previous trajectory before its delete."""
+    """Another writer cannot put an item of another kind in the place of a previous trajectory before its delete.
+    The replacement then publishes nothing, so that the new revision does not stand beside that item."""
     task = tmp_path / "old"
     task.mkdir()
     (task / "task.toml").write_text("[metadata]\n")
@@ -290,13 +291,18 @@ def test_a_replacement_deletes_only_the_rows_that_it_checked(open_durable_store,
                 # SQLite makes the other writer wait for this transaction.
                 if not isinstance(writer, SQLiteDataStore):
                     jobs[0].result(timeout=30)
-                delete_rows(connection, owner, rows)
+                return delete_rows(connection, owner, rows)
 
             monkeypatch.setattr(deletes, "delete_rows", delete_after_successor)
-            writer.replace_trajectories("acme", iter([trajectory("new")]), ["old"])
+            if isinstance(writer, SQLiteDataStore):
+                writer.replace_trajectories("acme", iter([trajectory("new")]), ["old"])
+            else:
+                with pytest.raises(ItemConflictError, match="replaced previous item 'old'"):
+                    writer.replace_trajectories("acme", iter([trajectory("new")]), ["old"])
             jobs[0].result(timeout=30)
         assert other.read("acme", "old").metadata["kind"] == "task"
-        assert other.read("acme", "new") is not None
+        # On SQLite the successor comes after the replacement.
+        assert (other.read("acme", "new") is not None) == isinstance(writer, SQLiteDataStore)
 
 
 @pytest.mark.parametrize("bulk", [False, True])

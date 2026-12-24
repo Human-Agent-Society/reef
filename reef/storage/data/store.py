@@ -201,7 +201,9 @@ class DataStore(ABC):
 
         The new and previous IDs must be disjoint. Removing an item removes it from every set that contains it.
         A retry can reuse a new ID with the same digest or name a previous ID that was already removed.
-        If reading the input fails, the previous items stay visible.
+        If reading the input fails, the previous items stay visible. ``ItemConflictError`` when another write puts
+        a new item in the place of a previous item during the replacement: nothing changes, and a retry checks the
+        new item.
 
         SQLite and PostgreSQL support this operation. Other storage plugins can implement it alongside ``create``.
         """

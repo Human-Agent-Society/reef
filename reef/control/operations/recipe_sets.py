@@ -509,11 +509,11 @@ def set_calls(
 
     A record whose choice names ``calls`` gives those. A record with a teacher gives each call that it ends alone, so
     the teacher scores only that call's reply. Any other record gives the whole trajectory of each call that it ends,
-    ``()`` for a call that the scenario does not keep. ``ValueError`` for a record that names calls and is no
-    report."""
+    ``()`` for a call that the scenario does not keep. Only the calls of these whole trajectories are found by their
+    ancestors. ``ValueError`` for a record that names calls and is no report."""
     available = records.read_many(scenario, record_ids)
-    ends: dict[str, tuple[str, ...]] = {}
-    wanted: list[str] = []
+    paths: dict[str, tuple[tuple[str, ...], ...]] = {}
+    whole: dict[str, tuple[str, ...]] = {}
     for record_id in record_ids:
         record = available.get(record_id)
         if record is None:
@@ -522,22 +522,27 @@ def set_calls(
         is_report = record.request_type is RequestType.REPORT
         if choice.calls is not None and not is_report:
             raise ValueError(f"record {record_id!r} is no report: only a report names calls")
-        ends[record_id] = tuple(record.references) if is_report else (record_id,)
-        wanted.extend(ends[record_id] if choice.calls is None else choice.calls)
-    # A call that the scenario does not keep has no entry.
-    resolved = records.trajectories(scenario, wanted) if wanted else {}
-    paths: dict[str, tuple[tuple[str, ...], ...]] = {}
-    for record_id, record_ends in ends.items():
-        choice = chosen.get(record_id, RecordChoice())
+        ends = tuple(record.references) if is_report else (record_id,)
         if choice.calls is not None:
             paths[record_id] = (choice.calls,)
         elif choice.gives_calls_alone:
-            paths[record_id] = tuple((end,) for end in record_ends)
+            paths[record_id] = tuple((end,) for end in ends)
         else:
-            paths[record_id] = tuple(resolved.get(end, ()) for end in record_ends)
-    # A record with a missing call gives no trajectory, so the content of its other calls is not read.
+            whole[record_id] = ends
+    wanted = [end for ends in whole.values() for end in ends]
+    # A call that the scenario does not keep has no entry.
+    resolved = records.trajectories(scenario, wanted) if wanted else {}
+    for record_id, ends in whole.items():
+        paths[record_id] = tuple(resolved.get(end, ()) for end in ends)
+    # A whole trajectory with a missing call gives nothing, so the content of its other calls is not read. The
+    # chosen calls and the calls of a teacher are read as the record names them: ``group_trajectories`` skips a
+    # record of which one is gone.
     kept = {call for path in resolved.values() for call in path} | set(resolved) | set(available)
-    complete = [given for given in paths.values() if all(calls and kept.issuperset(calls) for calls in given)]
+    complete = [
+        given
+        for record_id, given in paths.items()
+        if record_id not in whole or all(calls and kept.issuperset(calls) for calls in given)
+    ]
     named = dict.fromkeys(call for given in complete for calls in given for call in calls)
     missing = [call for call in named if call not in available]
     if missing:

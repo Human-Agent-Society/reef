@@ -1670,6 +1670,7 @@ def test_collections_use_aggregate_counts_and_batched_export_and_sync(
     from contextlib import closing
     from types import SimpleNamespace
 
+    from reef.control.operations import data_transfer
     from reef.control.operations.collections import add_to_scenario, list_collections, read_collection, save_collection
     from reef.control.operations.data import sync_touched
     from reef.control.operations.data_transfer import run_export
@@ -1779,3 +1780,8 @@ def test_collections_use_aggregate_counts_and_batched_export_and_sync(
         assert result.items == 2
         assert read_many_calls == [["s/rec-2", "s/rec-1"]]
         assert written
+        # The export holds the content of ``EXPORT_READ_ITEMS`` items at a time.
+        read_many_calls.clear()
+        monkeypatch.setattr(data_transfer, "EXPORT_READ_ITEMS", 1)
+        assert run_export(data, FakeWriters(), export_req).items == 2
+        assert read_many_calls == [["s/rec-2"], ["s/rec-1"]]

@@ -243,8 +243,16 @@ class ItemWrites:
                     for old_row in old_rows.values():
                         if json.loads(old_row["metadata_json"]).get("kind") != "trajectory":
                             raise ValueError("the previous revision contains a non-trajectory item")
-                    if old_rows:
-                        self.item_deletes.delete_rows(connection, owner, old_rows)
+                    deleted = self.item_deletes.delete_rows(connection, owner, old_rows) if old_rows else {}
+                    left = [item_id for item_id in old_rows if item_id not in deleted]
+                    # ``delete_rows`` keeps an item that another write put in the place of a checked one. The error
+                    # ends the transaction, so that the new revision does not stand beside it. An item that another
+                    # write deleted is gone, as on a retry.
+                    replaced = self.database.rows(connection, owner, left, content=False) if left else {}
+                    if replaced:
+                        raise ItemConflictError(
+                            f"another write replaced previous item {next(iter(replaced))!r} of {owner!r}"
+                        )
 
     def commit_group(self, group: tuple[str, frozenset[str]]) -> None:
         """Write the first waiting creates of ``group``, up to ``GROUP_COMMIT_ITEMS`` items, in one transaction, and

@@ -616,9 +616,23 @@ def test_a_report_with_calls_gives_one_sample_of_exactly_these_calls(tmp_path: P
         assert item.metadata["group_id"] == "g"
         # A teacher describes one call: calls picks it among those of the report.
         teacher = {"messages": None}
+        records = dispatcher.lifecycle.registry.require("s").records
+        walk = records.trajectories
+        walked: list[str] = []
+
+        def recorded_walk(scenario: str, record_ids):
+            walked.extend(record_ids)
+            return walk(scenario, record_ids)
+
+        monkeypatch.setattr(records, "trajectories", recorded_walk)
         _, (item,) = await register("teacher", records=[{"record": "r", "calls": ["b1"], "teacher": teacher}])
         assert trained_replies(item.content) == ["other"]
         assert item.content["extra"]["reef"]["teacher"]["messages"] is None
+        # Without calls, the teacher scores the call that the record ends, alone.
+        _, (item,) = await register("teacher-last", records=[{"record": "last", "teacher": teacher}])
+        assert trained_replies(item.content) == ["second"]
+        # Neither request finds the ancestors of a call: the record names each call that it gives.
+        assert walked == []
 
         # Other calls are another request.
         other = {"key": "all", "records": [{"record": "r", "calls": ["a1", "a2"]}]}

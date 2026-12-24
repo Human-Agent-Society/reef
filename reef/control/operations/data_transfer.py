@@ -66,6 +66,9 @@ TRAJECTORY_FILE_SUFFIXES = (".jsonl", ".jsonl.gz")
 #: An import ends a transaction at ``MAX_ITEMS_PER_CREATE`` items, or at the line that brings its lines to this
 #: many characters.
 MAX_IMPORT_BATCH_CHARACTERS = 32 * 1024 * 1024
+#: The items of an export by ID that ``run_export`` holds at a time. Each item holds its whole content, so the items
+#: of a full request can be larger than the memory of the worker.
+EXPORT_READ_ITEMS = 16
 
 
 def start_transfer(data: DataAccess, owner: str, segment: str, body: Mapping[str, JsonValue]) -> dict[str, JsonValue]:
@@ -213,7 +216,7 @@ def run_export(data: DataAccess, writers: ArchiveWriters, request: DataExportReq
 
     def selected_items() -> Iterator[StoredItem]:
         if request.ids is not None:
-            for batch in batched(request.ids, MAX_QUERY_LIMIT):
+            for batch in batched(request.ids, EXPORT_READ_ITEMS):
                 found = {item.item_id: item for item in store.read_many(owner, list(batch))}
                 for item_id in batch:
                     item = found.get(item_id)
