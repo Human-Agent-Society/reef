@@ -21,8 +21,12 @@ from typing import Any
 
 import pytest
 from harbor.agents.terminus_2 import Terminus2
+from harbor.environments.docker.docker import DockerEnvironment
 from harbor.utils.import_path import import_class
+from litellm.litellm_core_utils import logging_worker
+from litellm.litellm_core_utils.logging_worker import LoggingWorker
 
+from reef.harness.harbor.event_loops import LoopFreeLocks, ThreadLoggingWorker
 from reef.harness.harbor.rollouts import RolloutRow, TaskLab
 from reef.harness.harbor.terminus import ContextEndedTerminus2
 from reef.storage.durable_files import write_json
@@ -413,6 +417,18 @@ def test_calls_that_do_not_assemble_are_a_removed_sample(tmp_path) -> None:
     assert fields.remove_sample and "do not assemble" in fields.error
     (result,) = read_task_rollout_results(Path(source.job_directory))
     assert (result.reward, result.assembled) == (1.0, False)
+
+
+@pytest.mark.unit
+def test_a_session_lets_a_lab_of_its_own_run_trials_on_several_loops(tmp_path, monkeypatch) -> None:
+    # A lab of the deployment can run Harbor's trials without reef-eval's lab, which installs the same objects.
+    monkeypatch.setattr(DockerEnvironment, "_image_build_locks", {})
+    monkeypatch.setattr(logging_worker, "GLOBAL_LOGGING_WORKER", LoggingWorker())
+    source = source_of(tmp_path)
+    session = HarborRolloutSession(source, chat=ForkChat((200, GENERATED)), model="/models/m", top_k=0, lab=ForkLab())
+    session.close()
+    assert isinstance(DockerEnvironment._image_build_locks, LoopFreeLocks)
+    assert isinstance(logging_worker.GLOBAL_LOGGING_WORKER, ThreadLoggingWorker)
 
 
 class TerminusLab(AgentLab):

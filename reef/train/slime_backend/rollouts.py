@@ -34,7 +34,7 @@ from pathlib import Path
 from typing import Any, TypeVar
 
 from reef.execution.sandbox.task_environment import task_images_from_environ
-from reef.harness.harbor.event_loops import end_rollout_loop
+from reef.harness.harbor.event_loops import end_rollout_loop, use_rollout_loops
 from reef.harness.harbor.rollouts import CONTEXT_ENDED_TERMINUS, TaskLab, TaskRolloutRunner
 from reef.observability.wandb import release_console_writes
 from reef.storage.durable_files import read_json
@@ -151,7 +151,10 @@ class HarborRolloutSession:
         self, source: TaskJobSource, *, chat: EngineChat, model: str, top_k: int, lab: TaskLab | None = None
     ) -> None:
         settings = source.harbor
-        release_console_writes()  # each rollout logs from a thread of its own
+        # Each rollout runs on a loop of its own, and the loops of the session's threads run at the same time. A lab of
+        # the deployment that runs Harbor's trials itself needs this as much as reef-eval's lab, which also installs it.
+        use_rollout_loops()
+        release_console_writes()  # and logs from a thread of its own
         self.source = source
         self.chat = chat
         self.top_k = top_k
