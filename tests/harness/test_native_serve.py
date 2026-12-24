@@ -605,10 +605,6 @@ def test_a_tree_tool_with_a_self_tools_name_does_not_mount(tmp_path: Path, reef:
     record_path.write_text(json.dumps(record), encoding="utf-8")
     with pytest.raises(ServeError, match="'harness_try' is already installed"):
         Server(dest, scenario=SCENARIO, self_tools=True).start()
-    # The start added the checksum, so a stop during the first replacement does not go unseen.
-    stored_tree = serve_types.read_source(dest)
-    assert stored_tree is not None
-    assert serve_types.read_artifact_info(dest) == {**record, "tree_checksum": stored_tree.checksum()}
     assert not (dest / "native" / "serve.sock").exists()
 
 
@@ -1157,6 +1153,46 @@ def test_a_mount_that_landed_answers_so_when_a_later_write_fails(
             assert json.loads((dest / HARNESS_SNAPSHOT_FILE).read_text())["artifact_id"] == "r1"
         else:
             assert answer["error"] is None
+
+
+def test_a_stop_during_the_first_replacement_of_an_earlier_reefs_tree_is_seen(
+    tmp_path: Path, reef: FakeReef, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    reef.publish("r1", {**RULES, **tool_files("shout")})
+    reef.publish("r2", {**RULES, **tool_files("whisper")})
+    dest = pulled_tree(tmp_path, reef, "r1")
+    with running(dest, follow="pinned") as server:
+        record_path = dest / HARNESS_SNAPSHOT_FILE
+        record = json.loads(record_path.read_text())
+        record.pop("tree_checksum", None)
+        record_path.write_text(json.dumps(record))
+        rename = Path.rename
+
+        def stopped_after(path: Path, target: Path) -> Path:
+            rename(path, target)
+            raise OSError("stopped here")
+
+        monkeypatch.setattr(Path, "rename", stopped_after)
+        assert "is not stored for the next start" in server.mount("r2")["error"]
+        monkeypatch.setattr(Path, "rename", rename)
+        assert json.loads(record_path.read_text())["artifact_id"] == "r1"
+        assert "native/tools/whisper.py" in HarnessTree.read(dest / "source").files
+    with running(dest, follow="pinned") as server:
+        assert server.artifact_id == "r1" and set(server.host.tools) >= {"shout"}
+        assert "whisper" not in server.host.tools
+
+
+@pytest.mark.parametrize(("error", "exit_code"), [(None, 0), ("the artifact runs, but is not stored", 1)])
+def test_the_mount_command_fails_when_a_restart_would_not_bring_the_artifact_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: str | None, exit_code: int
+) -> None:
+    from reef.harness.runners.native.__main__ import main
+
+    reply = {"type": "control/result", "data": {"mounted": True, "artifact_id": "r2", "error": error}}
+    monkeypatch.setattr(serve, "request", lambda *args, **kwargs: reply)
+    (tmp_path / "native").mkdir()
+    (tmp_path / "native" / "models.json").write_text("{}")
+    assert main(["mount", "r2", "--tree", str(tmp_path)]) == exit_code
 
 
 def test_a_turn_ends_when_the_trial_cleanup_cannot_write(

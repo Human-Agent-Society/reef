@@ -252,12 +252,6 @@ class Server(ServeState, ArtifactUpdateListener):
         if stored is not None and checksum is not None and checksum != stored.checksum():
             # A stop between the two renames of ``_install`` left the tree of another artifact.
             stored = None
-        elif stored is not None and checksum is None:
-            # A record of an earlier Reef. With the checksum, a stop during the first replacement is seen as well.
-            with contextlib.suppress(OSError):
-                self._write_record({**artifact_info, "tree_checksum": stored.checksum()}).replace(
-                    self.dest / HARNESS_SNAPSHOT_FILE
-                )
         manifest: Mapping[str, Any] | None = None
         if stored is None:
             # Nothing mounted here yet: the head's source tree, which the boot mount stores for the next start.
@@ -703,7 +697,7 @@ class Server(ServeState, ArtifactUpdateListener):
             if manifest is not None:
                 try:
                     self._install(tree, manifest)
-                except OSError as exc:
+                except (OSError, ServeError) as exc:
                     install_error = str(exc)
         with contextlib.suppress(OSError):
             self._log.write(
@@ -729,6 +723,15 @@ class Server(ServeState, ArtifactUpdateListener):
         shutil.rmtree(staging, ignore_errors=True)
         staging.mkdir(parents=True)
         tree.write(staging)
+        # The record of an earlier Reef has no checksum. It gets the one of its tree before that tree goes, so that a
+        # stop between the two renames below is seen. When this write fails, nothing is replaced.
+        installed = read_artifact_info(self.dest)
+        if installed and installed.get("tree_checksum") is None:
+            installed_tree = read_source(self.dest)
+            if installed_tree is not None:
+                self._write_record({**installed, "tree_checksum": installed_tree.checksum()}).replace(
+                    self.dest / HARNESS_SNAPSHOT_FILE
+                )
         record = {
             "artifact_id": manifest.get("artifact_id"),
             "parent_artifact_id": manifest.get("parent_artifact_id"),
@@ -1082,7 +1085,10 @@ def control_command(args: Any) -> int:
         print(f"reef-native {args.command}: {(reply.get('data') or {}).get('message', reply)}", file=sys.stderr)
         return 2
     print(json.dumps(reply["data"], indent=2, sort_keys=True), flush=True)
-    return 0 if args.command == "status" or reply["data"].get("mounted") else 1
+    if args.command == "status":
+        return 0
+    # An error beside ``mounted`` says that the artifact runs, but that a restart does not bring it back.
+    return 0 if reply["data"].get("mounted") and not reply["data"].get("error") else 1
 
 
 def run_command(args: Any) -> int:
