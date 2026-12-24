@@ -297,11 +297,14 @@ def sglang_classes(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
 
         scheduler: object = None
         calls: list[tuple[str, str | None]] = dataclasses.field(default_factory=lambda: calls)
+        refused_selector: str | None = None
         _session: str | None = None
 
         def begin_weight_update(self, recv_req):
             if self._session is not None:
                 return SimpleNamespace(success=False, message="a weight-update session is already open")
+            if recv_req.selector == self.refused_selector:
+                return SimpleNamespace(success=False, message="a selected runner takes no weight update")
             self._session = recv_req.selector
             self.calls.append(("begin", recv_req.selector))
             return SimpleNamespace(success=True, message="Success")
@@ -548,6 +551,18 @@ def test_weight_update_session_defers_to_the_caller_and_to_older_sglang(schedule
         raise RuntimeError("broadcast failed")
     assert updater.calls == [("begin", "all"), ("end", None)]
     assert updater._session is None
+
+
+@pytest.mark.unit
+def test_a_session_that_sglang_refused_to_open_does_not_end_the_callers_next_one(scheduler) -> None:
+    updater = scheduler.weight_updater
+    # SGLang refuses "all", which the plugin asks for, when the draft model takes no update.
+    updater.refused_selector = "all"
+    scheduler.pause_generation(pause("retract"))
+    assert updater.update_weights_from_distributed(update("engine:1")).success is False
+    assert updater.begin_weight_update(SimpleNamespace(selector="target")).success is True
+    scheduler.continue_generation(SimpleNamespace())
+    assert updater._session == "target"
 
 
 @pytest.mark.unit

@@ -31,8 +31,9 @@ def _open_plugin_weight_update_session(updater: Any) -> None:
         return
     from sglang.srt.managers.io_struct import BeginWeightUpdateReqInput
 
-    begin(BeginWeightUpdateReqInput())
-    updater.scheduler._reef_weight_update_session_open = True
+    # A refused begin opens nothing. A mark for it would later end a session that the caller opens.
+    if getattr(begin(BeginWeightUpdateReqInput()), "success", True):
+        updater.scheduler._reef_weight_update_session_open = True
 
 
 def _close_plugin_weight_update_session(updater: Any) -> None:
