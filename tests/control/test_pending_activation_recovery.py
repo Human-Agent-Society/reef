@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from contextlib import closing
 from pathlib import Path
 
@@ -337,6 +338,27 @@ def test_transient_marker_read_failure_requeues_activation_retry(
     assert calls == ["a1"]
     assert activation_key not in results.activations.due_activations
     assert activation_key not in results.activations.pending_activation_evaluations
+
+
+def test_fail_stopped_waits_for_an_admission_that_holds_the_scenario(
+    dispatcher_stack, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dispatcher = dispatcher_stack.enter_context(
+        dispatcher_for(tmp_path, live=served_weights_live(StubInferenceRuntime()))
+    )
+    dispatcher.lifecycle.create_scenario("s")
+    results = assemble_evaluations(dispatcher).results
+    scan = threading.Thread(target=results.fail_stopped)
+    with dispatcher.lifecycle.access.locked("s") as current:
+        scan.start()
+        # Without the lock, the scan finds the scenario idle within this time.
+        scan.join(0.5)
+        assert scan.is_alive()
+        # The admission stores its evaluation, and no work item follows.
+        current.store.evaluations.create(evaluation_id="e1", owner="u", request=_request("a1"), created_at=1.0)
+    scan.join(10.0)
+    with dispatcher.lifecycle.access.locked("s") as current:
+        assert current.store.evaluations.read("e1").state == "failed"
 
 
 def test_fail_stopped_skips_idle_scenarios_without_loading_and_clear_wait_marks_returns_updated_items(

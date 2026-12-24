@@ -605,8 +605,12 @@ class EvaluationResults:
             try:
                 if startup_source is not None:
                     # Inspect storage directly so idle scenarios are not loaded into ScenarioRegistry.
+                    # The lock waits for an admission that stored its start and did not yet queue its first item.
                     try:
-                        with startup_source.evaluation_store(scenario) as evaluations:
+                        with (
+                            self.access.registry.lock_for(scenario),
+                            startup_source.evaluation_store(scenario) as evaluations,
+                        ):
                             has_pending = isinstance(evaluations, KeyedEvaluationStore) and bool(
                                 evaluations.pending_starts()
                             )

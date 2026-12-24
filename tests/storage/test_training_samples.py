@@ -303,6 +303,24 @@ def test_a_trainer_deletes_its_own_samples_from_the_scenario_and_no_other_sample
     assert scenario.ids() == ["upload", kept, other]
 
 
+@pytest.mark.unit
+def test_a_deletion_of_more_samples_than_one_read_takes_is_one_update(scenario, monkeypatch):
+    samples = scenario.samples
+    names = [f"a:r{number}:0" for number in range(3)]
+    samples.for_trainer("a").write_record_samples(None, (), [(name, trajectory("a1")) for name in names])
+    monkeypatch.setattr("reef.storage.scenario.samples.MAX_QUERY_LIMIT", 2)
+    update, updates = scenario.data.update, []
+
+    def counted(owner, item_ids, patch):
+        updates.append(len(item_ids))
+        return update(owner, item_ids, patch)
+
+    monkeypatch.setattr(scenario.data, "update", counted)
+    samples.for_trainer("a").delete_samples([stage_item_id("math", name) for name in names])
+    # A failure then leaves no part of the samples for a job.
+    assert updates == [3] and scenario.ids() == []
+
+
 def test_a_commit_that_fails_stores_nothing_and_a_retry_counts_once(scenario, monkeypatch):
     session = scenario.session
     scenario.data.create("acme", [upload("t1", math="train")])

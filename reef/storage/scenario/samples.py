@@ -664,8 +664,9 @@ class TrainerSamples:
         )
         if others:
             raise ValueError(f"the stages of trainer {self.trainer!r} did not make the samples {others}")
-        for batch in batched((item.item_id for item in items), MAX_QUERY_LIMIT):
-            store.data.update(store.owner, list(batch), {"scenarios": {store.scenario: None}})
+        if items:
+            # One update, so that no job takes a part of the samples when it fails.
+            store.data.update(store.owner, [item.item_id for item in items], {"scenarios": {store.scenario: None}})
 
     def consumed_record_ids(self) -> frozenset[str]:
         """The records that the stages of ``trainer`` consumed."""

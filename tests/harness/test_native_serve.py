@@ -598,6 +598,11 @@ def test_a_tree_tool_with_a_self_tools_name_does_not_mount(tmp_path: Path, reef:
     (dest / serve_types.SOURCE_DIR / "native" / "tools" / "harness_try.py").write_text(
         tool_files(NATIVE_RESERVED_TOOL_NAMES[1])["native/tools/harness_try.py"], encoding="utf-8"
     )
+    # A record of an earlier Reef has no checksum, so the start takes the stored tree as it is.
+    record_path = dest / HARNESS_SNAPSHOT_FILE
+    record = json.loads(record_path.read_text(encoding="utf-8"))
+    record.pop("tree_checksum", None)
+    record_path.write_text(json.dumps(record), encoding="utf-8")
     with pytest.raises(ServeError, match="'harness_try' is already installed"):
         Server(dest, scenario=SCENARIO, self_tools=True).start()
     assert not (dest / "native" / "serve.sock").exists()
@@ -814,6 +819,61 @@ def test_trial_rollback_reuses_served_host_and_conversations_are_bounded(tmp_pat
         session_path.write_text("{}\n", encoding="utf-8")
         with pytest.raises(serve.ServeError, match="evicted from memory"):
             server._conversation("s2")
+
+
+def test_a_failed_preparation_behind_a_turn_answers_without_a_second_fetch(tmp_path: Path, reef: FakeReef) -> None:
+    reef.publish("r1", {**RULES, **tool_files("shout")})
+    with running(pulled_tree(tmp_path, reef, "r1"), follow="pinned") as server:
+        fetches: list[str] = []
+
+        def failing_fetch(artifact_id: Any) -> Any:
+            fetches.append(artifact_id)
+            # A turn takes the lock during the fetch.
+            assert server._turn_lock.acquire(blocking=False)
+            raise ArtifactClientError("timed out", timed_out=True)
+
+        server.client.fetch = failing_fetch  # type: ignore[method-assign]
+        pending = server._enqueue(serve._Pending("r2", "release"))
+        server._drain_if_idle()
+        server._turn_lock.release()
+        assert pending.wait(1.0) == {"mounted": False, "artifact_id": "r2", "error": "timed out"}
+        server._drain_if_idle()
+        assert fetches == ["r2"]
+
+
+def test_an_older_mount_that_settles_late_does_not_lose_a_replaced_head(tmp_path: Path, reef: FakeReef) -> None:
+    reef.publish("r1", {**RULES, **tool_files("shout")})
+    with running(pulled_tree(tmp_path, reef, "r1"), follow="head", poll_interval_s=3600.0) as server:
+        wait_until(lambda: server._watch._announced == "r1")
+        server._watch._announced = "head"
+        requests = [
+            serve._Pending("first", "release"),
+            serve._Pending("head", "release", watched=True),
+            serve._Pending("manual", "release"),
+        ]
+        for number, request in enumerate(requests, 1):
+            request.generation = number
+        server._next_generation, server._mounted_generation = 3, 1
+        refused = {"mounted": False, "error": "refused"}
+        server._settle(requests[1], refused)
+        server._settle(requests[0], {"mounted": True, "error": None})
+        server._settle(requests[2], refused)
+        # The next poll announces the head again.
+        assert server._watch._announced is None
+
+
+def test_a_start_does_not_run_the_tree_of_another_artifact(tmp_path: Path, reef: FakeReef) -> None:
+    reef.publish("r1", {**RULES, **tool_files("shout")})
+    reef.publish("r2", {**RULES, **tool_files("whisper")})
+    dest = pulled_tree(tmp_path, reef, "r1")
+    with running(dest, follow="pinned") as server:
+        assert server.mount("r2")["mounted"] is True
+        tree = server.served_tree()
+    # The process stopped after it replaced the source and before it replaced the record.
+    shutil.rmtree(dest / "source")
+    HarnessTree({**RULES, **tool_files("shout")}).write(dest / "source")
+    with running(dest, follow="pinned") as server:
+        assert server.artifact_id == "r2" and server.served_tree() == tree
 
 
 def test_out_of_order_release_is_discarded_and_stop_waits_for_prepare(tmp_path: Path, reef: FakeReef) -> None:
