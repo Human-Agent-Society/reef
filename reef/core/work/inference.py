@@ -202,7 +202,7 @@ class ServeRequest(Message):
       scenario that uses the deployment's model.
 
     Purpose: control makes it in ``ServedModelsPublisher.desired``; inference's ``ServingWorker`` starts it and
-    publishes its routes, and the startup status (``startup_status``) reads the models that it serves.
+    publishes its routes, and the startup status (``StartupStatus``) reads the models that it serves.
     """
 
     artifact_id: str
@@ -375,7 +375,7 @@ class StartupReport(Message):
       ``estimate_seconds`` reads as null.
 
     Purpose: an inference runtime reports it (``reef.inference.startup.report_startup``), and inference's
-    ``ServingWorker`` adds it to the item's progress; the startup status (``startup_status``) reads the reports back as
+    ``ServingWorker`` adds it to the item's progress; the startup status (``StartupStatus``) reads the reports back as
     phases (``reported_steps``).
     """
 

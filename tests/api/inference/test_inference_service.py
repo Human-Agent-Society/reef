@@ -552,14 +552,14 @@ def test_inference_records_do_not_need_snapshot_history(tmp_path):
     coordination = memory_coordination()
     try:
         from reef.core.http.wire import RequestHeaders
+        from reef.inference.api.row_selection import RowSelection
         from reef.inference.api.served_models import ServedModelsCache
         from reef.inference.api.service import InferenceReplica
         from reef.inference.api.startup_status import StartupStatus
 
         cache, engines = ServedModelsCache(coordination.served_models), Engines()
-        replica = InferenceReplica(
-            cache, StartupStatus(cache, coordination.serving_requests, engines), storage, engines
-        )
+        rows = RowSelection(cache, StartupStatus(cache, coordination.serving_requests, engines))
+        replica = InferenceReplica(rows, storage, engines)
         receipt = replica.record(
             RequestHeaders(scenario="math", request_type=RequestType.INFERENCE),
             {"model": "reef", "artifact_id": "model-artifact"},

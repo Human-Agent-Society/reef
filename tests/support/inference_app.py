@@ -6,6 +6,7 @@ from aiohttp import web
 
 from reef.core.http.web import service_application
 from reef.inference.api.app import add_inference_routes
+from reef.inference.api.row_selection import RowSelection
 from reef.inference.api.served_models import ServedModelsCache
 from reef.inference.api.service import InferenceReplica
 from reef.inference.api.startup_status import KnownScenarios, StartupStatus
@@ -33,8 +34,7 @@ def build_inference_app(
     ``named_models`` are the models of ``inference.models``."""
     cache = ServedModelsCache(coordination.served_models, max_cache_age_seconds=max_cache_age_seconds)
     replica = InferenceReplica(
-        cache,
-        StartupStatus(cache, coordination.serving_requests, engines, scenarios),
+        RowSelection(cache, StartupStatus(cache, coordination.serving_requests, engines, scenarios)),
         storage,
         engines,
         timeout_seconds,

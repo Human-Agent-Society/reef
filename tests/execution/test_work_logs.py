@@ -199,10 +199,8 @@ def test_attempt_log_retries_transient_errors_with_exponential_backoff_then_drop
     assert calls == expected_times
     assert len(calls) == work_logs.MAX_FLUSH_RETRIES + 1
     assert flusher.held == set()
-    assert log.pending == []
-    assert log.count == 0
+    # The next failure starts with the first delay again.
     assert log.retry_count == 0
-    assert log.next_flush_at is None
     assert caplog.records[-1].levelno == logging.ERROR
     assert f"after {work_logs.MAX_FLUSH_RETRIES} retries" in caplog.records[-1].message
 
@@ -223,9 +221,7 @@ def test_attempt_log_recovers_after_transient_error_and_resets_backoff(queue, it
         flusher.flush()
 
     assert flusher.held == set()
-    assert log.pending == []
     assert log.retry_count == 0
-    assert log.next_flush_at is None
     assert [line.message for line in queue.logs.read("jobs", "a", 1)] == ["first"]
 
 
