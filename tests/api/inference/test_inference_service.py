@@ -14,6 +14,7 @@ from aiohttp import ClientConnectionError, ClientResponse, ClientSession, Connec
 from aiohttp.test_utils import TestClient, TestServer
 from tests.support.call_policy_plugin import CallLimit
 from tests.support.coordination import memory_coordination
+from tests.support.delegating_handlers import DelegatingHandler, LazyStreamHandler
 from tests.support.inference_app import build_inference_app
 from tests.support.serving import serve_payload, take_inference_owner
 from tests.support.tokenizers import FakeTokenizer
@@ -23,11 +24,13 @@ from reef.core.serving import ServedArtifact
 from reef.core.snapshot import SnapshotRef
 from reef.core.work.inference import ACTIVE, SERVING_KIND, SERVING_QUEUE, WITHDRAWAL, ScenarioModel
 from reef.inference.api.service import KnownScenarios
+from reef.inference.connections import REQUEST_SENDS_ONCE
 from reef.inference.contracts import InferenceHandler
 from reef.inference.engine_contracts import EngineClients, FixedEngineClients
 from reef.inference.engines.sglang.chat import SGLangGenerateClient, SGLangInferenceHandler
 from reef.inference.http import HttpInferenceHandler, UpstreamCallPolicy
 from reef.inference.replicas import EngineReplica, EngineReplicaLoad, EngineReplicas, StartupStep, StartupSteps
+from reef.inference.types import InferenceArtifact
 from reef.protocol.records import RequestType
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
@@ -177,14 +180,8 @@ def test_a_scenario_without_a_served_model_is_not_found(tmp_path: Path) -> None:
 class BrokenStorage(SQLiteScenarioStorage):
     """A record store that refuses every record."""
 
-    def open(self, scenario: str):
-        store = super().open(scenario)
-
-        def refuse(item):
-            raise OSError("the disk is full")
-
-        store.records.append = refuse
-        return store
+    def append_record(self, record):
+        raise OSError("the disk is full")
 
 
 @pytest.mark.unit
@@ -858,6 +855,66 @@ def test_inference_reuses_provider_connections_and_closes_them_at_shutdown(tmp_p
 
 
 @pytest.mark.unit
+def test_a_handler_that_wraps_an_http_handler_reuses_the_provider_connections(tmp_path: Path) -> None:
+    """The wrapper keeps the default ``use_connections``, which does nothing."""
+
+    async def check() -> None:
+        transports: list[asyncio.Transport | None] = []
+
+        async def complete(request: web.Request) -> web.Response:
+            transports.append(request.transport)
+            body = await request.json()
+            if body["messages"][0]["content"] == "error":
+                return web.json_response({"error": "test rejection"}, status=400)
+            if body["stream"]:
+                return web.Response(
+                    body=b'data: {"choices":[{"delta":{"content":"4"}}]}\n\ndata: [DONE]\n\n',
+                    content_type="text/event-stream",
+                )
+            return web.json_response({"choices": [{"message": {"role": "assistant", "content": "4"}}]})
+
+        engine_app = web.Application()
+        engine_app.router.add_post("/v1/chat/completions", complete)
+        coordination = memory_coordination()
+        storage = SQLiteScenarioStorage(tmp_path / "records")
+        storage.open("math").append_commit(expected_commit_number=0, commit=commit("artifact-1"))
+        number = coordination.control_lease.acquire("control-1").number
+        try:
+            async with TestServer(engine_app) as engine:
+                url = str(engine.make_url("/"))
+                coordination.served_models.write(
+                    ScenarioModel("math", ACTIVE),
+                    ServedArtifact("artifact-1", url, "math-v1"),
+                    control_lease_number=number,
+                )
+                inner = HttpInferenceHandler(url)
+                for handler in (DelegatingHandler(inner), LazyStreamHandler(inner)):
+                    app = build_inference_app(coordination, storage, FixedEngineClients(handler), tokens=TOKEN)
+                    transports.clear()
+                    async with TestClient(TestServer(app)) as client:
+                        for text, stream, status in (
+                            ("first", False, 200),
+                            ("stream", True, 200),
+                            ("error", False, 400),
+                            ("another stream", True, 200),
+                            ("last", False, 200),
+                        ):
+                            response = await client.post(
+                                "/v1/chat/completions",
+                                headers=HEADERS,
+                                json={"messages": [{"role": "user", "content": text}], "stream": stream},
+                            )
+                            assert response.status == status, await response.text()
+                            assert ("[DONE]" in await response.text()) is stream
+                    assert len(transports) == 5 and len(set(transports)) == 1, type(handler).__name__
+        finally:
+            storage.close()
+            coordination.close()
+
+    asyncio.run(check())
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize(
     "change",
     [
@@ -1042,6 +1099,53 @@ def test_bound_chat_does_not_retry_engine_execution(tmp_path: Path, failure: str
                 assert response.status == (503 if failure == "mismatch" else 409), await response.text()
                 assert len(calls) == 1
         coordination.close()
+
+    asyncio.run(check())
+
+
+@pytest.mark.unit
+def test_a_bound_attempt_asks_every_handler_of_its_call_to_send_it_once(tmp_path: Path) -> None:
+    """A wrapped HTTP handler shares the service's connections, so it must also keep the attempt's at-most-once rule
+    after a lost idle connection (``REQUEST_SENDS_ONCE``)."""
+
+    class SendsOnceRecorder(DelegatingHandler):
+        sends_once: list[bool] = []
+
+        async def inference(self, artifact: InferenceArtifact, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+            self.sends_once.append(REQUEST_SENDS_ONCE.get())
+            return await super().inference(artifact, path, payload)
+
+    async def check() -> None:
+        async def complete(request: web.Request) -> web.Response:
+            return web.json_response({"choices": [{"message": {"role": "assistant", "content": "4"}}]})
+
+        engine = web.Application()
+        engine.router.add_post("/v1/chat/completions", complete)
+        coordination = memory_coordination()
+        lease = coordination.control_lease.acquire("control").number
+        async with TestServer(engine) as upstream:
+            url = str(upstream.make_url("/"))
+            coordination.served_models.write(
+                ScenarioModel("math", "artifact-1"),
+                ServedArtifact("artifact-1", url, "load-1"),
+                control_lease_number=lease,
+            )
+            handler = SendsOnceRecorder(HttpInferenceHandler(url))
+            app = build_inference_app(
+                coordination, SQLiteScenarioStorage(tmp_path / "records"), FixedEngineClients(handler), tokens=TOKEN
+            )
+            async with TestClient(TestServer(app)) as client:
+                target = await (
+                    await client.get("/reef/scenarios/math/inference/target?model=artifact-1", headers=HEADERS)
+                ).json()
+                path = "/reef/scenarios/math/artifacts/artifact-1/v1/chat/completions"
+                body = {"messages": [{"role": "user", "content": "2+2"}]}
+                assert (await client.post(path, headers=HEADERS, json=body)).status == 200
+                bound = {**HEADERS, BINDING_HEADER: target["binding_id"], ATTEMPT_HEADER: "attempt-1"}
+                response = await client.post(f"{path}/attempt", headers=bound, json=body)
+                assert response.status == 200, await response.text()
+        coordination.close()
+        assert SendsOnceRecorder.sends_once == [False, True]
 
     asyncio.run(check())
 

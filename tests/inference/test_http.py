@@ -20,7 +20,7 @@ from aiohttp.test_utils import TestServer
 from tests.support.call_policy_plugin import CallLimit, RecordingPolicy
 
 from reef.core.errors import UpstreamLimit, UpstreamStatusError
-from reef.inference.connections import ProviderConnections
+from reef.inference.connections import REQUEST_PROVIDER_CONNECTIONS, REQUEST_SENDS_ONCE, ProviderConnections
 from reef.inference.http import (
     HttpInferenceHandler,
     ProviderRequestHeaders,
@@ -201,6 +201,55 @@ def test_shared_connections_serve_only_the_event_loop_that_opened_them() -> None
         assert session.closed and connections.session is None and loop.run_until_complete(read()) is None
     finally:
         loop.close()
+
+
+def test_connections_given_to_a_handler_come_before_those_of_the_running_call() -> None:
+    async def run() -> None:
+        arrived: list[asyncio.BaseTransport | None] = []
+
+        async def answer(request: web.Request) -> web.Response:
+            arrived.append(request.transport)
+            return web.json_response({"choices": []})
+
+        of_call, given = ProviderConnections(), ProviderConnections()
+        async with provider(CHAT_PATH, answer) as server:
+            await of_call.open()
+            await given.open()
+            try:
+                plain, handler = (HttpInferenceHandler(str(server.make_url("")), timeout_s=5) for _ in range(2))
+                handler.use_connections(given)
+                with of_call.while_call_runs():
+                    for caller in (plain, handler, plain, handler):
+                        assert await caller.inference(ARTIFACT, CHAT_PATH, {}) == {"choices": []}
+                await plain.inference(ARTIFACT, CHAT_PATH, {})
+            finally:
+                await given.close()
+                await of_call.close()
+        assert arrived[0] is arrived[2] and arrived[1] is arrived[3]
+        assert len(set(arrived)) == 3, "each pool has its connection, and a call outside both opens one"
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("end", ["return", "error", "cancellation"])
+def test_the_connections_of_a_call_leave_its_context_when_it_ends(end: str) -> None:
+    async def run() -> None:
+        outer, inner = ProviderConnections(), ProviderConnections()
+        with outer.while_call_runs():
+            try:
+                async with asyncio.timeout(0 if end == "cancellation" else None):
+                    with inner.while_call_runs(sends_once=True):
+                        assert REQUEST_PROVIDER_CONNECTIONS.get() is inner and REQUEST_SENDS_ONCE.get() is True
+                        if end == "error":
+                            raise ConnectionError("the provider failed")
+                        if end == "cancellation":
+                            await asyncio.Event().wait()
+            except (ConnectionError, TimeoutError):
+                pass
+            assert REQUEST_PROVIDER_CONNECTIONS.get() is outer and REQUEST_SENDS_ONCE.get() is False
+        assert REQUEST_PROVIDER_CONNECTIONS.get() is None and REQUEST_SENDS_ONCE.get() is False
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("encoding", ["gzip", "deflate"])
@@ -507,6 +556,30 @@ def test_a_call_on_a_pooled_connection_that_the_provider_closed_is_sent_once_mor
         assert (policy.entries, policy.exits) == (2, [None, None])
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("given", [True, False], ids=["given-connections", "connections-of-the-call"])
+def test_a_call_that_sends_once_is_not_sent_again_after_a_lost_idle_connection(given: bool) -> None:
+    """The provider read the call before it closed, so a second send could run it twice."""
+
+    async def run() -> ClosingProvider:
+        provider_server = ClosingProvider(answers_per_connection=1)
+        async with provider_server as url:
+            connections = ProviderConnections()
+            await connections.open()
+            try:
+                handler = HttpInferenceHandler(url, timeout_s=5)
+                if given:
+                    handler.use_connections(connections)
+                with connections.while_call_runs(sends_once=True):
+                    assert await handler.inference(ARTIFACT, CHAT_PATH, {}) == {"choices": []}
+                    with pytest.raises(aiohttp.ServerDisconnectedError):
+                        await handler.inference(ARTIFACT, CHAT_PATH, {})
+            finally:
+                await connections.close()
+        return provider_server
+
+    assert asyncio.run(run()).requests == 2
 
 
 @pytest.mark.parametrize(

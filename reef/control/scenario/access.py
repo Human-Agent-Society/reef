@@ -53,7 +53,7 @@ class ScenarioAccess:
 
         Raise ``ScenarioNotFoundError`` when the scenario does not exist, and the load's error when the load that the
         block waits for fails. The caller must not keep the scenario, or its storage session, after the block: an
-        unload or a newer instance closes the session.
+        unload or a newer instance closes the session. Its ``records`` stay readable (``RecordStore``).
         """
 
         with self.registry.lock_for(scenario):

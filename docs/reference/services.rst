@@ -721,6 +721,8 @@ Import the files at a URI as task or trajectory items of one owner; each progres
        where the files are, such as ``s3://bucket/prefix`` or ``file:///path``; it holds ``://``.
    ``metadata`` : object
        the metadata of each item that the import stores. Its ``kind`` is ``"task"`` (each Harbor task directory becomes a task item) or ``"trajectory"`` (each line of a JSON Lines file becomes a trajectory item).
+   ``set_instances`` : object, optional
+       the instance ID that the client read for each of some stored sets of the items, by set kind and set name (``check_set_instances``, RFC #2953). Each named set is of the kind of the sets of the items (``IMPORT_SET_KEYS``), and its name is in the list of sets of ``metadata``. Each transaction of the import stores its items only when each named set exists with this instance ID. The key is absent when the client sent none.
 
 **Result**
 

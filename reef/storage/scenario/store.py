@@ -8,7 +8,8 @@ implementations may use a database transaction or a recoverable journal.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, field, replace
 from typing import Literal
 
@@ -16,12 +17,13 @@ from reef.core.serving_config import ServingConfig
 from reef.core.trainer_stores import TrainerStores
 from reef.core.work.data import check_owner
 from reef.protocol.base import ReefError
+from reef.protocol.records import AgentRecord
 from reef.storage.data.store import DataStore
-from reef.storage.data.tasks import TaskStorage
+from reef.storage.data.tasks import TaskReads, TaskStorage
 from reef.storage.scenario.commits import CommitRecord, CommitSnapshots
 from reef.storage.scenario.evaluations import EvaluationStore
 from reef.storage.scenario.observer import CommitObserver
-from reef.storage.scenario.records import RecordStore
+from reef.storage.scenario.records import AppendResult, RecordStore
 from reef.storage.scenario.samples import SampleStore, TrainingState
 
 
@@ -203,7 +205,8 @@ class ScenarioStorage(ABC):
 
     Every piece of per-scenario state that Reef owns goes through this
     interface: records, commits, generated tasks, training state and evaluations through sessions, settings
-    through ``read_settings``, ``write_settings`` and ``advance_owner_change``. Archiving a scenario
+    through ``read_settings``, ``write_settings`` and ``advance_owner_change``. ``task_reads`` and ``append_record``
+    serve a caller that needs the task stores or the records alone, once. Archiving a scenario
     retires all of it. Reef keeps scenarios in SQLite or PostgreSQL (``storage.record_backend``).
     """
 
@@ -240,6 +243,20 @@ class ScenarioStorage(ABC):
     def open(self, scenario: str) -> ScenarioStore:
         """Open an independently owned session for this scenario. Raise ``ScenarioDeletedError`` for a scenario
         that ``archive`` archived, so that no late writer makes a new store of a deleted scenario."""
+
+    @contextmanager
+    def task_reads(self, scenario: str) -> Iterator[TaskReads]:
+        """The reads of the task stores of ``scenario``, valid until the block ends. Each block reads the stored
+        state, and fails as ``open`` does. The default opens a session; a storage that reads the stores without one
+        overrides it."""
+        with closing(self.open(scenario)) as session:
+            yield session.tasks
+
+    def append_record(self, record: AgentRecord) -> AppendResult:
+        """Append ``record`` to the records of its scenario (``RecordStore.append_result``), and fail as ``open``
+        does. The default opens a session; a storage that appends without one overrides it."""
+        with closing(self.open(record.scenario)) as session:
+            return session.records.append_result(record)
 
     def prepare_scenario(self, scenario: str) -> None:
         """Prepare the data of ``scenario`` before control loads it, such as its owner and its imported tasks. A

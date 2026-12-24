@@ -15,7 +15,7 @@ from typing import Literal
 from reef.control.recipe.directory import RecipeDirectory, read_recipe_directory
 from reef.control.recipe.errors import RecipeConfigError
 from reef.control.recipe.rounds.access import current_round, require_stage
-from reef.control.recipe.rounds.models import RUNS_STORE_NAME, RecipeRun, RoundRecord
+from reef.control.recipe.rounds.models import RecipeRun, RoundRecord
 from reef.control.recipe.rounds.store import ScenarioRounds, scenario_recipe_rounds, scenario_recipe_runs
 from reef.control.recipe.rounds.training import train_action_progress
 from reef.control.recipe.sources import RecipeSources, check_source_digest
@@ -66,8 +66,8 @@ def open_round(current: Scenario, credential: RoundCredential) -> tuple[Scenario
     so the first call with a tests token of a round in ``src`` moves the round to ``tests``: from then on, ``src``'s
     token opens nothing. ``RoundClosedError`` otherwise. The caller holds the scenario's lock.
     """
-    store = current.store.tasks.open(RUNS_STORE_NAME)
-    rounds, record = current_round(store, credential)
+    rounds = scenario_recipe_rounds(current, credential.run_id)
+    record = current_round(rounds.store, credential)
     if credential.phase == "tests" and record.stage == "src":
         record = rounds.advance(record, "tests")
     require_stage(record, credential)

@@ -13,7 +13,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from sqlalchemy import BigInteger, Boolean, Column, ForeignKey, MetaData, String, Table, Text, and_, select
+from sqlalchemy import BigInteger, Boolean, Column, ForeignKey, MetaData, String, Table, Text, and_, func, select
 from sqlalchemy.engine import Connection, RowMapping
 from sqlalchemy.sql.elements import ColumnElement
 
@@ -32,6 +32,7 @@ from reef.storage.data.tasks import (
     check_task_store_name,
 )
 from reef.storage.sql.scenario.database import SQLScenarioDatabase
+from reef.storage.sql.setup import prefix_range
 
 
 @dataclass(frozen=True)
@@ -316,13 +317,49 @@ class SQLTaskStore(TaskStore):
         return document
 
     def state_document_keys(self, *, prefix: str = "") -> tuple[str, ...]:
+        with self.database._transaction(write=False) as connection:
+            key, condition = self.state_key_range(connection, prefix)
+            return tuple(
+                connection.execute(
+                    select(self.tables.state_documents.c.document_key).where(condition).order_by(key)
+                ).scalars()
+            )
+
+    def state_documents(self, *, prefix: str = "", nested: bool = True) -> Mapping[str, str]:
         state_documents = self.tables.state_documents
         with self.database._transaction(write=False) as connection:
-            keys = connection.execute(
-                select(state_documents.c.document_key).where(self.matching(state_documents))
-            ).scalars()
-            # The prefix test and the order are Python's, so every database gives the same keys.
-            return tuple(sorted(key for key in keys if key.startswith(prefix)))
+            key, condition = self.state_key_range(connection, prefix)
+            if not nested:
+                condition = and_(condition, func.substr(key, len(prefix) + 1).not_like("%/%"))
+            rows = connection.execute(
+                select(state_documents.c.document_key, state_documents.c.document).where(condition).order_by(key)
+            )
+            return {row.document_key: row.document for row in rows}
+
+    def latest_state_documents(self, *, prefix: str, count: int) -> Mapping[str, str]:
+        state_documents = self.tables.state_documents
+        with self.database._transaction(write=False) as connection:
+            key, condition = self.state_key_range(connection, prefix)
+            rows = connection.execute(
+                select(state_documents.c.document_key, state_documents.c.document)
+                .where(condition)
+                .order_by(key.desc())
+                .limit(count)
+            ).all()
+        return {row.document_key: row.document for row in reversed(rows)}
+
+    def state_key_range(self, connection: Connection, prefix: str) -> tuple[ColumnElement[str], ColumnElement[bool]]:
+        """The key of a state document in code point order, the order of Python's strings, and the condition that a row
+        is of this store and its key starts with ``prefix``.
+
+        The database selects the rows. Python's ``sqlite3`` releases the GIL for each row that it reads, so threads
+        that each read thousands of keys to use one spend their time waiting for the GIL."""
+        state_documents = self.tables.state_documents
+        key: ColumnElement[str] = state_documents.c.document_key
+        if connection.dialect.name != "sqlite":
+            # SQLite compares bytes; PostgreSQL does only under "C".
+            key = key.collate("C")
+        return key, and_(self.matching(state_documents), prefix_range(key, prefix))
 
     def write_files(self, directory: Path) -> str:
         return self.files.write(self.scenario, directory)

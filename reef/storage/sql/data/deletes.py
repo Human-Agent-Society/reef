@@ -122,8 +122,8 @@ class ItemDeletes(DeletedItems):
         check_owner(owner)
         with transaction as connection:
             rows = self.database.rows(connection, owner, [item_id], content=False)
-            self.delete_rows(connection, owner, rows)
-        return bool(rows)
+            deleted = self.delete_rows(connection, owner, rows)
+        return bool(deleted)
 
     def delete_many(self, owner: str, item_ids: Sequence[str]) -> tuple[StoredItem, ...]:
         check_owner(owner)
@@ -133,22 +133,32 @@ class ItemDeletes(DeletedItems):
             missing = [item_id for item_id in wanted if item_id not in rows]
             if missing:
                 raise ItemNotFoundError(f"{owner!r} stores no item {missing[0]!r}")
-            self.delete_rows(connection, owner, rows)
-        return tuple(stored_item(rows[item_id]) for item_id in wanted)
+            deleted = self.delete_rows(connection, owner, rows)
+            replaced = [item_id for item_id in wanted if item_id not in deleted]
+            if replaced:
+                # The error ends the transaction, so that no item is deleted.
+                raise ItemNotFoundError(f"another write deleted or replaced item {replaced[0]!r} of {owner!r}")
+        return tuple(stored_item(deleted[item_id]) for item_id in wanted)
 
-    def delete_rows(self, connection: Connection, owner: str, rows: Mapping[str, RowMapping]) -> None:
-        """Move the items ``rows`` of ``owner``, by item ID, to ``data_deleted_item``, and end their uses and sets."""
+    def delete_rows(self, connection: Connection, owner: str, rows: Mapping[str, RowMapping]) -> dict[str, RowMapping]:
+        """Move the items ``rows`` of ``owner``, by item ID, to ``data_deleted_item``, and end their uses and sets.
+
+        ``rows`` was read without a lock. An item that another write deleted since then is left out, and so is a new
+        item with its ID: the caller did not check that one. Return the rows of the items that it deleted."""
         items, deleted = self.database.items_table, self.database.deleted_table
         # A deleted item with the same ID goes for good, and its record's node is released under its lock too.
         earlier = list(self.deleted_rows(connection, owner, list(rows)).values())
-        metadata = {item_id: json.loads(row["metadata_json"]) for item_id, row in rows.items()}
         self.item_uses.lock_uses(
-            connection, owner, [*metadata.values(), *(json.loads(row["metadata_json"]) for row in earlier)]
+            connection, owner, [json.loads(row["metadata_json"]) for row in (*rows.values(), *earlier)]
         )
-        self.purge_rows(connection, owner, earlier)
+        # Every delete locks its items before it writes a deleted item, so two deletes of one item do not deadlock.
+        locked = self.database.rows(connection, owner, list(rows), lock=True, content=False)
+        kept = {item_id: row for item_id, row in locked.items() if row["sequence"] == rows[item_id]["sequence"]}
+        metadata = {item_id: json.loads(row["metadata_json"]) for item_id, row in kept.items()}
+        self.purge_rows(connection, owner, [row for row in earlier if row["item_id"] in kept])
         names = [column.name for column in items.columns]
         deleted_at = time.time()
-        for batch in batches(rows):
+        for batch in batches(kept):
             for table in (self.database.uses_table, self.database.item_sets_table):
                 connection.execute(delete(table).where(table.c.owner == owner, table.c.item_id.in_(batch)))
             chosen = (items.c.owner == owner, items.c.item_id.in_(batch))
@@ -158,13 +168,15 @@ class ItemDeletes(DeletedItems):
                 )
             )
             connection.execute(delete(items).where(*chosen))
-        counted = [
-            metadata[item_id]
-            for item_id, row in rows.items()
-            if metadata[item_id]["kind"] == "record" and self.call_totals.counts_call(connection, int(row["sequence"]))
+        records = [
+            (int(row["sequence"]), metadata[item_id])
+            for item_id, row in kept.items()
+            if metadata[item_id]["kind"] == "record"
         ]
+        counted = self.call_totals.counted_metadata(connection, records)
         if counted:
             self.call_totals.add_call_totals(connection, owner, counted, sign=-1)
+        return kept
 
     def deleted_rows(self, connection: Connection, owner: str, item_ids: Sequence[str]) -> dict[str, RowMapping]:
         """The rows of ``data_deleted_item`` of ``item_ids`` by item ID."""
@@ -248,11 +260,8 @@ class ItemDeletes(DeletedItems):
             restored = {item_id: (int(rows[item_id]["sequence"]), metadata[item_id]) for item_id in wanted}
             self.item_uses.write_uses(connection, owner, restored, holds)
             self.item_sets.insert_sets(connection, owner, restored)
-            counted = [
-                value
-                for sequence, value in restored.values()
-                if value["kind"] == "record" and self.call_totals.counts_call(connection, sequence)
-            ]
+            records = [(sequence, value) for sequence, value in restored.values() if value["kind"] == "record"]
+            counted = self.call_totals.counted_metadata(connection, records)
             self.call_totals.add_call_totals(connection, owner, counted)
         return tuple(deleted_item(rows[item_id]).item for item_id in wanted)
 

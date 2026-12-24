@@ -5,12 +5,15 @@ from __future__ import annotations
 import hashlib
 import tempfile
 import tracemalloc
-from contextlib import closing
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import AbstractContextManager, closing, suppress
 from dataclasses import dataclass
 from pathlib import Path
+from threading import Event
 from typing import Any, Self
 
 import pytest
+from sqlalchemy import Connection, event
 
 from reef.config.settings import ServiceSettings
 from reef.core.config import config_option
@@ -18,6 +21,7 @@ from reef.core.errors import ScenarioDeletedError
 from reef.core.plugins import PluginSettings
 from reef.core.tasks.harbor import HarborTask, read_harbor_task, write_harbor_task
 from reef.deploy.server.startup import build_dispatcher
+from reef.protocol.base import ReefError
 from reef.storage.data import local_tasks
 from reef.storage.data.local_tasks import (
     FilesDigest,
@@ -37,7 +41,10 @@ from reef.storage.data.tasks import (
     StoredTask,
     TaskCandidate,
     TaskConflictError,
+    TaskReads,
+    TaskStore,
     TaskStoreError,
+    TaskStoreReads,
 )
 from reef.storage.sql.scenario.postgres import PostgresScenarioStorage
 
@@ -210,6 +217,168 @@ def test_a_state_document_is_replaced_and_removed_apart_from_the_documents(sessi
         store.write_state_document(key="", document="x")
     assert store.documents() == {"cursor": "written once"}, "the two kinds of document have separate keys"
     assert session.tasks.open("other").state_document_keys() == ()
+
+
+def check_state_document_reads(store: TaskStore) -> None:
+    """Write state documents whose keys sort in another order by language than by code point, and check each read by
+    prefix against Python's order and against the default reads of ``TaskStoreReads``."""
+    keys = ("run/a", "run/B", "run/é", "run/%", "run/_", "run/\uffff", "run/\U0001f41f", "run0", "ru", "open-run/a")
+    nested = ("run/a/round/000000002", "run/a/round/000000010", "run/a/round/000000001", "run/a/summary/000000001")
+    documents = {key: f"text of {key}" for key in (*keys, *nested)}
+    for key, document in documents.items():
+        store.write_state_document(key=key, document=document)
+    for prefix in ("", "run/", "run/a", "run/a/round/", "run/\U0001f41f", "run/%", "none/"):
+        found = [(key, documents[key]) for key in sorted(documents) if key.startswith(prefix)]
+        direct = [(key, document) for key, document in found if "/" not in key.removeprefix(prefix)]
+        assert store.state_document_keys(prefix=prefix) == tuple(key for key, _ in found)
+        assert list(store.state_documents(prefix=prefix).items()) == found
+        assert list(store.state_documents(prefix=prefix, nested=False).items()) == direct
+        assert list(TaskStoreReads.state_documents(store, prefix=prefix).items()) == found
+        assert list(TaskStoreReads.state_documents(store, prefix=prefix, nested=False).items()) == direct
+        for count in (1, 2, len(documents) + 1):
+            assert list(store.latest_state_documents(prefix=prefix, count=count).items()) == found[-count:]
+            assert list(TaskStoreReads.latest_state_documents(store, prefix=prefix, count=count).items()) == (
+                found[-count:]
+            )
+
+
+def test_state_documents_are_read_by_prefix_in_code_point_order(session):
+    check_state_document_reads(session.tasks.open("tasks"))
+
+
+def test_postgres_reads_state_documents_in_code_point_order_under_another_collation(postgres_config, tmp_path):
+    url, schema = postgres_config
+    with (
+        closing(PostgresScenarioStorage(url, tmp_path, schema=schema)) as storage,
+        closing(storage.open("math")) as session,
+    ):
+        store = session.tasks.open("tasks")
+        with store.database._transaction(write=True) as connection:
+            # A database of another locale sorts "a" before "B" and skips punctuation.
+            connection.exec_driver_sql(
+                f'ALTER TABLE {schema}.task_state_document ALTER COLUMN document_key TYPE text COLLATE "en-x-icu"'
+            )
+        check_state_document_reads(store)
+
+
+def test_task_reads_read_the_stored_state_without_a_session(open_durable_storage, monkeypatch):
+    with closing(open_durable_storage()) as storage, closing(open_durable_storage()) as writer:
+        with storage.task_reads("math") as reads:
+            assert reads.open("tasks").state_document_keys() == (), "a scenario that was not opened yet has no task"
+        with closing(writer.open("math")) as session, monkeypatch.context() as patched:
+            patched.setattr(storage, "open", lambda scenario: pytest.fail("the read opened a session"))
+            store = session.tasks.open("tasks")
+            store.write_document(key="delivered/0", document="saved")
+            for text in ("first", "second"):
+                store.write_state_document(key="cursor", document=text)
+                with storage.task_reads("math") as reads:
+                    assert reads.open("tasks").state_documents() == {"cursor": text}, "each block reads the store"
+                    assert reads.open("tasks").documents() == {"delivered/0": "saved"}
+                    assert reads.open("other").state_document("cursor") is None
+        writer.archive("math")
+        with pytest.raises(ScenarioDeletedError), storage.task_reads("math"):
+            pass
+
+
+def test_a_task_read_that_starts_during_an_archive_of_its_storage_waits_for_it(open_durable_storage, monkeypatch):
+    """A read of the same storage that starts while the storage archives the scenario waits for the archive, and then
+    finds the scenario deleted, as a session does. So the round check of a script refuses its call."""
+    reads: list[Future[str | None]] = []
+    started = Event()
+
+    def read() -> str | None:
+        with storage.task_reads("math") as tasks:
+            return tasks.open("runs").state_document("run-1")
+
+    with closing(open_durable_storage()) as storage, ThreadPoolExecutor(1) as pool:
+        with closing(storage.open("math")) as session:
+            session.tasks.open("runs").write_state_document(key="run-1", document="running")
+        delete_scenario = storage.data.delete_scenario
+        task_reads = storage.task_reads
+
+        def started_task_reads(scenario: str) -> AbstractContextManager[TaskReads]:
+            started.set()
+            return task_reads(scenario)
+
+        def delete_during_a_read(owner: str, scenario: str) -> int:
+            reads.append(pool.submit(read))
+            assert started.wait(10)
+            with suppress(TimeoutError):
+                reads[0].result(timeout=0.5)
+            assert not reads[0].done(), "the read waits for the archive"
+            return delete_scenario(owner, scenario)
+
+        monkeypatch.setattr(storage, "task_reads", started_task_reads)
+        monkeypatch.setattr(storage.data, "delete_scenario", delete_during_a_read)
+        storage.archive("math")
+        with pytest.raises(ScenarioDeletedError):
+            reads[0].result(timeout=10)
+
+
+def test_a_postgres_task_read_that_a_retirement_overtakes_is_refused(postgres_config, tmp_path):
+    """Another process retires the generation while a block reads its snapshot. The block raises at its end, as the
+    next read of a session does, so the round check of a script does not admit a call on what it read."""
+    url, schema = postgres_config
+    with (
+        closing(PostgresScenarioStorage(url, tmp_path, schema=schema)) as storage,
+        closing(PostgresScenarioStorage(url, tmp_path, schema=schema)) as control,
+    ):
+        with closing(storage.open("math")) as session:
+            session.tasks.open("runs").write_state_document(key="run-1", document="running")
+        with pytest.raises(RuntimeError, match="archived"), storage.task_reads("math") as tasks:
+            assert tasks.open("runs").state_document("run-1") == "running"
+            control.archive("math")
+            assert tasks.open("runs").state_document("run-1") == "running", "the snapshot is older than the archive"
+
+
+def test_a_postgres_task_read_is_refused_once_the_storage_closes(postgres_config, tmp_path):
+    url, schema = postgres_config
+    storage = PostgresScenarioStorage(url, tmp_path, schema=schema)
+    with closing(storage.open("math")):
+        pass
+    with ThreadPoolExecutor(1) as pool:
+        # An operation in progress holds the close, which refuses each new use of the storage.
+        with storage.operation("other"):
+            closed = pool.submit(storage.close)
+            with storage.condition:
+                storage.condition.wait_for(lambda: storage.closing, timeout=10)
+            with pytest.raises(RuntimeError, match="closed"), storage.task_reads("math"):
+                pass
+        closed.result(timeout=10)
+
+
+def test_postgres_task_reads_are_one_snapshot_that_waits_for_no_writer(postgres_config, tmp_path):
+    url, schema = postgres_config
+    with (
+        closing(PostgresScenarioStorage(url, tmp_path, schema=schema)) as storage,
+        closing(storage.open("math")) as session,
+        ThreadPoolExecutor(1) as pool,
+    ):
+        store = session.tasks.open("tasks")
+        store.write_state_document(key="cursor", document="first")
+        transactions: list[Connection] = []
+
+        def read() -> str | None:
+            with storage.task_reads("math") as reads:
+                return reads.open("tasks").state_document("cursor")
+
+        event.listen(storage._database._engine, "begin", transactions.append)
+        # Another thread uses the name, and another transaction holds the lock of its generation.
+        with storage.operation("math"), storage._database.transaction() as connection:
+            storage._database.lock_generation(connection, "math")
+            transactions.clear()
+            assert pool.submit(read).result(timeout=5) == "first"
+        # The snapshot, and the check after the block that its generation is still active.
+        assert len(transactions) == 2
+        with storage.task_reads("math") as reads:
+            snapshot = reads.open("tasks")
+            assert snapshot.state_document("cursor") == "first"
+            store.write_state_document(key="cursor", document="second")
+            assert snapshot.state_document("cursor") == "first"
+            assert isinstance(snapshot, TaskStore)
+            with pytest.raises(ReefError, match="takes no writes"):
+                snapshot.write_state_document(key="cursor", document="third")
+        assert read() == "second"
 
 
 def test_saved_files_are_read_by_their_digest_and_change_no_generation(session, tmp_path):
@@ -591,8 +760,6 @@ def test_the_values_of_a_store_read_back_from_their_json() -> None:
 
 
 def test_task_store_generations_uses_two_selects(tmp_path):
-    from sqlalchemy import event
-
     from reef.storage.sql.scenario.sqlite import SQLiteScenarioDatabase
 
     with (

@@ -15,11 +15,10 @@ import logging
 from collections.abc import Mapping
 from typing import Any
 
-from reef.control.collection_reads import collection_tasks
 from reef.control.data_access import DataAccess
 from reef.control.operations.data import Use, check_uses, sync_touched
 from reef.core.work.data import check_owner
-from reef.storage.data.sets import ScenarioHold, check_hold
+from reef.storage.data.sets import ScenarioHold, check_expected_instance_id, check_hold
 from reef.storage.data.task_collections import (
     CollectionNotFoundError,
     TaskCollection,
@@ -68,12 +67,11 @@ def list_collections(data: DataAccess, owner: str, *, counts: bool = False) -> d
     records = [collection.to_json() for collection in stored.values()]
     if counts:
         expanded = {name: collection_benchmarks(stored, name) for name in stored}
-        benchmarks = tuple({benchmark for names in expanded.values() for benchmark in names})
-        tasks = store.benchmark_item_ids(owner, benchmarks)
+        task_counts = store.collection_task_counts(owner, expanded)
         for record in records:
             names = expanded[record["name"]]
             record["benchmark_count"] = len(names)
-            record["task_count"] = len(set().union(*(tasks[name] for name in names)))
+            record["task_count"] = task_counts[record["name"]]
     return {"owner": owner, "collections": records}
 
 
@@ -83,14 +81,19 @@ def read_collection(data: DataAccess, owner: str, name: str) -> dict[str, Any]:
     ``benchmark_task_counts`` gives ``{benchmark, task_count}`` for each benchmark of the collection and of the
     collections under it. ``task_count`` counts each task once.
     """
-    collection, tasks = collection_tasks(data.require_store(), owner, name)
+    store = data.require_store()
+    stored = {collection.name: collection for collection in store.task_collections.read_all(owner)}
+    if name not in stored:
+        raise CollectionNotFoundError(f"{owner!r} stores no collection {name!r}")
+    benchmarks = collection_benchmarks(stored, name)
+    benchmark_counts, total = store.collection_counts(owner, benchmarks)
     return {
         "owner": owner,
-        **collection.to_json(),
+        **stored[name].to_json(),
         "benchmark_task_counts": [
-            {"benchmark": benchmark, "task_count": len(item_ids)} for benchmark, item_ids in tasks.items()
+            {"benchmark": benchmark, "task_count": benchmark_counts[benchmark]} for benchmark in benchmarks
         ],
-        "task_count": len({item_id for item_ids in tasks.values() for item_id in item_ids}),
+        "task_count": total,
     }
 
 
@@ -123,22 +126,40 @@ def hold_set(
     """Make ``scenario`` of ``owner`` hold the set or collection ``name`` of ``kind``, then sync the scenario;
     return ``{owner, scenario, kind, name, split, item_count, synced}``.
 
-    The body of a benchmark or a collection is ``{"split"}``. The body of a trajectory set is ``{}`` or
-    ``{"split": "train"}``: a trajectory always trains. The scenario uses each item of the set from then on, also an
-    item that joins it later. A collection gives the items of each of its benchmarks, also of a benchmark that joins
-    it later. No item changes. A scenario can hold one benchmark or collection in both splits, by two calls. Raise
-    ``ValueError`` for another body, and as ``checked_hold`` does, and ``CollectionNotFoundError`` for an unknown
-    collection.
+    The body of a benchmark is ``{"split", "set_instance_id"?}``, and of a collection ``{"split"}``. The body of a
+    trajectory set is ``{}`` or ``{"split": "train"}``, each with an optional ``set_instance_id``: a trajectory
+    always trains. ``set_instance_id`` is the ``instance_id`` of the stored set that the client read (RFC #2953): the
+    store then makes the hold only while the set has that instance, else ``SetRevisionConflictError``. The scenario
+    uses each item of the set from then on, also an item that joins it later. A collection gives the items of each
+    of its benchmarks, also of a benchmark that joins it later. No item changes. A scenario can hold one benchmark or
+    collection in both splits, by two calls. Raise ``ValueError`` for another body, and as ``checked_hold`` does,
+    and ``CollectionNotFoundError`` for an unknown collection.
     """
+    allowed = {"split", "set_instance_id"}
     if kind == "trajectory_set":
-        if body not in ({}, {"split": "train"}):
-            raise ValueError("a trajectory set is held for training: the body holds only 'split', which is train")
+        if not body.keys() <= allowed or body.get("split", "train") != "train":
+            raise ValueError(
+                "a trajectory set is held for training: the body holds 'split', which is train, and"
+                " 'set_instance_id', each optional"
+            )
         split = checked_hold(data, owner, scenario, kind, "train")
-    else:
+    elif kind == "collection":
         if body.keys() != {"split"}:
             raise ValueError("the body holds only 'split'")
         split = checked_hold(data, owner, scenario, kind, body["split"])
-    hold = data.require_store().holds.hold(owner, scenario, kind, name, split)
+    else:
+        if not {"split"} <= body.keys() <= allowed:
+            raise ValueError("the body holds 'split' and optionally 'set_instance_id'")
+        split = checked_hold(data, owner, scenario, kind, body["split"])
+    holds = data.require_store().holds
+    # A store plugin whose hold lacks the keyword still serves a hold without set_instance_id. A key with null is
+    # refused: only a missing key checks nothing.
+    if "set_instance_id" in body:
+        instance_id = body["set_instance_id"]
+        check_expected_instance_id(kind, instance_id)
+        hold = holds.hold(owner, scenario, kind, name, split, expected_instance_id=instance_id)
+    else:
+        hold = holds.hold(owner, scenario, kind, name, split)
     return {"owner": owner, **hold.to_json(), "synced": sync_touched(data, owner, [scenario])}
 
 
@@ -208,12 +229,15 @@ def add_to_scenario(data: DataAccess, owner: str, name: str, body: Mapping[str, 
     # under the lock that kept the collection from changing.
     # A concurrent release and delete can remove the collection after the hold commits; still sync the scenario.
     try:
-        _, tasks = collection_tasks(store, owner, name)
+        stored = {collection.name: collection for collection in store.task_collections.read_all(owner)}
+        if name not in stored:
+            raise CollectionNotFoundError(f"{owner!r} stores no collection {name!r}")
+        benchmark_counts = store.benchmark_counts(owner, collection_benchmarks(stored, name))
     except CollectionNotFoundError:
-        tasks = {}
+        benchmark_counts = {}
     holds = [
-        ScenarioHold(scenario, "benchmark", benchmark, split, len(item_ids), via=name)
-        for benchmark, item_ids in tasks.items()
+        ScenarioHold(scenario, "benchmark", benchmark, split, count, via=name)
+        for benchmark, count in benchmark_counts.items()
     ]
     return {
         "owner": owner,

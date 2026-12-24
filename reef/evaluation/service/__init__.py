@@ -7,5 +7,6 @@ a task's sandbox templates. ``harnesses`` turns a tree specification into a runn
 rollout, and ``calls`` keeps the model calls of a rollout and of its task's verifier. ``artifact_endpoint`` answers
 the rollouts' model calls from the evaluated artifact. ``task_templates`` holds the ``TaskTemplateBuilder`` contract
 (``evaluation.task_template_builder``), and ``trials`` the ``TrialObserver`` contract that reads each trial before
-the worker removes it (``evaluation.trial_observer``).
+the worker removes it (``evaluation.trial_observer``). ``rollout_preparer`` holds the ``RolloutPreparer`` contract,
+which prepares each attempt of a rollout and wraps the lab of its trial.
 """

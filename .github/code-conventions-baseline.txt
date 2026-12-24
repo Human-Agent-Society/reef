@@ -214,9 +214,7 @@ broad-except|reef/inference/engine_groups.py|1
 broad-except|reef/inference/engines/control.py|1
 broad-except|reef/inference/engines/sglang/engine.py|1
 broad-except|reef/inference/engines/sglang/lora_schema.py|1
-broad-except|reef/inference/remote/server.py|3
-broad-except|reef/inference/remote/server_control.py|1
-broad-except|reef/inference/remote/server_weights.py|1
+broad-except|reef/inference/remote/server.py|2
 broad-except|reef/inference/remote/service.py|2
 broad-except|reef/inference/residency.py|2
 broad-except|reef/inference/serving.py|2
