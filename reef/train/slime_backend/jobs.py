@@ -47,6 +47,11 @@ DRIVER_LOG = "driver.log"
 #: The exit status of a driver that could not release its workers, which can then still run. After a failed job or
 #: start, a driver that released its workers exits with 1 instead.
 RELEASE_FAILED_EXIT_STATUS = 4
+#: In the component's save root, the last job of a driver that took workers and has not confirmed their release:
+#: ``{"job": <job ID>}``. Only a process that holds the lock of the drivers (``DRIVER_LOCK_FILE``) uses the file. While
+#: it exists and no driver runs, no component starts a driver or archives a scenario. Only the driver removes it, or an
+#: operator who checked that the driver and its workers ended.
+UNRELEASED_DRIVER_FILE = "reef-unreleased-driver.json"
 #: The loss family that leaves the training signal to Slime (``reef.train.slime_backend.objectives.native``).
 SLIME_NATIVE_FAMILY = "slime"
 

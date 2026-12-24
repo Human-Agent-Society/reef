@@ -1,4 +1,5 @@
-"""Slime jobs in a process outside the server: ``python -m reef.train.slime_backend.driver JOB_DIRECTORY``.
+"""Slime jobs in a process outside the server:
+``python -m reef.train.slime_backend.driver JOB_DIRECTORY [LOCK_DESCRIPTOR]``.
 
 ``SlimeTrainingComponent`` starts the driver for a job, with the job's
 directory: ``job.json`` (the submitted job) and ``driver.json`` (the
@@ -17,6 +18,10 @@ placement or detaches from the serving session. The exit status is then 0 after 
 after SIGTERM. After a failed job or start, the driver releases them too, logs the error and exits with status 1.
 When the release fails or does not run to its end, it logs the error and exits with ``RELEASE_FAILED_EXIT_STATUS``.
 Only a complete release takes that status away, so repeated signals that prevent the release keep it.
+
+``LOCK_DESCRIPTOR`` is the open file with the component's lock of the drivers. The driver holds the lock until it ends,
+also when the component's process ended before. It writes ``UNRELEASED_DRIVER_FILE`` before it takes workers, and
+removes the file after their release. So a component that did not start this driver also knows if it released them.
 
 ``--dispose SAVE_ROOT LEASE RAY_ADDRESS NAMESPACE`` disposes the session that the
 save root records under ``LEASE``: the component runs it when it closes.
@@ -46,6 +51,7 @@ from reef.train.slime_backend.jobs import (
     DRIVER_RESULT_FILE,
     RELEASE_FAILED_EXIT_STATUS,
     ROLE_CONFIG_FILE,
+    UNRELEASED_DRIVER_FILE,
 )
 from reef.train.slime_backend.rollout_group import SERVING_FILE
 from reef.train.slime_backend.runner import SlimeWorkers, dispose_component_serving
@@ -64,12 +70,15 @@ def main(argv: Sequence[str] | None = None) -> None:
             Path(root), lease, ray_address=ray_address, namespace=namespace, timeout_s=DISPOSE_TIMEOUT_S
         )
         return
-    if len(arguments) != 1:
+    if len(arguments) not in (1, 2):
         raise SystemExit(
-            "usage: python -m reef.train.slime_backend.driver JOB_DIRECTORY\n"
+            "usage: python -m reef.train.slime_backend.driver JOB_DIRECTORY [LOCK_DESCRIPTOR]\n"
             "       python -m reef.train.slime_backend.driver --dispose SAVE_ROOT LEASE RAY_ADDRESS NAMESPACE"
         )
     directory = Path(arguments[0])
+    if len(arguments) == 2:
+        # A process that the driver starts can outlive it, and must not keep the lock.
+        os.set_inheritable(int(arguments[1]), False)
     job = read_job(directory)
     settings_value = read_json(directory / DRIVER_FILE)
     if settings_value is None:
@@ -90,6 +99,8 @@ def main(argv: Sequence[str] | None = None) -> None:
     closing = False
     # Made before the start, so the driver releases what an interrupted start took.
     workers = SlimeWorkers()
+    unreleased = directory.parent.parent / UNRELEASED_DRIVER_FILE
+    write_json(unreleased, {"job": job.job_id})
     # Ray's handler raises 15 or 1 at each signal, so repeated signals can end ``main`` before the release. Until the
     # workers are released, this call replaces every exit status. It runs no Python code that a signal could interrupt.
     atexit.register(os._exit, RELEASE_FAILED_EXIT_STATUS)
@@ -122,6 +133,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                 directory = directory.with_name(json.loads(request))
                 enter_job_directory(directory)
                 job = read_job(directory)
+                write_json(unreleased, {"job": job.job_id})
                 runner.prepare_next_job()
         finally:
             closing = True
@@ -149,6 +161,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         raise
     finally:
         if workers.is_released:
+            # First, so an error here keeps the exit status of a failed release.
+            unreleased.unlink(missing_ok=True)
             atexit.unregister(os._exit)
 
 

@@ -265,11 +265,22 @@ class SlimeJobRunner(SlimeJobs):
         return self.template
 
     def close_resources(self) -> None:
-        errors = []
+        """Close the algorithm, then release the workers, the engines and the GPUs (``release_workers``).
+
+        An error of ``algorithm.close`` is only logged, because it does not change whether the workers were released.
+        An interruption of that call is raised after the release.
+        """
         try:
             self.algorithm.close()
-        except Exception as exc:
-            errors.append(exc)
+        except Exception:
+            logger.exception("the algorithm of the loss family %s did not close", self.loss_family)
+        finally:
+            self.release_workers()
+
+    def release_workers(self) -> None:
+        """Release the critic, the actor, the engines and the driver's Ray resources. A failed release does not prevent
+        the next ones, and the first error is raised after them."""
+        errors = []
         for group in (self.critic_group, self.group):
             if group is not None:
                 try:
@@ -783,7 +794,8 @@ class SlimeWorkers:
     def close(self) -> None:
         """Release what ``start`` took. Only the first call does something.
 
-        An error or an interruption leaves ``is_released`` False, because a second release could not confirm more.
+        An error or an interruption leaves ``is_released`` False, because a second release could not confirm more. An
+        error of the algorithm's own ``close`` is only logged (``SlimeJobRunner.close_resources``).
         """
         if self._has_closed:
             return

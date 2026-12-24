@@ -1830,6 +1830,35 @@ def test_a_failed_worker_start_reports_that_its_release_failed(tmp_path, build_c
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("release_error", [None, RuntimeError("the workers did not end")])
+@pytest.mark.parametrize("error", [RuntimeError("the client did not close"), SystemExit(15)])
+def test_the_report_of_a_release_does_not_depend_on_the_algorithms_close(
+    tmp_path, build_calls, monkeypatch, caplog, error, release_error
+):
+    def fail_to_close():
+        raise error
+
+    workers = slime_runner.SlimeWorkers()
+    runner = workers.start(settings(), *first_job(tmp_path))
+    monkeypatch.setattr(runner.algorithm, "close", fail_to_close)
+    actor, critic = build_calls["groups"]
+    critic.release_error = release_error
+
+    is_interrupted = isinstance(error, SystemExit)
+    raised = release_error or (error if is_interrupted else None)
+    if raised is None:
+        workers.close()
+    else:
+        with pytest.raises(type(raised), match=str(raised)):
+            workers.close()
+
+    # Each release ran, also after an interruption. Only a call that completed confirms the release.
+    assert (actor.events[-1], critic.events[-1], build_calls["events"][-1]) == ("release", "release", "close")
+    assert workers.is_released is (raised is None)
+    assert ("the client did not close" in caplog.text) is not is_interrupted
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize("interrupted", ["reservation of the GPUs", "start of the workers", "return of the runner"])
 def test_the_workers_release_what_an_interrupted_start_took(tmp_path, build_calls, monkeypatch, interrupted):
     target, name = {
