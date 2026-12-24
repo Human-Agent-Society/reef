@@ -33,7 +33,9 @@ from reef.train.step_scheduling import StepScheduling
 from reef.train.task_rollouts import TooManyRolloutsFailedError, task_name
 
 #: The rollout a job trains and the job's steps through it, written before the workers train it. Slime's own loop
-#: writes it before it generates the rollout, and again before the save with the checkpoint's retention reward.
+#: writes it before it generates the rollout, and again before the save with the checkpoint's retention reward. For a
+#: task job, the loop also writes it when the rollout is generated, with ``result_count``: the number of rows that
+#: ``TASK_ROLLOUTS_FILE`` then has.
 ROLLOUT_FILE = "rollout.json"
 #: The settings a job's driver starts with, in the job's directory.
 DRIVER_FILE = "driver.json"

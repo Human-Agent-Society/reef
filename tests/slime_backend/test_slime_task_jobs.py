@@ -26,13 +26,19 @@ from reef.storage.data.training_job import TrainingJob
 from reef.storage.durable_files import read_json, write_json
 from reef.train.component import JobFailedWithMetricsError
 from reef.train.slime_backend import rollout_group as rollout_group_module
+from reef.train.slime_backend import runner as runner_module
 from reef.train.slime_backend.dataset import DATASET_FILE
 from reef.train.slime_backend.jobs import DRIVER_ERROR_FILE, ROLLOUT_FILE
 from reef.train.slime_backend.objectives.base import SlimeAlgorithm
 from reef.train.slime_backend.objectives.importance_sampling import ImportanceSamplingAlgorithm
 from reef.train.slime_backend.reef_adapters.training_job.storage import RetentionSettings
 from reef.train.slime_backend.rollout_group import SlimeRolloutGroup
-from reef.train.slime_backend.rollout_state import TASK_ROLLOUTS_FILE, TaskJobSource
+from reef.train.slime_backend.rollout_state import (
+    TASK_ROLLOUTS_FILE,
+    TaskJobSource,
+    read_task_rollout_results,
+    read_task_rollout_results_since,
+)
 from reef.train.task_rollouts import TooManyRolloutsFailedError
 
 OBJECTIVE = "slime_dataset"
@@ -388,6 +394,64 @@ def test_metrics_collection_failure_after_async_train_records_trained_steps(tmp_
         stack.component.run(job, directory)
     assert stack.component.saved(directory) == ()
     assert read_json(directory / DRIVER_ERROR_FILE) == {"metrics": {"trained_steps": 1}}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("is_generated", [True, False])
+def test_a_resumed_job_is_refused_first_only_for_a_rollout_that_was_generated(
+    tmp_path, task_stack, monkeypatch, is_generated
+) -> None:
+    """The first driver dies after a rollout with failures: once it is generated, or while it still generates."""
+    stack, events, group = task_stack
+    job = task_job(stack, tmp_path, count=2, harbor_overrides={"max_failed_fraction": 0.4})
+    directory = stack.component.job_directory("job-0")
+    directory.mkdir(parents=True)
+    group.queue_outcomes([(0, 1.0), (0, None)])
+
+    class DriverDied(BaseException):
+        """The end of the driver, which records nothing."""
+
+    def die(*arguments, **options):
+        raise DriverDied
+
+    with monkeypatch.context() as patch:
+        if is_generated:
+            patch.setattr(runner_module, "check_rollout_failure_rate", die)
+        else:
+            patch.setattr(runner_module, "read_task_rollout_results_since", die_after_first_read(die))
+        with pytest.raises(DriverDied):
+            stack.component.run(job, directory)
+    events.clear()
+    if is_generated:
+        with pytest.raises(TooManyRolloutsFailedError, match="1 of 2") as caught:
+            stack.component.run(job, directory)
+        assert caught.value.metrics["trained_steps"] == 0 and events == []
+    else:
+        group.queue_outcomes([(0, 1.0), (0, 1.0)])
+        # The two rollouts with rewards bring the fraction to 1 of 4, within the limit.
+        assert stack.component.run(job, directory)["trained_steps"] == 1
+
+
+def die_after_first_read(die):
+    """The reader of the results, which calls ``die`` on its second call: the read after the rollout generated."""
+    reads: list[int] = []
+
+    def read(directory: Path, offset: int):
+        reads.append(offset)
+        return die() if len(reads) == 2 else read_task_rollout_results_since(directory, offset)
+
+    return read
+
+
+@pytest.mark.unit
+def test_a_resumed_job_trains_after_a_driver_that_died_during_a_row(tmp_path, task_stack) -> None:
+    stack, _, _ = task_stack
+    job = task_job(stack, tmp_path, count=2)
+    directory = stack.component.job_directory("job-0")
+    directory.mkdir(parents=True)
+    (directory / TASK_ROLLOUTS_FILE).write_text('{"token": "t", "ta')
+    assert stack.component.run(job, directory)["trained_steps"] == 1
+    assert len(read_task_rollout_results(directory)) == 2
 
 
 @pytest.mark.unit

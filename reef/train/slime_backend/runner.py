@@ -77,6 +77,7 @@ from reef.train.slime_backend.rollout_state import (
     check_rollout_failure_rate,
     read_task_rollout_results,
     read_task_rollout_results_since,
+    remove_unfinished_rollout_row,
     task_job_metrics,
     untrained_rollout_metrics,
 )
@@ -607,7 +608,8 @@ class SlimeJobRunner(SlimeJobs):
         save a checkpoint, whose step counts the job's rollouts. With ``tasks``, a rollout whose cumulative unscored
         fraction (including earlier resumed drivers) exceeds ``tasks.harbor.max_failed_fraction`` raises
         ``TooManyRolloutsFailedError`` before training (``check_rollout_failure_rate``) while preserving any earlier
-        saved checkpoints. A rollout whose prompt groups cannot train fails the job with
+        saved checkpoints. When an earlier driver generated a rollout and stopped before it decided this, the loop
+        decides it before it generates another. A rollout whose prompt groups cannot train fails the job with
         ``JobFailedWithMetricsError`` (``check_rollout_can_train``). ``metrics["trained_steps"]`` reports the
         completed rollout count of the job, including when the loop raises ``JobFailedWithMetricsError``; on any
         other ``Exception``, the loop writes ``{"metrics": {"trained_steps": trained_steps}}`` to
@@ -628,6 +630,19 @@ class SlimeJobRunner(SlimeJobs):
         all_results: list[TaskRolloutResult] = []
         trained_steps = done
         try:
+            if tasks is not None:
+                remove_unfinished_rollout_row(directory)
+                earlier, results_offset = read_task_rollout_results_since(directory, results_offset)
+                all_results.extend(earlier)
+                started = read_json(directory / ROLLOUT_FILE)
+                # An earlier driver can stop after it generated a rollout and before it recorded a refusal. The results
+                # of a rollout that it did not finish decide nothing: the first of them can all be failures.
+                if started is not None and len(all_results) >= started.get("result_count", math.inf):
+                    check_rollout_failure_rate(
+                        all_results,
+                        max_failed_fraction=tasks.harbor.max_failed_fraction,
+                        task_names=[name for name, _ in tasks.tasks],
+                    )
             for index in range(done, total):
                 if self.stopping(directory):
                     break
@@ -649,6 +664,10 @@ class SlimeJobRunner(SlimeJobs):
                 if tasks is not None:
                     appended, results_offset = read_task_rollout_results_since(directory, results_offset)
                     all_results.extend(appended)
+                    write_json(
+                        directory / ROLLOUT_FILE,
+                        {"rollout_id": rollout_id, "step": step, "result_count": len(all_results)},
+                    )
                     new_results = [result for result in appended if result.token == tasks.token]
                     check_rollout_failure_rate(
                         all_results,

@@ -539,6 +539,19 @@ def read_task_rollout_results_since(directory: Path, offset: int) -> tuple[tuple
     return tuple(results), offset + len(chunk)
 
 
+def remove_unfinished_rollout_row(directory: Path) -> None:
+    """Remove a last line without its newline from ``TASK_ROLLOUTS_FILE``.
+
+    A driver that stopped during a write leaves such a line, and the next row would join it. Only the driver that holds
+    the job calls this, before it generates rollouts.
+    """
+    path = directory / TASK_ROLLOUTS_FILE
+    if not path.exists():
+        return
+    with path.open("r+b") as handle:
+        handle.truncate(handle.read().rfind(b"\n") + 1)
+
+
 def read_task_rollout_results(directory: Path) -> tuple[TaskRolloutResult, ...]:
     """The results in the job directory's ``TASK_ROLLOUTS_FILE``, in the order the rollouts ended.
 
