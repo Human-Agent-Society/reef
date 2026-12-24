@@ -9,10 +9,11 @@ from collections.abc import Mapping
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
+from tests.support.polling import wait_until
 
 from reef.core.http.web import service_application
 from reef.core.work.queue import NewWork, WorkItem
-from reef.execution.workers import QueueWorker, ServiceWorkers
+from reef.execution.workers import IntervalWorker, QueueWorker, ServiceWorker, ServiceWorkers
 from reef.protocol.base import JsonValue
 from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
@@ -212,3 +213,127 @@ def test_queue_worker_clears_finished_threads_and_signals_slot_freed(tmp_path) -
     worker.slot_freed.clear()
     worker.begin_stop()
     assert worker.slot_freed.is_set()
+
+
+class PlainWorker(ServiceWorker):
+    """A direct subclass that keeps the default ``drain``; it records each call in ``calls``."""
+
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+
+    def start(self) -> None:
+        self.calls.append("start")
+
+    def begin_stop(self) -> None:
+        self.calls.append("begin_stop")
+
+    def stop(self) -> None:
+        self.calls.append("stop")
+
+
+class BlockedRounds(IntervalWorker):
+    """Each round sets ``running``, waits for ``release`` and then adds "round ended" to ``calls``. ``grace_periods``
+    holds the seconds that each ``drain`` got."""
+
+    def __init__(self, calls: list[str]) -> None:
+        super().__init__(thread_name="test-blocked", interval_seconds=60.0, round_error="the round failed")
+        self.calls = calls
+        self.grace_periods: list[float] = []
+        self.running = threading.Event()
+        self.release = threading.Event()
+
+    def run_round(self) -> None:
+        self.running.set()
+        self.release.wait(10.0)
+        self.calls.append("round ended")
+
+    def drain(self, grace_seconds: float) -> bool:
+        self.grace_periods.append(grace_seconds)
+        return super().drain(grace_seconds)
+
+
+def test_the_default_drain_begins_to_stop_and_cannot_tell_whether_work_runs() -> None:
+    worker = PlainWorker()
+    assert worker.drain(5.0) is False
+    assert worker.calls == ["begin_stop"]
+
+
+@pytest.mark.parametrize("grace_seconds", [-1, float("nan"), float("inf"), True, "1"])
+def test_a_refused_grace_period_stops_nothing(grace_seconds) -> None:
+    worker = PlainWorker()
+    group = ServiceWorkers()
+    group.add(worker)
+    for operation in (worker.drain, group.drain, lambda value: group.stop(grace_seconds=value)):
+        with pytest.raises(ValueError, match="grace_seconds"):
+            operation(grace_seconds)
+    assert worker.calls == [] and group.snapshot() == (worker,)
+
+
+@pytest.mark.parametrize("slots", [1, 3])
+def test_a_group_drains_all_workers_within_one_time_and_keeps_them(tmp_path, slots) -> None:
+    items = _make_worker(tmp_path, slots=slots)
+    rounds = BlockedRounds([])
+    for number in range(slots + 2):
+        items.queue.append(NewWork("evaluations", f"item-{number}", "scenario-1", "rollout", {}))
+    group = ServiceWorkers()
+    group.add(rounds)
+    group.add(items)
+    group.start()
+    try:
+        assert rounds.running.wait(5.0)
+        wait_until(lambda: len(items.queue.items("evaluations", states=("running", "assigned"))) == slots)
+        assert group.drain(0.2) is False
+        # The workers share the time: the first one used all of it.
+        assert rounds.grace_periods == [0.0]
+        items.release_item.set()
+        assert items.drain(5.0) is True
+        assert group.drain(0) is False
+        assert [worker for worker in group.snapshot() if not worker.drain(0)] == [rounds]
+        rounds.release.set()
+        assert group.drain(5.0) is True
+        assert group.snapshot() == (rounds, items)
+        # The drain took none of the items that waited.
+        assert len(items.queue.items("evaluations", states=("queued",))) == 2
+    finally:
+        items.release_item.set()
+        rounds.release.set()
+        group.stop()
+    assert group.snapshot() == ()
+
+
+def test_a_worker_whose_drain_raises_did_not_drain_and_the_others_still_drain(tmp_path, monkeypatch, caplog) -> None:
+    items, broken = _make_worker(tmp_path), PlainWorker()
+    group = ServiceWorkers()
+    group.add(items)
+    group.add(broken)
+    group.start()
+
+    def fail_drain(grace_seconds: float) -> bool:
+        raise RuntimeError("drain boom")
+
+    monkeypatch.setattr(broken, "drain", fail_drain)
+    assert group.drain(5.0) is False
+    assert items.thread is None
+    assert "a service worker could not drain" in caplog.text and "drain boom" in caplog.text
+    group.stop()
+
+
+def test_an_empty_group_is_drained() -> None:
+    assert ServiceWorkers().drain(0) is True
+
+
+def test_a_limited_stop_ends_a_round_before_it_stops_the_worker_added_first() -> None:
+    # The control lease's publisher relies on this: its stop must not release the lease while a round still runs.
+    first = PlainWorker()
+    rounds = BlockedRounds(first.calls)
+    group = ServiceWorkers()
+    group.add(first)
+    group.add(rounds)
+    group.start()
+    assert rounds.running.wait(5.0)
+    releaser = threading.Timer(0.2, rounds.release.set)
+    releaser.start()
+    group.stop(grace_seconds=0.05)
+    releaser.join()
+    assert first.calls == ["start", "begin_stop", "round ended", "stop"]
+    assert group.snapshot() == ()

@@ -23,7 +23,8 @@ own builds them the same way. A plugin does not need this module: it needs the m
   ``authorized_caller``. ``PublicRoute``, ``Route``, and ``RouteTarget`` describe the route and target passed to
   ``RequestAuthorizer.authorize``.
 - The services and their workers: ``SERVICE_NAMES``, ``ServiceSet`` and ``ServiceWorkers`` say which services a
-  process runs and hold their background workers. ``DataExport`` is the export of the data queue, whose worker is
+  process runs and hold their background workers. ``ServiceWorkers.drain`` takes no new work and waits a limited
+  time for the running work, before ``stop``. ``DataExport`` is the export of the data queue, whose worker is
   ``DataWorker`` in ``reef.plugins.work_queue``.
 - The backends from the settings: ``RuntimeRegistry`` builds the serving runtime, ``training_deployment_for``,
   ``training_backend_facts`` and ``build_training_component`` the training backend, ``recipe_host`` and

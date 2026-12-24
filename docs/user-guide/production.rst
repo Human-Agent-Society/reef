@@ -148,6 +148,21 @@ If you manage an ``AppRunner``, call ``await runner.cleanup()`` in a ``finally``
 even if ``await runner.setup()`` fails. You own any inference handler you pass
 to the combined app.
 
+To let running work end before you stop the app, drain its workers first:
+
+.. code-block:: python
+
+   import asyncio
+
+   from reef.assembly import get_dispatcher
+
+   drained = await asyncio.to_thread(get_dispatcher(app).workers.drain, 60.0)
+   await runner.cleanup()
+
+The workers take no new work, and the call waits at most 60 seconds for the work that runs. ``drained`` is
+``True`` when no running work is left. A drain is the first part of a stop: the workers do not take work again.
+``get_dispatcher`` works with the combined app and with the control app.
+
 Route the requests
 ~~~~~~~~~~~~~~~~~~
 

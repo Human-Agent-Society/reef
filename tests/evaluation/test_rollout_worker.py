@@ -715,6 +715,16 @@ def test_a_stopping_worker_returns_once_the_store_keeps_its_last_call():
 
 
 @pytest.mark.unit
+def test_a_drain_is_true_only_once_the_store_keeps_each_call():
+    worker = ServedWorker(memory_coordination().work_queue, UnreachableEndpoints(), worker_id="w")
+    worker.pending_calls.add()
+    assert worker.drain(0.05) is False
+    worker.pending_calls.done()
+    assert worker.drain(0) is True
+    worker.stop()
+
+
+@pytest.mark.unit
 def test_the_count_of_agent_calls_is_complete_when_the_store_keeps_each_counted_call():
     def ended(counts: object) -> WorkItem:
         value = rollout()

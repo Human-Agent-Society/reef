@@ -286,7 +286,8 @@ class PendingCalls:
 
     Values: ``count`` is their number, an integer from 0. ``changed`` guards it and wakes the threads that wait for a
     lower count. Operations: ``add`` counts one more call; ``done`` counts one less and wakes the waiting threads;
-    ``wait_at_most(limit)`` returns when ``count`` is at most ``limit``.
+    ``wait_at_most(limit)`` returns True when ``count`` is at most ``limit``, or False when ``timeout_seconds`` ends
+    first.
 
     Purpose: the worker gives one to each ``RolloutCalls``. A rollout that ends waits while more than
     ``MAX_PENDING_CALLS`` calls wait, and the worker's ``stop`` waits until none waits, before its process closes
@@ -306,9 +307,9 @@ class PendingCalls:
             self.count -= 1
             self.changed.notify_all()
 
-    def wait_at_most(self, limit: int) -> None:
+    def wait_at_most(self, limit: int, *, timeout_seconds: float | None = None) -> bool:
         with self.changed:
-            self.changed.wait_for(lambda: self.count <= limit)
+            return self.changed.wait_for(lambda: self.count <= limit, timeout=timeout_seconds)
 
 
 class RolloutCalls(CaptureObserver):

@@ -137,11 +137,24 @@ class ServiceSet:
         return "harness" in self.names
 
 
+def check_grace_seconds(grace_seconds: float) -> float:
+    """``grace_seconds`` as a float; raise ``ValueError`` unless it is a finite number from 0."""
+    if (
+        isinstance(grace_seconds, bool)
+        or not isinstance(grace_seconds, (int, float))
+        or not math.isfinite(grace_seconds)
+        or grace_seconds < 0
+    ):
+        raise ValueError(f"grace_seconds must be a finite non-negative number, got {grace_seconds!r}")
+    return float(grace_seconds)
+
+
 class ServiceWorker(ABC):
     """A worker that a service runs in the background until it stops.
 
     Purpose: ``ServiceWorkers`` starts it with the process (``start``) and stops it before the process ends
-    (``begin_stop``, then ``stop``). ``stop`` waits for the worker's thread and releases what the worker owns.
+    (``begin_stop``, then ``stop``). ``stop`` waits for the worker's thread and releases what the worker owns. Before
+    ``stop``, ``drain`` waits a limited time for the worker's work and releases nothing.
     """
 
     @abstractmethod
@@ -153,6 +166,24 @@ class ServiceWorker(ABC):
         each call after the first changes nothing. ``stop`` still stops the worker. The default does nothing, so
         ``stop`` alone stops the worker."""
         return
+
+    def drain(self, grace_seconds: float) -> bool:
+        """Begin to stop (``begin_stop``), and wait at most ``grace_seconds`` for the work that the worker took. Return
+        True when nothing is left to wait for: none of the worker's threads runs an item, and its last round ended.
+        Return False when some work still runs, or when the class cannot tell.
+
+        ``begin_stop`` decides whether a running item finishes or goes back to its queue. A worker that must run until
+        ``stop``, such as the one that renews the control lease, has no such work and returns True. After True, the
+        worker still keeps what it owns, such as a lease, or a training component that goes on with a job whose item
+        went back: ``stop``, which the caller still calls, releases it. An item whose end the store refused stays held
+        until its lease expires.
+
+        A caller can drain again, and ``drain(0)`` does not wait. ``grace_seconds`` is a finite number from 0; else
+        ``ValueError``, and the worker does not begin to stop. Do not call it on a thread of the worker. The default
+        returns False at once, because this class knows no thread, so a direct subclass overrides it."""
+        check_grace_seconds(grace_seconds)
+        self.begin_stop()
+        return False
 
     def health_snapshot(self, *, max_poll_age_seconds: float | None = None) -> dict[str, object]:
         """Report this worker's health for service ``/healthz`` probes."""
@@ -209,15 +240,32 @@ class IntervalWorker(ServiceWorker):
         self.stopped.set()
         self.woken.set()
 
+    def drain(self, grace_seconds: float) -> bool:
+        """Begin to stop, and wait at most ``grace_seconds`` for the current round (``ServiceWorker.drain``). Return
+        whether the thread ended."""
+        grace = check_grace_seconds(grace_seconds)
+        self.begin_stop()
+        thread = self.thread
+        # Thread.start can fail before the operating system assigns an identifier.
+        if thread is None or thread.ident is None:
+            return True
+        thread.join(timeout=grace)
+        if thread.is_alive():
+            return False
+        self.thread = None
+        return True
+
     def stop(self) -> None:
         """End the thread after its current round, and wait for it. A subclass whose ``begin_stop`` does more
         calls it first."""
         self.stopped.set()
         self.woken.set()
-        if self.thread is not None:
+        # One read: a drain on another thread can clear ``thread``.
+        thread = self.thread
+        if thread is not None:
             # Thread.start can fail before the operating system assigns an identifier.
-            if self.thread.ident is not None:
-                self.thread.join()
+            if thread.ident is not None:
+                thread.join()
             self.thread = None
 
     def run(self) -> None:
@@ -429,19 +477,13 @@ class QueueWorker(ServiceWorker):
         self.slot_freed.set()
 
     def drain(self, grace_seconds: float) -> bool:
-        """Stop taking new work and wait up to ``grace_seconds`` for running threads to finish.
+        """Stop taking new work and wait up to ``grace_seconds`` for running threads to finish
+        (``ServiceWorker.drain``).
 
-        Return True when the worker thread and all item threads exited before the deadline.
+        Return True when the worker thread, all item threads and the lease renewals ended before the deadline.
         """
-        if (
-            isinstance(grace_seconds, bool)
-            or not isinstance(grace_seconds, (int, float))
-            or not math.isfinite(grace_seconds)
-            or grace_seconds < 0
-        ):
-            raise ValueError(f"grace_seconds must be a finite non-negative number, got {grace_seconds!r}")
+        deadline = time.monotonic() + check_grace_seconds(grace_seconds)
         self.begin_stop()
-        deadline = time.monotonic() + float(grace_seconds)
         worker_thread = self.thread
         if worker_thread is not None:
             worker_thread.join(timeout=max(0.0, deadline - time.monotonic()))
@@ -750,6 +792,28 @@ class ServiceWorkers:
                 # A shutdown hook calls this, and a hook that raises would skip the cleanup that stops the workers.
                 logger.exception("a service worker could not begin to stop")
 
+    def drain(self, grace_seconds: float) -> bool:
+        """Let every worker begin to stop, then wait at most ``grace_seconds`` for all of them together
+        (``ServiceWorker.drain``), the last added first. Return whether every worker drained.
+
+        A drain is the first part of a stop, not a pause: no worker takes work again. The group keeps its workers and
+        they keep what they own, such as the control lease, so the process can still answer requests and report the
+        result before it calls ``stop``. A caller can drain again. To find the workers that still run, call
+        ``drain(0)`` of each worker in ``snapshot``. A worker whose drain raises did not drain, and the log keeps its
+        error. A worker that is added later is not part of this drain. The call blocks its thread, so an async host
+        runs it on another one. Raise ``ValueError`` as ``ServiceWorker.drain``."""
+        deadline = time.monotonic() + check_grace_seconds(grace_seconds)
+        self.begin_stop()
+        drained = True
+        for worker in reversed(self.snapshot()):
+            try:
+                ended = worker.drain(max(0.0, deadline - time.monotonic()))
+            except Exception:
+                logger.exception("a service worker could not drain")
+                ended = False
+            drained = drained and ended
+        return drained
+
     def health(self, *, max_poll_age_seconds: float | None = None) -> dict[str, object]:
         """Aggregate worker health for HTTP ``/healthz`` responses."""
         snapshots = [worker.health_snapshot(max_poll_age_seconds=max_poll_age_seconds) for worker in self.snapshot()]
@@ -759,18 +823,13 @@ class ServiceWorkers:
     def stop(self, *, grace_seconds: float | None = None) -> None:
         """Stop every worker and empty the group. Every worker begins to stop first, the last added first; then each
         one stops in the same order. So a worker whose stop waits does not delay ``begin_stop`` of a worker added
-        before it. When ``grace_seconds`` is set, share one drain deadline across ``QueueWorker`` instances.
-        Raise the first error after all attempts."""
-        if grace_seconds is not None and (
-            isinstance(grace_seconds, bool)
-            or not isinstance(grace_seconds, (int, float))
-            or not math.isfinite(grace_seconds)
-            or grace_seconds < 0
-        ):
-            raise ValueError(f"grace_seconds must be a finite non-negative number, got {grace_seconds!r}")
+        before it. When ``grace_seconds`` is set, the ``QueueWorker`` instances share that time to drain, and one that
+        does not drain in it stays in the group for a later ``stop``, with a ``TimeoutError``. Every other worker stops
+        without a limit, so that the control lease is not released while a round still runs; ``drain`` first waits a
+        limited time for those too. Raise the first error after all attempts."""
+        deadline = None if grace_seconds is None else time.monotonic() + check_grace_seconds(grace_seconds)
         with self.lock:
             workers, self.workers, self.started = list(self.workers), [], False
-        deadline = None if grace_seconds is None else time.monotonic() + float(grace_seconds)
         errors: list[BaseException] = []
         incomplete: list[ServiceWorker] = []
         for worker in reversed(workers):
@@ -815,5 +874,6 @@ __all__ = [
     "ServiceWorker",
     "ServiceWorkers",
     "WorkerStoppedError",
+    "check_grace_seconds",
     "service_names",
 ]
