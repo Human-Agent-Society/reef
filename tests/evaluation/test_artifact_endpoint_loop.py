@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import gc
 import http.client
 import json
 import socket
@@ -19,6 +20,13 @@ from reef.evaluation.service import artifact_endpoint_server
 from reef.evaluation.service.artifact_endpoint import ArtifactEndpoint
 from reef.evaluation.service.artifact_endpoint_server import OpenedStream
 from reef.harness.capture import CaptureObserver, SharedCaptureProxy
+
+
+@pytest.fixture(autouse=True)
+def collect_tasks_of_earlier_tests() -> None:
+    """Collect the tasks that the closed loops of earlier tests left, so that asyncio logs their destruction before
+    this test and not in the log that this test checks."""
+    gc.collect()
 
 
 def post_json(url: str, payload: dict, route: str = "/v1/chat/completions") -> tuple[int, bytes]:

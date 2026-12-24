@@ -94,14 +94,23 @@ def is_terminal_sse_payload(path: str, data: str, payload: Mapping[str, Any] | N
 def sse_payloads(frame: bytes) -> list[str]:
     """The payloads of one SSE ``frame``: ``frame_payloads``, also for data of several lines that json cannot read.
 
-    ``frame_payloads`` reads data of several lines as one JSON value first, and raises when json cannot read it at all
-    (``JSON_READ_ERRORS``). Such data is not one value that Reef can read, so each of its lines is a payload, as for
-    other data of several lines that is not one JSON value.
+    ``frame_payloads`` reads data of several lines as one JSON value first, and raises when json cannot read it
+    (``JSON_READ_ERRORS``). The data is then read again with each integer kept as text, so that its digits do not
+    count. Data that is one JSON value stays one payload, which parses to None, so a line inside it is never an event
+    of its own. Other data is read line by line, as ``frame_payloads`` reads it. Data nested too deep to read is one
+    payload, because where its values end is not known.
     """
     try:
         return frame_payloads(frame)
     except JSON_READ_ERRORS:
-        return frame_data(frame).split("\n")
+        data = frame_data(frame)
+    try:
+        json.loads(data, parse_int=str)
+    except json.JSONDecodeError:
+        return data.split("\n")
+    except RecursionError:
+        return [data]
+    return [data]
 
 
 def frame_ends_stream(path: str, frame: bytes) -> bool:
