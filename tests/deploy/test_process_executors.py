@@ -217,9 +217,11 @@ def test_probe_runs_with_service_environment_and_cwd_and_has_a_deadline(tmp_path
     try:
         worker.start()
         assert worker.probe("worker")
-        # The command ends well before the default limit, so only the requested limit makes this probe fail.
-        service["ready"] = "sleep 2"
+        # The command ends well before the default limit, so only the requested limit makes this probe fail. The
+        # probe then stops the command, which makes no file.
+        service["ready"] = "sleep 3; touch finished"
         assert not worker.probe("worker", timeout=0.1)
+        assert not (tmp_path / "finished").exists()
     finally:
         worker.shutdown(grace=0)
 
