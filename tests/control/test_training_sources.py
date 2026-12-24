@@ -42,9 +42,9 @@ def test_only_train_uses_of_this_scenario_contribute_and_memberships_can_overlap
     ]
     assert TrainingRequest.from_json(saved.to_json(), request_id="fit") == saved
     assert "sources" not in request_parameter(saved)
-    assert replay_selection(request, sets, saved) == saved
+    assert replay_selection(request, sets, saved, None) == saved
     with pytest.raises(RecordConflictError):
-        replay_selection(request, sets[:1], saved)
+        replay_selection(request, sets[:1], saved, None)
 
 
 @pytest.mark.parametrize("positions", [[0, 0], [True], [-1], [1], [], [0, 2]])
@@ -82,9 +82,9 @@ def test_repeat_is_kept_with_the_selection_and_compared_on_a_retry():
     ]
     stored = TrainingRequest.from_json(saved.to_json(), request_id="fit")
     assert stored.repeated_samples == saved.repeated_samples
-    assert replay_selection(request, sets, stored) == saved
+    assert replay_selection(request, sets, stored, None) == saved
     with pytest.raises(RecordConflictError):
-        replay_selection(request, request_sets([{"name": "short", "repeat": 4}, {"name": "long"}]), stored)
+        replay_selection(request, request_sets([{"name": "short", "repeat": 4}, {"name": "long"}]), stored, None)
 
 
 def test_a_fraction_selects_that_share_and_the_same_one_for_the_same_request():
@@ -113,7 +113,7 @@ def test_a_fraction_above_one_trains_a_share_one_time_more():
         assert stored == saved
         assert "extra_positions" not in request_parameter(saved)
         # A retry keeps the share that the first send chose.
-        assert replay_selection(request, sets, stored) == saved
+        assert replay_selection(request, sets, stored, None) == saved
 
 
 def test_a_repeat_has_no_upper_limit():
@@ -221,9 +221,9 @@ def test_a_group_that_the_recipe_makes_of_two_sets_needs_one_repeat():
 def test_a_retry_of_a_request_without_sources_cannot_add_a_repeat():
     saved = TrainingRequest("fit", "", "", id="fit", samples=("a",))
     request = TrainingRequest("fit", "", "", id="fit")
-    assert replay_selection(request, request_sets([{"name": "one"}]), saved) == saved
+    assert replay_selection(request, request_sets([{"name": "one"}]), saved, None) == saved
     with pytest.raises(RecordConflictError):
-        replay_selection(request, request_sets([{"name": "one", "repeat": 2}]), saved)
+        replay_selection(request, request_sets([{"name": "one", "repeat": 2}]), saved, None)
 
 
 def test_the_group_of_an_upload_does_not_keep_its_share_together():
