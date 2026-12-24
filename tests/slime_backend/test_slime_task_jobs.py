@@ -455,16 +455,18 @@ def test_a_refusal_of_a_surviving_driver_stops_its_replacement(
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("after", ["", "\n"])
-def test_a_damaged_rollout_file_does_not_hide_the_refusal(tmp_path, caplog, after) -> None:
-    """A driver stopped while it wrote a rollout; with ``after``, another line follows the incomplete one."""
+@pytest.mark.parametrize(
+    ("last", "is_damaged"), [('{"token": "t", "ta', False), ('{"token": "t", "ta\n', True), ("null\n", True)]
+)
+def test_a_damaged_rollout_file_does_not_hide_the_refusal(tmp_path, caplog, last, is_damaged) -> None:
+    """A last row without its newline is one that a driver did not finish. Any other row must be a rollout."""
     row = {"token": "t", "task": "task-0", "group_index": 0, "reward": 1.0, "assembled": True, "error": ""}
-    (tmp_path / TASK_ROLLOUTS_FILE).write_text(json.dumps(row) + '\n{"token": "t", "ta' + after)
+    (tmp_path / TASK_ROLLOUTS_FILE).write_text(json.dumps(row) + "\n" + last)
     metrics = {"rollout_rewards": {"task-0": []}, "failed_rollouts": 3, "trained_steps": 1}
     write_json(tmp_path / DRIVER_REFUSAL_FILE, {"error": "3 of 4", "metrics": metrics})
     recorded = recorded_refusal(tmp_path)
     assert recorded is not None and str(recorded) == "3 of 4" and recorded.metrics["trained_steps"] == 1
-    if after:
+    if is_damaged:
         assert recorded.metrics == metrics and "could not read the rollouts" in caplog.text
     else:
         assert recorded.metrics["rollout_rewards"] == {"task-0": [1.0]} and not caplog.records

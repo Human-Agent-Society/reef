@@ -530,6 +530,8 @@ def read_task_rollout_results_since(directory: Path, offset: int) -> tuple[tuple
         if not line:
             continue
         record = json.loads(line)
+        if not isinstance(record, dict):
+            raise ValueError(f"expected a JSON object in each line of {path}")
         cause = record.get("cause")
         if isinstance(cause, str) and cause and cause not in ROLLOUT_FAILURE_CAUSES:
             record = {**record, "cause": OTHER_FAILURE_CAUSE}
