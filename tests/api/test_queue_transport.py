@@ -14,6 +14,7 @@ from urllib.parse import quote
 import httpx
 import pytest
 from aiohttp.test_utils import TestClient
+from sqlalchemy import update
 from tests.support.queue_transport import headers, queue_server, remote
 
 from reef.control.workers.serving import QueueStartupReporter
@@ -413,8 +414,15 @@ def test_job_experiment_metadata_uses_the_same_parser_for_workers_and_producers(
 def expire_lease(local: SQLWorkQueue, item: WorkItem) -> WorkItem:
     """``item`` as the queue keeps it once its lease ended a second ago. So the test needs no short lease, which a
     slow machine loses before the test means it to."""
-    extended_at = time.time() - local.lease_seconds - 1
-    return local.extend_lease(item.queue, item.id, item.worker_id, claim=item, now=extended_at)
+    expired = replace(item, lease_expires_at=time.time() - 1)
+    # No operation shortens a lease, so the row is written directly.
+    with local.database.connection(write=True) as connection:
+        connection.execute(
+            update(local.table)
+            .where(local.table.c.queue == item.queue, local.table.c.item_id == item.id)
+            .values(lease_expires_at=expired.lease_expires_at)
+        )
+    return expired
 
 
 def test_expired_claim_cannot_renew_or_overwrite_a_new_attempt_with_the_same_worker_id(tmp_path):

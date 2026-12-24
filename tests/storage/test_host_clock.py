@@ -2,18 +2,19 @@
 
 import asyncio
 import time
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from threading import Event
 
 import pytest
 from sqlalchemy.exc import OperationalError
+from tests.support.polling import wait_until
 from tests.support.queue_transport import queue_server, remote
 
 from reef.core.work.data import DATA_IMPORT_KIND
 from reef.core.work.queue import NewWork
 from reef.storage.coordination import clock
 from reef.storage.coordination.clock import HostClock
-from reef.storage.sql.coordination.database import PostgresCoordinationDatabase
+from reef.storage.sql.coordination.database import PostgresCoordinationDatabase, SQLiteCoordinationDatabase
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 
 pytestmark = pytest.mark.unit
@@ -63,59 +64,50 @@ def test_services_with_wrong_clocks_agree_on_the_items_in_postgres(postgres_conf
         assert (backlog.ready, backlog.waiting, backlog.held) == (0, 1, 1)
 
 
-def test_a_claim_that_samples_the_clock_again_gets_a_whole_lease(postgres_config):
+def test_no_caller_waits_for_a_sample_and_a_failed_one_is_taken_again_later(postgres_config, monkeypatch):
     url, schema = postgres_config
     with closing(PostgresCoordinationDatabase(url, schema=schema)) as database:
-        queue = SQLWorkQueue(database, lease_seconds=30)
-        # The last sample is due again and an hour behind the server.
         started = time.monotonic() - 120
         database.clock.record(started, started, time.time() - 3600)
-        assert database.clock.due
-        queue.append(NewWork("jobs", "a", "math", "job", {}), now=0)
-        database.clock.record(started, started, time.time() - 3600)
-        taken = queue.take("jobs", "w", ["job"])
-        assert taken is not None and taken.lease_expires_at > queue.current_time()
-        assert queue.start("jobs", "a", "w").state == "running"
-
-
-def test_a_due_clock_is_sampled_once_and_a_failed_sample_waits(postgres_config, monkeypatch):
-    url, schema = postgres_config
-    with closing(PostgresCoordinationDatabase(url, schema=schema)) as database:
-        samples: list[float] = []
         sample_clock = database.sample_clock
+        sampling, answered = Event(), Event()
+        samples: list[str] = []
 
-        def counted(connection) -> None:
-            samples.append(time.monotonic())
-            sample_clock(connection)
-
-        def refused(connection) -> None:
-            samples.append(time.monotonic())
+        def stalled(connection) -> None:
+            samples.append("stalled")
+            sampling.set()
+            answered.wait(10)
             raise OperationalError("SELECT", {}, Exception("the server went away"))
 
-        started = time.monotonic() - 120
-        database.clock.record(started, started, time.time() - 3600)
-        monkeypatch.setattr(database, "sample_clock", refused)
-        # The earlier sample stays in use, and the next calls do not wait for a server that does not answer.
-        for _ in range(3):
-            assert database.current_time() == pytest.approx(time.time() - 3480, abs=30)
-        assert len(samples) == 1
-        monkeypatch.setattr(database, "sample_clock", counted)
+        def finished() -> bool:
+            return not database.clock_lock.locked()
+
+        monkeypatch.setattr(database, "sample_clock", stalled)
+        # The server does not answer, so each call uses the earlier sample.
+        assert database.current_time() == pytest.approx(time.time() - 3480, abs=30)
+        assert sampling.wait(10)
         database.next_sample_at = 0.0
-        # A thread that asks while a transaction of its own holds a connection does not need a second one of the pool.
-        with database.read(), ThreadPoolExecutor(8) as threads:
-            times = list(threads.map(lambda _: database.current_time(), range(8)))
-        assert times == pytest.approx([time.time()] * 8, abs=30)
-        assert len(samples) == 2
-        # Every other write waits for the counter, so its holder takes no sample, also when one is due.
+        assert database.current_time() == pytest.approx(time.time() - 3480, abs=30)
+        assert samples == ["stalled"]
+        answered.set()
+        wait_until(finished)
+        monkeypatch.setattr(database, "sample_clock", sample_clock)
+        database.next_sample_at = time.monotonic() + 60
+        assert database.current_time() == pytest.approx(time.time() - 3480, abs=30) and finished()
+        database.next_sample_at = 0.0
+        database.current_time()
+        wait_until(lambda: not database.clock.due)
+        assert database.current_time() == pytest.approx(time.time(), abs=30)
+
+
+def test_a_lease_extension_never_shortens_the_lease():
+    with closing(SQLiteCoordinationDatabase(None)) as database:
         queue = SQLWorkQueue(database, lease_seconds=30)
-        queue.append(NewWork("jobs", "a", "math", "job", {}))
-        with queue.transaction() as bound:
-            database.clock.record(started, started, time.time() - 3600)
-            assert bound.current_time() == pytest.approx(time.time() - 3480, abs=30)
-            bound.write_metadata("jobs", "a", "note", "kept")
-        assert len(samples) == 2 and database.clock.due
-        queue.write_metadata("jobs", "a", "note", "changed")
-        assert len(samples) == 3
+        queue.append(NewWork("jobs", "a", "math", "job", {}), now=1000.0)
+        taken = queue.take("jobs", "w", ["job"], now=1000.0)
+        # The clock was set back by ten seconds after the claim.
+        assert queue.extend_lease("jobs", "a", "w", now=990.0).lease_expires_at == taken.lease_expires_at == 1030.0
+        assert queue.extend_lease("jobs", "a", "w", now=1010.0).lease_expires_at == 1040.0
 
 
 def test_a_queue_client_takes_the_time_of_the_data_service_from_its_claims(tmp_path, monkeypatch):

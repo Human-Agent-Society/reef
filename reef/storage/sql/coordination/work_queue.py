@@ -100,8 +100,6 @@ class SQLWorkQueue(SQLWorkQueueBase):
         The yielded queue has this queue's settings and is valid only in the context. Exceptions roll back
         every operation, including a caught failure inside a nested queue operation. No network work belongs here.
         """
-        # A due sample of the time is taken here, because the operations inside the transaction take none.
-        self.database.current_time()
         with self.database.write(WORK_SEQUENCE) as (connection, counter):
             database = TransactionCoordinationDatabase(self.database, connection, counter)
             bound = SQLWorkQueue(
@@ -526,7 +524,7 @@ class SQLWorkQueue(SQLWorkQueueBase):
         with self.database.write(WORK_SEQUENCE) as (connection, counter):
             if now is None:
                 # The wait for the counter can be longer than a lease, which starts now.
-                moment = self.database.transaction_time()
+                moment = self.database.current_time()
             found = connection.execute(query, {**look, "look_moment": moment}).mappings().first()
             if found is None:
                 return None
@@ -555,11 +553,12 @@ class SQLWorkQueue(SQLWorkQueueBase):
         self, queue: str, item_id: str, worker_id: str, *, claim: WorkItem | None = None, now: float | None = None
     ) -> WorkItem:
         moment = self.database.moment(now)
-        lease_expires_at = moment + self.lease_seconds
         # A lease extension numbers no change, so it takes no counter. ``held`` locks the item's row (PostgreSQL) or
         # the database (SQLite), so no other write changes the item between the check and the update.
         with self.database.connection(write=True) as connection:
             item = self.held(connection, queue, item_id, worker_id, moment, claim=claim)
+            # A clock that was set back must not take time from the lease that the worker counts on.
+            lease_expires_at = max(moment + self.lease_seconds, item.lease_expires_at or 0.0)
             connection.execute(
                 update(self.table).where(*self.key(item.queue, item.id)).values(lease_expires_at=lease_expires_at)
             )
@@ -840,10 +839,8 @@ class SQLWorkQueue(SQLWorkQueueBase):
         require_text(name, "name")
         if name == RUN_SCOPE:
             raise ValueError(f"{name} is reserved for queue assignments")
-        # A due sample of the time is taken before the transaction, which other writers wait for.
-        self.database.current_time()
         with self.database.write(WORK_SEQUENCE) as (connection, counter):
-            moment = self.database.transaction_time()
+            moment = self.database.current_time()
             if lease is None:
                 item = self.row(connection, queue, item_id, lock=True)
             elif isinstance(lease, WorkItem):

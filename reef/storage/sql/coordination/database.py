@@ -19,7 +19,7 @@ from abc import abstractmethod
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from threading import Lock, RLock
+from threading import Lock, RLock, Thread
 
 import sqlalchemy
 from sqlalchemy import URL, ColumnElement, MetaData, create_engine, func, insert, select, update
@@ -78,11 +78,6 @@ class CoordinationDatabase(CoordinationResource):
         """The time that the work items of this database are compared with, in seconds since the epoch. The default is
         this process's clock, for a database that one host uses."""
         return time.time()
-
-    def transaction_time(self) -> float:
-        """``current_time`` for a caller that holds a transaction: it does no work that could delay the other writers.
-        The default is ``current_time`` itself."""
-        return self.current_time()
 
     def moment(self, now: float | None) -> float:
         """``now``, or ``current_time`` when it is None."""
@@ -230,7 +225,7 @@ class TransactionCoordinationDatabase(CoordinationDatabase):
                     self.served_counter = None
 
     def current_time(self) -> float:
-        return self.parent.transaction_time()
+        return self.parent.current_time()
 
     def code_point_order(self, column: ColumnElement[str]) -> ColumnElement[str]:
         return self.parent.code_point_order(column)
@@ -271,7 +266,7 @@ class ReadTransactionCoordinationDatabase(CoordinationDatabase):
         raise ReefError("cannot acquire a coordination counter inside a read-only queue transaction")
 
     def current_time(self) -> float:
-        return self.parent.transaction_time()
+        return self.parent.current_time()
 
     def code_point_order(self, column: ColumnElement[str]) -> ColumnElement[str]:
         return self.parent.code_point_order(column)
@@ -347,10 +342,9 @@ class PostgresCoordinationDatabase(CoordinationDatabase):
     """The coordination tables in a PostgreSQL schema. All services of a deployment name the same schema.
 
     ``clock`` estimates the database server's clock, so the services on every host use the same time for the work items
-    (``current_time``). ``clock_engine`` gives the connection of each sample: a new one, outside the pool of
-    ``engine``, so a sample inside a transaction does not wait for a connection that another transaction holds.
-    ``clock_lock`` lets one thread sample while the others wait. ``next_sample_at`` is the earliest time of this
-    process's monotonic clock for the next sample, which a failed sample moves by ``SAMPLE_RETRY_SECONDS``.
+    (``current_time``). ``clock_engine`` gives the connection of each sample after the first: a new one, outside the pool
+    of ``engine``. ``clock_lock`` is held while a thread takes a sample, so at most one runs. ``next_sample_at`` is the
+    earliest time of this process's monotonic clock for the next sample, ``SAMPLE_RETRY_SECONDS`` after the last attempt.
     """
 
     def __init__(self, database_url: str, *, schema: str = "reef_coordination") -> None:
@@ -386,25 +380,29 @@ class PostgresCoordinationDatabase(CoordinationDatabase):
         return True
 
     def current_time(self) -> float:
-        """The database server's time. The call samples it first when the last sample is due, so a transaction uses
-        ``transaction_time`` instead. A sample that fails, or that says too little (``HostClock.record``),
-        leaves the earlier one in use."""
-        if self.clock.due:
-            with self.clock_lock:
-                # Another thread can have sampled while this one waited.
-                if self.engine is not None and self.clock.due and time.monotonic() >= self.next_sample_at:
-                    try:
-                        with self.clock_engine.connect() as connection:
-                            self.sample_clock(connection)
-                    except SQLAlchemyError as error:
-                        logger.warning("could not read the time of the coordination database: %s", error)
-                    if self.clock.due:
-                        self.next_sample_at = time.monotonic() + SAMPLE_RETRY_SECONDS
+        """The database server's time by the last sample. When the next sample is due, a thread takes it, and no caller
+        waits for it: the caller can hold a lock or a lease. The earlier sample is wrong by little more meanwhile,
+        because it moves on with the monotonic clock."""
+        if self.clock.due and time.monotonic() >= self.next_sample_at and self.clock_lock.acquire(blocking=False):
+            # The next attempt comes later also when this sample fails, or says too little (``HostClock.record``).
+            self.next_sample_at = time.monotonic() + SAMPLE_RETRY_SECONDS
+            try:
+                Thread(target=self.refresh_clock, name="reef-coordination-clock", daemon=True).start()
+            except BaseException:
+                self.clock_lock.release()
+                raise
         return self.clock.current_time()
 
-    def transaction_time(self) -> float:
-        """The database server's time by the last sample, also when the next one is due."""
-        return self.clock.current_time()
+    def refresh_clock(self) -> None:
+        """Sample the server's time over a connection of its own, and release ``clock_lock``, which the caller of the
+        thread holds. A failure leaves the earlier sample in use."""
+        try:
+            with self.clock_engine.connect() as connection:
+                self.sample_clock(connection)
+        except SQLAlchemyError as error:
+            logger.warning("could not read the time of the coordination database: %s", error)
+        finally:
+            self.clock_lock.release()
 
     def sample_clock(self, connection: Connection) -> None:
         """Read the database server's time over ``connection`` into ``clock``."""
