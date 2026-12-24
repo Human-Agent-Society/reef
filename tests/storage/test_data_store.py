@@ -2892,18 +2892,24 @@ def test_deleting_a_stored_set_checks_revision_items_holds_and_collections(store
         )
     assert store.stored_sets.read("acme", "benchmark", names=["empty"]) == (recreated,)
 
-    # Recipe round completion markers cannot be deleted even when empty and unreferenced.
-    marker, _ = store.stored_sets.create("acme", "trajectory_set", name="marker", source_key="recipe-round:s:run1:k1")
-    with pytest.raises(SetRevisionConflictError):
-        store.stored_sets.delete(
-            "acme",
-            "trajectory_set",
-            "marker",
-            expected_revision=marker.revision + 1,
-            expected_instance_id=marker.instance_id,
-        )
-    with pytest.raises(SetInUseError, match="completed recipe action"):
-        store.stored_sets.delete("acme", "trajectory_set", "marker")
+    # Reef-managed workflow sets cannot be deleted even when empty and unreferenced.
+    for protected_name, source_key in (
+        ("marker-round", "recipe-round:s:run1:k1"),
+        ("marker-run", "recipe-run:s:run1"),
+        ("marker-samples", "samples:s"),
+    ):
+        marker, _ = store.stored_sets.create("acme", "trajectory_set", name=protected_name, source_key=source_key)
+        with pytest.raises(SetRevisionConflictError):
+            store.stored_sets.delete(
+                "acme",
+                "trajectory_set",
+                protected_name,
+                expected_revision=marker.revision + 1,
+                expected_instance_id=marker.instance_id,
+            )
+        with pytest.raises(SetInUseError, match="managed by a Reef workflow"):
+            store.stored_sets.delete("acme", "trajectory_set", protected_name)
+        assert store.stored_sets.read("acme", "trajectory_set", names=[protected_name]) == (marker,)
     custom, _ = store.stored_sets.create("acme", "trajectory_set", name="custom", source_key="custom:1")
     assert store.stored_sets.delete("acme", "trajectory_set", custom.name) is True
 

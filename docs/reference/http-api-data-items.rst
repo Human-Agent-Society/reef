@@ -882,9 +882,9 @@ Delete a stored set
    **Served by:** `data <services.rst#data>`__
 
 Deletes a stored set when it has no items, no restorable deleted items, no scenario holds (direct or through a
-collection), no collection names it (for ``benchmark``), and it does not record a completed recipe action
-(``source_key`` starting with ``recipe-round:``). This operation does not remove items, deleted items, holds, or
-collection entries.
+collection), no collection names it (for ``benchmark``), and it is not managed by a Reef workflow (``source_key``
+starting with ``recipe-round:``, ``recipe-run:``, or ``samples:``). This operation does not remove items, deleted
+items, holds, or collection entries.
 
 **Request:** no body. Optional header ``If-Match`` carrying the opaque strong validator from ``ETag``
 (``"<instance_id>:<revision>"``). Because this route matches ``sets/``, delete an item whose ID starts with ``sets/``
@@ -903,10 +903,10 @@ with `Delete several items`_ (``POST /reef/namespaces/{owner}/data/delete``).
        collection reference exists for this name.
    409
        Items remain in the set, restorable deleted items still name the set, a scenario holds it directly or through a
-       collection, a collection names it, or its ``source_key`` starts with ``recipe-round:`` (``set_in_use``). Remove
-       items, purge restorable deleted items with `Remove a deleted item for good`_
-       (``DELETE /reef/namespaces/{owner}/deleted-items/{item_id}``), and remove holds and collection references first;
-       completed recipe action sets cannot be deleted.
+       collection, a collection names it, or its ``source_key`` starts with ``recipe-round:``, ``recipe-run:``, or
+       ``samples:`` (``set_in_use``). Remove items, purge restorable deleted items with
+       `Remove a deleted item for good`_ (``DELETE /reef/namespaces/{owner}/deleted-items/{item_id}``), and remove
+       holds and collection references first. Reef-managed workflow sets cannot be deleted.
    412
        ``If-Match`` is supplied and the stored set is absent or its validator differs, including after delete and
        recreate (``precondition_failed``). Read the set again before sending another delete.
@@ -926,7 +926,9 @@ with `Delete several items`_ (``POST /reef/namespaces/{owner}/data/delete``).
 
 Schema v12 requires a coordinated upgrade. Stop older writers that share the database before upgrading, and route
 conditional ``If-Match`` requests (``PUT`` and ``DELETE``) only to upgraded services. The startup version check refuses
-new opens by older binaries, but it does not fence processes that are already open.
+new opens by older binaries, but it does not fence processes that are already open. The v12 upgrade is forward-only.
+After it commits, a v11 ``DataStore`` rejects the database. Recover forward, or restore a verified v11 backup taken
+before the upgrade. Writes made after that backup are lost.
 
 List a scenario's tasks
 ~~~~~~~~~~~~~~~~~~~~~~~

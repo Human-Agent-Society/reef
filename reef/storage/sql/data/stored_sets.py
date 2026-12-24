@@ -15,7 +15,7 @@ from reef.core.work.data import check_owner
 from reef.protocol.base import canonical_json
 from reef.storage.data.sets import (
     HOLD_ITEM_KINDS,
-    RECIPE_ROUND_SOURCE_KEY_PREFIX,
+    PROTECTED_SOURCE_KEY_PREFIXES,
     SetInUseError,
     SetRevisionConflictError,
     StoredSet,
@@ -214,11 +214,10 @@ class SQLStoredSets(StoredSets):
             if (
                 current is not None
                 and current.source_key is not None
-                and current.source_key.startswith(RECIPE_ROUND_SOURCE_KEY_PREFIX)
+                and current.source_key.startswith(PROTECTED_SOURCE_KEY_PREFIXES)
             ):
                 raise SetInUseError(
-                    f"stored {kind} {name!r} records a completed recipe action ({current.source_key}) "
-                    "and cannot be deleted"
+                    f"stored {kind} {name!r} is managed by a Reef workflow ({current.source_key}) and cannot be deleted"
                 )
             item_count = self.item_sets.set_count(connection, owner, kind, name)
             deleted = self.database.deleted_table

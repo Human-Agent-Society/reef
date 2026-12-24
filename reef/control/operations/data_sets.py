@@ -119,8 +119,8 @@ def delete_stored_set(
     """Delete the stored set ``name`` of ``kind`` of ``owner`` (``StoredSets.delete``) and return
     ``{owner, kind, name, deleted: True}``. ``SetNotFoundError`` on an unconditional delete when the owner has no
     stored set, item, hold, or collection reference for it, ``SetRevisionConflictError`` when the supplied validator
-    does not match or the set is absent, ``SetInUseError`` when items, holds, collections, or a completed recipe
-    action still use it, and ``ValueError`` for an invalid argument."""
+    does not match or the set is absent, ``SetInUseError`` when items, holds, collections, or a Reef workflow still
+    use it, and ``ValueError`` for an invalid argument."""
     if not data.require_store().stored_sets.delete(
         owner,
         kind,
