@@ -1,7 +1,6 @@
 """The round script of the ReasoningBank recipe directory, run as Reef runs it: the round loop opens each round of a pi
-harness and decides it, and a scripted model answers. The script asks, writes and remembers what Reef's built-in
-harness method ``reasoning_bank`` did for the same runs and replies: ``data/built_in_jobs.json`` holds the jobs of that
-method, before Reef removed it (its last version on ``main`` is that of commit 4f14e4653)."""
+harness and decides it, and a scripted model answers. ``data/expected_jobs.json`` holds what the script asks, writes
+and remembers for two sets of runs and replies."""
 
 from __future__ import annotations
 
@@ -49,9 +48,9 @@ from reef.protocol.records import AgentRecord
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 RECIPE = REPO_ROOT / "recipes" / "reasoning_bank" / "recipe"
-#: The jobs of the built-in method on the runs and the replies of two tests, ``finished`` and ``reported``: for each job,
-#: its prompts (``comparable``), its notes, its ``rb-*`` skills and its bank.
-BUILT_IN_JOBS = Path(__file__).with_name("data") / "built_in_jobs.json"
+#: The expected jobs of two tests, ``finished`` and ``reported``: for each job, its prompts (``comparable``), its notes,
+#: its ``rb-*`` skills and its bank.
+EXPECTED_JOBS = Path(__file__).with_name("data") / "expected_jobs.json"
 TOKEN = "service-token"
 PI = get_adapter("pi")
 #: The pi seed with a skill of its own, which the method leaves as it is.
@@ -285,7 +284,7 @@ def scripted_model() -> Iterator[ScriptedModel]:
 @pytest.fixture
 def start(tmp_path: Path, model: ScriptedModel) -> Iterator[Any]:
     """Starts the recipe directory on a scenario: ``start(config, seed=..., review_kinds=...)``. With the seed None,
-    the scenario mounts no recipe file, so its harness starts empty."""
+    the harness of the scenario starts empty."""
     opened: list[Rounds] = []
 
     def run(
@@ -366,14 +365,14 @@ def tool_run(record: str, task: str) -> AgentRecord:
     return replace(record_of, payload={"messages": messages, "response": {"choices": [{"message": reply}]}})
 
 
-def built_in_jobs(runs: str) -> list[dict[str, Any]]:
-    """The stored jobs of the built-in method on ``runs``, each with the ``files`` of its harness."""
-    jobs = json.loads(BUILT_IN_JOBS.read_text())[runs]
+def expected_jobs(runs: str) -> list[dict[str, Any]]:
+    """The expected jobs of ``runs``, each with the ``files`` of its harness."""
+    jobs = json.loads(EXPECTED_JOBS.read_text())[runs]
     return [{**job, "files": {**SEED.files, **job["skills"]}} for job in jobs]
 
 
 @pytest.mark.unit
-def test_the_recipe_has_the_prompts_and_the_defaults_of_the_built_in_method() -> None:
+def test_the_recipe_has_its_prompts_and_its_defaults() -> None:
     digests = {
         "extract.md": "c1c62f3545260708b5fc6b8c4950ed20786172759c5666b2ba6c442b93b2b963",
         "failure.md": "39bac82abe26fbc27742e48e4dc6b254433b79d4102539a34a5d73d635bd4ed2",
@@ -394,7 +393,7 @@ def test_the_recipe_has_the_prompts_and_the_defaults_of_the_built_in_method() ->
 
 
 @pytest.mark.integration
-def test_the_script_asks_writes_and_remembers_what_the_built_in_method_did(start: Any, model: ScriptedModel) -> None:
+def test_the_script_asks_writes_and_remembers_the_expected_jobs(start: Any, model: ScriptedModel) -> None:
     rounds = start({"job_samples": 2, "max_items": 3, "max_items_per_trace": 2})
     credential = "sk-" + "a" * 24
     leaky = json.dumps(
@@ -427,15 +426,15 @@ def test_the_script_asks_writes_and_remembers_what_the_built_in_method_did(start
     ]
     # A call in the middle of a run, and one without a user prompt, are no runs.
     rounds.accept(recorded_call("i0", "What does a.py do?", calls_tool=True), recorded_call("i2", None))
-    built_in = built_in_jobs("finished")
-    for (calls, replies), expected in zip(jobs, built_in, strict=True):
+    stored = expected_jobs("finished")
+    for (calls, replies), expected in zip(jobs, stored, strict=True):
         rounds.accept(*calls)
         notes = rounds.notes(*replies)
         same = ("runs", "judged", "outcomes", "added", "replaced", "dropped", "skipped", "items")
         assert {name: notes[name] for name in same} == {name: expected["notes"][name] for name in same}
         assert notes["refused"] is None
         assert (rounds.files(), rounds.bank()) == (expected["files"], expected["bank"])
-    assert [comparable(prompt) for prompt in model.prompts] == [p for job in built_in for p in job["prompts"]]
+    assert [comparable(prompt) for prompt in model.prompts] == [p for job in stored for p in job["prompts"]]
     assert len(model.prompts) == 11
     # The script's own calls make no record, so no round learns from them.
     assert not rounds.is_due()
@@ -444,7 +443,7 @@ def test_the_script_asks_writes_and_remembers_what_the_built_in_method_did(start
 @pytest.mark.integration
 def test_a_reported_run_is_labelled_by_its_score_and_read_over_all_its_calls(start: Any, model: ScriptedModel) -> None:
     rounds = start({"runs": "reported", "success_score": 0.5})
-    built_in = built_in_jobs("reported")
+    stored = expected_jobs("reported")
     first = recorded_call("i1", "one")
     second = replace(
         recorded_call("i2", "two"),
@@ -464,11 +463,11 @@ def test_a_reported_run_is_labelled_by_its_score_and_read_over_all_its_calls(sta
     rounds.accept(third, report("r3", "i3", scenario="s", score=0.4, feedback="It gave up."))
     notes = rounds.notes(extracted("At the score"))
     assert (notes["judged"], notes["outcomes"]) == (0, {"success": 1, "failure": 0})
-    assert notes["outcomes"] == built_in[0]["notes"]["outcomes"]
+    assert notes["outcomes"] == stored[0]["notes"]["outcomes"]
     # A run with a score counts without a final reply.
     assert rounds.notes(extracted("Under the score"))["outcomes"] == {"success": 0, "failure": 1}
-    assert [comparable(prompt) for prompt in model.prompts] == [p for job in built_in for p in job["prompts"]]
-    assert (rounds.files(), rounds.bank()) == (built_in[1]["files"], built_in[1]["bank"])
+    assert [comparable(prompt) for prompt in model.prompts] == [p for job in stored for p in job["prompts"]]
+    assert (rounds.files(), rounds.bank()) == (stored[1]["files"], stored[1]["bank"])
     assert not rounds.is_due()
 
 

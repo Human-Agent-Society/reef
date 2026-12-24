@@ -2,8 +2,8 @@
 # OPD on mathematical reasoning (recipes/opd/examples/math): run.py samples,
 # reports and evaluates against the Reef stack this script serves. Setup
 # (once): download the student and teacher checkpoints and prepare the data as
-# the README describes. State goes to $OPD_RUN_DIR; the campaign's responses,
-# scores to $OPD_RUN_DIR/results.
+# the README describes. State goes to $OPD_RUN_DIR; the campaign's responses
+# and scores to $OPD_RUN_DIR/results.
 #
 #   ./run.sh                                 the protocol: 55 updates, evaluated every 5
 #   OPD_STEPS=1 OPD_EVAL_REPEATS=1 ./run.sh  one update and one sample per question, to check the stack
@@ -62,14 +62,15 @@ done
 
 # The campaign's scenario runs the OPD recipe directory. A run of an earlier start of this script continues.
 reef_url="http://127.0.0.1:$REEF_PORT"
-if ! python -m reef recipe status "$REEF_SCENARIO" --url "$reef_url" 2>/dev/null | grep -q '"state": "running"'; then
+runs="$(python -m reef recipe status "$REEF_SCENARIO" --url "$reef_url" 2>/dev/null || true)"  # none on a first start
+if [[ "$runs" != *'"state": "running"'* ]]; then
   python -m reef recipe run "$REEF_SCENARIO" "$REPO_ROOT/recipes/opd/recipe" --model "$OPD_MODEL_PATH" \
     --config "@$OPD_RECIPE_CONFIG" --url "$reef_url"
 fi
 
 # The campaign: 64 prompts by four responses per update under the 16384-token training budget, the
 # baseline and every OPD_EVAL_EVERY-th update evaluated on all 30 AIME'24 questions, 16 samples each.
-python run.py --config "$OPD_CONFIG" --url "$reef_url" \
+python run.py --config "$OPD_CONFIG" --recipe-config "$OPD_RECIPE_CONFIG" --url "$reef_url" \
   --scenario "$REEF_SCENARIO" \
   --train-data "$OPD_DATA/deepmath.jsonl" --eval-data "$OPD_DATA/aime24.jsonl" \
   --output "$OPD_RUN_DIR/results" \

@@ -1,0 +1,11 @@
+# CORAL's gateway with Reef as its only upstream. run_coral.py sets REEF_API_BASE, and you export REEF_TOKEN.
+model_list:
+  - model_name: reef-policy
+    litellm_params:
+      model: openai/reef-policy
+      api_base: os.environ/REEF_API_BASE
+      api_key: os.environ/REEF_TOKEN
+litellm_settings:
+  drop_params: true
+  # The adapter reads Reef's receipts from the response headers.
+  return_response_headers: true

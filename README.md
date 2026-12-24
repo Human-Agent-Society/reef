@@ -245,13 +245,13 @@ a pi agent on AIME problems. Set `REEF_UPSTREAM_URL` to the address of your mode
 
 ```bash
 uv pip install datasets
-PYTHONPATH="$PWD" python recipes/gepa/examples/aime/rounds/tasks.py recipes/gepa/work/aime
+PYTHONPATH="$PWD" python recipes/gepa/examples/aime/tasks.py recipes/gepa/work/aime
 export REEF_TOKEN=reef-local REEF_UPSTREAM_URL=https://api.openai.com REEF_UPSTREAM_API_KEY=sk-... GEPA_MODEL=gpt-4o-mini
-reef serve -c recipes/gepa/examples/aime/rounds/serve.yaml
+reef serve -c recipes/gepa/examples/aime/serve.yaml
 ```
 
 The second command downloads the problems and writes them as tasks. The
-[example's README](recipes/gepa/examples/aime/rounds/README.md) gives the change for Linux and the other commands: create
+[example's README](recipes/gepa/examples/aime/README.md) gives the change for Linux and the other commands: create
 the scenario, upload the tasks, and start the recipe.
 
 `GET /reef/harness` serves the published tree for the deployment's adapter. The files hold no endpoint, key or model: a

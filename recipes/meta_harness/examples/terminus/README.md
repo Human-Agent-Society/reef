@@ -1,13 +1,16 @@
 # The terminus adapter
 
-`reef_terminus` is a harness adapter for Harbor's Terminus 2. Reef does not bundle it. With it, a harness method, such as
-[Reefine](../../beta/reefine/README.md), evolves the rules, skills, commands, config and code of Terminus 2. The
-[Meta-Harness recipe directory](../README.md) cannot use it: Terminus 2 does not run in the task's container.
+`reef_terminus` is an example of a harness adapter in a Python package of its own. It adds Harbor's Terminus 2, which
+Reef does not bundle. Read it to [write an adapter](../../../../docs/user-guide/connect-an-agent.rst#write-an-adapter).
+
+No recipe directory uses it. A recipe directory such as [Meta-Harness](../../README.md) evaluates a harness in the
+task's container, and Terminus 2 does not run there. The adapter serves a harness whose rules, skills, commands, config
+and code you [run yourself](#run-a-published-tree-yourself).
 
 From the repository root, in Reef's environment:
 
 ```bash
-pip install -e recipes/meta_harness/terminus
+pip install -e recipes/meta_harness/examples/terminus
 ```
 
 This:
@@ -73,37 +76,14 @@ reward nor verifier output is reported as a possible mount problem.
 
 ## Docker or a remote environment
 
-Tasks run the Harbor task in local Docker by default. The run keeps the service's `DOCKER_HOST`, `DOCKER_CONTEXT` and
-`DOCKER_CONFIG` (default `~/.docker`), because `HOME` points into the run. On macOS the run root is under
-`~/.reef/runs`. Elsewhere it is in the temp directory; if Docker's VM does not share it, set `TMPDIR` for the service.
+`REEF_TERMINUS_ENVIRONMENT` names the Harbor environment of the task: `docker` (the default), `e2b` or `modal`.
 
-To run tasks in a remote Harbor environment, run the harness in the host's sandbox and pass the switch and the
-credentials into it. For E2B, in the deployment file (`serve.yaml`):
+- **Docker:** the runner uses the daemon of your `DOCKER_HOST`, `DOCKER_CONTEXT` and `DOCKER_CONFIG`.
+- **E2B:** set `E2B_API_KEY`.
+- **Modal:** set `MODAL_TOKEN_ID` and `MODAL_TOKEN_SECRET`, and install the `modal` package.
 
-```yaml
-sandbox:
-  harness-runs:
-    provider: host
-    egress_hosts: [api.e2b.dev]
-    env_from: [REEF_TERMINUS_ENVIRONMENT, E2B_API_KEY]
-```
-
-Start the service with `REEF_TERMINUS_ENVIRONMENT=e2b` and `E2B_API_KEY`.
-
-- **Modal:** allow `api.modal.com`, pass `MODAL_TOKEN_ID` and `MODAL_TOKEN_SECRET`, and set
-  `REEF_TERMINUS_ENVIRONMENT=modal`.
-- **The runtime** needs Linux, bubblewrap, Python 3.12+, and Harbor with the environment's extra (`harbor[e2b]`, or the
-  `modal` package). The interpreter and local task directories must be visible inside the sandbox, for example under
-  `/opt`.
-- `egress_hosts` does not yet enforce a hostname firewall.
-
-Reef refuses these before launch:
-
-- local Docker under the sandbox executor;
-- a remote environment without `egress_hosts`, or without its credentials in `env_from`;
-- an `extension` file under any executor other than `sandbox`.
-
-Such a tree still renders: the refusal depends on how the run runs, not on what the tree holds.
+An `extension` file is Python that runs in the process of `reef-terminus`, outside the task's environment. Read the file
+before you run its tree.
 
 ## Tests
 

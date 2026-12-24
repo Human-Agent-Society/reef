@@ -19,7 +19,7 @@ from typing import Any
 
 from reef_client.provider_protocol import response_events
 
-from recipes.beta.coral.journal import CallJournal, CallRecord
+from recipes.beta.coral.examples.adapter.journal import CallJournal, CallRecord
 
 logger = logging.getLogger(__name__)
 

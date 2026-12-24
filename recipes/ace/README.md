@@ -132,7 +132,7 @@ example with `--config`:
 
 ## Results
 
-No measured results
+No measured results.
 
 ## Differences from the paper
 

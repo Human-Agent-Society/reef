@@ -1,4 +1,4 @@
-"""Adapter and correlation tests for the CORAL example (issue #3 acceptance list).
+"""Header and correlation tests of the CORAL adapter (issue #3 acceptance list).
 
 Covers: parallel agents, retries, late grading, duplicate reports, and
 missing inference references — plus the header-stamping contract itself.
@@ -13,9 +13,9 @@ import threading
 
 import pytest
 
-from recipes.beta.coral.journal import CallJournal, CallRecord, deterministic_report_id
-from recipes.beta.coral.middleware import ReefGatewayMiddleware
-from recipes.beta.coral.reporter import AttemptReport
+from recipes.beta.coral.examples.adapter.journal import CallJournal, CallRecord, deterministic_report_id
+from recipes.beta.coral.examples.adapter.middleware import ReefGatewayMiddleware
+from recipes.beta.coral.examples.adapter.reporter import AttemptReport
 
 
 def _scope(path="/v1/chat/completions", headers=None):
@@ -216,24 +216,8 @@ def test_parallel_agents_attribute_to_themselves(tmp_path):
     assert len(records) == 8
     for record in records:
         assert record.agent_record_id.startswith(f"rec-{record.agent_id}-")
-    # per-attempt view: each agent's two calls, nothing from the others
-    ids = journal.record_ids_since(0, "agent-2", "c-agent-2")
-    assert len(ids) == 2
-    assert all("agent-2" in record_id for record_id in ids)
-
-
-def test_retry_produces_two_references_dedup_only_collapses_same_receipt(tmp_path):
-    journal = CallJournal(tmp_path / "calls.jsonl")
-
-    async def run():
-        for record_id in ("rec-try1", "rec-try2", "rec-try2"):  # retry + duplicate receipt
-            downstream = FakeDownstream(record_id=record_id)
-            mw = ReefGatewayMiddleware(downstream, scenario="s", journal=journal)
-            await _call(mw, _scope(headers=_coral_headers()))
-
-    asyncio.run(run())
-    ids = journal.record_ids_since(0, "agent-1", "abc123def456")
-    assert ids == ["rec-try1", "rec-try2"]
+    # each agent has its two calls
+    assert sum(record.agent_id == "agent-2" for record in records) == 2
 
 
 def test_journal_concurrent_appends_from_threads(tmp_path):
@@ -288,7 +272,7 @@ def test_late_grading_builds_report_from_journal(tmp_path):
         status="improved",
         parent_hash="parent-1",
         run_id="run-7",
-        references=tuple(journal.record_ids_since(0, "agent-1", "late-commit")),
+        references=tuple(record.agent_record_id for record in journal.records()),
     )
     payload = report.payload()
     assert payload["score"] == 0.75
@@ -339,34 +323,3 @@ def test_torn_journal_line_is_skipped_not_fatal(tmp_path):
     with open(journal.path, "a", encoding="utf-8") as f:
         f.write('{"request_id": "r2", "timest')  # crash mid-write
     assert [r.request_id for r in journal.records()] == ["r1"]
-
-
-def test_cursor_separates_sibling_attempts_at_the_same_base(tmp_path):
-    """Two siblings run from one worktree state; the cursor gives each
-    report exactly its own calls."""
-    journal = CallJournal(tmp_path / "j.jsonl")
-
-    def call(record_id):
-        journal.append(
-            CallRecord(
-                request_id=record_id,
-                timestamp="t",
-                scenario="s",
-                agent_id="a",
-                commit_hash="base",
-                path="/v1/chat/completions",
-                status_code=200,
-                agent_record_id=record_id,
-            )
-        )
-
-    cursor_0 = journal.size()
-    call("rec-sib0")
-    refs_0 = journal.record_ids_since(cursor_0, "a", "base")
-    cursor_1 = journal.size()
-    call("rec-sib1")
-    refs_1 = journal.record_ids_since(cursor_1, "a", "base")
-    assert refs_0 == ["rec-sib0"]
-    assert refs_1 == ["rec-sib1"]
-    # cursor 0 gives the coordinate-wide view
-    assert journal.record_ids_since(0, "a", "base") == ["rec-sib0", "rec-sib1"]

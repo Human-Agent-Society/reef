@@ -6,10 +6,10 @@ task directory for each problem, and ``OUT/<split>.tar.gz``, which ``POST /reef/
 The names ``aime-<split>-<nnn>`` keep the order of the split, which the draws of GEPA depend on. The 150 examples of the
 test split are 30 problems, five times: each one becomes one task, and an evaluation runs it five times.
 
-A task is ``rounds/task/`` with the problem as ``instruction.md``, the answer as ``tests/answer.txt``, and the solution,
+A task is ``task/`` with the problem as ``instruction.md``, the answer as ``tests/answer.txt``, and the solution,
 when the split has one, as ``solution/solution.md``. The verifier reads the answer from the agent's last reply.
 
-    python rounds/tasks.py OUT
+    python tasks.py OUT
 """
 
 import argparse
