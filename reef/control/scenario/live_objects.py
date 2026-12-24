@@ -26,6 +26,7 @@ from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.control.recipe.host import InProcessHost, ProcessHost, RecipeHost
 from reef.control.recipe.sources import RecipeSources
 from reef.control.trainers.recipe_calls import RecipeCalls
+from reef.core.closing import CloseErrors
 from reef.core.errors import ConfigError
 from reef.core.model_metadata import ModelMetadata
 from reef.core.snapshot import EMPTY_WEIGHTS
@@ -198,7 +199,7 @@ class LiveObjects:
 
 def close_runtimes(
     training_components: Sequence[TrainingComponent], lifecycle: RuntimeLifecycle | None
-) -> list[BaseException]:
+) -> CloseErrors:
     """Close training components and an inference runtime, and return their close errors in that order: the
     runtime's admission close, the components, then the runtime's shutdown.
 
@@ -207,22 +208,13 @@ def close_runtimes(
     The lease handles its own cleanup while renewing the claim. A failed close does not
     stop the next one. ``None`` stands for an absent runtime.
     """
-    errors: list[BaseException] = []
+    errors = CloseErrors()
     if lifecycle is not None:
-        try:
-            lifecycle.runtime.close_admission()
-        except BaseException as exc:
-            errors.append(exc)
+        errors.attempt(lifecycle.runtime.close_admission)
     for training_component in training_components:
-        try:
-            training_component.close()
-        except BaseException as exc:
-            errors.append(exc)
+        errors.attempt(training_component.close)
     if lifecycle is not None:
-        try:
-            lifecycle.shutdown()
-        except BaseException as exc:
-            errors.append(exc)
+        errors.attempt(lifecycle.shutdown)
     return errors
 
 

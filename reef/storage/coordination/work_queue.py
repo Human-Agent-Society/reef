@@ -32,8 +32,8 @@ from typing import ClassVar, Literal
 
 FairGroup = Literal["scenario", "id_prefix"]
 
-from reef.core.work.queue import WORK_STATES, NewWork, WorkItem, WorkLogLine
-from reef.protocol.base import JsonValue, ReefError, require_text
+from reef.core.work.queue import HELD_STATES, OPEN_STATES, WORK_STATES, NewWork, WorkItem, WorkLogLine
+from reef.protocol.base import JsonValue, ReefError, require_integer, require_text
 
 logger = logging.getLogger(__name__)
 
@@ -111,6 +111,44 @@ class WorkMaintenance(ABC):
         so a deleted item is one that no reader needs.
         Keep each scenario's newest serving request: its status remains readable until another selection replaces it.
         """
+
+
+@dataclass(frozen=True)
+class WorkBacklog:
+    """The open items of one queue at one moment, by whether a worker can take them.
+
+    Values: ``ready``, ``waiting`` and ``held`` are ints from 0. Each item that is not final is in exactly one of them.
+
+    - ``ready`` items are those that ``WorkQueue.take`` can assign at that moment. No two of them have the same
+      ``serial_key``, so workers with enough free slots can hold all of them at once.
+    - ``waiting`` items are the other queued items: their ``available_at`` is later, or an earlier item with their
+      ``serial_key`` is not final.
+    - ``held`` items are ``assigned`` or ``running``. An item whose lease expired is held until a worker returns it
+      (``WorkMaintenance.requeue_expired``).
+
+    ``oldest_ready_age_seconds`` is the longest time that a ready item has been available, a finite number from 0. It
+    is None exactly when ``ready`` is 0.
+
+    Work that its producer holds back is not open and not counted, such as an evaluation rollout that waits for sandbox
+    capacity.
+
+    Purpose: ``WorkQueue.backlog`` makes it. A deployment reads it to choose its number of workers: ``ready + held`` is
+    the number of slots that have work now.
+    """
+
+    ready: int
+    waiting: int
+    held: int
+    oldest_ready_age_seconds: float | None
+
+    def __post_init__(self) -> None:
+        for count, name in ((self.ready, "ready"), (self.waiting, "waiting"), (self.held, "held")):
+            require_integer(count, name, minimum=0)
+        age = self.oldest_ready_age_seconds
+        if (age is None) != (self.ready == 0):
+            raise ValueError("oldest_ready_age_seconds is None exactly when ready is 0")
+        if age is not None and (not math.isfinite(age) or age < 0):
+            raise ValueError("oldest_ready_age_seconds is a finite number from 0")
 
 
 class WorkQueue(ABC):
@@ -480,6 +518,44 @@ class WorkQueue(ABC):
         for item in self.items(queue, scenario=scenario, kind=kind, payload=False):
             counts[item.state] += 1
         return counts
+
+    def backlog(self, queue: str, *, kinds: Sequence[str] | None = None, now: float | None = None) -> WorkBacklog:
+        """Count the open items of ``queue`` in every scenario, and of ``kinds`` only when given, at ``now``.
+
+        An item is ready exactly when ``take`` with its kind can assign it at ``now``, so the clock and the serial
+        order are those of ``take``. An earlier item of another kind also blocks its serial key. Without ``kinds``,
+        count every kind; an empty ``kinds`` counts nothing, as ``take`` takes nothing. Raise ``ValueError`` for a
+        string in place of a sequence. This default reads each open item without its payload; a store overrides it
+        with one query.
+        """
+        check_kinds(kinds)
+        moment = clock(now)
+        ready = waiting = held = 0
+        ages: list[float] = []
+        open_serial_keys: set[str] = set()
+        # In creation order, so an earlier open item of the same serial key comes first.
+        for item in self.items(queue, states=OPEN_STATES, payload=False):
+            blocked = item.serial_key in open_serial_keys
+            if item.serial_key is not None:
+                open_serial_keys.add(item.serial_key)
+            if kinds is not None and item.kind not in kinds:
+                continue
+            if item.state in HELD_STATES:
+                held += 1
+            elif blocked or item.available_at > moment:
+                waiting += 1
+            else:
+                ready += 1
+                ages.append(moment - item.available_at)
+        return WorkBacklog(
+            ready=ready, waiting=waiting, held=held, oldest_ready_age_seconds=max(ages) if ages else None
+        )
+
+
+def check_kinds(kinds: object) -> None:
+    """Raise ValueError for a string in place of a sequence of kinds (``WorkQueue.backlog``)."""
+    if isinstance(kinds, str):
+        raise ValueError("kinds is a sequence of kinds, not a string")
 
 
 def check_id_prefix(id_prefix: object) -> None:
@@ -861,11 +937,13 @@ __all__ = [
     "LeaseEntry",
     "LeaseExtender",
     "LeasePool",
+    "WorkBacklog",
     "WorkConflictError",
     "WorkLeaseLostError",
     "WorkLogs",
     "WorkMaintenance",
     "WorkQueue",
+    "check_kinds",
     "check_log_page",
     "check_page",
     "check_states",

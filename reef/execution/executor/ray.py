@@ -8,6 +8,7 @@ from contextlib import suppress
 from time import monotonic
 from typing import Any
 
+from reef.core.closing import CloseErrors
 from reef.execution.executor.base import (
     ExecutorFuture,
     ExecutorLaunch,
@@ -225,14 +226,7 @@ class RayExecutor(SubmittingExecutor):
 
     def _kill_workers(self) -> None:
         ray = _require_ray()
-        errors = [error for worker in self._workers if (error := _kill_error(ray, worker)) is not None]
-        if errors:
-            raise errors[0]
-
-
-def _kill_error(ray: Any, worker: Any) -> Exception | None:
-    try:
-        ray.kill(worker, no_restart=True)
-    except Exception as exc:
-        return exc
-    return None
+        errors = CloseErrors()
+        for worker in self._workers:
+            errors.attempt(ray.kill, worker, no_restart=True)
+        errors.raise_first()

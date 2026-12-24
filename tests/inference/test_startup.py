@@ -158,7 +158,7 @@ def test_service_copies_close_each_runtime_once():
     replacement = replace(live, runtime=second)
 
     for service in (shared, live, replacement):
-        assert close_runtimes((), service.runtime_lifecycle) == []
+        assert close_runtimes((), service.runtime_lifecycle).errors == []
     assert first.shutdowns == second.shutdowns == 1
 
 
