@@ -429,6 +429,9 @@ class RemoteInferenceWeights:
                         await control_call(group, backend.pause)
                     await control_call(group, run_unload)
                     self.control.check_owner(request, group)
+                    if pins.uncertain:
+                        # A request of another adapter failed during the unload, so recovery follows.
+                        raise web.HTTPServiceUnavailable(text="the engines became uncertain during the unload")
                     if resume:
                         await control_call(group, backend.resume)
                         self.control.check_owner(request, group)

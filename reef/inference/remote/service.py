@@ -446,9 +446,11 @@ class RemoteInferenceBackend(InferenceBackend):
         if files.layout == "full":
             self.full_load_id = runtime_load_id
 
-    @property
-    def loads_adapters_while_serving(self) -> bool:
-        return self.service.adapter_loads_while_serving
+    def can_load_adapters_while_serving(self) -> bool:
+        if not self.service.adapter_loads_while_serving:
+            return False
+        health = self.control.call(*remote.HEALTH, timeout_s=HEALTH_TIMEOUT_S)
+        return health.get("binding_uncertain") is not True and not remote.engines_lost(health, self.service.instance)
 
     def stage_weight_files(self, files: WeightFiles, *, runtime_load_id: str) -> StagedWeightLoad:
         if files.layout != "full":

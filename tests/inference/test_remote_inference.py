@@ -2674,7 +2674,8 @@ def test_an_engine_without_live_adapter_changes_pauses_for_them(component, serve
     assert operations == ["pause", "unload", "resume"] and default_group(server).pins.accepting
 
 
-def test_a_publish_after_a_failed_unload_recovers_the_engines_first(component, server, tmp_path, monkeypatch):
+@pytest.mark.parametrize("cause", ["a refused unload", "a failed request"])
+def test_a_publish_recovers_uncertain_engines_first(component, server, tmp_path, monkeypatch, cause):
     runtime = adapter_runtime(component[0], capacity=3)
     first, second = marked_adapter(tmp_path / "m1", "A"), marked_adapter(tmp_path / "m2", "B")
     third = marked_adapter(tmp_path / "m3", "C")
@@ -2686,9 +2687,13 @@ def test_a_publish_after_a_failed_unload_recovers_the_engines_first(component, s
         def refuse(engines, name):
             raise RuntimeError("the toy engine refuses")
 
-        with monkeypatch.context() as patch:
-            patch.setattr(FakeEngines, "unload_adapter", refuse)
-            runtime.stop_serving(old)
+        if cause == "a refused unload":
+            with monkeypatch.context() as patch:
+                patch.setattr(FakeEngines, "unload_adapter", refuse)
+                runtime.stop_serving(old)
+        else:
+            for group in server.control.groups.values():
+                group.pins.quarantine()
         assert any(group.pins.uncertain for group in server.control.groups.values())
         runtime.activate_checkpoint(third, scenario="math")
         served = runtime.served_artifact(third.artifact_id, "math")
@@ -2698,7 +2703,7 @@ def test_a_publish_after_a_failed_unload_recovers_the_engines_first(component, s
         runtime.shutdown()
 
 
-@pytest.mark.parametrize("failure", ["the drain times out", "the engine refuses"])
+@pytest.mark.parametrize("failure", ["the drain times out", "the engine refuses", "another request fails"])
 def test_a_failed_unload_lets_the_requests_of_other_adapters_end_before_it_reports(
     component, server, tmp_path, monkeypatch, failure
 ):
@@ -2710,7 +2715,10 @@ def test_a_failed_unload_lets_the_requests_of_other_adapters_end_before_it_repor
     group = default_group(server)
 
     def refuse(engines, name):
-        raise RuntimeError("the toy engine refuses")
+        if failure == "another request fails":
+            group.pins.quarantine()
+        else:
+            raise RuntimeError("the toy engine refuses")
 
     monkeypatch.setattr(FakeEngines, "unload_adapter", refuse)
 

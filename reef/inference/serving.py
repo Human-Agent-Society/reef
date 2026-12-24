@@ -508,7 +508,7 @@ class AdapterServingRuntime(SavedWeightServingRuntime):
         artifact. Any other artifact loads its adapter under a new version; a root snapshot of an older Reef, which
         holds an untrained adapter, loads in the same way. Raise ``ReefError`` without ``scenario``.
 
-        Generation goes on during the load when the engines allow it (``loads_adapters_while_serving``) and one more
+        Generation goes on during the load when the engines allow it (``can_load_adapters_while_serving``) and one more
         adapter fits beside every scenario's current one (``has_room``). Otherwise the load pauses generation, and the
         scenario's own adapter can make room for its new one.
 
@@ -551,7 +551,7 @@ class AdapterServingRuntime(SavedWeightServingRuntime):
             version = self.next_version()
             self.restore_adapters = self.residency.current_adapters()
             self.recovery_pending = True
-            serving = self.backend.loads_adapters_while_serving and self.residency.has_room()
+            serving = self.residency.has_room() and self.backend.can_load_adapters_while_serving()
             if not serving:
                 self.backend.pause()
             try:
