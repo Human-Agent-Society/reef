@@ -689,7 +689,7 @@ def test_chunked_token_divergence_zero_rows_keeps_gradient_path(monkeypatch: pyt
     empty_sampled = torch.empty((0,), dtype=torch.long)
 
     values, sampled = ChunkedTokenDivergence.apply(
-        empty_student, empty_teacher, empty_sampled, "forward", 0.5, 4, None, 1, 0
+        1, empty_sampled, "forward", 0.5, 4, None, 1, 0, empty_student, empty_teacher
     )
     assert values.requires_grad
     assert not sampled.requires_grad
@@ -708,3 +708,55 @@ def test_chunked_token_divergence_zero_rows_keeps_gradient_path(monkeypatch: pyt
     assert not lps[0].requires_grad
     divs[0].sum().backward()
     assert zero_student.grad is not None
+
+
+@pytest.mark.unit
+def test_full_vocabulary_chunking_never_concatenates_past_chunk_size(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+    from types import SimpleNamespace
+
+    from reef.train.slime_backend.objectives.distill.objective import (
+        full_vocabulary_divergences,
+        full_vocabulary_divergences_with_sampled,
+    )
+
+    monkeypatch.setitem(
+        sys.modules,
+        "megatron.core",
+        SimpleNamespace(mpu=SimpleNamespace(get_tensor_model_parallel_group=lambda: None)),
+    )
+    student, teacher_lp = _rows(29)
+    bounds = [(0, 2), (2, 4), (4, 5)]
+    sampled_ids = torch.tensor([0, 1, 2, 3, 4], dtype=torch.long)
+    original_cat = torch.cat
+    max_vocab_cat_rows = 0
+
+    def tracking_cat(tensors, dim=0, *args, **kwargs):
+        nonlocal max_vocab_cat_rows
+        if tensors and tensors[0].ndim == 2:
+            max_vocab_cat_rows = max(max_vocab_cat_rows, sum(t.size(0) for t in tensors))
+        return original_cat(tensors, dim, *args, **kwargs)
+
+    monkeypatch.setattr(torch, "cat", tracking_cat)
+    batched_a = student.clone().requires_grad_(True)
+    rows_a = [(batched_a[a:b], sampled_ids[a:b]) for a, b in bounds]
+    divs_a = full_vocabulary_divergences(
+        SimpleNamespace(log_probs_chunk_size=2),
+        {"distill_teacher_log_probs": [teacher_lp[a:b] for a, b in bounds]},
+        rows_a,
+        divergence="reverse",
+    )
+    original_cat(divs_a).sum().backward()
+    assert max_vocab_cat_rows <= 2
+
+    max_vocab_cat_rows = 0
+    batched_b = student.clone().requires_grad_(True)
+    rows_b = [(batched_b[a:b], sampled_ids[a:b]) for a, b in bounds]
+    divs_b, _lps_b = full_vocabulary_divergences_with_sampled(
+        SimpleNamespace(log_probs_chunk_size=2),
+        {"distill_teacher_log_probs": [teacher_lp[a:b] for a, b in bounds]},
+        rows_b,
+        divergence="jsd",
+    )
+    original_cat(divs_b).sum().backward()
+    assert max_vocab_cat_rows <= 2
