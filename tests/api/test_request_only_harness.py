@@ -11,7 +11,7 @@ from tests.support.runtime_stubs import RecordingComponent
 from tests.support.trajectory_uploads import TOKEN, dispatcher_for, served, upload_trajectories
 
 from reef.control.recipe.base import Recipe
-from reef.control.scenario.factory import request_component
+from reef.control.scenario.factory import request_components
 from reef.control.scenario.live_objects import LiveObjects
 from reef.core.training_request import TrainingRequest
 from reef.evaluation.harness.settings import EvaluationSettings
@@ -117,7 +117,7 @@ def test_a_scenario_whose_default_tree_the_adapter_refuses_is_not_created(tmp_pa
 def test_a_scenario_without_a_recipe_evolves_its_harness_with_the_method_a_request_names(tmp_path) -> None:
     component = ParameterJobs()
     live = LiveObjects(harness=component)
-    assert request_component(Recipe(), live, ScenarioSettings()) == "harness"
+    assert request_components(Recipe(), live, ScenarioSettings()) == ("harness",)
     dispatcher = dispatcher_for(tmp_path, Recipe(), live=live)
 
     async def check(client: TestClient) -> None:

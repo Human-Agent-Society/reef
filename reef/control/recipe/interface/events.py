@@ -12,7 +12,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, ClassVar
 
-from reef.core.activation import MadeArtifact
+from reef.core.activation import ArtifactEvaluated, ArtifactMade, MadeArtifact
 from reef.core.evaluation.policy import PolicyEvaluation
 from reef.core.training_request import TrainingRequest
 from reef.core.trajectory.index import RecordLink
@@ -156,65 +156,6 @@ class JobEnded(RecipeEvent):
             "request_id": self.request_id,
             "artifact_id": self.artifact_id,
             **({"recipe_call_id": self.recipe_call_id} if self.recipe_call_id is not None else {}),
-        }
-
-
-@dataclass(frozen=True)
-class ArtifactMade(RecipeEvent):
-    """Training made an artifact: ``artifact_id`` is the non-empty ID by which control names it while it decides, and
-    ``made`` what changed (``MadeArtifact``). Control decides before it publishes the artifact, so for a training
-    step's artifact the ID names the commit (``<scenario>:commit:<number>``). ``request_id`` is the non-empty ID of
-    the training request whose job made the artifact, or None for an automatic job."""
-
-    kind: ClassVar[str] = "artifact_made"
-    artifact_id: str
-    made: MadeArtifact
-    request_id: str | None = None
-
-    def __post_init__(self) -> None:
-        if not isinstance(self.artifact_id, str) or not self.artifact_id:
-            raise ValueError("artifact_id is a non-empty string")
-        if self.request_id is not None and (not isinstance(self.request_id, str) or not self.request_id):
-            raise ValueError("request_id is a non-empty string or None")
-
-    def fields_json(self) -> dict[str, Any]:
-        return {"artifact_id": self.artifact_id, "made": self.made.to_json(), "request_id": self.request_id}
-
-
-@dataclass(frozen=True)
-class ArtifactEvaluated(RecipeEvent):
-    """An evaluation of an artifact finished: ``artifact_id`` is its non-empty ID, ``evaluation`` its scores, and
-    ``mean_score`` the evaluation's mean score by its request's weighting (a collection weights its benchmarks), a
-    finite number, or None when no rollout has a score. ``request_id`` is the non-empty ID of the training request whose
-    job made the artifact, or None for an artifact of an automatic job or of no job. ``source_uri`` is the non-empty
-    URI from which the artifact was imported, or None for an artifact of no import."""
-
-    kind: ClassVar[str] = "artifact_evaluated"
-    artifact_id: str
-    evaluation: PolicyEvaluation
-    mean_score: float | None = None
-    request_id: str | None = None
-    source_uri: str | None = None
-
-    def __post_init__(self) -> None:
-        if not isinstance(self.artifact_id, str) or not self.artifact_id:
-            raise ValueError("artifact_id is a non-empty string")
-        for name, value in (("request_id", self.request_id), ("source_uri", self.source_uri)):
-            if value is not None and (not isinstance(value, str) or not value):
-                raise ValueError(f"{name} is a non-empty string or None")
-        score = self.mean_score
-        if score is not None and (
-            isinstance(score, bool) or not isinstance(score, (int, float)) or not math.isfinite(score)
-        ):
-            raise ValueError("mean_score is a finite number or None")
-
-    def fields_json(self) -> dict[str, Any]:
-        return {
-            "artifact_id": self.artifact_id,
-            "evaluation": self.evaluation.to_json(),
-            "mean_score": self.mean_score,
-            "request_id": self.request_id,
-            "source_uri": self.source_uri,
         }
 
 
@@ -365,8 +306,12 @@ class SamplesMade(RecipeEvent):
         return {"sets": [sent.to_json() for sent in self.sets], "made": [made.to_json() for made in self.made]}
 
 
-def event_from_json(value: Mapping[str, Any]) -> RecipeEvent:
-    """The event that ``RecipeEvent.to_json`` wrote as ``value``.
+#: What a recipe can be told: an event of this module, or an event of an artifact (``reef.core.activation``).
+type ScenarioEvent = RecipeEvent | ArtifactMade | ArtifactEvaluated
+
+
+def event_from_json(value: Mapping[str, Any]) -> ScenarioEvent:
+    """The event that ``to_json`` of a ``ScenarioEvent`` wrote as ``value``.
 
     Raise ``ValueError`` for an unknown ``kind``, and ``KeyError``, ``TypeError`` or ``ValueError`` for malformed fields.
     """

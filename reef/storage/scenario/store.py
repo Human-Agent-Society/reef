@@ -15,6 +15,7 @@ from hashlib import sha256
 from typing import Any, Literal
 
 from reef.core.serving_config import ServingConfig
+from reef.core.trainer_stores import TrainerStores
 from reef.core.work.data import check_owner
 from reef.protocol.base import ReefError
 from reef.storage.data.store import DataStore
@@ -318,6 +319,16 @@ class ScenarioStorage(ABC):
     def write_settings(self, scenario: str, settings: ScenarioSettings) -> None:
         """Replace the scenario's settings durably; the caller serializes writers of one scenario. Raise
         ``ScenarioDeletedError`` for a scenario that ``archive`` archived."""
+
+    def read_trainer_stores(self, scenario: str) -> TrainerStores | None:
+        """The ``TrainerStores`` that ``keep_trainer_stores`` stored for ``scenario``, or None. A storage that does
+        not store them always answers None: control then decides them from the commit history at each load."""
+        return None
+
+    def keep_trainer_stores(self, scenario: str, stores: TrainerStores) -> TrainerStores:
+        """Store ``stores`` for ``scenario`` when it has none, in one atomic write, and return the stored value: the
+        first one of several processes. ``write_settings`` leaves it as it is."""
+        return stores
 
     @abstractmethod
     def advance_owner_change(self, scenario: str, expected: ScenarioSettings) -> ScenarioSettings | None:

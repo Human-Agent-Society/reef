@@ -12,10 +12,8 @@ from tests.support.trajectories import recorded_trajectory
 from reef.control.recipe.activation import ScenarioActivation
 from reef.control.recipe.interface.algorithm import RecipeFacts, RecipeProgress, SampleSummary
 from reef.control.recipe.interface.decisions import (
-    Activate,
     CallModel,
     GenerateTasks,
-    KeepInactive,
     LogMetrics,
     MakeNamedSample,
     MakeSamples,
@@ -35,8 +33,6 @@ from reef.control.recipe.interface.decisions import (
     decision_from_json,
 )
 from reef.control.recipe.interface.events import (
-    ArtifactEvaluated,
-    ArtifactMade,
     CallFinished,
     CommandGiven,
     JobEnded,
@@ -53,7 +49,7 @@ from reef.control.recipe.interface.events import (
 )
 from reef.control.recipe.interface.plan import JobPlan, JobPlanEntry, SamplePatch
 from reef.control.recipe.rounds.training import round_request_id
-from reef.core.activation import MadeArtifact
+from reef.core.activation import Activate, ArtifactEvaluated, ArtifactMade, KeepInactive, MadeArtifact
 from reef.core.evaluation.policy import PolicyEvaluation, PolicyHarness, PolicyModel
 from reef.core.training_request import TrainingRequest
 from reef.core.trajectory.index import RecordLink
