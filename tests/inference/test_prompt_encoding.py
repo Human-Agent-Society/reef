@@ -11,7 +11,7 @@ import pytest
 
 from reef.inference import prompt_encoding
 from reef.inference.engines.sglang.chat import SGLangInferenceHandler
-from reef.inference.prompt_encoding import DICTIONARY_ENTRY_BYTES, pipeline_encoder
+from reef.inference.prompt_encoding import DICTIONARY_ENTRY_BYTES, PromptEncoder, pipeline_encoder
 
 tokenizers = pytest.importorskip("tokenizers")
 
@@ -138,6 +138,18 @@ def test_a_text_has_the_ids_of_its_full_encode_when_its_parts_are_new_or_cached(
 )
 def test_a_pipeline_whose_parts_can_have_other_ids_gets_no_encoder(tokenizer) -> None:
     assert pipeline_encoder(tokenizer()) is None
+
+
+def test_an_encoder_cuts_at_the_added_tokens_of_its_tokenizer_with_normalized_false() -> None:
+    tokenizer = trained(tokens=(*CHAT_TOKENS, AddedToken("fi", normalized=True)))
+    serialized = json.loads(tokenizer.to_str())["added_tokens"]
+    assert PromptEncoder(tokenizer).added_token_ids == {
+        token["content"]: token["id"] for token in serialized if not token["normalized"]
+    }
+    only_normalized = Tokenizer(models.BPE())
+    only_normalized.add_tokens([AddedToken("fi", normalized=True)])
+    with pytest.raises(ValueError, match="normalized=False"):
+        PromptEncoder(only_normalized)
 
 
 def test_a_model_that_is_not_a_fixed_function_or_an_unserializable_step_gets_no_encoder() -> None:

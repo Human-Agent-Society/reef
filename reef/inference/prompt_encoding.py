@@ -135,7 +135,8 @@ class PromptEncoder:
 
     Values: ``backend`` is a ``tokenizers.Tokenizer`` that ``cuts_keep_ids`` and ``cuts_follow_flags`` accept. No
     other code changes it, so threads encode with it at the same time without a lock. ``added_token_ids`` maps the
-    content of each added token with ``normalized=False`` to its ID, and has at least one entry. ``cached_ids`` maps
+    content of each added token of ``backend`` with ``normalized=False`` to its ID. The constructor reads it from
+    ``backend``, and raises ``ValueError`` when it has no entry. ``cached_ids`` maps
     a text between two added tokens to its IDs, the least recently used first. ``cached_bytes`` is the memory of its
     entries, at most ``CACHE_BYTES`` between two calls. ``lock`` guards both.
 
@@ -143,10 +144,16 @@ class PromptEncoder:
     Purpose: ``TokenNativeChatHandler`` keeps one for its tokenizer, and encodes each rendered prompt with it.
     """
 
-    def __init__(self, backend: Any, added_token_ids: Mapping[str, int]) -> None:
+    def __init__(self, backend: Any) -> None:
         self.backend = backend
-        self.added_token_ids = dict(added_token_ids)
-        self.added_token_pattern = re.compile(f"({longest_match_pattern(sorted(added_token_ids))})")
+        self.added_token_ids: dict[str, int] = {
+            token.content: token_id
+            for token_id, token in backend.get_added_tokens_decoder().items()
+            if not token.normalized
+        }
+        if not self.added_token_ids:
+            raise ValueError("A prompt encoder needs an added token with normalized=False to cut the prompt at")
+        self.added_token_pattern = re.compile(f"({longest_match_pattern(sorted(self.added_token_ids))})")
         self.cached_ids: OrderedDict[str, array[int]] = OrderedDict()
         self.cached_bytes = 0
         self.lock = threading.Lock()
@@ -231,14 +238,13 @@ def pipeline_encoder(backend: Any) -> PromptEncoder | None:
         # The library raises a plain Exception for a pipeline with a step that is written in Python.
         return None
     added_tokens = pipeline["added_tokens"]
-    added_token_ids = {token["content"]: token["id"] for token in added_tokens if not token["normalized"]}
-    if not added_token_ids or not cuts_keep_ids(pipeline):
+    if all(token["normalized"] for token in added_tokens) or not cuts_keep_ids(pipeline):
         return None
     backend.no_truncation()
     backend.no_padding()
     if not cuts_follow_flags(backend, added_tokens):
         return None
-    return PromptEncoder(backend, added_token_ids)
+    return PromptEncoder(backend)
 
 
 def prompt_encoder(tokenizer: Any) -> PromptEncoder | None:
