@@ -439,3 +439,47 @@ def test_generation_serializes_split_assignment_through_publication(
     splits = asyncio.run(exercise())
     assert max_in_flight == 1
     assert len(splits) == 1
+
+
+def test_a_deadline_during_split_assignment_keeps_the_publication_of_a_validated_candidate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import reef.samples.generated_tasks.generation as generation_module
+    from reef.testing.generated_tasks import generated_task_store
+
+    real_assigned_split = generation_module.assigned_split
+    entered = threading.Event()
+    release = threading.Event()
+
+    def held_assigned_split(store, task, *, seed, eval_fraction, source_cache=None):
+        entered.set()
+        release.wait(5)
+        return real_assigned_split(store, task, seed=seed, eval_fraction=eval_fraction, source_cache=source_cache)
+
+    monkeypatch.setattr(generation_module, "assigned_split", held_assigned_split)
+
+    async def exercise() -> int:
+        with generated_task_store(tmp_path / "scenario", "s") as store:
+            runner = GenerationRunner(
+                "s",
+                store,
+                CountedGenerator(1),
+                description="shell tasks",
+                generation_attempts=1,
+                generation_failure_limit=1,
+                generation_deadline_seconds=30.0,
+                eval_fraction=0.2,
+                split_seed=0,
+                validation_concurrency=1,
+            )
+            attempt = asyncio.create_task(runner.generated(GenerationJob(receipt=generation_receipt(0), generation=0)))
+            assert await asyncio.to_thread(entered.wait, 5)
+            # The deadline cancels the attempt while the split of the validated candidate is read.
+            attempt.cancel()
+            await asyncio.sleep(0)
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await attempt
+            return len(store.tasks())
+
+    assert asyncio.run(exercise()) == 1

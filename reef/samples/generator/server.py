@@ -479,8 +479,10 @@ class GeneratorServer:
     designer calls, the oracle checks and the rollouts. ``designer_model`` is the model of every designer call, a
     non-empty string, or None: then each proposal asks for the request's model (``model_for``). ``jobs`` runs the
     jobs, and ``probes`` decide readiness. ``name_hashes`` is None until hydrated from ``tasks_root``, then maps
-    each valid task directory name under ``tasks_root`` to its ``content_hash``; ``task_cache_lock`` serializes
-    reads and updates to ``name_hashes`` and the associated write/delete disk operations.
+    each valid task directory name under ``tasks_root`` to its ``content_hash``. ``unread_names`` holds the names
+    of the directories with a ``task.toml`` that could not be read as a task; each check of the index reads them
+    again, so a task that was unreadable for a time joins the index. ``task_cache_lock`` serializes reads and
+    updates to both and the associated write/delete disk operations.
     Purpose: ``reef.deploy.generator_process`` makes it from the deployment and serves ``app``; the HTTP routes of
     the module docstring are its handlers.
     """
@@ -506,6 +508,7 @@ class GeneratorServer:
         self.probes = tuple(probes) if probes is not None else readiness_probes()
         self.reported_missing: tuple[str, ...] = ()
         self.name_hashes: dict[str, str] | None = None
+        self.unread_names: set[str] = set()
         self.task_cache_lock = threading.RLock()
 
     def app(self) -> web.Application:
@@ -534,15 +537,22 @@ class GeneratorServer:
         """The content hashes of the tasks under the root, so one is never written twice."""
         with self.task_cache_lock:
             if self.name_hashes is None:
-                loaded: dict[str, str] = {}
-                if self.tasks_root.is_dir():
-                    for entry in sorted(self.tasks_root.iterdir()):
-                        if entry.is_dir() and (entry / "task.toml").is_file():
-                            try:
-                                loaded[entry.name] = content_hash(read_harbor_task(entry))
-                            except HarborTaskError:
-                                continue
-                self.name_hashes = loaded
+                self.unread_names = (
+                    {entry.name for entry in self.tasks_root.iterdir() if entry.is_dir()}
+                    if self.tasks_root.is_dir()
+                    else set()
+                )
+                self.name_hashes = {}
+            for name in sorted(self.unread_names):
+                entry = self.tasks_root / name
+                if not (entry / "task.toml").is_file():
+                    self.unread_names.discard(name)
+                    continue
+                try:
+                    self.name_hashes[name] = content_hash(read_harbor_task(entry))
+                except HarborTaskError:
+                    continue
+                self.unread_names.discard(name)
             return set(self.name_hashes.values())
 
     def store_task(self, task: HarborTask) -> tuple[int, dict[str, object]]:
@@ -575,6 +585,7 @@ class GeneratorServer:
         """
         path = self.tasks_root / name
         with self.task_cache_lock:
+            self.unread_names.discard(name)
             if not path.is_dir():
                 if self.name_hashes is not None:
                     self.name_hashes.pop(name, None)
@@ -590,6 +601,7 @@ class GeneratorServer:
                             self.name_hashes[name] = content_hash(read_harbor_task(path))
                         except HarborTaskError:
                             self.name_hashes.pop(name, None)
+                            self.unread_names.add(name)
                         except OSError:
                             pass
                 raise
@@ -706,6 +718,9 @@ class GeneratorServer:
         name = request.match_info["name"]
         if not TASK_NAME_PATTERN.fullmatch(name) or ".." in name:
             return error_response(400, f"{name!r} is not a task name")
+        # A name absent now is answered at once: a write that takes the name before the delete runs keeps its task.
+        if not (self.tasks_root / name).is_dir():
+            return error_response(404, f"no task {name} under {self.tasks_root}")
         try:
             removed = await asyncio.to_thread(self.remove_task, name)
         except OSError:

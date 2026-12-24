@@ -1211,8 +1211,10 @@ def test_writing_many_tasks_caches_hashes_and_delete_evicts_the_hash(
         assert len(fresh.known_hashes()) == 22
 
     run_with(fresh, write_more_on_fresh)
-    # 20 valid task directories + 1 invalid task directory read once during initial hydration, not per write.
-    assert len(calls) == 21
+    # Each of the 20 valid task directories is read once, when the index loads, not per write. The invalid one is
+    # read again on each of the 4 checks of the index, in case it was only unreadable for a time.
+    assert len([path for path in calls if path.name != "broken-task"]) == 20
+    assert len([path for path in calls if path.name == "broken-task"]) == 4
 
 
 def test_concurrent_duplicate_writes_accept_only_one_task(tmp_path: Path) -> None:
@@ -1262,3 +1264,58 @@ def test_remove_task_evicts_absent_dir_and_keeps_hash_on_failed_delete(
     real_rmtree(tmp_path / "tasks" / task.name)
     assert built.remove_task(task.name) is False
     assert built.store_task(replace(task, name="rewritten-after-absent-delete"))[0] == 201
+
+
+def test_a_task_unreadable_when_the_index_loads_is_read_again_on_the_next_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from reef.core.tasks.harbor import HarborTaskError, write_harbor_task
+    from reef.samples.generator import server as server_module
+
+    task = distinct_task(0)
+    write_harbor_task(task, tmp_path / "tasks")
+    built, _, _, _ = service(tmp_path)
+    real_read = server_module.read_harbor_task
+    failures = [task.name]
+
+    def read_once_failing(path: Path) -> HarborTask:
+        if failures and Path(path).name == failures[0]:
+            failures.pop()
+            raise HarborTaskError(f"{path} cannot be read: I/O error")
+        return real_read(path)
+
+    monkeypatch.setattr(server_module, "read_harbor_task", read_once_failing)
+    assert built.known_hashes() == set()
+    # The storage recovered: the task is in the index, so the same content under another name is a duplicate.
+    assert built.store_task(replace(task, name="duplicate-after-recovery"))[0] == 409
+
+
+def test_a_delete_of_an_absent_name_does_not_remove_a_task_written_while_it_waits(tmp_path: Path) -> None:
+    from reef.core.tasks.harbor import write_harbor_task
+
+    built, _, _, _ = service(tmp_path)
+    task = distinct_task(0)
+
+    held, release = threading.Event(), threading.Event()
+
+    def write_under_the_lock() -> None:
+        # A write holds the lock when the delete arrives, and writes the name that the delete asks for.
+        with built.task_cache_lock:
+            held.set()
+            release.wait(5)
+            write_harbor_task(task, tmp_path / "tasks")
+
+    writer = threading.Thread(target=write_under_the_lock)
+
+    async def body(generator: HttpGenerator) -> int:
+        writer.start()
+        assert await asyncio.to_thread(held.wait, 5)
+        deleting = asyncio.create_task(generator.request("DELETE", f"/tasks/{task.name}"))
+        await asyncio.sleep(0.2)
+        release.set()
+        status, _ = await deleting
+        await asyncio.to_thread(writer.join, 5)
+        return status
+
+    assert run_with(built, body) == 404
+    assert (tmp_path / "tasks" / task.name / "task.toml").is_file()

@@ -573,6 +573,27 @@ class GenerationRunner:
         source_cache = SplitSourceCache()
         # Serialize split assignment through publication so concurrent candidates see prior publications.
         publish_lock = asyncio.Lock()
+        # The publication of each candidate whose checks passed, by candidate index. A publication runs on when the
+        # deadline cancels its check, and the attempt waits for it, so the outcome of a passed check is never lost.
+        publications: dict[int, asyncio.Task[None]] = {}
+
+        async def publish(index: int, task: HarborTask) -> None:
+            candidate = candidates[index]
+            async with publish_lock:
+                try:
+                    split = await asyncio.to_thread(
+                        assigned_split,
+                        task_store,
+                        task,
+                        seed=self.split_seed,
+                        eval_fraction=self.eval_fraction,
+                        source_cache=source_cache,
+                    )
+                    task_store.publish_task(generation=job.generation, index=index, split=split)
+                    source_cache.record(candidate.files_digest, split_source_ids(task))
+                    published_digests.add(candidate.files_digest)
+                except (TaskConflictError, TaskSplitConflictError) as conflict:
+                    task_store.reject_task(generation=job.generation, index=index, reason=str(conflict))
 
         async def publish_or_reject(index: int) -> None:
             candidate = candidates[index]
@@ -587,21 +608,8 @@ class GenerationRunner:
             if not validation.is_valid:
                 task_store.reject_task(generation=job.generation, index=index, reason="; ".join(validation.errors))
             else:
-                try:
-                    async with publish_lock:
-                        split = await asyncio.to_thread(
-                            assigned_split,
-                            task_store,
-                            task,
-                            seed=self.split_seed,
-                            eval_fraction=self.eval_fraction,
-                            source_cache=source_cache,
-                        )
-                        task_store.publish_task(generation=job.generation, index=index, split=split)
-                        source_cache.record(candidate.files_digest, split_source_ids(task))
-                        published_digests.add(candidate.files_digest)
-                except (TaskConflictError, TaskSplitConflictError) as conflict:
-                    task_store.reject_task(generation=job.generation, index=index, reason=str(conflict))
+                publications[index] = asyncio.create_task(publish(index, task))
+                await asyncio.shield(publications[index])
 
         stopped = False
 
@@ -635,6 +643,20 @@ class GenerationRunner:
             for check in checks:
                 check.cancel()
             await asyncio.gather(*checks, return_exceptions=True)
+            await asyncio.gather(*publications.values(), return_exceptions=True)
+            check_of_index = dict(zip(generation.pending_indices, checks, strict=True))
+            for index, publication in publications.items():
+                # The check of a publication that failed after the deadline did not see its error.
+                if (
+                    check_of_index[index].cancelled()
+                    and not publication.cancelled()
+                    and publication.exception() is not None
+                ):
+                    logger.error(
+                        "generated-task generation %d: a publication failed after the deadline: %s",
+                        job.generation,
+                        publication.exception(),
+                    )
         failed = [check for check in checks if not check.cancelled() and check.exception() is not None]
         for check in failed[1:]:
             logger.error(
