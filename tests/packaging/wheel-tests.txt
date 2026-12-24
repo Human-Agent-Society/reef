@@ -135,6 +135,7 @@ tests/api/test_console_cors.py
 tests/api/test_domain_records.py
 tests/api/test_domain_results.py
 tests/api/test_error_translation.py
+tests/api/test_experiment_reporting.py
 tests/api/test_learning_inspection.py
 tests/api/test_manual_training.py
 tests/api/test_training_requests.py
