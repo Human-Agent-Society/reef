@@ -22,8 +22,8 @@ import yaml
 from reef_client.recipe import ScriptState
 from tests.recipes.continual_envs.rounds import RECIPE, CheckLab, ProgressStore, Rounds, task_name
 from tests.recipes.continual_envs.support import MemoryGenerationService, report
+from tests.support.harbor_tasks import task_for
 from tests.support.script_stops import Stop
-from tests.support.task_service_stubs import task_for
 
 from recipes.beta.continual_envs.recipe.src import service as service_module
 from recipes.beta.continual_envs.recipe.src.progress import PIECE_CHARACTERS

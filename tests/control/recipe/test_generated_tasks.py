@@ -30,9 +30,10 @@ from tests.control.recipe.support import (
     train_job,
 )
 from tests.support.conversations import conversation
+from tests.support.harbor_tasks import task_for
 from tests.support.recipe_files import GENERATED_TASKS_MOUNT, flat_config, generated_task_recipe
 from tests.support.runtime_stubs import STUB_ROOT, StubTrainingComponent
-from tests.support.task_service_stubs import StandInGenerator, task_for
+from tests.support.task_service_stubs import StandInGenerator
 
 from reef.control.recipe.base import WeightTrainingRecipe
 from reef.control.recipe.errors import RecipeConfigError

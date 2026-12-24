@@ -22,7 +22,7 @@ from reef.control.assembly import (
 )
 from reef.control.recipe.rounds.loop import RoundActivation
 from reef.control.scenario.access import ScenarioAccess
-from reef.control.scenario.factory import RecipeLoader, ScenarioFactory
+from reef.control.scenario.factory import ScenarioFactory
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.scenario.registry import ScenarioLifecycle, ScenarioRegistry
 from reef.control.scenario.scenario import Scenario
@@ -357,35 +357,6 @@ def test_control_lease_loss_stops_an_assembled_dispatcher() -> None:
         dispatcher.lifecycle.control_lease_lost()
         assert dispatcher.lifecycle.lease_lost.is_set()
         assert not dispatcher.lifecycle.local_workers.cycles_run()
-
-
-@pytest.mark.parametrize("wait_for_control", [False, True])
-def test_recipe_environment_is_loaded_before_reserving_control(wait_for_control) -> None:
-    class BrokenRecipes(RecipeLoader):
-        """A recipe loader whose stage environment is unavailable during assembly."""
-
-        def load(self, recipe):
-            raise ValueError("no mounted recipe")
-
-        def stage_environ(self):
-            assert coordination.control_lease.acquire("other") is not None
-            assert coordination.control_lease.release("other")
-            raise ValueError("missing stage environment")
-
-    coordination = memory_coordination()
-    storage = SQLiteScenarioStorage()
-    try:
-        with pytest.raises(ValueError, match="missing stage environment"):
-            assemble_dispatcher(
-                scenario_storage=storage,
-                coordination=coordination,
-                recipes=BrokenRecipes(),
-                wait_for_control=wait_for_control,
-            )
-        assert coordination.control_lease.acquire("replacement") is not None
-    finally:
-        storage.close()
-        coordination.close()
 
 
 def test_invalid_publisher_interval_never_acquires_the_standby_lease() -> None:

@@ -6,7 +6,7 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from tests.support.task_service_stubs import task_for
+from tests.support.harbor_tasks import task_for
 from tests.support.task_split import write_split_manifest
 
 from reef.config.layout import translate_layout

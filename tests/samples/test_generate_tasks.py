@@ -13,8 +13,8 @@ from typing import Any, Self
 import pytest
 from tests.control.recipe.support import CommittingPipeline, handed_out_names, job_data_stage, train_job
 from tests.support.coordination import memory_coordination
+from tests.support.harbor_tasks import task_for
 from tests.support.samples import sample_store
-from tests.support.task_service_stubs import task_for
 
 from reef.control.trainers.pipeline_job_data import PipelineStores
 from reef.core.plugins import class_reference

@@ -10,14 +10,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
-from tests.support.component_trainers import (
-    HARNESS,
-    WEIGHTS,
-    ComponentJobs,
-    _dispatcher,
-    two_trainer_live,
-    two_trainer_recipe,
-)
+from tests.support.component_trainers import HARNESS, WEIGHTS, ComponentJobs, _dispatcher, two_trainer_live
 
 from reef.artifact.artifact import Artifact, ArtifactNotFoundError, ArtifactValidator
 from reef.artifact.backend import ArtifactBackend
@@ -26,7 +19,6 @@ from reef.artifact.files import ArtifactFiles
 from reef.artifact.git_lfs import GitLFSRepositoryBackend
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.artifact.sources import DirectorySource
-from reef.control.recipe.base import Recipe
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.scenario.scenario import Scenario
 from reef.train.types.results import TrainingCommit
@@ -62,16 +54,13 @@ def control(
     backends: ArtifactBackend | None = None,
     harness_spec: ComponentSpec | None = None,
     live: LiveObjects | None = None,
-    recipe: Recipe | None = None,
 ) -> Iterator[Scenario]:
     """The scenario ``agent`` in a control process with no training service: a dispatcher that runs no local
-    cycle, so the test commits each result itself. Its scenarios run ``recipe``, or none. The deployment's
+    cycle, so the test commits each result itself. Its scenarios have no recipe. The deployment's
     harness component is ``harness_spec``, by default a tree of text files; ``live`` replaces the deployment's live
     objects."""
     dispatcher, _ = _dispatcher(
         tmp_path / "control-state",
-        recipe=recipe,
-        runs_recipe=recipe is not None,
         backend_factory=backends,
         harness_spec=harness_spec,
         live=live,
@@ -151,16 +140,14 @@ def test_control_commits_stored_weights_and_holds_no_byte_of_them(
 def test_control_commits_selects_syncs_and_imports_by_name_and_holds_no_byte_of_the_weights(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """One composite scenario over a shared Git LFS store. Control commits stored checkpoints, selects artifacts by
+    """One scenario that trains both components over a shared Git LFS store. Control commits stored checkpoints, selects artifacts by
     their metadata, and composes the snapshots of a sync and of an import. It reads the harness tree alone: the
     weights never reach its directories. Each Git command costs CPU, so the steps share one repository."""
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
     monkeypatch.setenv("GIT_CONFIG_SYSTEM", os.devnull)
     training = git_backends(tmp_path, "training")("agent")
     model = os.urandom(4096)
-    with control(
-        tmp_path, git_backends(tmp_path, "control"), harness_spec=CHECKED_HARNESS, recipe=two_trainer_recipe()
-    ) as scenario:
+    with control(tmp_path, git_backends(tmp_path, "control"), harness_spec=CHECKED_HARNESS) as scenario:
         root = scenario.artifact_selection().components
         parent = scenario.repository.require_current_artifact().revision
         results = {}

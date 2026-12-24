@@ -13,7 +13,7 @@ from typing import Any
 
 import pytest
 from tests.recipes.autoenvscaling.rounds import RECIPE
-from tests.support.task_service_stubs import DOCUMENT
+from tests.support.harbor_tasks import DOCUMENT
 
 from recipes.beta.autoenvscaling.recipe.src import admission
 

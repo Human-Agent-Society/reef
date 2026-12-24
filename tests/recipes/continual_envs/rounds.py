@@ -31,7 +31,6 @@ from tests.support.trajectory_uploads import dispatcher_for
 from recipes.beta.continual_envs.recipe.src.progress import ProgressStore
 from recipes.beta.continual_envs.recipe.src.service import RefusedError, Run
 from reef.control.api.app import assemble_evaluations, create_app
-from reef.control.recipe.base import Recipe
 from reef.control.recipe.rounds.loop import RoundLoop
 from reef.control.recipe.rounds.store import ScenarioRounds, scenario_recipe_rounds, scenario_recipe_runs
 from reef.control.recipe.rounds.training import train_action_progress
@@ -190,7 +189,7 @@ class Rounds:
         self.work = tmp_path
         self.script_stops = ScriptStops(self.work)
         self.component = HeldComponent(tmp_path / "checkpoints", rewards_by_name=True)
-        self.dispatcher = dispatcher_for(tmp_path, Recipe(), live=live_objects(self.component, ArtifactRuntime()))
+        self.dispatcher = dispatcher_for(tmp_path, live=live_objects(self.component, ArtifactRuntime()))
         self.dispatcher.lifecycle.round_loop.stop()
         evaluations = assemble_evaluations(self.dispatcher)
         self.dispatcher.workers.add(
