@@ -140,14 +140,14 @@ def test_data_queue_credentials_are_explicit_and_separate(tokens: str) -> None:
     assert data_queue_settings({}, public_tokens=()) is None
 
 
-def test_the_token_of_a_role_that_is_no_service_is_left_out() -> None:
-    """The tokens of a deployment can still name a service that this Reef does not have. It starts, and the token
-    opens nothing."""
-    tokens = {"control": "control-token", "samples": "samples-token"}
-    configured = data_queue_settings(
-        {"REEF_QUEUE_DEPLOYMENT": "example", "REEF_QUEUE_TOKENS": json.dumps(tokens)}, public_tokens=()
-    )
-    assert configured == ("example", {"control": "control-token"})
+@pytest.mark.parametrize("role", ["contrl", "samples"])
+def test_an_unknown_role_beside_a_known_one_stops_the_start_and_the_error_names_the_roles(role: str) -> None:
+    tokens = {"control": "control-token", role: "other-token"}
+    with pytest.raises(ValueError, match="unknown service role; the roles are control, inference, training") as error:
+        data_queue_settings(
+            {"REEF_QUEUE_DEPLOYMENT": "example", "REEF_QUEUE_TOKENS": json.dumps(tokens)}, public_tokens=()
+        )
+    assert "other-token" not in str(error.value)
 
 
 @pytest.mark.parametrize("service", ["control", "evaluation", "harness"])

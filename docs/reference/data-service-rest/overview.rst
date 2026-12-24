@@ -82,11 +82,13 @@ direct SQL operation. The single-process server rejects queue HTTP settings.
 2. On ``reef serve --service data``, set ``REEF_QUEUE_TOKENS`` to a JSON object
    mapping roles to their secrets. For example, a test deployment might use
    ``{"control":"<control-secret>","training":"<training-secret>"}`` with the
-   placeholders replaced. Start Data first. Its own workers use local SQL.
+   placeholders replaced. The roles are ``control``, ``inference``, ``training``,
+   ``evaluation``, ``data`` and ``harness``. Data does not start with another
+   role in this object. Start Data first. Its own workers use local SQL.
 3. On each client, set ``REEF_QUEUE_URL`` to Data's origin, such as
    ``http://127.0.0.1:8901``, and ``REEF_QUEUE_TOKEN`` to that role's value.
    The client roles are ``control``, ``training``, ``evaluation``,
-   ``inference`` and ``harness``. Data ignores the token of another role. Keep lease and attempt settings consistent.
+   ``inference`` and ``harness``. Keep lease and attempt settings consistent.
    A client that cannot reach Data reports the failure. It never retries a
    remote write against a local queue.
 

@@ -108,8 +108,8 @@ def data_queue_settings(
     """Read the split Data queue deployment and distinct role credentials.
 
     With no queue variables return None. Otherwise require a deployment and a
-    JSON object mapping at least one service role to distinct nonempty tokens.
-    A role that is no service of this Reef gets no access: its token is left out.
+    nonempty JSON object mapping service roles (``SERVICE_NAMES``) to distinct nonempty tokens.
+    An unknown role raises ``ValueError``, so a typo stops the start.
     Duplicate role keys, public credentials and client configuration are invalid.
     Secrets never appear in configuration errors.
     """
@@ -136,11 +136,11 @@ def data_queue_settings(
     tokens: dict[str, str] = {}
     for role, token in decoded.items():
         if role not in SERVICE_NAMES:
-            continue
+            raise ValueError(
+                f"REEF_QUEUE_TOKENS contains an unknown service role; the roles are {', '.join(SERVICE_NAMES)}"
+            )
         token = queue_header_value(token, "REEF_QUEUE_TOKENS values")
         if token in public_tokens or token in tokens.values():
             raise ValueError("queue role tokens must be distinct from each other and public service credentials")
         tokens[role] = token
-    if not tokens:
-        raise ValueError("REEF_QUEUE_TOKENS names no service role")
     return deployment, tokens
