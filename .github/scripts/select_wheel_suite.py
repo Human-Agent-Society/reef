@@ -39,6 +39,8 @@ PACKAGING_INPUT = re.compile(
 FILE_ACCESS = re.compile(
     r"__file__|importlib\.resources|importlib\.metadata|importlib\.util|pkgutil|pkg_resources|entry_points"
     r"|PROJECT_ROOT|sys\.path|site-packages|Path\.cwd|os\.getcwd|chdir"
+    # A literal path is relative to the working directory, which is the checkout only in the source suite.
+    r"|\b(?:Path|open)\(\s*[rbf]*[\"']"
 )
 #: Imports of these top-level modules come from the wheel itself or from its declared protocol client.
 FIRST_PARTY = frozenset({"reef", "reef_client"})

@@ -86,6 +86,8 @@ def test_a_new_moved_or_removed_module_runs_the_contracts_only_for_what_it_adds(
         "TEMPLATE = Path(__file__).with_name('template.txt')\n",
         "from importlib.resources import files\n",
         "ROOT = PROJECT_ROOT / 'recipes'\n",
+        "TEXT = Path('README.md').read_text()\n",
+        'with open("README.md") as stream:\n    TEXT = stream.read()\n',
     ],
 )
 def test_a_module_edit_that_can_need_more_than_the_source_tree_runs_every_contract(
