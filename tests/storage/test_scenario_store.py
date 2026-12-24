@@ -508,7 +508,7 @@ def test_a_record_that_lands_after_the_archive_makes_no_new_store_of_the_deleted
     storage.archive("math")
     late = AgentRecord.create(scenario="math", request_type=RequestType.INFERENCE, payload={}, agent_record_id="i2")
     with pytest.raises(ScenarioDeletedError):
-        ReplicaRecords(cache=None, storage=storage).accept_record(late)
+        ReplicaRecords(cache=None, storage=storage, scenarios=None).accept_record(late)
     with pytest.raises(ScenarioDeletedError):
         storage.write_settings("math", storage.read_settings("math"))
     assert not list(tmp_path.glob("*.sqlite3"))

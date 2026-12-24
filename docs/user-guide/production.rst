@@ -677,10 +677,10 @@ limit which hosts a script reaches; E2B and Modal do (`Network and secrets
 Secure and observe
 ------------------
 
-Set ``reef.tokens`` before Reef listens on a public address. Every token opens every route. A holder of the token can
-also run code: a mounted recipe runs in control, and a recipe directory reads the secrets that it names from the
-evaluation service. So give the token to nobody who must not do that. For permissions per user, put a gateway in front
-of Reef.
+Set ``reef.tokens`` before Reef listens on a public address. Every service token opens every route. A holder of the
+token can also run code: a mounted recipe runs in control, and a recipe directory reads the secrets that it names from
+the evaluation service. So give the token to nobody who must not do that. Give a client a client token (`Give a client a
+token`_). For permissions per user, put a gateway in front of Reef.
 
 Reef serves HTTP, so put a proxy that ends TLS in front of it. ``reef.console-origins`` lists the browser origins that
 may call Reef.
@@ -693,12 +693,31 @@ To change a token, use two tokens for a time. Each process reads ``reef.tokens``
 
 Reef derives the tokens of its evaluations and of recipe rounds from the first service token in sorted order. While
 the processes hold different lists, one can refuse a derived token of another. A round or a rollout that runs during
-the change can then fail.
+the change can then fail. A client token ends when you remove the service token that signed it.
 
 To watch a deployment, read ``GET /reef/status`` on control: it gives the state of each scenario. Each process writes
 ``<reef.run-dir>/<process>.log``. ``observability.wandb`` sends metrics to Weights & Biases (``reef-infra[wandb]``),
 and ``observability.tracing`` sends the records as OpenTelemetry traces, message content included
 (``reef-infra[opentelemetry]``). `Observability <../reference/configuration-observability.rst>`__ lists the keys.
+
+Give a client a token
+~~~~~~~~~~~~~~~~~~~~~
+
+An agent or an application calls the model and sends reports. For that it needs one scenario, not the service token.
+Make it a client token:
+
+.. code:: bash
+
+   export REEF_CLIENT_TOKEN=$(REEF_TOKEN="$CLIENT_SIGNING_TOKEN" reef token create demo --expires-in 30d)
+
+The client uses it as its Reef token, for example ``ReefClient(url, token=...)``. `Client tokens
+<../reference/http-api.rst#client-tokens>`__ lists what it opens. It reads every record of its scenario, so clients that
+must not read each other's calls need separate scenarios.
+
+Reef does not store client tokens, so it cannot end a single one. A token ends when it expires, or when you remove the
+service token that signed it. Therefore, keep a second service token in ``reef.tokens`` that only signs client tokens,
+as ``CLIENT_SIGNING_TOKEN`` in the example. To end all client tokens, replace that one and restart every process. The
+service token of your own tools stays.
 
 On AWS and Google Cloud
 -----------------------

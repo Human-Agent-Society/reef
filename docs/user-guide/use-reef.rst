@@ -77,7 +77,8 @@ Desktop, leave both flags out.
 .. warning::
 
    With ``--reef.host 0.0.0.0``, other machines can reach Reef on port 8900, and the token opens every route. Keep the
-   token secret, and never use one from an example, such as ``reef-local``.
+   token secret, and never use one from an example, such as ``reef-local``. For another person's client, make a client
+   token (`Give a client a token <production.rst#give-a-client-a-token>`__).
 
 ``reef serve`` starts the inference engine and the Reef services, and stays in the foreground.
 
