@@ -935,12 +935,15 @@ List a rollout's calls
 Lists the model calls of a rollout without their bodies, by attempt and by the time they ended. An agent call appears
 when it ends, a verifier call after its attempt.
 
-**Request:** no body. Query parameter:
+**Request:** no body. Query parameters:
 
 .. container:: config
 
    ``caller`` : string : agent
        ``agent`` or ``verifier``.
+
+   ``conversations`` : boolean : false
+       Whether each call has its ``conversation``.
 
 **Response:** 200 with ``scenario``, ``evaluation_id``, ``task_index``, ``repeat`` and ``calls``. A call has:
 
@@ -979,12 +982,17 @@ when it ends, a verifier call after its attempt.
    ``tool_calls`` : integer or null
        The tool calls of the reply.
 
+   ``conversation`` : integer or null
+       The number of its conversation in the attempt, from 0, as in `Build a rollout's trajectories`_. Null for a call
+       that failed or that a retry replaced. Only with ``conversations=true``. The number of a call can change while
+       the rollout runs.
+
 **Errors:**
 
 .. container:: errors
 
    400
-       Another ``caller``, or a path number that is not an integer.
+       Another ``caller`` or ``conversations``, or a path number that is not an integer.
    404
        An unknown evaluation.
 
@@ -1072,16 +1080,22 @@ Build a rollout's trajectories
 Builds the ATIF trajectories of a rollout from its calls with status 200. A call continues a conversation when its
 messages start with all messages of an earlier call. A retry that replaced a call drops the replaced one.
 
-**Request:** no body. Query parameter:
+**Request:** no body. Query parameters:
 
 .. container:: config
 
    ``caller`` : string : agent
        ``agent`` or ``verifier``.
 
+   ``attempt``, ``conversation`` : integer
+       Build only this conversation of this attempt. Give both or neither. `List a rollout's calls`_ with
+       ``conversations=true`` gives the numbers. Use them for a rollout with many calls: the whole answer grows with
+       its calls.
+
 **Response:** 200 with ``scenario``, ``evaluation_id``, ``task_index``, ``repeat`` and ``trajectories``, by attempt and
-conversation. The list is empty when the queue no longer holds the rollout. With ``caller=verifier``, the trajectory
-files that the verifier of an attempt wrote come before its calls. Each trajectory has these fields in ``extra.reef``:
+conversation. The list is empty when the queue no longer holds the rollout, or when the attempt has no such
+conversation. With ``caller=verifier``, the trajectory files that the verifier of an attempt wrote come before its
+calls; a read of one conversation leaves these files out. Each trajectory has these fields in ``extra.reef``:
 
 .. container:: config
 
@@ -1121,7 +1135,8 @@ files that the verifier of an attempt wrote come before its calls. Each trajecto
 .. container:: errors
 
    400
-       Another ``caller``, or a path number that is not an integer.
+       Another ``caller``, a path number that is not an integer, or an ``attempt`` below 1, a ``conversation`` below 0
+       or one of them without the other.
    404
        An unknown evaluation.
 

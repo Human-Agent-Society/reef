@@ -20,16 +20,12 @@ from typing import Any, ClassVar
 
 from reef.core.config import config_option
 from reef.core.reports.teacher_context import TeacherContextReport
-from reef.core.trajectory.atif import atif_messages
-from reef.core.trajectory.rendering import (
-    TeacherRequest,
-    flatten_content,
-    normalize_messages_for_template,
-    trajectory_tools,
-)
+from reef.core.trajectory.rendering import TeacherRequest, normalize_messages_for_template
 from reef.protocol.samples import TrajectorySample
-from reef.samples.recorded import SampleAssembly, SampleAssemblySettings, last_call_sample
-from reef.samples.reports import ReportContext, ReportSamples, SkippedReport
+from reef.samples.recorded import SampleAssembly, SampleAssemblySettings
+from reef.samples.report_context import ReportContext
+from reef.samples.reports import ReportSamples, SkippedReport, last_call_sample
+from reef.samples.student_call import student_call
 
 
 @dataclass(frozen=True)
@@ -50,39 +46,6 @@ class DistillSamplesSettings(SampleAssemblySettings):
         super().__post_init__()
         if self.max_teacher_tokens < 0:
             raise ValueError("max_teacher_tokens must be non-negative (0 disables the limit)")
-
-
-@dataclass(frozen=True)
-class StudentCall:
-    """The student's call of a distillation sample, as chat messages that a chat template takes.
-
-    Values: ``messages`` is the request of the call, normalized for a chat template
-    (``normalize_messages_for_template``); ``tools`` its tools, or None; ``reply`` the text of its reply; ``reply_message`` the reply as an assistant message
-    normalized for a chat template, with its reasoning and tool calls.
-    Purpose: ``student_call`` makes it from the sample's ATIF trajectory; a recipe composes the teacher's request
-    from it.
-    """
-
-    messages: list[dict[str, Any]]
-    tools: list[dict[str, Any]] | None
-    reply: str
-    reply_message: dict[str, Any]
-
-
-def student_call(sample: TrajectorySample) -> StudentCall:
-    """The student's call of ``sample``, a trajectory whose last step is the student's reply.
-
-    ``ValueError``: the trajectory does not end with an agent reply.
-    """
-    conversation = normalize_messages_for_template(atif_messages(sample.trajectory))
-    if not conversation or conversation[-1]["role"] != "assistant":
-        raise ValueError("a distillation sample ends with the student's reply")
-    return StudentCall(
-        conversation[:-1],
-        trajectory_tools(sample.trajectory),
-        flatten_content(conversation[-1].get("content")),
-        conversation[-1],
-    )
 
 
 def student_sample(assembly: SampleAssembly, context: ReportContext, score: float) -> TrajectorySample | SkippedReport:
@@ -233,7 +196,5 @@ __all__ = [
     "DemonstrationSettings",
     "DistillSamples",
     "DistillSamplesSettings",
-    "StudentCall",
-    "student_call",
     "student_sample",
 ]

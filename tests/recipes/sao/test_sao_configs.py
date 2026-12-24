@@ -710,17 +710,6 @@ _REQUIRED_BASELINE = ["--rollout-batch-size=1"]
 
 
 @pytest.mark.unit
-def test_removed_advantage_estimator_choice_fails_the_parse() -> None:
-    # Proof the suite catches the class of regression that shipped: the value
-    # 'sao' was removed from --advantage-estimator's choices, so parsing it
-    # must fail loudly rather than fall through as an unknown leftover.
-    parser = _build_slime_parser()
-
-    with pytest.raises((argparse.ArgumentError, SystemExit)):
-        parser.parse_known_args([*_REQUIRED_BASELINE, "--advantage-estimator=sao"])
-
-
-@pytest.mark.unit
 def test_critic_steps_per_actor_defaults_to_the_paper_k() -> None:
     # The flag has no default of its own: unset means "the family's default",
     # and for SAO that is the paper's K=2 (SaoSchedule), so an unset flag

@@ -26,6 +26,20 @@ def caller_query(request: web.Request) -> Caller:
     return cast(Caller, caller)
 
 
+def conversation_query(request: web.Request) -> tuple[int, int] | None:
+    """The ``attempt`` and ``conversation`` queries of a trajectory route, or None when both are absent. ``ValueError``,
+    which answers HTTP 400, for one without the other, an attempt below 1 or a conversation below 0."""
+    attempt, conversation = request.query.get("attempt"), request.query.get("conversation")
+    if attempt is None and conversation is None:
+        return None
+    if attempt is None or conversation is None:
+        raise ValueError("attempt and conversation are given together")
+    chosen = (int(attempt), int(conversation))
+    if chosen[0] < 1 or chosen[1] < 0:
+        raise ValueError("attempt is at least 1 and conversation at least 0")
+    return chosen
+
+
 def register_evaluation_reads(app: web.Application, *, evaluation_reads: EvaluationReads) -> None:
     """The reads of stored evaluations and their rollouts."""
     register_evaluation_list_reads(app, evaluation_reads=evaluation_reads)
@@ -145,8 +159,17 @@ def register_rollout_call_reads(app: web.Application, *, evaluation_reads: Evalu
         scenario, evaluation_id = request.match_info["scenario"], request.match_info["evaluation_id"]
         # A path number that is not an integer is a ValueError, which answers HTTP 400.
         task_index, repeat = int(request.match_info["task_index"]), int(request.match_info["repeat"])
+        conversations = request.query.get("conversations", "false")
+        if conversations not in ("true", "false"):
+            raise ValueError("conversations is true or false")
         views = await asyncio.to_thread(
-            evaluation_reads.calls_json, scenario, evaluation_id, task_index, repeat, caller_query(request)
+            evaluation_reads.calls_json,
+            scenario,
+            evaluation_id,
+            task_index,
+            repeat,
+            caller_query(request),
+            conversations=conversations == "true",
         )
         if views is None:
             raise MissingResourceError(f"no evaluation {evaluation_id!r}")
@@ -179,7 +202,13 @@ def register_rollout_call_reads(app: web.Application, *, evaluation_reads: Evalu
         scenario, evaluation_id = request.match_info["scenario"], request.match_info["evaluation_id"]
         task_index, repeat = int(request.match_info["task_index"]), int(request.match_info["repeat"])
         views = await asyncio.to_thread(
-            evaluation_reads.trajectories_json, scenario, evaluation_id, task_index, repeat, caller_query(request)
+            evaluation_reads.trajectories_json,
+            scenario,
+            evaluation_id,
+            task_index,
+            repeat,
+            caller_query(request),
+            chosen=conversation_query(request),
         )
         if views is None:
             raise MissingResourceError(f"no evaluation {evaluation_id!r}")

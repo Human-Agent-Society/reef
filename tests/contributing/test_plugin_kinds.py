@@ -142,7 +142,7 @@ def test_the_kinds_that_a_training_image_imports_need_no_sqlalchemy() -> None:
     # runs agents in sandboxes, and reads the formats of a job, so these kinds must import there.
     code = (
         "import sys; sys.modules['sqlalchemy'] = None; from reef.plugins import "
-        "harness, inference_runtime, samples, sandbox, task_generator, training_backend"
+        "harbor_task, harness, inference_runtime, samples, sandbox, task_generator, training_backend"
     )
     result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120)
     assert result.returncode == 0, result.stderr
