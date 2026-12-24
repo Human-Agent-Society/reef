@@ -10,6 +10,7 @@ import time
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
+from dataclasses import replace
 from pathlib import Path
 
 from reef.artifact.artifact import Artifact
@@ -179,8 +180,10 @@ class QueueStartupReporter(StartupReporter):
         self.lock = threading.Lock()
 
     def add(self, report: StartupReport) -> None:
+        """Store ``report`` with the queue's time, because the startup status compares it with the item's times."""
         with self.lock:
             try:
+                report = replace(report, at=self.queue.current_time())
                 if self.number is None:
                     current = self.queue.read(self.item.queue, self.item.id)
                     if (
@@ -260,7 +263,7 @@ class ServingWorker(QueueWorker):
         self.activated: dict[str, str] = {}
         # The last start of each candidate, by scenario and serve_artifact payload: when it began, and its result.
         # Other serving work clears it, because a later start can give another endpoint.
-        self.candidate_starts: dict[tuple[str, str], tuple[float, ServeArtifactResult]] = {}
+        self.candidate_starts: dict[tuple[str, str], tuple[int, ServeArtifactResult]] = {}
         # Retirement waits for serving work to commit its routes.
         self.serving_work_changed = threading.Condition()
         self.starting_items: set[int] = set()
@@ -320,7 +323,7 @@ class ServingWorker(QueueWorker):
                 len(kept),
                 len(previous),
             )
-        due_stops = self.routes.due_stops(time.time())
+        due_stops = self.routes.due_stops(self.queue.current_time())
         if due_stops:
             candidates = [
                 (f"stop:{hashlib.sha256(json.dumps(stop.to_json(), sort_keys=True).encode()).hexdigest()}", stop)
@@ -445,7 +448,9 @@ class ServingWorker(QueueWorker):
             # The payload is parsed before the comparison, so that a stop_after of another type fails the item.
             asked = STOP_SERVING_KIND_CONTRACT.payload_of(item)
             served = asked.served
-            due = any(stop == asked for stop in self.routes.due_stops(time.time()))
+            # Its item exists because the stop was due. The queue's time can go back a little since, and an item that
+            # ends without a stop deletes the schedule, so only whether the same stop is still scheduled counts here.
+            due = any(stop == asked for stop in self.routes.due_stops(float("inf")))
             refreshed = (served.url, served.model_name) in self.endpoints_served_during_retirement
             if due and not refreshed and not self.routes.is_referenced(served):
                 # A scenario that this endpoint served must activate the same artifact again to serve it again.
@@ -471,9 +476,10 @@ class ServingWorker(QueueWorker):
                 else (item.scenario, json.dumps(candidate.to_json(), sort_keys=True))
             )
             start = self.candidate_starts.get(key) if key is not None else None
-            if start is not None and item.created_at < start[0]:
+            if start is not None and item.created_sequence < start[0]:
                 return start[1].to_json()
-            began = time.time()
+            # The claim of this item came before the start. The queue numbers both changes, so no clock decides.
+            began = item.changed_sequence
             try:
                 with serving_work(
                     lease_lost,

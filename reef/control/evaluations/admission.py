@@ -753,7 +753,7 @@ class EvaluationAdmission:
                 self.queue.append(first_work)
                 evaluations.complete_start(evaluation_id)
             if dedicated:
-                self.results.settle_after(scenario, evaluation_id, time.time())
+                self.results.settle_after(scenario, evaluation_id, self.queue.current_time())
         return stored
 
     def store_after_initial_work(

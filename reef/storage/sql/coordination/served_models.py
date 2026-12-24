@@ -31,7 +31,6 @@ from reef.core.work.inference import (
 from reef.core.work.queue import WorkItem
 from reef.protocol.base import JsonValue, canonical_json, require_text
 from reef.storage.coordination.served_models import ControlLeaseConflictError, ServedModelsWriter, ServingRequests
-from reef.storage.coordination.work_queue import clock
 from reef.storage.sql.coordination.control_lease import SQLControlLease
 from reef.storage.sql.coordination.database import SERVED_SEQUENCE, WORK_SEQUENCE, SequenceCounter
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
@@ -93,7 +92,7 @@ class SQLServedModels(ServedModelsWriter, ServingRequests):
             raise ValueError("stop_delay_seconds must be finite and non-negative")
         if isinstance(automatic_retries, bool) or not isinstance(automatic_retries, int) or automatic_retries < 0:
             raise ValueError("automatic_retries must be a non-negative integer")
-        moment = clock(now)
+        moment = self.database.moment(now)
         payload_json = canonical_json(payload.to_json())
         if payload.redeploy is None and not retry_failed:
             with self.database.read() as connection:
@@ -241,7 +240,7 @@ class SQLServedModels(ServedModelsWriter, ServingRequests):
             raise ValueError("only serving work can publish routes")
         if not math.isfinite(stop_delay_seconds) or stop_delay_seconds < 0:
             raise ValueError("stop_delay_seconds must be finite and non-negative")
-        moment = clock(now)
+        moment = self.database.moment(now)
         with self.database.write(WORK_SEQUENCE) as (connection, counter):
             self.checked_owner(connection, owner, worker_id, moment)
             held = self.work.held(connection, item.queue, item.id, worker_id, moment, claim=item)
@@ -269,7 +268,7 @@ class SQLServedModels(ServedModelsWriter, ServingRequests):
     ) -> WorkItem:
         if item.queue != SERVING_QUEUE or item.kind != STOP_SERVING_KIND:
             raise ValueError("only serving cleanup work can complete a stop")
-        moment = clock(now)
+        moment = self.database.moment(now)
         with self.database.write(WORK_SEQUENCE) as (connection, counter):
             self.checked_owner(connection, owner, worker_id, moment)
             held = self.work.held(connection, item.queue, item.id, worker_id, moment, claim=item)
@@ -300,7 +299,7 @@ class SQLServedModels(ServedModelsWriter, ServingRequests):
     ) -> None:
         if not math.isfinite(stop_delay_seconds) or stop_delay_seconds < 0:
             raise ValueError("stop_delay_seconds must be finite and non-negative")
-        moment = clock(now)
+        moment = self.database.moment(now)
         table = self.tables.work_item
         newer = table.alias("newer_serving")
         latest = select(table).where(
