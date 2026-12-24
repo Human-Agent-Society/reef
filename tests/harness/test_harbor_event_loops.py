@@ -15,9 +15,6 @@ from litellm.litellm_core_utils import logging_worker
 from reef.harness.harbor.event_loops import LoopFreeLocks, ThreadLoggingWorker, end_rollout_loop, use_rollout_loops
 from reef.harness.harbor.rollouts import ReefEvalLab, RolloutRow
 
-# The source suite installs no reef-eval; the installed-wheel suite has it.
-reef_eval = pytest.importorskip("reef_eval")
-
 
 @pytest.fixture(autouse=True)
 def harbor_and_litellm_as_imported(monkeypatch) -> None:
@@ -44,6 +41,8 @@ def test_rollouts_of_one_task_on_several_loops_all_run_also_in_a_later_evaluatio
     # An evaluation worker runs each rollout with ``asyncio.run`` on the thread of a slot. Harbor's own lock failed the
     # rollouts that waited for a build of the same task or left them waiting, and stayed bound to the first loop for
     # later evaluations.
+    # The source suite installs no reef-eval; the installed-wheel suite has it.
+    reef_eval = pytest.importorskip("reef_eval")
     monkeypatch.setattr(reef_eval, "Lab", BuildingLab)
     lab = ReefEvalLab(tmp_path)
 

@@ -33,6 +33,7 @@ tests/harness/test_e2b_executor.py
 tests/harness/test_e2b_tunnel.py
 tests/harness/test_program_executor.py
 tests/harness/test_evolution_executor_ray.py
+tests/harness/test_harbor_event_loops.py
 tests/harness/test_harbor_tasks.py
 tests/harness/test_harness_contracts.py
 tests/harness/test_harness_run.py
