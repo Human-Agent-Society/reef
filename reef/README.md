@@ -135,7 +135,7 @@ Shared building blocks that the layers above use.
   [`tests/contributing/test_plugin_kinds.py`](../tests/contributing/test_plugin_kinds.py) checks them.
 - `recipes/` holds the recipes and the examples of the built-in training algorithms, and `tutorials/` holds runnable
   examples. Both are separate from the `reef` package. The training algorithms are in `train/`.
-- `tests/` holds the tests ([`tests/AGENTS.md`](../tests/AGENTS.md) lists the suites), `docs/` the documentation, and
+- `tests/` holds the tests ([`check_test_layout.py`](../.github/scripts/check_test_layout.py) lists the suites), `docs/` the documentation, and
   `docker/` the container images.
 
 ## Change the structure
