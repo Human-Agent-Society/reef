@@ -34,6 +34,7 @@ from reef.control.operations.recipe_rounds import (
 )
 from reef.control.recipe.rounds.models import StateNamespace, round_phase_of
 from reef.control.recipe.rounds.store import scenario_recipe_runs
+from reef.core.errors import MissingResourceError, RequestStatusError
 from reef.core.http.auth import RoundCredential, RoundPhase, holds_service_token, round_credential
 from reef.core.http.payload import read_object
 from reef.core.http.web import add_public_route
@@ -68,7 +69,7 @@ def register_recipe_round_routes(
     def owner_of(request: web.Request) -> str:
         owner = request.match_info["owner"]
         if owner not in NAMESPACES:
-            raise web.HTTPNotFound(text="a round's state belongs to src or tests")
+            raise MissingResourceError("a round's state belongs to src or tests")
         return owner
 
     def check_access(credential: RoundCredential, owner: str, *, writes: bool) -> StateNamespace:
@@ -158,7 +159,7 @@ def register_recipe_round_routes(
         record_id = request.match_info["record_id"]
         record = await asyncio.to_thread(recipe_actions.read_record, dispatcher, credential, record_id)
         if record is None:
-            raise web.HTTPNotFound(text=f"scenario {credential.scenario!r} keeps no record {record_id!r}")
+            raise MissingResourceError(f"scenario {credential.scenario!r} keeps no record {record_id!r}")
         return web.json_response(record, headers={"Cache-Control": "no-store"})
 
     async def post_set(request: web.Request) -> web.Response:
@@ -278,7 +279,9 @@ def register_recipe_round_routes(
 
     def require_service_token(request: web.Request) -> None:
         if not holds_service_token(request):
-            raise web.HTTPForbidden(text="only the service token starts, reads and stops recipe runs")
+            raise RequestStatusError(
+                "only the service token starts, reads and stops recipe runs", code="forbidden", status=403
+            )
 
     def read_runs(scenario: str, run_id: str | None) -> dict[str, JsonValue]:
         if run_id is not None:

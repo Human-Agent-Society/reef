@@ -2131,3 +2131,19 @@ def test_bind_artifact_ids_batches_ls_remote_and_uploads_lfs_once_and_stored_tre
     tree, flat = backend.stored_tree(StoredFiles(artifact_id=real_id))
     assert tree is not None and not flat
     assert not any(call and call[0] == "fetch" for call in git_calls)
+
+
+def test_a_git_command_over_its_time_ends_with_the_processes_that_it_started(tmp_path: Path) -> None:
+    client = GitClient(tmp_path)
+    marker = tmp_path / "late"
+    started = time.monotonic()
+    # The child holds the output pipe open, as the transport process of a stalled remote does.
+    with pytest.raises(ArtifactSourceError, match="no answer in 0"):
+        client.run(("sh", "-c", f"(sleep 2; touch '{marker}') & wait"), source_error=True, timeout_s=0.3)
+    assert time.monotonic() - started < 1.5
+    time.sleep(2.2)
+    assert not marker.exists()
+    assert client.run(("echo", "ref"), timeout_s=5) == "ref"
+    assert client.run(("cat",), input_text="ref\n", timeout_s=5) == "ref"
+    with pytest.raises(ArtifactSourceError, match="broken"):
+        client.run(("sh", "-c", "echo broken >&2; exit 3"), source_error=True, timeout_s=5)

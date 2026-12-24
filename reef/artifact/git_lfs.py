@@ -56,6 +56,10 @@ from reef.core.config import config_option
 from reef.core.plugins import PluginSettings
 from reef.core.snapshot import SnapshotRef
 
+#: The most seconds of one check of a scenario's registration in the Git repository. Requests wait for it, so a remote
+#: that does not answer gives an error and not an endless wait.
+REGISTRATION_CHECK_TIMEOUT_SECONDS = 15.0
+
 
 class GitLFSRepositoryBackend(RepositoryBackend):
     """The snapshots of one scenario in a Git LFS repository.
@@ -681,6 +685,7 @@ class GitLFSArtifactBackend(ArtifactBackend):
         output = GitClient(self._work_dir / ".registration-check", self._git_config).run(
             ("git", "ls-remote", str(self._repository), ref_name),
             source_error=True,
+            timeout_s=REGISTRATION_CHECK_TIMEOUT_SECONDS,
         )
         return bool(output)
 

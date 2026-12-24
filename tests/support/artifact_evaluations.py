@@ -245,7 +245,8 @@ async def taken(queue: WorkQueue, worker_id: str = "w", kind: str = EVALUATION_R
 
 
 class JudgingLab(ModelCallingLab):
-    """As ``ModelCallingLab``, and the verifier of each trial writes two judge calls, a bad line and a trajectory."""
+    """As ``ModelCallingLab``, and the verifier of each trial writes two judge calls, a trajectory, and four
+    lines that are no call: one is no JSON, and three have a label that is no string of 1 to 200 characters."""
 
     def __init__(self, rewards: dict[str, float], trials: Path) -> None:
         super().__init__(rewards)
@@ -267,7 +268,8 @@ class JudgingLab(ModelCallingLab):
             {"request": {"model": "judge", "messages": asked}, "response": {"error": "busy"}, "status": 429,
              "started_at": 6.0, "duration_s": 0.1},
         ]  # fmt: skip
-        (judge / "calls.jsonl").write_text("\n".join([*map(json.dumps, lines), "not json"]) + "\n")
+        refused = [{**lines[0], "label": label} for label in ("", "x" * 201, 7)]
+        (judge / "calls.jsonl").write_text("\n".join([*map(json.dumps, [*lines, *refused]), "not json"]) + "\n")
         document = {"schema_version": "ATIF-v1.4", "agent": {"name": "judge"}, "steps": [{"source": "user"}]}
         (judge / "trajectory.json").write_text(json.dumps(document))
         rewards = {**row.rewards, "rule": 1.0, "judge": 0.5, "unbounded": math.inf}

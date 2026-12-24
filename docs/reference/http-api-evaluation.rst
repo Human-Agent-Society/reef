@@ -1226,18 +1226,30 @@ the activation rule of the scenario applies.
        ``true`` also runs the rollouts again that scored after their agent ran out of time (``AgentTimeoutError``). The
        new attempt replaces the score.
 
-**Response:** 202 with the fields of `Start an evaluation`_; ``state`` is ``running``.
+   ``expected_attempts`` : object or null : all failed rollouts
+       Maps each rollout ID (``evaluation_rollout:<evaluation_id>:<task_index:05d>:<repeat:05d>``) to its expected
+       nonnegative integer ``attempt_count``. Only matching failed rollouts run again. A count below the stored count,
+       or equal to the count of an attempt that has not ended, replays without changing that rollout.
+
+**Response:** 202 with the fields of `Start an evaluation`_; ``state`` is ``running`` unless ``expected_attempts``
+replayed an already retried selection, in which case the evaluation keeps its current state.
 
 **Errors:**
 
 .. container:: errors
 
    400
-       Another key or value.
+       Another key or value, or an invalid ``expected_attempts`` selection.
    404
        An unknown evaluation.
    409
-       No rollout to run again, or the rollouts expired. Start a new evaluation.
+       ``evaluation_state_conflict``: no matching rollout can run again, or the whole-evaluation retention check
+       rejected an ended evaluation whose rollouts expired. That check runs before ``expected_attempts`` validation.
+       It rejects a ``finished`` evaluation missing any rollout, or an ended evaluation with no kept items or a gap
+       in the retained rollout or template layout. Start a new evaluation. ``retry_selection_conflict``: the
+       whole-evaluation check passed, but retention removed a rollout in ``expected_attempts`` (count 1 or more)
+       while a later rollout of the same run remains. Read the rollouts again and make a new selection, or start a
+       new evaluation.
 
 **Example:**
 

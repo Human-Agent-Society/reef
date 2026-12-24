@@ -1109,6 +1109,52 @@ def test_the_service_answers_502_for_an_engine_answer_without_the_sample_and_400
 
 
 @pytest.mark.unit
+def test_inference_answer_normalizes_repeated_scenario_headers_and_path_override(tmp_path: Path) -> None:
+    from multidict import CIMultiDict
+
+    async def run() -> None:
+        storage = SQLiteScenarioStorage(tmp_path / "records")
+        coordination = memory_coordination()
+        number = coordination.control_lease.acquire("control-1").number
+        async with TestServer(engine_app()) as engine:
+            url = str(engine.make_url("/"))
+            coordination.served_models.write(
+                ScenarioModel("math", ACTIVE), ServedArtifact("m1", url, "math-v1"), control_lease_number=number
+            )
+            coordination.served_models.write(
+                ScenarioModel("code", ACTIVE), ServedArtifact("c1", url, "code-v1"), control_lease_number=number
+            )
+            app = build_inference_app(coordination, storage, Engines(), tokens=TOKEN)
+            async with TestClient(TestServer(app)) as client:
+                body = {"model": "any", "messages": [{"role": "user"}]}
+                repeated = CIMultiDict(
+                    [
+                        ("Authorization", f"Bearer {TOKEN}"),
+                        ("x-reef-scenario", "math"),
+                        ("X-Reef-Scenario", "code"),
+                    ]
+                )
+                reply = await client.post("/v1/chat/completions", headers=repeated, json=body)
+                assert reply.status == 200
+                assert (await reply.json())["model"] == "code-v1"
+                override_headers = CIMultiDict([("Authorization", f"Bearer {TOKEN}"), ("X-Reef-Scenario", "code")])
+                overridden = await client.post(
+                    "/reef/scenarios/math/v1/chat/completions", headers=override_headers, json=body
+                )
+                assert overridden.status == 200
+                assert (await overridden.json())["model"] == "math-v1"
+                padded = await client.post(
+                    "/reef/scenarios/%20math/v1/chat/completions",
+                    headers={"Authorization": f"Bearer {TOKEN}"},
+                    json=body,
+                )
+                assert padded.status == 400
+                assert "whitespace" in await padded.text()
+
+    asyncio.run(run())
+
+
+@pytest.mark.unit
 def test_startup_status_fresh_registration_sanitized_error_and_side_artifact_route(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
