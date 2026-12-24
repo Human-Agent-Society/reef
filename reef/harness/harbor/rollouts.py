@@ -426,12 +426,14 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
         self.shared_proxy_users = 0
 
     def cached_task_identity(self, task_path: Path) -> dict[str, str]:
+        """``task_identity``, whose digest is read again only when the task directory changed. The name and the path are
+        always the ones of ``task_path`` itself."""
         cache_key = os.path.abspath(task_path)
         stamp = task_directory_stamp(task_path)
         with self.task_identities_lock:
             cached = self.task_identities.get(cache_key)
             if cached is not None and stamp is not None and cached[0] == stamp:
-                return dict(cached[1])
+                return {**cached[1], "name": task_path.name, "path": str(task_path)}
         identity = task_identity(task_path)
         if stamp is not None:
             with self.task_identities_lock:
