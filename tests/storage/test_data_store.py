@@ -3617,6 +3617,7 @@ def test_creates_written_together_find_the_parents_that_each_needs(store):
     assert not writes.waiting
     links = store.record_links("acme", ["coding/resends", "coding/repeats"])
     assert links["coding/resends"].parent == "coding/older"
+    assert links["coding/repeats"].parent == "coding/newest"
 
 
 def test_a_stale_set_instance_in_a_shared_transaction_refuses_only_its_own_create(store, monkeypatch):
