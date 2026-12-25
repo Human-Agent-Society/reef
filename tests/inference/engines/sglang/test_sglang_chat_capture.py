@@ -1784,3 +1784,70 @@ def test_a_handler_that_does_not_split_reasoning_keeps_the_raw_tags_in_the_conte
         }
 
     asyncio.run(run())
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/messages"])
+def test_a_streamed_tool_call_with_invalid_json_completes_without_an_error(path: str) -> None:
+    broken = '{"path": "a.py", "content": "print(s.replace(\'"\', \'&quot;\'))"}'
+
+    class BrokenCallParser:
+        @staticmethod
+        def has_tool_call(text: str) -> bool:
+            return True
+
+        @staticmethod
+        def parse_stream_chunk(text: str) -> tuple[str, list[SimpleNamespace]]:
+            return text, [SimpleNamespace(name="write_file", parameters=broken, tool_index=0)]
+
+        @staticmethod
+        def parse_non_stream(text: str) -> tuple[str, list[SimpleNamespace]]:
+            # SGLang's whole-text parser skips the call when json.loads refuses its arguments.
+            return text, []
+
+    async def run() -> None:
+        async def generate(request):
+            response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+            await response.prepare(request)
+            event = {
+                "text": "call",
+                "output_ids": [20],
+                "meta_info": {
+                    "completion_tokens": 1,
+                    "output_token_logprobs": [[-0.5, 20]],
+                    "finish_reason": {"type": "stop"},
+                },
+            }
+            await response.write(f"data: {json.dumps(event)}\n\n".encode())
+            await response.write(b"data: [DONE]\n\n")
+            return response
+
+        app = web.Application()
+        app.router.add_post("/generate", generate)
+        async with TestServer(app) as server:
+            backend = SGLangInferenceHandler(
+                str(server.make_url("")).rstrip("/"),
+                model_path="model",
+                tokenizer=FakeTokenizer(),
+                tool_call_parser="qwen25",
+                client=RecordingClient(BrokenCallParser),
+            )
+            stream = await backend.inference_stream(
+                live_artifact(),
+                path,
+                {
+                    "model": "served-model",
+                    "messages": [{"role": "user", "content": "write it"}],
+                    "tools": [{"name": "write_file", "input_schema": {"type": "object"}}],
+                    "max_tokens": 2,
+                    "stream": True,
+                },
+            )
+            body = b"".join([chunk async for chunk in stream.chunks])
+            await stream.close()
+
+        assert stream.record_response is not None
+        assert not any(sse_failure(frame) is not None for frame in body.split(b"\n\n") if frame.strip())
+        assert b"event: error" not in body
+
+    asyncio.run(run())
