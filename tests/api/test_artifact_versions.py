@@ -268,6 +268,35 @@ def test_a_restart_takes_the_start_of_a_train_from_record_that_the_trainer_did_n
 
 
 @pytest.mark.unit
+def test_a_train_from_whose_job_does_not_stop_still_sets_the_start(tmp_path, monkeypatch) -> None:
+    value, _, _ = dispatcher(tmp_path)
+    with value:
+        train(value, 1)
+        train(value, 2)
+        scenario = value.lifecycle.registry.get_or_create("math")
+        target = value.artifacts.list_artifacts("math")[-2]
+        wait_for_serving(value)
+
+        class StoreError(Exception):
+            """An error of a store that the component cancels through, which is neither a ReefError nor an OSError."""
+
+        def fail(loop: JobLoop, state: JobLoopState) -> None:
+            raise StoreError("the queue did not take the cancel")
+
+        monkeypatch.setattr(JobLoop, "stop_continuing", fail)
+        with pytest.raises(StoreError, match="did not take the cancel"):
+            value.artifacts.train_from("math", target["artifact_id"])
+        monkeypatch.undo()
+
+        # The trainer took the start that the record names, so a job that continued the start before publishes
+        # nothing, and the next one begins from the record.
+        record = scenario.store.history()[-1]
+        assert record.operation == "train_from" and scenario.commit_number == record.commit_number
+        named = SnapshotStart.from_text(JobLoopState.from_dict(scenario.trainer.state).start)
+        assert named is not None and named.revision == record.snapshot.revision
+
+
+@pytest.mark.unit
 def test_a_poll_that_starts_while_the_train_from_record_is_stored_reads_the_new_start(tmp_path, monkeypatch) -> None:
     """A job result that became pending after the trainer's check would make the call raise with its record stored,
     and the job's end would then commit the start before."""

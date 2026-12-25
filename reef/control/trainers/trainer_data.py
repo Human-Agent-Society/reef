@@ -235,7 +235,7 @@ class TrainerData:
     def start_from(self, start: str) -> None:
         """Set the training start to ``start``, what ``import_start`` gave for an artifact, and cancel the running
         job that continues the start before (``JobLoop.started_from``). Raise ``CommitPendingError`` while a commit is
-        in preparation."""
+        in preparation. Raise the error of the component when it does not cancel the job: the start is set then."""
         with self.starting_from(start):
             pass
 
@@ -252,8 +252,13 @@ class TrainerData:
             if self.trainer.pending_commit is not None:
                 raise CommitPendingError("cannot set the training start while a training result waits for its commit")
             yield
+            job_loop = self.trainer.job_loop_required()
             loop_state = JobLoopState.from_dict(self.trainer._state)
-            self.trainer._state = self.trainer.job_loop_required().started_from(loop_state, start).to_dict()
+            # The trainer takes the start before the component stops the job that continued the start before. When
+            # the stop fails, the job stays marked cancelled: its checkpoints publish nothing, and the cancel of the
+            # scenario's jobs (``TrainerJobs.cancel_job``) can stop it again.
+            self.trainer._state = job_loop.started_from(loop_state, start).to_dict()
+            job_loop.stop_continuing(loop_state)
 
     def close(self) -> None:
         """Release the pipeline, which the trainer owns.

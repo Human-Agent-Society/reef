@@ -218,9 +218,11 @@ class ArtifactChanges:
         change.
         ``component`` may be left out when the scenario has one component.
         The ``"train_from"`` record lands at the next commit number first, then the trainer takes the start. A
-        call that stores no record changes nothing: the trainer keeps its start and its jobs. When the trainer
-        fails to take the start after the record, the call raises and the record stays: the same call again, or a
-        restart before the trainer's next training commit, takes the start from the record. Raise as
+        call that stores no record changes nothing: the trainer keeps its start and its jobs. When the component
+        does not cancel the running job, the trainer still takes the start, the job stays marked cancelled, and the
+        call raises the component's error: the cancel of the scenario's jobs can stop the job again. When the
+        trainer fails to take the start after the record, the call raises and the record stays: the same call
+        again, or a restart before the trainer's next training commit, takes the start from the record. Raise as
         :meth:`CommitArtifacts.resolve_artifact` does, ``TrainingStartRefusedError`` when the
         trainer cannot start from the artifact, and ``CommitPendingError`` while
         a training result waits for its commit.
@@ -248,7 +250,7 @@ class ArtifactChanges:
             except Exception:
                 if record is not None:
                     logger.exception(
-                        "scenario %s: commit %d records a training start that the trainer did not take",
+                        "scenario %s: the change of the trainer to the training start of commit %d did not end",
                         self.commits.name,
                         record.commit_number,
                     )

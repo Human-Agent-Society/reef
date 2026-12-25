@@ -20,7 +20,6 @@ training start, and it runs beside the other jobs when the component allows it
 
 from __future__ import annotations
 
-import logging
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from typing import Any
@@ -32,15 +31,12 @@ from reef.core.training_jobs import JobStatus, SavedCheckpoint
 from reef.core.training_request import TrainingRequest
 from reef.core.values import deep_merge
 from reef.core.work.jobs import job_id_for, request_job_id
-from reef.protocol.base import ReefError
 from reef.protocol.training.job_data import JobData, JobOutcome
 from reef.storage.data.job_data import JobDataRef, job_data_key
 from reef.storage.data.store import DataStore
 from reef.storage.data.training_job import TrainingJob
 from reef.train.component import TrainingComponent
 from reef.train.types.results import TrainingCommit
-
-logger = logging.getLogger(__name__)
 
 #: The key of a checkpoint commit's metrics that the job loop writes itself.
 TRAINING_JOB_KEY = "training_job"
@@ -526,20 +522,17 @@ class JobLoop:
     def started_from(self, state: JobLoopState, start: str) -> JobLoopState:
         """The state after the training start is set to ``start``, which the component imported of a snapshot.
 
-        The running job that continues the start before is cancelled at the component and stays, marked
-        ``cancelled``, until ``poll`` commits its end as failed; the next job that continues the start starts from
-        ``start``. The jobs with their own start keep running, and the jobs that ended stay counted.
-
-        When the component does not cancel the job, the error is logged and the job is marked all the same. The job
-        then runs to its end, but its checkpoints publish nothing and its end is committed as failed. So the state
-        never keeps a job that continues the start before, also when a record already names ``start``.
+        The running job that continues the start before is marked ``cancelled`` and stays until ``poll`` commits its
+        end as failed; ``stop_continuing`` cancels it at the component. The next job that continues the start starts
+        from ``start``. The jobs with their own start keep running, and the jobs that ended stay counted.
         """
         continuing = state.continuing_job
-        if continuing is not None:
-            try:
-                self.component.cancel(continuing.job_id)
-            except (ReefError, OSError):
-                logger.exception("trainer %s: the component did not cancel job %s", self.scenario, continuing.job_id)
         # The cancelled job stays until the component reports its end, so its end is committed as any job's is.
         jobs = tuple(replace(job, cancelled=True) if job is continuing else job for job in state.jobs)
         return replace(state, start=start, jobs=jobs)
+
+    def stop_continuing(self, state: JobLoopState) -> None:
+        """Cancel at the component the running job of ``state`` that continues its start, if there is one."""
+        continuing = state.continuing_job
+        if continuing is not None:
+            self.component.cancel(continuing.job_id)
