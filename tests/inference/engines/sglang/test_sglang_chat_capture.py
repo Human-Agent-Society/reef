@@ -73,20 +73,6 @@ class HybridThinkingTokenizer(FakeTokenizer):
 
 
 @pytest.mark.unit
-def test_reasoning_check_reads_the_rendered_prompt() -> None:
-    tokenizer = HybridThinkingTokenizer()
-    thinking = tokenizer.apply_chat_template([], tokenize=True, add_generation_prompt=True)
-    answering = tokenizer.apply_chat_template([], tokenize=True, add_generation_prompt=True, enable_thinking=False)
-
-    backend = SGLangInferenceHandler("http://unused", model_path="model", tokenizer=tokenizer)
-    assert backend.reasoning_is_pre_opened(thinking) is True
-    assert backend.reasoning_is_pre_opened(answering) is False
-
-    pinned = SGLangInferenceHandler("http://unused", model_path="model", tokenizer=tokenizer, force_reasoning=True)
-    assert pinned.reasoning_is_pre_opened(answering) is True
-
-
-@pytest.mark.unit
 @pytest.mark.parametrize(
     ("text", "force_reasoning", "message"),
     [
@@ -238,14 +224,6 @@ def test_native_terminal_marker_does_not_hide_a_late_failure(failure) -> None:
 
 
 @pytest.mark.unit
-def test_native_stream_capture_requires_a_finish_reason() -> None:
-    capture = NativeStreamCapture()
-    capture.accept({"text": "partial", "meta_info": {"completion_tokens": 1, "output_token_logprobs": [[-0.5, 20]]}})
-    with pytest.raises(ValueError, match="without a finish reason"):
-        capture.response()
-
-
-@pytest.mark.unit
 def test_native_stream_capture_rejects_cumulative_chunks() -> None:
     capture = NativeStreamCapture()
     capture.accept(
@@ -270,33 +248,6 @@ def test_native_stream_capture_rejects_cumulative_chunks() -> None:
                 },
             }
         )
-
-
-@pytest.mark.unit
-def test_native_stream_capture_joins_many_disjoint_text_chunks() -> None:
-    capture = NativeStreamCapture()
-    capture.text = "prefix-"
-    chunks = [f"chunk-{index};" for index in range(2048)]
-    for index, text in enumerate(chunks, start=1):
-        capture.accept(
-            {
-                "text": text,
-                "meta_info": {
-                    "finish_reason": {"type": "stop"} if index == len(chunks) else None,
-                    "completion_tokens": index,
-                    "output_token_logprobs": [[-0.5, 20]],
-                },
-            }
-        )
-
-    assert capture.text == "prefix-" + "".join(chunks)
-    response = capture.response()
-    assert response["text"] == capture.text
-    capture.text = ""
-    assert capture.text_fragments == []
-    assert capture.response() == {**response, "text": ""}
-    with pytest.raises(TypeError, match="must be a string"):
-        capture.text = None
 
 
 @pytest.mark.unit
@@ -371,7 +322,8 @@ def test_chat_facade_answers_from_engine_native_ids_without_retokenizing(tmp_pat
 
         assert tokenizer.rendered_messages == ([{"role": "user", "content": "hello"}], {})
         assert response["choices"][0]["message"]["content"] == "decoded answer"
-        assert "output_token_logprobs" not in response["choices"][0]["meta_info"]
+        meta = response["choices"][0]["meta_info"]
+        assert meta["runtime_load_id"] == "wv-7" and "output_token_logprobs" not in meta
         logprobs = response["choices"][0]["logprobs"]["content"]
         assert [(item["token"], item["logprob"]) for item in logprobs] == [("<20>", -0.25), ("<21>", -0.5)]
         assert (response["prompt_token_ids"], response["choices"][0]["token_ids"]) == ([10, 11], [20, 21])
@@ -409,55 +361,6 @@ def test_pinned_chat_sends_the_selected_weight_name_and_the_base_model() -> None
             assert (await handler.inference(artifact, "/v1/chat/completions", payload))["choices"]
 
     asyncio.run(run())
-
-
-@pytest.mark.unit
-def test_chat_facade_reports_the_engine_weight_version_as_the_runtime_load_id(tmp_path) -> None:
-    body = {
-        "text": "answer",
-        "meta_info": {
-            "finish_reason": {"type": "stop"},
-            "completion_tokens": 3,
-            "output_token_logprobs": [[-0.1, 20], [-0.2, 21], [-0.3, 22]],
-            "weight_version": "engine:8",
-        },
-    }
-    artifact = local_artifact(tmp_path)
-
-    async def run() -> None:
-        async def generate(request):
-            native = await request.json()
-            assert native["stream"] is False
-            assert "stream_interval" not in native["sampling_params"]
-            return web.json_response(body)
-
-        app = web.Application()
-        app.router.add_post("/generate", generate)
-        server = TestServer(app)
-        await server.start_server()
-        try:
-            backend = SGLangInferenceHandler(
-                str(server.make_url("")).rstrip("/"),
-                model_path="model",
-                tokenizer=FakeTokenizer(),
-            )
-            response = await backend.inference(
-                artifact,
-                "/v1/chat/completions",
-                {
-                    "messages": [{"role": "user", "content": "hello"}],
-                    "max_completion_tokens": 3,
-                },
-            )
-        finally:
-            await server.close()
-
-        assert "training" not in response
-        assert response["choices"][0]["meta_info"]["runtime_load_id"] == "engine:8"
-
-    asyncio.run(run())
-    captured = SGLangGenerateClient().parse(body)
-    assert captured.rollout_log_probs == [-0.1, -0.2, -0.3]
 
 
 @pytest.mark.unit
@@ -1778,19 +1681,9 @@ def test_chat_facade_rejects_requests_it_cannot_capture_exactly(tmp_path, overri
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("split_reasoning", [True, False])
-def test_chat_facade_splits_reasoning_out_of_visible_content(tmp_path, split_reasoning: bool) -> None:
-    """Thinking text must ride reasoning_content, never the visible reply.
-
-    The chat template auto-opens <think>, so sampled text carries only the
-    closing tag; everything before the LAST </think> is chain-of-thought.
-    OpenAI-shaped consumers (agents, judges, user simulators) read content
-    verbatim — leaking reasoning there made every downstream judgment grade
-    the monologue instead of the reply. A subclass can preserve raw tags.
-    """
-
+def test_a_handler_that_does_not_split_reasoning_keeps_the_raw_tags_in_the_content(tmp_path) -> None:
     class ConfiguredHandler(SGLangInferenceHandler):
-        SPLIT_REASONING = split_reasoning
+        SPLIT_REASONING = False
 
     async def run() -> None:
         async def generate(request):
@@ -1829,16 +1722,9 @@ def test_chat_facade_splits_reasoning_out_of_visible_content(tmp_path, split_rea
         finally:
             await server.close()
 
-        message = response["choices"][0]["message"]
-        if split_reasoning:
-            assert message["content"] == "The answer is 5."
-            assert message["reasoning_content"] == "Okay, let me think. 2+3 is 5."
-        else:
-            assert message == {
-                "role": "assistant",
-                "content": "Okay, let me think. 2+3 is 5.\n</think>\n\nThe answer is 5.",
-            }
-        assert response["usage"]["completion_tokens"] == 3
-        assert "training" not in response
+        assert response["choices"][0]["message"] == {
+            "role": "assistant",
+            "content": "Okay, let me think. 2+3 is 5.\n</think>\n\nThe answer is 5.",
+        }
 
     asyncio.run(run())

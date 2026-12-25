@@ -221,8 +221,7 @@ class SGLangStreamingToolParser(StreamingToolParser):
 class NativeStreamCapture:
     """Accumulate the disjoint incremental events of one SGLang stream into its complete native response.
 
-    ``text_fragments`` starts empty. Assigning a string to ``text`` replaces the fragments with that string as
-    their seed, or clears them for an empty string. Each later event appends its nonempty text delta.
+    ``text_fragments`` starts empty. Each event appends its nonempty text delta.
     Reading ``text`` joins the fragments. ``output_ids`` joins the events' output token IDs.
     ``meta`` holds each list field of ``_LIST_META_KEYS`` joined over the events in order, and the newest value of
     every other ``meta_info`` field. ``last_output_logprobs`` holds the newest event's own
@@ -257,12 +256,6 @@ class NativeStreamCapture:
     def text(self) -> str:
         """The text received so far."""
         return "".join(self.text_fragments)
-
-    @text.setter
-    def text(self, value: str) -> None:
-        if not isinstance(value, str):
-            raise TypeError("capture text must be a string")
-        self.text_fragments = [value] if value else []
 
     def accept(self, event: Mapping[str, Any]) -> str:
         meta = event.get("meta_info")

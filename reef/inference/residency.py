@@ -240,22 +240,6 @@ class AdapterResidencyManager:
             if name is not None:
                 self.note("serves_base", name, scenario)
 
-    def release(self, scenario: str, engine: AdapterEngine) -> None:
-        """Unload the revision ``scenario`` serves, after which the scenario serves no adapter.
-
-        Nothing happens when the scenario serves none. Raise
-        ``AdapterResidencyError`` when the engine refuses the unload; the
-        adapter then stays resident as ``leaked`` and no longer protected.
-        """
-        require_name(scenario, "scenario")
-        with self.lock:
-            name = self.current.pop(scenario, None)
-            adapter = None if name is None else self.adapters.get(name)
-            if adapter is not None and (unload_error := self.unload(adapter, engine)) is not None:
-                raise AdapterResidencyError(
-                    f"engine could not unload adapter {adapter.name!r} of scenario {scenario!r}: {unload_error}"
-                ) from unload_error
-
     def drop_after_failed_load(self, name: str, scenario: str, engine: AdapterEngine) -> None:
         """Make a failed load deterministic: the engine must not hold ``name``.
 

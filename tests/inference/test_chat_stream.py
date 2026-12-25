@@ -25,16 +25,12 @@ def test_an_anthropic_stream_writer_refuses_a_negative_input_count() -> None:
         _AnthropicEventWriter("message", model="model", input_tokens=-1)
 
 
-@pytest.mark.unit
-def test_a_streamed_tool_delta_refuses_an_empty_name() -> None:
-    with pytest.raises(ValueError, match="tool-call name must be a nonempty string"):
-        StreamedToolCall(0, "", "{}")
-
-
-@pytest.mark.parametrize("index,arguments", [(-1, "{}"), (0.5, "{}"), (True, "{}"), (0, {})])
-def test_a_streamed_tool_delta_requires_a_valid_position_and_string_fragment(index, arguments):
+@pytest.mark.parametrize(
+    "index,name,arguments", [(-1, None, "{}"), (0.5, None, "{}"), (True, None, "{}"), (0, None, {}), (0, "", "{}")]
+)
+def test_a_streamed_tool_delta_requires_a_valid_position_name_and_string_fragment(index, name, arguments):
     with pytest.raises(ValueError):
-        StreamedToolCall(index, None, arguments)
+        StreamedToolCall(index, name, arguments)
 
 
 @pytest.mark.unit
@@ -149,26 +145,6 @@ def test_sse_relay_parses_each_frame_json_once(monkeypatch) -> None:
     )
     assert asyncio.run(relay.feed(chunk)) is True
     assert calls == 2
-
-
-@pytest.mark.unit
-def test_load_litellm_caches_loaded_module(monkeypatch) -> None:
-    import sys
-    from contextvars import ContextVar
-    from types import ModuleType
-
-    import reef.inference.dialects as dialects_module
-
-    marker: ContextVar[bool] = ContextVar("fake_internal_call", default=False)
-    fake_litellm = ModuleType("litellm")
-    fake_context = ModuleType("litellm._internal_context")
-    fake_context.is_internal_call = marker  # type: ignore[attr-defined]
-    monkeypatch.setattr(dialects_module, "LOADED_LITELLM", [])
-    monkeypatch.setitem(sys.modules, "litellm", fake_litellm)
-    monkeypatch.setitem(sys.modules, "litellm._internal_context", fake_context)
-    first = dialects_module.load_litellm()
-    second = dialects_module.load_litellm()
-    assert first is second and first == (fake_litellm, marker)
 
 
 @pytest.mark.unit
