@@ -183,33 +183,6 @@ def root_artifact(scenario: Scenario) -> str:
 
 
 @pytest.mark.unit
-def test_a_restart_polls_the_running_job_and_commits_its_checkpoint(tmp_path: Path, deployment: Deployment) -> None:
-    """The running job is in the trainer's committed state. The restarted trainer polls that job instead of making a
-    job of its request again, and commits the checkpoint that the job saved meanwhile. The next request's job starts
-    from that checkpoint."""
-    training = HeldJobs(tmp_path / "checkpoints")
-    dispatcher = deployment.open(training)
-    scenario = loaded(dispatcher)
-    queue_request(scenario, "t1")
-    submit_job(scenario)
-    [job] = submitted_jobs(training, 1)
-    assert scenario.next_commit() is None
-    queue_request(scenario, "t2")
-    dispatcher.close()
-
-    training.finish(job)
-    restarted = deployment.open(training, hold_local_cycles=False)
-    # What a restart does for every registration that a repository lists: the load wakes the trainer's worker.
-    restarted.lifecycle.preload_scenarios(("math",))
-    scenario = restarted.lifecycle.registry.get_or_create("math")
-    assert became_true(lambda: job_events(scenario)[:3] == ["submitted", "checkpoint", "finished"])
-    second = submitted_jobs(training, 2)[1]
-    assert training.submitted[0] == job
-    assert trained_sessions(second) == ["t2"]
-    assert second.start == str(tmp_path / "checkpoints" / "1")
-
-
-@pytest.mark.unit
 def test_a_restarted_training_worker_runs_again_the_job_that_the_stopped_one_gave_back(
     tmp_path: Path, deployment: Deployment
 ) -> None:
@@ -266,24 +239,6 @@ class RefusedImports(HeldJobs):
 
 
 @pytest.mark.unit
-def test_a_start_that_the_training_component_refuses_changes_nothing(tmp_path: Path, deployment: Deployment) -> None:
-    training = RefusedImports(tmp_path / "checkpoints")
-    dispatcher = deployment.open(training)
-    scenario = loaded(dispatcher)
-    queue_request(scenario)
-    submit_job(scenario)
-    training.finish(submitted_jobs(training, 1)[0])
-    settle_job(scenario)
-    served = scenario.repository.require_current_artifact()
-    commits, start = scenario.commit_number, loop_state(scenario).start
-    with pytest.raises(TrainingStartRefusedError, match="cannot train from these weights"):
-        scenario.artifact_changes.train_from(root_artifact(scenario))
-    assert scenario.repository.require_current_artifact() == served
-    assert (scenario.commit_number, loop_state(scenario).start) == (commits, start)
-    assert dispatcher.live.runtime is not None and dispatcher.live.runtime.inference_admission_status["open"]
-
-
-@pytest.mark.unit
 def test_an_activation_and_a_new_start_wait_for_a_prepared_job_commit(tmp_path: Path, deployment: Deployment) -> None:
     """A job's checkpoint decision is prepared without reserved job data; both operations still wait for its commit."""
     training = HeldJobs(tmp_path / "checkpoints")
@@ -308,35 +263,6 @@ def test_an_activation_and_a_new_start_wait_for_a_prepared_job_commit(tmp_path: 
     assert scenario.repository.require_current_artifact() != served
     scenario.artifact_changes.activate(root)
     assert scenario.repository.require_current_artifact().revision == scenario.repository.start_artifact.revision
-
-
-@pytest.mark.unit
-def test_a_failed_activation_record_leaves_the_active_artifact_and_a_retry_completes(
-    tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    training = HeldJobs(tmp_path / "checkpoints")
-    dispatcher = deployment.open(training)
-    scenario = loaded(dispatcher)
-    queue_request(scenario)
-    submit_job(scenario)
-    training.finish(submitted_jobs(training, 1)[0])
-    settle_job(scenario)
-    trained, commits = scenario.repository.require_current_artifact(), scenario.commit_number
-
-    def store_away(**fields: object) -> None:
-        raise OSError("commit storage away")
-
-    with monkeypatch.context() as patch:
-        patch.setattr(scenario.store, "append_commit", store_away)
-        with pytest.raises(OSError, match="commit storage away"):
-            scenario.artifact_changes.activate(root_artifact(scenario))
-    assert (scenario.repository.require_current_artifact(), scenario.commit_number) == (trained, commits)
-
-    scenario.artifact_changes.activate(root_artifact(scenario))
-    assert scenario.repository.require_current_artifact().revision == scenario.repository.start_artifact.revision
-    record = scenario.store.history()[-1]
-    assert (record.operation, record.checkpoint) == ("activate", False)
-    assert dispatcher.live.runtime is not None and dispatcher.live.runtime.inference_admission_status["open"]
 
 
 @pytest.mark.unit

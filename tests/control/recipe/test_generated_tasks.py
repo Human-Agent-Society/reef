@@ -81,8 +81,6 @@ from reef.storage.scenario.store import ScenarioStore
 MODULE = "tests.control.recipe.test_generated_tasks"
 #: The module of the scripted generator that a pipeline section names.
 SUPPORT_MODULE = "tests.control.recipe.support"
-#: The ``rollout`` job parameter of the recipe's task jobs.
-ROLLOUT = {"rollouts_per_task": 2}
 
 # ------------------------------------------------------------------------------------------- the reported half
 
@@ -1349,7 +1347,6 @@ def test_one_check_at_a_time_runs_in_candidate_order_with_copies_apart(tmp_path:
     assert task_generator.validated == ["harbor-00000-000", "harbor-00000-001", "harbor-00000-000", "harbor-00000-003"]
 
 
-@pytest.mark.unit
 class RaisesFirstGenerator(OverlapGenerator):
     """An overlapping generator whose other checks end only after the failing check raised, whichever check's task
     file was read first."""
@@ -1368,6 +1365,7 @@ class RaisesFirstGenerator(OverlapGenerator):
         return await super().validate(task)
 
 
+@pytest.mark.unit
 def test_a_check_that_raises_ends_the_attempt_when_the_checks_that_run_with_it_end(tmp_path: Path) -> None:
     task_generator = RaisesFirstGenerator([generated(0, 0, 1, 2, 3)], failing="harbor-00000-000")
     p, _ = rounds(tmp_path, task_generator, rounds=1, validation_concurrency=2, generation_attempts=1)

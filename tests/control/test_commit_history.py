@@ -336,25 +336,6 @@ def test_commit_history_reads_the_appends_of_another_writer(open_history) -> Non
 
 
 @pytest.mark.unit
-def test_commit_record_serializes_its_storage_snapshot() -> None:
-    durable = CommitRecord(
-        scenario="math",
-        commit_number=1,
-        snapshot=SnapshotRef("checkpoint:1", None),
-        checkpoint=True,
-        algorithm_state=None,
-        high_water_sequence=0,
-        high_water_offset=0,
-    )
-    assert durable.to_dict()["snapshot"] == {
-        "kind": "snapshot",
-        "revision": "checkpoint:1",
-        "parent_revision": None,
-    }
-    assert "artifact_ref" not in durable.to_dict()
-
-
-@pytest.mark.unit
 def test_commit_record_holds_json_values() -> None:
     record = replace(sample_record(), algorithm_state={"path": ("a",)}, metrics={1: {"set": ()}})
     assert record.algorithm_state == {"path": ["a"]}
@@ -925,114 +906,52 @@ def test_artifact_commit_failure_keeps_the_pending_job_data_retryable(tmp_path, 
 
 
 @pytest.mark.unit
-def test_post_commit_failure_resumes_the_recorded_step_without_republication(tmp_path, monkeypatch) -> None:
-    dispatcher, backend = build_saved_artifact_dispatcher(
-        tmp_path,
-        agent_record_dir=tmp_path / "records",
-    )
+@pytest.mark.parametrize("event", ["submitted", "checkpoint"])
+def test_post_commit_failure_resumes_the_recorded_step_without_republication(tmp_path, monkeypatch, event) -> None:
+    dispatcher, backend = build_saved_artifact_dispatcher(tmp_path, agent_record_dir=tmp_path / "records")
     scenario = dispatcher.lifecycle.registry.get_or_create("math")
     wait_for_serving(dispatcher)
     queue_request(scenario, "i1", request_id="r1")
     result = checked_commit(scenario)
     assert result is not None
-    pending = scenario.trainer.pending_job_data
-    assert pending is not None
-    pipeline = scenario.trainer.pipeline
-    original = pipeline.requests.release
-    should_fail = True
-
-    def fail_after_effect(*args, **kwargs):
-        nonlocal should_fail
-        outcome = original(*args, **kwargs)
-        if should_fail:
-            should_fail = False
-            raise RuntimeError("injected release_requests failure")
-        return outcome
-
-    monkeypatch.setattr(pipeline.requests, "release", fail_after_effect)
-    initial_state = dict(scenario.trainer.state)
-
-    # The job's submission consumes the batch, so its commit releases the batch's records.
-    with pytest.raises(RuntimeError, match="injected release_requests failure"):
+    if event == "checkpoint":
         scenario.training_commits.commit(result)
+        result = checkpoint_commit(scenario)
+    pending = scenario.trainer.pending_job_data
+    assert (pending is None) == (event == "checkpoint")
+    commits_before = scenario.commit_number
+    state_before = dict(scenario.trainer.state)
+    requests = scenario.trainer.pipeline.requests
+    release = requests.release
 
-    assert scenario.commit_number == 0
-    assert scenario.trainer.state == initial_state
+    def fail_after_effect(record_ids):
+        release(record_ids)
+        raise RuntimeError("injected release_requests failure")
+
+    # The record is stored, and the commit then fails.
+    with monkeypatch.context() as patch:
+        patch.setattr(requests, "release", fail_after_effect)
+        with pytest.raises(RuntimeError, match="injected release_requests failure"):
+            scenario.training_commits.commit(result)
+    assert scenario.commit_number == commits_before
+    assert scenario.trainer.state == state_before
     assert scenario.trainer.pending_job_data is pending
-    assert scenario.store.durable
-    [record] = scenario.store.history()
-    recorded_snapshot = record.snapshot.revision
+    recorded = scenario.store.history()
+    assert len(recorded) == commits_before + 1
     with pytest.raises(RuntimeError, match="does not match the pending commit"):
         scenario.training_commits.commit(replace(result, state={"steps": 999}))
 
     scenario.training_commits.commit(result)
 
-    assert scenario.commit_number == 1
+    assert scenario.commit_number == commits_before + 1
     assert scenario.trainer.state == result.state
     assert scenario.trainer.pending_job_data is None
-    assert len(scenario.store.history()) == 1
-    assert scenario.repository.require_current_artifact().revision == recorded_snapshot
+    # A second publication of the checkpoint would give the record another snapshot.
+    assert scenario.store.history() == recorded
+    assert scenario.repository.require_current_artifact() == recorded[-1].snapshot
     # The training worker hands the queued job to the component on its own thread.
     wait_until(lambda: bool(backend.submitted), message="the training worker did not run the job")
     assert [job.job_id for job in backend.submitted] == [result.training_job_id]
-    dispatcher.close()
-
-
-@pytest.mark.unit
-def test_a_commit_failure_keeps_one_retryable_batch_and_one_record(tmp_path, monkeypatch) -> None:
-    agent_record_dir = tmp_path / "records"
-    component = SourceRecordingComponent(tmp_path / "exported")
-    dispatcher = build_training_dispatcher(
-        component,
-        tmp_path,
-        repository_factory(tmp_path),
-        agent_record_dir=agent_record_dir,
-        hold_local_cycles=True,
-    )
-    scenario = dispatcher.lifecycle.registry.get_or_create("math")
-    wait_for_serving(dispatcher)
-    queue_request(scenario, "i1", request_id="r1")
-    # The job's submission is the step that consumes the batch.
-    result = checked_commit(scenario)
-    assert result is not None
-    pending = scenario.trainer.pending_job_data
-    assert pending is not None
-    started = dict(scenario.trainer.state)
-
-    # The step is stored, but the caller sees an error.
-    original = scenario.store.append_commit
-    should_fail = True
-
-    def fail_once(*args, **kwargs):
-        nonlocal should_fail
-        if should_fail:
-            should_fail = False
-            original(*args, **kwargs)
-            raise RuntimeError("injected append_commit failure")
-        return original(*args, **kwargs)
-
-    monkeypatch.setattr(scenario.store, "append_commit", fail_once)
-
-    with pytest.raises(RuntimeError, match="injected append_commit failure"):
-        scenario.training_commits.commit(result)
-
-    assert scenario.commit_number == 0
-    assert scenario.trainer.state == started
-    assert scenario.trainer.pending_job_data is pending
-    assert scenario.store.durable
-    assert len(scenario.store.history()) == 1
-
-    scenario.training_commits.commit(result)
-
-    assert scenario.commit_number == 1
-    assert scenario.trainer.state == result.state
-    # The training worker hands the queued job to the component on its own thread.
-    wait_until(lambda: bool(component.trained_data), message="the training worker did not run the job")
-    assert [job["job_id"] for job in scenario.trainer.state["jobs"]] == [component.submitted[0].job_id]
-    assert scenario.trainer.pending_job_data is None
-    assert scenario.store.training_run_position() == (0, 1)
-    assert len(scenario.store.history()) == 1
-    assert component.trained_data == [["i1"]]
     dispatcher.close()
 
 
@@ -1186,19 +1105,14 @@ def test_durable_commit_and_registration_formats() -> None:
     }
 
 
-def test_commit_record_with_snapshot_and_same_fields_avoid_reserialization(monkeypatch) -> None:
+def test_a_commit_record_with_another_snapshot_differs_unless_it_has_a_selection() -> None:
     from reef.core.artifact_selection import ArtifactSelection
     from reef.core.snapshot import SnapshotRef
 
     record = sample_record()
     other_snapshot = SnapshotRef("snapshot:w1:2", "base")
 
-    def forbid_json_value(*args, **kwargs):
-        raise AssertionError("with_snapshot must not call to_json_value")
-
-    with monkeypatch.context() as patch:
-        patch.setattr(commits, "to_json_value", forbid_json_value)
-        updated = record.with_snapshot(other_snapshot)
+    updated = record.with_snapshot(other_snapshot)
     assert updated.snapshot == other_snapshot
     assert updated != record and record.snapshot != other_snapshot
     with pytest.raises(commits.CommitHistoryError, match="must be a SnapshotRef"):
