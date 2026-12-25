@@ -10,6 +10,7 @@ import pytest
 
 from reef.core.plugins import PluginConfigError
 from reef.evaluation.harness.scoring import TaskScorer, VerifierRewardScorer
+from reef.train.harness_backend.contract import HarnessAlgorithm, HarnessJob
 from reef.train.harness_backend.methods import BUILTIN_METHODS, build_method, method_reference
 from reef.train.harness_backend.methods.reefine.algorithm import ReefineMethod
 from reef.train.harness_backend.settings import HarnessJobSettings
@@ -42,6 +43,29 @@ def test_a_job_builds_a_method_by_its_name() -> None:
     assert build_method(built, setting="parameters.objective") is built
     with pytest.raises(PluginConfigError, match=r"unknown parameters\.objective 'reefine-2'; use one of: reefine"):
         method_reference("reefine-2", setting="parameters.objective")
+
+
+class EarlierCheck:
+    """A mixin with the check of a method under its earlier name."""
+
+    @classmethod
+    def check_recipe(cls, config: object, descriptor: object, evaluation: object) -> None: ...
+
+
+class CurrentMethod(HarnessAlgorithm):
+    def run(self, job: HarnessJob) -> None: ...
+
+
+class EarlierMethod(EarlierCheck, CurrentMethod):
+    pass
+
+
+def test_only_a_named_method_with_the_earlier_name_of_its_check_is_refused() -> None:
+    assert method_reference(f"{__name__}:CurrentMethod", setting="parameters.objective").plugin_class is CurrentMethod
+    with pytest.raises(
+        PluginConfigError, match=r"EarlierMethod\.check_recipe is never called: name it check_job_sett"
+    ):
+        method_reference(f"{__name__}:EarlierMethod", setting="parameters.objective")
 
 
 def test_the_files_that_the_methods_read_ship_in_the_wheel() -> None:
