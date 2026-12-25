@@ -155,15 +155,20 @@ class ArtifactOperations:
         The artifact store gets the files while the scenario's lock is free, so other calls of the scenario do not
         wait for them. The lock is then held for the refs of the snapshot and the record. The scenario can be
         reloaded meanwhile: its loaded instance then makes the commit. It can also be deleted: the call raises
-        ``ScenarioNotFoundError`` and leaves no content. Raise ``CommitPendingError`` when a training result waits for
-        its commit after the files are stored.
+        ``ScenarioNotFoundError``. Raise ``CommitPendingError`` when a training result waits for its commit after the
+        files are stored.
 
         ``item_owner`` is the owner that the files came from, for files of an item, else None. When the scenario has
-        another owner at the commit, raise ``ResourceConflictError`` and leave no content: the item does not belong to
-        the scenario's owner.
+        another owner before the store or at the commit, raise ``ResourceConflictError``: the item does not belong to
+        the scenario's owner. Before the store, nothing is written then.
+
+        On each of these errors the call discards the content that it stored. A discard that fails is logged, and the
+        content stays until the scenario is deleted (``StoredContents.discard_all``).
         """
         with self.registry.lock_for(scenario):
             changes = self.registry.require(scenario).artifact_changes
+            # An owner change before the store refuses the import before it writes the former owner's files.
+            self.check_item_owner(scenario, item_owner)
         try:
             stored = changes.store_import(imported, component)
             try:
