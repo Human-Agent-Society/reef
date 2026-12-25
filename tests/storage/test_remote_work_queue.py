@@ -377,24 +377,32 @@ def test_prefix_changes_never_go_past_a_change_that_a_search_page_missed():
 
 def test_prefix_changes_read_the_whole_set_when_a_change_of_the_queue_cannot_be_read():
     stored = [replace(queued_item(index), id=f"job-{index}", changed_sequence=10 + index) for index in (1, 2)]
+    refused: set[str] = set()
 
     def respond(request):
         route = request.url.path.rsplit("/", 1)[1]
         body = json.loads(request.content)
-        if route == "changes" and body["after_sequence"] >= 11:
-            # A change of another item of the queue is larger than any response.
+        if route in refused:
+            # A change of another item of the queue is larger than any response, or the count fails.
             return httpx.Response(413, content=b"response too large")
+        if route == "prefix-state-counts":
+            return httpx.Response(200, json={"counts": {"queued": [len(stored), "job-2", False]}})
         if route == "search":
             return httpx.Response(200, json={"items": [task_response(entry) for entry in stored], "has_more": False})
         found = [entry for entry in stored if entry.changed_sequence > body["after_sequence"]]
-        return httpx.Response(
-            200, json={"items": [task_response(entry) for entry in found[: body["limit"]]], "has_more": False}
-        )
+        page = [task_response(entry) for entry in found[: body["limit"]]]
+        return httpx.Response(200, json={"items": page, "has_more": len(found) > body["limit"]})
 
     asked = {"scenario": "scenario", "kind": "training_job:tinker", "id_prefix": "job-"}
     with remote_queue(respond) as queue:
-        later = queue.prefix_changes("jobs", 11, **asked)
-        assert (later.count, [entry.id for entry in later.items], later.sequence) == (2, ["job-1", "job-2"], 11)
+        whole = PrefixChanges(2, tuple(stored), 11)
+        for route in ("changes", "prefix-state-counts"):
+            refused.add(route)
+            assert queue.prefix_changes("jobs", 11, **asked) == whole
+            refused.clear()
+        # The first read: no change of the queue is found, so the next read is a first read again.
+        refused.add("changes")
+        assert queue.prefix_changes("jobs", 0, **asked) == PrefixChanges(2, tuple(stored), 0)
 
 
 def test_changes_keeps_the_latest_row_when_an_item_changes_between_pages():
