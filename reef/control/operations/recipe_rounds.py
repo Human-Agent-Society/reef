@@ -139,7 +139,8 @@ def read_recipe_run(access: ScenarioAccess, queue: WorkQueue, scenario: str, run
     A round holds its record (``RoundRecord.answer``) with its times and attempts (``RoundRecord.history``) and two more
     keys. ``decision`` is the round's summary with the tests' metrics and reason, or None until the round is decided.
     ``training`` is the progress of the training for whose end the next round waits (``TrainingProgress.document``),
-    with the error of a failed job, or None when the round waits for none or Reef keeps nothing of it any more. ``MissingResourceError`` for an unknown run.
+    with the error of a failed job, or None when the round waits for none or Reef keeps nothing of it any more.
+    ``MissingResourceError`` for an unknown run.
     """
     with access.locked(scenario) as current:
         run = scenario_recipe_runs(current).read(run_id)

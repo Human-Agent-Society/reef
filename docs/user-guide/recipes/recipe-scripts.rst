@@ -188,7 +188,9 @@ keeps the provider's key.
 
 ``src.secrets`` names variables, such as ``HF_TOKEN``. Set each one in the environment of the evaluation service,
 which is the process of ``reef serve`` when one process runs every service. A round fails when a variable is
-missing. A name has upper case letters, digits and ``_``, and does not start with ``REEF_``.
+missing. A name has upper case letters, digits and ``_``, and does not start with ``REEF_``. Reef keeps what the scripts
+print, and hides each value of at least 8 bytes in it (`Read the output of a round
+<../../reference/http-api-recipe-runs.rst#read-the-output-of-a-round>`__).
 
 .. warning::
 

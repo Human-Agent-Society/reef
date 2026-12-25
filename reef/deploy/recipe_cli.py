@@ -240,7 +240,8 @@ def server_options() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str]) -> None:
-    """Run ``reef recipe run|status|output|stop``. Raise ``DeployConfigError`` for an unusable directory or a refusal."""
+    """Run ``reef recipe run|status|output|stop``. Raise ``DeployConfigError`` for an unusable directory or a
+    refusal."""
     parser = argparse.ArgumentParser(prog="reef recipe", description="Run recipe directories on a running Reef.")
     shared = server_options()
     commands = parser.add_subparsers(dest="command", required=True)

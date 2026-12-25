@@ -36,12 +36,12 @@ from reef.core.work.recipe_rounds import (
     RoundWork,
 )
 from reef.execution.processes import CURRENT_PROCESS_SCOPE, ProcessScope
-from reef.execution.sandbox.round_output import hide_tokens, read_round_output
+from reef.execution.sandbox.round_output import HiddenValues, read_round_output
 from reef.execution.sandbox.round_trial import RoundTokens, RoundTrialError, run_round_trial
 from reef.execution.workers import QueueWorker, WorkerStoppedError
 from reef.protocol.base import JsonValue
 from reef.storage.coordination.served_models import ServingStatus
-from reef.storage.coordination.work_queue import WorkItem, WorkLeaseLostError, WorkQueue
+from reef.storage.coordination.work_queue import WorkItem, WorkLeaseLostError, WorkQueue, WorkRefusedError
 
 logger = logging.getLogger(__name__)
 
@@ -189,10 +189,10 @@ class RoundTrialWorker(QueueWorker):
         self.work_directory.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix="round-", dir=self.work_directory) as temporary:
             root = Path(temporary)
-            printed_tokens: tuple[str, ...] = ()
+            hidden = HiddenValues()
             try:
                 tokens = RoundTokens(self.token(scenario, work, "src"), self.token(scenario, work, "tests"))
-                printed_tokens = (tokens.src, tokens.tests)
+                hidden = HiddenValues.of_round((tokens.src, tokens.tests), {})
                 recipe = root / "recipe"
                 recipe.mkdir()
                 unpack_source(self.sources.get(work.source), recipe)
@@ -222,6 +222,7 @@ class RoundTrialWorker(QueueWorker):
                 missing = sorted(set(manifest.src.secrets) - set(secrets))
                 if missing:
                     return RoundTrialResult(f"the evaluation service has no value of the secrets {missing}")
+                hidden = HiddenValues.of_round((tokens.src, tokens.tests), secrets)
                 trial = run_round_trial(
                     task,
                     manifest,
@@ -232,21 +233,21 @@ class RoundTrialWorker(QueueWorker):
                     environment=self.environment,
                     secrets=secrets,
                 )
-                output = read_round_output(root / "jobs", printed_tokens)
+                output = read_round_output(root / "jobs", hidden)
                 if trial.src_error is not None:
-                    error = hide_tokens(f"src failed: {trial.src_error}", printed_tokens)
+                    error = hidden.hide_in_error(f"src failed: {trial.src_error}")
                     return RoundTrialResult(error, output=output)
                 return RoundTrialResult(None, trial.check, pack_carry(trial.carried), output)
             except (RecipeSourceError, RecipeManifestError, RoundTaskError, RoundTrialError, ValueError) as exc:
-                error = hide_tokens(str(exc) or type(exc).__name__, printed_tokens)
+                error = hidden.hide_in_error(str(exc) or type(exc).__name__)
                 logger.warning("round %s of recipe run %s of %r failed: %s", work.round, work.run_id, scenario, error)
                 # A Harbor run that failed or ran too long can have left the output of its scripts.
-                return RoundTrialResult(error, output=read_round_output(root / "jobs", printed_tokens))
+                return RoundTrialResult(error, output=read_round_output(root / "jobs", hidden))
 
     def finish_item(self, item: WorkItem, result: Mapping[str, JsonValue]) -> None:
         try:
             super().finish_item(item, result)
-        except ValueError:
+        except WorkRefusedError:
             # A data service of an earlier release refuses a result with ``output``. The round does not need it.
             if "output" not in result:
                 raise

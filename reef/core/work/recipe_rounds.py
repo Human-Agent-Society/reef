@@ -2,8 +2,9 @@
 
 Control's round loop queues one ``recipe_round`` item for each attempt of each round of a recipe run. The evaluation
 service writes the round's Harbor task, runs it, and answers with what the scripts left: an error, the decision of
-the tests, the files that the next round carries, and the end of what each script printed. The item ID is ``<run_id>:<round>:<attempt>``. The queue's
-contract is ``reef.core.work.evaluation.RECIPE_ROUNDS_CONTRACT``, with the evaluation service's other queues.
+the tests, the files that the next round carries, and the end of what each script printed. The item ID is
+``<run_id>:<round>:<attempt>``. The queue's contract is ``reef.core.work.evaluation.RECIPE_ROUNDS_CONTRACT``, with the
+evaluation service's other queues.
 """
 
 from __future__ import annotations

@@ -360,9 +360,11 @@ text. A script of a round cannot read it.
        The round and the attempt that the output is from.
 
    ``src``, ``tests`` : object or null
-       What the script printed. Null when it did not run, or left no output. An object has:
+       What the script printed. Null when it did not run, or left no output. The tests can run after ``src`` failed. An
+       object has:
 
-       - ``text``: the standard output and the standard error, together in the order of the writes.
+       - ``text``: the standard output and the standard error, together in the order of the writes. It can hold
+         control characters. A byte that is not UTF-8 becomes U+FFFD.
        - ``truncated``: whether the start of the output is missing.
 
 What Reef keeps:
@@ -377,8 +379,12 @@ The output is a part of the scenario's data: it goes where the runs go when you 
 <http-api-scenarios.rst#archive-a-scenario>`__. Until the retention of finished work ends
 (``storage.work-retention-s``), the queue keeps it too, with the result of the attempt.
 
-Reef replaces the tokens of the round with ``[round token]`` before it stores a text. It does not look for other
-secrets: a script must not print the values of ``src.secrets``.
+What Reef hides, in each output and in the ``error`` of an attempt, before it stores them:
+
+- **The tokens of the round** become ``[round token]``.
+- **The value of a secret**, a variable of ``src.secrets``, becomes ``[secret NAME]`` with the variable's name.
+- **A value shorter than 8 bytes stays**, such as ``1`` or ``true``: it is a part of much other text.
+- **A value in another form stays**, such as its Base64 or a part of it. So a script must not print a secret.
 
 **Errors:**
 

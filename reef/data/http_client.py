@@ -16,7 +16,7 @@ from reef.core.values import strict_json_object
 from reef.data.wire import RevisionConflictError
 from reef.protocol.base import ReefError, require_text
 from reef.storage.coordination.served_models import ControlLeaseConflictError
-from reef.storage.coordination.work_queue import WorkConflictError, WorkLeaseLostError
+from reef.storage.coordination.work_queue import WorkConflictError, WorkLeaseLostError, WorkRefusedError
 
 
 class RemoteQueueUnavailableError(ReefError, OSError):
@@ -89,7 +89,8 @@ class DataClient:
         and unrecognized failures raise ``RemoteQueueUnavailableError``. A 413 raises ``RemoteQueueSizeError``.
         The error code ``lease_lost`` raises ``WorkLeaseLostError``. A 409 raises ``ControlLeaseConflictError``
         for ``control_lease_lost``, ``RevisionConflictError`` for ``revision_conflict`` and ``WorkConflictError``
-        otherwise. Other 400 and 422 errors raise ``ValueError``. Other 401 and 403 errors raise ``PermissionError``.
+        otherwise. Other 400 and 422 errors raise ``WorkRefusedError``, a ``ValueError``. Other 401 and 403 errors raise
+        ``PermissionError``.
         """
         headers = {"Idempotency-Key": uuid.uuid4().hex} if method != "GET" else {}
         for retry in range(self.retries + 1):
@@ -128,7 +129,7 @@ class DataClient:
             if response.status_code == 409:
                 raise WorkConflictError(detail)
             if response.status_code in (400, 422):
-                raise ValueError(detail)
+                raise WorkRefusedError(detail)
             if response.status_code in (401, 403):
                 raise PermissionError(detail)
             raise RemoteQueueUnavailableError(detail)
