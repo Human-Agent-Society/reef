@@ -53,7 +53,7 @@ def normalize_tokens(tokens: str | Iterable[str] | None) -> frozenset[str]:
 
 def token_digest(token: str) -> bytes:
     """The SHA-256 digest of a UTF-8 token, used for constant-time credential comparisons."""
-    return hashlib.sha256(token.encode("utf-8")).digest()
+    return hashlib.sha256(token.encode("utf-8", "surrogateescape")).digest()
 
 
 #: What a page key's HMAC covers before the scenario name, so the key is good for nothing but a page link.
@@ -269,10 +269,14 @@ def read_signed_claims(prefix: str, context: bytes, credential: str, accepted: t
         claims = base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4))
     except (binascii.Error, ValueError):
         return None
+    try:
+        presented_signature = signature.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
     expected_signatures = (
         hmac.new(digest, context + claims, hashlib.sha256).hexdigest().encode("utf-8") for digest in accepted
     )
-    return claims if constant_time_match(signature.encode("utf-8"), expected_signatures) else None
+    return claims if constant_time_match(presented_signature, expected_signatures) else None
 
 
 #: What a round token's HMAC covers before its claims, so the token is good only for what ``round_token_opens`` allows.

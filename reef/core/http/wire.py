@@ -127,9 +127,12 @@ class ReportPayload:
         if score is not None:
             if not isinstance(score, (int, float)) or isinstance(score, bool):
                 raise ValueError("score must be a number")
+            try:
+                score = float(score)
+            except OverflowError as exc:
+                raise ValueError("score must be finite") from exc
             if not math.isfinite(score):
                 raise ValueError("score must be finite")
-            score = float(score)
         feedback = payload.get("feedback")
         if feedback is not None and not isinstance(feedback, (str, Mapping)):
             raise ValueError("feedback must be a string or an object")

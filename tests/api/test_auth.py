@@ -1209,3 +1209,26 @@ def test_a_service_token_that_is_also_an_evaluation_token_reaches_the_custom_aut
             assert calls == ["called"]
 
     asyncio.run(run())
+
+
+def test_non_utf8_credentials_answer_401_instead_of_500() -> None:
+    from reef.core.http.auth import read_signed_claims, token_digest
+
+    assert token_digest("caf\udce9") != token_digest("secret")
+    assert read_signed_claims("reef-client.", b"ctx", "reef-client.YQ.\udce9", (token_digest("secret"),)) is None
+
+    async def run() -> None:
+        app = service_application("secret")
+        app.router.add_get("/reef/status", lambda request: web.json_response({}))
+        async with TestServer(app) as server:
+            for credential in (b"caf\xe9", b"reef-client.YQ.\xe9"):
+                reader, writer = await asyncio.open_connection(server.host, server.port)
+                writer.write(
+                    b"GET /reef/status HTTP/1.1\r\nHost: x\r\nConnection: close\r\n"
+                    b"Authorization: Bearer " + credential + b"\r\n\r\n"
+                )
+                status = int((await reader.read()).split()[1])
+                writer.close()
+                assert status == 401
+
+    asyncio.run(run())

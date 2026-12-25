@@ -210,7 +210,7 @@ async def read_object(request: web.Request) -> dict[str, Any]:
     """The request's JSON object; 400 for a body that is not one."""
     try:
         payload = await request.json()
-    except json.JSONDecodeError as exc:
+    except (json.JSONDecodeError, LookupError, RecursionError) as exc:
         raise ValueError("request body must be valid JSON") from exc
     if not isinstance(payload, dict):
         raise ValueError("request body must be a JSON object")
