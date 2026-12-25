@@ -22,7 +22,9 @@ own builds them the same way. A plugin does not need this module: it needs the m
   ``BearerTokenAuthorizer`` is the default token-based authorizer. An authorizer raises ``RequestStatusError`` to
   refuse a request. Handlers read the authorized caller with
   ``authorized_caller``. ``PublicRoute``, ``Route``, and ``RouteTarget`` describe the route and target passed to
-  ``RequestAuthorizer.authorize``.
+  ``RequestAuthorizer.authorize``. A deployment with a check of its own in front of Reef's can let the scoped
+  credentials through, which Reef checks itself: ``EVALUATION_ROUTES``, ``PAGE_ROUTES``, ``ROUND_ROUTES`` and
+  ``ROUND_MODEL_ROUTES`` match the raw paths that they open, and ``ROUND_TOKEN_PREFIX`` starts each round token.
 - The services and their workers: ``SERVICE_NAMES``, ``ServiceSet`` and ``ServiceWorkers`` say which services a
   process runs and hold their background workers. ``ServiceWorkers.drain`` lets the workers begin to stop
   and waits a limited time for their running work, before ``stop``. ``DataExport`` is the export of the data queue, whose worker is
@@ -43,6 +45,9 @@ from reef.core.errors import RequestStatusError
 from reef.core.http.auth import (
     EVALUATION_ROUTES,
     PAGE_ROUTES,
+    ROUND_MODEL_ROUTES,
+    ROUND_ROUTES,
+    ROUND_TOKEN_PREFIX,
     BearerTokenAuthorizer,
     Caller,
     RequestAuthorizer,
@@ -68,6 +73,9 @@ __all__ = [
     "EVALUATION_ROUTES",
     "PAGE_ROUTES",
     "RESERVED_CONFIG_KEYS",
+    "ROUND_MODEL_ROUTES",
+    "ROUND_ROUTES",
+    "ROUND_TOKEN_PREFIX",
     "SERVICE_NAMES",
     "BearerTokenAuthorizer",
     "Caller",
