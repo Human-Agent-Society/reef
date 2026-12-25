@@ -133,10 +133,11 @@ This ``src`` trains on the runs with a score of 1 and proposes the result. It as
    training = reef.wait(f"job-{number}")
    if training.state == "finished" and training.artifact_id:
        reef.propose(training.artifact_id)
+   reef.resume_when(new_records=1, request_type="report")
 
-A set takes at most 1000 records. The number of the round is in each key, so the next round trains again.
-`minimal's script <../../developer-guide/write-a-recipe.rst#the-round-script>`__ also handles a round without a passed
-run, and an attempt that runs again.
+A set takes at most 1000 records. The number of the round is in each key, so the next round trains again. It opens after
+a new report. `minimal's script <../../developer-guide/write-a-recipe.rst#the-round-script>`__ also trains on each run
+once, and handles a round without a passed run and an attempt that runs again.
 
 The methods make the HTTP calls of the table, and ``wait`` repeats one until the job ends. ``propose`` is this request:
 
