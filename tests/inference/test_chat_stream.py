@@ -3,6 +3,7 @@
 import json
 
 import pytest
+from tests.support.json_reads import count_json_reads
 
 from reef.inference.chat_streaming import (
     ChatStreamRelay,
@@ -125,15 +126,7 @@ def test_sse_relay_parses_each_frame_json_once(monkeypatch) -> None:
         async def write(self, data: bytes) -> None:
             self.written.append(data)
 
-    calls = 0
-    real_loads = json.loads
-
-    def counting_loads(*args, **kwargs):
-        nonlocal calls
-        calls += 1
-        return real_loads(*args, **kwargs)
-
-    monkeypatch.setattr(streaming_module.json, "loads", counting_loads)
+    read = count_json_reads(monkeypatch)
     response = StubResponse()
     relay = streaming_module.SSERelay("/v1/chat/completions", response, for_codex=False, captured_stream=False)
     chunk = (
@@ -144,7 +137,7 @@ def test_sse_relay_parses_each_frame_json_once(monkeypatch) -> None:
         b"data: [DONE]\n\n"
     )
     assert asyncio.run(relay.feed(chunk)) is True
-    assert calls == 2
+    assert len(read) == 2
 
 
 @pytest.mark.unit
