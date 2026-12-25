@@ -1784,3 +1784,151 @@ def test_a_handler_that_does_not_split_reasoning_keeps_the_raw_tags_in_the_conte
         }
 
     asyncio.run(run())
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("stop_sequences", "finish_reason", "expected_reason", "expected_sequence"),
+    [
+        (["STOP", "END"], {"type": "stop", "matched": "END"}, "stop_sequence", "END"),
+        (["STOP", "END"], {"type": "stop", "matched": 2}, "end_turn", None),
+        (["STOP", "END"], {"type": "stop", "matched": "<|eot|>"}, "end_turn", None),
+        (None, {"type": "stop", "matched": "END"}, "end_turn", None),
+        (["STOP", "END"], {"type": "stop"}, "end_turn", None),
+        (["STOP", "END"], {"type": "length"}, "max_tokens", None),
+        (["STOP", "END"], {"type": "abort", "matched": "END"}, "end_turn", None),
+    ],
+    ids=[
+        "matched-stop-string",
+        "eos-token-id",
+        "unrequested-stop-string",
+        "no-stop-sequences",
+        "no-matched-field",
+        "max-tokens",
+        "abort",
+    ],
+)
+def test_sglang_anthropic_reports_matched_stop_sequence_buffered_and_streamed(
+    stop_sequences: list[str] | None,
+    finish_reason: dict[str, object],
+    expected_reason: str,
+    expected_sequence: str | None,
+) -> None:
+    async def run() -> None:
+        answer = {
+            "text": "1 2 ",
+            "output_ids": [20, 21],
+            "meta_info": {
+                "id": "sg-stop-1",
+                "finish_reason": finish_reason,
+                "completion_tokens": 2,
+                "output_token_logprobs": [[-0.1, 20, None], [-0.1, 21, None]],
+            },
+        }
+
+        async def generate(request):
+            body = await request.json()
+            if not body["stream"]:
+                return web.json_response(answer)
+            response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+            await response.prepare(request)
+            await response.write(f"data: {json.dumps(answer)}\n\ndata: [DONE]\n\n".encode())
+            return response
+
+        app = web.Application()
+        app.router.add_post("/generate", generate)
+        async with TestServer(app) as server:
+            backend = SGLangInferenceHandler(
+                str(server.make_url("")).rstrip("/"),
+                model_path="model",
+                tokenizer=FakeTokenizer(),
+            )
+            payload: dict[str, object] = {
+                "model": "served-model",
+                "messages": [{"role": "user", "content": "count"}],
+                "max_tokens": 32,
+            }
+            if stop_sequences is not None:
+                payload["stop_sequences"] = stop_sequences
+
+            buffered = await backend.inference(live_artifact(), "/v1/messages", dict(payload))
+            assert buffered["stop_reason"] == expected_reason
+            assert buffered["stop_sequence"] == expected_sequence
+
+            stream = await backend.inference_stream(live_artifact(), "/v1/messages", {**payload, "stream": True})
+            frames = [frame async for frame in stream.chunks]
+            events = list(stream_events(frames))
+            (delta,) = [event["delta"] for event in events if event.get("type") == "message_delta"]
+            assert delta["stop_reason"] == expected_reason
+            assert delta["stop_sequence"] == expected_sequence
+            folded = fold_stream(events)
+            assert folded["stop_reason"] == expected_reason
+            assert folded["stop_sequence"] == expected_sequence
+            assert stream.record_response is not None
+            assert stream.record_response["stop_reason"] == expected_reason
+            assert stream.record_response["stop_sequence"] == expected_sequence
+
+    asyncio.run(run())
+
+
+@pytest.mark.unit
+def test_sglang_anthropic_tool_use_takes_precedence_over_matched_stop_sequence() -> None:
+    class FakeToolParser:
+        def has_tool_call(self, text: str) -> bool:
+            return True
+
+        def parse_non_stream(self, text: str):
+            return "", [SimpleNamespace(name="lookup", parameters='{"q": "x"}')]
+
+    async def run() -> None:
+        answer = {
+            "text": '<tool_call>{"name": "lookup", "arguments": {"q": "x"}}</tool_call>',
+            "output_ids": [20, 21],
+            "meta_info": {
+                "id": "sg-tool-stop",
+                "finish_reason": {"type": "stop", "matched": "END"},
+                "completion_tokens": 2,
+                "output_token_logprobs": [[-0.1, 20, None], [-0.1, 21, None]],
+            },
+        }
+
+        async def generate(request):
+            body = await request.json()
+            if not body["stream"]:
+                return web.json_response(answer)
+            response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+            await response.prepare(request)
+            await response.write(f"data: {json.dumps(answer)}\n\ndata: [DONE]\n\n".encode())
+            return response
+
+        app = web.Application()
+        app.router.add_post("/generate", generate)
+        async with TestServer(app) as server:
+            backend = SGLangInferenceHandler(
+                str(server.make_url("")).rstrip("/"),
+                model_path="model",
+                tokenizer=FakeTokenizer(),
+                tool_call_parser="hermes",
+                client=RecordingClient(FakeToolParser),
+            )
+            payload = {
+                "model": "served-model",
+                "messages": [{"role": "user", "content": "search"}],
+                "tools": [{"name": "lookup", "input_schema": {"type": "object"}}],
+                "max_tokens": 32,
+                "stop_sequences": ["END"],
+            }
+            buffered = await backend.inference(live_artifact(), "/v1/messages", dict(payload))
+            assert buffered["stop_reason"] == "tool_use"
+            assert buffered["stop_sequence"] is None
+
+            stream = await backend.inference_stream(live_artifact(), "/v1/messages", {**payload, "stream": True})
+            frames = [frame async for frame in stream.chunks]
+            (delta,) = [event["delta"] for event in stream_events(frames) if event.get("type") == "message_delta"]
+            assert delta["stop_reason"] == "tool_use"
+            assert delta["stop_sequence"] is None
+            assert stream.record_response is not None
+            assert stream.record_response["stop_reason"] == "tool_use"
+            assert stream.record_response["stop_sequence"] is None
+
+    asyncio.run(run())

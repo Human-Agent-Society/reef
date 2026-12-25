@@ -47,7 +47,7 @@ def live_artifact() -> InferenceArtifact:
     return InferenceArtifact("artifact:engine:6")
 
 
-def generate_response(*, finish_reason="stop", token_ids=None, logprobs=None):
+def generate_response(*, finish_reason="stop", stop_reason=None, token_ids=None, logprobs=None):
     if token_ids is None:
         token_ids = [20, 21]
     if logprobs is None:
@@ -57,12 +57,13 @@ def generate_response(*, finish_reason="stop", token_ids=None, logprobs=None):
         {"token": f"token_id:{token_id}", "logprob": logprob, "bytes": None}
         for token_id, logprob in zip(token_ids, logprobs, strict=True)
     ]
+    choice = {"index": 0, "token_ids": token_ids, "logprobs": {"content": content}, "finish_reason": finish_reason}
+    if stop_reason is not None:
+        choice["stop_reason"] = stop_reason
     return {
         "request_id": "generate-tokens-1",
         "model": "served-model",
-        "choices": [
-            {"index": 0, "token_ids": token_ids, "logprobs": {"content": content}, "finish_reason": finish_reason}
-        ],
+        "choices": [choice],
         "usage": {"prompt_tokens": 2, "completion_tokens": len(token_ids), "total_tokens": 2 + len(token_ids)},
     }
 
@@ -74,30 +75,35 @@ def stream_events_for(body):
     entries = choice["logprobs"]["content"]
     request_id = body.get("request_id")
     finish_reason = choice["finish_reason"]
+    stop_reason = choice.get("stop_reason")
     usage = body.get("usage")
     if not token_ids:
+        terminal_choice = {"index": 0, "token_ids": [], "logprobs": None, "finish_reason": finish_reason}
+        if stop_reason is not None:
+            terminal_choice["stop_reason"] = stop_reason
         return [
             {
                 "request_id": request_id,
                 "output_mode": "tokens",
-                "choices": [{"index": 0, "token_ids": [], "logprobs": None, "finish_reason": finish_reason}],
+                "choices": [terminal_choice],
                 "usage": usage,
             }
         ]
     events = []
     for index, (token_id, entry) in enumerate(zip(token_ids, entries, strict=True)):
         is_last = index == len(token_ids) - 1
+        event_choice = {
+            "index": 0,
+            "token_ids": [token_id],
+            "logprobs": {"content": [{"token_id": token_id, "logprob": entry["logprob"]}]},
+            "finish_reason": finish_reason if is_last else None,
+        }
+        if is_last and stop_reason is not None:
+            event_choice["stop_reason"] = stop_reason
         event = {
             "request_id": request_id,
             "output_mode": "tokens",
-            "choices": [
-                {
-                    "index": 0,
-                    "token_ids": [token_id],
-                    "logprobs": {"content": [{"token_id": token_id, "logprob": entry["logprob"]}]},
-                    "finish_reason": finish_reason if is_last else None,
-                }
-            ],
+            "choices": [event_choice],
         }
         if is_last and usage is not None:
             event["usage"] = usage
@@ -1453,3 +1459,147 @@ def test_vllm_stream_cancellation_during_reasoning_detection_closes_upstream(
 
     asyncio.run(run())
     assert closed == [True]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("stop_sequences", "finish_reason", "stop_reason", "expected_reason", "expected_sequence"),
+    [
+        (["STOP", "END"], "stop", "END", "stop_sequence", "END"),
+        (["STOP", "END"], "stop", None, "end_turn", None),
+        (["STOP", "END"], "stop", 2, "end_turn", None),
+        (["STOP", "END"], "stop", "<|eot|>", "end_turn", None),
+        (None, "stop", "END", "end_turn", None),
+        (["STOP", "END"], "length", "END", "max_tokens", None),
+        (["STOP", "END"], "abort", "END", "end_turn", None),
+    ],
+    ids=[
+        "matched-stop-string",
+        "eos-none",
+        "stop-token-id",
+        "unrequested-stop-string",
+        "no-stop-sequences",
+        "max-tokens",
+        "abort",
+    ],
+)
+def test_vllm_anthropic_reports_matched_stop_sequence_buffered_and_streamed(
+    stop_sequences: list[str] | None,
+    finish_reason: str,
+    stop_reason: str | int | None,
+    expected_reason: str,
+    expected_sequence: str | None,
+) -> None:
+    body = generate_response(finish_reason=finish_reason, stop_reason=stop_reason)
+
+    async def run(base_url, received):
+        backend = VLLMInferenceHandler(base_url, model_path="model", tokenizer=FakeTokenizer())
+        payload: dict[str, object] = {
+            "model": "served-model",
+            "messages": [{"role": "user", "content": "count"}],
+            "max_tokens": 32,
+        }
+        if stop_sequences is not None:
+            payload["stop_sequences"] = stop_sequences
+
+        buffered = await backend.inference(live_artifact(), "/v1/messages", dict(payload))
+        assert buffered["stop_reason"] == expected_reason
+        assert buffered["stop_sequence"] == expected_sequence
+
+        stream = await backend.inference_stream(live_artifact(), "/v1/messages", {**payload, "stream": True})
+        frames = [frame async for frame in stream.chunks]
+        events = list(stream_events(frames))
+        (delta,) = [event["delta"] for event in events if event.get("type") == "message_delta"]
+        assert delta["stop_reason"] == expected_reason
+        assert delta["stop_sequence"] == expected_sequence
+        folded = fold_stream(events)
+        assert folded["stop_reason"] == expected_reason
+        assert folded["stop_sequence"] == expected_sequence
+        assert stream.record_response is not None
+        assert stream.record_response["stop_reason"] == expected_reason
+        assert stream.record_response["stop_sequence"] == expected_sequence
+
+    asyncio.run(serve(body, run))
+
+
+@pytest.mark.unit
+def test_vllm_anthropic_tool_use_takes_precedence_over_matched_stop_sequence() -> None:
+    class FakeVLLMParser:
+        def extract_tool_calls(self, text, request):
+            return SimpleNamespace(
+                tools_called=True,
+                tool_calls=[SimpleNamespace(function=SimpleNamespace(name="lookup", arguments='{"q":"x"}'))],
+                content="",
+            )
+
+    async def run(base_url, received):
+        backend = VLLMInferenceHandler(
+            base_url,
+            model_path="model",
+            tokenizer=FakeTokenizer(),
+            tool_call_parser="hermes",
+            client=FixedParserClient(VLLMToolCallParser(FakeVLLMParser(), request=None)),
+        )
+        payload = {
+            "model": "served-model",
+            "messages": [{"role": "user", "content": "search"}],
+            "tools": [{"name": "lookup", "input_schema": {"type": "object"}}],
+            "max_tokens": 32,
+            "stop_sequences": ["END"],
+        }
+        buffered = await backend.inference(live_artifact(), "/v1/messages", dict(payload))
+        assert buffered["stop_reason"] == "tool_use"
+        assert buffered["stop_sequence"] is None
+
+        stream = await backend.inference_stream(live_artifact(), "/v1/messages", {**payload, "stream": True})
+        frames = [frame async for frame in stream.chunks]
+        (delta,) = [event["delta"] for event in stream_events(frames) if event.get("type") == "message_delta"]
+        assert delta["stop_reason"] == "tool_use"
+        assert delta["stop_sequence"] is None
+        assert stream.record_response is not None
+        assert stream.record_response["stop_reason"] == "tool_use"
+        assert stream.record_response["stop_sequence"] is None
+
+    asyncio.run(serve(generate_response(finish_reason="stop", stop_reason="END"), run))
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("stop_reason", ["END", 0])
+def test_vllm_stream_capture_preserves_stop_reason_across_trailing_usage_event(stop_reason: str | int) -> None:
+    capture = VLLMStreamCapture()
+    capture.accept(
+        {
+            "request_id": "vllm-stop-1",
+            "choices": [
+                {
+                    "index": 0,
+                    "token_ids": [20],
+                    "logprobs": {"content": [{"token_id": 20, "logprob": -0.25}]},
+                    "finish_reason": None,
+                }
+            ],
+        }
+    )
+    capture.accept(
+        {
+            "request_id": "vllm-stop-1",
+            "choices": [
+                {
+                    "index": 0,
+                    "token_ids": [],
+                    "logprobs": None,
+                    "finish_reason": "stop",
+                    "stop_reason": stop_reason,
+                }
+            ],
+        }
+    )
+    capture.accept(
+        {
+            "request_id": "vllm-stop-1",
+            "choices": [],
+            "usage": {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3},
+        }
+    )
+    captured = VLLMGenerateClient().parse(capture.response())
+    assert captured.public_meta["stop_reason"] == stop_reason
