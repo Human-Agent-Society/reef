@@ -145,11 +145,16 @@ def frame_ends_stream(path: str, frame: bytes) -> bool:
     return False
 
 
-async def sse_json_events(chunks: AsyncIterator[bytes]) -> AsyncIterator[dict[str, Any]]:
-    """Decode SSE JSON events and consume the transport through EOF, including after ``[DONE]``.
+async def sse_json_event_batches(chunks: AsyncIterator[bytes]) -> AsyncIterator[list[dict[str, Any]]]:
+    """Decode SSE JSON events and consume the transport through EOF, including after ``[DONE]``. Each item is the
+    non-empty list of the events that one chunk completes, in order.
+
+    An engine that sends faster than its reader reads gives several events in a chunk. A reader that answers a list
+    at once then does its work for each chunk, not for each token.
 
     An event without data is skipped. An event whose data is not a JSON object,
-    or that reports an ``error``, raises :class:`ValueError`. Data after ``[DONE]`` is invalid.
+    or that reports an ``error``, raises :class:`ValueError`, after the events before it in its chunk were given.
+    Data after ``[DONE]`` is invalid.
     Exhaustion means the transport completed, so a trailing transport error cannot be hidden by the marker.
     """
 
@@ -164,20 +169,28 @@ async def sse_json_events(chunks: AsyncIterator[bytes]) -> AsyncIterator[dict[st
     decoder = SSEFrameDecoder()
     done = False
     async for chunk in chunks:
-        for frame in decoder.feed(chunk):
-            payload = frame_data(frame)
-            if done and payload:
-                raise ValueError("native stream sent data after [DONE]")
-            if payload == SSE_DONE:
-                done = True
-            elif payload:
-                yield decode_event(payload)
+        events: list[dict[str, Any]] = []
+        try:
+            for frame in decoder.feed(chunk):
+                payload = frame_data(frame)
+                if done and payload:
+                    raise ValueError("native stream sent data after [DONE]")
+                if payload == SSE_DONE:
+                    done = True
+                elif payload:
+                    events.append(decode_event(payload))
+        except Exception:
+            if events:
+                yield events
+            raise
+        if events:
+            yield events
 
     payload = frame_data(decoder.finish())
     if done and payload:
         raise ValueError("native stream sent data after [DONE]")
     if payload and payload != SSE_DONE:
-        yield decode_event(payload)
+        yield [decode_event(payload)]
 
 
 def sse_frame(data: object, *, event: str | None = None, compact: bool = False) -> bytes:
@@ -340,8 +353,20 @@ class _OpenAIChunkWriter(_StreamWriter):
         self.include_usage = include_usage
         if include_usage:
             self._common["usage"] = None
+        # A stream is one delta chunk for each token, and only the delta differs between them.
+        mark = uuid.uuid4().hex
+        self.delta_start, _, self.delta_end = self._chunk(mark).partition(json.dumps(mark).encode())
 
-    def _chunk(self, delta: Mapping[str, Any], **choice_fields: Any) -> bytes:
+    def delta_chunk(self, delta: Mapping[str, Any]) -> bytes:
+        """``_chunk(delta)``, with only ``delta`` encoded anew."""
+        try:
+            return self.delta_start + json.dumps(delta, ensure_ascii=False).encode() + self.delta_end
+        except UnicodeEncodeError:
+            # Text with a lone surrogate has no UTF-8 form. ``_chunk`` raises the error of the whole frame, whose
+            # message names the position in the frame: the client and the record get that message.
+            return self._chunk(delta)
+
+    def _chunk(self, delta: Mapping[str, Any] | str, **choice_fields: Any) -> bytes:
         finish_reason = choice_fields.pop("finish_reason", None)
         choice = {"index": 0, "delta": delta, "finish_reason": finish_reason, **choice_fields}
         return sse_frame({**self._common, "choices": [choice]})
@@ -350,10 +375,10 @@ class _OpenAIChunkWriter(_StreamWriter):
         return [self._chunk({"role": "assistant"})]
 
     def thinking(self, value: str) -> list[bytes]:
-        return [self._chunk({"reasoning_content": value})]
+        return [self.delta_chunk({"reasoning_content": value})]
 
     def text(self, value: str) -> list[bytes]:
-        return [self._chunk({"content": value})]
+        return [self.delta_chunk({"content": value})]
 
     def tool_call(self, index: int, call_id: str, name: str, arguments: str, *, announced: bool) -> list[bytes]:
         tool_delta: dict[str, Any] = {"index": index, "function": {"arguments": arguments}}
@@ -656,7 +681,7 @@ __all__ = [
     "parse_sse_payload",
     "remaining_tool_arguments",
     "sse_frame",
-    "sse_json_events",
+    "sse_json_event_batches",
     "sse_payloads",
     "stream_error_frame",
     "without_json_whitespace",
