@@ -468,7 +468,8 @@ class VLLMInferenceHandler(TokenNativeChatHandler):
         call = await asyncio.to_thread(self._chat_call, path, payload)
         native_payload = self.client.payload(call.request, call.prompt_ids, call.sampling_params, stream=True)
         chat_id, message_id, created = stream_ids()
-        # The writer encodes the model's name, which can fail: make it before a stream is open.
+        # The OpenAI writer encodes the model's name when it is made, which can fail: make it before a stream is open.
+        # The Anthropic writer encodes the name in its first frame, so that failure comes after the stream is open.
         writer = self._stream_writer(call, chat_id, message_id, created)
         upstream = await HttpInferenceHandler.inference_stream(
             self, artifact, self.client.generate_path, native_payload
