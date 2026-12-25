@@ -17,6 +17,7 @@ from functools import partial
 from threading import Event, Lock, get_ident
 from typing import TypeVar
 
+from reef.protocol.base import ReefError
 from reef.protocol.records import AgentRecord
 from reef.storage.data.items import ScenarioArchivedError
 from reef.storage.data.store import DataStore
@@ -49,7 +50,7 @@ REFUSED_RECORD_ERRORS = (
 logger = logging.getLogger(__name__)
 
 
-class GroupWriteError(Exception):
+class GroupWriteError(ReefError):
     """A write of several records of one scenario that failed.
 
     Values: the message names the scenario and the number of records. ``__cause__`` is the error of the write.
