@@ -2,13 +2,14 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 import time
 from types import SimpleNamespace
 
 import pytest
 import yaml
-from tests.support.polling import written_pid
+from tests.support.polling import wait_until, written_pid
 
 from reef.core.errors import DeployConfigError
 from reef.deploy.execution import process_executor_config, validate_processes
@@ -203,7 +204,7 @@ def test_nested_endpoint_interpolation_supports_service_names_with_hyphens():
         interpolate_config({"a": {"url": "${b.url}"}, "b": {"url": "${a.url}"}}, "${a.url}")
 
 
-def test_probe_runs_with_service_environment_and_cwd_and_has_a_deadline(tmp_path):
+def test_probe_runs_with_service_environment_and_cwd(tmp_path):
     marker = tmp_path / "marker"
     marker.touch()
     service = {
@@ -217,13 +218,49 @@ def test_probe_runs_with_service_environment_and_cwd_and_has_a_deadline(tmp_path
     try:
         worker.start()
         assert worker.probe("worker")
-        # The command ends well before the default limit, so only the requested limit makes this probe fail. The
-        # probe then stops the shell and its child, so the child makes no file.
-        service["ready"] = "(sleep 1; touch finished) & wait"
-        assert not worker.probe("worker", timeout=0.1)
-        time.sleep(1.5)
-        assert not (tmp_path / "finished").exists()
+        marker.unlink()
+        assert not worker.probe("worker")
     finally:
+        worker.shutdown(grace=0)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process groups")
+def test_a_probe_at_its_limit_stops_the_shell_and_its_children(tmp_path, monkeypatch):
+    # The child of the probe's shell holds the pipe open while it lives.
+    os.mkfifo(tmp_path / "child")
+    pipe = os.open(tmp_path / "child", os.O_RDONLY | os.O_NONBLOCK)
+    service = {
+        "name": "worker",
+        "command": [sys.executable, "-c", "import time; time.sleep(120)"],
+        "cwd": str(tmp_path),
+        "ready": "(echo started; sleep 120) > child & wait",
+    }
+    limits = []
+
+    def read_pipe() -> bytes | None:
+        try:
+            return os.read(pipe, 64)
+        except BlockingIOError:
+            return None
+
+    class StartedProbe(subprocess.Popen):
+        """The probe's process, whose limit starts when its child runs."""
+
+        def wait(self, timeout=None):
+            if timeout is not None:
+                wait_until(lambda: read_pipe() == b"started\n", message="the child of the probe did not start")
+                limits.append(timeout)
+            return super().wait(timeout)
+
+    worker = ProcessWorker({}, [service], tmp_path, 10, tmp_path / "config.yaml")
+    try:
+        worker.start()
+        monkeypatch.setattr(subprocess, "Popen", StartedProbe)
+        assert not worker.probe("worker", timeout=0.1)
+        assert limits == [0.1]
+        wait_until(lambda: read_pipe() == b"", message="the child of the probe still runs")
+    finally:
+        os.close(pipe)
         worker.shutdown(grace=0)
 
 
