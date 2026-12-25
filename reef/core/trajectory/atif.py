@@ -215,8 +215,9 @@ class TrajectoryBuilder:
         client kept of it, and that is what the model read next.
 
         A finished reply is replaced in the same way when the request of ``record`` resends only the start of it
-        (``is_start_of_reply``): the client left before the reply ended, and a proxy between it and Reef read the
-        rest."""
+        (``resent_reply_length``): the client left before the reply ended, and a proxy between it and Reef read the
+        rest. A reply that the request resends whole, such as without its reasoning, stays once: the first copy is
+        kept and the resent message is not added again."""
         stored = record.payload.get("response")
         reason = unfinished_reason(stored) if isinstance(stored, Mapping) else None
         if isinstance(stored, Mapping):
@@ -231,11 +232,19 @@ class TrajectoryBuilder:
                 break
             # A client can spell the message another way, so a message keeps its flag only with its value.
             simple.append((was_simple and previous == current) or simple_history_message(current))
-        shared = len(simple)
+        matched = len(simple)
+        shared = matched
         asked = len(self.history) - len(self.last_replies)
-        if shared >= asked and is_start_of_reply(request[asked:], self.last_replies, provider):
-            self.entries = self.entries[: -len(self.last_replies)]
-            shared = asked
+        if shared >= asked and (resent := resent_reply_length(request[asked:], self.last_replies, provider)):
+            text, calls = said(request[asked : asked + resent], provider)
+            whole_text, whole_calls = said(self.last_replies, provider)
+            if len(text.rstrip()) < len(whole_text.rstrip()) or len(calls) < len(whole_calls):
+                # The client left before the reply ended, and a proxy between it and Reef read the rest.
+                self.entries = self.entries[: -len(self.last_replies)]
+                shared = asked
+            else:
+                # The client resent the whole reply, for example without its reasoning: keep the first copy.
+                shared = asked + resent
         self.entries.extend(message_entry(message, provider, copied=True) for message in request[shared:])
         if reason is not None:
             responses = [message for message in responses if has_output(message)]
@@ -257,8 +266,8 @@ class TrajectoryBuilder:
         self.last_replies = list(responses) if reason is None else []
         self.history = [*request, *self.last_replies]
         self.simple_history = [
-            *simple[:shared],
-            *(simple_history_message(message) for message in self.history[shared:]),
+            *simple[:matched],
+            *(simple_history_message(message) for message in self.history[matched:]),
         ]
         self.record_ids.append(record.agent_record_id)
         if self.include_records:
@@ -347,14 +356,14 @@ def said(messages: Iterable[Mapping[str, Any]], provider: str) -> tuple[str, lis
     return text, calls
 
 
-def is_start_of_reply(
+def resent_reply_length(
     following: Sequence[Mapping[str, Any]], replies: Sequence[Mapping[str, Any]], provider: str
-) -> bool:
-    """Whether the agent's messages at the start of ``following`` are only the start of the reply ``replies``.
+) -> int:
+    """The number of agent messages at the start of ``following`` that resend the reply ``replies``, or 0.
 
-    They are when they hold text or a tool call, their text is a prefix of the reply's text and their tool calls are
-    the reply's first ones, and the reply has more text, other than white space at its end, or more tool calls. The
-    other fields, such as reasoning, do not count, because a client can leave them out of a reply that it kept."""
+    They resend it when they hold text or a tool call, their text is a prefix of the reply's text (but for white
+    space at its end) and their tool calls are the reply's first ones. The other fields, such as reasoning, do not
+    count, because a client can leave them out of a reply that it kept."""
     resent = list(
         itertools.takewhile(
             lambda message: all(element.get("source") == "agent" for element in atif_form(message, provider)),
@@ -362,12 +371,12 @@ def is_start_of_reply(
         )
     )
     if not replies or not resent:
-        return False
+        return 0
     text, calls = said(resent, provider)
     whole_text, whole_calls = said(replies, provider)
     if not (text or calls) or not whole_text.startswith(text.rstrip()) or whole_calls[: len(calls)] != calls:
-        return False
-    return len(text.rstrip()) < len(whole_text.rstrip()) or len(calls) < len(whole_calls)
+        return 0
+    return len(resent)
 
 
 def has_output(message: Mapping[str, Any]) -> bool:
