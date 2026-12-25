@@ -265,9 +265,9 @@ class IncrementalTokenDecoder:
             return self.push_locked(new_ids)
 
     def push_now(self, new_ids: Sequence[int]) -> str | None:
-        """As ``push`` when no other thread holds ``lock``. Otherwise return None and change nothing: the caller
-        does not wait."""
-        if not self.lock.acquire(blocking=False):
+        """As ``push`` when no other thread holds ``lock`` and the decode is short. Otherwise return None and change
+        nothing. The window outgrows its limit while its text does not end in a complete character."""
+        if len(self.token_ids) - self.tail_offset > MAX_DECODE_WINDOW_TOKENS or not self.lock.acquire(blocking=False):
             return None
         try:
             return self.push_locked(new_ids)
@@ -541,7 +541,7 @@ class VLLMInferenceHandler(TokenNativeChatHandler):
         def decode_steps_now(
             accepted: list[tuple[list[int], list[float]]], decoded: list[tuple[str, list[dict[str, Any]] | None]]
         ) -> None:
-            """As ``decode_steps`` without log probabilities, up to the first event that finds the tokenizer held."""
+            """As ``decode_steps`` without log probabilities, up to the first event that ``push_now`` refuses."""
             for new_ids, _ in accepted:
                 delta = decoder.push_now(new_ids) if new_ids else ""
                 if delta is None:

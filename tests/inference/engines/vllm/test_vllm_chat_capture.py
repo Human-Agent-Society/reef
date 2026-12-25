@@ -1249,6 +1249,14 @@ def test_incremental_token_decoder_bounds_window_on_long_whitespace_runs() -> No
         assert waiting.push_now([token]) == pushed.push([token])
     assert waiting.token_ids == pushed.token_ids == list(b"a \xe2\x82\xac b")
 
+    # Bytes that never complete a character grow the window. ``push_now`` refuses it past the limit, and changes nothing.
+    growing = IncrementalTokenDecoder(TrackingByteTokenizer(), threading.Lock())
+    for _ in range(MAX_DECODE_WINDOW_TOKENS + 1):
+        assert growing.push_now([0x80]) == ""
+    assert growing.push_now([0x80]) is None
+    assert len(growing.token_ids) == MAX_DECODE_WINDOW_TOKENS + 1
+    assert growing.push([0x80]) == ""
+
     utf8_tokenizer = TrackingByteTokenizer()
     utf8_decoder = IncrementalTokenDecoder(utf8_tokenizer, threading.Lock())
     utf8_text = "\u0800" * 1000
