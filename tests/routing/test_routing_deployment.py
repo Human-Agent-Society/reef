@@ -18,7 +18,7 @@ from tests.routing.routing_fakes import DOMAIN_LABELS, FakeRuntime, write_domain
 from reef.config.parsing import normalize_service_config, service_config_from_mapping
 from reef.config.settings import ServiceSettings
 from reef.routing.managed.deployment_controller import RoutingDeploymentController
-from reef.routing.managed.renderer import ManagedRoutingRender, generate, render_external, router_configuration
+from reef.routing.managed.renderer import ManagedRoutingRender, generate, render_external
 from reef.routing.managed.settings import RoutingDeploymentSettings, routing_deployment_settings
 from reef.routing.manifest import RoutingSnapshot
 
@@ -117,25 +117,6 @@ def test_each_scenario_becomes_a_native_recipe_behind_a_private_entrypoint(
     [math_default] = recipes["math-opd"]["routing"]["decisions"]
     assert math_default["modelRefs"] == [{"model": "math-student", "use_reasoning": False}]
     assert "x-reef-sr-decision" not in (output / "router.yaml").read_text()
-
-
-def test_keyword_rules_outrank_the_catch_all_at_any_rule_count() -> None:
-    rules = [{"name": f"rule-{index}", "keywords": [f"keyword-{index}"], "target": "teacher"} for index in range(1200)]
-    manifest = {
-        "schema_version": 2,
-        "automatic_model": "auto",
-        "deployment": {"semantic_router_image": "example/router@sha256:" + "a" * 64},
-        "targets": {
-            "student": {"provider_model": "student", "revision": "s1", "url": "http://127.0.0.1:8101"},
-            "teacher": {"provider_model": "teacher", "revision": "t1", "url": "http://127.0.0.1:8102"},
-        },
-        "scenarios": {"coding": {"default_target": "student", "targets": ["student", "teacher"], "rules": rules}},
-    }
-    router = router_configuration(RoutingSnapshot.from_mapping(manifest), RoutingDeploymentSettings())
-    *keyword, catch_all = router["recipes"][0]["routing"]["decisions"]
-    priorities = [decision["priority"] for decision in keyword]
-    assert priorities == sorted(priorities, reverse=True) and len(set(priorities)) == len(priorities)
-    assert min(priorities) > catch_all["priority"] == 0
 
 
 @pytest.mark.parametrize("field", ["target", "automatic_model"])

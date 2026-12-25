@@ -108,14 +108,6 @@ class HarborSettings:
             raise ValueError(f"max_failed_fraction must be a number between 0 and 1, or None, got {fraction!r}")
 
 
-def remaining_step_seconds(deadline: float | None, *, now: float | None = None) -> float | None:
-    """Return remaining seconds until ``deadline`` (monotonic clock), clamped at 0.0, or None when unbounded."""
-    if deadline is None:
-        return None
-    current = time.monotonic() if now is None else now
-    return max(0.0, deadline - current)
-
-
 @dataclass(frozen=True)
 class RolloutTokens:
     """The response tokens of one task rollout that ran, and how many of them train.
@@ -582,8 +574,7 @@ def run_task_batches(
     executed_tasks: list[TaskSample] = []
     completed: list[TaskRollout] = []
     for start_index in range(0, len(tasks), group_batch):
-        remaining = remaining_step_seconds(step_deadline)
-        if executed_tasks and remaining is not None and remaining <= 0.0:
+        if executed_tasks and time.monotonic() >= step_deadline:
             skipped = len(tasks) - start_index
             logger.warning(
                 "Harbor step deadline (%.2fs) reached after %d/%d tasks; skipping %d remaining tasks",

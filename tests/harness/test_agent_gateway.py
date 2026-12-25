@@ -17,7 +17,7 @@ import pytest
 from reef_client.serve import CapturedTurn
 
 from reef.harness.capture import CaptureObserver
-from reef.harness.gateway import AgentGateway, AgentTool, ModelCalls
+from reef.harness.gateway import AgentGateway, AgentTool, ModelCalls, reply_tool_calls, tool_summary
 from reef.harness.runs.model_binding import ModelBinding
 
 CHUNKS = [
@@ -114,7 +114,7 @@ def post(url: str, payload: Mapping[str, Any]) -> tuple[int, bytes]:
         headers={"Content-Type": "application/json", "Authorization": "Bearer agent-key"},
     )
     try:
-        with urllib.request.urlopen(request, timeout=10) as response:
+        with urllib.request.urlopen(request, timeout=60) as response:
             return response.status, response.read()
     except urllib.error.HTTPError as error:
         return error.code, error.read()
@@ -243,8 +243,8 @@ def test_agent_gateway_rejects_invalid_content_length_with_400(provider, header_
     gateway.start()
     try:
         parsed = urlsplit(gateway.base_url)
-        with socket.create_connection((parsed.hostname or "127.0.0.1", parsed.port or 0), timeout=2.0) as sock:
-            sock.settimeout(2.0)
+        with socket.create_connection((parsed.hostname or "127.0.0.1", parsed.port or 0), timeout=30.0) as sock:
+            sock.settimeout(30.0)
             sock.sendall(
                 f"POST {parsed.path}/v1/chat/completions HTTP/1.1\r\n".encode()
                 + b"Host: 127.0.0.1\r\n"
@@ -259,3 +259,52 @@ def test_agent_gateway_rejects_invalid_content_length_with_400(provider, header_
     status_line = response.split(b"\r\n", 1)[0]
     assert b" 400 " in status_line, f"unexpected response: {response!r}"
     assert json.loads(response.split(b"\r\n\r\n", 1)[1])["error"]
+
+
+@pytest.mark.unit
+def test_a_replys_tool_calls_read_the_same_in_every_dialect() -> None:
+    chat_stream = "\n".join(
+        "data: " + json.dumps(event)
+        for event in (
+            {"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"name": "write", "arguments": ""}}]}}]},
+            {"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"arguments": '{"path": "a.ts",'}}]}}]},
+            {"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"arguments": ' "content": "x"}'}}]}}]},
+            {"choices": [{"delta": {"tool_calls": [{"index": 1, "function": {"name": "bash", "arguments": "{}"}}]}}]},
+        )
+    )
+    assert reply_tool_calls(chat_stream + "\ndata: [DONE]") == [
+        ("write", '{"path": "a.ts", "content": "x"}'),
+        ("bash", "{}"),
+    ]
+    whole = {"choices": [{"message": {"tool_calls": [{"function": {"name": "read", "arguments": '{"path": "b"}'}}]}}]}
+    assert reply_tool_calls(json.dumps(whole)) == [("read", '{"path": "b"}')]
+    anthropic = "\n".join(
+        "data: " + json.dumps(event)
+        for event in (
+            {"type": "content_block_start", "index": 1, "content_block": {"type": "tool_use", "name": "bash"}},
+            {
+                "type": "content_block_delta",
+                "index": 1,
+                "delta": {"type": "input_json_delta", "partial_json": '{"comm'},
+            },
+            {
+                "type": "content_block_delta",
+                "index": 1,
+                "delta": {"type": "input_json_delta", "partial_json": 'and": "ls"}'},
+            },
+        )
+    )
+    assert reply_tool_calls(anthropic) == [("bash", '{"command": "ls"}')]
+    done = {
+        "type": "response.output_item.done",
+        "item": {"type": "function_call", "call_id": "c1", "name": "harness_trial", "arguments": '{"task": "speak"}'},
+    }
+    assert reply_tool_calls("data: " + json.dumps(done)) == [("harness_trial", '{"task": "speak"}')]
+    assert reply_tool_calls('{"choices": [{"message": {"content": "just text"}}]}') == []
+
+    assert tool_summary("write", '{"content": "long", "path": "harness/extensions/speak.ts"}') == (
+        "write harness/extensions/speak.ts"
+    )
+    assert tool_summary("bash", '{"command": "curl -s\\n  https://x"}') == "bash curl -s https://x"
+    assert tool_summary("harness_check", "{}") == "harness_check"
+    assert tool_summary("odd", "not json") == "odd not json"

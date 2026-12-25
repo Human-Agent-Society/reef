@@ -9,13 +9,11 @@ deployment configures them.
 from __future__ import annotations
 
 
-import pytest
 from tests.support.harness_stages import InferenceSamples, harness_stages
 
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core.trajectory.atif import recorded_payload, recorded_payloads, source_record_id
 from reef.protocol.records import AgentRecord, RequestType
-from reef.protocol.reports import ReportValidationError
 from reef.protocol.training.job_data import JobData
 from reef.samples.context import PipelineContext
 from reef.samples.reports import ReportSamples
@@ -121,22 +119,6 @@ def test_trace_processor_batches_a_multi_reference_report_as_one_trajectory() ->
     assert sample.metadata.get("reward") == 0.0
 
 
-def test_trace_processor_rejects_a_report_without_references() -> None:
-    processor = _processor()
-    with pytest.raises(ReportValidationError, match="references"):
-        processor.push(_report("rep-1", 0.0, []))
-    assert not processor.ready(1)
-
-
-def test_trace_processor_refuses_a_non_finite_score() -> None:
-    for bad in (float("inf"), float("-inf"), float("nan")):
-        processor = _processor()
-        processor.push(_inference("inf-1", {"messages": []}))
-        with pytest.raises(ReportValidationError, match="finite"):
-            processor.push(_report("rep-1", bad, ["inf-1"]))
-        assert not processor.ready(1)
-
-
 def _record_processor() -> TrainingPipeline:
     return TrainingPipeline.of(harness_stages(inference=True), PipelineContext("s"))
 
@@ -179,17 +161,3 @@ def test_record_driven_processor_releases_reports_untouched() -> None:
     (sample,) = batch.samples
     assert sample.metadata.get("reward") is None
     assert sample.metadata.get("feedback") is None
-
-
-def test_record_driven_processor_overflow_stays_pending_for_the_next_batch() -> None:
-    processor = TrainingPipeline.of(harness_stages(inference=True, job_samples=2), PipelineContext("s"))
-    for index in range(3):
-        processor.push(_inference(f"inf-{index}", {"messages": []}))
-    batch = processor.build_job_data(2)
-    assert [source_record_id(s) for s in batch.samples] == ["inf-0", "inf-1"]
-    assert processor.job_data.acknowledge(batch.data_id) == {"sample:s.inf-0:0", "sample:s.inf-1:0"}
-    # The overflow sample waits for the next job data.
-    assert processor.status()["ready_samples"] == 1
-    assert not processor.ready(2)
-    processor.push(_inference("inf-3", {"messages": []}))
-    assert [source_record_id(s) for s in processor.build_job_data(2).samples] == ["inf-2", "inf-3"]

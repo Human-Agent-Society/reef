@@ -10,6 +10,7 @@ from pathlib import Path, PurePosixPath
 
 import pytest
 from sqlalchemy import event
+from tests.support.polling import became_true
 from tests.support.recipe_sources import tar_gz
 from tests.support.records import inference, report
 from tests.support.trajectory_uploads import dispatcher_for
@@ -604,13 +605,18 @@ def test_round_loop_unpacks_manifest_without_holding_scenario_lock(tmp_path: Pat
             assert release.wait(timeout=5)
             return real_get(digest)
 
+        def takes_the_lock() -> bool:
+            with dispatcher.lifecycle.registry.lock_for("s", blocking=False) as acquired:
+                return acquired
+
         loop.sources.get = slow_get
         worker = threading.Thread(target=loop.step_scenario, args=("s",))
         worker.start()
         try:
             assert started.wait(timeout=5)
-            with dispatcher.lifecycle.registry.lock_for("s", blocking=False) as acquired:
-                assert acquired is True
+            # A worker can hold the lock for a moment. It never becomes free in this time, which is shorter than the
+            # wait of ``slow_get``, if the step holds it.
+            assert became_true(takes_the_lock, timeout_seconds=3.0)
         finally:
             release.set()
             worker.join(timeout=5)

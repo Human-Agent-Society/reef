@@ -337,11 +337,31 @@ class ItemAttemptFailedError(InternalError):
         self.metadata = dict(metadata)
 
 
+class QueueWorkerStop(threading.Event):
+    """The stop of a queue worker.
+
+    Values: ``queue`` is the store of the worker's queue ``queue_name``. ``set`` also ends the worker's wait for an
+    item at once (``WorkQueue.announce``), whichever method sets it.
+
+    Purpose: ``QueueWorker.stopped``.
+    """
+
+    def __init__(self, queue: WorkQueue, queue_name: str) -> None:
+        super().__init__()
+        self.queue = queue
+        self.queue_name = queue_name
+
+    def set(self) -> None:
+        super().set()
+        self.queue.announce(self.queue_name)
+
+
 class QueueWorker(ServiceWorker):
     """A worker that takes the items of some kinds from one queue and runs each one, until it stops.
 
     Values: ``queue`` holds the items; ``queue_name`` and ``kinds`` name the items that it takes; ``worker_id``
-    names it in leases; ``poll_seconds`` is the wait after a look that found no item, a positive number; ``slots``
+    names it in leases; ``poll_seconds`` is the longest wait after a look that found no item, a positive number: the
+    wait ends when this process gives the queue an item (``WorkQueue.wait_for_work``); ``slots``
     is the number of items that it runs at once, a positive integer. ``permanent_errors`` are the errors of
     ``run_item`` that a retry cannot fix, since the item's input stays the same: ``ValueError`` by default, and a
     subclass names its own.
@@ -418,7 +438,7 @@ class QueueWorker(ServiceWorker):
         #: The threads of the items in progress, when the worker has more than one slot.
         self.item_threads: list[threading.Thread] = []
         self._item_threads_lock = threading.Lock()
-        self.stopped = threading.Event()
+        self.stopped = QueueWorkerStop(queue, queue_name)
         self.slot_freed = threading.Event()
         self.thread: threading.Thread | None = None
         self.last_poll_at: float | None = None
@@ -526,7 +546,12 @@ class QueueWorker(ServiceWorker):
         self.lease_pool.close()
 
     def run(self) -> None:
-        while not self.stopped.is_set():
+        while True:
+            # Read before the check of the stop and before the look: a stop or an item that comes after the read ends
+            # the wait at once.
+            announcements = self.queue.announcements(self.queue_name)
+            if self.stopped.is_set():
+                return
             try:
                 took = self.run_once()
             except Exception:
@@ -539,7 +564,7 @@ class QueueWorker(ServiceWorker):
                     self.slot_freed.wait(timeout=self.poll_seconds)
                     self.slot_freed.clear()
                 else:
-                    self.stopped.wait(self.poll_seconds)
+                    self.queue.wait_for_work(self.queue_name, announcements, self.poll_seconds)
 
     def requeue_expired(self) -> None:
         """Return the expired items of every queue (``WorkMaintenance.requeue_expired``) and log a warning for each one

@@ -240,32 +240,23 @@ class SDK:
 
 
 @pytest.fixture
-def client(tmp_path):
-    # Bypass only SDK discovery, so these boundary tests also run on Python 3.10.
-    value = object.__new__(TinkerSDKClient)
-    value._sdk = SDK()
-    value._model = "Qwen/Qwen3-8B"
-    value._config = TinkerSettings(state_dir=str(tmp_path), train_timeout_s=10)
-    value._lora_rank = 32
-    value._seed = 0
-    value._api_key = "test-only"
-    value._service = Service(value._sdk.events)
-    value.base_client = Sampler(value._sdk.events)
-    value.context_windows = {}
+def client(tmp_path, monkeypatch):
+    sdk = SDK()
+    monkeypatch.setattr("reef.train.tinker_backend.client.tinker_sdk", lambda: sdk)
+    monkeypatch.setattr("reef.integration.tinker.sampling.tinker_sdk", lambda: sdk)
+    settings = TinkerSettings(state_dir=str(tmp_path), train_timeout_s=10)
+    value = TinkerSDKClient("Qwen/Qwen3-8B", settings, "test-only", lora_rank=32, seed=0)
+    value.base_client = Sampler(sdk.events)
+    # Each test reads the events of its own calls.
+    sdk.events.clear()
     return value
 
 
 @pytest.fixture
 def sampler(client):
-    value = object.__new__(TinkerSDKSampler)
-    value._sdk = client._sdk
-    value._model = client._model
-    value._timeout_s = 10
-    value._service = client._service
-    value.base_client = client.base_client
-    value.tokenizer = None
-    value.clients = {}
-    value.context_windows = {}
+    value = TinkerSDKSampler(client._model, api_key="test-only", timeout_s=10)
+    value._service, value.base_client = client._service, client.base_client
+    client._sdk.events.clear()
     return value
 
 
@@ -574,13 +565,13 @@ def test_installed_sdk_call_signatures_and_datum_without_network():
         (tinker.ServiceClient.create_training_client_from_state_with_optimizer, ("tinker://base/state",), {}),
         (tinker.ServiceClient.create_sampling_client, (), {"model_path": "tinker://base/sampler"}),
         (RestClient.get_weights_info_by_tinker_path, ("tinker://base/state",), {}),
-        (RestClient.get_external_weights_urls, ("tinker://next/external_weights/checkpoint",), {}),
+        (tinker.ServiceClient.get_server_capabilities, (), {}),
+        (tinker.TrainingClient.forward, ([],), {"loss_fn": "cross_entropy"}),
         (tinker.TrainingClient.forward_backward, ([],), {"loss_fn": "importance_sampling"}),
         (tinker.TrainingClient.forward_backward_custom, ([],), {"loss_fn": lambda data, logprobs: (None, {})}),
         (tinker.TrainingClient.optim_step, (tinker.AdamParams(learning_rate=1e-4),), {}),
         (tinker.TrainingClient.save_state, ("checkpoint",), {"ttl_seconds": None}),
         (tinker.TrainingClient.save_weights_for_sampler, ("checkpoint",), {"ttl_seconds": None}),
-        (tinker.TrainingClient.save_weights_external, ("checkpoint",), {"ttl_seconds": None}),
         (tinker.SamplingClient.get_base_model, (), {}),
         (tinker.SamplingClient.get_tokenizer, (), {}),
         (tinker.SamplingClient.compute_logprobs, (tinker.ModelInput.from_ints([10, 11]),), {}),
@@ -591,6 +582,7 @@ def test_installed_sdk_call_signatures_and_datum_without_network():
                 "prompt": tinker.ModelInput.from_ints([10]),
                 "num_samples": 1,
                 "sampling_params": tinker.SamplingParams(max_tokens=1),
+                "topk_sample_logprobs": 2,
             },
         ),
     ]
@@ -612,6 +604,18 @@ def test_installed_sdk_call_signatures_and_datum_without_network():
         ("int64", [2]),
         ("float32", [2]),
     ]
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="tinker 0.38 removed the archive download that TinkerSamplerWeights.download calls, so Reef's engines "
+    "cannot load a Tinker adapter with the pinned SDK",
+)
+def test_the_installed_sdk_gives_the_archive_that_the_engines_weights_download():
+    pytest.importorskip("tinker")
+    from tinker.lib.public_interfaces.rest_client import RestClient
+
+    assert hasattr(RestClient, "get_checkpoint_archive_url_from_tinker_path")
 
 
 def test_an_imported_manifest_is_checked_by_its_state_path_alone(client):

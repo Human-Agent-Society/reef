@@ -24,7 +24,8 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from reef_client.provider_protocol import MODEL_CALL_ROUTES
-from reef_client.serve import CapturedTurn, CaptureStore, Exchange, Relay, ServeConfig, build_handler
+from reef_client.serve import CapturedTurn, CaptureStore, Exchange, Relay, ServeConfig, ServeState, build_handler
+from reef_client.upstream import UpstreamPool
 
 from reef.core.errors import InternalError, inference_aborted
 from reef.protocol.headers import ROLLOUT_HEADER, SCENARIO_HEADER, TAG_HEADER_PREFIX
@@ -238,6 +239,15 @@ class BaseCaptureProxy:
         self.listen_host = listen_host
         self.server: CaptureProxyServer | None = None
 
+    def close_upstream_connections(self) -> None:
+        """Close the connections to the upstream that wait for a next call, and each one that comes back later, from
+        a request that was still running. Nothing here: a proxy that keeps such connections overrides it, and
+        ``stop`` calls it."""
+
+    def open_upstream_connections(self) -> None:
+        """Take a new pool in place of one that ``close_upstream_connections`` closed, which keeps nothing.
+        ``start`` calls it."""
+
     @property
     def port(self) -> int:
         if self.server is None:
@@ -248,6 +258,7 @@ class BaseCaptureProxy:
         """Start the server, unless it runs. Raise ``CaptureError`` when it does not answer."""
         if self.server is not None:
             return
+        self.open_upstream_connections()
         self.server = CaptureProxyServer((self.listen_host, 0), self.handler)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         if not wait_for_proxy(self.port):
@@ -259,6 +270,7 @@ class BaseCaptureProxy:
             self.server.shutdown()
             self.server.server_close()
             self.server = None
+        self.close_upstream_connections()
 
 
 class CaptureProxy(BaseCaptureProxy):
@@ -274,7 +286,10 @@ class CaptureProxy(BaseCaptureProxy):
 
     ``observer``, when set, gets each captured call as it lands (``CaptureObserver``). The captures that ``drain``
     returns say whether the call is answered (``call_answered``). With ``keeps_bodies`` false, they have no request
-    body, and no response body when the call is answered (``TaggedStore``)."""
+    body, and no response body when the call is answered (``TaggedStore``).
+
+    A call takes the connection to the upstream that the call before left open (``UpstreamPool``, which the handler
+    of ``build_handler`` holds); ``stop`` closes the ones that wait."""
 
     def __init__(
         self,
@@ -297,11 +312,23 @@ class CaptureProxy(BaseCaptureProxy):
         )
         self.tags.update(tags or {})
         self.store = TaggedStore(self.tags, observer, keeps_bodies=keeps_bodies)
-        super().__init__(build_handler(self.config, self.store), listen_host)
+        handler = build_handler(self.config, self.store)
+        #: What the requests of the handler share, with the pool of kept connections to the upstream.
+        self.serve_state: ServeState = vars(handler)["state"]
+        super().__init__(handler, listen_host)
 
     def drain(self) -> list[dict[str, Any]]:
         """The captures since the last drain or publish, each with the tags in force when it landed."""
         return self.store.drain()
+
+    def close_upstream_connections(self) -> None:
+        if self.serve_state.pool is not None:
+            self.serve_state.pool.close()
+
+    def open_upstream_connections(self) -> None:
+        pool = self.serve_state.pool
+        if pool is not None and pool.closed:
+            self.serve_state.pool = UpstreamPool(idle_s=pool.idle_s)
 
 
 @dataclass(frozen=True)
@@ -323,18 +350,94 @@ class TrialCaptureRoute:
     timeout_s: float = 7200.0
 
 
+class TrialCallRelay(Relay):
+    """The relay of one call of a trial through ``SharedCaptureProxy``, which keeps the call in the trial's store.
+
+    Values: ``store`` is the trial's ``TaggedStore``. ``path`` is the path and query of the call upstream.
+    ``request`` is the JSON body of a call that the store keeps, or None for a call that it does not keep.
+    ``client_stream`` tells whether the client asked for a stream. ``started`` is the ``time.monotonic()`` at the
+    start of the call, and ``recorded`` is true once the call is in ``store``.
+    Purpose: the shared handler relays each call with one, and gives ``record_answer`` to ``forward`` as its
+    ``on_exchange``. A kept call lands in ``store`` once, before the client has the end of its answer: an answer that
+    ended, as the upstream gave it (``record_answer``), or a call whose upstream did not answer or stopped in its
+    stream, as status 502 with the body ``{"error": {"message": <why>}}`` (``reply_error``, ``stream_error``). So
+    an agent that tries a failed call again finds the failure in the store before its later call.
+    """
+
+    def __init__(
+        self,
+        client: BaseHTTPRequestHandler,
+        *,
+        timeout_s: float,
+        store: TaggedStore,
+        path: str,
+        request: dict[str, Any] | None,
+        client_stream: bool,
+        pool: UpstreamPool | None = None,
+    ) -> None:
+        super().__init__(client, timeout_s=timeout_s, pool=pool)
+        self.store = store
+        self.path = path
+        self.request = request
+        self.client_stream = client_stream
+        self.started = time.monotonic()
+        self.recorded = False
+
+    def record(self, status: int, response: dict[str, Any] | None, receipt: str | None, duration_s: float) -> None:
+        """Keep the call with ``status``, ``response``, ``receipt`` and ``duration_s`` in ``store``, once. Do nothing
+        for a call that the store does not keep, or that it already has."""
+        if self.request is None or self.recorded:
+            return
+        self.recorded = True
+        self.store.add(
+            CapturedTurn("", self.path, status, self.request, response, receipt, self.client_stream, duration_s)
+        )
+
+    def record_answer(self, exchange: Exchange) -> None:
+        """Keep ``exchange``, an answer of the upstream that ended."""
+        self.record(exchange.status, exchange.response, exchange.receipt, exchange.duration_s)
+
+    def reply_error(self, status: int, message: str) -> None:
+        """Keep the failed call, then give the client ``status`` with the error ``message``, also when the store's
+        observer raises. Its error then reaches the request handler."""
+        try:
+            self.record(status, {"error": {"message": message}}, None, time.monotonic() - self.started)
+        finally:
+            super().reply_error(status, message)
+
+    def stream_error(self, message: str, status: int = 502) -> None:
+        """Keep the failed call, then give the client the error event of ``message``, also when the store's observer
+        raises. After an answer that ended, the store already has the call, with its own status."""
+        try:
+            self.record(status, {"error": {"message": message}}, None, time.monotonic() - self.started)
+        finally:
+            super().stream_error(message, status)
+
+
 class SharedCaptureProxy(BaseCaptureProxy):
     """One in-process HTTP capture proxy shared by concurrent trials via ``/t/<trial_id>/...`` routes.
 
     Values: ``routes`` maps active ``trial_id`` strings to ``TrialCaptureRoute`` objects guarded by ``routes_lock``.
     Purpose: ``TaskRolloutRunner`` keeps one server open across a batch of rollouts, registering and draining each
     trial independently so N concurrent trials use one listening socket and zero per-trial server start/stop loops.
+    Each call to a model route lands in the store of its trial (``TrialCallRelay``). ``pool`` keeps the connections
+    to the upstreams between two calls, for every trial: a call then costs no handshake with the upstream. A
+    ``POST`` that reaches a kept connection as the upstream closes it fails with 502 and is not sent again
+    (``reef_client.upstream``). ``stop`` closes the connections that wait.
     """
 
     def __init__(self, *, listen_host: str = "127.0.0.1") -> None:
         self.routes: dict[str, TrialCaptureRoute] = {}
         self.routes_lock = threading.Lock()
+        self.pool = UpstreamPool()
         super().__init__(self.build_shared_handler(), listen_host)
+
+    def close_upstream_connections(self) -> None:
+        self.pool.close()
+
+    def open_upstream_connections(self) -> None:
+        if self.pool.closed:
+            self.pool = UpstreamPool()
 
     def build_shared_handler(self) -> type[BaseHTTPRequestHandler]:
         proxy = self
@@ -391,29 +494,24 @@ class SharedCaptureProxy(BaseCaptureProxy):
                     headers["Content-Length"] = str(len(raw))
                 request_route_path = urlsplit(forward_path).path
 
-                def record_exchange(exchange: Exchange) -> None:
-                    if request_route_path in route.capture_paths and body_json is not None:
-                        route.store.add(
-                            CapturedTurn(
-                                session_id="",
-                                path=forward_path,
-                                status=exchange.status,
-                                request=body_json,
-                                response=exchange.response,
-                                receipt=exchange.receipt,
-                                client_stream=client_stream,
-                                duration_s=exchange.duration_s,
-                            )
-                        )
-
-                Relay(self, timeout_s=route.timeout_s).forward(
+                captured = request_route_path in route.capture_paths and body_json is not None
+                relay = TrialCallRelay(
+                    self,
+                    timeout_s=route.timeout_s,
+                    store=route.store,
+                    path=forward_path,
+                    request=body_json if captured else None,
+                    client_stream=client_stream,
+                    pool=proxy.pool,
+                )
+                relay.forward(
                     self.command,
                     route.upstream_root + forward_path,
                     raw,
                     headers,
                     client_stream=client_stream,
                     include_usage=include_usage,
-                    on_exchange=record_exchange,
+                    on_exchange=relay.record_answer,
                 )
 
             def do_GET(self) -> None:

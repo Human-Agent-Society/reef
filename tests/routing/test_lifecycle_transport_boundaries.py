@@ -16,7 +16,6 @@ from pathlib import Path
 import pytest
 from aiohttp import ClientSession, web
 from aiohttp.test_utils import TestServer
-from reef_client.provider_protocol import SSEFrameDecoder, frame_data
 from tests.routing.routing_fakes import (
     OPEN_DEADLINE,
     ROUTER_HASH,
@@ -30,7 +29,6 @@ from tests.routing.routing_fakes import (
 
 from reef.control.api.app import CONTROL_APPLICATION, create_app
 from reef.control.dispatcher import Dispatcher
-from reef.inference.api.streaming import is_terminal_sse_payload, parse_sse_payload, receipt_sse_events
 from reef.routing.lifecycle import LifecycleSettings
 
 pytestmark = pytest.mark.unit
@@ -118,28 +116,6 @@ def sse_receipt(body: bytes) -> str | None:
             if "reef" in value:
                 return value["reef"]["agent_record_id"]
     return None
-
-
-def test_a_large_terminal_sse_frame_decodes_whole_and_its_receipt_comes_first() -> None:
-    size = 128 * 1024
-    first = b'data: {"id":"chatcmpl-transport","choices":[{"index":0,"delta":{"content":"a"}}]}\n\n'
-    body = first + terminal_frame(size)
-    decoder = SSEFrameDecoder()
-    frames: list[bytes] = []
-    for start in range(0, len(body), 7001):
-        frames.extend(decoder.feed(body[start : start + 7001]))
-    trailing, remainder = decoder.finalize()
-    frames.extend(trailing)
-    assert not remainder
-    assert frames == [first, terminal_frame(size)]
-    first_data = frame_data(frames[0])
-    second_data = frame_data(frames[1])
-    assert not is_terminal_sse_payload(CHAT_PATH, first_data, parse_sse_payload(first_data))
-    assert is_terminal_sse_payload(CHAT_PATH, second_data, parse_sse_payload(second_data))
-    emitted = receipt_sse_events(CHAT_PATH, {}, frames[1], "stored-record")
-    # The terminal event is sent unchanged and last, after the frame that carries the receipt.
-    assert emitted[-1] == frames[1]
-    assert json.loads(emitted[0].removeprefix(b"data: "))["reef"]["agent_record_id"] == "stored-record"
 
 
 @pytest.mark.parametrize("stream", [False, True])

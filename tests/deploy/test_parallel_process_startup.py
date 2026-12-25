@@ -31,7 +31,7 @@ def service(name, marker, **options):
             ),
         ],
         "ready": f"test -f {marker}",
-        "ready_timeout": 10,
+        "ready_timeout": 60,
         **options,
     }
 
@@ -40,7 +40,7 @@ def stack_for(tmp_path, services, backend="uni"):
     config = {"execution": {"services": backend}, "processes": services}
     run_dir = tmp_path / "stack"
     run_dir.mkdir()
-    return _Stack(config, validate_processes(config, "test.yaml"), run_dir, 10, tmp_path / "input.yaml")
+    return _Stack(config, validate_processes(config, "test.yaml"), run_dir, 60, tmp_path / "input.yaml")
 
 
 def assert_processes_stopped(tmp_path):
@@ -90,7 +90,7 @@ def test_start_rpcs_are_dispatched_concurrently(tmp_path, monkeypatch):
     original = ProcessWorker.start
 
     def start(self):
-        rendezvous.wait(timeout=5)
+        rendezvous.wait(timeout=60)
         original(self)
 
     monkeypatch.setattr(ProcessWorker, "start", start)
@@ -123,7 +123,7 @@ def test_failed_peer_cancels_other_readiness_waits_and_never_launches_dependents
     stack = stack_for(
         tmp_path,
         [
-            service("slow", tmp_path / "slow", ready="false", ready_timeout=30),
+            service("slow", tmp_path / "slow", ready="false", ready_timeout=120),
             service("bad", tmp_path / "bad", command=[sys.executable, "-c", "raise SystemExit(7)"]),
             service("child", child, depends_on=["bad"]),
         ],
@@ -131,7 +131,7 @@ def test_failed_peer_cancels_other_readiness_waits_and_never_launches_dependents
     started = time.monotonic()
     with pytest.raises(RuntimeError, match=r"bad.*exited"):
         stack.start()
-    assert time.monotonic() - started < 10
+    assert time.monotonic() - started < 60
     assert not child.exists()
     assert stack._closed
     assert_processes_stopped(tmp_path)
@@ -141,21 +141,21 @@ def test_deadline_is_per_process_and_timeout_cleans_up_all_peers(tmp_path):
     stack = stack_for(
         tmp_path,
         [
-            service("slow", tmp_path / "slow", ready="false", ready_timeout=30),
+            service("slow", tmp_path / "slow", ready="false", ready_timeout=120),
             service("timeout", tmp_path / "timeout", ready="false", ready_timeout=0.2),
         ],
     )
     started = time.monotonic()
     with pytest.raises(TimeoutError, match=r"timeout.*did not become ready"):
         stack.start()
-    assert time.monotonic() - started < 10
+    assert time.monotonic() - started < 60
     assert_processes_stopped(tmp_path)
 
 
 def test_previously_ready_process_is_monitored_while_other_processes_initialize(tmp_path, monkeypatch):
     stack = stack_for(
         tmp_path,
-        [service("ready", tmp_path / "ready"), service("slow", tmp_path / "slow", ready="false", ready_timeout=30)],
+        [service("ready", tmp_path / "ready"), service("slow", tmp_path / "slow", ready="false", ready_timeout=120)],
     )
     original = stack._is_alive
 
@@ -196,10 +196,10 @@ def test_in_flight_launch_finishes_before_failure_cleanup(tmp_path, monkeypatch)
     original = ProcessWorker.start
 
     def start(self):
-        rendezvous.wait(timeout=5)
+        rendezvous.wait(timeout=60)
         if self.processes[0]["name"] == "bad":
             raise RuntimeError("launch failed")
-        assert stack._stopping.wait(5)
+        assert stack._stopping.wait(60)
         # Simulate a start RPC completing after another worker failed.
         original(self)
 

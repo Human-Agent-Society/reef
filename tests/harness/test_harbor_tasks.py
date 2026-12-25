@@ -456,34 +456,6 @@ def test_root_files_and_a_multi_step_task_round_trip_and_harbor_loads_them(tmp_p
     assert loaded.has_steps and [step.name for step in loaded.config.steps or []] == ["one", "two"]
 
 
-# ----------------------------------------------------------------------------------------------- the consumer
-
-
-def test_harbor_itself_loads_what_reef_wrote(tmp_path: Path) -> None:
-    """The directory is read by Harbor's own task model, not only by reef's reader."""
-    config_module = pytest.importorskip("harbor.models.task.config")
-    paths_module = pytest.importorskip("harbor.models.task.paths")
-    spec = task(
-        config={
-            "verifier": {"timeout_sec": 30},
-            "agent": {"timeout_sec": 300},
-            "environment": {"network_mode": "allowlist", "allowed_hosts": ["*.pythonhosted.org", "2001:db8::/32"]},
-        }
-    )
-    root = write_harbor_task(spec, tmp_path)
-    config = config_module.TaskConfig.model_validate_toml((root / "task.toml").read_text())
-    assert config.schema_version == TASK_CONFIG_VERSION
-    assert config.verifier.timeout_sec == 30.0
-    assert config.agent.timeout_sec == 300.0
-    assert config.environment.allowed_hosts == ["*.pythonhosted.org", "2001:db8::/32"]
-    assert config.metadata["reef"]["digest"] == spec.digest
-    paths = paths_module.TaskPaths(root)
-    assert paths.instruction_path.is_file()
-    assert paths.config_path.is_file()
-    assert paths.environment_dir.is_dir()
-    assert paths.test_path.is_file()
-
-
 # ----------------------------------------------------------------------------------------------- round two
 
 
@@ -644,31 +616,22 @@ def test_extra_keys_under_the_reef_table_are_refused(tmp_path: Path) -> None:
         read_harbor_task(root)
 
 
-def test_the_user_env_and_workdir_keys_harbor_reads_round_trip(tmp_path: Path) -> None:
-    spec = task(
-        config={
-            "verifier": {"timeout_sec": 30, "user": "root"},
-            "agent": {"timeout_sec": 300, "user": 1000},
-            "environment": {"env": {"HOME": "/workspace"}, "workdir": "/workspace"},
-        }
-    )
-    root = write_harbor_task(spec, tmp_path)
-    document = tomllib.loads((root / "task.toml").read_text())
-    assert document["agent"] == {"timeout_sec": 300.0, "user": 1000}
-    assert document["verifier"] == {"timeout_sec": 30.0, "user": "root"}
-    assert document["environment"] == {"env": {"HOME": "/workspace"}, "workdir": "/workspace"}
-    assert read_harbor_task(root) == spec
-
-
 def test_every_key_harbor_reads_round_trips_and_harbor_loads_it(tmp_path: Path) -> None:
     from harbor.models.task.task import Task as HarborTaskLoader
 
     spec = task(
         config={
             "source": "reef-tests",
-            "verifier": {"timeout_sec": 30, "environment_mode": "shared"},
-            "agent": {"timeout_sec": 300, "network_mode": "no-network"},
-            "environment": {"os": "linux", "cpus": 2},
+            "verifier": {"timeout_sec": 30, "environment_mode": "shared", "user": "root"},
+            "agent": {"timeout_sec": 300, "network_mode": "no-network", "user": 1000},
+            "environment": {
+                "os": "linux",
+                "cpus": 2,
+                "env": {"HOME": "/workspace"},
+                "workdir": "/workspace",
+                "network_mode": "allowlist",
+                "allowed_hosts": ["*.pythonhosted.org", "2001:db8::/32"],
+            },
             "solution": {"env": {"MODE": "oracle"}},
             "artifacts": ["/workspace/answer.txt"],
         }
@@ -676,6 +639,11 @@ def test_every_key_harbor_reads_round_trips_and_harbor_loads_it(tmp_path: Path) 
     root = write_harbor_task(spec, tmp_path)
     assert read_harbor_task(root) == spec
     loaded = HarborTaskLoader(root).config
+    assert loaded.schema_version == TASK_CONFIG_VERSION and loaded.metadata["reef"]["digest"] == spec.digest
+    assert (loaded.verifier.timeout_sec, loaded.verifier.user) == (30.0, "root")
+    assert (loaded.agent.timeout_sec, loaded.agent.user) == (300.0, 1000)
+    assert loaded.environment.env == {"HOME": "/workspace"} and loaded.environment.workdir == "/workspace"
+    assert loaded.environment.allowed_hosts == ["*.pythonhosted.org", "2001:db8::/32"]
     assert loaded.source == "reef-tests" and loaded.verifier.environment_mode == "shared"
     assert loaded.solution.env == {"MODE": "oracle"} and loaded.artifacts == ["/workspace/answer.txt"]
 

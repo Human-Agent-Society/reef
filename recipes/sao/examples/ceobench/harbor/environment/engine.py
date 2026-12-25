@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import pwd
 import shutil
 import stat
 import subprocess
@@ -81,8 +82,21 @@ def chown_tree(root: Path, user: str) -> None:
             shutil.chown(os.path.join(directory, name), user, user)
 
 
-def git(workspace: Path, *arguments: str) -> subprocess.CompletedProcess:
-    return subprocess.run(["git", *arguments], cwd=str(workspace), capture_output=True, text=True)
+def git(
+    workspace: Path, *arguments: str, tool_account: pwd.struct_passwd | None = None
+) -> subprocess.CompletedProcess:
+    # After handoff, Git can execute programs configured by the workspace owner.
+    # Give those processes neither the lifecycle identity nor its environment.
+    return subprocess.run(
+        ["git", *arguments],
+        cwd=workspace,
+        capture_output=True,
+        text=True,
+        user=tool_account.pw_uid if tool_account else None,
+        group=tool_account.pw_gid if tool_account else None,
+        extra_groups=[] if tool_account else None,
+        env={"HOME": tool_account.pw_dir, "PATH": os.defpath} if tool_account else None,
+    )
 
 
 def git_init(workspace: Path) -> None:
@@ -96,21 +110,25 @@ def git_init(workspace: Path) -> None:
         (workspace / ".gitignore").write_text(GITIGNORE)
 
 
-def git_commit(workspace: Path, message: str, once_key: str | None = None) -> None:
+def git_commit(
+    workspace: Path, message: str, *, tool_account: pwd.struct_passwd | None, once_key: str | None = None
+) -> None:
     """Commit the workspace as the runner does; a ``once_key`` makes the commit idempotent."""
     if not (workspace / ".git").exists():
         return
     if once_key is not None:
-        existing = git(workspace, "log", "--grep", f"[{once_key}]", "--fixed-strings", "--oneline")
+        existing = git(
+            workspace, "log", "--grep", f"[{once_key}]", "--fixed-strings", "--oneline", tool_account=tool_account
+        )
         if existing.returncode == 0 and existing.stdout.strip():
             return
         message = f"{message} [{once_key}]"
-    git(workspace, "add", "-A")
-    status = git(workspace, "status", "--porcelain")
+    git(workspace, "add", "-A", tool_account=tool_account)
+    status = git(workspace, "status", "--porcelain", tool_account=tool_account)
     if status.returncode == 0 and not status.stdout.strip():
-        git(workspace, "commit", "--allow-empty", "-q", "-m", message)
+        git(workspace, "commit", "--allow-empty", "-q", "-m", message, tool_account=tool_account)
     else:
-        git(workspace, "commit", "-q", "-m", message)
+        git(workspace, "commit", "-q", "-m", message, tool_account=tool_account)
 
 
 def cmd_start(args: argparse.Namespace) -> None:
@@ -136,7 +154,7 @@ def cmd_start(args: argparse.Namespace) -> None:
     if created.returncode != 0:
         raise RuntimeError(f"novamind-operation new-session failed:\n{created.stderr}\n{created.stdout}")
     session_id = json.loads(created.stdout)["session_id"]
-    git_commit(workspace, "Initial workspace setup (day 0)")
+    git_commit(workspace, "Initial workspace setup (day 0)", tool_account=None)
     if args.tool_user:
         chown_tree(workspace, args.tool_user)  # the agent's tools run as this user
 
@@ -206,9 +224,15 @@ def cmd_start(args: argparse.Namespace) -> None:
 
 def cmd_commit(args: argparse.Namespace) -> None:
     """One commit per simulated week reached, as the runner tags its timeline."""
+    try:
+        tool_account = pwd.getpwnam(args.tool_user)
+    except KeyError as error:
+        raise ValueError(f"Unknown snapshot tool user: {args.tool_user}") from error
+    if tool_account.pw_uid == 0:
+        raise ValueError("Snapshots require an unprivileged tool user")
     workspace = Path(args.run_dir) / "agent_workspace"
     for week in range(1, args.day // 7 + 1):
-        git_commit(workspace, f"Week {week} (day {week * 7})", once_key=f"week-{week}")
+        git_commit(workspace, f"Week {week} (day {week * 7})", once_key=f"week-{week}", tool_account=tool_account)
     emit({"committed_through_week": args.day // 7})
 
 
@@ -248,6 +272,7 @@ def main() -> None:
     commit = commands.add_parser("commit")
     commit.add_argument("--run-dir", required=True)
     commit.add_argument("--day", type=int, required=True)
+    commit.add_argument("--tool-user", required=True)
     commit.set_defaults(run=cmd_commit)
 
     stop = commands.add_parser("stop")

@@ -15,12 +15,16 @@ Two fields order the work:
 
 A worker can also keep the log lines of each attempt of an item (``WorkQueue.logs``). They go with the item when
 ``WorkQueue.maintenance`` deletes it.
+
+A worker that found no item waits and looks again. A change that its own process stored ends the wait at once
+(``WorkQueue.announce``). A change of another process does not: the worker finds it at its next look.
 """
 
 from __future__ import annotations
 
 import logging
 import math
+import threading
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Collection, Iterator, Mapping, Sequence
@@ -67,8 +71,8 @@ class WorkLogs(ABC):
     ) -> None:
         """Keep ``lines`` as log lines of attempt ``attempt`` (from 1) of the item. A line whose number already exists
         in the attempt keeps the stored line, so retrying a timed-out write is safe; the Data Service raises
-        ``WorkConflictError`` if the new line differs. A flush can follow completion. With a creation sequence, discard
-        lines for a deleted or replaced item.
+        ``WorkConflictError`` if the new line differs. A flush can follow completion. Discard lines for a deleted
+        item and, with a creation sequence, for a replaced one.
         """
 
     @abstractmethod
@@ -194,6 +198,34 @@ class WorkQueue(ABC):
         if isinstance(default_attempts, bool) or not isinstance(default_attempts, int) or default_attempts < 1:
             raise ValueError("default_attempts is a positive integer")
         self.default_attempts = default_attempts
+        #: Guards ``announced`` and wakes the workers of this process that wait for an item (``wait_for_work``).
+        self.arrivals = threading.Condition()
+        #: For each queue, how many times ``announce`` ran for it.
+        self.announced: dict[str, int] = {}
+
+    def announce(self, queue: str) -> None:
+        """Tell the workers of this process that ``queue`` can have an item to take, so that they look now.
+
+        An implementation calls it after it stored a change that can give ``queue`` such an item. It reaches no
+        other process, and a call for a queue without such an item costs each waiting worker one look.
+        """
+        with self.arrivals:
+            self.announced[queue] = self.announced.get(queue, 0) + 1
+            self.arrivals.notify_all()
+
+    def announcements(self, queue: str) -> int:
+        """How many times ``announce`` ran for ``queue``. A worker reads it before a look, for ``wait_for_work``."""
+        with self.arrivals:
+            return self.announced.get(queue, 0)
+
+    def wait_for_work(self, queue: str, seen: int, seconds: float) -> None:
+        """Wait until ``announce`` ran for ``queue`` after ``announcements`` gave ``seen``, at most ``seconds``.
+
+        A worker waits here between two looks that found no item. The limit finds the items that no call
+        announced: one that another process added, and one whose ``available_at`` time came.
+        """
+        with self.arrivals:
+            self.arrivals.wait_for(lambda: self.announced.get(queue, 0) != seen, timeout=seconds)
 
     def attempts_allowed(self, queue: str) -> int:
         """How many times a worker can take one item of ``queue``, without the attempts that a worker gave back."""

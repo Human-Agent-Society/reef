@@ -9,16 +9,20 @@ from collections.abc import Iterable, Mapping
 from typing import Any
 
 from aiohttp import web
-from reef_client.provider_protocol import SSE_DONE, SSEFrameDecoder, frame_data, frame_payloads, stream_events
+from reef_client.provider_protocol import SSE_DONE, SSEFrameDecoder, frame_data, stream_events
 
 from reef.core.errors import INFERENCE_ABORT_ERROR
-from reef.inference.chat_streaming import is_error_event, payload_failure
+from reef.inference.chat_streaming import (
+    is_error_event,
+    is_terminal_sse_payload,
+    parse_sse_payload,
+    payload_failure,
+    sse_frame,
+    sse_payloads,
+)
 from reef.inference.types import InferenceStream
 
 UNSET_AGGREGATED_TEXT = object()
-
-#: Responses events that end a stream the model finished; ``incomplete`` is a normal stop at a token limit.
-RESPONSES_TERMINAL_EVENTS = frozenset({"response.completed", "response.incomplete"})
 
 #: The output item type OpenRouter streams for its web search server tool, and the item type Codex reads
 #: for a web search (actions ``search``, ``open_page``, ``find_in_page``).
@@ -35,30 +39,6 @@ CHECKED_FRAME_BYTES = re.compile(
     rb"error|failed|abort|\[DONE\]|message_stop|response\.completed|response\.incomplete|openrouter:web_search"
     rb"|\\u00[2-7]"
 )
-
-
-def parse_sse_payload(data: str) -> dict[str, Any] | None:
-    """Parse SSE ``data`` as a JSON object once; None for empty data, ``[DONE]``, or non-objects."""
-    if not data or data == SSE_DONE:
-        return None
-    try:
-        payload = json.loads(data)
-    except json.JSONDecodeError:
-        return None
-    return payload if isinstance(payload, dict) else None
-
-
-def is_terminal_sse_payload(path: str, data: str, payload: Mapping[str, Any] | None) -> bool:
-    """Whether an SSE frame with ``data`` and parsed ``payload`` ends the stream for ``path``."""
-    if path == "/v1/chat/completions":
-        return data == SSE_DONE
-    if payload is None:
-        return False
-    if path == "/v1/messages":
-        return payload.get("type") == "message_stop"
-    if path == "/v1/responses":
-        return payload.get("type") in RESPONSES_TERMINAL_EVENTS
-    return False
 
 
 def frame_for_codex_from_payload(frame: bytes, payload: dict[str, Any] | None) -> bytes:
@@ -109,8 +89,7 @@ def _rewritten_sse_frame(frame: bytes, payload: dict[str, Any]) -> bytes:
     head = [line for line in lines if not line.startswith("data:")]
     while head and not head[-1]:
         head.pop()
-    data = f"data: {json.dumps(payload, ensure_ascii=False, separators=(',', ':'))}"
-    return ("\n".join([*head, data]) + "\n\n").encode()
+    return "".join(f"{line}\n" for line in head).encode() + sse_frame(payload, compact=True)
 
 
 def receipt_sse_events(
@@ -131,7 +110,7 @@ def receipt_sse_events(
     if path == "/v1/chat/completions":
         base = {"object": "chat.completion.chunk", **chat_identity}
         metadata = {**base, "choices": [], "reef": reef}
-        return (f"data: {json.dumps(metadata, ensure_ascii=False, separators=(',', ':'))}\n\n".encode(), terminal)
+        return (sse_frame(metadata, compact=True), terminal)
 
     if path == "/v1/messages":
         try:
@@ -141,10 +120,7 @@ def receipt_sse_events(
         if not isinstance(payload, dict):
             payload = {"type": "message_stop"}
         payload["reef"] = reef
-        return (
-            b"event: message_stop\n"
-            + f"data: {json.dumps(payload, ensure_ascii=False, separators=(',', ':'))}\n\n".encode(),
-        )
+        return (sse_frame(payload, event="message_stop", compact=True),)
 
     if path == "/v1/responses":
         try:
@@ -154,10 +130,7 @@ def receipt_sse_events(
         if not isinstance(payload, dict):
             return (terminal,)
         payload["reef"] = reef
-        return (
-            f"event: {payload.get('type')}\n".encode()
-            + f"data: {json.dumps(payload, ensure_ascii=False, separators=(',', ':'))}\n\n".encode(),
-        )
+        return (sse_frame(payload, event=str(payload.get("type")), compact=True),)
 
     return (terminal,)
 
@@ -348,12 +321,12 @@ class SSERelay:
                     continue
                 raise ValueError("the engine sent data after its terminal event")
             # A sender that leaves out the empty lines between events puts several payloads in one frame
-            # (``frame_payloads``). Each one counts for the failure; the text stops at the first ``[DONE]``, as
+            # (``sse_payloads``). Each one counts for the failure; the text stops at the first ``[DONE]``, as
             # ``stream_events`` reads it. The frame's event line is read once.
             payload = parse_sse_payload(data)
             failure = "the provider reported a stream error" if is_error_event(frame) else None
-            # Data of one line is one payload: only data of several lines can hold several (``frame_payloads``).
-            for part in frame_payloads(frame) if "\n" in data else (data,):
+            # Data of one line is one payload: only data of several lines can hold several (``sse_payloads``).
+            for part in sse_payloads(frame) if "\n" in data else (data,):
                 if part == SSE_DONE:
                     self.text_done = True
                     continue
@@ -384,8 +357,6 @@ __all__ = [
     "aggregate_sse_text",
     "chat_completion_chunk_identity_from_payload",
     "frame_for_codex_from_payload",
-    "is_terminal_sse_payload",
-    "parse_sse_payload",
     "receipt_sse_events",
     "stream_record",
 ]

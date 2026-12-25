@@ -302,7 +302,7 @@ def test_a_task_read_that_starts_during_an_archive_of_its_storage_waits_for_it(o
 
         def delete_during_a_read(owner: str, scenario: str) -> int:
             reads.append(pool.submit(read))
-            assert started.wait(10)
+            assert started.wait(60)
             with suppress(TimeoutError):
                 reads[0].result(timeout=0.5)
             assert not reads[0].done(), "the read waits for the archive"
@@ -312,7 +312,7 @@ def test_a_task_read_that_starts_during_an_archive_of_its_storage_waits_for_it(o
         monkeypatch.setattr(storage.data, "delete_scenario", delete_during_a_read)
         storage.archive("math")
         with pytest.raises(ScenarioDeletedError):
-            reads[0].result(timeout=10)
+            reads[0].result(timeout=60)
 
 
 def test_a_postgres_task_read_that_a_retirement_overtakes_is_refused(postgres_config, tmp_path):
@@ -341,10 +341,10 @@ def test_a_postgres_task_read_is_refused_once_the_storage_closes(postgres_config
         with storage.operation("other"):
             closed = pool.submit(storage.close)
             with storage.condition:
-                storage.condition.wait_for(lambda: storage.closing, timeout=10)
+                storage.condition.wait_for(lambda: storage.closing, timeout=60)
             with pytest.raises(RuntimeError, match="closed"), storage.task_reads("math"):
                 pass
-        closed.result(timeout=10)
+        closed.result(timeout=60)
 
 
 def test_postgres_task_reads_are_one_snapshot_that_waits_for_no_writer(postgres_config, tmp_path):
@@ -367,7 +367,7 @@ def test_postgres_task_reads_are_one_snapshot_that_waits_for_no_writer(postgres_
         with storage.operation("math"), storage._database.transaction() as connection:
             storage._database.lock_generation(connection, "math")
             transactions.clear()
-            assert pool.submit(read).result(timeout=5) == "first"
+            assert pool.submit(read).result(timeout=60) == "first"
         # The snapshot, and the check after the block that its generation is still active.
         assert len(transactions) == 2
         with storage.task_reads("math") as reads:

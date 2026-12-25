@@ -37,7 +37,7 @@ class TrafficChoice:
     """The artifact that a traffic split gives one request.
 
     Values: ``artifact_id`` is the artifact of ``bucket`` under ``weights``, which are a split. Purpose:
-    ``RowSelection.route`` makes it, and ``InferenceReplica.record`` stores ``bucket`` and ``weights``.
+    ``RowSelection.route`` makes it, and ``CallRecords.record`` stores ``bucket`` and ``weights``.
     """
 
     artifact_id: str

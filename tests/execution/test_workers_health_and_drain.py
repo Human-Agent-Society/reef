@@ -232,6 +232,72 @@ def worker_with_busy_slots(tmp_path, *, items: int) -> Iterator[_NoopQueueWorker
         worker.stop()
 
 
+@contextmanager
+def idle_worker(tmp_path, monkeypatch) -> Iterator[tuple[_NoopQueueWorker, list[int]]]:
+    """A running worker that found no item and waits, and looks at the queue by itself only every minute. The list
+    gets one entry each time a look found no item and the worker begins to wait: the count that it read before."""
+    worker = _make_worker(tmp_path)
+    worker.poll_seconds = 60.0
+    worker.release_item.set()
+    waits: list[int] = []
+    wait_for_work = worker.queue.wait_for_work
+
+    def recorded_wait(queue_name: str, seen: int, seconds: float) -> None:
+        waits.append(seen)
+        wait_for_work(queue_name, seen, seconds)
+
+    monkeypatch.setattr(worker.queue, "wait_for_work", recorded_wait)
+    worker.start()
+    try:
+        wait_until(lambda: len(waits) == 1)
+        yield worker, waits
+    finally:
+        worker.stop()
+
+
+def test_a_waiting_worker_takes_an_item_that_its_process_adds_at_once(tmp_path, monkeypatch) -> None:
+    with idle_worker(tmp_path, monkeypatch) as (worker, waits):
+        worker.queue.append(NewWork("evaluations", "item-1", "scenario-1", "rollout", {}))
+        wait_until(lambda: worker.finished_items == ["item-1"], timeout_seconds=10.0)
+        # The worker looks and waits again after the item, and takes the next one in the same way.
+        wait_until(lambda: len(waits) == 2, timeout_seconds=10.0)
+        worker.queue.append(NewWork("evaluations", "item-2", "scenario-1", "rollout", {}))
+        wait_until(lambda: worker.finished_items == ["item-1", "item-2"], timeout_seconds=10.0)
+
+
+@pytest.mark.parametrize("stop", ["begin_stop", "stopped.set"])
+def test_a_stop_ends_the_wait_of_a_worker_without_an_item(tmp_path, monkeypatch, stop) -> None:
+    with idle_worker(tmp_path, monkeypatch) as (worker, _waits):
+        polls = worker.thread
+        # A subclass can set the event itself, without ``QueueWorker.begin_stop``.
+        if stop == "begin_stop":
+            worker.begin_stop()
+        else:
+            worker.stopped.set()
+        polls.join(timeout=4.0)
+        assert not polls.is_alive()
+
+
+def test_a_stop_between_two_looks_ends_the_worker_without_a_wait(tmp_path, monkeypatch) -> None:
+    worker = _make_worker(tmp_path)
+    worker.poll_seconds = 60.0
+    read_count = worker.queue.announcements
+
+    def stop_then_read(queue_name: str) -> int:
+        worker.stopped.set()
+        return read_count(queue_name)
+
+    # The stop comes just before the worker reads the count, so the count already holds the stop's announcement.
+    monkeypatch.setattr(worker.queue, "announcements", stop_then_read)
+    polls = threading.Thread(target=worker.run, daemon=True)
+    polls.start()
+    polls.join(timeout=4.0)
+    stopped_at_once = not polls.is_alive()
+    worker.queue.announce(worker.queue_name)
+    polls.join(timeout=4.0)
+    assert stopped_at_once
+
+
 def test_a_worker_takes_the_next_item_as_soon_as_a_slot_is_free(tmp_path) -> None:
     with worker_with_busy_slots(tmp_path, items=3) as worker:
         worker.release_item.set()

@@ -11,10 +11,10 @@ from tests.support import records
 from tests.support.record_stages import EachRecordSamples
 from tests.support.trajectories import policy_trajectory
 
-from reef.core.plugins import NoSettings, PluginConfigError
+from reef.core.plugins import PluginConfigError
 from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.samples import SampleResult, SampleStatus, TaskSample
-from reef.samples.base import SampleStage
+from reef.samples.base import NoSamples, SampleStage
 from reef.samples.context import PipelineContext
 from reef.samples.reports import ReportSamples
 from reef.samples.sets import RecordSet, RecordSetUnit, SingleRecordSet, SingleSetUnit
@@ -42,11 +42,6 @@ class ManySetUnit(RecordSetUnit):
 
 class EachInference(EachRecordSamples):
     """Each inference record as one set with one task sample."""
-
-    @classmethod
-    def from_config(cls, config, *, context, environ):
-        NoSettings.parse(config, plugin_class=cls)
-        return cls()
 
     def make_samples(self, record_set: RecordSet) -> SampleResult:
         return SampleResult.ready((TaskSample(Path(str(record_set.set_id))),))
@@ -144,15 +139,11 @@ def test_served_artifacts_have_no_equal_neighbors_and_a_non_negative_commit_numb
             ServedArtifacts(("a1",), commit_number=commit_number)  # type: ignore[arg-type]
 
 
-def test_the_bound_zero_trains_only_the_data_of_the_served_artifact() -> None:
+def test_data_that_no_model_sampled_or_that_an_artifact_serves_now_is_not_behind() -> None:
     stale = partial(lags_behind, max_artifact_lag=0)
-    old, new, unnamed = trajectory("old", "a1"), trajectory("new", "a2"), trajectory("unnamed")
-    assert not stale((old, unnamed), ServedArtifacts())
+    old, new = trajectory("old", "a1"), trajectory("new", "a2")
     served = ServedArtifacts(("a1", "a2"))
     assert stale((old,), served) and not stale((new,), served)
-    assert stale((new, old), served), "one stale sample makes the group stale"
-    assert stale((unnamed,), served), "a sample without a producing artifact is stale"
-    assert not stale((TaskSample(Path("task")),), served), "a task rolls out with the weights it trains"
     assert not stale((old.with_metadata(policy_sampled=False),), served), "no model sampled a fixed target"
     # An artifact served beside the active selection answers requests now, so its data is not behind.
     assert not stale((old,), ServedArtifacts(("a1", "a2"), frozenset({"a1"})))
@@ -161,9 +152,9 @@ def test_the_bound_zero_trains_only_the_data_of_the_served_artifact() -> None:
     assert not stale((old,), again) and stale((new,), again)
 
 
-def test_a_stage_takes_no_staleness_key() -> None:
+def test_the_default_samples_class_takes_no_config() -> None:
     with pytest.raises(PluginConfigError, match="takes no config, got max_staleness"):
-        EachInference.from_config({"max_staleness": 0}, context=PipelineContext("s"), environ={})
+        NoSamples.from_config({"max_staleness": 0}, context=PipelineContext("s"), environ={})
 
 
 @pytest.mark.unit

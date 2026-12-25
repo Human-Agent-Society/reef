@@ -9,9 +9,13 @@ from __future__ import annotations
 import ast
 import importlib
 import importlib.util
+import json
 import logging
+import pkgutil
+import shutil
 import sys
 import types
+from argparse import Namespace
 from contextlib import contextmanager, nullcontext
 from functools import wraps
 from pathlib import Path
@@ -21,6 +25,13 @@ import pytest
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 
 torch = pytest.importorskip("torch")
+
+from tests.support.distill_cpu import FakeActor
+
+from reef.train.slime_backend.objectives.loss_families import BUILTIN_LOSS_FAMILIES, resolve_objective_paths
+from reef.train.slime_backend.objectives.opsd import worker as opsd_worker
+from reef.train.slime_backend.objectives.opsd.algorithm import OpsdAlgorithm, OpsdSettings
+from reef.train.slime_backend.reef_adapters.megatron.scheduler_resume import scheduler_samples_to_restore
 
 
 class _StubTimer:
@@ -176,6 +187,125 @@ def test_actor_reports_successful_optimizer_attempts(monkeypatch, attempts, expe
         actor.train_actor(0, {})
         assert actor.pop_metrics() == {"_reef_optimizer_updates": expected_updates}
     assert actor.pop_metrics() == {}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("no_save_optim", [False, True])
+# An expert bias that no rollout changes makes no difference.
+@pytest.mark.parametrize("has_expert_bias", [False, True])
+def test_a_new_worker_has_the_self_teacher_of_the_worker_whose_steps_were_skipped(
+    monkeypatch, tmp_path, no_save_optim, has_expert_bias
+) -> None:
+    module = _load_train_actor(monkeypatch)
+    _stub_module(monkeypatch, "slime.observability.timer", timer=_StubTimer().context)
+    _stub_module(monkeypatch, "slime.utils.misc", load_function=pkgutil.resolve_name)
+    self_teacher_weights: list[float] = []
+
+    def score_samples(actor, rollout_data, sample_indices, weights, settings):
+        # The one sample has a hint, so the self-teacher scores it and the anchor scores none.
+        if sample_indices:
+            weights.switch_in(actor)
+            self_teacher_weights.append(float(actor.model["w"][0]))
+            weights.switch_out(actor)
+
+    def train(self, rollout_id, rollout_data, external_data=None):
+        # As Slime's training step: gradients that are not finite skip the optimizer and the scheduler.
+        for is_finite in rollout_data["steps"]:
+            if is_finite:
+                self.model["w"].add_(1.0)
+                self.opt_param_scheduler.num_steps += 8
+        self.weights_backuper.backup(opsd_worker.ACTOR_TAG)
+
+    save_file, written = torch.save, []
+
+    def count_then_save(value, path):
+        written.append(path)
+        save_file(value, path)
+
+    base = module.ReefMegatronTrainRayActor.__mro__[1]
+    monkeypatch.setattr(opsd_worker, "score_samples", score_samples)
+    monkeypatch.setattr(torch, "save", count_then_save)
+    monkeypatch.setattr(base, "train_actor", train, raising=False)
+    monkeypatch.setattr(base, "save_model", lambda self, rollout_id, force_sync=False: None, raising=False)
+
+    def started_actor(loaded_rollout: int | None, weight: float, trained_samples: int, root: Path = tmp_path):
+        """The actor of a new worker process, which loaded ``weight`` and, if it was saved, the scheduler's count. Its
+        checkpoints and its kept copy are in ``root``."""
+        monkeypatch.setattr(opsd_worker, "PROCESS_ANCHORS", {})
+        monkeypatch.setattr(opsd_worker, "PROCESS_SELF_TEACHERS", [])
+        is_restored = loaded_rollout is None or not no_save_optim
+        actor, parts = object.__new__(module.ReefMegatronTrainRayActor), FakeActor()
+        actor.args = Namespace(
+            loss_family="opsd",
+            loss_family_ref=BUILTIN_LOSS_FAMILIES["opsd"],
+            score_centering=False,
+            hf_checkpoint=None,
+            ref_load=None,
+            save=str(root / "megatron"),
+            ckpt_step=loaded_rollout,
+            no_load_optim=not is_restored,
+            finetune=False,
+            moe_router_enable_expert_bias=has_expert_bias,
+            reef_learning_rate_schedule_state=None,
+            rollout_batch_size=4,
+            n_samples_per_prompt=2,
+        )
+        OpsdAlgorithm().apply_driver_options(actor.args, OpsdSettings(teacher_update_rate=0.5, top_k=2))
+        resolve_objective_paths(actor.args)
+        actor.model, actor.weights_backuper = parts.model, parts.weights_backuper
+        actor._switch_model = parts.weights_backuper.restore
+        actor.model["w"].fill_(weight)
+        if has_expert_bias:
+            actor.model["decoder.layers.0.mlp.router.expert_bias"] = torch.zeros(4)
+        actor.opt_param_scheduler = types.SimpleNamespace(num_steps=trained_samples if is_restored else 0)
+        rollouts = 0 if loaded_rollout is None else loaded_rollout + 1
+        actor.opt_param_scheduler.num_steps += scheduler_samples_to_restore(
+            actor.args, rollouts, actor.opt_param_scheduler
+        )
+        return actor
+
+    def train_rollout(actor, rollout_id: int, *steps: bool) -> None:
+        """Train and save one rollout as the runner does."""
+        actor.train_actor(
+            rollout_id,
+            {
+                "tokens": [torch.tensor([1, 2])],
+                "teacher_tokens": [torch.tensor([3, 2])],
+                "rewards": [0.0],
+                "distill_sample_weights": [1.0],
+                "steps": steps,
+            },
+        )
+        kept = json.loads((Path(actor.args.save).parent / "opsd-self-teacher" / "rank-0.pt.meta.json").read_text())
+        assert kept["trained_rollout"] == rollout_id
+        # Only the checkpoint of a skipped rollout has the weights that the copy already moved toward.
+        assert (rollout_id in kept["held_rollouts"]) is not any(steps)
+        actor.save_model(rollout_id, force_sync=True)
+
+    def copied_root(name: str) -> Path:
+        """A root of that name with the kept copy that the live worker has now, and with the times of its files."""
+        shutil.copytree(tmp_path / "opsd-self-teacher", tmp_path / name / "opsd-self-teacher")
+        return tmp_path / name
+
+    live = started_actor(None, weight=1.0, trained_samples=0)
+    train_rollout(live, 0, True)
+    train_rollout(live, 1, False, False)
+    after_skipped = {loaded_rollout: copied_root(f"from-{loaded_rollout}") for loaded_rollout in (1, 0)}
+    # One of the two steps of rollout 2 updates the weights.
+    train_rollout(live, 2, False, True)
+    after_updated = copied_root("from-2")
+    train_rollout(live, 3, True)
+    # The copy moves toward 2.0 once. It moves again only after rollout 2, which trained the weights to 3.0.
+    assert self_teacher_weights == [1.0, 1.5, 1.5, 2.25]
+    # Only a new copy or one that moved is written. The rollout after the skipped one writes only the metadata.
+    assert len(written) == 3
+
+    # A new worker that loads rollout 1 or 2 has the self-teacher that the live worker had in the next rollout. It
+    # loads rollout 0 if the training service refused the checkpoint of the skipped rollout 1.
+    for loaded_rollout, root in after_skipped.items():
+        train_rollout(started_actor(loaded_rollout, weight=2.0, trained_samples=8, root=root), 2, True)
+    train_rollout(started_actor(2, weight=3.0, trained_samples=16, root=after_updated), 3, True)
+    assert self_teacher_weights[4:] == [1.5, 1.5, 2.25]
 
 
 @pytest.mark.unit
@@ -518,6 +648,7 @@ def test_compute_log_prob_reuses_precomputed_actor_log_probs_and_clears_after_st
 
     monkeypatch.setattr(base, "train_actor", fail_train, raising=False)
     actor.args = types.SimpleNamespace(reef_learning_rate_schedule_state=None)
+    actor.opt_param_scheduler = types.SimpleNamespace(num_steps=0)
     with pytest.raises(RuntimeError, match="boom"):
         actor.train_actor(0, {})
     assert actor.precomputed_actor_log_probs is None

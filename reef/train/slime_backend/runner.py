@@ -58,6 +58,7 @@ from reef.train.slime_backend.reef_adapters.train_groups import (
 from reef.train.slime_backend.reef_adapters.training_job.storage import (
     CheckpointStorage,
     critic_checkpoint_due,
+    is_optimizer_state_loaded,
     latest_megatron_iteration,
 )
 from reef.train.slime_backend.reef_adapters.worker_hooks import OPTIMIZER_UPDATES_METRIC
@@ -87,7 +88,7 @@ from reef.train.task_rollouts import HarborSettings, TooManyRolloutsFailedError,
 
 logger = logging.getLogger(__name__)
 
-#: How long the disposal of another scenario's serving session may take, in seconds.
+#: How long each actor of a serving session may take to stop before a new session replaces it, in seconds.
 SERVING_DISPOSE_TIMEOUT_S = 120.0
 
 
@@ -175,9 +176,12 @@ class SlimeJobRunner(SlimeJobs):
         # the rollout that they load, or the startup weights. A job that a restart stopped after Megatron saved that
         # rollout writes that rollout's start when it resumes.
         self.loaded_rollout_id: int | None = self.next_rollout_id - 1 if self.next_rollout_id > 0 else None
+        actor_args = role_arguments(args, "actor")
         #: Whether the actor loaded that rollout without its optimizer state, until a job reports it in its metrics.
         #: The actor's own arguments decide it: a role override of ``no_load_optim`` applies to the actor alone.
-        self.optimizer_restarted = self.loaded_rollout_id is not None and role_arguments(args, "actor").no_load_optim
+        self.optimizer_restarted = self.loaded_rollout_id is not None and (
+            actor_args.no_load_optim or actor_args.finetune
+        )
         #: Completed training steps for the active trajectory job, updated before metric collection or saving.
         self.job_trained_steps = 0
         super().__init__(args, lora=lora)
@@ -199,17 +203,27 @@ class SlimeJobRunner(SlimeJobs):
         """Prepare for a job that continues the last one on the same workers. Raise when a worker or the serving
         session is unavailable.
 
-        The workers keep their weights and optimizer state. The previous algorithm instance is closed before a
-        fresh one is bound.
+        The workers keep their weights and optimizer state. The algorithm gets the state of a new run, as in a new
+        driver, and the last job's algorithm is closed. ``ValueError``: the jobs ask for the optimizer state
+        (``load_optimizer_state``), and the record of the critic's latest checkpoint does not say that it holds one.
         """
+        critic_root = self.storage.critic_root
+        if critic_root is not None:
+            # The critic of a new driver would load this checkpoint (apply_critic_checkpoint_roots). It can be older
+            # than the job's start, which check_start checks. All jobs of these workers have the same parameter.
+            critic_rollout_id = latest_megatron_iteration(critic_root)
+            if critic_rollout_id is not None:
+                is_optimizer_state_loaded(critic_root, critic_rollout_id, self.args.reef_load_optimizer_state)
         for group in (self.group, self.critic_group):
             if group is not None:
                 group.check_health()
         if self.rollout_group is not None:
             self.rollout_group.check_health(self.train_timeout_s)
-        previous = self.algorithm
-        self.algorithm = self.bound_algorithm()
-        if previous is not self.algorithm:
+        # ``close_resources`` closes only ``self.algorithm``. So a failed bind leaves the last algorithm to it, and a
+        # failed close below leaves the new one.
+        previous, self.algorithm = self.algorithm, self.bound_algorithm()
+        # ``bind`` can return the same object for each job.
+        if self.algorithm is not previous:
             previous.close()
 
     def check_task_jobs(self, parameters: Mapping[str, Any]) -> None:
@@ -262,8 +276,26 @@ class SlimeJobRunner(SlimeJobs):
         return self.template
 
     def close_resources(self) -> None:
+        """Close the algorithm, then release the workers, the engines and the GPUs (``release_workers``).
+
+        An error of ``algorithm.close`` is only logged, because it does not change whether the workers were released.
+        An interruption of that call is raised after the release.
+        """
         errors = CloseErrors()
-        errors.attempt(self.algorithm.close)
+        try:
+            if not errors.attempt(self.algorithm.close):
+                logger.error(
+                    "the algorithm of the loss family %s did not close", self.loss_family, exc_info=errors.errors[0]
+                )
+        finally:
+            self.release_workers()
+        if errors.errors and not isinstance(errors.errors[0], Exception):
+            errors.raise_first()
+
+    def release_workers(self) -> None:
+        """Release the critic, the actor, the engines and the driver's Ray resources. A failed release does not prevent
+        the next ones, and the first error is raised after them (``CloseErrors``)."""
+        errors = CloseErrors()
         for group in (self.critic_group, self.group):
             if group is not None:
                 errors.attempt(group.release)
@@ -732,10 +764,8 @@ class SlimeJobRunner(SlimeJobs):
         schedule_state: LearningRateScheduleState | None,
         metrics: Mapping[str, Any],
     ) -> None:
-        """Record the saved ``rollout`` as the job's checkpoint at ``rollout.step`` and as the next start.
-
-        The start records ``schedule_state`` and the rollout's objective state.
-        """
+        """Record the saved ``rollout`` as the job's checkpoint at ``rollout.step`` and as the next start, which
+        records ``schedule_state`` and the rollout's objective state."""
         hf = Path(self.args.save_hf.format(rollout_id=rollout.rollout_id))
         if hf.is_symlink() or not hf.is_dir():
             raise RuntimeError(f"checkpoint is missing or unsafe: {hf}")
@@ -748,60 +778,79 @@ class SlimeJobRunner(SlimeJobs):
         return resolve(value, timeout=self.train_timeout_s)
 
 
-def start_slime_runner(
-    settings: SlimeSettings, job: TrainingJob, directory: Path, *, serving: bool = False
-) -> SlimeJobRunner:
-    """Prepare the arguments, place the job, start its workers (and engines) and return the runner.
+class SlimeWorkers:
+    """The runner of one driver and all that its start takes: the Ray session, the GPUs and the serving session.
 
-    The workers train the loss family of the job's objective (``objective_loss_family``), with the arguments of
-    that family and the job's ``options`` and ``algorithm_options`` (``job_slime_arguments``). They load the
-    checkpoint that ``job``, whose directory is ``directory``, continues (``continued_rollout_id``), with its
-    optimizer state as the job's ``load_optimizer_state`` decides.
-
-    With ``serving``, and arguments that give the rollout engines GPUs, the driver creates or attaches to the
-    component's Slime serving session (``SlimeRolloutGroup``), which holds the GPUs and the engines across jobs,
-    and trains on its placements; otherwise it places the job with Slime's own placement and starts no engines.
-    The engines start before the workers, as in Slime's own training loop: colocated engines take their GPU
-    memory and release it before the workers load the model on the same GPUs.
+    Values: ``resources``, ``rollout_group`` and ``runner`` are what ``start`` took so far, each None before that.
+    ``is_released`` is False from the moment before ``start`` takes something until a complete ``close``. While it
+    is False, workers can still use the GPUs.
+    Purpose: a caller makes this object before it starts anything. Then ``close`` releases what ``start`` took also
+    when ``start`` fails, or when a signal interrupts it or the return of its runner.
     """
-    parameters = SlimeJobParameters.from_parameters(job.parameters, is_submitted=True)
-    family = objective_loss_family(parameters.objective)
-    args, loss_family_config, retention = job_slime_arguments(settings, family, parameters)
-    storage = prepare_checkpoint_storage(args, retention)
-    load_start_checkpoint(
-        args, continued_rollout_id(job, directory, storage.megatron_root), parameters.load_optimizer_state
-    )
-    with_engines = serving and bool(args.rollout_num_gpus)
-    runtime_env = job_runtime_env()
-    if with_engines:
-        runtime_env["env_vars"][SGLANG_PLUGIN_ENV] = "1"
-    resources = SlimeDeploymentResources(
-        args,
-        ray_address=settings.ray_address,
-        namespace=settings.namespace,
-        runtime_env=runtime_env,
-        place=not with_engines,
-    )
-    resources.start()
-    rollout_group: SlimeRolloutGroup | None = None
-    try:
+
+    def __init__(self) -> None:
+        self.resources: SlimeDeploymentResources | None = None
+        self.rollout_group: SlimeRolloutGroup | None = None
+        self.runner: SlimeJobRunner | None = None
+        self.is_released = True
+        self.has_closed = False
+
+    def start(
+        self, settings: SlimeSettings, job: TrainingJob, directory: Path, *, serving: bool = False
+    ) -> SlimeJobRunner:
+        """Prepare the arguments, place the job, start its workers (and engines) and return the runner.
+
+        The workers train the loss family of the job's objective (``objective_loss_family``), with the arguments of
+        that family and the job's ``options`` and ``algorithm_options`` (``job_slime_arguments``). They load the
+        checkpoint that ``job``, whose directory is ``directory``, continues (``continued_rollout_id``), with its
+        optimizer state as the job's ``load_optimizer_state`` decides.
+
+        With ``serving``, and arguments that give the rollout engines GPUs, the driver creates or attaches to the
+        component's Slime serving session (``SlimeRolloutGroup``), which holds the GPUs and the engines across jobs,
+        and trains on its placements; otherwise it places the job with Slime's own placement and starts no engines.
+        The engines start before the workers, as in Slime's own training loop: colocated engines take their GPU
+        memory and release it before the workers load the model on the same GPUs.
+
+        A failed start leaves the release to ``close``.
+        """
+        parameters = SlimeJobParameters.from_parameters(job.parameters, is_submitted=True)
+        family = objective_loss_family(parameters.objective)
+        args, loss_family_config, retention = job_slime_arguments(settings, family, parameters)
+        storage = prepare_checkpoint_storage(args, retention)
+        load_start_checkpoint(
+            args, continued_rollout_id(job, directory, storage.megatron_root), parameters.load_optimizer_state
+        )
+        with_engines = serving and bool(args.rollout_num_gpus)
+        runtime_env = job_runtime_env()
+        if with_engines:
+            runtime_env["env_vars"][SGLANG_PLUGIN_ENV] = "1"
+        resources = SlimeDeploymentResources(
+            args,
+            ray_address=settings.ray_address,
+            namespace=settings.namespace,
+            runtime_env=runtime_env,
+            place=not with_engines,
+        )
+        self.resources = resources
+        self.is_released = False
+        resources.start()
         # Imported here: the worker class loads torch, Megatron and Slime's Ray actor.
         from reef.train.slime_backend.reef_adapters.megatron.lora import megatron_lora_enabled
         from reef.train.slime_backend.reef_adapters.megatron.train_actor import ReefMegatronTrainRayActor
 
         if with_engines:
             # The component's save root records its one serving session: the job's directory is in its jobs.
-            rollout_group = SlimeRolloutGroup.start(args, serving_record(args, directory.parent.parent))
-            resources.adopt(rollout_group.placements)
+            self.rollout_group = SlimeRolloutGroup.start(args, serving_record(args, directory.parent.parent))
+            resources.adopt(self.rollout_group.placements)
         actor_group, critic_group = create_train_groups(
             args,
             resources.placement_groups,
             actor_cls=ReefMegatronTrainRayActor,
             train_timeout_s=settings.train_timeout_s,
         )
-        if rollout_group is not None:
-            actor_group.set_rollout_manager(rollout_group.manager)
-        return SlimeJobRunner(
+        if self.rollout_group is not None:
+            actor_group.set_rollout_manager(self.rollout_group.manager)
+        self.runner = SlimeJobRunner(
             args,
             actor_group,
             critic_group,
@@ -813,12 +862,43 @@ def start_slime_runner(
             score_centering=settings_from_args(args),
             train_timeout_s=settings.train_timeout_s,
             resources=resources,
-            rollout_group=rollout_group,
+            rollout_group=self.rollout_group,
         )
+        return self.runner
+
+    def close(self) -> None:
+        """Release what ``start`` took. Only the first call does something.
+
+        An error or an interruption leaves ``is_released`` False, because a second release could not confirm more. An
+        error of the algorithm's own ``close`` is only logged (``SlimeJobRunner.close_resources``).
+        """
+        if self.has_closed:
+            return
+        self.has_closed = True
+        if self.runner is not None:
+            self.runner.close()
+        else:
+            errors = CloseErrors()
+            if self.rollout_group is not None:
+                errors.attempt(self.rollout_group.close)
+            if self.resources is not None:
+                errors.attempt(self.resources.close)
+            errors.raise_first()
+        self.is_released = True
+
+
+def start_slime_runner(
+    settings: SlimeSettings, job: TrainingJob, directory: Path, *, serving: bool = False
+) -> SlimeJobRunner:
+    """Start the workers of ``job`` (``SlimeWorkers.start``) and return the runner, which the caller closes.
+
+    A failed start releases what it took and raises its error, or the error of that release.
+    """
+    workers = SlimeWorkers()
+    try:
+        return workers.start(settings, job, directory, serving=serving)
     except BaseException:
-        if rollout_group is not None:
-            rollout_group.close()
-        resources.close()
+        workers.close()
         raise
 
 
@@ -826,15 +906,22 @@ def serving_record(args: SlimeArguments, root: Path) -> str:
     """The process lease of the serving session of ``args``: the recorded one while the session runs, else a new one.
 
     ``root`` is the component's save root, whose ``SERVING_FILE`` records its one session. Each scenario's save root
-    has a session of its own, which holds the rollout engines' GPUs, so the session of another scenario that still
-    runs is disposed first. A new lease is recorded before the session starts, so the component disposes a session
-    whose driver failed while starting it.
+    has a session of its own, which holds the rollout engines' GPUs. So the recorded session is disposed and its
+    processes are retired before a new lease replaces its record, also when its owner already ended: a disposal that
+    did not end can have left processes. If this fails, the call raises, and the record stays for the next one.
+    A new lease is recorded before the session starts, so the component disposes a session whose driver failed while
+    starting it. A save root serves one deployment: a second one would attach to the running session under the same
+    lease.
+
+    A component's driver holds the lock of the drivers (``DRIVER_LOCK_FILE``) until it ends, so no driver and no
+    disposal of another component changes the record or the session meanwhile. A process without a component
+    (``start_single_job``) takes no lock, and must be the only one that uses its save root.
     """
     session = serving_session(args)
     record = read_json(root / SERVING_FILE)
-    if record is not None and record["session"] == session and serving_exists(session):
-        return record["lease"]
-    if record is not None and record["session"] != session and serving_exists(record["session"]):
+    if record is not None:
+        if record["session"] == session and serving_exists(session):
+            return record["lease"]
         dispose_serving(record["session"], SERVING_DISPOSE_TIMEOUT_S)
         retire_lease(record["lease"], [])
     lease = uuid.uuid4().hex
@@ -842,20 +929,36 @@ def serving_record(args: SlimeArguments, root: Path) -> str:
     return lease
 
 
-def dispose_component_serving(root: Path, *, ray_address: str, namespace: str, timeout_s: float) -> None:
-    """Dispose the serving session that ``root``'s ``SERVING_FILE`` records, and retire its processes."""
+def dispose_component_serving(
+    root: Path, lease: str, *, ray_address: str, namespace: str, timeout_s: float, keeps_record: bool
+) -> None:
+    """Dispose the serving session that ``root``'s ``SERVING_FILE`` records under ``lease``, and retire its processes.
+
+    A record with another lease is a later session, which can have the same name, and stays. The process holds the
+    lock of the drivers until it ends (``SlimeTrainingComponent.dispose_session``), so no other component's driver
+    starts or reuses a session before the record is gone. The component's own driver shares the lock. While that one
+    still runs, the caller sets ``keeps_record``, and the call leaves the file as it is. The record goes last, so it
+    also stays when a step fails or the process ends before.
+    """
     import ray
 
     record = read_json(root / SERVING_FILE)
-    if record is None:
+    if record is None or record["lease"] != lease:
         return
     ray.init(address=ray_address, namespace=namespace)
     try:
         dispose_serving(record["session"], timeout_s)
-        retire_lease(record["lease"], [])
+        retire_lease(lease, [])
     finally:
         ray.shutdown()
-    (root / SERVING_FILE).unlink()
+    if not keeps_record:
+        (root / SERVING_FILE).unlink()
 
 
-__all__ = ["SlimeJobRunner", "dispose_component_serving", "serving_record", "start_slime_runner"]
+__all__ = [
+    "SlimeJobRunner",
+    "SlimeWorkers",
+    "dispose_component_serving",
+    "serving_record",
+    "start_slime_runner",
+]

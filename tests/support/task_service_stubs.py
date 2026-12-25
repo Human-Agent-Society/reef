@@ -1,4 +1,4 @@
-"""Test doubles for the generator: a service in memory, and the state of a task generator in a SQLite scenario storage."""
+"""Test doubles for the generator: a service in memory."""
 
 from __future__ import annotations
 
@@ -17,8 +17,6 @@ from reef.core.tasks.harbor import (
     write_harbor_task,
 )
 from reef.protocol.samples.generator import DesignerRequest, OracleResult, RolloutTurn, TaskRollout
-from reef.samples.generated_tasks.settings import StoredGeneratorState
-from reef.samples.generated_tasks.training import TASK_STORE_NAME
 from reef.samples.generator.client import (
     DuplicateTaskError,
     Generator,
@@ -27,7 +25,6 @@ from reef.samples.generator.client import (
     TaskNameConflictError,
     WrittenTask,
 )
-from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 
 def content_hash(task: HarborTask) -> str:
@@ -205,12 +202,3 @@ class StandInGenerator(Generator):
                 )
             )
         return tuple(rows)
-
-
-def generator_state(directory: Path, scenario: str = "tasks") -> StoredGeneratorState:
-    """The generator state of ``scenario`` in a SQLite scenario storage under ``directory``.
-
-    Each call opens the storage again, so a second call reads what the first one wrote, as a restart does.
-    """
-    session = SQLiteScenarioStorage(directory).open(scenario)
-    return StoredGeneratorState(session.tasks.open(TASK_STORE_NAME))

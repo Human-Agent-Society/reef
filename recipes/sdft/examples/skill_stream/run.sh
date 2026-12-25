@@ -20,9 +20,28 @@ docker image inspect "$REEF_IMAGE" >/dev/null 2>&1 \
     || { echo "run.sh: image $REEF_IMAGE not found (build docker/Dockerfile.reef)" >&2; exit 1; }
 [ -d "$MODEL_DIR/Qwen2.5-7B-Instruct" ] \
     || { echo "run.sh: $MODEL_DIR/Qwen2.5-7B-Instruct not found (hf download Qwen/Qwen2.5-7B-Instruct)" >&2; exit 1; }
-mkdir -p "$RUN_DIR"
-[ -f "$RUN_DIR/token" ] || (umask 077 && openssl rand -hex 16 > "$RUN_DIR/token")
-export REEF_TOKEN="$(cat "$RUN_DIR/token")"
+REEF_TOKEN="$(
+    set -e
+    umask 077
+    mkdir -p -m 700 -- "$RUN_DIR"
+    CDPATH= cd -- "$RUN_DIR/."
+    [[ -O . ]] || { echo "run.sh: RUN_DIR must be owned by the launcher user" >&2; exit 1; }
+    chmod 00700 .
+
+    if [[ ! -e token && ! -L token ]]; then
+        tmp_token="$(mktemp .token.XXXXXXXX)"
+        trap 'rm -f -- "$tmp_token"' EXIT
+        openssl rand -hex 16 > "$tmp_token"
+        # Publish the complete token without replacing one from a concurrent launch.
+        ln -T -- "$tmp_token" token 2>/dev/null || [[ -e token ]] \
+            || { echo "run.sh: could not install RUN_DIR/token" >&2; exit 1; }
+    fi
+    [[ -f token && ! -L token && -O token && -s token ]] \
+        || { echo "run.sh: RUN_DIR/token must be a nonempty regular file owned by the launcher user" >&2; exit 1; }
+    chmod 600 token
+    cat token
+)"
+export REEF_TOKEN
 
 # The stream, in an ephemeral uv environment: reef-eval with Harbor, the
 # reef-client protocol, and this directory's harness package.
