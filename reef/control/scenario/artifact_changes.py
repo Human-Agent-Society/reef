@@ -217,9 +217,10 @@ class ArtifactChanges:
         start begins from the artifact. The jobs with their own start keep running. The active selection does not
         change.
         ``component`` may be left out when the scenario has one component.
-        The trainer takes the start first, then the ``"train_from"`` record
-        lands at the next commit number; a restart before the trainer's next training
-        commit takes the start again from that record. Raise as
+        The ``"train_from"`` record lands at the next commit number first, then the trainer takes the start. A
+        call that stores no record changes nothing: the trainer keeps its start and its jobs. When the trainer
+        fails to take the start after the record, the call raises and the record stays: the same call again, or a
+        restart before the trainer's next training commit, takes the start from the record. Raise as
         :meth:`CommitArtifacts.resolve_artifact` does, ``TrainingStartRefusedError`` when the
         trainer cannot start from the artifact, and ``CommitPendingError`` while
         a training result waits for its commit.
@@ -229,9 +230,7 @@ class ArtifactChanges:
             selected, snapshot = self.artifacts.resolve_artifact(artifact_id, component)
             component_trainer = self.artifacts.component_trainer(selected.component)
             self.artifacts.require_no_pending_commit("set the training start")
-            component_trainer.trainer.data.start_from(
-                training_start(component_trainer, snapshot, single=self.artifacts.binding.components.single)
-            )
+            start = training_start(component_trainer, snapshot, single=self.artifacts.binding.components.single)
             with self.commits.publication_lock:
                 record = self.append_operation_record(
                     "train_from",
@@ -239,6 +238,17 @@ class ArtifactChanges:
                     component=self.artifacts.component_on_record(component_trainer.component),
                 )
                 self.commits.advance_to(record)
+            # The record is stored before the trainer changes: ``start_from`` cancels a running job, and a
+            # cancelled job cannot run again when the store refuses the record.
+            try:
+                component_trainer.trainer.data.start_from(start)
+            except Exception:
+                logger.exception(
+                    "scenario %s: commit %d records a training start that the trainer did not take",
+                    self.commits.name,
+                    record.commit_number,
+                )
+                raise
             return selected
 
     def import_artifact(

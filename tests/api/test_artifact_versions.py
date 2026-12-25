@@ -23,6 +23,7 @@ from tests.support.serving import wait_for_serving
 from reef.control.api.app import create_app
 from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
+from reef.control.scenario.training_starts import resume_training_starts
 from reef.control.trainers.job_loop import JobLoopState
 from reef.control.trainers.trainer import Trainer
 from reef.core.training_jobs import SavedCheckpoint
@@ -204,6 +205,66 @@ def test_train_from_sets_the_next_job_start_and_leaves_serving_alone(tmp_path) -
         assert runtime.restore_order[0] == "training"
         assert runtime.submitted[-1].start == str(runtime.imported[-1])
         assert value.artifacts.list_artifacts("math")[0]["parent_artifact_id"] == target["artifact_id"]
+
+
+@pytest.mark.unit
+def test_a_refused_train_from_record_leaves_the_training_start(tmp_path, monkeypatch) -> None:
+    value, _, _ = dispatcher(tmp_path)
+    with value:
+        train(value, 1)
+        train(value, 2)
+        scenario = value.lifecycle.registry.get_or_create("math")
+        target = value.artifacts.list_artifacts("math")[-2]
+        wait_for_serving(value)
+        state = dict(scenario.trainer.state)
+        records = len(scenario.store.history())
+
+        def refuse(record: CommitRecord) -> CommitRecord:
+            raise OSError("the store refused the write")
+
+        monkeypatch.setattr(scenario.commits, "append", refuse)
+        with pytest.raises(OSError, match="refused the write"):
+            value.artifacts.train_from("math", target["artifact_id"])
+        monkeypatch.undo()
+
+        # No record names the new start, so the trainer keeps the start and the jobs that it had.
+        assert len(scenario.store.history()) == records
+        assert scenario.trainer.state == state
+        # The same call then takes effect.
+        value.artifacts.train_from("math", target["artifact_id"])
+        assert scenario.store.history()[-1].operation == "train_from"
+        assert scenario.trainer.state != state
+
+
+@pytest.mark.unit
+def test_a_restart_takes_the_start_of_a_train_from_record_that_the_trainer_did_not_take(tmp_path, monkeypatch) -> None:
+    value, _, _ = dispatcher(tmp_path)
+    with value:
+        train(value, 1)
+        train(value, 2)
+        scenario = value.lifecycle.registry.get_or_create("math")
+        target = value.artifacts.list_artifacts("math")[-2]
+        wait_for_serving(value)
+        state = dict(scenario.trainer.state)
+        records = len(scenario.store.history())
+
+        def fail(start: str) -> None:
+            raise RuntimeError("the component did not cancel the job")
+
+        monkeypatch.setattr(scenario.trainer.data, "start_from", fail)
+        with pytest.raises(RuntimeError, match="did not cancel"):
+            value.artifacts.train_from("math", target["artifact_id"])
+        monkeypatch.undo()
+
+        # The record is stored and counted, and the trainer still has the start before.
+        record = scenario.store.history()[-1]
+        assert (len(scenario.store.history()), record.operation) == (records + 1, "train_from")
+        assert scenario.commit_number == record.commit_number
+        assert scenario.trainer.state == state
+        # A restart reads the record, as the start of the scenario does.
+        resume_training_starts(scenario.commit_artifacts)
+        named = SnapshotStart.from_text(JobLoopState.from_dict(scenario.trainer.state).start)
+        assert named is not None and named.revision == record.snapshot.revision
 
 
 @pytest.mark.unit
