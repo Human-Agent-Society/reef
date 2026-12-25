@@ -522,13 +522,19 @@ class JobLoop:
     def started_from(self, state: JobLoopState, start: str) -> JobLoopState:
         """The state after the training start is set to ``start``, which the component imported of a snapshot.
 
-        The running job that continues the start before is cancelled at the component and stays, marked
-        ``cancelled``, until ``poll`` commits its end as failed; the next job that continues the start starts from
-        ``start``. The jobs with their own start keep running, and the jobs that ended stay counted.
+        The running job that continues the start before is marked ``cancelled`` and stays until ``poll`` commits its
+        end as failed; ``stop_continuing`` cancels it at the component. The next job that continues the start starts
+        from ``start``. The jobs with their own start keep running, and the jobs that ended stay counted.
         """
         continuing = state.continuing_job
-        if continuing is not None:
-            self.component.cancel(continuing.job_id)
         # The cancelled job stays until the component reports its end, so its end is committed as any job's is.
         jobs = tuple(replace(job, cancelled=True) if job is continuing else job for job in state.jobs)
         return replace(state, start=start, jobs=jobs)
+
+    def stop_continuing(self, state: JobLoopState) -> None:
+        """Cancel at the component each running job of ``state`` that continues a start: the one that continues its
+        start, and each one that a new start marked ``cancelled`` and that has not ended. A cancel of a job that the
+        component stopped before changes nothing (``cancel``), so a stop that failed is retried here."""
+        for job in state.jobs:
+            if job.train_from is None:
+                self.component.cancel(job.job_id)

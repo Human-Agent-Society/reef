@@ -9,7 +9,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
-from threading import Event
+from threading import Event, Thread, current_thread
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
@@ -23,7 +23,8 @@ from tests.support.serving import wait_for_serving
 from reef.control.api.app import create_app
 from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
-from reef.control.trainers.job_loop import JobLoopState
+from reef.control.scenario.training_starts import resume_training_starts
+from reef.control.trainers.job_loop import JobLoop, JobLoopState
 from reef.control.trainers.trainer import Trainer
 from reef.core.training_jobs import SavedCheckpoint
 from reef.inference.contracts import InferenceHandler
@@ -204,6 +205,162 @@ def test_train_from_sets_the_next_job_start_and_leaves_serving_alone(tmp_path) -
         assert runtime.restore_order[0] == "training"
         assert runtime.submitted[-1].start == str(runtime.imported[-1])
         assert value.artifacts.list_artifacts("math")[0]["parent_artifact_id"] == target["artifact_id"]
+
+
+@pytest.mark.unit
+def test_a_refused_train_from_record_leaves_the_training_start(tmp_path, monkeypatch) -> None:
+    value, _, _ = dispatcher(tmp_path)
+    with value:
+        train(value, 1)
+        train(value, 2)
+        scenario = value.lifecycle.registry.get_or_create("math")
+        target = value.artifacts.list_artifacts("math")[-2]
+        wait_for_serving(value)
+        state = dict(scenario.trainer.state)
+        records = len(scenario.store.history())
+
+        def refuse(record: CommitRecord) -> CommitRecord:
+            raise OSError("the store refused the write")
+
+        monkeypatch.setattr(scenario.commits, "append", refuse)
+        with pytest.raises(OSError, match="refused the write"):
+            value.artifacts.train_from("math", target["artifact_id"])
+        monkeypatch.undo()
+
+        # No record names the new start, so the trainer keeps the start and the jobs that it had.
+        assert len(scenario.store.history()) == records
+        assert scenario.trainer.state == state
+        # The same call then takes effect.
+        value.artifacts.train_from("math", target["artifact_id"])
+        assert scenario.store.history()[-1].operation == "train_from"
+        assert scenario.trainer.state != state
+
+
+@pytest.mark.unit
+def test_a_restart_takes_the_start_of_a_train_from_record_that_the_trainer_did_not_take(tmp_path, monkeypatch) -> None:
+    value, _, _ = dispatcher(tmp_path)
+    with value:
+        train(value, 1)
+        train(value, 2)
+        scenario = value.lifecycle.registry.get_or_create("math")
+        target = value.artifacts.list_artifacts("math")[-2]
+        wait_for_serving(value)
+        state = dict(scenario.trainer.state)
+        records = len(scenario.store.history())
+
+        def fail(loop: JobLoop, state: JobLoopState, start: str) -> JobLoopState:
+            raise RuntimeError("the component did not cancel the job")
+
+        monkeypatch.setattr(JobLoop, "started_from", fail)
+        with pytest.raises(RuntimeError, match="did not cancel"):
+            value.artifacts.train_from("math", target["artifact_id"])
+        monkeypatch.undo()
+
+        # The record is stored and counted, and the trainer still has the start before.
+        record = scenario.store.history()[-1]
+        assert (len(scenario.store.history()), record.operation) == (records + 1, "train_from")
+        assert scenario.commit_number == record.commit_number
+        assert scenario.trainer.state == state
+        # A restart reads the record, as the start of the scenario does.
+        resume_training_starts(scenario.commit_artifacts)
+        named = SnapshotStart.from_text(JobLoopState.from_dict(scenario.trainer.state).start)
+        assert named is not None and named.revision == record.snapshot.revision
+
+
+@pytest.mark.unit
+def test_a_train_from_whose_stop_raises_keeps_its_record_and_its_start(tmp_path, monkeypatch) -> None:
+    """The order of the record, the start and the stop. The cancel of a job that runs is a test of the job loop."""
+    value, _, _ = dispatcher(tmp_path)
+    with value:
+        train(value, 1)
+        train(value, 2)
+        scenario = value.lifecycle.registry.get_or_create("math")
+        target = value.artifacts.list_artifacts("math")[-2]
+        wait_for_serving(value)
+
+        class StoreError(Exception):
+            """An error of a store that the component cancels through, which is neither a ReefError nor an OSError."""
+
+        def fail(loop: JobLoop, state: JobLoopState) -> None:
+            raise StoreError("the queue did not take the cancel")
+
+        monkeypatch.setattr(JobLoop, "stop_continuing", fail)
+        with pytest.raises(StoreError, match="did not take the cancel"):
+            value.artifacts.train_from("math", target["artifact_id"])
+        monkeypatch.undo()
+
+        # The trainer took the start that the record names, so a job that continued the start before publishes
+        # nothing, and the next one begins from the record.
+        record = scenario.store.history()[-1]
+        assert record.operation == "train_from" and scenario.commit_number == record.commit_number
+        named = SnapshotStart.from_text(JobLoopState.from_dict(scenario.trainer.state).start)
+        assert named is not None and named.revision == record.snapshot.revision
+
+
+@pytest.mark.unit
+def test_a_poll_that_starts_while_the_train_from_record_is_stored_reads_the_new_start(tmp_path, monkeypatch) -> None:
+    """A job result that became pending after the trainer's check would make the call raise with its record stored,
+    and the job's end would then commit the start before."""
+    value, _, _ = dispatcher(tmp_path)
+    with value:
+        train(value, 1)
+        train(value, 2)
+        scenario = value.lifecycle.registry.get_or_create("math")
+        target = value.artifacts.list_artifacts("math")[-2]
+        wait_for_serving(value)
+        job_loop = scenario.trainer.job_loop_required()
+        polled_starts: list[str] = []
+
+        def poll(state: JobLoopState) -> None:
+            # The scenario's worker polls too: only the poll of this test counts.
+            if current_thread() is polling:
+                polled_starts.append(state.start)
+
+        monkeypatch.setattr(job_loop, "poll", poll)
+        append = scenario.commits.append
+        polling = Thread(target=scenario.trainer.jobs.poll_jobs)
+        trainer_lock = scenario.trainer._lock
+        poll_waits = Event()
+
+        class WatchedLock:
+            """The trainer's lock, which tells when the poll of this test asks for it."""
+
+            def __enter__(self) -> None:
+                if current_thread() is polling:
+                    poll_waits.set()
+                trainer_lock.acquire()
+
+            def __exit__(self, *exc_info: object) -> None:
+                trainer_lock.release()
+
+            def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+                return trainer_lock.acquire(blocking, timeout)
+
+            def release(self) -> None:
+                trainer_lock.release()
+
+        held_during_append: list[bool] = []
+
+        def append_while_a_poll_starts(record: CommitRecord) -> CommitRecord:
+            stored = append(record)
+            held = not trainer_lock.acquire(blocking=False)
+            if not held:
+                trainer_lock.release()
+            held_during_append.append(held)
+            polling.start()
+            # The poll asks for the trainer's lock, which this thread holds until the trainer took the start.
+            assert poll_waits.wait(10)
+            return stored
+
+        monkeypatch.setattr(scenario.trainer, "_lock", WatchedLock())
+        monkeypatch.setattr(scenario.commits, "append", append_while_a_poll_starts)
+        value.artifacts.train_from("math", target["artifact_id"])
+        polling.join(10)
+        assert not polling.is_alive()
+        assert held_during_append == [True]
+        new_start = JobLoopState.from_dict(scenario.trainer.state).start
+        assert polled_starts == [new_start]
+        assert scenario.store.history()[-1].operation == "train_from"
 
 
 @pytest.mark.unit

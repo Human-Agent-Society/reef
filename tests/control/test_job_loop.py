@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import math
 import tracemalloc
-from contextlib import closing
+from contextlib import closing, suppress
 from dataclasses import replace
 from pathlib import Path
 
@@ -336,9 +336,14 @@ def test_a_new_start_cancels_only_the_job_that_continues_the_start_and_cancel_ca
     cancelled = replace(continuing, cancelled=True)
     assert moved == JobLoopState("fake:new", (named, cancelled), 1, FINISHED)
     assert moved.continuing_job is None and JobLoopState.from_dict(moved.to_dict()) == moved
-    assert component.cancelled == ["continuing"]
+    # The state changes first; the stop at the component is a call of its own. A job that a new start marked
+    # cancelled is stopped again, so a stop that failed is retried; the job with its own start runs on.
+    assert component.cancelled == []
+    loop.stop_continuing(state)
+    loop.stop_continuing(moved)
+    assert component.cancelled == ["continuing", "continuing"]
     loop.cancel(state)
-    assert component.cancelled == ["continuing", "named", "continuing"]
+    assert component.cancelled == ["continuing", "continuing", "named", "continuing"]
 
 
 @pytest.mark.unit
@@ -471,6 +476,33 @@ def test_start_from_an_imported_artifact_cancels_the_continuing_job_and_keeps_a_
     cancelled = RunningJob("job-1", "/start", cancelled=True)
     assert JobLoopState.from_dict(trainer.state) == JobLoopState("fake:old", (cancelled, named), 1, FINISHED)
     assert trainer.job_running
+
+
+@pytest.mark.unit
+def test_a_start_whose_stop_fails_changes_no_trainer_and_one_with_a_record_stops_the_job_at_its_retry(component):
+    running = JobLoopState("/start", (RunningJob("job-1", "/start"),))
+    refusals = ["the queue did not take the cancel"]
+
+    def cancel(job_id: str) -> None:
+        if refusals:
+            raise RuntimeError(refusals.pop())
+        component.cancelled.append(job_id)
+
+    component.cancel = cancel
+    # A sync and a replay at a restart: the component refuses the stop, and the trainer keeps its start and its job.
+    trainer = job_trainer(running, component)
+    with pytest.raises(RuntimeError, match="did not take the cancel"):
+        trainer.data.start_from("fake:old")
+    assert JobLoopState.from_dict(trainer.state) == running and component.cancelled == []
+    # A train_from: the trainer takes the start that its record names, and a retry stops the job.
+    refusals.append("the queue did not take the cancel")
+    for _ in range(2):
+        with suppress(RuntimeError), trainer.data.starting_from("fake:old"):
+            pass
+    assert JobLoopState.from_dict(trainer.state) == JobLoopState(
+        "fake:old", (RunningJob("job-1", "/start", cancelled=True),)
+    )
+    assert component.cancelled == ["job-1"]
 
 
 @pytest.mark.unit
