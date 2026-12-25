@@ -365,7 +365,10 @@ def test_a_round_whose_read_of_all_requests_fails_publishes_each_scenario_alone(
 
 
 @pytest.mark.unit
-def test_a_store_gives_the_current_request_of_each_scenario_that_has_one() -> None:
+@pytest.mark.parametrize("list_size", [5, 500])
+def test_a_store_gives_the_current_request_of_each_scenario_that_has_one(monkeypatch, list_size: int) -> None:
+    # With a list size of 5, each statement looks up one scenario.
+    monkeypatch.setattr(sql_served_models, "IN_LIST_SIZE", list_size)
     store = coordination(lease_seconds=4000)
     registry = ManyRegistry(Runtime(), 3)
     publisher = ServedModelsPublisher(registry, store, Instance(), instance_id="control", stop_delay_seconds=60)
