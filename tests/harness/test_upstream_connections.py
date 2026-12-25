@@ -6,6 +6,7 @@ it to its relays, and closes the connections that wait when it stops.
 
 from __future__ import annotations
 
+import http.client
 import json
 import threading
 import urllib.request
@@ -157,3 +158,69 @@ def test_the_proxy_of_one_rollout_closes_its_kept_connection_when_it_stops(upstr
         assert len(proxy.drain()) == 10
     finally:
         proxy.stop()
+
+
+def kept_alive(port: int) -> http.client.HTTPConnection:
+    """A connection of an agent that stays open between its calls, as an agent's client keeps it."""
+    return http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+
+
+def call_on(connection: http.client.HTTPConnection, path: str) -> int:
+    body = json.dumps({"model": "m", "messages": []})
+    connection.request("POST", path, body=body, headers={"Content-Type": "application/json"})
+    response = connection.getresponse()
+    response.read()
+    return response.status
+
+
+def test_a_call_that_arrives_after_the_gateway_stopped_leaves_no_connection_behind(upstream: str) -> None:
+    """A stop does not end the thread of an agent's open connection, so one more call can come through it. The call
+    is answered, and its upstream connection is closed: nothing would ever close one that waited in a pool."""
+    gateway = AgentGateway(ModelBinding(upstream, "bound", "key", api="openai"), Calls())
+    gateway.start()
+    agent = kept_alive(gateway.port)
+    path = f"/t/{gateway.token}/v1/chat/completions"
+    try:
+        assert call_on(agent, path) == 200
+        pool = gateway.pool
+        assert len(pool) == 1
+    finally:
+        gateway.stop()
+    assert len(pool) == 0
+    assert call_on(agent, path) == 200
+    assert len(pool) == 0 and gateway.pool is pool
+    assert (Upstream.requests, Upstream.connections) == (2, 2)
+    agent.close()
+
+
+def test_a_call_that_arrives_after_the_shared_proxy_stopped_leaves_no_connection_behind(upstream: str) -> None:
+    proxy = SharedCaptureProxy()
+    proxy.start()
+    proxy.register_trial("t1", upstream=upstream, scenario="s")
+    agent = kept_alive(proxy.port)
+    try:
+        assert call_on(agent, "/t/t1/v1/chat/completions") == 200
+        pool = proxy.pool
+        assert len(pool) == 1
+    finally:
+        proxy.stop()
+    assert len(pool) == 0
+    assert call_on(agent, "/t/t1/v1/chat/completions") == 200
+    assert len(pool) == 0 and proxy.pool is pool
+    agent.close()
+
+
+def test_a_call_that_arrives_after_the_proxy_of_a_rollout_stopped_leaves_no_connection_behind(upstream: str) -> None:
+    proxy = CaptureProxy(upstream, "s")
+    proxy.start()
+    agent = kept_alive(proxy.port)
+    try:
+        assert call_on(agent, "/v1/chat/completions") == 200
+        pool = proxy.serve_state.pool
+        assert pool is not None and len(pool) == 1
+    finally:
+        proxy.stop()
+    assert len(pool) == 0
+    assert call_on(agent, "/v1/chat/completions") == 200
+    assert len(pool) == 0 and proxy.serve_state.pool is pool
+    agent.close()
