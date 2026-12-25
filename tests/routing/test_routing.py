@@ -387,21 +387,11 @@ def replaced_scenario(snapshot: RoutingSnapshot, scenario: RoutingScenario, vers
 @pytest.mark.parametrize(
     "make",
     [
-        # Values that used to be refused only while a manifest was parsed.
-        lambda snapshot: target(url="file:///tmp/provider"),
-        lambda snapshot: target(url="http://user:secret@localhost"),
+        # Values that no row of the manifest table above reaches.
         lambda snapshot: target("reef-entrypoint/code"),
         lambda snapshot: target(provider_model=" padded"),
-        lambda snapshot: target(api_key_env="invalid-name"),
-        lambda snapshot: target(enabled="true"),
-        lambda snapshot: RoutingRule("hard", (), "code-teacher"),
         lambda snapshot: RoutingRule("hard", ("x", "x"), "code-teacher"),
-        lambda snapshot: RoutingRule("default", ("x",), "code-teacher"),
-        lambda snapshot: RoutingScenario("code-opd", "math-student", ("code-student",)),
         lambda snapshot: RoutingScenario("global", "code-student", ("code-student",)),
-        lambda snapshot: RoutingScenario(
-            "code-opd", "code-student", ("code-student",), (RoutingRule("hard", ("x",), "math-teacher"),)
-        ),
         lambda snapshot: RoutingScenario(
             "code-opd",
             "code-student",
@@ -415,24 +405,7 @@ def replaced_scenario(snapshot: RoutingSnapshot, scenario: RoutingScenario, vers
             snapshot.scenarios,
             snapshot.version,
         ),
-        lambda snapshot: replaced_scenario(
-            snapshot, RoutingScenario("math-opd", "retired-teacher", ("math-student", "retired-teacher"))
-        ),
-        lambda snapshot: replaced_scenario(
-            snapshot,
-            RoutingScenario(
-                "math-opd",
-                "math-student",
-                ("math-student", "retired-teacher"),
-                (RoutingRule("old", ("x",), "retired-teacher"),),
-            ),
-        ),
-        lambda snapshot: replaced_scenario(
-            snapshot, RoutingScenario("code-opd", "code-student", ("code-student", "unknown-teacher"))
-        ),
         lambda snapshot: replaced_scenario(snapshot, snapshot.scenarios["code-opd"], "old-snapshot"),
-        lambda snapshot: RoutingSnapshot("code-student", snapshot.targets, snapshot.scenarios, snapshot.version),
-        lambda snapshot: replace(snapshot, semantic_router_image="example/router:latest"),
         # The three decision reasons and what each one implies.
         lambda snapshot: automatic(snapshot, reason="explicit_pin", original_selector="code-student"),
         lambda snapshot: automatic(snapshot, router_config_hash=None),

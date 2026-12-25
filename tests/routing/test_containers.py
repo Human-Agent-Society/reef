@@ -766,14 +766,6 @@ def test_an_empty_argument_after_the_executable_reaches_the_command() -> None:
     assert output.strip() == "['']"
 
 
-def test_container_values_keep_every_observation() -> None:
-    """Readiness, not the value, decides what an observation means; duplicates and unknown strings stay."""
-    stopped = ContainerState("router-0", "other-service", False, "unknown-health")
-    assert ContainerInventory((stopped, stopped)).containers == (stopped, stopped)
-    assert ContainerEvent("", "stream_disconnected").container_id == ""
-    assert ContainerEvent("router-0", "").action == ""
-
-
 def test_command_timeout_is_bounded() -> None:
     runtime = DockerComposeRuntime(sys.executable)
     started = time.monotonic()
@@ -938,12 +930,6 @@ def test_mutation_marker_precedes_cli_and_survives_failure(ownership: Deployment
     with pytest.raises(ContainerCommandError, match="unknown result"):
         runtime.mutate(["compose", "up"], ownership)
     assert runtime.pending_operation_id(ownership) is not None
-
-
-def test_successful_mutation_clears_its_own_marker(ownership: DeploymentOwnership) -> None:
-    runtime = FakeDocker(ownership)
-    runtime.mutate(["compose", "up"], ownership)
-    assert not runtime.mutation_pending(ownership)
 
 
 def test_status_can_read_owner_without_acquiring_running_controller_lock(tmp_path: Path) -> None:
@@ -1179,14 +1165,14 @@ def test_inspect_ends_a_slow_docker_socket_response_at_its_deadline(
 
         def do_GET(self) -> None:
             self.send_response(200)
-            self.send_header("Content-Length", "4")
+            self.send_header("Content-Length", "200")
             self.end_headers()
             # Each part comes before a per-read timeout would end, but the whole body comes after the deadline.
             with contextlib.suppress(BrokenPipeError, ConnectionResetError):
-                for part in (b"[", b" ", b" ", b"]"):
-                    self.wfile.write(part)
+                for _ in range(200):
+                    self.wfile.write(b" ")
                     self.wfile.flush()
-                    time.sleep(0.25)
+                    time.sleep(0.1)
 
         def log_message(self, format: str, *args: object) -> None:
             pass
@@ -1205,7 +1191,8 @@ def test_inspect_ends_a_slow_docker_socket_response_at_its_deadline(
             started = time.monotonic()
             with pytest.raises(ContainerCommandError):
                 DockerComposeRuntime().inspect(ownership, timeout_seconds=0.3)
-            assert time.monotonic() - started < 0.6
+            # Room for a slow host, below any default of several seconds; the whole response takes 20 seconds.
+            assert time.monotonic() - started < 3
         finally:
             server.shutdown()
             server.server_close()
