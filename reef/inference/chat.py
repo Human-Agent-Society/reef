@@ -571,6 +571,10 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         template_messages = self._template_messages(messages)
         tools = self._request_tools(payload)
         render_kwargs = {**self._chat_template_kwargs, **template_kwargs}
+        if payload.get("reasoning_effort") == "none" and "enable_thinking" not in template_kwargs:
+            # Messages thinking disabled and Chat Completions/Responses reasoning effort none turn thinking off
+            # for a hybrid reasoning template that does not open an empty think block itself.
+            render_kwargs["enable_thinking"] = False
         if tools is not None and payload.get("tool_choice") != "none":
             render_kwargs["tools"] = tools
         self.load_tokenizers()

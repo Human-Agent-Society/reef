@@ -570,12 +570,14 @@ class MessageTokenTokenizer:
 
     def __init__(self) -> None:
         self.rendered_messages: list[list[dict[str, Any]]] = []
+        self.rendered_kwargs: list[dict[str, Any]] = []
 
     def apply_chat_template(
         self, messages: list[dict[str, Any]], *, tokenize: bool, add_generation_prompt: bool, **kwargs: Any
     ) -> list[int]:
         assert tokenize is True and add_generation_prompt is True
         self.rendered_messages.append(messages)
+        self.rendered_kwargs.append(kwargs)
         return [ord(char) for char in json.dumps(messages, ensure_ascii=False)]
 
     def decode(self, token_ids: list[int], *, skip_special_tokens: bool = False) -> str:
@@ -719,6 +721,47 @@ def test_native_anthropic_handlers_strip_billing_header_and_keep_recorded_body(
             assert only_header_count == {"input_tokens": len(received_prompt_ids[-1])}
 
     asyncio.run(run())
+
+
+def test_anthropic_request_names_thinking_off_as_reasoning_effort_none() -> None:
+    body = {"model": "m", "max_tokens": 2, "messages": [{"role": "user", "content": "hi"}]}
+    for kind in ("disabled", "between_tools"):
+        assert anthropic_request({**body, "thinking": {"type": kind}})["reasoning_effort"] == "none"
+    assert "reasoning_effort" not in anthropic_request({**body, "thinking": {"type": "enabled"}})
+
+
+@pytest.mark.parametrize(
+    "handler_type",
+    [SGLangInferenceHandler, VLLMInferenceHandler],
+)
+@pytest.mark.parametrize(
+    ("path", "payload"),
+    [
+        (
+            MESSAGES_PATH,
+            {
+                "model": "m",
+                "max_tokens": 2,
+                "messages": [{"role": "user", "content": "hi"}],
+                "thinking": {"type": "disabled"},
+            },
+        ),
+        (
+            "/v1/chat/completions",
+            {"model": "m", "messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "none"},
+        ),
+    ],
+)
+def test_native_chat_handlers_render_a_prompt_with_thinking_off(
+    handler_type: type[SGLangInferenceHandler] | type[VLLMInferenceHandler],
+    path: str,
+    payload: dict[str, Any],
+) -> None:
+    """The engine takes the call itself, so its prompt renderer must apply the request's thinking-off field."""
+    tokenizer = MessageTokenTokenizer()
+    handler = handler_type("http://engine", model_path="model", tokenizer=tokenizer)
+    handler._chat_call(path, payload)
+    assert tokenizer.rendered_kwargs[-1].get("enable_thinking") is False
 
 
 def test_chat_exchange_reads_an_error_object_after_a_second_space() -> None:

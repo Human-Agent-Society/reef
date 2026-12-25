@@ -109,6 +109,11 @@ def anthropic_request(payload: Mapping[str, Any]) -> dict[str, Any]:
         request["tool_choice"] = anthropic_tool_choice(payload.get("tool_choice"))
     elif payload.get("tool_choice") is not None:
         raise ValueError("Anthropic tool_choice requires tools")
+    thinking = payload.get("thinking")
+    if isinstance(thinking, Mapping) and thinking.get("type") in ("disabled", "between_tools"):
+        # An engine that takes the Messages call itself never converts through a provider, so name the
+        # Chat Completions form of thinking off, which its prompt renderer turns into a template argument.
+        request["reasoning_effort"] = "none"
     return request
 
 
