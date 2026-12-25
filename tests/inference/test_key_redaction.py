@@ -3,6 +3,7 @@
 import json
 
 import pytest
+from tests.support.json_reads import count_json_reads
 
 from reef.inference.key_redaction import KeyRedaction
 
@@ -25,23 +26,14 @@ def test_event_parses_json_once_and_visible_events_passes_chunks_through_without
 ) -> None:
     import asyncio
 
-    from reef.inference import key_redaction as redaction_module
     from reef.inference.model_entry import ModelEntry
     from reef.inference.named_models import NamedModelHandler
 
-    calls = 0
-    real_loads = json.loads
-
-    def counted_loads(value, *args, **kwargs):
-        nonlocal calls
-        calls += 1
-        return real_loads(value, *args, **kwargs)
-
-    monkeypatch.setattr(redaction_module.json, "loads", counted_loads)
+    read = count_json_reads(monkeypatch)
     redaction = KeyRedaction("sk-secret")
     frame = b'data: {"choices":[{"delta":{"content":"hi"}}]}\n\n'
     assert redaction.event(frame) == frame
-    assert calls == 1
+    assert len(read) == 1
 
     handler = NamedModelHandler(
         "test",
