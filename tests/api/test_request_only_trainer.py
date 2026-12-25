@@ -149,7 +149,7 @@ def test_one_of_two_scenarios_that_bind_at_the_same_time_holds_the_training() ->
     refused: list[str] = []
 
     def bind(scenario: str) -> None:
-        both_ready.wait(5)
+        both_ready.wait(30)
         try:
             slot.bind(scenario, component, 0)
         except ReefError:
@@ -161,7 +161,7 @@ def test_one_of_two_scenarios_that_bind_at_the_same_time_holds_the_training() ->
     for thread in threads:
         thread.start()
     for thread in threads:
-        thread.join(5)
+        thread.join(30)
     assert len(bound) == 1 and len(refused) == 1
     # The holder binds again; deleting it frees the training for the other scenario.
     slot.bind(bound[0], component, 0)

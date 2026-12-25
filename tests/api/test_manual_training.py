@@ -8,11 +8,10 @@ from dataclasses import replace
 from functools import partial
 
 import pytest
-from tests.api.test_training_requests import SubmitRaisesForRequestOne, commit_running_job, request, train_body
+from tests.api.test_training_requests import SubmitRaisesForRequestOne, commit_running_job, request
 from tests.support.component_trainers import advance_job
 from tests.support.coordination import memory_coordination
 from tests.support.harness_stages import InferenceSamples, records_pipeline, reports_pipeline
-from tests.support.polling import became_true
 from tests.support.records import memory_records
 from tests.support.request_training import give_requests
 from tests.support.runtime_stubs import STUB_ROOT, RecordingComponent
@@ -54,21 +53,6 @@ def make_samples(trainer):
     return produce_samples(trainer)
 
 
-def select_set(dispatcher, name, ids):
-    """Put the fixture's trajectories in a set before submitting the public command."""
-    scenario = dispatcher.lifecycle.registry.get_or_create("s")
-    store = dispatcher.storage.sample_store("s", scenario.store)
-    store.data.update(store.owner, list(ids), {"trajectory_sets": [name]})
-    return {"sets": [{"name": name}]}
-
-
-def file_request(dispatcher, receipt, samples=()):
-    """Queue the request ``receipt`` of scenario "s", which names ``samples``, through the dispatcher; return
-    its ID."""
-    selection = select_set(dispatcher, receipt, samples) if samples else {}
-    return dispatcher.records.accept_request("s", {**train_body(receipt), **selection}, request_id=receipt).id
-
-
 def report(receipt):
     return AgentRecord.create(
         scenario="s",
@@ -84,37 +68,9 @@ def failure(records, receipt):
     records.append(report(receipt))
 
 
-def accept_failures(dispatcher, *receipts, artifact_id=None):
-    """Accept a failing exchange with token data for each of ``receipts``: one sample of a weight job."""
-    for receipt in receipts:
-        dispatcher.records.accept_record(
-            AgentRecord.create(
-                scenario="s",
-                request_type=RequestType.INFERENCE,
-                payload={"response": {"training": {}}},
-                agent_record_id=receipt,
-                artifact_id=artifact_id,
-            )
-        )
-        dispatcher.records.accept_record(report(receipt))
-
-
 def sample_ids_of(pipeline, *receipts):
     """The IDs of the samples in the store of ``pipeline`` that the records ``receipts`` made, in store order."""
     return tuple(stored.sample_id for stored in pipeline.store.page() if source_record_id(stored.sample) in receipts)
-
-
-def stored_samples_of(dispatcher, *receipts):
-    """Wait until scenario "s" stores one sample of each record of ``receipts``; return their IDs in store order."""
-
-    def stored_ids():
-        with dispatcher.lifecycle.access.locked("s") as current:
-            store = dispatcher.lifecycle.registry.storage.sample_store("s", current.store)
-            stored = () if store is None else store.page(after_sequence=0, limit=1000)
-        return tuple(item.sample_id for item in stored if source_record_id(item.sample) in receipts)
-
-    assert became_true(lambda: len(stored_ids()) == len(receipts)), stored_ids()
-    return stored_ids()
 
 
 @pytest.fixture

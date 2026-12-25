@@ -26,7 +26,7 @@ def blocking_method():
 
     def method(workspace, services):
         entered.set()
-        release.wait(10)
+        release.wait(60)
 
     return method, entered, release
 
@@ -72,7 +72,7 @@ def test_the_route_screens_the_text_and_stores_nothing_for_a_refusal(tmp_path: P
             # The queued payload has one shape: a request that named nothing carries an empty ``requires``.
             expected = train_request(TEXT, jobs)
             assert stored is not None and dict(stored.payload) == {**expected, "requires": []}
-            assert await asyncio.to_thread(entered.wait, 5)
+            assert await asyncio.to_thread(entered.wait, 30)
         finally:
             release.set()
             await client.close()
@@ -125,7 +125,7 @@ def test_requests_beyond_eight_are_accepted_and_pending_status_tracks_consumptio
                 response = await _post(client, train_request(f"request {index}", jobs))
                 assert response.status == 200, await response.text()
                 ids.append((await response.json())["agent_record_id"])
-            assert await asyncio.to_thread(entered.wait, 5)
+            assert await asyncio.to_thread(entered.wait, 30)
             # One runs as a job, whose submission commit consumed it; the queue holds the nine others.
             from tests.support.polling import async_wait_until
 

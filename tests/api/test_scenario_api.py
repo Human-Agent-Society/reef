@@ -65,17 +65,6 @@ def test_implicit_creation_off_resolves_only_created_scenarios(dispatcher_stack,
     assert created is not None and registry.get_or_create("code-repair") is created
 
 
-def test_list_scenarios_shows_loaded_bindings(dispatcher_stack, tmp_path) -> None:
-    dispatcher = dispatcher_stack.enter_context(_dispatcher(tmp_path))
-    dispatcher.lifecycle.registry.get_or_create("a")
-    dispatcher.lifecycle.registry.get_or_create("b")
-    rows = dispatcher.scenarios.list()
-    names = [row["scenario"] for row in rows]
-    assert names == ["a", "b"]
-    assert [row["owner"] for row in rows] == ["a", "b"]
-    assert all(row["loaded"] and row["components"] for row in rows)
-
-
 @pytest.mark.unit
 def test_list_scenarios_includes_owner_and_filters_by_owner(dispatcher_stack, tmp_path) -> None:
     dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path))
@@ -93,6 +82,8 @@ def test_list_scenarios_includes_owner_and_filters_by_owner(dispatcher_stack, tm
                 ("beta", "acme"),
                 ("gamma", "acme"),
             ]
+
+            assert all(row["loaded"] and row["components"] for row in all_rows)
 
             empty_filter = (await (await client.get("/reef/scenarios?owner=")).json())["scenarios"]
             assert [(row["scenario"], row["owner"]) for row in empty_filter] == [

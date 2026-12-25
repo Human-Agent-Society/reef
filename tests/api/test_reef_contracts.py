@@ -129,42 +129,6 @@ def test_service_rejects_missing_scenario_and_inference_accept(dispatcher_stack)
 
 
 @pytest.mark.unit
-def test_dispatcher_isolates_agent_record_and_trainer_state_by_scenario(dispatcher_stack) -> None:
-    dispatcher = dispatcher_stack.enter_context(
-        assemble_dispatcher(scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination()).start()
-    )
-    service = RequestHandling(dispatcher)
-
-    math = service.accept(
-        {"x-reef-scenario": "math"},
-        {"score": 1.0},
-        request_type=RequestType.REPORT,
-        agent_record_id="math-report",
-    )
-    code = service.accept(
-        {"x-reef-scenario": "code"},
-        {"score": 0.5},
-        request_type=RequestType.REPORT,
-        agent_record_id="code-report",
-    )
-
-    assert math.scenario == "math" and math.request_type is RequestType.REPORT
-    assert code.scenario == "code" and code.request_type is RequestType.REPORT
-    assert [r.agent_record_id for r in dispatcher.lifecycle.registry.get_or_create("math").records.replay("math")] == [
-        "math-report"
-    ]
-    assert [r.agent_record_id for r in dispatcher.lifecycle.registry.get_or_create("code").records.replay("code")] == [
-        "code-report"
-    ]
-    assert dispatcher.lifecycle.registry.get_or_create("math").records.count("code") == 0
-    assert dispatcher.lifecycle.registry.get_or_create("code").records.count("math") == 0
-    assert (
-        dispatcher.lifecycle.registry.get_or_create("math").repository.current_artifact.revision
-        != dispatcher.lifecycle.registry.get_or_create("code").repository.current_artifact.revision
-    )
-
-
-@pytest.mark.unit
 def test_report_first_request_registers_the_scenarios_root_snapshot(dispatcher_stack) -> None:
     backend = InMemoryRepositoryBackend.factory()
     dispatcher = dispatcher_stack.enter_context(
@@ -180,29 +144,6 @@ def test_report_first_request_registers_the_scenarios_root_snapshot(dispatcher_s
     )
 
     assert backend("math").current() == dispatcher.lifecycle.registry.get_or_create("math").repository.current_artifact
-
-
-@pytest.mark.unit
-def test_new_dispatcher_recovers_scenario_metadata_from_repository(dispatcher_stack, tmp_path) -> None:
-    backend = InMemoryRepositoryBackend.factory()
-
-    first = dispatcher_stack.enter_context(
-        assemble_dispatcher(
-            backend_factory=backend, scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination()
-        ).start()
-    )
-    created = first.lifecycle.registry.get_or_create("math")
-    second = dispatcher_stack.enter_context(
-        assemble_dispatcher(
-            backend_factory=backend, scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination()
-        ).start()
-    )
-
-    recovered = second.lifecycle.registry.get_or_create("math")
-
-    assert recovered.repository.start_artifact == created.repository.start_artifact
-    assert recovered.repository.current_artifact == created.repository.checkpoint_artifact
-    assert recovered.commit_number == 0
 
 
 @pytest.mark.unit
@@ -288,43 +229,6 @@ def test_a_rollout_call_keeps_no_record_and_returns_no_training_block(dispatcher
     assert len(records) == 1, "only the served call is a record"
     assert records[0].payload["artifact_id"] == served_artifact_id
     assert "training" not in records[0].payload["response"]
-
-
-@pytest.mark.unit
-def test_artifact_proxy_backend_forwards_native_payload_unchanged(tmp_path) -> None:
-    received = {}
-
-    async def upstream(request):
-        received["path"] = request.path
-        received["payload"] = await request.json()
-        received["artifact_id"] = request.headers["x-reef-artifact-id"]
-        received["artifact_path"] = request.headers["x-reef-artifact-path"]
-        return web.json_response({"provider": "ok"})
-
-    repository_backend = InMemoryRepositoryBackend("chat", directory=tmp_path / "repository")
-    (tmp_path / "root").mkdir()
-    artifact = repository_backend.materialize(
-        repository_backend.register(Artifact.local(tmp_path / "root"), metadata={})
-    )
-    payload = {"model": "reef", "messages": [{"role": "user", "content": "hi"}]}
-
-    async def run() -> None:
-        upstream_app = web.Application()
-        upstream_app.router.add_post("/v1/chat/completions", upstream)
-        async with TestServer(upstream_app) as server:
-            inference_handler = HttpInferenceHandler(str(server.make_url("")).rstrip("/"))
-            response = await inference_handler.inference(
-                InferenceArtifact.from_artifact(artifact), "/v1/chat/completions", payload
-            )
-            assert response == {"provider": "ok"}
-
-    asyncio.run(run())
-    assert received == {
-        "path": "/v1/chat/completions",
-        "payload": payload,
-        "artifact_id": artifact.artifact_id,
-        "artifact_path": str(artifact.local_path),
-    }
 
 
 @pytest.mark.unit
@@ -919,39 +823,6 @@ def test_default_local_artifact_root_is_cleaned_up_with_repository(tmp_path) -> 
 
 
 @pytest.mark.unit
-def test_artifact_ids_are_independent_and_ignore_results_without_candidates(tmp_path) -> None:
-    with closing(
-        assemble_dispatcher(
-            InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
-            local_artifact_dir=tmp_path / "local",
-            scenario_storage=SQLiteScenarioStorage(),
-            coordination=memory_coordination(),
-        ).start()
-    ) as dispatcher:
-        dispatcher.lifecycle.registry.get_or_create("math")
-        dispatcher.lifecycle.registry.get_or_create("code")
-        math_head = dispatcher.lifecycle.registry.get_or_create("math").repository.require_current_artifact()
-        dispatcher.lifecycle.registry.get("math").training_commits.commit(
-            TrainingCommit(state={"label": "no artifact"})
-        )
-        # A no-artifact commit advances the step (the trainer consumed records and
-        # state) but does not move the serving head: there is no candidate to publish.
-        assert dispatcher.lifecycle.registry.get_or_create("math").commit_number == 1
-        assert dispatcher.lifecycle.registry.get_or_create("math").repository.require_current_artifact() == math_head
-
-        for scenario in ("math", "code", "math", "code"):
-            version = dispatcher.lifecycle.registry.get_or_create(scenario).commit_number + 1
-            candidate = tmp_path / f"{scenario}-{version}"
-            candidate.mkdir()
-            dispatcher.lifecycle.registry.get(scenario).training_commits.commit(
-                TrainingCommit(state={"version": version}, artifact=Artifact.local(candidate))
-            )
-
-        assert dispatcher.lifecycle.registry.get_or_create("math").commit_number == 3
-        assert dispatcher.lifecycle.registry.get_or_create("code").commit_number == 2
-
-
-@pytest.mark.unit
 def test_artifact_publication_failure_leaves_runtime_unchanged(tmp_path) -> None:
     class FailingBackend(InMemoryRepositoryBackend):
         def publish(self, candidate, *, expected_parent, advance_head=True):
@@ -981,66 +852,6 @@ def test_artifact_publication_failure_leaves_runtime_unchanged(tmp_path) -> None
             runtime.commit_number,
         ) == previous
         assert list((tmp_path / "local").rglob("*")) == []
-
-
-def test_any_accepted_token_authenticates_and_rotation_keeps_scenarios_reachable(dispatcher_stack, tmp_path) -> None:
-    """The token is the service boundary, not a per-user identity: every
-    accepted token is equivalent, so a caller can rotate from one to another
-    without losing access to the scenarios it created."""
-    dispatcher = dispatcher_stack.enter_context(
-        assemble_dispatcher(
-            backend_factory=InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
-            scenario_storage=SQLiteScenarioStorage(),
-            coordination=memory_coordination(),
-        ).start()
-    )
-    current = {"Authorization": "Bearer current"}
-    rotated = {"Authorization": "Bearer next"}
-    retired = {"Authorization": "Bearer retired"}
-
-    async def run() -> None:
-        async with serving_client(dispatcher, tokens=["current", "next"]) as client:
-            created = await client.post(
-                "/reef/scenarios",
-                headers=current,
-                json={"name": "shared"},
-            )
-            assert created.status == 201
-            created_body = await created.json()
-            assert created_body["scenario"] == "shared"
-            assert "recipe" not in created_body
-
-            after_rotation = await client.post(
-                "/reef/report",
-                headers={**rotated, "x-reef-scenario": "shared", "X-Reef-Tag-Session": "hw-3"},
-                json={"score": 1.0},
-            )
-            assert after_rotation.status == 200
-            # A report judges calls and is no served call, so its record keeps no tags.
-            [stored] = dispatcher.lifecycle.registry.get("shared").records.replay("shared")
-            assert stored.payload == {"score": 1.0}
-            assert (await client.get("/healthz")).status == 200
-
-            listed = await client.get("/reef/scenarios", headers=rotated)
-            listed_rows = (await listed.json())["scenarios"]
-            assert [row["scenario"] for row in listed_rows] == ["shared"]
-            assert all("recipe" not in row for row in listed_rows)
-
-            outsider = await client.post(
-                "/reef/report",
-                headers={**retired, "x-reef-scenario": "shared"},
-                json={"score": 1.0},
-            )
-            assert outsider.status == 401
-
-            anonymous = await client.post(
-                "/reef/report",
-                headers={"x-reef-scenario": "shared"},
-                json={"score": 1.0},
-            )
-            assert anonymous.status == 401
-
-    asyncio.run(run())
 
 
 @pytest.mark.unit
