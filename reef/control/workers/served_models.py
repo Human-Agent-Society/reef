@@ -20,6 +20,7 @@ from reef.core.work.inference import (
     ServeRequest,
     automatic_retry_count,
 )
+from reef.core.work.queue import WorkItem
 from reef.execution.workers import IntervalWorker, check_grace_seconds
 from reef.protocol.base import ReefError, canonical_json
 from reef.storage.coordination.control_lease import ControlLease, ControlLeaseState
@@ -44,6 +45,12 @@ def retry_delay_seconds(retries: int) -> float:
     ``min(FIRST_RETRY_DELAY_SECONDS * 2 ** retries, MAX_RETRY_DELAY_SECONDS)`` for an int ``retries`` from 0."""
     # The exponent stops at 64, far beyond the cap, so that the float stays finite.
     return min(FIRST_RETRY_DELAY_SECONDS * 2.0 ** min(retries, 64), MAX_RETRY_DELAY_SECONDS)
+
+
+def states_payload(request: WorkItem, desired: ServePayload) -> bool:
+    """Whether the serving request ``request`` states the payload ``desired``, whatever its ``redeploy`` number."""
+    stated = SERVE_KIND_CONTRACT.payload_of(request).without_redeploy()
+    return canonical_json(stated.to_json()) == canonical_json(desired.to_json())
 
 
 def wait_for_control_lease(
@@ -91,12 +98,14 @@ class ServedModelsPublisher(IntervalWorker):
     passed after it ended (``publish``).
 
     **Threads.** To publish a scenario can take long: the read of its selection can wait for an upload in its artifact
-    store. The thread of the rounds therefore only renews the lease and hands each scenario to one of
-    ``PUBLISH_THREADS`` publish threads. It waits for none, so no scenario costs this instance its lease.
-    ``publishing`` holds the running publish of a scenario by name, and a round hands over no scenario whose last
-    publish still runs. ``publish`` and ``withdraw`` hold the scenario's registry lock before its ``scenario_locks``
-    entry, so that the write of an older selection never follows that of a newer one and callers that already hold
-    the registry lock (``scenario_committed``) cannot invert lock order; they wait for no other scenario.
+    store. The thread of the rounds therefore only renews the lease, reads the current requests of all scenarios at
+    once, and hands each scenario to one of ``PUBLISH_THREADS`` publish threads. It waits for no publish, so no
+    scenario costs this instance its lease. The one read lets a deployment of many idle scenarios cost one read for
+    each round; when it fails, each publish reads its own request. ``publishing`` holds the running publish of a
+    scenario by name, and a round hands over no scenario whose last publish still runs. ``publish`` and ``withdraw``
+    hold the scenario's registry lock before its ``scenario_locks`` entry, so that the write of an older selection
+    never follows that of a newer one and callers that already hold the registry lock (``scenario_committed``) cannot
+    invert lock order; they wait for no other scenario.
     The store checks the lease number of each write, so a publish writes nothing once another instance took the lease.
     An expired lease that no instance took keeps its number, and the store accepts the write.
     """
@@ -210,12 +219,10 @@ class ServedModelsPublisher(IntervalWorker):
                 return None
             if current.runtime is None or not current.runtime.serves_requests or not current.serves:
                 return WITHDRAWAL
-            aliases = tuple(
-                status["active"] for status in current.artifact_status().values() if status["active"] is not None
-            )
+            artifact_id, aliases = current.published_artifacts()
             return ServePayload(
                 ServeRequest(
-                    current.serving_artifact_id(),
+                    artifact_id,
                     current.artifact_selection(),
                     aliases,
                     dict(current.artifact_catalog.served_beside()),
@@ -263,9 +270,7 @@ class ServedModelsPublisher(IntervalWorker):
             retries = 0
             if not redeploy and not retry_failed:
                 existing = self.coordination.serving_requests.current_request(current.name)
-                if existing is not None and canonical_json(
-                    SERVE_KIND_CONTRACT.payload_of(existing).without_redeploy().to_json()
-                ) == canonical_json(desired.to_json()):
+                if existing is not None and states_payload(existing, desired):
                     if existing.state != "failed" or existing.ended_at is None:
                         return
                     count = automatic_retry_count(existing)
@@ -324,14 +329,26 @@ class ServedModelsPublisher(IntervalWorker):
             self.lease = state
             self.next_lease_extend_at = moment + self.coordination.control_lease.lease_seconds / 3
         self.publishing = {name: running for name, running in self.publishing.items() if not running.done()}
-        for current in self.registry.loaded_scenarios():
-            if current.name not in self.publishing:
-                self.publishing[current.name] = self.publish_threads.submit(self.publish_in_round, current, now)
+        waiting = [current for current in self.registry.loaded_scenarios() if current.name not in self.publishing]
+        # An empty mapping, as from a store that failed to read, lets each publish read the request of its scenario.
+        requests = self.coordination.serving_requests.current_requests([current.name for current in waiting])
+        for current in waiting:
+            self.publishing[current.name] = self.publish_threads.submit(
+                self.publish_in_round, current, now, requests.get(current.name)
+            )
         return True
 
-    def publish_in_round(self, current: Scenario, now: float | None) -> None:
-        """Publish ``current`` on a publish thread; log an error, and the next round tries again."""
+    def publish_in_round(self, current: Scenario, now: float | None, request: WorkItem | None = None) -> None:
+        """Publish ``current`` on a publish thread; log an error, and the next round tries again.
+
+        ``request`` is the current request of the scenario when the round began, or None when the round read none. In
+        most rounds it states the desired payload and has not failed, so there is nothing to publish. It can be out
+        of date by now, so any other finding is left to ``publish``, which reads the request again."""
         try:
+            if request is not None and request.state != "failed":
+                desired = self.desired(current.name)
+                if desired is None or states_payload(request, desired):
+                    return
             self.publish(current, now=now)
         except Exception:
             logger.exception("scenario %s: could not queue its serving request", current.name)

@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from threading import Event, RLock, Thread
 from types import SimpleNamespace
 
 import pytest
+from sqlalchemy.event import listen, remove
+from sqlalchemy.exc import OperationalError
 from tests.support.polling import became_true, wait_for_value
 from tests.support.serving import published_round
 
@@ -31,6 +33,7 @@ from reef.core.work.inference import (
 )
 from reef.storage.coordination.served_models import ControlLeaseConflictError
 from reef.storage.coordination.store import Coordination
+from reef.storage.sql.coordination import served_models as sql_served_models
 from reef.storage.sql.coordination.control_lease import SQLControlLease
 from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
 from reef.storage.sql.coordination.served_models import SQLServedModels
@@ -63,9 +66,7 @@ class Registry:
             name="math",
             runtime=runtime,
             serves=True,
-            artifact_status=lambda: {"weights": {"active": runtime.artifact_id, "training_start": None}},
-            served_component=lambda: "weights",
-            serving_artifact_id=lambda: runtime.artifact_id,
+            published_artifacts=lambda: (runtime.artifact_id, (runtime.artifact_id,)),
             artifact_selection=lambda ref=None: ArtifactSelection(
                 {"weights": runtime.artifact_id if ref is None else "older-weights"}
             ),
@@ -285,6 +286,106 @@ def test_control_retries_a_failed_request_after_a_delay_that_doubles_up_to_an_ho
     assert published_round(publisher, now=moment + 1)
     replaced = store.serving_requests.current_request("math")
     assert replaced.payload["artifact_id"] == "artifact-2" and replaced.metadata == {}
+
+
+class ManyRegistry(Registry):
+    """A registry that loaded ``count`` scenarios, ``s0`` to ``s<count - 1>``, which select one artifact."""
+
+    def __init__(self, runtime: Runtime, count: int) -> None:
+        super().__init__(runtime)
+        self.scenarios = {f"s{n}": SimpleNamespace(**{**vars(self.scenario), "name": f"s{n}"}) for n in range(count)}
+
+    def loaded_scenarios(self) -> tuple[SimpleNamespace, ...]:
+        return tuple(self.scenarios.values())
+
+    def get_optional(self, scenario: str) -> SimpleNamespace | None:
+        return self.scenarios.get(scenario)
+
+
+@pytest.mark.unit
+def test_a_round_of_idle_scenarios_reads_the_store_as_often_for_many_as_for_one() -> None:
+    counts = []
+    for count in (1, 12):
+        runtime, store = Runtime(), coordination()
+        publisher = ServedModelsPublisher(
+            ManyRegistry(runtime, count), store, Instance(), instance_id="control", stop_delay_seconds=60
+        )
+        publisher.acquire(now=0.0)
+        published_round(publisher, now=0.0)
+        statements: list[str] = []
+
+        def keep(*event: object, statements: list[str] = statements) -> None:
+            statements.append(str(event[2]))
+
+        listen(store.database.engine, "before_cursor_execute", keep)
+        published_round(publisher, now=1.0)
+        remove(store.database.engine, "before_cursor_execute", keep)
+        counts.append(len(statements))
+        # The next round still notices what changed in one of them.
+        runtime.artifact_id = "artifact-2"
+        published_round(publisher, now=2.0)
+        requests = store.serving_requests.current_requests([f"s{n}" for n in range(count)])
+        assert [each.payload["artifact_id"] for each in requests.values()] == ["artifact-2"] * count
+    assert counts[0] == counts[1]
+
+
+@pytest.mark.unit
+def test_a_round_whose_read_of_all_requests_fails_publishes_each_scenario_alone(monkeypatch) -> None:
+    runtime, store = Runtime(), coordination()
+    publisher = ServedModelsPublisher(
+        ManyRegistry(runtime, 3), store, Instance(), instance_id="control", stop_delay_seconds=60
+    )
+    publisher.acquire(now=0.0)
+    published_round(publisher, now=0.0)
+    names = ["s0", "s1", "s2"]
+
+    def fail(scenarios: Sequence[str], size: int = 500) -> list[list[str]]:
+        raise OperationalError("SELECT", {}, OSError("the store did not answer"))
+
+    # The read of all the requests fails; the read of each request alone does not use ``batches``.
+    monkeypatch.setattr(sql_served_models, "batches", fail)
+    runtime.artifact_id = "artifact-2"
+    published_round(publisher, now=1.0)
+    monkeypatch.undo()
+    requests = [store.serving_requests.current_request(name) for name in names]
+    assert [None if each is None else each.payload["artifact_id"] for each in requests] == ["artifact-2"] * 3
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("list_size", [5, 500])
+def test_a_store_gives_the_current_request_of_each_scenario_that_has_one(monkeypatch, list_size: int) -> None:
+    # With a list size of 5, each statement looks up one scenario.
+    monkeypatch.setattr(sql_served_models, "IN_LIST_SIZE", list_size)
+    store = coordination(lease_seconds=4000)
+    registry = ManyRegistry(Runtime(), 3)
+    publisher = ServedModelsPublisher(registry, store, Instance(), instance_id="control", stop_delay_seconds=60)
+    publisher.acquire(now=0.0)
+    published_round(publisher, now=0.0)
+    publisher.publish(registry.scenarios["s1"], redeploy=True, now=1.0)
+    names = ["s0", "s1", "s2", "unknown"]
+    assert store.serving_requests.current_requests(names) == {
+        name: store.serving_requests.current_request(name) for name in names[:3]
+    }
+    assert store.serving_requests.current_requests([]) == {}
+
+
+@pytest.mark.unit
+def test_a_request_that_does_not_read_leaves_only_its_scenario_out(monkeypatch) -> None:
+    store = coordination(lease_seconds=4000)
+    publisher = ServedModelsPublisher(
+        ManyRegistry(Runtime(), 3), store, Instance(), instance_id="control", stop_delay_seconds=60
+    )
+    publisher.acquire(now=0.0)
+    published_round(publisher, now=0.0)
+    read = sql_served_models.item_from_row
+
+    def fail_for_s1(row):
+        if row["scenario"] == "s1":
+            raise ValueError("the payload of s1 is no JSON")
+        return read(row)
+
+    monkeypatch.setattr(sql_served_models, "item_from_row", fail_for_s1)
+    assert sorted(store.serving_requests.current_requests(["s0", "s1", "s2"])) == ["s0", "s2"]
 
 
 @pytest.mark.unit
