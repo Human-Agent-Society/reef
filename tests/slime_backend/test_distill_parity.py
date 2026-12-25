@@ -309,6 +309,20 @@ def _sharded_worker(rank: int, world: int, rendezvous_file: str, seed: int) -> N
             expected = dense.grad[:, shard]
             assert torch.allclose(local.grad, expected, atol=1e-9), (rank, divergence, local.grad, expected)
 
+        # In float32, with logits far from zero and a student near the teacher, a shard's gradient still matches
+        # the dense one: the value that scales the gradient uses the log-sum-exp that the backward pass uses.
+        offset = (student + 300.0).float()
+        near_teacher = torch.log_softmax(student + 0.05 * teacher, dim=-1).float()
+        for divergence in _DIVERGENCES:
+            dense = offset.clone().requires_grad_(True)
+            token_divergence(dense, near_teacher, divergence=divergence, tp_group=None, tp_world=1).sum().backward()
+            local = offset[:, shard].clone().requires_grad_(True)
+            chunked_token_divergence(
+                local, near_teacher[:, shard], divergence=divergence, chunk_size=2, tp_group=group, tp_world=world
+            ).sum().backward()
+            expected = dense.grad[:, shard]
+            assert torch.allclose(local.grad, expected, rtol=0, atol=1e-6), (rank, divergence, local.grad, expected)
+
         # The top-K representation: the gathered log-probs are replicated, their gradient lands on the owner.
         ids = native_topk_ids(teacher[:, shard], 4, group, world, rank)
         assert ids.tolist() == torch.topk(teacher, 4, dim=-1).indices.tolist()

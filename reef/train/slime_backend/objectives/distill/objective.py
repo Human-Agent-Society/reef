@@ -101,6 +101,18 @@ def chunk_slice(
     return torch.cat([samples[sample_index][start:end] for sample_index, start, end in spans], dim=0).to(work_dtype)
 
 
+def reverse_kl_shard_sums(student_lp: torch.Tensor, teacher_chunk: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Per row of one chunk, the reverse-KL sum and the probability sum of a student normalized over its shard.
+
+    ``student_lp`` is ``[rows, V_local]``: the student's logits minus the shard's rounded log-sum-exp. The rounding
+    makes the probabilities ``exp(student_lp)`` sum to a value near 1, not to 1, so the caller needs their sum too.
+    Returns ``(sum(p * (student_lp - teacher_chunk)), sum(p))``. The chunk-sized temporaries end with the call.
+    """
+    probs = student_lp.exp()
+    prob_sum = probs.sum(dim=-1)
+    return probs.mul_(student_lp - teacher_chunk).sum(dim=-1), prob_sum
+
+
 class ChunkedTokenDivergence(torch.autograd.Function):
     """Per-position full-vocabulary divergence and optional sampled log-prob, chunked with 0 backward collectives.
 
@@ -168,7 +180,7 @@ class ChunkedTokenDivergence(torch.autograd.Function):
         # of ``accum``. Scalars of each row then give the values over all shards.
         shard_lse = torch.empty(rows, dtype=work_dtype, device=device)
         # Rows: 0=the shard's share of the softmax, then the sums of the divergence, and last the raw sampled logit.
-        sum_count = {"forward": 3, "reverse": 1, "jsd": 0}[divergence]
+        sum_count = {"forward": 3, "reverse": 2, "jsd": 0}[divergence]
         accum = torch.zeros((1 + sum_count + int(want_sampled), rows), dtype=work_dtype, device=device)
         for global_start, global_end, spans in spans_list:
             pos = slice(global_start, global_end)
@@ -188,9 +200,9 @@ class ChunkedTokenDivergence(torch.autograd.Function):
                 accum[2, pos] = (teacher_probs * student_lp).sum(dim=-1)
                 accum[3, pos] = (teacher_probs * teacher_chunk).sum(dim=-1)
             else:
-                accum[1, pos] = (
-                    student_lp.exp() * (student_lp - chunk_slice(teacher_samples, spans, work_dtype))
-                ).sum(dim=-1)
+                accum[1, pos], accum[2, pos] = reverse_kl_shard_sums(
+                    student_lp, chunk_slice(teacher_samples, spans, work_dtype)
+                )
         lse_max = shard_lse.clone()
         if tp_world > 1:
             dist.all_reduce(lse_max, op=dist.ReduceOp.MAX, group=tp_group)
@@ -199,7 +211,8 @@ class ChunkedTokenDivergence(torch.autograd.Function):
         if divergence == "forward":
             accum[2] += accum[1] * shard_log_share
         elif divergence == "reverse":
-            accum[1] = accum[0] * (accum[1] + shard_log_share)
+            accum[2] *= accum[0]
+            accum[1] = accum[0] * accum[1] + shard_log_share * accum[2]
         if tp_world > 1:
             dist.all_reduce(accum, op=dist.ReduceOp.SUM, group=tp_group)
         log_share_sum = accum[0].log()
@@ -209,7 +222,11 @@ class ChunkedTokenDivergence(torch.autograd.Function):
             row_scale = accum[1]
             values = accum[3] - accum[2] + row_scale * log_share_sum
         elif divergence == "reverse":
-            values = accum[1] / accum[0] - log_share_sum
+            # The backward pass takes the student's log-probabilities from the rounded ``lse``, and ``values`` is the
+            # scale of its gradient. So ``values`` moves each shard's sums to that same ``lse``. With the unrounded
+            # ``log_share_sum`` the gradient has an error of the rounding of ``lse``, which grows with the logits.
+            lse_over_max = lse - lse_max
+            values = (-lse_over_max).exp() * (accum[1] - lse_over_max * accum[2])
             row_scale = values
         else:
             # The mixture needs the student's probabilities over all shards, so it takes a second pass.
