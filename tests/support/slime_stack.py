@@ -71,6 +71,7 @@ def worker_args(tmp_path: Path, **overrides: object) -> SlimeArguments:
         "megatron_to_hf_mode": "raw",
         "ref_load": None,
         "start_rollout_id": 0,
+        "use_critic": False,
         "critic_save": None,
         "critic_save_interval": 1,
         "critic_steps_per_actor": None,

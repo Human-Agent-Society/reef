@@ -27,7 +27,13 @@ from tests.support.chat_templates import CharTemplate
 from tests.support.grouped_pg import PG_FAMILY, PgAlgorithm
 from tests.support.job_data import job_data_ref
 from tests.support.objectives import SLIME_ALGORITHMS
-from tests.support.slime_component import FakeTrainGroup, RecordingBatchProcessor, checkpoint_storage, finished
+from tests.support.slime_component import (
+    FakeTrainGroup,
+    RecordingBatchProcessor,
+    checkpoint_storage,
+    finished,
+    install_slime_parser_stubs,
+)
 from tests.support.slime_stack import Stack, batch_for, parameters, worker_args
 from tests.support.trajectories import policy_trajectory
 
@@ -62,6 +68,7 @@ from reef.train.slime_backend.jobs import DRIVER_ERROR_FILE, ROLLOUT_FILE, conti
 from reef.train.slime_backend.objectives.base import SlimeAlgorithm, TrainResult
 from reef.train.slime_backend.objectives.distill import algorithm as distill_algorithm
 from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
+from reef.train.slime_backend.objectives.opd.algorithm import OpdSettings
 from reef.train.slime_backend.objectives.sft import SftAlgorithm
 from reef.train.slime_backend.parameters import SlimeJobParameters
 from reef.train.slime_backend.reef_adapters import startup
@@ -682,6 +689,139 @@ def test_restarted_workers_continue_from_the_checkpoint_they_loaded_and_refuse_t
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize(
+    ("start_rollout_id", "no_load_optim", "reported"),
+    # Slime sets --no-load-optim also for the startup weights, which have no optimizer state to lose.
+    [(3, True, 1), (3, False, None), (0, True, None)],
+)
+def test_the_first_job_after_a_load_without_the_optimizer_state_reports_that_adam_restarted(
+    tmp_path, stacks, start_rollout_id, no_load_optim, reported
+) -> None:
+    stack = stacks(tmp_path, start_rollout_id=start_rollout_id, no_load_optim=no_load_optim)
+    SlimeStart(2, None, {}, None).write(tmp_path / "reef-starts" / "rollout_2")
+
+    first, second = stack.run("sft", step=0), stack.run("sft", step=1)
+
+    assert first.state == "finished" and first.metrics.get("optimizer_restarted") == reported
+    # The next job on the same workers continues the first one's optimizer state.
+    assert second.state == "finished" and "optimizer_restarted" not in second.metrics
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("override", ["no_load_optim", "finetune"])
+def test_an_actors_override_that_restarts_adam_is_reported(tmp_path, stacks, override) -> None:
+    install_slime_parser_stubs()
+    pytest.importorskip("slime.utils.arguments", reason="requires the Slime runtime")
+    role_config = tmp_path / "megatron.yaml"
+    # Slime reads the file as YAML, which JSON is.
+    role_config.write_text(
+        json.dumps({"megatron": [{"name": "actor", "role": "actor", "overrides": {override: True}}]})
+    )
+    # The job's own arguments load the optimizer state of rollout 2.
+    stack = stacks(tmp_path, start_rollout_id=3, no_load_optim=False, megatron_config_path=str(role_config))
+    SlimeStart(2, None, {}, None).write(tmp_path / "reef-starts" / "rollout_2")
+
+    status = stack.run("sft", step=0)
+
+    assert status.state == "finished" and status.metrics["optimizer_restarted"] == 1
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("error", [RuntimeError("a worker died"), TimeoutError("a worker did not answer")])
+def test_the_next_job_on_the_same_workers_needs_all_of_them_and_a_new_run_of_the_algorithm(
+    tmp_path, stacks, error
+) -> None:
+    stack = stacks(tmp_path, critic=True, loss_family="sao")
+    stack.group.check_health = stack.critic.check_health = lambda: None
+    bound = stack.component.algorithm
+
+    stack.component.prepare_next_job()
+
+    assert type(stack.component.algorithm) is type(bound) and stack.component.algorithm is not bound
+
+    def lost_worker() -> None:
+        raise error
+
+    for group in (stack.group, stack.critic):
+        group.check_health = lost_worker
+        with pytest.raises(type(error), match=str(error)):
+            stack.component.prepare_next_job()
+        group.check_health = lambda: None
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("failure", [None, "bind", "close"])
+def test_the_algorithm_of_each_job_is_closed_once(tmp_path, stacks, monkeypatch, failure) -> None:
+    bound: list[SftAlgorithm] = []
+
+    class ClientFamily(SftAlgorithm):
+        """Each bound object owns a client, as with a teacher engine."""
+
+        closes = 0
+
+        def bind(self, config=None, *, critic_steps_per_actor=None, critic_only_steps=0):
+            if failure == "bind" and bound:
+                raise RuntimeError("failed bind")
+            bound.append(ClientFamily())
+            return bound[-1]
+
+        def close(self):
+            self.closes += 1
+            if failure == "close" and self is bound[0]:
+                raise RuntimeError("failed close")
+
+    monkeypatch.setattr(slime_runner, "resolve_loss_family", lambda name: ClientFamily())
+    stack = stacks(tmp_path)
+    stack.group.check_health = lambda: None
+    if failure is None:
+        stack.component.prepare_next_job()
+        assert [algorithm.closes for algorithm in bound] == [1, 0] and stack.component.algorithm is bound[1]
+    else:
+        with pytest.raises(RuntimeError, match=f"failed {failure}"):
+            stack.component.prepare_next_job()
+
+    # The driver closes the runner after its last job, and after an error above. It then has no other error.
+    stack.component.close()
+    assert [algorithm.closes for algorithm in bound] == ([1] if failure == "bind" else [1, 1])
+
+
+@pytest.mark.unit
+def test_an_algorithm_that_all_jobs_share_stays_open_until_the_runner_closes(tmp_path, stacks, monkeypatch) -> None:
+    closed: list[SlimeAlgorithm] = []
+
+    class SharedFamily(SftAlgorithm):
+        def close(self):
+            closed.append(self)
+
+    shared = SharedFamily()
+    monkeypatch.setattr(slime_runner, "resolve_loss_family", lambda name: shared)
+    stack = stacks(tmp_path)
+    stack.group.check_health = lambda: None
+    for _ in range(2):
+        stack.component.prepare_next_job()
+        assert stack.component.algorithm is shared and not closed
+    stack.component.close()
+    assert closed == [shared]
+
+
+@pytest.mark.unit
+def test_the_next_job_replaces_the_client_of_the_teacher_engine(tmp_path, stacks) -> None:
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "qwen3", "vocab_size": 8}))
+    stack = stacks(tmp_path, loss_family="opd")
+    stack.group.check_health = lambda: None
+    stack.component.loss_family_config = OpdSettings(
+        teacher_url="http://teacher:30001", teacher_model_path=str(tmp_path)
+    )
+    clients = []
+    for _ in range(2):
+        stack.component.prepare_next_job()
+        clients.append(stack.component.algorithm.teacher.client)
+    assert [client.is_closed for client in clients] == [True, False]
+    stack.component.close()
+    assert clients[1].is_closed
+
+
+@pytest.mark.unit
 def test_a_queued_job_whose_start_the_workers_left_fails_when_it_runs(tmp_path, stacks) -> None:
     stack = stacks(tmp_path)
     # Both jobs named the startup weights when they were submitted; the first one moved the workers on.
@@ -849,6 +989,76 @@ def test_a_symlinked_checkpoint_fails_the_job(tmp_path, stacks, monkeypatch) -> 
 
     assert status.state == "failed" and "missing or unsafe" in status.error
     assert status.checkpoints == ()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("failing", [None, "save", "record"])
+def test_an_opsd_job_trains_a_rollout_only_after_the_last_one_is_saved_and_recorded(
+    tmp_path, stacks, monkeypatch, failing
+) -> None:
+    stack = stacks(tmp_path, loss_family="opsd")
+    calls = {
+        "train": (stack.group, "async_train"),
+        "save": (stack.group, "save_model"),
+        "record": (stack.component, "save_checkpoint"),
+    }
+    made: list[str] = []
+
+    def watched(name, call):
+        def run_call(*arguments, **options):
+            made.append(name)
+            if name == failing:
+                raise RuntimeError(f"{name} failed")
+            return call(*arguments, **options)
+
+        return run_call
+
+    for name, (owner, attribute) in calls.items():
+        monkeypatch.setattr(owner, attribute, watched(name, getattr(owner, attribute)))
+    stack.component.submit(
+        TrainingJob(
+            "job-0",
+            "slime",
+            stack.component.base_start,
+            job_data_ref(batch_for(0, rewards=(1.0, 1.0, 1.0))),
+            {**parameters("opsd"), "save_interval": 2},
+            scenario="s",
+        )
+    )
+    status = finished(stack.component, "job-0")
+
+    # The interval counts optimizer steps. The three steps are two rollouts, and each one has a checkpoint.
+    step_sizes = [call["external_step_sizes"] for call in stack.processor.calls]
+    if failing is None:
+        assert status.state == "finished", status.error
+        assert made == ["train", "save", "record", "train", "save", "record"]
+        assert step_sizes == [[1, 1], [1]]
+        assert [checkpoint.step for checkpoint in status.checkpoints] == [2, 3]
+    else:
+        assert status.state == "failed" and f"{failing} failed" in status.error
+        assert made == ["train", "save", "record"][: 2 if failing == "save" else 3]
+        assert step_sizes == [[1, 1]] and status.checkpoints == ()
+
+
+@pytest.mark.unit
+def test_opsd_has_no_job_whose_rollouts_can_stay_unsaved(tmp_path, stacks) -> None:
+    # Only Slime's own loop trains a rollout after one without a checkpoint. It runs dataset jobs and task jobs.
+    stack = stacks(tmp_path, loss_family="opsd", rollout_group=SimpleNamespace(close=lambda: None))
+    (tmp_path / "task").mkdir()
+    for data, own_loop in (
+        (JobData("dataset"), {"dataset": {"path": "/data/a.jsonl"}}),
+        (JobData("tasks", (TaskSample(tmp_path / "task"),)), {"harbor": {}}),
+    ):
+        job = TrainingJob(
+            "job-0",
+            "slime",
+            stack.component.base_start,
+            job_data_ref(data),
+            {**parameters("opsd"), **own_loop, "save_interval": 2},
+            scenario="s",
+        )
+        with pytest.raises(ValueError, match="needs the 'slime' loss family"):
+            stack.component.check_job(job)
 
 
 @pytest.mark.unit
@@ -1574,6 +1784,15 @@ def test_the_rollout_group_starts_before_the_workers_and_they_train_on_its_gpus(
         start_slime_runner(settings(), *first_job(tmp_path), serving=True)
     assert events == ["start", "rollout-start:session-lease", "adopt:session-bundles", "rollout-close", "close"]
 
+    def failed_detach(group):
+        raise RuntimeError("could not detach")
+
+    monkeypatch.setattr(RolloutGroup, "close", failed_detach)
+    events.clear()
+    with pytest.raises(RuntimeError, match="could not detach") as raised:
+        start_slime_runner(settings(), *first_job(tmp_path), serving=True)
+    assert "workers failed to start" in str(raised.value.__context__) and events[-1] == "close"
+
 
 @pytest.mark.unit
 def test_a_scenario_s_serving_session_replaces_the_session_of_another_scenario(tmp_path, monkeypatch) -> None:
@@ -1596,6 +1815,34 @@ def test_a_scenario_s_serving_session_replaces_the_session_of_another_scenario(t
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("recorded", ["rollout:own", "rollout:other"])
+def test_a_new_session_waits_for_the_processes_of_a_recorded_one_whose_owner_ended(
+    tmp_path, monkeypatch, recorded
+) -> None:
+    record = {"session": recorded, "lease": "0" * 32}
+    write_json(tmp_path / SERVING_FILE, record)
+    retired: list[str] = []
+
+    def retire(lease, nodes):
+        # No new lease hides the old one before its processes ended.
+        assert read_json(tmp_path / SERVING_FILE) == record
+        retired.append(lease)
+        if len(retired) == 1:
+            raise TimeoutError("a process did not end")
+
+    monkeypatch.setattr(slime_runner, "serving_session", lambda args: "rollout:own")
+    monkeypatch.setattr(slime_runner, "serving_exists", lambda session: False)
+    monkeypatch.setattr(slime_runner, "dispose_serving", lambda session, timeout_s: None)
+    monkeypatch.setattr(slime_runner, "retire_lease", retire)
+    with pytest.raises(TimeoutError):
+        slime_runner.serving_record(SimpleNamespace(), tmp_path)
+    assert read_json(tmp_path / SERVING_FILE) == record
+    lease = slime_runner.serving_record(SimpleNamespace(), tmp_path)
+    assert lease != record["lease"] and retired == [record["lease"]] * 2
+    assert read_json(tmp_path / SERVING_FILE) == {"session": "rollout:own", "lease": lease}
+
+
+@pytest.mark.unit
 def test_a_job_without_the_serving_session_places_itself_and_starts_no_engines(
     tmp_path, build_calls, monkeypatch
 ) -> None:
@@ -1615,6 +1862,84 @@ def test_a_failed_worker_start_closes_the_resources(tmp_path, build_calls) -> No
     with pytest.raises(RuntimeError, match="workers failed to start"):
         start_slime_runner(settings(), *first_job(tmp_path))
     assert build_calls["events"] == ["start", "close"]
+
+
+@pytest.mark.unit
+# SIGTERM raises SystemExit in the driver.
+@pytest.mark.parametrize("error", [RuntimeError("a node does not answer"), SystemExit(15)])
+def test_a_failed_worker_start_reports_that_its_release_failed(tmp_path, build_calls, monkeypatch, error):
+    def fail_to_close(resources):
+        raise error
+
+    build_calls["group_error"] = True
+    monkeypatch.setattr(build_calls["resources_class"], "close", fail_to_close)
+    with pytest.raises(type(error)) as raised:
+        start_slime_runner(settings(), *first_job(tmp_path))
+    assert raised.value is error and "workers failed to start" in str(error.__context__)
+
+    workers = slime_runner.SlimeWorkers()
+    with pytest.raises(RuntimeError, match="workers failed to start"):
+        workers.start(settings(), *first_job(tmp_path))
+    with pytest.raises(type(error)):
+        workers.close()
+    # A second call confirms nothing.
+    workers.close()
+    assert not workers.is_released
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("release_error", [None, RuntimeError("the workers did not end")])
+@pytest.mark.parametrize("error", [RuntimeError("the client did not close"), SystemExit(15)])
+def test_the_report_of_a_release_does_not_depend_on_the_algorithms_close(
+    tmp_path, build_calls, monkeypatch, caplog, error, release_error
+):
+    def fail_to_close():
+        raise error
+
+    workers = slime_runner.SlimeWorkers()
+    runner = workers.start(settings(), *first_job(tmp_path))
+    monkeypatch.setattr(runner.algorithm, "close", fail_to_close)
+    actor, critic = build_calls["groups"]
+    critic.release_error = release_error
+
+    is_interrupted = isinstance(error, SystemExit)
+    raised = release_error or (error if is_interrupted else None)
+    if raised is None:
+        workers.close()
+    else:
+        with pytest.raises(type(raised), match=str(raised)):
+            workers.close()
+
+    # Each release ran, also after an interruption. Only a call that completed confirms the release.
+    assert (actor.events[-1], critic.events[-1], build_calls["events"][-1]) == ("release", "release", "close")
+    assert workers.is_released is (raised is None)
+    assert ("the client did not close" in caplog.text) is not is_interrupted
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("interrupted", ["reservation of the GPUs", "start of the workers", "return of the runner"])
+def test_the_workers_release_what_an_interrupted_start_took(tmp_path, build_calls, monkeypatch, interrupted):
+    target, name = {
+        "reservation of the GPUs": (build_calls["resources_class"], "start"),
+        "start of the workers": (slime_runner, "create_train_groups"),
+        "return of the runner": (slime_runner.SlimeWorkers, "start"),
+    }[interrupted]
+    complete = getattr(target, name)
+
+    def interrupt(*arguments, **options):
+        complete(*arguments, **options)
+        # SIGTERM raises SystemExit in the driver before the caller gets the result.
+        raise SystemExit(15)
+
+    monkeypatch.setattr(target, name, interrupt)
+    workers = slime_runner.SlimeWorkers()
+    assert workers.is_released
+    with pytest.raises(SystemExit):
+        workers.start(settings(), *first_job(tmp_path))
+    assert not workers.is_released and build_calls["events"] == ["start"]
+    workers.close()
+    workers.close()
+    assert workers.is_released and build_calls["events"] == ["start", "close"]
 
 
 @pytest.mark.unit

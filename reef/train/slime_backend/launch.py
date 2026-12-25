@@ -4,7 +4,7 @@ Slime trains in the Reef server's process: the runtime factory builds a
 ``SlimeTrainingComponent`` that owns its Ray session and training workers.
 Serving is not Slime's: the deployment's ``inference`` section configures it
 (``reef.deploy.server.serving``), and an activated checkpoint reaches the
-serving engines as files. Each job runs in a driver of its own, which Slime
+serving engines as files. A job runs in a driver process, which Slime
 places. Slime's native options in ``training.options`` reach it unread,
 including those of the rollout engines that a task job's rollouts call
 (``rollout-num-gpus``, ``colocate``, ``sglang-*``); only their relative paths
@@ -118,7 +118,7 @@ def teacher_process(settings: Mapping[str, Any]) -> dict[str, Any] | None:
 
 
 class SlimeDeployment(TrainingDeployment):
-    """Train each job with Slime in a driver of its own; the inference section serves its activated checkpoints."""
+    """Train each job with Slime in a driver process; the inference section serves its activated checkpoints."""
 
     supports_teacher_engine = True
     trains_scenario_models = True
