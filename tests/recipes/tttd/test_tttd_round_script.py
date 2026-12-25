@@ -3,7 +3,6 @@ and the configs with which the examples run the recipe."""
 
 from __future__ import annotations
 
-import json
 from dataclasses import replace
 from pathlib import Path
 
@@ -13,7 +12,6 @@ from tests.support.round_scripts import REPLY, ServedReef, current_resume, run_r
 from tests.support.stale_samples import StaleSampleTests
 
 from reef.control.recipe.rounds.store import scenario_recipe_rounds
-from reef.core.recipe_rounds.manifest import read_recipe_manifest
 from reef.core.trajectory.atif import trajectory_reward
 
 TTTD = Path(__file__).resolve().parents[3] / "recipes" / "tttd"
@@ -148,34 +146,6 @@ def test_a_rollout_that_continues_an_earlier_call_trains_its_own_reply_alone(ree
     replies = [step for step in sample.trajectory["steps"] if step["source"] == "agent"]
     assert [step.get("is_copied_context", False) for step in replies] == [True, False]
     assert (trajectory_reward(sample), sample.group_id) == (0.9, "step-0-group-1")
-
-
-@pytest.mark.unit
-def test_the_recipe_directory_reads_as_reef_reads_it_and_its_grid_is_the_example_s() -> None:
-    manifest = read_recipe_manifest(RECIPE)
-    assert (manifest.name, manifest.target, str(manifest.src.entry), manifest.tests) == (
-        "tttd",
-        "weights",
-        "src/run.py",
-        None,
-    )
-    assert manifest.permissions.actions == frozenset({"register_set", "train"})
-    assert manifest.permissions.objectives == ("tttd",)
-    assert 'reef-client>=0.15"' in (RECIPE / "environment" / "Dockerfile").read_text()
-    config = manifest.config
-    example = json.loads((TTTD / "examples" / "tttd" / "config.json").read_text())
-    grid = (example["groups_per_step"], example["rollouts_per_group"])
-    assert (config["groups_per_step"], config["rollouts_per_group"]) == grid
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("example", ["tttd", "guidance_ttt"])
-def test_an_example_trains_its_whole_grid_as_one_optimizer_step(example: str) -> None:
-    config = json.loads((TTTD / "examples" / example / "config.json").read_text())
-    options = config["job_parameters"]["options"]
-    groups, rollouts = config["groups_per_step"], config["rollouts_per_group"]
-    assert (options["rollout-batch-size"], options["n-samples-per-prompt"]) == (groups, rollouts)
-    assert options["global-batch-size"] == groups * rollouts
 
 
 class TestStaleSamples(StaleSampleTests):

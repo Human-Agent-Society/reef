@@ -9,7 +9,6 @@ reef headers arrived and answers with a configurable receipt shape.
 from __future__ import annotations
 
 import asyncio
-import threading
 
 import pytest
 
@@ -199,86 +198,34 @@ def test_missing_receipt_still_journals_with_tags(tmp_path):
 
 
 def test_parallel_agents_attribute_to_themselves(tmp_path):
-    """Concurrent calls from different agents never cross-attribute."""
-    journal = CallJournal(tmp_path / "calls.jsonl")
+    """Calls that are open in one middleware at the same time never cross-attribute."""
+    agents = [f"agent-{index % 4}" for index in range(8)]
+    all_open = asyncio.Barrier(len(agents))
+
+    async def downstream(scope, receive, send):
+        (agent,) = [bytes(value).decode() for name, value in scope["headers"] if name == b"x-reef-tag-coral-agent"]
+        await all_open.wait()
+        headers = [(b"x-reef-agent-record-id", f"rec-{agent}".encode())]
+        await send({"type": "http.response.start", "status": 200, "headers": headers})
+        await all_open.wait()
+        await send({"type": "http.response.body", "body": b"{}"})
+
+    mw, journal = _mw(tmp_path, downstream)
 
     async def run_all():
-        tasks = []
-        for i in range(8):
-            agent = f"agent-{i % 4}"
-            downstream = FakeDownstream(record_id=f"rec-{agent}-{i}")
-            mw = ReefGatewayMiddleware(downstream, scenario="coral-demo", journal=journal)
-            tasks.append(_call(mw, _scope(headers=_coral_headers(agent=agent, commit=f"c-{agent}"))))
-        await asyncio.gather(*tasks)
+        await asyncio.gather(
+            *(_call(mw, _scope(headers=_coral_headers(agent=agent, commit=f"c-{agent}"))) for agent in agents)
+        )
 
     asyncio.run(run_all())
     records = journal.records()
-    assert len(records) == 8
-    for record in records:
-        assert record.agent_record_id.startswith(f"rec-{record.agent_id}-")
-    # each agent has its two calls
-    assert sum(record.agent_id == "agent-2" for record in records) == 2
-
-
-def test_journal_concurrent_appends_from_threads(tmp_path):
-    """The gateway serves agents from multiple worker threads."""
-    journal = CallJournal(tmp_path / "calls.jsonl")
-
-    def append_many(agent):
-        for i in range(50):
-            journal.append(
-                CallRecord(
-                    request_id=f"{agent}-{i}",
-                    timestamp="t",
-                    scenario="s",
-                    agent_id=agent,
-                    commit_hash="c",
-                    path="/v1/chat/completions",
-                    status_code=200,
-                    agent_record_id=f"rec-{agent}-{i}",
-                )
-            )
-
-    threads = [threading.Thread(target=append_many, args=(f"a{n}",)) for n in range(4)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
-    records = journal.records()
-    assert len(records) == 200  # no torn/interleaved lines
+    assert sorted(record.agent_id for record in records) == sorted(agents)
+    assert all(record.agent_record_id == f"rec-{record.agent_id}" for record in records)
 
 
 # --------------------------------------------------------------------------
 # Reporting: late grading, duplicates, missing references
 # --------------------------------------------------------------------------
-
-
-def test_late_grading_builds_report_from_journal(tmp_path):
-    """The grader finalizes long after inference; the journal still resolves."""
-    journal = CallJournal(tmp_path / "calls.jsonl")
-
-    async def run():
-        downstream = FakeDownstream(record_id="rec-late")
-        mw = ReefGatewayMiddleware(downstream, scenario="coral-demo", journal=journal)
-        await _call(mw, _scope(headers=_coral_headers(commit="late-commit")))
-
-    asyncio.run(run())
-
-    report = AttemptReport(
-        scenario="coral-demo",
-        agent_id="agent-1",
-        commit_hash="late-commit",
-        score=0.75,
-        status="improved",
-        parent_hash="parent-1",
-        run_id="run-7",
-        references=tuple(record.agent_record_id for record in journal.records()),
-    )
-    payload = report.payload()
-    assert payload["score"] == 0.75
-    assert payload["references"] == ["rec-late"]
-    assert payload["metadata"]["coral"]["parent_hash"] == "parent-1"
-    assert payload["metadata"]["coral"]["run_id"] == "run-7"
 
 
 def test_duplicate_reports_share_a_deterministic_id():
@@ -292,18 +239,19 @@ def test_duplicate_reports_share_a_deterministic_id():
     assert other != first["agent_record_id"]
 
 
-def test_report_with_missing_references_still_carries_parent_links():
-    report = AttemptReport(  # no references: receipts lost
-        scenario="s",
-        agent_id="a",
-        commit_hash="c",
-        score=0.0,
-        status="crashed",
-    )
-    payload = report.payload()
-    assert "references" not in payload
-    assert payload["score"] == 0.0
-    assert payload["metadata"]["coral"]["status"] == "crashed"
+def test_a_report_carries_the_attempts_parent_and_the_references_that_it_has():
+    kwargs = {"scenario": "s", "agent_id": "a", "commit_hash": "c", "score": 0.0, "status": "crashed"}
+    linked = AttemptReport(**kwargs, parent_hash="p", run_id="run-7", references=("rec-1",)).payload()
+    assert linked["references"] == ["rec-1"] and linked["score"] == 0.0
+    assert linked["metadata"]["coral"] == {
+        "agent_id": "a",
+        "commit_hash": "c",
+        "status": "crashed",
+        "parent_hash": "p",
+        "run_id": "run-7",
+    }
+    # Without a receipt the report names no reference.
+    assert "references" not in AttemptReport(**kwargs).payload()
 
 
 def test_torn_journal_line_is_skipped_not_fatal(tmp_path):

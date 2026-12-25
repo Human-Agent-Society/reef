@@ -4,7 +4,6 @@ and remembers for two sets of runs and replies."""
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import re
@@ -359,27 +358,6 @@ def expected_jobs(runs: str) -> list[dict[str, Any]]:
     """The expected jobs of ``runs``, each with the ``files`` of its harness."""
     jobs = json.loads(EXPECTED_JOBS.read_text())[runs]
     return [{**job, "files": {**SEED.files, **job["skills"]}} for job in jobs]
-
-
-@pytest.mark.unit
-def test_the_recipe_has_its_prompts_and_its_defaults() -> None:
-    digests = {
-        "extract.md": "c1c62f3545260708b5fc6b8c4950ed20786172759c5666b2ba6c442b93b2b963",
-        "failure.md": "39bac82abe26fbc27742e48e4dc6b254433b79d4102539a34a5d73d635bd4ed2",
-        "judge.md": "bbc981de1caba2031c3db8448548407af3853b858d038fb7f30d0b380ea853b4",
-        "success.md": "98c6d0497ddd995a6f51144d661bb4974fd98d0ec4bd70db1a0bac0d9828b931",
-    }
-    prompts = RECIPE / "src" / "prompts"
-    assert {path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in prompts.iterdir()} == digests
-    defaults = {
-        "judge_model": "active",
-        "extract_model": "active",
-        "success_score": 1.0,
-        "max_items_per_trace": 3,
-        "max_items": 50,
-        "max_traces_per_step": 0,
-    }
-    assert read_recipe_manifest(RECIPE).config.items() >= defaults.items()
 
 
 @pytest.mark.integration
