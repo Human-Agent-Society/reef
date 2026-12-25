@@ -335,9 +335,13 @@ def object_json(members: Mapping[str, Any], encoded: Mapping[str, Sequence[bytes
 def record_json(content: Mapping[str, Any], request_values: RequestValues) -> list[bytes] | None:
     """The parts of the UTF-8 ``canonical_json`` of the record content ``content``, with each request message encoded
     by ``request_values``. None when the payload has no message list, or holds something that ``canonical_json`` must
-    judge itself: a key that is no string, or a message that is no JSON or is too deep for pickle."""
+    judge itself: a payload that is no ``dict``, a key that is no string, or a message that is no JSON or is too deep
+    for pickle."""
     payload = content.get("payload")
-    if not isinstance(payload, Mapping) or not all(isinstance(key, str) for key in payload):
+    # ``canonical_json`` takes only a ``dict`` as an object, and writes a key that is no string as a string.
+    if not isinstance(payload, dict) or not all(
+        isinstance(key, str) for members in (content, payload) for key in members
+    ):
         return None
     shape = call_shape(payload)
     if shape is None:

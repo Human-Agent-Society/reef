@@ -70,7 +70,7 @@ def trajectory_batches[T](values: Iterable[tuple[T, int]]) -> Iterator[list[T]]:
 class PendingCreate:
     """A ``create`` call whose rows are ready, and that waits for a transaction that writes them. ``parents`` holds
     the stored nodes that can be the parent of a node in ``calls`` (``TrajectoryNodes.candidates``), read before the
-    lock. ``expected_instance_ids`` is None, or the instance of each stored set that the transaction checks before it
+    lock; the transaction uses them when this is its only create with calls. ``expected_instance_ids`` is None, or the instance of each stored set that the transaction checks before it
     writes the rows (``check_expected_instances``)."""
 
     prepared: list[tuple[NewItem, dict[str, Any], str]]
@@ -330,7 +330,6 @@ class ItemWrites:
         prepared = [entry for pending in batch for entry in pending.prepared]
         values: dict[str, dict[str, Any]] = {}
         calls: dict[str, NewNode] = {}
-        parents: dict[tuple[str, str], dict[int, ParentCandidate]] = {}
         first: dict[str, PendingCreate] = {}
         for pending in batch:
             for item_id, value in pending.values.items():
@@ -338,8 +337,11 @@ class ItemWrites:
                 first.setdefault(item_id, pending)
             for item_id, call in pending.calls.items():
                 calls.setdefault(item_id, call)
-            for key, found in pending.parents.items():
-                parents.setdefault(key, {}).update((candidate.sequence, candidate) for candidate in found)
+        # The candidates that a create read hold only the nodes that its own calls can take (``candidates``), as of
+        # its read. Another create of the batch can need a node that that read left out, so a batch of several
+        # creates with calls reads its candidates in the transaction.
+        with_calls = [pending for pending in batch if pending.calls]
+        parents = with_calls[0].parents if len(with_calls) == 1 else None
         with transaction as connection:
             holds = self.item_uses.lock_uses(connection, owner, [metadata for _, metadata, _ in prepared])
             # The items of each checked set name it, so lock_uses took HOLDS_LOCK, and no stored set changes here.
@@ -368,7 +370,7 @@ class ItemWrites:
                     for item_id, sequence in sorted(sequences.items(), key=lambda pair: pair[1])
                     if item_id in calls
                 ],
-                {key: list(found.values()) for key, found in parents.items()},
+                parents,
             )
             # Check every create against the first row for this ID, including concurrent retries. A conflict rolls
             # back all inserts of this batch.

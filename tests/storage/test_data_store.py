@@ -13,6 +13,7 @@ from contextlib import closing
 from dataclasses import asdict, replace
 from itertools import batched
 from pathlib import Path
+from types import MappingProxyType
 
 import pytest
 import sqlalchemy
@@ -1287,6 +1288,28 @@ def test_the_digest_of_a_record_is_the_digest_of_its_json(payload):
     values = RecentRequestValues()
     digests = {record_digest(content, values) for _ in range(2)}
     assert digests == {json_digest({key: value for key, value in content.items() if key != "created_at"})}
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        {"payload": MappingProxyType({"messages": [{"role": "user", "content": "x"}]})},
+        {"payload": {"messages": [{"role": "user", "content": "x"}]}, 1: "a key that is no string"},
+    ],
+)
+def test_a_record_that_json_refuses_or_rewrites_has_the_outcome_of_its_json(content):
+    """``canonical_json`` refuses a mapping that is no ``dict`` and writes a key that is no string as a string. A
+    digest from kept encodings gives the same outcome."""
+    try:
+        expected: str | type[TypeError] = json_digest(content)
+    except TypeError:
+        expected = TypeError
+    for values in (None, RecentRequestValues()):
+        if expected is TypeError:
+            with pytest.raises(TypeError):
+                record_digest(content, values)
+        else:
+            assert record_digest(content, values) == expected
 
 
 def test_the_digest_of_a_longer_conversation_encodes_only_its_new_messages(monkeypatch):
@@ -3563,6 +3586,37 @@ def test_a_hold_is_made_only_while_its_expected_set_instance_is_current(store, t
 
     # No expected instance checks nothing, also for a set that only the metadata of its items names.
     assert store.holds.hold("acme", "coding", "benchmark", "plain", "eval").item_count == 1
+
+
+def test_creates_written_together_find_the_parents_that_each_needs(store):
+    """A create read its candidates before two calls of one request were stored; a later create read them after,
+    for a call that needs only the newest. Written in one transaction, the first create still finds the older call,
+    whose reply its call resends."""
+
+    def responses_call(record_id: str, messages: list[dict[str, object]], reply: str) -> NewItem:
+        output = [{"type": "message", "role": "assistant", "content": reply}]
+        return record_item(
+            AgentRecord.create(
+                scenario="coding",
+                request_type=RequestType.INFERENCE,
+                payload={"model": "m", "input": messages, "response": {"output": output}},
+                agent_record_id=record_id,
+            )
+        )
+
+    task = [{"role": "user", "content": "task"}]
+    resent = [*task, {"type": "message", "role": "assistant", "content": "older reply"}, *task]
+    writes = store.item_writes
+    early = writes.prepare_create("acme", [responses_call("resends", resent, "last")], None)
+    store.create("acme", [responses_call("older", task, "older reply")])
+    store.create("acme", [responses_call("newest", task, "newest reply")])
+    late = writes.prepare_create("acme", [responses_call("repeats", task, "again")], None)
+    group = ("acme", frozenset({"coding"}))
+    writes.waiting[group] = [early, late]
+    writes.commit_group(group)
+    assert not writes.waiting
+    links = store.record_links("acme", ["coding/resends", "coding/repeats"])
+    assert links["coding/resends"].parent == "coding/older"
 
 
 def test_a_stale_set_instance_in_a_shared_transaction_refuses_only_its_own_create(store, monkeypatch):
