@@ -9,6 +9,7 @@ from __future__ import annotations
 import contextlib
 import http.client
 import json
+import socket
 import threading
 import urllib.request
 from collections.abc import Iterator, Mapping
@@ -17,6 +18,9 @@ from typing import Any, ClassVar
 
 import pytest
 
+from tests.support.polling import became_true
+
+from reef.execution.sandbox.relay import Relay
 from reef.harness.capture import CaptureProxy, SharedCaptureProxy
 from reef.harness.gateway import AgentGateway, ModelCalls
 from reef.harness.runs.model_binding import ModelBinding
@@ -112,6 +116,37 @@ def test_the_gateway_sends_its_calls_on_one_connection_and_closes_it_when_it_sto
         assert (Upstream.requests, Upstream.connections) == (10, 2)
     finally:
         gateway.stop()
+
+
+@pytest.mark.parametrize("server", ["shared proxy", "gateway", "relay in a sandbox", "relay tunnel"])
+def test_a_connection_of_an_agent_sends_each_write_of_a_reply_at_once(server: str) -> None:
+    """These servers keep an agent's connection and write a reply in two parts or more. With Nagle's algorithm on, a
+    part waits for the agent's acknowledgement of the part before it, which an agent that waits for the reply delays
+    by about 40 ms: a call through a relay in a sandbox took 86 ms on one machine, and 1.4 ms without it."""
+    handler = {
+        "shared proxy": lambda: SharedCaptureProxy().build_shared_handler(),
+        "gateway": lambda: AgentGateway(
+            ModelBinding("http://127.0.0.1:1", "bound", "key", api="openai"), Calls()
+        ).handler_class(),
+        "relay in a sandbox": lambda: Relay("secret").local_handler(),
+        "relay tunnel": lambda: Relay("secret").tunnel_handler(),
+    }[server]()
+    no_delay: list[int] = []
+
+    def setup(self: BaseHTTPRequestHandler) -> None:
+        handler.setup(self)
+        no_delay.append(self.connection.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY))
+
+    listening = ThreadingHTTPServer(("127.0.0.1", 0), type("Seen", (handler,), {"setup": setup}))
+    listening.daemon_threads = True
+    threading.Thread(target=listening.serve_forever, daemon=True).start()
+    try:
+        with socket.create_connection(listening.server_address[:2]):
+            assert became_true(lambda: bool(no_delay))
+    finally:
+        listening.shutdown()
+        listening.server_close()
+    assert no_delay[0] != 0
 
 
 def test_the_shared_proxy_sends_the_calls_of_every_trial_on_one_connection(upstream: str) -> None:
