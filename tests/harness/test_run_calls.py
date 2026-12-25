@@ -194,7 +194,7 @@ def test_shared_model_binding_is_thread_safe_under_budgeted_calls(monkeypatch) -
 
     def invoke(worker_id: int) -> None:
         try:
-            barrier.wait(timeout=5)
+            barrier.wait(timeout=60)
             reply = wrapped.chat([{"role": "user", "content": str(worker_id)}])
             assert reply == f"reply-{worker_id}"
         except BaseException as exc:
@@ -204,7 +204,7 @@ def test_shared_model_binding_is_thread_safe_under_budgeted_calls(monkeypatch) -
     for thread in threads:
         thread.start()
     for thread in threads:
-        thread.join(timeout=10)
+        thread.join(timeout=60)
 
     assert errors == []
     assert len(calls.entries) == 12

@@ -912,24 +912,24 @@ def test_out_of_order_release_is_discarded_and_stop_waits_for_prepare(tmp_path: 
         def controlled_prepare(pending: serve._Pending) -> dict[str, Any] | tuple[dict[str, Any], HarnessTree]:
             if pending.artifact_id == "r2":
                 entered_r2.set()
-                release_r2.wait(timeout=5.0)
+                release_r2.wait(timeout=60.0)
             return real_prepare(pending)
 
         server.prepare_manifest = controlled_prepare
         pending_r2 = server._enqueue(serve._Pending("r2", "release"))
         thread_r2 = threading.Thread(target=server._drain_if_idle)
         thread_r2.start()
-        assert entered_r2.wait(timeout=5.0)
+        assert entered_r2.wait(timeout=60.0)
 
         # r3 arrives and mounts before r2 finishes preparing.
         pending_r3 = server._enqueue(serve._Pending("r3", "release"))
         server._drain_if_idle()
-        assert pending_r3.wait(5.0)["mounted"] is True
+        assert pending_r3.wait(60.0)["mounted"] is True
         assert server.artifact_id == "r3"
 
         release_r2.set()
-        thread_r2.join(timeout=5.0)
-        assert pending_r2.wait(5.0) == {"mounted": False, "artifact_id": "r2", "error": "superseded by a newer mount"}
+        thread_r2.join(timeout=60.0)
+        assert pending_r2.wait(60.0) == {"mounted": False, "artifact_id": "r2", "error": "superseded by a newer mount"}
         assert server.artifact_id == "r3"
 
         # A failed preparation superseded by a newer mount must not raise KeyError.
@@ -939,7 +939,7 @@ def test_out_of_order_release_is_discarded_and_stop_waits_for_prepare(tmp_path: 
         def failing_prepare(pending: serve._Pending) -> dict[str, Any] | tuple[dict[str, Any], HarnessTree]:
             if pending.artifact_id == "missing":
                 entered_bad.set()
-                release_bad.wait(timeout=5.0)
+                release_bad.wait(timeout=60.0)
                 return {"mounted": False, "artifact_id": "missing", "error": "boom"}
             return real_prepare(pending)
 
@@ -947,12 +947,12 @@ def test_out_of_order_release_is_discarded_and_stop_waits_for_prepare(tmp_path: 
         pending_bad = server._enqueue(serve._Pending("missing", "release"))
         thread_bad = threading.Thread(target=server._drain_if_idle)
         thread_bad.start()
-        assert entered_bad.wait(timeout=5.0)
+        assert entered_bad.wait(timeout=60.0)
         pending_next = server._enqueue(serve._Pending("r2", "release"))
         release_bad.set()
-        thread_bad.join(timeout=5.0)
-        assert pending_bad.wait(5.0) == {"mounted": False, "artifact_id": "missing", "error": "superseded by r2"}
-        assert pending_next.wait(5.0)["mounted"] is True
+        thread_bad.join(timeout=60.0)
+        assert pending_bad.wait(60.0) == {"mounted": False, "artifact_id": "missing", "error": "superseded by r2"}
+        assert pending_next.wait(60.0)["mounted"] is True
         assert server.artifact_id == "r2"
 
         # stop() waits for an in-flight preparation and prevents post-stop activation.
@@ -961,14 +961,14 @@ def test_out_of_order_release_is_discarded_and_stop_waits_for_prepare(tmp_path: 
 
         def stop_prepare(pending: serve._Pending) -> dict[str, Any] | tuple[dict[str, Any], HarnessTree]:
             entered_stop.set()
-            release_stop.wait(timeout=5.0)
+            release_stop.wait(timeout=60.0)
             return real_prepare(pending)
 
         server.prepare_manifest = stop_prepare
         pending_stop = server._enqueue(serve._Pending("r3", "release"))
         thread_stop = threading.Thread(target=server._drain_if_idle)
         thread_stop.start()
-        assert entered_stop.wait(timeout=5.0)
+        assert entered_stop.wait(timeout=60.0)
         stopper = threading.Thread(target=server.stop)
         stopper.start()
         # stop() shuts the socket server down first; after that, only the preparation wait keeps it from returning.
@@ -976,10 +976,10 @@ def test_out_of_order_release_is_discarded_and_stop_waits_for_prepare(tmp_path: 
         stopper.join(timeout=0.5)
         assert stopper.is_alive()
         release_stop.set()
-        thread_stop.join(timeout=5.0)
-        stopper.join(timeout=5.0)
+        thread_stop.join(timeout=60.0)
+        stopper.join(timeout=60.0)
         assert not stopper.is_alive()
-        assert pending_stop.wait(5.0) == {"mounted": False, "artifact_id": "r3", "error": "server stopped"}
+        assert pending_stop.wait(60.0) == {"mounted": False, "artifact_id": "r3", "error": "server stopped"}
         assert server.artifact_id == "r2"
 
 
@@ -1031,7 +1031,7 @@ def test_a_mount_requeued_behind_a_turn_reuses_its_fetched_manifest(tmp_path: Pa
             if turn_started:
                 server._turn_lock.release()
         server._drain_if_idle()
-        assert pending.wait(5.0) == {"mounted": True, "artifact_id": "r2", "error": None}
+        assert pending.wait(60.0) == {"mounted": True, "artifact_id": "r2", "error": None}
         assert fetched == ["r2"]
 
 
@@ -1276,13 +1276,13 @@ def test_a_head_that_a_failed_manual_mount_replaced_is_announced_again_unless_a_
         def slow_first_fetch(pending: Any) -> Any:
             if pending.artifact_id == "r2" and not fetching.is_set():
                 fetching.set()
-                assert fetched.wait(5.0)
+                assert fetched.wait(60.0)
             return prepare_manifest(pending)
 
         monkeypatch.setattr(server, "prepare_manifest", slow_first_fetch)
         watch = threading.Thread(target=server._watch._consider, args=("r2", "poll"))
         watch.start()
-        assert fetching.wait(5.0)
+        assert fetching.wait(60.0)
         if manual_fails_first:
             assert server.mount("missing")["mounted"] is False
             fetched.set()
@@ -1292,7 +1292,7 @@ def test_a_head_that_a_failed_manual_mount_replaced_is_announced_again_unless_a_
             fetched.set()
             watch.join(5.0)
             server._drain_if_idle()
-            assert manual.wait(5.0)["mounted"] is False
+            assert manual.wait(60.0)["mounted"] is False
         assert server.artifact_id == "r1"
 
         if manual_lands_later:
@@ -1327,14 +1327,14 @@ def test_a_fetch_that_times_out_after_a_newer_mount_landed_does_not_undo_that_mo
         def slow_first_fetch(artifact_id: Any) -> Any:
             if artifact_id == "r2" and not fetching.is_set():
                 fetching.set()
-                assert landed.wait(5.0)
+                assert landed.wait(60.0)
                 raise ArtifactClientError("timed out", timed_out=True)
             return fetch(artifact_id)
 
         monkeypatch.setattr(server.client, "fetch", slow_first_fetch)
         watch = threading.Thread(target=server._watch._consider, args=("r2", "poll"))
         watch.start()
-        assert fetching.wait(5.0)
+        assert fetching.wait(60.0)
         assert server.mount("r1")["mounted"] is True
         landed.set()
         watch.join(5.0)

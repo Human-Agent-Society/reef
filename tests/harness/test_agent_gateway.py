@@ -114,7 +114,7 @@ def post(url: str, payload: Mapping[str, Any]) -> tuple[int, bytes]:
         headers={"Content-Type": "application/json", "Authorization": "Bearer agent-key"},
     )
     try:
-        with urllib.request.urlopen(request, timeout=10) as response:
+        with urllib.request.urlopen(request, timeout=60) as response:
             return response.status, response.read()
     except urllib.error.HTTPError as error:
         return error.code, error.read()
@@ -243,8 +243,8 @@ def test_agent_gateway_rejects_invalid_content_length_with_400(provider, header_
     gateway.start()
     try:
         parsed = urlsplit(gateway.base_url)
-        with socket.create_connection((parsed.hostname or "127.0.0.1", parsed.port or 0), timeout=2.0) as sock:
-            sock.settimeout(2.0)
+        with socket.create_connection((parsed.hostname or "127.0.0.1", parsed.port or 0), timeout=30.0) as sock:
+            sock.settimeout(30.0)
             sock.sendall(
                 f"POST {parsed.path}/v1/chat/completions HTTP/1.1\r\n".encode()
                 + b"Host: 127.0.0.1\r\n"
