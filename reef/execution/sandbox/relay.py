@@ -6,8 +6,8 @@ Uploaded into the sandbox and started as root with the standard library only
 (the Reef gateway's own, so no URL is rewritten), and on ``0.0.0.0:<tunnel>``,
 which the provider exposes at a public address. The sandbox cannot reach the Reef host,
 so Reef reaches in: it polls ``GET /next`` for the next request a process
-made and answers it with ``POST /reply/<id>`` pieces, the first carrying the
-status and headers, the last ``end``. A request that Reef took but did not
+made and answers it with one ``POST /reply/<id>``, a stream of frames: the first carries the
+status and headers, the last one ends the answer. A request that Reef took but did not
 answer within ``REOFFER_SECONDS`` goes back to ``/next``: the exchange that took
 it can fail before Reef reads it, and Reef ignores a request that it already
 answers. The tunnel refuses a request without
@@ -28,6 +28,7 @@ import struct
 import threading
 import time
 import uuid
+from abc import ABC, abstractmethod
 from collections import OrderedDict
 from collections.abc import Mapping
 from email.message import Message
@@ -40,25 +41,70 @@ POLL_SECONDS = 20.0
 ANSWER_SECONDS = 3600.0
 #: How long a request that ``/next`` gave out can go without a reply piece before ``/next`` gives it out again.
 REOFFER_SECONDS = 60.0
-#: Content type for single chunked streaming replies on ``POST /reply/<id>``.
+#: Content type of a reply on ``POST /reply/<id>``: a stream of binary frames.
 STREAM_CONTENT_TYPE = "application/x-reef-reply-stream"
 #: Maximum payload size allowed in one binary reply frame (16 MiB).
 MAX_STREAM_FRAME_BYTES = 16 * 1024 * 1024
 CONTENT_LENGTH_DIGITS = re.compile(r"^[0-9]+$")
 
 
-class ChunkedStreamReader:
-    """Incrementally decode HTTP/1.1 chunked binary reply frames from a socket reader.
+class ReplyReader(ABC):
+    """Decode the binary frames of one ``POST /reply/<id>`` as they arrive, without waiting for its end.
 
-    Values: ``stream`` is the readable HTTP request body stream. ``remaining`` is the unread byte count in the
-    current HTTP chunk. ``done`` is True after the zero-length terminal chunk and its trailers have been read.
-    Purpose: ``Relay.tunnel_handler`` reads one ``POST /reply/<id>`` stream frame by frame without waiting for EOF.
+    Values: ``stream`` is the readable HTTP request body stream. ``done`` is True after the body's last byte was read.
+    Purpose: Reef sends each reply chunked, but a proxy in between can send a short one on with its length, so a
+    subclass reads the bytes of each framing and ``Relay.tunnel_handler`` reads the same frames from both.
     """
 
     def __init__(self, stream: io.BufferedIOBase) -> None:
         self.stream = stream
-        self.remaining = 0
         self.done = False
+
+    @abstractmethod
+    def read_some(self, max_bytes: int) -> bytes:
+        """At least one and at most ``max_bytes`` bytes of the body, or none after its end. ``EOFError`` when the
+        connection ends first, ``ValueError`` for a malformed framing."""
+
+    def read_exact(self, count: int) -> bytes:
+        parts: list[bytes] = []
+        needed = count
+        while needed > 0:
+            chunk = self.read_some(needed)
+            if not chunk:
+                raise EOFError("truncated binary reply frame")
+            parts.append(chunk)
+            needed -= len(chunk)
+        return b"".join(parts)
+
+    def read_frame(self) -> tuple[bytes, bytes] | None:
+        first = self.read_some(1)
+        if not first:
+            return None
+        rest = self.read_exact(4)
+        tag = first
+        (length,) = struct.unpack("!I", rest)
+        if length > MAX_STREAM_FRAME_BYTES:
+            raise ValueError(f"reply frame exceeds {MAX_STREAM_FRAME_BYTES} bytes")
+        payload = self.read_exact(length) if length else b""
+        return tag, payload
+
+    def finish(self) -> None:
+        while not self.done:
+            if not self.read_some(65536):
+                break
+
+
+class ChunkedReplyReader(ReplyReader):
+    """A reply with ``Transfer-Encoding: chunked``, as Reef sends it.
+
+    Values: ``remaining`` is the unread byte count in the current HTTP chunk. ``done`` is True after the zero-length
+    terminal chunk and its trailers have been read.
+    Purpose: see ``ReplyReader``.
+    """
+
+    def __init__(self, stream: io.BufferedIOBase) -> None:
+        super().__init__(stream)
+        self.remaining = 0
 
     def read_some(self, max_bytes: int) -> bytes:
         if self.done or max_bytes <= 0:
@@ -91,33 +137,28 @@ class ChunkedStreamReader:
                 raise ValueError("malformed chunked stream terminator")
         return chunk
 
-    def read_exact(self, count: int) -> bytes:
-        parts: list[bytes] = []
-        needed = count
-        while needed > 0:
-            chunk = self.read_some(needed)
-            if not chunk:
-                raise EOFError("truncated binary reply frame")
-            parts.append(chunk)
-            needed -= len(chunk)
-        return b"".join(parts)
 
-    def read_frame(self) -> tuple[bytes, bytes] | None:
-        first = self.read_some(1)
-        if not first:
-            return None
-        rest = self.read_exact(4)
-        tag = first
-        (length,) = struct.unpack("!I", rest)
-        if length > MAX_STREAM_FRAME_BYTES:
-            raise ValueError(f"reply frame exceeds {MAX_STREAM_FRAME_BYTES} bytes")
-        payload = self.read_exact(length) if length else b""
-        return tag, payload
+class SizedReplyReader(ReplyReader):
+    """A reply with ``Content-Length``, as a proxy sends on a short one that it received whole.
 
-    def finish(self) -> None:
-        while not self.done:
-            if not self.read_some(65536):
-                break
+    Values: ``remaining`` is the unread byte count of the body, 0 or more.
+    Purpose: see ``ReplyReader``.
+    """
+
+    def __init__(self, stream: io.BufferedIOBase, length: int) -> None:
+        super().__init__(stream)
+        self.remaining = length
+        self.done = length == 0
+
+    def read_some(self, max_bytes: int) -> bytes:
+        if self.done or max_bytes <= 0:
+            return b""
+        data = self.stream.read(min(self.remaining, max_bytes))
+        if not data:
+            raise EOFError("truncated reply body")
+        self.remaining -= len(data)
+        self.done = self.remaining == 0
+        return data
 
 
 def parse_content_length(headers: Mapping[str, str] | Message) -> int:
@@ -147,7 +188,6 @@ class Pending:
     def __init__(self) -> None:
         self.id = uuid.uuid4().hex
         self.pieces: queue.Queue[dict] = queue.Queue()
-        self.sequence = 0
 
 
 class Relay:
@@ -241,8 +281,7 @@ class Relay:
                     self.end_headers()
                     piece = first
                     while True:
-                        raw_data = piece.get("data")
-                        data = raw_data if isinstance(raw_data, bytes) else base64.b64decode(raw_data or "")
+                        data = piece.get("data") or b""
                         if data and chunked:
                             self.wfile.write(b"%x\r\n%s\r\n" % (len(data), data))
                             self.wfile.flush()
@@ -317,7 +356,7 @@ class Relay:
                     return
                 self.answer(200, json.dumps(request).encode())
 
-            def handle_stream_reply(self) -> None:
+            def handle_reply(self, reader: ReplyReader) -> None:
                 if not self.allowed():
                     self.close_connection = True
                     return
@@ -343,7 +382,6 @@ class Relay:
                 if status != 200 or pending is None:
                     self.answer(status)
                     return
-                reader = ChunkedStreamReader(self.rfile)
                 finished = False
                 try:
                     while (record := reader.read_frame()) is not None:
@@ -388,53 +426,17 @@ class Relay:
             def do_POST(self) -> None:
                 transfer_encodings = [value.lower() for value in (self.headers.get_all("Transfer-Encoding") or [])]
                 is_chunked = any("chunked" in value for value in transfer_encodings)
-                has_content_length = bool(self.headers.get_all("Content-Length"))
-                if is_chunked and has_content_length:
-                    self.close_connection = True
-                    self.answer(400)
-                    return
-                if is_chunked:
-                    self.handle_stream_reply()
-                    return
                 try:
+                    if is_chunked and self.headers.get_all("Content-Length"):
+                        raise ValueError("a reply has one framing")
                     length = parse_content_length(self.headers)
                 except ValueError:
                     self.close_connection = True
                     self.answer(400)
                     return
-                raw = self.rfile.read(length) if length else b""
-                if not self.allowed():
-                    return
-                if not self.path.startswith("/reply/"):
-                    self.answer(404)
-                    return
-                piece = json.loads(raw or b"{}")
-                sequence = piece.get("sequence")
-                if not isinstance(sequence, int) or isinstance(sequence, bool) or sequence < 0:
-                    self.answer(400)
-                    return
-                with relay.lock:
-                    request_id = self.path[len("/reply/") :]
-                    pending = relay.open.get(request_id)
-                    if pending is None:
-                        status = 410
-                    elif piece.get("error"):
-                        # An abort must arrive even if the last data piece's acknowledgements were all lost.
-                        pending.pieces.put(piece)
-                        relay.given.pop(request_id, None)
-                        relay.waiting.pop(request_id, None)
-                        status = 200
-                    elif sequence > pending.sequence:
-                        status = 409
-                    else:
-                        if sequence == pending.sequence:
-                            pending.pieces.put(piece)
-                            pending.sequence += 1
-                        # Reef answers the request, so it does not go out again.
-                        relay.given.pop(request_id, None)
-                        relay.waiting.pop(request_id, None)
-                        status = 200
-                self.answer(status)
+                self.handle_reply(
+                    ChunkedReplyReader(self.rfile) if is_chunked else SizedReplyReader(self.rfile, length)
+                )
 
             def log_message(self, format: str, *args: object) -> None:
                 pass
