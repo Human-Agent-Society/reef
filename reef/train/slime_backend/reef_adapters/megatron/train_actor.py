@@ -76,7 +76,7 @@ def _loss_family_hook(args: Any, arg_name: str) -> Any:
 class ReefMegatronTrainRayActor(MegatronTrainRayActor):
     """Expose Reef training operations on one Slime actor or critic rank.
 
-    ``optimizer_updates`` counts this rollout's successful actor updates under a recipe schedule.
+    ``optimizer_updates`` counts this rollout's successful actor updates under the job's learning-rate schedule.
     It is None before an actor reports a count or after ``pop_metrics`` consumes it.
     ``training_rollout_id`` is the rollout that the rank trains, None before its first ``train_actor``. An
     algorithm's function that runs before the step reads it.
@@ -197,7 +197,7 @@ class ReefMegatronTrainRayActor(MegatronTrainRayActor):
         samples = self.opt_param_scheduler.num_steps
         if has_schedule:
             if APPLIED_LEARNING_RATE.step_start_samples is None and samples != start_samples:
-                raise RuntimeError("The actor updated its scheduler without running the recipe schedule hook.")
+                raise RuntimeError("The actor updated its scheduler without running the learning-rate schedule hook.")
             APPLIED_LEARNING_RATE.observe(samples)
             self.optimizer_updates = APPLIED_LEARNING_RATE.completed_updates
         if self.self_teacher is not None and samples == start_samples:
@@ -214,7 +214,7 @@ class ReefMegatronTrainRayActor(MegatronTrainRayActor):
         from slime.backends.megatron_utils.cp_utils import slice_log_prob_with_cp
 
         # A job whose schedule state differs from the workers' current one carries a worker switch. The critic
-        # follows no schedule of a recipe.
+        # follows no schedule of a job.
         worker_switch = rollout_data.pop(WORKER_SWITCH_KEY, None)
         if worker_switch is not None and self.role == "actor":
             self.set_learning_rate_schedule(worker_switch)

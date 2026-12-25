@@ -1,4 +1,4 @@
-"""Shared field declarations and parsing for service, recipe and runtime settings.
+"""Shared field declarations and parsing for service, runtime and plugin settings.
 
 Components own their dataclasses and validation. This module reads those
 definitions without importing components or constructing their runtimes.

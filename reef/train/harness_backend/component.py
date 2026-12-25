@@ -154,7 +154,7 @@ class HarnessTrainingComponent(LocalJobComponent):
     templates write it into each evaluation run, so neither the seed nor a kept tree ever carries a provider.
 
     Purpose: a training service whose deployment has a ``harness`` section builds one (``from_settings``, in
-    ``reef.deploy.server.startup_recipes.with_harness_components``); the dispatcher queues its jobs, and the training service
+    ``reef.deploy.server.startup_objects.with_harness_components``); the dispatcher queues its jobs, and the training service
     runs them.
     """
 
@@ -239,7 +239,7 @@ class HarnessTrainingComponent(LocalJobComponent):
         """The objects that ``settings`` name, built at the first job that names them, then kept.
 
         Raise ``ValueError`` for a method or a scorer that ``settings`` cannot build, for a method whose own check
-        (``HarnessAlgorithm.check_recipe``) refuses the evaluation or the adapter, for a policy that ``build_policy``
+        (``HarnessAlgorithm.check_job_settings``) refuses the evaluation or the adapter, for a policy that ``build_policy``
         cannot build with the settings, for a method that runs a coding agent when the deployment has none, and for a
         job that needs a scorer and names none: a job with these settings fails its check.
         """
@@ -253,7 +253,7 @@ class HarnessTrainingComponent(LocalJobComponent):
             # The method's own check of the evaluation and the adapter.
             method_class = HarnessAlgorithm.referenced_class(reference)
             try:
-                method_class.check_recipe(reference.config, self.descriptor, evaluation)
+                method_class.check_job_settings(reference.config, self.descriptor, evaluation)
             except PluginConfigError as exc:
                 if evaluation.policy != "none":
                     raise

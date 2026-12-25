@@ -389,15 +389,14 @@ class SampleAssemblySettings(PluginSettings):
 
 
 class SampleAssembly:
-    """Shape a resolved report into a policy sample, without recipe policy.
+    """Shape a resolved report into a policy sample.
 
     ``build`` makes the ATIF sample of a report that serving recorded, which the training component renders: the
     trajectory's last call, or with ``accept_multi_turn_policy_samples`` every call. ``assemble`` builds the tensor
     sample of the calls of a training component's own task rollout, which carry the tokens that its engine sampled:
     one call becomes one sample (``single_sample``), and the ordered calls of a trajectory one multi-turn sample
     (``make_multi_turn_policy_trajectory`` with ``realign_threshold`` and ``scaffold_tolerance``). An unassemblable
-    trajectory raises a training data error. A recipe whose single sample carries more fields overrides
-    ``single_sample``.
+    trajectory raises a training data error.
     """
 
     def __init__(self, settings: SampleAssemblySettings) -> None:

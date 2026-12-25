@@ -2,7 +2,7 @@
 
 from reef.config.parsing import service_config_from_mapping
 from reef.deploy.orchestrator import resolve_deployment_config
-from reef.deploy.server.startup_recipes import deployment_objects
+from reef.deploy.server.startup_objects import deployment_objects
 from reef.inference.http import InferenceProxyRuntime
 
 

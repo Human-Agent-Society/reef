@@ -124,7 +124,7 @@ data
 
 Stores the data items of each user: uploads, imports and exports, sets and collections. It also answers the read routes of each scenario.
 
-- **HTTP:** The data routes ``/reef/namespaces/{owner}/*`` (Data API), artifact files, the scenario read routes and the recipe snapshot and command queue. Split services use the optional REST APIs under ``/internal/v1``.
+- **HTTP:** The data routes ``/reef/namespaces/{owner}/*`` (Data API), artifact files and the scenario read routes. Split services use the optional REST APIs under ``/internal/v1``.
 - **Takes work from:** `data`_
 - **Adds work to:** `data`_, `data_sync`_
 - **Stores:**
@@ -134,7 +134,7 @@ Stores the data items of each user: uploads, imports and exports, sets and colle
   - artifact repository: reads artifact files
 
 - **What a recipe adds:** Nothing.
-- **Control lease:** No control lease. Queuing a recipe command does not wait for Control. Data writes that sync a scenario wait up to 30 seconds for Control.
+- **Control lease:** No control lease. Data writes that sync a scenario wait up to 30 seconds for Control.
 - **Scaling:** Any number of replicas.
 
 harness

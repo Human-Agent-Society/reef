@@ -21,7 +21,7 @@ from reef.control.scenario.live_objects import LiveObjects
 from reef.control.scenario.registration import ModelStart
 from reef.core.errors import DeployConfigError, RuntimeConfigError
 from reef.deploy.orchestrator import resolve_deployment_config
-from reef.deploy.server.startup_recipes import deployment_objects
+from reef.deploy.server.startup_objects import deployment_objects
 from reef.inference.http import InferenceProxyRuntime
 from reef.inference.local_engine import LocalEngineRuntime
 from reef.inference.registry import RuntimeFactory, RuntimeRegistry
@@ -52,28 +52,26 @@ def test_runtime_registry_builds_the_configured_proxy_and_local_engine() -> None
 
 
 @pytest.mark.unit
-def test_runtime_repository_rejects_unknown_recipe_runtime() -> None:
+def test_runtime_registry_rejects_an_unknown_runtime_type() -> None:
     with pytest.raises(RuntimeConfigError, match="unknown runtime type 'missing'"):
         RuntimeRegistry().build({"type": "missing"}, model_path="Qwen/Qwen3.5-27B")
 
 
 @pytest.mark.unit
-def test_runtime_repository_preserves_optional_recipe_context() -> None:
-    contexts = []
+def test_runtime_registry_calls_an_injected_factory_with_the_config_the_model_and_the_environment() -> None:
+    calls = []
 
     class CaptureFactory(RuntimeFactory):
         kind = "capture"
 
-        def __call__(self, config, model_path, recipe_config, environ):
-            contexts.append(recipe_config)
+        def __call__(self, config, model_path, environ):
+            calls.append((dict(config), model_path, dict(environ)))
             return InferenceProxyRuntime(model_path=model_path, base_url="http://provider")
 
-    repository = RuntimeRegistry({"capture": CaptureFactory()})
-    repository.build({"type": "capture"}, model_path="model", environ={})
-    configured = {"data": {"temperature": 0.5}}
-    repository.build({"type": "capture"}, model_path="model", recipe_config=configured, environ={})
+    config = {"type": "capture", "replicas": 2}
+    RuntimeRegistry({"capture": CaptureFactory()}).build(config, model_path="model", environ={"KEY": "value"})
 
-    assert contexts == [{}, configured]
+    assert calls == [(config, "model", {"KEY": "value"})]
 
 
 def deployment_settings(tmp_path, runtime):
@@ -177,7 +175,7 @@ def test_a_deployment_without_an_inference_engine_serves_no_model() -> None:
 
 
 @pytest.mark.unit
-def test_recipe_runtime_proxies_provider_api(tmp_path) -> None:
+def test_proxy_runtime_proxies_the_provider_api(tmp_path) -> None:
     async def run() -> None:
         received = {}
 
@@ -233,7 +231,7 @@ def test_recipe_runtime_proxies_provider_api(tmp_path) -> None:
 
 
 @pytest.mark.unit
-def test_recipe_runtime_proxies_anthropic_auth_and_version() -> None:
+def test_proxy_runtime_proxies_anthropic_auth_and_version() -> None:
     async def run() -> None:
         received = {}
 

@@ -696,7 +696,6 @@ class InferenceProxyRuntimeFactory(RuntimeFactory):
         self,
         config: Mapping[str, Any],
         model_path: str,
-        recipe_config: Mapping[str, Any],
         environ: Mapping[str, str],
     ) -> InferenceRuntime:
         configured_apis = config["apis"]

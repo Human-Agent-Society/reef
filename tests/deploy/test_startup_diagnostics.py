@@ -73,7 +73,7 @@ class EnvRuntime(RuntimeFactory):
     def config_type(self):
         return EnvSettings
 
-    def __call__(self, config, model_path, recipe_config, environ):
+    def __call__(self, config, model_path, environ):
         raise NotImplementedError
 
 
@@ -175,7 +175,7 @@ class PortRuntime(RuntimeFactory):
     def config_type(self):
         return PortSettings
 
-    def __call__(self, config, model_path, recipe_config, environ):
+    def __call__(self, config, model_path, environ):
         raise NotImplementedError
 
 

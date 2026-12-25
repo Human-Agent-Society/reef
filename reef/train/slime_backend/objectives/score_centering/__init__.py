@@ -15,7 +15,7 @@ approximated as ``rho * p`` with ``rho = (1 - q(head)) / (1 - p(head))`` and
 
 It is not a loss family. ``--score-centering`` (with ``--score-centering-top-k``
 and ``--score-centering-min-tail-mass``) in a job's ``options`` adds the term
-to whatever loss the recipe's family computes. The term must mirror that loss
+to whatever loss the job's family computes. The term must mirror that loss
 (its advantages, weight ``f``, mask and reduction), so the family declares
 ``f`` (:meth:`SlimeAlgorithm.policy_gradient_weight`); a family that declares
 none is refused.

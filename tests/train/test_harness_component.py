@@ -46,7 +46,7 @@ class ComparingMethod(IdleMethod):
     """A method that refuses a job whose evaluation does not compare the candidate with the served tree."""
 
     @classmethod
-    def check_recipe(
+    def check_job_settings(
         cls, config: Mapping[str, Any], descriptor: AdapterDescriptor, evaluation: EvaluationSettings
     ) -> None:
         if evaluation.policy != "compare":

@@ -348,7 +348,7 @@ of the serving itself.
      - Required
      - Called when
      - Returns
-   * - ``RuntimeFactory.__call__(config, model_path, recipe_config, environ)``
+   * - ``RuntimeFactory.__call__(config, model_path, environ)``
      - Yes
      - A Reef process starts. ``config`` holds ``inference.serving-config`` and ``artifact_format``, the format
        of the weights that the training backend saves.
@@ -415,9 +415,6 @@ The arguments and results:
    * - ``model_path``
      - ``str``
      - The model of the deployment
-   * - ``recipe_config``
-     - ``Mapping[str, Any]``
-     - Reef passes an empty mapping
    * - ``environ``
      - ``Mapping[str, str]``
      - The environment variables of the process
@@ -656,7 +653,7 @@ refresh the credential outside it.
 
        kind = "tests.support.training_deployment:LocalServingFactory"
 
-       def __call__(self, config, model_path, recipe_config, environ):
+       def __call__(self, config, model_path, environ):
            return StubInferenceRuntime(model_path=model_path)
 
 The deployment file names the factory by its reference

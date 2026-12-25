@@ -34,7 +34,7 @@ from reef.control.operations.harness import harness_manifest
 from reef.control.scenario.live_objects import LiveObjects, ServedEndpoint, check_root_start, harness_served_model
 from reef.core.snapshot import RootSource
 from reef.core.training_jobs import SavedCheckpoint
-from reef.deploy.server.startup_recipes import with_harness_components
+from reef.deploy.server.startup_objects import with_harness_components
 from reef.evaluation.activation import NeverActivate
 from reef.execution.workers import ServiceSet
 from reef.harness.adapters import get_adapter

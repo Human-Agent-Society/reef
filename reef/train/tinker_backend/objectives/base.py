@@ -191,7 +191,7 @@ class TinkerCustomLoss(TinkerAlgorithm):
     probabilities as torch tensors. ``loss`` combines them with the rows'
     ``loss_fn_inputs`` into one loss tensor and its metrics, and Tinker runs
     the backward pass from that tensor. This path needs torch on the Reef
-    host; the built-in path does not. No shipped recipe uses it yet.
+    host; the built-in path does not. No built-in algorithm uses it yet.
     """
 
     loss_fn = "custom"

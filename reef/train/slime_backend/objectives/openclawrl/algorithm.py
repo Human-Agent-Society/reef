@@ -3,7 +3,7 @@
 The training service resolves ``OpenclawrlAlgorithm`` when it starts, and so does each GPU worker. Once for each
 job, the service calls ``prepare_job`` with the job's complete data: every job trains, and the advantage of a
 sample is the judge's score of its turn. For each optimizer step, the class parses the options of
-``recipe.algorithm``, the ``--openclawrl-*`` flags, into ``OpenclawrlSettings``, checks the backend's arguments,
+the job parameter ``algorithm_options``, the ``--openclawrl-*`` flags, into ``OpenclawrlSettings``, checks the backend's arguments,
 and shapes each sample into the row that the workers get: the student's tokens and reward, with the token sequence
 of each teacher candidate beside them. This module imports no torch. The frozen teacher's passes and the loss run
 on the GPU workers, in the four functions of ``worker.py`` that the class names.

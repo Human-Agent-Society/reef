@@ -359,7 +359,7 @@ class SlimeJobRunner(SlimeJobs):
                 start.schedule_state, parameters.learning_rate_schedule
             )
         if schedule_state is not None and self.args.decoupled_lr is not None:
-            raise RuntimeError("a recipe-selected learning-rate schedule cannot drive --decoupled-lr parameter groups")
+            raise RuntimeError("a job's learning_rate_schedule cannot drive --decoupled-lr parameter groups")
         step_count = len(payload["external_step_sizes"])
         interval = parameters.save_interval or step_count
         done = saved[-1].step if saved else 0
@@ -393,7 +393,7 @@ class SlimeJobRunner(SlimeJobs):
                     objective, state = (parameters.objective if next_state else None), next_state
                 else:
                     objective, state = start.objective, dict(start.algorithm_state)
-                # Optimizer steps advance only a recipe-selected schedule.
+                # Optimizer steps advance only a job's own schedule.
                 next_schedule = None if schedule_state is None else schedule_state.advanced(last - first)
                 steps = slime_payload_steps(payload, first, last)
                 rollout = SlimeRound(self.next_rollout_id, last, schedule_state, next_schedule, objective, state)
@@ -726,7 +726,7 @@ class SlimeJobRunner(SlimeJobs):
                     metrics["optimizer_restarted"] = 1
                     self.optimizer_restarted = False
                 rollout_metrics = merge_rank_metrics(self.resolve(self.group.async_pop_metrics()))
-                # Workers that keep an earlier job's recipe schedule report their update count; this loop has no schedule.
+                # Workers that keep an earlier job's schedule report their update count; this loop has no schedule.
                 rollout_metrics.pop(OPTIMIZER_UPDATES_METRIC, None)
                 if task_reward is not None:
                     rollout_metrics["rollout/raw_reward"] = task_reward

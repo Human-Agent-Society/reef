@@ -212,7 +212,7 @@ class HarnessAlgorithm(ConfiguredPlugin, ABC):
     ``runs_agent``.
     Purpose: a training request names the class in ``parameters.objective``,
     by its built-in name (``reef.train.harness_backend.methods``) or by its
-    reference. The harness training component asks :meth:`check_recipe`,
+    reference. The harness training component asks :meth:`check_job_settings`,
     builds the method with ``from_config`` (its ``config`` holds the method's
     own settings, such as a time limit), and the backend calls ``run`` once
     per job. A method takes what runs, such as a model, the
@@ -225,7 +225,7 @@ class HarnessAlgorithm(ConfiguredPlugin, ABC):
     runs_without_agent: ClassVar[bool] = False
 
     @classmethod
-    def check_recipe(
+    def check_job_settings(
         cls, config: Mapping[str, Any], descriptor: AdapterDescriptor, evaluation: EvaluationSettings
     ) -> None:
         """Raise ``PluginConfigError`` for job settings with which this method cannot run, before the job runs.

@@ -2,7 +2,7 @@
 
 Who implements what:
 
-- Recipes and the dispatcher *use* ``InferenceRuntime``.
+- Control and the inference service *use* ``InferenceRuntime``.
 - An inference integration *implements* ``InferenceHandler`` for requests.
 - Wire identities, errors, admission, and stream/artifact values live in ``reef.inference.types``.
 - Native engine and client contracts live in ``reef.inference.engine_contracts``.

@@ -42,8 +42,8 @@ class WeightAlgorithm:
     An algorithm has a name and two parts. :meth:`prepare_job` runs once for each job, before the training, and
     says whether the job trains and what its loss reads. The loss runs at each optimizer step in the training
     backend, where the model is. Each backend takes a loss in its own form, so each has a subclass that says how
-    a class gives its loss: ``SlimeAlgorithm`` and ``TinkerAlgorithm``. An algorithm of a recipe subclasses the
-    one of its backend.
+    a class gives its loss: ``SlimeAlgorithm`` and ``TinkerAlgorithm``. A new algorithm subclasses the one of its
+    backend.
 
     Values: ``backend`` is the key of the backends that run the class, which the backend's own base class sets
     (``slime``, or ``tinker`` for Tinker and Spindle); a backend states its key as
