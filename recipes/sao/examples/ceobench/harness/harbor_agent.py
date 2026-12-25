@@ -187,6 +187,7 @@ class Session(NamedTuple):
     port: int
     total_days: int
     initial_cash: float
+    tool_user: str
 
 
 class Contract(NamedTuple):
@@ -285,6 +286,7 @@ class TaskContainer:
             port=int(answer["port"]),
             total_days=int(answer["total_days"]),
             initial_cash=float(answer["initial_cash"]),
+            tool_user=tool_user,
         )
         return self.session
 
@@ -330,8 +332,17 @@ class TaskContainer:
     def commit_weeks(self, sim_day: int) -> None:
         """Snapshot the workspace for every week reached, as the runner does at week boundaries."""
         session = self.require_session()
+        arguments = [
+            "commit",
+            "--run-dir",
+            session.run_dir,
+            "--day",
+            str(int(sim_day)),
+            "--tool-user",
+            session.tool_user,
+        ]
         self.exec(
-            f"{CHECKOUT_PYTHON} {ENGINE_SCRIPT} commit --run-dir {shlex.quote(session.run_dir)} --day {int(sim_day)}",
+            f"{CHECKOUT_PYTHON} {ENGINE_SCRIPT} {shlex.join(arguments)}",
             cwd=CHECKOUT_DIR,
             timeout_s=ENGINE_READ_TIMEOUT_S,
         )

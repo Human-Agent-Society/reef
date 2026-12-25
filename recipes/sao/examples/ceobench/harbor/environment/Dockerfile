@@ -26,10 +26,8 @@ COPY engine.py /opt/ceobench-engine.py
 # The agent's tools run as this user (CEOBENCH_TOOL_USER in run.sh): it can
 # run the CLI and the interpreter but neither read the engine's source and
 # host-side bundle nor signal the engine, which engine.py starts as root.
-# engine.py snapshots the agent's workspace weekly as root, so git must accept
-# a repository owned by that user.
+# Weekly snapshots also run Git as the tool user.
 RUN useradd --create-home --uid 1001 agent \
-    && chmod 750 /opt/ceobench/src /opt/ceobench/public \
-    && git config --global --add safe.directory '*'
+    && chmod 750 /opt/ceobench/src /opt/ceobench/public
 
 WORKDIR /workspace
