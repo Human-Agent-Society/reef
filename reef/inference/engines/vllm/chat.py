@@ -35,7 +35,7 @@ from reef.inference.chat_streaming import (
     ChatStreamRelay,
     StreamedToolCall,
     StreamingToolParser,
-    sse_json_events,
+    sse_json_event_batches,
     stream_error_frame,
 )
 from reef.inference.http import HttpInferenceHandler, UpstreamRequestHeaders
@@ -467,12 +467,14 @@ class VLLMInferenceHandler(TokenNativeChatHandler):
         self._validate_stream_path(path)
         call = await asyncio.to_thread(self._chat_call, path, payload)
         native_payload = self.client.payload(call.request, call.prompt_ids, call.sampling_params, stream=True)
+        chat_id, message_id, created = stream_ids()
+        # The writer encodes the model's name, which can fail: make it before a stream is open.
+        writer = self._stream_writer(call, chat_id, message_id, created)
         upstream = await HttpInferenceHandler.inference_stream(
             self, artifact, self.client.generate_path, native_payload
         )
-        chat_id, message_id, created = stream_ids()
         parser = DeferredStreamingToolParser() if call.tool_parser is not None else None
-        relay = ChatStreamRelay(self._stream_writer(call, chat_id, message_id, created), parser)
+        relay = ChatStreamRelay(writer, parser)
 
         async def chunks() -> AsyncIterator[bytes]:
             # ``stream`` is bound below, before the first chunk is pulled; the
@@ -511,6 +513,14 @@ class VLLMInferenceHandler(TokenNativeChatHandler):
             decoded_logprobs = self._openai_logprobs(new_ids, new_logprobs) if wants_logprobs and new_ids else None
             return delta, decoded_logprobs
 
+        def decode_steps(
+            accepted: list[tuple[list[int], list[float]]], decoded: list[tuple[str, list[dict[str, Any]] | None]]
+        ) -> None:
+            """Add to ``decoded`` what ``decode_step`` gives for each of ``accepted``, in order. When one raises,
+            ``decoded`` holds those before it."""
+            for new_ids, new_logprobs in accepted:
+                decoded.append(decode_step(new_ids, new_logprobs))
+
         def assemble_response() -> dict[str, Any]:
             captured = self.client.parse(capture.response())
             return self._response_from_capture(call, captured, call.tool_parser)
@@ -520,18 +530,37 @@ class VLLMInferenceHandler(TokenNativeChatHandler):
             reasoning = ReasoningStreamSplitter(enabled=self.SPLIT_REASONING, force_reasoning=pre_opened)
             for frame in relay.writer.start():
                 yield frame
-            async for native_event in sse_json_events(upstream.chunks):
-                new_ids, new_logprobs = capture.accept(native_event)
-                if new_ids:
-                    delta, decoded_logprobs = await asyncio.to_thread(decode_step, new_ids, new_logprobs)
-                else:
-                    delta, decoded_logprobs = "", None
-                for kind, value in reasoning.feed(delta):
-                    for frame in relay.piece(kind, value):
-                        yield frame
-                if decoded_logprobs is not None:
-                    for frame in relay.writer.logprobs(decoded_logprobs):
-                        yield frame
+            # The events that arrived in one chunk are decoded in one call of a thread, and their frames leave in
+            # one chunk: an engine that is ahead of this relay costs one thread call and one write for each chunk,
+            # not for each token.
+            async for native_events in sse_json_event_batches(upstream.chunks):
+                accepted: list[tuple[list[int], list[float]]] = []
+                decoded: list[tuple[str, list[dict[str, Any]] | None]] = []
+                frames: list[bytes] = []
+                try:
+                    # An event that fails ends the chunk. The events before it are still decoded, and their frames
+                    # still leave: the engine does not send them again.
+                    try:
+                        # ``extend`` keeps the events that it read before one raised.
+                        accepted.extend(map(capture.accept, native_events))
+                    finally:
+                        try:
+                            if any(new_ids for new_ids, _ in accepted):
+                                await asyncio.to_thread(decode_steps, accepted, decoded)
+                            else:
+                                decoded.extend([("", None)] * len(accepted))
+                        finally:
+                            for delta, decoded_logprobs in decoded:
+                                for kind, value in reasoning.feed(delta):
+                                    frames.extend(relay.piece(kind, value))
+                                if decoded_logprobs is not None:
+                                    frames.extend(relay.writer.logprobs(decoded_logprobs))
+                except Exception:
+                    if frames:
+                        yield b"".join(frames)
+                    raise
+                if frames:
+                    yield b"".join(frames)
             for kind, value in reasoning.finish():
                 for frame in relay.piece(kind, value):
                     yield frame
