@@ -268,7 +268,8 @@ def test_a_restart_takes_the_start_of_a_train_from_record_that_the_trainer_did_n
 
 
 @pytest.mark.unit
-def test_a_train_from_whose_job_does_not_stop_still_sets_the_start(tmp_path, monkeypatch) -> None:
+def test_a_train_from_whose_stop_raises_keeps_its_record_and_its_start(tmp_path, monkeypatch) -> None:
+    """The order of the record, the start and the stop. The cancel of a job that runs is a test of the job loop."""
     value, _, _ = dispatcher(tmp_path)
     with value:
         train(value, 1)
@@ -318,18 +319,45 @@ def test_a_poll_that_starts_while_the_train_from_record_is_stored_reads_the_new_
         monkeypatch.setattr(job_loop, "poll", poll)
         append = scenario.commits.append
         polling = Thread(target=scenario.trainer.jobs.poll_jobs)
+        trainer_lock = scenario.trainer._lock
+        poll_waits = Event()
+
+        class WatchedLock:
+            """The trainer's lock, which tells when the poll of this test asks for it."""
+
+            def __enter__(self) -> None:
+                if current_thread() is polling:
+                    poll_waits.set()
+                trainer_lock.acquire()
+
+            def __exit__(self, *exc_info: object) -> None:
+                trainer_lock.release()
+
+            def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+                return trainer_lock.acquire(blocking, timeout)
+
+            def release(self) -> None:
+                trainer_lock.release()
+
+        held_during_append: list[bool] = []
 
         def append_while_a_poll_starts(record: CommitRecord) -> CommitRecord:
             stored = append(record)
+            held = not trainer_lock.acquire(blocking=False)
+            if not held:
+                trainer_lock.release()
+            held_during_append.append(held)
             polling.start()
-            # The poll waits for the trainer's change, so it does not end here.
-            polling.join(0.5)
+            # The poll asks for the trainer's lock, which this thread holds until the trainer took the start.
+            assert poll_waits.wait(10)
             return stored
 
+        monkeypatch.setattr(scenario.trainer, "_lock", WatchedLock())
         monkeypatch.setattr(scenario.commits, "append", append_while_a_poll_starts)
         value.artifacts.train_from("math", target["artifact_id"])
         polling.join(10)
         assert not polling.is_alive()
+        assert held_during_append == [True]
         new_start = JobLoopState.from_dict(scenario.trainer.state).start
         assert polled_starts == [new_start]
         assert scenario.store.history()[-1].operation == "train_from"

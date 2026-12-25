@@ -532,7 +532,9 @@ class JobLoop:
         return replace(state, start=start, jobs=jobs)
 
     def stop_continuing(self, state: JobLoopState) -> None:
-        """Cancel at the component the running job of ``state`` that continues its start, if there is one."""
-        continuing = state.continuing_job
-        if continuing is not None:
-            self.component.cancel(continuing.job_id)
+        """Cancel at the component each running job of ``state`` that continues a start: the one that continues its
+        start, and each one that a new start marked ``cancelled`` and that has not ended. A cancel of a job that the
+        component stopped before changes nothing (``cancel``), so a stop that failed is retried here."""
+        for job in state.jobs:
+            if job.train_from is None:
+                self.component.cancel(job.job_id)
