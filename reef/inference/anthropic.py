@@ -103,6 +103,19 @@ def anthropic_request(payload: Mapping[str, Any]) -> dict[str, Any]:
             raise ValueError("Anthropic stop_sequences must be a list of non-empty strings")
         request["stop"] = list(stop_sequences)
 
+    output_config = payload.get("output_config")
+    if output_config is not None:
+        if not isinstance(output_config, Mapping):
+            raise ValueError("Anthropic output_config must be an object")
+        shape = output_config.get("format")
+        if shape is not None:
+            if not isinstance(shape, Mapping) or shape.get("type") != "json_schema" or "schema" not in shape:
+                raise ValueError("output_config.format must be a json_schema with a schema")
+            request["response_format"] = {
+                "type": "json_schema",
+                "json_schema": {"name": "output", "schema": shape["schema"], "strict": True},
+            }
+
     tools = anthropic_tools(payload.get("tools"))
     if tools is not None:
         request["tools"] = tools

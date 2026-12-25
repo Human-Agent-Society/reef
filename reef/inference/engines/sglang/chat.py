@@ -26,6 +26,7 @@ from reef.inference.chat import (
     normalize_finish_reason,
     positive_max_tokens,
     requests_logprobs,
+    response_json_schema,
     stream_ids,
 )
 from reef.inference.chat_streaming import (
@@ -94,6 +95,9 @@ class SGLangGenerateClient(NativeGenerateClient):
                 sampling[key] = request[key]
         if "seed" in request:
             sampling["sampling_seed"] = request["seed"]
+        schema = response_json_schema(request)
+        if schema is not None:
+            sampling["json_schema"] = dict(schema)
         for key, value in defaults.items():
             if key != "max_new_tokens":
                 sampling.setdefault(key, value)
