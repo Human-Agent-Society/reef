@@ -337,7 +337,7 @@ def test_implementation_modules_export_only_their_own_names() -> None:
 def test_scenario_storage_contract_and_state_have_only_domain_dependencies() -> None:
     allowed_domains = {
         "reef.storage.scenario.commits": ("reef.core", "reef.protocol.base"),
-        "reef.storage.data.tasks": ("reef.core", "reef.protocol.base", "reef.protocol.samples"),
+        "reef.storage.data.tasks": ("reef.core", "reef.protocol.base"),
         "reef.storage.durable_files": (),
         "reef.storage.data.segments": ("reef.core", "reef.protocol.base", "reef.storage.durable_files"),
         "reef.storage.scenario.samples": (
@@ -423,17 +423,18 @@ def test_scenario_storage_contract_and_state_have_only_domain_dependencies() -> 
         ),
         "reef.storage.data.task_collections": ("reef.core",),
         "reef.storage.scenario.evaluations": ("reef.core", "reef.protocol.base"),
+        "reef.storage.scenario.state_documents": (),
         "reef.storage.scenario.store": (
             "reef.core",
             "reef.protocol.base",
             "reef.protocol.records",
             "reef.storage.data.store",
-            "reef.storage.data.tasks",
             "reef.storage.scenario.commits",
             "reef.storage.scenario.evaluations",
             "reef.storage.scenario.observer",
             "reef.storage.scenario.records",
             "reef.storage.scenario.samples",
+            "reef.storage.scenario.state_documents",
         ),
     }
     for module_name, allowed in allowed_domains.items():
@@ -700,7 +701,7 @@ def test_protocol_imports_without_site_packages_or_service_implementations() -> 
             (
                 "import importlib, pkgutil, reef.protocol, sys; "
                 "from reef.protocol.samples import SampleKind, TaskSample, TrajectorySample; "
-                "from reef.protocol.samples.generator import TaskGenerationRequest; "
+                "from reef.protocol.samples.generator import TaskRollout; "
                 "from reef.protocol.training import JobData, JobDataKind, JobOutcome, TrainingRequest, trajectories; "
                 "from reef.protocol.evaluation import Evaluation, VersionScores; "
                 "assert JobDataKind is SampleKind; "
@@ -905,7 +906,7 @@ def test_the_tinker_pieces_that_training_shares_never_import_inference_or_traini
             assert _imports_of(imported, dependency) == [], str(path.relative_to(REPO_ROOT))
 
 
-def test_task_generation_contracts_do_not_depend_on_their_consumers() -> None:
+def test_task_rollout_values_do_not_depend_on_their_consumers() -> None:
     imported = module_imports(source_of("reef.protocol.samples.generator"))
     for dependency in ("reef.train", "reef.control.recipe", "recipes"):
         assert _imports_of(imported, dependency) == [], dependency

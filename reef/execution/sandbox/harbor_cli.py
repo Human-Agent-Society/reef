@@ -1,9 +1,9 @@
 """The ``harbor run`` command line of one trial, in the Harbor environment that Reef selects for it.
 
-The task generator's checks and the round runner of a recipe both start Harbor as a child process, so that the
-trial runs in its own process group. ``harbor_command`` builds that command line, and ``harbor_environment`` the
-environment variables of the process; each caller runs it, with its own time limit and its own errors.
-``failure_output`` is the text of a failed run that each caller puts in its error.
+The round runner of a recipe starts Harbor as a child process, so that the trial runs in its own process group.
+``harbor_command`` builds that command line, and ``harbor_environment`` the environment variables of the process; the
+caller runs it, with its own time limit and its own errors. ``failure_output`` is the text of a failed run that the
+caller puts in its error.
 """
 
 from __future__ import annotations

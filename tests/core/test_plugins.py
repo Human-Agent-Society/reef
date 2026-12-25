@@ -53,20 +53,20 @@ def plain_function(task, result):
 def test_a_setting_is_a_class_reference_or_a_mapping_with_the_config_of_from_config() -> None:
     reference = f"{MODULE}:FixedScore"
     for setting, value in ((reference, 0.0), ({"module": reference, "config": {"value": 0.5}}, 0.5)):
-        scorer = TaskScorer.from_setting(setting, setting="evolution.evaluation.scorer")
+        scorer = TaskScorer.from_setting(setting, setting="evaluation.scorer")
         assert isinstance(scorer, FixedScore) and scorer.value == value
 
 
 @pytest.mark.unit
 def test_a_reference_is_checked_without_building_the_plugin() -> None:
-    reference = TaskScorer.reference(f"{MODULE}:NeedsArgument", setting="evolution.evaluation.scorer")
+    reference = TaskScorer.reference(f"{MODULE}:NeedsArgument", setting="evaluation.scorer")
     assert reference == PluginReference(NeedsArgument)
 
 
 @pytest.mark.unit
 def test_python_callers_may_pass_a_built_instance() -> None:
     scorer = VerifierRewardScorer()
-    assert TaskScorer.from_setting(scorer, setting="evolution.evaluation.scorer") is scorer
+    assert TaskScorer.from_setting(scorer, setting="evaluation.scorer") is scorer
 
 
 @pytest.mark.unit
@@ -82,17 +82,17 @@ def test_the_default_from_config_refuses_config() -> None:
     [
         (None, r"must be 'package\.module:ClassName' or a mapping"),
         ("no-colon", r"must be 'package\.module:ClassName'"),
-        (f"{MODULE}:Missing", r"cannot import evolution\.evaluation\.scorer"),
+        (f"{MODULE}:Missing", r"cannot import evaluation\.scorer"),
         (f"{MODULE}:plain_function", r"must name a class that inherits TaskScorer"),
         ("reef.train.harness_backend.contract:HarnessAlgorithm", r"must name a class that inherits TaskScorer"),
         (f"{MODULE}:AbstractScorer", r"names an abstract class"),
         ({"module": f"{MODULE}:FixedScore", "extra": 1}, r"unknown key\(s\) extra"),
-        ({"module": f"{MODULE}:FixedScore", "config": []}, r"evolution\.evaluation\.scorer\.config must be a mapping"),
+        ({"module": f"{MODULE}:FixedScore", "config": []}, r"evaluation\.scorer\.config must be a mapping"),
     ],
 )
 def test_an_unusable_setting_is_refused(setting, match) -> None:
     with pytest.raises(PluginConfigError, match=match):
-        TaskScorer.from_setting(setting, setting="evolution.evaluation.scorer")
+        TaskScorer.from_setting(setting, setting="evaluation.scorer")
 
 
 @pytest.mark.unit

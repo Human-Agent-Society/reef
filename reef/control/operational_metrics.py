@@ -44,7 +44,7 @@ class OperationalMetrics:
 
     def record_scenario(self, current: Scenario) -> None:
         """Log the trainer's operational metrics of ``current``, its operation counts and its training failures. A
-        failure of the recipe, the storage or the logger logs a warning and raises nothing."""
+        failure of the trainer, the storage or the logger logs a warning and raises nothing."""
         try:
             metrics = current.trainer.operational_metrics()
             metrics.update(current.operations.snapshot())

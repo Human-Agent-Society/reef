@@ -544,7 +544,7 @@ class JobExperimentRecorder(ExperimentTracker):
     job (its submission, its checkpoints and its end) records the same run, so a write after the first changes
     nothing.
 
-    Purpose: the dispatcher of control wraps its tracker in it when the recipe trains with a training component.
+    Purpose: the dispatcher of control wraps its tracker in it when the deployment has a training component.
     The tracker reports from control's report thread (``ExperimentReportQueue``), after each commit lands. The
     run is open in this process, so its URL is the one that the run gives; the job listing of any service reads
     it from the item (``job_json``).

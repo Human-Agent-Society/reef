@@ -29,7 +29,7 @@ from reef.core.recipe_rounds.report_schema import check_report_body, read_report
 from reef.data.record_client import RemoteRecords
 from reef.deploy.server import startup as assembly
 from reef.protocol.reports import ReportValidationError
-from reef.storage.sql.scenario.tasks import SQLTaskStore
+from reef.storage.sql.scenario.state_documents import SQLStateStore
 
 __all__ = ["record_dispatchers"]
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -138,8 +138,8 @@ def test_a_restarted_reef_checks_reports_and_reads_the_runs_once(tmp_path: Path,
     async def second(client: TestClient) -> None:
         assert (await report(client, {}))[0] == 400
         reads: list[str] = []
-        read = SQLTaskStore.state_document
-        monkeypatch.setattr(SQLTaskStore, "state_document", lambda store, key: reads.append(key) or read(store, key))
+        read = SQLStateStore.state_document
+        monkeypatch.setattr(SQLStateStore, "state_document", lambda store, key: reads.append(key) or read(store, key))
         for _ in range(5):
             assert (await report(client, {}))[0] == 400
             assert (await report(client, {"score": 1}))[0] == 200

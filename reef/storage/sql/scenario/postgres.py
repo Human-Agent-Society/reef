@@ -12,7 +12,6 @@ import time
 import uuid
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager
-from dataclasses import replace
 from pathlib import Path
 from threading import Condition, RLock
 
@@ -27,11 +26,12 @@ from reef.core.trainer_stores import TrainerStores
 from reef.protocol.base import ReefError
 from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.data.store import DataStore
-from reef.storage.data.tasks import TaskFileStore, TaskReads
+from reef.storage.data.tasks import TaskFileStore
 from reef.storage.scenario.commit_history import CommitHistoryScenarioStore
 from reef.storage.scenario.item_storage import ItemScenarioStorage
 from reef.storage.scenario.observer import CommitObserver
 from reef.storage.scenario.record_items import ItemRecordStore
+from reef.storage.scenario.state_documents import StateStorageReads
 from reef.storage.scenario.store import ScenarioSettings
 from reef.storage.scenario.task_import import TaskImport
 from reef.storage.sql.data.store import PostgresDataStore
@@ -57,7 +57,7 @@ from reef.storage.sql.scenario.schema import (
     SCENARIO_VERSION_TABLE,
     create_added_indexes,
 )
-from reef.storage.sql.scenario.tasks import SQLTaskStorage, task_tables
+from reef.storage.sql.scenario.state_documents import SQLStateStorage, generated_task_tables, state_document_table
 from reef.storage.sql.schema_upgrades import upgrade_schema
 from reef.storage.sql.setup import postgres_url, validate_postgres_schema
 from reef.storage.sql.tables import ScopedTable
@@ -125,7 +125,8 @@ class PostgresRecordDatabase:
             Column("name", Text, primary_key=True),
             Column("value_json", Text, nullable=False),
         )
-        self.task_tables = task_tables(metadata, foreign_key="record_store.storage_id")
+        self.state_document_table = state_document_table(metadata, foreign_key="record_store.storage_id")
+        generated_task_tables(metadata, foreign_key="record_store.storage_id")
         self.stage_record_table = stage_record_table(metadata, foreign_key="record_store.storage_id")
         stage_record_log_table(metadata, foreign_key="record_store.storage_id")
         self.evaluation_table = evaluation_table(metadata, foreign_key="record_store.storage_id")
@@ -325,10 +326,9 @@ class PostgresScenarioDatabase(SQLScenarioDatabase):
         statement = insert(table).on_conflict_do_nothing().returning(next(iter(table.primary_key)))
         return connection.execute(statement, rows).first() is not None
 
-    def task_storage(self, files: TaskFileStore, scenario: str) -> SQLTaskStorage:
-        """Open the task stores of this store generation, with their task files in ``files``."""
-        tables = replace(self._database.task_tables, scope={"storage_id": self.storage_id})
-        return SQLTaskStorage(self, tables, files, scenario)
+    def state_storage(self) -> SQLStateStorage:
+        """Open the stores of state documents of this store generation."""
+        return SQLStateStorage(self, self._database.state_document_table, {"storage_id": self.storage_id})
 
     def training_state(self) -> SQLTrainingState:
         """Open the training state of this store generation."""
@@ -378,7 +378,7 @@ class PostgresScenarioSnapshot(SQLScenarioDatabase):
     Values: ``connection`` is the connection of the transaction, which its owner ends. ``storage_id`` is the ID of an
     active generation in the transaction's snapshot. Each read runs in the transaction. A write raises ``ReefError``.
 
-    Purpose: ``PostgresScenarioStorage.task_reads`` reads the task stores of a scenario in it.
+    Purpose: ``PostgresScenarioStorage.state_reads`` reads the state documents of a scenario in it.
     """
 
     def __init__(self, database: PostgresRecordDatabase, connection: Connection, storage_id: str) -> None:
@@ -483,7 +483,7 @@ class PostgresScenarioStorage(ItemScenarioStorage):
                     scenario,
                     self.item_records(scenario, database.read_settings()),
                     database.commit_history(),
-                    tasks=database.task_storage(self.task_files, scenario),
+                    states=database.state_storage(),
                     training_state=database.training_state(),
                     evaluations=database.evaluation_store(),
                     database=database,
@@ -508,8 +508,8 @@ class PostgresScenarioStorage(ItemScenarioStorage):
             return None if settings is None else self.item_records(scenario, settings)
 
     @contextmanager
-    def task_reads(self, scenario: str) -> Iterator[TaskReads]:
-        """Read the task stores in one snapshot of the active generation. It does not reserve the name, so it waits
+    def state_reads(self, scenario: str) -> Iterator[StateStorageReads]:
+        """Read the state documents in one snapshot of the active generation. It does not reserve the name, so it waits
         for no writer of the scenario. It waits for an ``archive`` of the scenario in this storage
         (``wait_for_archive``), as ``open`` does, so it does not read a scenario that this storage archives. A scenario
         without an active generation is opened.
@@ -521,13 +521,12 @@ class PostgresScenarioStorage(ItemScenarioStorage):
             storage_id = self._database.active_storage_id(connection, scenario)
             if storage_id is not None:
                 snapshot = PostgresScenarioSnapshot(self._database, connection, storage_id)
-                tables = replace(self._database.task_tables, scope={"storage_id": storage_id})
-                yield SQLTaskStorage(snapshot, tables, self.task_files, scenario)
+                yield SQLStateStorage(snapshot, self._database.state_document_table, {"storage_id": storage_id})
         if storage_id is not None:
             with self._database.transaction(read_only=True) as connection:
                 self._database.check_store(connection, storage_id, write=False)
             return
-        with super().task_reads(scenario) as reads:
+        with super().state_reads(scenario) as reads:
             yield reads
 
     def write_settings(self, scenario: str, settings: ScenarioSettings) -> None:

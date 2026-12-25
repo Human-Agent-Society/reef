@@ -132,7 +132,7 @@ class SlimeDeployment(TrainingDeployment):
         if hyperparameters:
             raise DeployConfigError(
                 f"training.options sets the training hyperparameters {', '.join(hyperparameters)}: set them in the "
-                "recipe file's job-parameters.options, which each job carries"
+                "parameters.options of each training job"
             )
         if options.get("use-rollout-routing-replay"):
             raise DeployConfigError(

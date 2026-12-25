@@ -1,10 +1,10 @@
-"""The built-in harness evolution methods, by the name that a recipe's ``evolution.method`` gives.
+"""The built-in harness evolution methods, by the name that a job's ``parameters.objective`` gives.
 
 Each subpackage is one method, a ``HarnessAlgorithm`` with the code and the prompts that only it uses:
 
 - ``reefine``: Reefine (beta). A person's requests answered with changes to a coding harness.
 
-A recipe's ``evolution.method`` names a method by its built-in name (``BUILTIN_METHODS``), or names any other
+A job's ``parameters.objective`` names a method by its built-in name (``BUILTIN_METHODS``), or names any other
 method by the ``package.module:Name`` reference of its class (``method_reference``). This module imports no
 method, so reading the table imports none of them.
 """

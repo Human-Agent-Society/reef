@@ -56,7 +56,7 @@ from reef.harness.tree.render import render_tree
 from reef.harness.tree.tree import HarnessTree
 from reef.harness.tree.validate import validate_tree
 
-#: The component name of a harness evolution recipe's harness.
+#: The component name of a scenario's harness.
 HARNESS_COMPONENT = "harness"
 #: The text a client puts its Reef token in place of, in the files and variables ``layer_install`` makes.
 TOKEN_PLACEHOLDER = "REEF_TOKEN_PLACEHOLDER"
@@ -87,8 +87,8 @@ class HarnessFiles(FileTree):
     """A snapshot's files as the adapter's binary reads them: its source tree rendered without a model binding.
 
     Values: ``descriptor`` is the adapter whose files the tree renders. Two values with equal descriptors are equal,
-    so two loads of a recipe declare equal components.
-    Purpose: a harness recipe declares it as the files of its component; a client pulls them. A snapshot stores
+    so two loads of a deployment declare equal components.
+    Purpose: the harness backend declares it as the files of its component; a client pulls them. A snapshot stores
     the source tree; the client gets the adapter's files, and binds its own model endpoint.
     """
 

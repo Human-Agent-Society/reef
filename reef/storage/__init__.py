@@ -10,7 +10,7 @@
 ``sql`` imports the other three. ``scenario`` imports ``data``, and ``data`` imports ``coordination``. No import goes
 the other way, and the contracts import no concrete adapter. Nothing in this package imports scenario coordination,
 recipes, runtimes, or training. Application assembly selects a scenario storage and gives it to scenario
-coordination. Records, commits, samples, task stores and scenario settings all go through that storage.
+coordination. Records, commits, samples, state documents and scenario settings all go through that storage.
 
 Import each module directly; this package exports nothing.
 """

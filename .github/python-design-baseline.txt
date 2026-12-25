@@ -18,7 +18,6 @@ PYD007|reef/execution/executor/ray.py|RayExecutor._submit|getattr
 PYD007|reef/execution/executor/uniproc.py|UniProcExecutor._call|getattr
 PYD007|reef/execution/executor/uniproc.py|shutdown_worker|getattr:shutdown
 PYD007|reef/inference/chat.py|TokenNativeChatHandler._render_prompt|hasattr:tolist
-PYD007|reef/protocol/reports.py|Report.report_payload|getattr
 PYD007|reef/storage/data/items.py|ItemGroup.__post_init__|getattr
 PYD007|reef/storage/data/training_job.py|TrainingJob.__post_init__|getattr
 PYD007|reef/storage/sql/data/call_totals.py|CallTotals.add_call_totals|getattr

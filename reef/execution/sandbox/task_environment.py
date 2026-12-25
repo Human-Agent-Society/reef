@@ -278,7 +278,7 @@ def e2b_trial_environment(environ: Mapping[str, str]) -> str:
     ``E2B_TRIAL_ENVIRONMENT_VARIABLE`` names the class as ``module:Class`` when it is set and not empty. Else the
     class is ``HARBOR_E2B_ENVIRONMENT``. A deployment on an E2B-compatible service sets the variable to its subclass
     of ``E2BTrialEnvironment`` in each process that makes trial configs or builds templates: a service of Reef, a
-    training process, and the process of a task generator. The class must import in each process that runs a trial.
+    training process, and a process that generates tasks. The class must import in each process that runs a trial.
     Raise ``ValueError``, which names the variable, for a value that is not ``module:Class``.
     """
     value = environ.get(E2B_TRIAL_ENVIRONMENT_VARIABLE, "").strip()

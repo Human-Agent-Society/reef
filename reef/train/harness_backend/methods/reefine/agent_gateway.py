@@ -1,7 +1,7 @@
 """The loopback gateway Reefine's agent and its trial runs reach models through.
 
 Reefine's gateway is the agent gateway (:mod:`reef.harness.gateway`), which
-relays the model routes to the served model on the job's budget and serves
+relays the model routes to the served model and serves
 the agent's tools, with what a candidate harness reaches in its trials too:
 
 - the multimodal routes (images, embeddings, speech, decisions) go to the

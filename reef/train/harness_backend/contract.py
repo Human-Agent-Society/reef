@@ -111,15 +111,13 @@ class Services(ABC):
     def models(self) -> ModelBindings:
         """The model bindings: ``served`` (the model under test) and every ``harness.models`` entry.
 
-        Every call spends from the job's budget
-        (``evolution.max_model_calls_per_step``) and lands in the job's call
-        record (``calls.json``).
+        Every call lands in the job's call record (``calls.json``).
         """
 
     @property
     @abstractmethod
     def calls(self) -> ModelCalls:
-        """The job's model-call budget, record and activity."""
+        """The job's record of model calls and its activity."""
 
     @property
     @abstractmethod
@@ -158,10 +156,7 @@ class Services(ABC):
         environment could not run the run, 0 when the tree gave no answer.
         A run in the history that did not fail is reused, so asking again
         costs nothing; ask for more repeats to get new samples. Raise
-        ``RuntimeError`` when the deployment configured no scorer, or when the
-        call needs more runs than the job's budget
-        (``evolution.max_runs_per_step``) has left; the whole
-        call is refused. Raise ``ValueError`` when ``tree`` fails ``check``, and
+        ``RuntimeError`` when the job has no scorer. Raise ``ValueError`` when ``tree`` fails ``check``, and
         ``TypeError`` when ``tasks`` is one string. A refused call adds nothing
         to the history.
         """
@@ -176,7 +171,7 @@ class Services(ABC):
         rules and skills, rendered for the agent's adapter after Reef's
         protocol rules, which describe the workspace and the tools. The
         agent's model calls go to the binding ``model`` names, through a
-        loopback gateway that spends from the job's budget and records each
+        loopback gateway that records each
         call; the gateway also serves ``check`` and ``evaluate`` on the
         workspace's trees. Raise ``RuntimeError`` when no agent runs for the
         method (it needs ``runs_agent`` and ``harness.agent``), ``KeyError``

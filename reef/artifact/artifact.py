@@ -132,7 +132,7 @@ class ArtifactValidator(ABC):
     files of one component alone: it has no metadata and an artifact ID of its own, so the check reads the files
     only. Every caller gives it so (``ScenarioComponents.validate``), whichever operation stores the artifact.
 
-    Purpose: a recipe binds it on ``ComponentSpec.validator`` or ``ScenarioComponents.validator``. The process that
+    Purpose: a deployment binds it on ``ComponentSpec.validator`` or ``ScenarioComponents.validator``. The process that
     holds an artifact's files for its own work runs the check once, before the artifact is stored: the training
     service on each checkpoint of a job (``reef.train.service.worker.TrainingJobWorker``), and control on an import, a
     sync and the artifact item that starts a scenario, whose files it copies. A stored artifact does not change, so

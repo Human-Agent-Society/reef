@@ -157,7 +157,7 @@ Import from ``reef.plugins.data_store``.
   Abstract: ``delete``, ``from_config``, ``read``, ``write``.
 - ``DirectoryStore``: Keeps directories of files, such as the data directories of training jobs (``reef.storage.data.job_data``).
   Abstract: ``delete_directory``, ``open_directory``, ``read_directory_uri``, ``write_directory``.
-- ``TaskFileStore``: Keeps the directory of each saved candidate, published task and imported task, addressed by the digest of its files.
+- ``TaskFileStore``: Keeps the directory of each task, addressed by the digest of its files.
   Abstract: ``archive``, ``contains``, ``from_config``, ``path``, ``write``.
 
 **Built-in classes to build on or to select**
@@ -178,7 +178,7 @@ Import from ``reef.plugins.data_store``.
 
 **Errors**
 
-``CollectionNotFoundError``, ``ItemConflictError``, ``ItemNotFoundError``, ``PluginConfigError``, ``ScenarioArchivedError``, ``SegmentNotFoundError``, ``SetInUseError``, ``SetNotFoundError``, ``SetRevisionConflictError``, ``TaskConflictError``, ``TaskFilesNotFoundError``, ``TaskStoreError``.
+``CollectionNotFoundError``, ``ItemConflictError``, ``ItemNotFoundError``, ``PluginConfigError``, ``ScenarioArchivedError``, ``SegmentNotFoundError``, ``SetInUseError``, ``SetNotFoundError``, ``SetRevisionConflictError``, ``TaskFilesNotFoundError``, ``TaskStoreError``.
 
 evaluation
 ----------

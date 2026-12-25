@@ -333,7 +333,7 @@ class Settings:
         """Read one config into this settings dataclass, in the hyphen or the field spelling.
 
         ``setting`` names the config in errors, for example
-        ``evolution.evaluation``. An unknown field is refused.
+        ``harness.agent``. An unknown field is refused.
         """
         folded = folded_keys(config, setting=setting)
         arguments = config_arguments(cls, prefix=tuple(setting.split(".")))

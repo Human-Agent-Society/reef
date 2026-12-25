@@ -94,7 +94,7 @@ class ModelServices(Services):
 
     def __init__(self, models: Model | ModelBindings, adapter: str = EXTENSION_ADAPTER) -> None:
         self.bindings = models
-        self.job_calls = JobCalls(0, [])
+        self.job_calls = JobCalls([])
         self.descriptor = get_adapter(adapter)
 
     @property

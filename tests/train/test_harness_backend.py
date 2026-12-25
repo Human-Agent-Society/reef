@@ -35,9 +35,8 @@ from reef.core.tasks.harbor import HarborTask, write_harbor_task
 from reef.core.training_request import TrainingRequest
 from reef.evaluation.harness.history import RunRecord
 from reef.evaluation.harness.policy import FloorPolicy
-from reef.execution.executor.config import ExecutorSettings
 from reef.harness.adapters import get_adapter
-from reef.harness.runs.model_binding import ModelBinding, ModelBindings
+from reef.harness.runs.model_binding import ModelBinding
 from reef.harness.tree.checks import RECORD_TEXT_CAP
 from reef.harness.tree.tree import HarnessTree, TreePatch
 from reef.protocol.evaluation.scores import RolloutScore
@@ -116,7 +115,7 @@ def test_the_cache_reuses_the_head_scores_in_the_next_step(tmp_path: Path) -> No
     second = backend_step(backend, data(2), first.state)
     # The head is the candidate of job 1: its score comes from the history, only the new candidate runs.
     assert (second.metrics["runs_run"], second.metrics["runs_cached"]) == (1, 1)
-    assert second.metrics["selected"] is False and state_of(second).failure_streak == 1
+    assert second.metrics["selected"] is False
 
 
 def test_an_unchanged_tree_skips_the_step_and_commits_the_method_state(tmp_path: Path) -> None:
@@ -264,18 +263,16 @@ def test_a_trace_that_ends_on_a_tool_call_has_no_reply(tmp_path: Path) -> None:
     assert trace.task == "q" and trace.reply is None and trace.score is None
 
 
-def test_a_method_scores_trees_through_the_cache_within_its_run_budget(tmp_path: Path) -> None:
+def test_a_method_scores_trees_through_the_cache(tmp_path: Path) -> None:
     runs: list[list[float | None]] = []
 
     def step(workspace, services):
         tree = workspace.tree().apply(MARKER)
         runs.append([record.score.value for record in services.evaluate(tree, ("one", "two"))])
         runs.append([record.score.value for record in services.evaluate(tree, ("one", "two"))])
-        with pytest.raises(RuntimeError, match="budget has 1 left"):
-            services.evaluate(tree, ("one", "two"), repeats=2)
         return
 
-    backend, _ = harness_backend(tmp_path, step, max_runs_per_step=3)
+    backend, _ = harness_backend(tmp_path, step)
     result = backend_step(backend, data(1), HarnessState().to_json())
     assert runs == [[1.0, 1.0], [1.0, 1.0]] and result.metrics["method_runs"] == 2
 
@@ -283,10 +280,9 @@ def test_a_method_scores_trees_through_the_cache_within_its_run_budget(tmp_path:
 #: Calls ``services.evaluate`` refuses whole, by why: whether the deployment has a scorer, the tree, the tasks, and the
 #: start of the refusal.
 REFUSED_CALLS = {
-    "no-scorer": (False, PI_SEED.apply(MARKER), ("one",), "RuntimeError: the deployment configured no"),
+    "no-scorer": (False, PI_SEED.apply(MARKER), ("one",), "RuntimeError: the job has no scorer"),
     "invalid-tree": (True, PI_SEED.apply(TreePatch({"notes.txt": "x"})), ("one",), "ValueError: the tree fails"),
     "one-string": (True, PI_SEED.apply(MARKER), "one", "TypeError: tasks must be a sequence of tasks"),
-    "over-budget": (True, PI_SEED.apply(MARKER), ("one", "two"), "RuntimeError: 2 runs must run, and the job's"),
 }
 
 
@@ -303,7 +299,7 @@ def test_a_refused_evaluate_call_adds_no_candidate(
             refusals.append(f"{type(exc).__name__}: {exc}")
         return
 
-    jobs, live = harness_jobs(tmp_path, step, max_runs_per_step=1, evaluation={} if scored else {"policy": "none"})
+    jobs, live = harness_jobs(tmp_path, step, evaluation={} if scored else {"policy": "none"})
     live = live if scored else rebuilt_live(live, jobs.settings, scorer=None)
     backend = build_harness_backend(jobs, live, "demo")
     result = backend_step(backend, data(1), HarnessState().to_json())
@@ -312,7 +308,7 @@ def test_a_refused_evaluate_call_adds_no_candidate(
     assert list(backend.history.candidates) == [PI_SEED.checksum()] and result.metrics["method_runs"] == 0
 
 
-def test_a_method_that_retries_after_a_scorer_error_stays_within_its_run_budget(tmp_path: Path) -> None:
+def test_a_run_whose_scorer_raised_counts_as_a_run_of_the_method(tmp_path: Path) -> None:
     scored: list[str] = []
     errors: list[str] = []
 
@@ -321,18 +317,17 @@ def test_a_method_that_retries_after_a_scorer_error_stays_within_its_run_budget(
         raise ValueError("the scorer broke")
 
     def step(workspace, services):
-        for _ in range(3):
+        for _ in range(2):
             try:
                 services.evaluate(workspace.tree().apply(MARKER), ["one"])
-            except (RuntimeError, ValueError) as exc:
+            except ValueError as exc:
                 errors.append(str(exc))
         return
 
-    backend, _ = harness_backend(tmp_path, step, score=score, max_runs_per_step=1)
+    backend, _ = harness_backend(tmp_path, step, score=score)
     result = backend_step(backend, data(1), HarnessState().to_json())
-    # The run whose scorer raised spent the budget, so the retries run nothing.
-    assert scored == ["one"] and result.metrics["method_runs"] == 1
-    assert errors == ["the scorer broke"] + ["1 runs must run, and the job's run budget has 0 left"] * 2
+    assert scored == ["one", "one"] and errors == ["the scorer broke"] * 2
+    assert result.metrics["method_runs"] == 2
 
 
 def test_an_aborted_step_keeps_what_changed_for_the_failed_row(tmp_path: Path) -> None:
@@ -434,47 +429,6 @@ def test_a_run_of_a_task_directory_gives_the_method_the_task_instruction(tmp_pat
     assert [(trace.source, trace.task, trace.record) for trace in workspace.traces()] == [
         ("run", "Fix the build, then run the tests.\n", "e1")
     ]
-
-
-@pytest.mark.parametrize("backend_name", ["uni", "mp", "ray"])
-def test_task_runs_use_the_components_state_directory_unless_the_worker_is_remote(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backend_name: str
-) -> None:
-    used: list[Path | None] = []
-
-    def fake_run(*args, work_directory: Path | None = None, **options):
-        used.append(work_directory)
-        raise harness_runner.TaskRunError("stand-in")
-
-    monkeypatch.setattr(harness_runner, "run_harbor_task", fake_run)
-    jobs, live = harness_jobs(tmp_path, lambda workspace, services: MARKER)
-    settings = ExecutorSettings(backend=backend_name)
-    backend = build_harness_backend(jobs, rebuilt_live(live, jobs.settings, worker_executor=settings))
-    try:
-        assert backend.evaluator is not None
-        # The pool starts no worker here, so the test makes the worker of a slot from its spec.
-        worker = harness_runner.TaskEvaluationWorker(*backend.evaluator.worker_pool.worker.args)
-        worker.task_containers = True
-        worker.run_and_score({}, "task", None, ModelBindings(served=MODEL))
-        state = backend.history.root.parent
-        assert used == [None if backend_name == "ray" else state / "task-runs"]
-    finally:
-        backend.close()
-
-
-def test_the_step_and_failure_streak_limits_skip_automatic_steps_only(tmp_path: Path) -> None:
-    backend, _ = harness_backend(tmp_path, lambda workspace, services: MARKER, max_steps=1)
-    first = backend_step(backend, data(1), HarnessState().to_json())
-    second = backend_step(backend, data(2), first.state)
-    assert second.metrics["skipped"] == "step budget of 1 exhausted"
-    answered = backend_step(backend, data(3, request=REQUEST), second.state)
-    assert "skipped" not in answered.metrics
-
-    (tmp_path / "streak").mkdir()
-    streak, _ = harness_backend(tmp_path / "streak", lambda workspace, services: PLAIN, max_failure_streak=1)
-    first = backend_step(streak, data(1), HarnessState().to_json())
-    second = backend_step(streak, data(2), first.state)
-    assert second.metrics["skipped"] == "failure streak of 1 rejections"
 
 
 # -- the method's result ---------------------------------------------------------------------------------------------
@@ -613,7 +567,7 @@ def test_a_candidate_only_evaluation_runs_no_current_run_and_still_settles(tmp_p
 
 
 def test_a_candidate_that_misses_the_floor_is_rejected_and_joins_the_history(tmp_path: Path) -> None:
-    """A rejection counts toward the failure streak, publishes nothing, and still joins the history."""
+    """A rejection publishes nothing, and still joins the history."""
     backend, _ = harness_backend(tmp_path, lambda workspace, services: PLAIN)
     prepared = backend.prepare_job(data(2), HarnessState().to_json(), 1, head=head_of(backend))
     candidate = prepared.candidate
@@ -623,7 +577,6 @@ def test_a_candidate_that_misses_the_floor_is_rejected_and_joins_the_history(tmp
     result = backend.settle_job(prepared, decision)
     assert result.metrics["selected"] is False and result.metrics["failed"] == 1
     assert decision.reason == "candidate missed the floor on 1 of 1 tasks"
-    assert result.state["failure_streak"] == 1
     assert [(record.step, record.selected, record.reason) for record in backend.history.decisions] == [
         (2, False, decision.reason)
     ]

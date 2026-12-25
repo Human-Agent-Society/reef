@@ -12,8 +12,7 @@ and holds the totals of records that retention removed (``RecordLoss``).
 The admission bar is concrete: a type belongs here only when at least two
 packages that do not depend on each other need it, and it carries no I/O.
 ``evaluation`` holds the candidate contracts shared by runtimes and training.
-Job data values are defined in ``reef.protocol.training.job_data``. ``reports/`` holds the shared concrete
-reports; their base class ``Report`` is defined in ``reef.protocol.reports``.
+Job data values are defined in ``reef.protocol.training.job_data``.
 ``weight_layout`` defines saved weights, ``training_jobs`` defines checkpoint progress, and ``serving`` defines model routes, startup phases and the served artifact. ``requirements`` reads requirements across a snapshot chain.
 ``training_request`` adds resolved sample IDs and client context to a learning request.
 ``messages`` defines the service message base and field readers.
@@ -30,8 +29,8 @@ prompts, for ``reef.inference.chat`` and the rollouts of ``reef.train.slime_back
 that a scenario serves.
 ``http/wire`` defines headers and report payloads.
 Importing core does not construct a service or load the web server.
-``trajectory/`` builds, links and renders the ATIF trajectories that the samples
-classes, the stores and the training components all read.
+``trajectory/`` builds, links and renders the ATIF trajectories that the actions of
+a recipe round, the stores and the training components all read.
 
 The boundary is directional: core imports nothing above it. In particular
 ``reef.core`` never imports ``reef.artifact`` — ``snapshot`` lives here

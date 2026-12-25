@@ -19,7 +19,6 @@ tests/core/test_task_split.py
 tests/evaluation/test_activation_rules.py
 tests/evaluation/test_evaluation_worker_pool.py
 tests/evaluation/test_harness_history.py
-tests/evaluation/test_harness_tasks.py
 tests/evaluation/test_selection.py
 tests/evaluation/test_verifier_reward.py
 tests/execution/test_executor.py
