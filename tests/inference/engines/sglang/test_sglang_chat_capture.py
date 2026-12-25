@@ -1703,13 +1703,11 @@ def test_a_streamed_sentence_with_parallel_tool_calls_finishes_when_the_text_end
             ]
 
         def parse_stream_chunk(self, text):
-            if self.block is None and text != "<tool_call>":
-                if text.startswith("<tool_call>"):
-                    self.block = text
-                    return "", []
+            # Complete calls arrive as one chunk; the newline between them is ordinary streamed text.
+            if self.block is None and "<tool_call>" not in text:
                 return text, []
             self.block = (self.block or "") + text
-            if not self.block.endswith("</tool_call>"):
+            if "</tool_call>" not in self.block:
                 return "", []
             call = self.parse_non_stream(self.block)[1][0]
             index, self.block = self.count, None
@@ -1770,7 +1768,20 @@ def test_a_streamed_sentence_with_parallel_tool_calls_finishes_when_the_text_end
             body = b"".join([chunk async for chunk in stream.chunks])
 
         recorded = stream_record(stream, body, complete=True)
+        events = [json.loads(line[6:]) for line in body.splitlines() if line.startswith(b"data: {")]
+        streamed_text = "".join(
+            choice["delta"].get("content") or "" for event in events for choice in event["choices"]
+        )
+        announced = [
+            delta
+            for event in events
+            for choice in event["choices"]
+            for delta in choice["delta"].get("tool_calls", [])
+            if "id" in delta
+        ]
         assert body.endswith(b"data: [DONE]\n\n")
+        assert streamed_text == "I will read.\n\n\n"
+        assert [delta["index"] for delta in announced] == [0, 1]
         assert recorded["choices"][0]["message"]["content"] == buffered["choices"][0]["message"]["content"]
         assert recorded["choices"][0]["message"]["content"] == "I will read.\n\n"
         assert [

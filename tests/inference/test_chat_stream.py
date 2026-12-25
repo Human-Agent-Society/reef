@@ -95,7 +95,9 @@ def test_the_relay_accepts_outer_whitespace_when_completed_text_keeps_its_traili
         with pytest.raises(ValueError, match="streamed text differs"):
             relay.reconcile(message)
         return
-    relay.reconcile(message)
+    events = [json.loads(frame.decode().removeprefix("data: ")) for frame in relay.reconcile(message)]
+    deltas = [event["choices"][0]["delta"] for event in events]
+    assert "".join(delta.get("content") or "" for delta in deltas) == ""
 
 
 @pytest.mark.unit
