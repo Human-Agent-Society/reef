@@ -364,25 +364,26 @@ def test_an_agent_gets_the_error_of_a_failed_call_also_when_the_capture_observer
         def call_captured(self, turn) -> None:
             raise RuntimeError("the observer failed")
 
-    # A port that no server listens on: the upstream does not answer.
+    # A port that is bound and does not listen refuses each connection: the upstream does not answer. The socket
+    # stays bound during the call, so a server of another test cannot take the port.
+    proxy = SharedCaptureProxy()
     with socket.socket() as unused:
         unused.bind(("127.0.0.1", 0))
         port = unused.getsockname()[1]
-    proxy = SharedCaptureProxy()
-    proxy.start()
-    try:
-        path = proxy.register_trial(
-            "trial-1",
-            upstream=f"http://127.0.0.1:{port}",
-            scenario="s",
-            is_unrecorded=True,
-            observer=FailingObserver(),
-        )
-        with pytest.raises(urllib.error.HTTPError) as refused:
-            post_json(f"http://127.0.0.1:{proxy.port}{path}", {"messages": []})
-        turns = proxy.unregister_trial("trial-1")
-    finally:
-        proxy.stop()
+        proxy.start()
+        try:
+            path = proxy.register_trial(
+                "trial-1",
+                upstream=f"http://127.0.0.1:{port}",
+                scenario="s",
+                is_unrecorded=True,
+                observer=FailingObserver(),
+            )
+            with pytest.raises(urllib.error.HTTPError) as refused:
+                post_json(f"http://127.0.0.1:{proxy.port}{path}", {"messages": []})
+            turns = proxy.unregister_trial("trial-1")
+        finally:
+            proxy.stop()
     assert refused.value.code == 502 and b"reef-client serve" in refused.value.read()
     assert [turn["status"] for turn in turns] == [502]
 
