@@ -152,11 +152,13 @@ class ArtifactOperations:
         commit number with ``source``, ``{"uri", "version"}``, as its metrics. The active selection, the chain tip,
         every training start and the activation rule are left alone.
 
-        The artifact store gets the files while the scenario's lock is free, so other calls of the scenario do not
-        wait for them. The lock is then held for the refs of the snapshot and the record. The scenario can be
-        reloaded meanwhile: its loaded instance then makes the commit. It can also be deleted: the call raises
-        ``ScenarioNotFoundError``. Raise ``CommitPendingError`` when a training result waits for its commit after the
-        files are stored.
+        The artifact store gets the files while this call does not hold the scenario's lock, so other calls of the
+        scenario do not wait for them. A caller that holds the lock keeps it during the store: the recipe import
+        (``reef.control.operations.recipe_artifacts.import_artifact``) does, so that its check of the import key and
+        the publication are one step. The lock is then held for the refs of the snapshot and the record. The
+        scenario can be reloaded meanwhile: its loaded instance then makes the commit. It can also be deleted: the
+        call raises ``ScenarioNotFoundError``. Raise ``CommitPendingError`` when a training result waits for its
+        commit after the files are stored.
 
         ``item_owner`` is the owner that the files came from, for files of an item, else None. When the scenario has
         another owner before the store or at the commit, raise ``ResourceConflictError``: the item does not belong to
