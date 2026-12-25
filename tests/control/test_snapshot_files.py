@@ -137,3 +137,47 @@ def test_without_a_durable_history_the_head_is_the_served_artifact(tmp_path: Pat
         assert snapshots.artifact(served, COMPONENT).files == MARKED.files
     finally:
         dispatcher.close()
+
+
+def test_a_refused_sync_record_keeps_the_training_start(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    trees = []
+    dispatcher, scenario, jobs = harness_scenario(
+        tmp_path, lambda workspace, services: trees.append(workspace.tree()) or MARKER
+    )
+    snapshots = snapshot_files(scenario)
+    person = PI_SEED.apply(TreePatch(changed_rules("person rules\n")))
+    person.write(tmp_path / "person")
+    try:
+        run_step(scenario, jobs, "1")
+        active = scenario.artifact_selection()
+        history = scenario.store.history()
+        state = dict(scenario.trainer.state)
+        head = snapshots.head(COMPONENT)
+
+        def refuse(record):
+            raise OSError("the store refused the write")
+
+        monkeypatch.setattr(scenario.commits, "append", refuse)
+        with pytest.raises(OSError, match="refused the write"):
+            dispatcher.artifacts.sync_artifact(
+                "demo", Artifact.local(tmp_path / "person"), component=COMPONENT, expected_selection=active, metrics={}
+            )
+        monkeypatch.undo()
+
+        # No record was stored, so the active selection and the trainer's start both stay.
+        assert scenario.store.history() == history
+        assert scenario.artifact_selection() == active
+        assert scenario.trainer.state == state
+        assert snapshots.head(COMPONENT) == head
+
+        # The next step still starts from the recorded head rather than the refused tree.
+        assert run_step(scenario, jobs, "2").metrics["skipped"] == "the method left the head tree unchanged"
+        assert trees == [PI_SEED, MARKED]
+
+        # A repeated sync once the store recovers succeeds and moves the head.
+        synced = dispatcher.artifacts.sync_artifact(
+            "demo", Artifact.local(tmp_path / "person"), component=COMPONENT, expected_selection=active, metrics={}
+        )
+        assert snapshots.head(COMPONENT) == ArtifactTextFiles(synced.artifact_id, dict(person.files))
+    finally:
+        dispatcher.close()

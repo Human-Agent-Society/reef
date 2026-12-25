@@ -353,10 +353,12 @@ class ArtifactChanges:
         component as the active selection binds it. Its parent is the chain
         tip, and it is published beside the chain, as an import is. The
         component's admission checks run on the local tree first. The
-        component's trainer then takes the snapshot as its training start (``Trainer.start_from``).
-        The ``"sync"`` record lands with ``metrics``, and inference loads the snapshot after it. The active selection
-        moves to it last; a crash before the record leaves the active selection
-        that the log names. The chain tip and the activation rule stay.
+        ``"sync"`` record lands with ``metrics`` first, then inference loads
+        the snapshot, the active selection moves to it, and the component's
+        trainer takes it as its training start (``Trainer.start_from``); a
+        crash or failed store before the record leaves both the active
+        selection and the training start unchanged. The chain tip and the
+        activation rule stay.
 
         ``expected_selection`` names every active component artifact used for the merge. Raise ``ArtifactConflictError``, and change nothing, while
         a step holds job data or a training job runs (the step was prepared
@@ -401,9 +403,7 @@ class ArtifactChanges:
                 )
                 # The trainer reads its own component of the snapshot, and no other component's files.
                 published = self.commits.repository.snapshot(published_ref)
-                component_trainer.trainer.start_from(
-                    training_start(component_trainer, published, single=self.artifacts.binding.components.single)
-                )
+                start = training_start(component_trainer, published, single=self.artifacts.binding.components.single)
                 record = self.append_operation_record(
                     "sync",
                     published_ref,
@@ -418,6 +418,15 @@ class ArtifactChanges:
                 raise
             self.commits.repository.activate(published_ref, expected=current_ref)
             self.commits.advance_to(record)
+            try:
+                component_trainer.trainer.start_from(start)
+            except Exception:
+                logger.exception(
+                    "scenario %s: the change of the trainer to the training start of commit %d did not end",
+                    self.commits.name,
+                    record.commit_number,
+                )
+                raise
             return ComponentArtifact(
                 component,
                 self.artifacts.snapshot_manifest(published).artifact_id(component, published_ref.revision),
