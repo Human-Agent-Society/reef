@@ -564,6 +564,8 @@ def test_the_gateway_serves_the_served_model_and_the_provider_and_nothing_else(u
 
         models = urllib.request.build_opener(urllib.request.ProxyHandler({})).open(f"{base}/models?modality=speech")
         assert json.loads(models.read()) == {"data": [{"id": "real/tts"}]}
+        # urllib asks for one answer on its connection, and the gateway says that it closes it.
+        assert models.headers["Connection"] == "close"
         assert upstream.gets[-1] == ("/api/v1/models?output_modalities=speech", "Bearer sk-or-test")
 
         assert post(f"{base}/trial", {"task": "say hi"}) == (200, b'{"task": "say hi"}')
