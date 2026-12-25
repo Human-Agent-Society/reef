@@ -12,6 +12,8 @@ import subprocess
 import sys
 import threading
 import urllib.error
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
@@ -333,9 +335,11 @@ def play(monkeypatch, modules, harness, task, tools, responses):
     server = SimpleNamespace(server_address=("127.0.0.1", 29123), stopped=False)
     server.shutdown = lambda: setattr(server, "stopped", True)
 
-    def start_proxy():
+    @contextmanager
+    def start_proxy(proxy_key):
         harness.capture = capture
-        return server
+        server.key = proxy_key
+        yield server
 
     downloads = []
 
@@ -343,10 +347,16 @@ def play(monkeypatch, modules, harness, task, tools, responses):
         async def download_dir(self, source, target):
             downloads.append((source, Path(target)))
 
+    def openai_client(**kwargs):
+        assert kwargs["api_key"] == server.key
+        assert server.key != harness.token
+        kwargs["http_client"].close()
+        return model
+
     monkeypatch.setattr(harness, "start_proxy", start_proxy)
     monkeypatch.setattr(modules.harbor_agent, "TaskContainer", lambda environment, loop: task)
     monkeypatch.setattr(modules.harbor_agent, "ContainerTools", lambda environment, loop, **kwargs: tools)
-    monkeypatch.setattr(modules.harbor_agent.openai, "OpenAI", lambda **kwargs: model)
+    monkeypatch.setattr(modules.harbor_agent.openai, "OpenAI", openai_client)
     context = SimpleNamespace(metadata={}, n_input_tokens=0, n_output_tokens=0)
     asyncio.run(harness.run("play", Environment(), context))
     assert server.stopped and task.stopped and tools.installed
@@ -943,6 +953,61 @@ def test_scenario_status_counts_the_trained_versions_that_served(monkeypatch, st
 
 # ---------------------------------------------------------------------------
 # One rollout through the Harbor agent (harness/harbor_agent.py)
+
+
+@pytest.mark.unit
+def test_trial_proxy_authorizes_model_calls_and_keeps_receipts(monkeypatch, tmp_path) -> None:
+    modules = load_modules(monkeypatch)
+    harness = create_harness(monkeypatch, modules, tmp_path)
+    received = []
+    completion = {"id": "test-completion", "choices": []}
+
+    class Upstream(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            received.append((self.path, self.headers.get_all("Authorization"), self.headers["x-reef-scenario"], body))
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("x-reef-agent-record-id", "receipt-1")
+            self.end_headers()
+            self.wfile.write(json.dumps(completion).encode())
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Upstream) as upstream:
+        thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+        thread.start()
+        harness.service_url = f"http://127.0.0.1:{upstream.server_port}"
+        key = "test-trial-key"
+        try:
+            with harness.start_proxy(key) as proxy:
+                url = f"http://127.0.0.1:{proxy.server_port}"
+                auth = {"Authorization": f"Bearer {key}"}
+                path = "/v1/chat/completions"
+                try:
+                    with httpx.Client(base_url=url, trust_env=False) as caller:
+                        assert caller.post(path, json={}).status_code == 401
+                        assert (
+                            caller.post(path, headers={"Authorization": "Bearer another-trial"}, json={}).status_code
+                            == 401
+                        )
+                        assert caller.get(path, headers=auth).status_code == 404
+                        assert caller.get("/_captures", headers=auth).status_code == 404
+                        assert caller.post(path + "?extra=1", headers=auth, json={}).status_code == 404
+                    assert not received
+                    assert not harness.capture.snapshot()
+
+                    with openai.OpenAI(base_url=url + "/v1", api_key=key) as client:
+                        assert client.chat.completions.create(model="reef", messages=[]).id == "test-completion"
+                    ((forwarded_path, authorization, scenario, body),) = received
+                    assert forwarded_path == path
+                    assert authorization == ["Bearer test-token"]
+                    assert scenario == harness.scenario
+                    assert body == {"model": "reef", "messages": []}
+                    assert [turn["receipt"] for turn in harness.capture.snapshot()] == ["receipt-1"]
+                finally:
+                    proxy.shutdown()
+        finally:
+            upstream.shutdown()
+            thread.join()
 
 
 @pytest.mark.unit
