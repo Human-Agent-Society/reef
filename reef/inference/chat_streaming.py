@@ -522,9 +522,9 @@ class ChatStreamRelay:
 
     ``reconcile`` takes the completed assistant message. It emits missing suffixes and assigns the streamed IDs
     to matching completed calls. It raises ``ValueError`` if any emitted field and its completed value disagree
-    or the protocol cannot append to an earlier block. When the completed message has tool calls, its text may
-    lack the leading and trailing whitespace of the streamed text: a tool parser can strip the text before a call.
-    The caller sends a terminal event only on success.
+    or the protocol cannot append to an earlier block. When the completed message has tool calls, streamed and
+    completed text may differ in leading and trailing whitespace: a tool parser can strip the text before a call,
+    and a stream can emit whitespace between calls. The caller sends a terminal event only on success.
     """
 
     def __init__(self, writer: _StreamWriter, stream_tool_parser: StreamingToolParser | None) -> None:
@@ -590,10 +590,11 @@ class ChatStreamRelay:
             final = message.get(field) or ""
             emitted = "".join(fragments)
             if field == "content" and tool_calls and not final.startswith(emitted):
-                # A tool parser can strip the text before a call in the completed parse (SGLang's ``detect_and_parse``
-                # does), after the stream sent that text's whitespace. Only that whitespace may differ.
+                # A tool parser can strip the text before a call in the completed parse, after the stream sent that
+                # text's whitespace. A stream can also emit whitespace between calls that the completed parse drops.
+                # Only that outer whitespace may differ; compare both texts without it.
                 emitted = emitted.lstrip()
-                if emitted.rstrip() == final:
+                if emitted.rstrip() == final.rstrip():
                     emitted = final
             if not final.startswith(emitted):
                 raise ValueError(f"streamed {name} differs from the completed response")
