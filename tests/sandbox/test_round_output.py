@@ -121,6 +121,19 @@ def test_the_values_of_secrets_are_hidden_and_a_short_one_stays() -> None:
 
 
 @pytest.mark.unit
+def test_overlapping_values_and_a_value_with_white_space_leave_no_part() -> None:
+    hidden = HiddenValues.of_round((), {"A": "abcdefgh", "B": "fghijklmnopqrstu", "SPACED": " 1234567 "})
+    printed = b"abcdefghijklmnopqrstu!"
+    assert hidden.hide(printed) == b"[secret A][secret B]!"
+    # The text begins where the first value ends, inside the second one.
+    assert hidden.hide(printed, 8) == b"[secret B]!"
+    assert hidden.hide(b"abcdefghabcdefgh") == b"[secret A][secret A]"
+    assert hidden.hide(b"key= 1234567 ;1234567;") == b"key=[secret SPACED];1234567;"
+    # A value that repeats itself overlaps itself.
+    assert HiddenValues.of_round((), {"R": "ababababab"}).hide(b"x" + b"ab" * 7 + b"y") == b"x[secret R]y"
+
+
+@pytest.mark.unit
 def test_an_error_shows_no_end_of_a_value() -> None:
     assert HIDDEN.hide_in_error(f"src exited 1: {SRC[-40:]}") == f"src exited 1: {TOKEN_MARK}"
     assert HIDDEN.hide_in_error("nothing to hide") == "nothing to hide"

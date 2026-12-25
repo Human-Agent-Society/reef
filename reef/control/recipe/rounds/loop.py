@@ -292,15 +292,18 @@ class RoundLoop(IntervalWorker):
 
     def close(self, current: Scenario, run: RecipeRun, *, runs: ScenarioRecipeRuns | None = None) -> None:
         """Close the open round of ``run``, which ended: cancel its trial, whose worker then stops it, and decide the
-        round as failed with the run's reason. A round that is decided, or none, needs nothing. Marks ``run`` closed
-        in the open-run index once decided."""
+        round as failed with the run's reason. A trial that finished before the cancel keeps its output. A round that
+        is decided, or none, needs nothing. Marks ``run`` closed in the open-run index once decided."""
         rounds = scenario_recipe_rounds(current, run.run_id)
         record = rounds.current()
         if record is None or record.stage == "decided":
             (runs or scenario_recipe_runs(current)).mark_closed(run.run_id)
             return
         reason = run.reason or f"the run {run.state}"
-        self.queue.cancel(RECIPE_ROUNDS_QUEUE, round_item_id(run.run_id, record.round, record.attempt), reason)
+        item = self.queue.cancel(RECIPE_ROUNDS_QUEUE, round_item_id(run.run_id, record.round, record.attempt), reason)
+        result = None if item is None else RECIPE_ROUND_KIND_CONTRACT.result_of(item)
+        if result is not None and result.output is not None:
+            rounds.write_output(record, result.output)
         rounds.write_summary(RoundSummary(record.round, "failed", record.candidates, reason=reason))
         rounds.advance(record, "decided", error=reason)
         (runs or scenario_recipe_runs(current)).mark_closed(run.run_id)

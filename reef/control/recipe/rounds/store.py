@@ -249,6 +249,7 @@ class ScenarioRounds:
 
         The round is the current round with the next attempt (the current attempt did not decide), or the round after
         a decided current round with attempt 1; the first round is round 0, attempt 1. ``RoundStoreError`` otherwise.
+        A new round also removes the outputs that are too old now (``drop_old_outputs``).
         """
         current = self.current()
         now = time.time()
@@ -262,6 +263,9 @@ class ScenarioRounds:
             attempts = current.ending(now, error).attempts
         if (round, attempt) != expected:
             raise RoundStoreError(f"the next round to open is round {expected[0]}, attempt {expected[1]}")
+        if attempt == 1:
+            # Before the write: a stop in between leaves a round to open, whose next try removes the rest.
+            self.drop_old_outputs(round)
         attempts = (*attempts, RoundAttempt(attempt, now))
         return self.write(RoundRecord(round, attempt, "src", start_artifact, serving_artifact, attempts=attempts))
 
@@ -384,17 +388,18 @@ class ScenarioRounds:
         return self.store.state_document(f"{self.prefix}carry")
 
     def write_output(self, record: RoundRecord, output: RoundOutput) -> None:
-        """Store ``output``, what the scripts of the attempt of ``record`` printed, and remove that of each round
-        before the newest ``KEPT_OUTPUT_ROUNDS``. An attempt that has an output keeps it."""
+        """Store ``output``, what the scripts of the attempt of ``record`` printed. An attempt that has an output keeps
+        it. ``open`` removes it once ``KEPT_OUTPUT_ROUNDS`` newer rounds opened."""
+        key = f"{self.prefix}output/{record.round:09d}/{record.attempt}"
+        if self.store.state_document(key) is None:
+            self.store.write_state_document(key=key, document=json.dumps(output.document()))
+
+    def drop_old_outputs(self, newest_round: int) -> None:
+        """Remove the output of each round before the ``KEPT_OUTPUT_ROUNDS`` rounds that end with ``newest_round``."""
         prefix = f"{self.prefix}output/"
-        key = f"{prefix}{record.round:09d}/{record.attempt}"
-        keys = self.store.state_document_keys(prefix=prefix)
-        if key in keys:
-            return
-        for stored in keys:
-            if int(stored.removeprefix(prefix).split("/")[0]) <= record.round - KEPT_OUTPUT_ROUNDS:
-                self.store.delete_state_document(key=stored)
-        self.store.write_state_document(key=key, document=json.dumps(output.document()))
+        for key in self.store.state_document_keys(prefix=prefix):
+            if int(key.removeprefix(prefix).split("/")[0]) <= newest_round - KEPT_OUTPUT_ROUNDS:
+                self.store.delete_state_document(key=key)
 
     def output_attempts(self, round: int) -> list[int]:
         """The attempts of ``round`` whose output Reef keeps, in increasing order."""

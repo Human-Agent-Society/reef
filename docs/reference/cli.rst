@@ -423,7 +423,8 @@ Prints what ``src`` and the tests of a round printed, as text. Use it to find wh
 
 **Result.** For each script, a line that names it, then its standard output and standard error together. Reef keeps the
 last 64 KiB of each script, and the output of the newest 20 rounds of a run. The line says when the start of a longer
-output is missing. Reef hides the round's tokens and the values of ``src.secrets``. `Read the output of a round
+output is missing. On a terminal, a control character such as an escape prints as ``\x1b``, so a script cannot change
+your screen; a pipe or a file gets the output unchanged. Reef hides the round's tokens and the values of ``src.secrets``. `Read the output of a round
 <http-api-recipe-runs.rst#read-the-output-of-a-round>`__ has the details and the same output as JSON.
 
 **Example.** Print why the first attempt of round 0 of a recipe without tests failed:

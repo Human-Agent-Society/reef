@@ -43,11 +43,12 @@ class HiddenValues:
 
     @classmethod
     def of_round(cls, tokens: Iterable[str], secrets: Mapping[str, str]) -> HiddenValues:
-        """The ``tokens`` of a round and the values of its ``secrets``, a map from the name of each variable, without
-        the white space around them. A value shorter than ``MIN_HIDDEN_BYTES`` is left out."""
+        """The ``tokens`` of a round and the values of its ``secrets``, a map from the name of each variable. Each
+        value counts as it is and without the white space around it, and a text of the two that is shorter than
+        ``MIN_HIDDEN_BYTES`` is left out."""
         named = [(value, f"[secret {name}]") for name, value in secrets.items()]
         named += [(token, TOKEN_MARK) for token in tokens]
-        marks = {os.fsencode(value.strip()): mark for value, mark in named}
+        marks = {os.fsencode(text): mark for value, mark in named for text in (value, value.strip())}
         return cls({value: mark for value, mark in marks.items() if len(value) >= MIN_HIDDEN_BYTES})
 
     def longest(self) -> int:
@@ -56,16 +57,22 @@ class HiddenValues:
 
     def hide(self, data: bytes, start: int = 0) -> bytes:
         """``data`` from the byte ``start``, with its mark in the place of each value. A value that begins before
-        ``start`` and ends after it also becomes its mark. Of two values that begin at one byte, the longer one counts.
-        """
+        ``start`` and ends after it also becomes its mark. Two values that overlap become their two marks, or one when
+        the marks are equal; a value inside another one counts as a part of it."""
         if not self.marks:
             return data[start:]
-        parts, position = [], start
+        parts, position, last_mark = [], start, ""
         longest_first = sorted(self.marks, key=len, reverse=True)
-        for match in re.finditer(b"|".join(map(re.escape, longest_first)), data):
-            if match.end() > start:
-                parts += [data[position : match.start()], self.marks[match[0]].encode()]
-                position = match.end()
+        # The lookahead consumes nothing, so it also finds a value that begins inside another one.
+        for match in re.finditer(b"(?=(" + b"|".join(map(re.escape, longest_first)) + b"))", data):
+            begin, end = match.span(1)
+            if end <= position:
+                continue
+            mark = self.marks[match[1]]
+            parts.append(data[position:begin])
+            if begin >= position or mark != last_mark:
+                parts.append(mark.encode())
+            position, last_mark = end, mark
         return b"".join((*parts, data[position:]))
 
     def hide_in_error(self, error: str) -> str:

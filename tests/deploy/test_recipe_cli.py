@@ -115,9 +115,20 @@ def test_run_uploads_the_directory_creates_the_scenario_and_starts_a_run(tmp_pat
                 "== src, round 0, attempt 1: the end of a longer output ==\nepoch 1\nloss 0.5\n"
                 "== tests, round 0, attempt 1: no output ==\n"
             )
+            # On a terminal, a script's control characters show and do nothing.
+            with dispatcher.lifecycle.access.locked("s") as current:
+                rounds = scenario_recipe_rounds(current, run["run_id"])
+                printed = RoundOutput(ScriptOutput("10%\r20%\r\n\x1b[2J\x9b1m\tdone\x07\n"))
+                rounds.write_output(rounds.open(0, 2, None, None), printed)
+            await asyncio.to_thread(cli_main, [*show, *base])
+            assert "10%\r20%\r\n\x1b[2J\x9b1m\tdone\x07\n" in capsys.readouterr().out
+            with monkeypatch.context() as terminal:
+                terminal.setattr("sys.stdout.isatty", lambda: True)
+                await asyncio.to_thread(cli_main, [*show, *base])
+            assert "10%\n20%\n\\x1b[2J\\x9b1m\tdone\\x07\n" in capsys.readouterr().out
             with pytest.raises(SystemExit):
-                await asyncio.to_thread(cli_main, [*show, "--attempt", "2", *base])
-            assert "round 0 has no attempt 2" in capsys.readouterr().err
+                await asyncio.to_thread(cli_main, [*show, "--attempt", "3", *base])
+            assert "round 0 has no attempt 3" in capsys.readouterr().err
             await asyncio.to_thread(cli_main, ["recipe", "stop", "s", run["run_id"], *base])
             assert json.loads(capsys.readouterr().out)["state"] == "stopped"
             # Without the options, the commands read the environment.

@@ -242,6 +242,9 @@ def test_a_run_keeps_the_output_of_its_newest_rounds_and_the_first_output_of_an_
             assert [rounds.output_attempts(number) for number in (0, 1, 2)] == [[], [], [1]]
             assert rounds.output(2, 1) == RoundOutput(ScriptOutput("round 2"))
             assert len(rounds.store.state_document_keys(prefix=f"{rounds.prefix}output/")) == KEPT_OUTPUT_ROUNDS
+            # A round that prints nothing also makes an old output go.
+            rounds.open(KEPT_OUTPUT_ROUNDS + 2, 1, None, None)
+            assert [rounds.output_attempts(number) for number in (2, 3)] == [[], [1]]
     finally:
         dispatcher.close()
 
@@ -347,6 +350,23 @@ def test_a_run_that_ended_has_its_open_round_closed_and_its_trial_cancelled(tmp_
         assert record.stage == "decided" and record.attempts[0].error == "a person stopped the run"
         loop.step_scenario("s")
         assert dispatcher.coordination.work_queue.take(RECIPE_ROUNDS_QUEUE, "worker", [RECIPE_ROUND_KIND]) is None
+    finally:
+        dispatcher.close()
+
+
+@pytest.mark.integration
+def test_a_trial_that_finished_before_the_run_stopped_keeps_its_output(tmp_path: Path) -> None:
+    from reef.control.operations.recipe_rounds import read_round_output, stop_recipe_run
+
+    dispatcher, loop, _, run = open_loop(tmp_path, SRC_ONLY)
+    try:
+        loop.step_scenario("s")
+        finish_trial(dispatcher, RoundTrialResult(None, output=RoundOutput(ScriptOutput("trained"))))
+        access = dispatcher.lifecycle.access
+        stop_recipe_run(access, "s", run.run_id)
+        loop.step_scenario("s")
+        assert rounds_of(dispatcher, run).current().stage == "decided"
+        assert read_round_output(access, "s", run.run_id, 0)["src"]["text"] == "trained"
     finally:
         dispatcher.close()
 

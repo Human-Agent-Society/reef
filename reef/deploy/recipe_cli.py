@@ -19,6 +19,8 @@ import http.client
 import io
 import json
 import os
+import re
+import sys
 import tarfile
 import urllib.error
 import urllib.parse
@@ -208,6 +210,14 @@ def output_text(answer: dict[str, Any]) -> str:
     return "".join(parts)
 
 
+def terminal_text(text: str) -> str:
+    """``text`` for a terminal: a carriage return, such as that of a progress bar, begins a line, and every other
+    control character but a tab and a newline becomes its escape, such as ``\\x1b``. So a script cannot move the cursor
+    or clear the screen of the person who reads its output."""
+    lines = text.replace("\r\n", "\n").replace("\r", "\n")
+    return re.sub(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", lambda control: f"\\x{ord(control[0]):02x}", lines)
+
+
 def read_config(value: str) -> dict[str, Any]:
     """The JSON object of ``value``, or of the file that ``@PATH`` names; ``DeployConfigError`` for anything else."""
     try:
@@ -298,7 +308,8 @@ def main(argv: Sequence[str]) -> None:
     elif arguments.command == "output":
         query = "" if arguments.attempt is None else f"?attempt={arguments.attempt}"
         path = f"{runs}/{quote(arguments.run_id)}/rounds/{arguments.round}/output{query}"
-        print(output_text(server.call("GET", path)), end="")
+        text = output_text(server.call("GET", path))
+        print(terminal_text(text) if sys.stdout.isatty() else text, end="")
         return
     else:
         answer = server.call("POST", f"{runs}/{quote(arguments.run_id)}/stop")
