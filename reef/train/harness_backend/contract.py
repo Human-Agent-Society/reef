@@ -224,6 +224,12 @@ class HarnessAlgorithm(ConfiguredPlugin, ABC):
     runs_agent: ClassVar[bool] = False
     runs_without_agent: ClassVar[bool] = False
 
+    def __init_subclass__(cls, **kwargs: object) -> None:
+        super().__init_subclass__(**kwargs)
+        # Nothing calls this earlier name, so a method that kept it would lose its check without an error.
+        if "check_recipe" in vars(cls):
+            raise TypeError(f"{cls.__name__}.check_recipe is never called: name it check_job_settings")
+
     @classmethod
     def check_job_settings(
         cls, config: Mapping[str, Any], descriptor: AdapterDescriptor, evaluation: EvaluationSettings

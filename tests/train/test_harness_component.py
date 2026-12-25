@@ -37,6 +37,7 @@ from reef.storage.data.training_job import TrainingJob
 from reef.train.component import TrainingArtifactLayout
 from reef.train.harness_backend.backend import JobProgress
 from reef.train.harness_backend.component import HarnessTrainingComponent
+from reef.train.harness_backend.contract import HarnessAlgorithm, HarnessJob
 from reef.train.harness_backend.settings import HarnessJobSettings
 
 MARKER = TreePatch(changed_rules("marker rules\n"))
@@ -271,3 +272,14 @@ def test_the_component_reports_the_running_jobs_progress_and_the_ended_jobs_reco
     assert not scenario_dir.exists() and component.job_records("one") is None
     (archived,) = (scenario_dir.parent / "archived").iterdir()
     assert archived.name == scenario_dir.name
+
+
+def test_a_method_with_the_earlier_name_of_its_check_does_not_load() -> None:
+    with pytest.raises(TypeError, match=r"Old\.check_recipe is never called: name it check_job_settings"):
+
+        class Old(HarnessAlgorithm):
+            @classmethod
+            def check_recipe(cls, config: object, descriptor: object, evaluation: object) -> None:
+                raise PluginConfigError("no")
+
+            def run(self, job: HarnessJob) -> None: ...
