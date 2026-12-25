@@ -181,3 +181,29 @@ def test_a_refused_sync_record_keeps_the_training_start(tmp_path: Path, monkeypa
         assert snapshots.head(COMPONENT) == ArtifactTextFiles(synced.artifact_id, dict(person.files))
     finally:
         dispatcher.close()
+
+
+def test_sync_holds_trainer_lock_while_storing_record(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    dispatcher, scenario, jobs = harness_scenario(tmp_path, lambda workspace, services: MARKER)
+    person = PI_SEED.apply(TreePatch(changed_rules("person rules\n")))
+    person.write(tmp_path / "person")
+    try:
+        run_step(scenario, jobs, "1")
+        active = scenario.artifact_selection()
+        append = scenario.commits.append
+        held_during_append: list[bool] = []
+
+        def check_lock_on_append(record):
+            held = not scenario.trainer._lock.acquire(blocking=False)
+            if not held:
+                scenario.trainer._lock.release()
+            held_during_append.append(held)
+            return append(record)
+
+        monkeypatch.setattr(scenario.commits, "append", check_lock_on_append)
+        dispatcher.artifacts.sync_artifact(
+            "demo", Artifact.local(tmp_path / "person"), component=COMPONENT, expected_selection=active, metrics={}
+        )
+        assert held_during_append == [True]
+    finally:
+        dispatcher.close()

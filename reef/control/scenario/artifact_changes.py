@@ -390,6 +390,7 @@ class ArtifactChanges:
             staged = self.artifacts.stage_publication(
                 next_commit_number, SavedArtifactPublication(artifact, component), checkpoint
             )
+            record: CommitRecord | None = None
             try:
                 # Published beside the chain: the chain tip and the backend head stay.
                 published_ref = self.commits.repository.publish(
@@ -404,28 +405,27 @@ class ArtifactChanges:
                 # The trainer reads its own component of the snapshot, and no other component's files.
                 published = self.commits.repository.snapshot(published_ref)
                 start = training_start(component_trainer, published, single=self.artifacts.binding.components.single)
-                record = self.append_operation_record(
-                    "sync",
-                    published_ref,
-                    component=None if self.artifacts.binding.components.single else component,
-                    components=self.artifacts.recorded_components(published, published_ref.revision),
-                    metrics=metrics,
-                )
+                # Hold the trainer lock across record persistence and activation so reserve_job cannot interleave.
+                with component_trainer.trainer.starting_from(start):
+                    record = self.append_operation_record(
+                        "sync",
+                        published_ref,
+                        component=None if self.artifacts.binding.components.single else component,
+                        components=self.artifacts.recorded_components(published, published_ref.revision),
+                        metrics=metrics,
+                    )
+                    self.commits.repository.activate(published_ref, expected=current_ref)
+                    self.commits.advance_to(record)
             except Exception:
+                if record is not None:
+                    logger.exception(
+                        "scenario %s: the change of the trainer to the training start of commit %d did not end",
+                        self.commits.name,
+                        record.commit_number,
+                    )
                 # A lost append acknowledgment can leave the record on file: its bytes must survive for the retry.
-                if not any(row.snapshot == staged.ref for row in self.commits.store.history()):
+                elif not any(row.snapshot == staged.ref for row in self.commits.store.history()):
                     self.commits.repository.discard(staged)
-                raise
-            self.commits.repository.activate(published_ref, expected=current_ref)
-            self.commits.advance_to(record)
-            try:
-                component_trainer.trainer.start_from(start)
-            except Exception:
-                logger.exception(
-                    "scenario %s: the change of the trainer to the training start of commit %d did not end",
-                    self.commits.name,
-                    record.commit_number,
-                )
                 raise
             return ComponentArtifact(
                 component,
