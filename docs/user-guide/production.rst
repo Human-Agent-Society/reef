@@ -757,8 +757,8 @@ At its start, the evaluation service opens one sandbox to check the template. It
 Control and the evaluation service read the setting, so give both the same file. Control then queues each round for a
 worker that has the setting, and no other worker takes it:
 
-- Before you set it, update every process to a Reef version that knows it, and stop the runs of recipes that name
-  ``src.secrets``. The other runs go on.
+- Before you set it, update every process to a Reef version that knows it. Also stop the runs of recipes that name
+  ``src.secrets`` or whose environment is more than a ``Dockerfile``: their next round would fail. The other runs go on.
 - After you remove it, a round that is already in the queue waits for a worker that has it. Stop its run, and start the
   run again.
 
