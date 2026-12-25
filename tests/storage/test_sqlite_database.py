@@ -197,6 +197,40 @@ def test_an_open_makes_a_table_that_came_without_a_new_version(storages, call) -
 
 
 @pytest.mark.unit
+def test_a_read_of_settings_that_no_one_changed_runs_no_statement_and_a_change_is_read(storages) -> None:
+    first, second = storages
+    assert second.read_settings("math").owner == "acme"
+    database = second.settings_databases[second._scenario_key("math")][1]
+    statements: list[str] = []
+    event.listen(database._engine, "before_cursor_execute", lambda *call: statements.append(call[2]))
+    assert second.read_settings("math").owner == "acme"
+    assert statements == []
+    # A write of another service, a write of this one, and a write of a connection that is not Reef's.
+    first.write_settings("math", ScenarioSettings(owner="beta"))
+    assert second.read_settings("math").owner == "beta"
+    second.write_settings("math", ScenarioSettings(owner="gamma"))
+    assert second.read_settings("math").owner == "gamma"
+    assert first.read_settings("math").owner == "gamma"
+    with changed_by_another(second) as connection:
+        connection.execute("UPDATE scenario_setting SET value_json = '\"delta\"' WHERE name = 'owner'")
+    assert [storage.read_settings("math").owner for storage in (first, second)] == ["delta", "delta"]
+    del statements[:]
+    assert second.read_settings("math").owner == "delta"
+    assert statements == []
+
+
+@pytest.mark.unit
+def test_a_storage_that_read_the_settings_makes_a_table_that_another_removed_after(storages) -> None:
+    storage, _ = storages
+    assert storage.read_settings("math").owner == "acme"
+    with changed_by_another(storage) as connection:
+        connection.execute("DROP TABLE artifact_evaluation_model")
+    assert storage.read_settings("math").owner == "acme"
+    with changed_by_another(storage) as connection:
+        assert connection.execute("SELECT count(*) FROM artifact_evaluation_model").fetchone() == (0,)
+
+
+@pytest.mark.unit
 def test_the_settings_of_a_scenario_that_another_service_deleted_make_no_database(storages) -> None:
     first, second = storages
     first.archive("math")
