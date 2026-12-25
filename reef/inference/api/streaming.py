@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import base64
 import json
-import re
 from collections.abc import Iterable, Mapping
 from typing import Any
 
@@ -13,6 +12,7 @@ from reef_client.provider_protocol import SSE_DONE, SSEFrameDecoder, frame_data,
 
 from reef.core.errors import INFERENCE_ABORT_ERROR
 from reef.inference.chat_streaming import (
+    CHECKED_FRAME_BYTES,
     is_error_event,
     is_terminal_sse_payload,
     parse_sse_payload,
@@ -28,17 +28,6 @@ UNSET_AGGREGATED_TEXT = object()
 #: for a web search (actions ``search``, ``open_page``, ``find_in_page``).
 OPENROUTER_WEB_SEARCH_ITEM = "openrouter:web_search"
 WEB_SEARCH_CALL_ITEM = "web_search_call"
-
-#: The bytes that a frame holds when ``SSERelay`` must read its JSON: a failure or an abort (``is_error_event``,
-#: ``payload_failure``), the terminal event of a dialect (``is_terminal_sse_payload``), or the item that
-#: ``frame_for_codex_from_payload`` rewrites. Each of those checks compares a key or a string value that has one of
-#: these ASCII texts. JSON can also write a character of such a text as an escape, ``\u0020`` to ``\u007f``, and a
-#: custom handler can use one, so such an escape is a match. A frame without a match passes every check. A match can
-#: be text of the model: the relay then reads the frame, and the checks decide.
-CHECKED_FRAME_BYTES = re.compile(
-    rb"error|failed|abort|\[DONE\]|message_stop|response\.completed|response\.incomplete|openrouter:web_search"
-    rb"|\\u00[2-7]"
-)
 
 
 def frame_for_codex_from_payload(frame: bytes, payload: dict[str, Any] | None) -> bytes:
@@ -264,9 +253,14 @@ class SSERelay:
     ``aggregated_text`` is the text of an opaque stream's primary choice. It is None for a captured stream: the
     record takes the handler's response, so the relay collects no text of it.
 
-    A captured stream is one frame for each token. The relay writes a frame of it without reading its JSON when
-    the frame can change none of the values above: the terminal frame has not arrived, ``chat_identity`` is known
-    or the route has none, and the frame has no match of ``CHECKED_FRAME_BYTES``.
+    A stream is one frame for each token. A frame before the terminal one without a match of ``CHECKED_FRAME_BYTES``
+    can change only ``chat_identity`` and ``aggregated_text``. The relay reads the JSON of such a frame of an opaque
+    stream for these two alone, and writes one of a captured stream without reading it, once ``chat_identity`` is
+    known or when the route has none.
+
+    The frames that arrive in one chunk go out in one write. A slow stream has one frame in a chunk, so no frame
+    waits for another. The frames before a frame that reports a failure go out in a write of their own, before the
+    relay keeps the failure: when that write raises, ``error`` is as it was, as when each frame had its own write.
 
     Purpose: the replica writes the record's receipt frames before the terminal event.
     """
@@ -304,16 +298,40 @@ class SSERelay:
         return self.terminal is not None
 
     async def write(self, frames: Iterable[bytes]) -> bool:
+        """Write ``frames`` to the client, also those before a frame that raises; return whether the terminal event
+        arrived. The frames go out in one write, or in one more for each frame that reports a failure."""
+        ready: list[bytes] = []
+        try:
+            return await self.relayed(frames, ready)
+        finally:
+            await self.flush(ready)
+
+    async def flush(self, ready: list[bytes]) -> None:
+        """Write the frames of ``ready`` to the client in one write. ``ready`` is empty after it, also when the
+        write raises."""
+        if ready:
+            data = b"".join(ready)
+            ready.clear()
+            await self.response.write(data)
+
+    async def relayed(self, frames: Iterable[bytes], ready: list[bytes]) -> bool:
+        """Read ``frames`` in order and add each one that the client gets now to ``ready``; return whether the terminal
+        event arrived. The frames before one that reports a failure are written first (``flush``)."""
         for frame in frames:
-            if (
-                self.captured_stream
-                and self.terminal is None
-                and (self.chat_identity or self.path != "/v1/chat/completions")
-                and CHECKED_FRAME_BYTES.search(frame) is None
-            ):
-                await self.response.write(frame)
+            unchecked = self.terminal is None and CHECKED_FRAME_BYTES.search(frame) is None
+            if unchecked and self.captured_stream and (self.chat_identity or self.path != "/v1/chat/completions"):
+                ready.append(frame)
                 continue
             data = frame_data(frame)
+            if unchecked and "\n" not in data:
+                # No check below can hold for this frame: it gives its text and its identity only.
+                payload = parse_sse_payload(data)
+                if payload is not None and not self.text_done and not self.captured_stream:
+                    self.text.add(payload)
+                if not self.chat_identity:
+                    self.chat_identity = chat_completion_chunk_identity_from_payload(payload)
+                ready.append(frame)
+                continue
             if self.terminal is not None:
                 if not self.captured_stream:
                     return True
@@ -337,6 +355,9 @@ class SSERelay:
                 if not self.text_done and not self.captured_stream:
                     self.text.add(parsed)
             if failure is not None:
+                # A client that left ends the stream at the frames before this one: their write raises, and the
+                # failure does not count. ``StreamRelay`` records a stream that such a client cut only with it.
+                await self.flush(ready)
                 self.error = self.error or failure
                 if failure != INFERENCE_ABORT_ERROR:
                     self.stream_error = self.stream_error or failure
@@ -347,7 +368,7 @@ class SSERelay:
                 continue
             if not self.chat_identity:
                 self.chat_identity = chat_completion_chunk_identity_from_payload(payload)
-            await self.response.write(frame)
+            ready.append(frame)
         return self.terminal is not None
 
 

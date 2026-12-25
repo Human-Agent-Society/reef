@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import uuid
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Mapping
@@ -42,6 +43,18 @@ def sse_failure(frame: bytes, *, payload: Mapping[str, Any] | object | None = UN
     else:
         parsed = payload
     return payload_failure(parsed)
+
+
+#: The bytes that a frame holds when ``SSERelay`` or ``frame_ends_stream`` must read its JSON: a failure or an abort
+#: (``is_error_event``, ``payload_failure``), the terminal event of a dialect (``is_terminal_sse_payload``), or the
+#: item that ``frame_for_codex_from_payload`` rewrites. Each of those checks compares a key or a string value that has
+#: one of these ASCII texts. JSON can also write a character of such a text as an escape, ``\u0020`` to ``\u007f``,
+#: and a custom handler can use one, so such an escape is a match. A frame without a match passes every check. A match
+#: can be text of the model: the relay then reads the frame, and the checks decide.
+CHECKED_FRAME_BYTES = re.compile(
+    rb"error|failed|abort|\[DONE\]|message_stop|response\.completed|response\.incomplete|openrouter:web_search"
+    rb"|\\u00[2-7]"
+)
 
 
 def is_error_event(frame: bytes) -> bool:
@@ -121,6 +134,8 @@ def frame_ends_stream(path: str, frame: bytes) -> bool:
     (``payload_failure``) or is the terminal event of ``path`` (``is_terminal_sse_payload``). A stream that ends with
     no such frame was cut.
     """
+    if CHECKED_FRAME_BYTES.search(frame) is None:
+        return False
     if is_error_event(frame):
         return True
     for data in sse_payloads(frame):
