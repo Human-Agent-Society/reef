@@ -1676,6 +1676,48 @@ def test_one_create_takes_calls_of_more_scenarios_than_one_statement_has_variabl
         ]
 
 
+def test_the_lookup_of_resent_replies_grows_with_the_number_of_calls(tmp_path):
+    """Each call resends a reply of its scenario that is not the newest. The statements that look up the nodes with
+    such a reply grow with the number of calls, not with the product of their scenarios, prefixes and replies."""
+
+    def call(record_id: str, scenario: str, resent: str | None) -> AgentRecord:
+        messages: list[dict[str, object]] = [{"role": "user", "content": f"task of {scenario}"}]
+        if resent is not None:
+            messages.append({"type": "message", "role": "assistant", "content": f"{resent} of {scenario}"})
+        output = [{"type": "message", "role": "assistant", "content": f"{record_id} of {scenario}"}]
+        return AgentRecord.create(
+            scenario=scenario,
+            request_type=RequestType.INFERENCE,
+            payload={"model": "m", "input": messages, "response": {"output": output}},
+            agent_record_id=record_id,
+        )
+
+    statements: list[str] = []
+
+    def keep(connection, cursor, statement, parameters, context, executemany) -> None:
+        statements.append(statement)
+
+    lookups: dict[int, int] = {}
+    for scenario_count in (300, 600):
+        task_files = LocalTaskFileStore(tmp_path / f"task-files-{scenario_count}")
+        with closing(task_files), closing(SQLiteDataStore(tmp_path / f"data-{scenario_count}", task_files)) as store:
+            scenarios = [f"s{index:04d}" for index in range(scenario_count)]
+            for record_id in ("first", "second"):
+                store.create("acme", [record_item(call(record_id, scenario, None)) for scenario in scenarios])
+            statements.clear()
+            sqlalchemy.event.listen(store.engine, "before_cursor_execute", keep)
+            try:
+                store.create("acme", [record_item(call("next", scenario, "first")) for scenario in scenarios])
+            finally:
+                sqlalchemy.event.remove(store.engine, "before_cursor_execute", keep)
+            lookups[scenario_count] = sum("reply_sha256 IN" in statement for statement in statements)
+            links = store.record_links("acme", [f"{scenario}/next" for scenario in scenarios])
+            assert [links[f"{scenario}/next"].parent for scenario in scenarios] == [
+                f"{scenario}/first" for scenario in scenarios
+            ]
+    assert 0 < lookups[600] <= 2 * lookups[300]
+
+
 def test_a_large_create_numbers_its_new_items_in_input_order(store):
     kept = store.create("acme", [trajectory("t0050"), trajectory("t0000")])
     # Several insert statements, and rows that they skip.

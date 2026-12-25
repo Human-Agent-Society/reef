@@ -308,37 +308,35 @@ class TrajectoryNodes:
                 and not node.key.continues(entry_count, newest.reply_count, newest.reply_sha256)
             ):
                 following.append((node, prefix, entry_count))
-        if not following:
-            return
-        prefixes = sorted({prefix for _, prefix, _ in following})
-        scenarios = sorted({node.scenario for node, _, _ in following})
-        reply_counts: dict[str, set[int]] = {}
-        half = IN_LIST_SIZE // 2
-        for scenario_batch, batch in product(batches(scenarios, half), batches(prefixes, half)):
+        # A part of ``following`` has at most a third of ``IN_LIST_SIZE`` scenarios and prefixes, so the statements of
+        # the lookup grow with the number of calls, not with the product of their scenarios, prefixes and replies.
+        for part in batches(following, IN_LIST_SIZE // 3):
+            prefixes = sorted({prefix for _, prefix, _ in part})
+            reply_counts: dict[str, set[int]] = {}
             for prefix, reply_count in connection.execute(
                 select(nodes.list_sha256, nodes.reply_count)
                 .where(
                     self.nodes.condition(),
-                    nodes.scenario.in_(scenario_batch),
-                    nodes.list_sha256.in_(batch),
+                    nodes.scenario.in_(sorted({node.scenario for node, _, _ in part})),
+                    nodes.list_sha256.in_(prefixes),
                     nodes.reply_count > 0,
                 )
                 .distinct()
             ):
                 reply_counts.setdefault(prefix, set()).add(int(reply_count))
-        replies = {
-            reply_sha256([value.form for value in node.key.request[entry_count : entry_count + reply_count]])
-            for node, prefix, entry_count in following
-            for reply_count in reply_counts.get(prefix, ())
-            if entry_count + reply_count <= node.key.entry_count
-        }
-        self.add_newest(
-            connection,
-            candidates,
-            (nodes.scenario, nodes.list_sha256, nodes.reply_sha256),
-            {nodes.list_sha256: prefixes, nodes.reply_sha256: sorted(replies)},
-            [node for node, _, _ in following],
-        )
+            replies = {
+                reply_sha256([value.form for value in node.key.request[entry_count : entry_count + reply_count]])
+                for node, prefix, entry_count in part
+                for reply_count in reply_counts.get(prefix, ())
+                if entry_count + reply_count <= node.key.entry_count
+            }
+            self.add_newest(
+                connection,
+                candidates,
+                (nodes.scenario, nodes.list_sha256, nodes.reply_sha256),
+                {nodes.list_sha256: prefixes, nodes.reply_sha256: sorted(replies)},
+                [node for node, _, _ in part],
+            )
 
     def append_many(
         self,
