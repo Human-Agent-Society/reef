@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import logging
 from collections.abc import Collection, Mapping
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -26,6 +27,8 @@ from reef.artifact.git_lfs_workspace import (
     text_change,
 )
 from reef.core.snapshot import SnapshotRef
+
+logger = logging.getLogger(__name__)
 
 #: The directory of a content commit that holds the content's files, beside the backend's own LFS attributes.
 CONTENT_DIRECTORY = "content"
@@ -222,22 +225,23 @@ class GitLFSContents(StoredContents):
         with self.workspace.lock:
             stored = self.workspace.ls_remote(f"{self.ref_prefix}*")
             names = sorted(stored)
+            # A marker of content that keeps its ref removes nothing, and a retry finds no ref to mark.
+            self.mark_discarded(stored.values())
             for start in range(0, len(names), COMMAND_BATCH_SIZE):
                 deletions = [RefUpdate(name, None) for name in names[start : start + COMMAND_BATCH_SIZE]]
                 self.workspace.push(*deletions, atomic=False)
-            self.mark_discarded(stored.values())
         if self.workspace.local_repository is not None:
             LocalLFSObjects(self.workspace.local_repository).reclaim(self.workspace.client)
 
     def mark_discarded(self, commits: Collection[str]) -> None:
         """Write the marker ``<commit>.discarded`` beside each cache entry of the discarded content ``commits``.
         Another process that shares the cache directory can still read the entry, so the discard does not remove
-        it: a later sweep does (``GitLFSArtifactBackend.reclaim_discarded``). Raise ``ArtifactPublicationError``
-        when a marker cannot be written."""
+        it: a later sweep does (``GitLFSArtifactBackend.reclaim_discarded``). A marker that cannot be written is
+        logged: the entry then stays on this host's disk, and the discard still removes the content's ref."""
         for commit in commits:
             if (self.workspace.cache_dir / commit).is_dir():
                 marker = self.workspace.cache_dir / f"{commit}{DISCARDED_SUFFIX}"
                 try:
                     marker.touch()
-                except OSError as exc:
-                    raise ArtifactPublicationError(f"cannot mark the discarded content at {marker}: {exc}") from exc
+                except OSError:
+                    logger.warning("cannot mark the discarded content at %s", marker, exc_info=True)

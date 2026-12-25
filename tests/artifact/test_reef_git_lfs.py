@@ -1190,7 +1190,30 @@ def test_a_discard_whose_answer_is_lost_still_deletes_the_refs_of_the_clone(
 
 
 @pytest.mark.integration
-def test_a_discard_that_cannot_mark_the_cache_entry_raises_an_artifact_error_and_keeps_the_ref(
+def test_a_discard_that_cannot_mark_the_cache_entry_still_deletes_the_ref(
+    tmp_path: Path, fake_git_lfs: None, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    backend = GitLFSRepositoryBackend(
+        "agent", tmp_path / "artifacts.git", work_dir=tmp_path / "work", cache_dir=tmp_path / "cache"
+    )
+    files = root_tree(tmp_path / "files", {"AGENTS.md": "staged"}).local_path
+    assert files is not None
+    backend.contents.store("staged:1", files)
+    # The read makes the cache entry that the discard marks.
+    backend.contents.materialize("staged:1")
+
+    def _refused(path: Path, *args: object, **kwargs: object) -> None:
+        raise PermissionError(errno.EACCES, "Permission denied", str(path))
+
+    monkeypatch.setattr(Path, "touch", _refused)
+    backend.contents.discard("staged:1")
+    with pytest.raises(ArtifactNotFoundError):
+        backend.contents.commit("staged:1")
+    assert "cannot mark the discarded content" in caplog.text
+
+
+@pytest.mark.integration
+def test_discard_all_marks_the_cache_entries_before_it_deletes_the_refs(
     tmp_path: Path, fake_git_lfs: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     backend = GitLFSRepositoryBackend(
@@ -1200,15 +1223,16 @@ def test_a_discard_that_cannot_mark_the_cache_entry_raises_an_artifact_error_and
     assert files is not None
     backend.contents.store("staged:1", files)
     commit = backend.contents.commit("staged:1")
-    # The read makes the cache entry that the discard marks.
     backend.contents.materialize("staged:1")
 
-    def _refused(path: Path, *args: object, **kwargs: object) -> None:
-        raise PermissionError(errno.EACCES, "Permission denied", str(path))
+    def refused(self: GitWorkspace, *updates: RefUpdate, atomic: bool = True) -> None:
+        raise ArtifactPublicationError("push refused")
 
-    monkeypatch.setattr(Path, "touch", _refused)
-    with pytest.raises(ArtifactPublicationError, match="cannot mark the discarded content"):
-        backend.contents.discard("staged:1")
+    monkeypatch.setattr(GitWorkspace, "push", refused)
+    with pytest.raises(ArtifactPublicationError):
+        backend.contents.discard_all()
+    # A retry finds the ref again; a marker beside an entry whose ref stays removes nothing.
+    assert (backend.contents.workspace.cache_dir / f"{commit}.discarded").exists()
     assert backend.contents.commit("staged:1") == commit
 
 
