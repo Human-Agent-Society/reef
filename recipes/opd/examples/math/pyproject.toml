@@ -2,4 +2,4 @@
 name = "reef-opd-math-example"
 version = "0.1.0"
 requires-python = ">=3.12"
-dependencies = ["reef-client", "datasets>=3,<5", "huggingface-hub>=0.34", "transformers==5.12.1", "PyYAML>=6"]
+dependencies = ["reef-client", "datasets>=3,<5", "huggingface-hub>=0.34", "transformers==5.25.0", "PyYAML>=6"]
