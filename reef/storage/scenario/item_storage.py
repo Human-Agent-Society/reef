@@ -9,20 +9,25 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections import OrderedDict, deque
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextlib import closing, suppress
 from dataclasses import dataclass, field, replace
+from functools import partial
 from threading import Event, Lock, get_ident
+from typing import TypeVar
 
 from reef.protocol.records import AgentRecord
 from reef.storage.data.items import ScenarioArchivedError
 from reef.storage.data.store import DataStore
 from reef.storage.scenario.observer import CommitObserver, RecordObserver, close_observers
 from reef.storage.scenario.record_items import ItemRecordStore
-from reef.storage.scenario.records import AppendResult, RecordConflictError
+from reef.storage.scenario.records import AppendResult, RecordConflictError, RecordStore
 from reef.storage.scenario.samples import SampleStore
 from reef.storage.scenario.store import ScenarioSettings, ScenarioStorage, ScenarioStore
 from reef.storage.scenario.task_import import TaskImport
+
+#: What a write to the record store of a scenario returns (``ItemScenarioStorage.written_records``).
+Written = TypeVar("Written")
 
 #: The most scenarios whose record store ``ItemScenarioStorage.append_record`` keeps. An entry holds no connection.
 MAX_KEPT_RECORD_STORES = 1024
@@ -42,18 +47,32 @@ REFUSED_RECORD_ERRORS = (
 
 @dataclass(eq=False)
 class WaitingRecord:
-    """One call of ``ItemScenarioStorage.append_record`` that waits for a write of its scenario.
+    """One call of ``ItemScenarioStorage.append_record`` among the calls of its scenario.
 
-    Values: ``record`` is the record of the call. ``woken`` is set once, by the thread that wrote before it.
-    ``result`` is then what the store answered for ``record``, when that thread wrote it. Else ``leads`` says what
-    the call does: with True it writes the waiting records, its own first; with False it appends its own record
-    alone, because the write that held it failed.
+    Values: ``record`` is the record of the call. ``leads`` is whether the call writes the waiting records, its own
+    first: the first call of a scenario does, and the others wait until ``woken`` is set, by the thread that wrote
+    before them. ``result`` is then what the store answered for ``record``, when that thread stored it. Else
+    ``leads`` says what the call does: with True it writes next; with False it appends its own record alone, because
+    the write that took it did not store it.
     """
 
     record: AgentRecord
     woken: Event = field(default_factory=Event)
     result: AppendResult | None = None
     leads: bool = False
+
+
+def appended_many(store: RecordStore, records: Sequence[AgentRecord]) -> tuple[AppendResult, ...]:
+    """What ``store`` answers for the append of ``records`` in one write."""
+    return store.append_many(records)
+
+
+def appended_new(store: RecordStore, records: Sequence[AgentRecord]) -> tuple[AppendResult | None, ...]:
+    """What ``store`` answers for each of ``records`` that one write stored, and None for each other one. Only the
+    record store of items stores them without a read of the stored records (``ItemRecordStore.append_new``)."""
+    if isinstance(store, ItemRecordStore):
+        return store.append_new(records)
+    return tuple(result if result.inserted else None for result in store.append_many(records))
 
 
 class ItemScenarioStorage(ScenarioStorage, ABC):
@@ -137,87 +156,124 @@ class ItemScenarioStorage(ScenarioStorage, ABC):
         """``ScenarioStorage.append_record`` without a session, for all the calls of a scenario that wait.
 
         One thread at a time writes the records of a scenario. A call that comes meanwhile waits, and the next
-        write takes every waiting record, at most ``MAX_GROUPED_RECORDS``, in one ``append_records``: one read of
-        the scenario and one transaction for all of them. A call alone waits for no other call, and each call
+        write takes every waiting record, at most ``MAX_GROUPED_RECORDS``, in one ``append_new_records``: one read
+        of the scenario and one transaction for all of them. A call alone waits for no other call, and each call
         returns only after its record is stored.
 
-        When a write of several fails for one of its records (``REFUSED_RECORD_ERRORS``), each of their calls appends
-        its own record alone, so that only the call of the refused record fails. When the write fails otherwise, the
-        call that wrote raises the error and the others append alone. A call from a thread that writes, such as one of
-        an observer, appends alone, whatever its scenario: two threads that write cannot wait for each other. A call
-        whose wait is interrupted, as by ``KeyboardInterrupt``, leaves the calls that wait (``leave_record_write``).
+        A write of several stores the new records and reads no stored one. The call of a record that the write did
+        not store, a retry, appends it alone and so reads the stored record itself: what that read does cannot reach
+        another call. When a write of several fails for one of its records (``REFUSED_RECORD_ERRORS``), each of
+        their calls appends its own record alone, so that only the call of the refused record fails. When the write
+        fails otherwise, the call that wrote raises the error and the others append alone.
+
+        A call from a thread that writes, such as one of an observer, appends alone, whatever its scenario: two
+        threads that write cannot wait for each other. A call that ends early, as by ``KeyboardInterrupt``, at any
+        point after it joined the waiting calls, leaves them and passes on what it owed them (``end_record_write``).
         """
         scenario = record.scenario
         mine = WaitingRecord(record)
-        with self.record_writes_lock:
-            is_nested = get_ident() in self.writing_threads
-            leads = not is_nested and scenario not in self.record_writes
-            if not is_nested:
-                self.record_writes.setdefault(scenario, deque()).append(mine)
-        if is_nested:
-            return self.append_records(scenario, [record])[0]
-        if not leads:
-            try:
-                mine.woken.wait()
-            except BaseException:
-                # The wait was interrupted. The call must not stay where a write would give it the lead.
-                self.leave_record_write(scenario, mine)
-                raise
-            if mine.result is not None:
-                return mine.result
-            if not mine.leads:
-                return self.append_records(scenario, [record])[0]
-        # This thread writes. Its own call is the oldest that waits.
-        with self.record_writes_lock:
-            waiting = self.record_writes[scenario]
-            group = [waiting.popleft() for _ in range(min(len(waiting), MAX_GROUPED_RECORDS))]
-            self.writing_threads.add(get_ident())
-        results: tuple[AppendResult, ...] | None = None
+        group: list[WaitingRecord] = []
+        results: tuple[AppendResult | None, ...] = ()
+        waits = False
         try:
-            try:
-                results = self.append_records(scenario, [call.record for call in group])
-            except REFUSED_RECORD_ERRORS:
-                if len(group) == 1:
-                    raise
-        finally:
             with self.record_writes_lock:
+                is_nested = get_ident() in self.writing_threads
+                if not is_nested:
+                    mine.leads = scenario not in self.record_writes
+                    waits = not mine.leads
+                    self.record_writes.setdefault(scenario, deque()).append(mine)
+            if is_nested:
+                return self.append_alone(scenario, record)
+            if waits:
+                mine.woken.wait()
+                if mine.result is not None:
+                    return mine.result
+                if not mine.leads:
+                    return self.append_alone(scenario, record)
+            # This thread writes. Its own call is the oldest that waits.
+            with self.record_writes_lock:
+                waiting = self.record_writes[scenario]
+                while waiting and len(group) < MAX_GROUPED_RECORDS:
+                    # In the group first: a call that an interruption leaves in both is woken, and none is lost.
+                    group.append(waiting[0])
+                    waiting.popleft()
+                self.writing_threads.add(get_ident())
+            if len(group) == 1:
+                results = self.append_records(scenario, [record])
+            else:
+                try:
+                    results = self.append_new_records(scenario, [call.record for call in group])
+                except REFUSED_RECORD_ERRORS:
+                    # Each call of the group appends its own record, and the call of the refused one fails.
+                    results = ()
+        finally:
+            self.end_record_write(scenario, mine, group, results)
+        stored = results[0] if results else None
+        return self.append_alone(scenario, record) if stored is None else stored
+
+    def end_record_write(
+        self,
+        scenario: str,
+        mine: WaitingRecord,
+        group: Sequence[WaitingRecord],
+        results: Sequence[AppendResult | None],
+    ) -> None:
+        """End the part of the call ``mine`` in the writes of ``scenario``, however the call ends.
+
+        ``group`` holds the calls whose records the call took to write, its own first, and ``results`` what the
+        write answered for each; it is shorter than ``group``, or empty, when the write did not end. A call that took
+        a group is no writer any more, gives each other call of the group its result and wakes it, and lets the
+        oldest waiting call write next. A call that took no group and still waits, because its wait was
+        interrupted, leaves the queue, and when it was the one to write next, the call behind it writes in its
+        place. A call that another write took, or that never waited, owes nothing.
+        """
+        with self.record_writes_lock:
+            waiting = self.record_writes.get(scenario)
+            hands_over = bool(group)
+            if group:
                 self.writing_threads.discard(get_ident())
+            elif waiting is not None and any(call is mine for call in waiting):
+                waiting.remove(mine)
+                hands_over = mine.leads
+            if hands_over and waiting is not None:
                 if waiting:
                     waiting[0].leads = True
                     waiting[0].woken.set()
                 else:
                     self.record_writes.pop(scenario)
-            for index, call in enumerate(group):
-                if call is not mine:
-                    call.result = None if results is None else results[index]
-                    call.woken.set()
-        if results is None:
-            return self.append_records(scenario, [record])[0]
-        return results[0]
+        for index, call in enumerate(group):
+            if call is not mine:
+                call.result = results[index] if index < len(results) else None
+                call.woken.set()
 
-    def leave_record_write(self, scenario: str, call: WaitingRecord) -> None:
-        """Take ``call``, whose wait was interrupted, out of the calls that wait for a write of ``scenario``.
-
-        A call that a write already took stays in that write: its record is stored, and nothing waits for the call.
-        A call that still waits leaves the queue. When it was told to write next, the next waiting call writes in
-        its place, or the scenario has no writer again.
-        """
+    def append_alone(self, scenario: str, record: AgentRecord) -> AppendResult:
+        """Append ``record`` of ``scenario`` by itself (``append_records``), as a thread that writes: an append that
+        an observer makes meanwhile does not wait."""
+        writer = get_ident()
         with self.record_writes_lock:
-            waiting = self.record_writes.get(scenario)
-            if waiting is None or not any(entry is call for entry in waiting):
-                return
-            waiting.remove(call)
-            if not call.leads:
-                return
-            if waiting:
-                waiting[0].leads = True
-                waiting[0].woken.set()
-            else:
-                self.record_writes.pop(scenario)
+            is_nested = writer in self.writing_threads
+            self.writing_threads.add(writer)
+        try:
+            return self.append_records(scenario, [record])[0]
+        finally:
+            if not is_nested:
+                with self.record_writes_lock:
+                    self.writing_threads.discard(writer)
 
     def append_records(self, scenario: str, records: Sequence[AgentRecord]) -> tuple[AppendResult, ...]:
         """Append ``records``, which are records of ``scenario``, in one write, and return the answer of the store for
-        each, in their order (``ItemRecordStore.append_many``).
+        each, in their order (``RecordStore.append_many``, in ``written_records``)."""
+        return self.written_records(scenario, partial(appended_many, records=records))
+
+    def append_new_records(self, scenario: str, records: Sequence[AgentRecord]) -> tuple[AppendResult | None, ...]:
+        """Store those of ``records``, which are records of ``scenario``, that the scenario does not hold, in one
+        write. Return for each record the answer of the store when this write stored it, and None when it did not:
+        the scenario held a record of its ID, or an earlier one of ``records`` has it
+        (``ItemRecordStore.append_new``, in ``written_records``). No stored record is read."""
+        return self.written_records(scenario, partial(appended_new, records=records))
+
+    def written_records(self, scenario: str, write: Callable[[RecordStore], Written]) -> Written:
+        """What ``write`` returns for the record store of ``scenario``.
 
         It keeps the record store of a scenario with an owner other than its own name: such an owner does not change
         (``ScenarioRegistry.check_owner_change``). The default owner can still change, so each write reads it.
@@ -231,19 +287,19 @@ class ItemScenarioStorage(ScenarioStorage, ABC):
                 self.record_stores.move_to_end(scenario)
         if kept is not None and self.holds_scenario(scenario):
             with suppress(ScenarioArchivedError):
-                return kept.append_many(records)
+                return write(kept)
         stored = self.stored_records(scenario)
         if stored is None:
             # The storage holds no settings of the scenario: the records go the way of a session, all or none.
             with closing(self.open(scenario)) as session:
-                return session.records.append_many(records)
+                return write(session.records)
         if stored.owner != scenario:
             with self.record_stores_lock:
                 self.record_stores[scenario] = stored
                 self.record_stores.move_to_end(scenario)
                 if len(self.record_stores) > MAX_KEPT_RECORD_STORES:
                     self.record_stores.popitem(last=False)
-        return stored.append_many(records)
+        return write(stored)
 
     def close_observers(self) -> None:
         close_observers(self.observers)

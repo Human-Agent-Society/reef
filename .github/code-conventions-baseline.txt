@@ -225,7 +225,7 @@ broad-except|reef/routing/lifecycle_app.py|1
 broad-except|reef/routing/managed/deployment_controller.py|7
 broad-except|reef/samples/generated_tasks/generation.py|4
 broad-except|reef/storage/coordination/work_leases.py|4
-broad-except|reef/storage/scenario/observer.py|3
+broad-except|reef/storage/scenario/observer.py|2
 broad-except|reef/storage/sql/data/writes.py|2
 broad-except|reef/storage/sql/scenario/sqlite.py|1
 broad-except|reef/train/harness_backend/component.py|1

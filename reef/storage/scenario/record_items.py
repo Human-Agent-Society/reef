@@ -541,7 +541,10 @@ class ItemRecordStore(RecordStore):
     def append_result(self, item: AgentRecord) -> AppendResult:
         return self.append_many([item])[0]
 
-    def append_many(self, items: Sequence[AgentRecord]) -> tuple[AppendResult, ...]:
+    def create_new(self, items: Sequence[AgentRecord]) -> tuple[dict[str, AgentRecord], dict[str, StoredItem]]:
+        """Store the records of ``items`` that the scenario does not hold in one write, and give them to the
+        observers. Return the first of ``items`` with each record ID, and for each such ID the item that the data
+        store holds now, which says whether this write stored it."""
         if any(item.scenario != self.scenario for item in items):
             raise ValueError(f"the records of this store belong to scenario {self.scenario!r}")
         # A batch can give one record twice: the later one is a retry of the first.
@@ -556,13 +559,28 @@ class ItemRecordStore(RecordStore):
             )
         except ItemConflictError as error:
             raise RecordConflictError(str(error)) from error
-        # Before the read of the retried records: the items are stored now, also when that read fails.
+        # Before any read of the retried records: the items are stored now, also when such a read fails.
         notify_accepted(
             self.observers,
             [AppendResult(item, True) for item, new in zip(first.values(), created, strict=True) if new.inserted],
         )
-        stored = dict(zip(first, created, strict=True))
-        retry_ids = [result.item_id for result in created if not result.inserted]
+        return first, dict(zip(first, created, strict=True))
+
+    def append_new(self, items: Sequence[AgentRecord]) -> tuple[AppendResult | None, ...]:
+        """Store the records of ``items`` that the scenario does not hold in one write, and give them to the
+        observers. Return ``AppendResult(item, True)`` for each item that this write stored, and None for each other
+        one: the scenario held a record of its ID, or an earlier item has it. It reads no stored record, so a retry
+        gets no receipt here; ``append_many`` gives it one."""
+        _, stored = self.create_new(items)
+        results: list[AppendResult | None] = []
+        for item in items:
+            result = stored.pop(item.agent_record_id, None)
+            results.append(AppendResult(item, True) if result is not None and result.inserted else None)
+        return tuple(results)
+
+    def append_many(self, items: Sequence[AgentRecord]) -> tuple[AppendResult, ...]:
+        first, stored = self.create_new(items)
+        retry_ids = [result.item_id for result in stored.values() if not result.inserted]
         retried = (
             {item.item_id: self.record(item) for item in self.data.read_many(self.owner, retry_ids)}
             if retry_ids

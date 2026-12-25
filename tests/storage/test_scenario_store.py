@@ -727,24 +727,25 @@ def test_a_storage_keeps_the_record_stores_of_the_last_scenarios_until_it_closes
 
 class HeldWrites:
     """Holds the first write of the records of a storage until the test sets ``release``, and keeps the number of
-    records of each write in ``sizes``. ``started`` is set when the first write began. With ``fails_groups``, a write
-    of several records raises ``OSError``."""
+    records of each write in ``sizes``: a write of one record or of a call alone (``append_records``), and a write
+    of several (``append_new_records``). ``started`` is set when the first write began. With ``fails_groups``, a
+    write of several records raises ``OSError``."""
 
     def __init__(self, storage, monkeypatch: pytest.MonkeyPatch, *, fails_groups: bool = False) -> None:
         self.sizes: list[int] = []
         self.started, self.release = Event(), Event()
-        write = storage.append_records
+        self.fails_groups = fails_groups
+        for name in ("append_records", "append_new_records"):
+            monkeypatch.setattr(storage, name, partial(self.held, getattr(storage, name)))
 
-        def held(scenario: str, records: list[AgentRecord]) -> tuple[AppendResult, ...]:
-            self.sizes.append(len(records))
-            if len(self.sizes) == 1:
-                self.started.set()
-                assert self.release.wait(10)
-            if fails_groups and len(records) > 1:
-                raise OSError("the write of several records failed")
-            return write(scenario, records)
-
-        monkeypatch.setattr(storage, "append_records", held)
+    def held(self, write, scenario: str, records: list[AgentRecord]):
+        self.sizes.append(len(records))
+        if len(self.sizes) == 1:
+            self.started.set()
+            assert self.release.wait(10)
+        if self.fails_groups and len(records) > 1:
+            raise OSError("the write of several records failed")
+        return write(scenario, records)
 
 
 def append_while_a_write_is_held(storage, held: HeldWrites, pool: ThreadPoolExecutor, later: list[AgentRecord]):
@@ -1052,3 +1053,104 @@ def test_the_record_of_an_append_that_is_interrupted_after_a_write_took_it_is_st
     assert storage.record_writes == {}
     with closing(storage.open("math")) as session:
         assert session.records.read("math", "interrupted") is not None and session.records.count("math") == 3
+
+
+def test_an_append_that_is_interrupted_before_it_writes_leaves_the_scenario_without_a_writer(
+    storage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class InterruptedLock:
+        """The lock of the waiting appends, whose second taking raises ``KeyboardInterrupt``: the one in which the
+        first call of a scenario takes the records to write."""
+
+        def __init__(self, lock) -> None:
+            self.lock, self.entered = lock, 0
+
+        def __enter__(self) -> None:
+            self.entered += 1
+            if self.entered == 2:
+                raise KeyboardInterrupt
+            self.lock.acquire()
+
+        def __exit__(self, *error: object) -> None:
+            self.lock.release()
+
+    storage.write_settings("math", ScenarioSettings(owner="acme"))
+    monkeypatch.setattr(storage, "record_writes_lock", InterruptedLock(storage.record_writes_lock))
+    assert isinstance(Append(storage, record("interrupted")).ended(), KeyboardInterrupt)
+    assert storage.record_writes == {} and storage.writing_threads == set()
+    # The scenario has no writer that never writes: the next call writes at once.
+    later = Append(storage, record("i1"))
+    assert later.ended() == AppendResult(later.item, True)
+    with closing(storage.open("math")) as session:
+        assert session.records.read("math", "interrupted") is None and session.records.count("math") == 1
+
+
+def test_an_append_of_an_observer_during_an_append_alone_does_not_wait_for_the_writer(
+    storage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class AppendsAnother(RecordObserver):
+        """Appends the record ``child`` when the storage accepted the record ``parent``."""
+
+        def record_accepted(self, item: AgentRecord) -> None:
+            if item.agent_record_id == "parent":
+                storage.append_record(record("child"))
+
+    storage.observers = (AppendsAnother(),)
+    storage.write_settings("math", ScenarioSettings(owner="acme"))
+    held = HeldWrites(storage, monkeypatch)
+    try:
+        writer = Append(storage, record("i0"))
+        assert held.started.wait(10)
+        # A call that appends alone, as after a refused write of several, while another thread writes the scenario.
+        alone = Thread(target=storage.append_alone, args=("math", record("parent")), daemon=True)
+        alone.start()
+        alone.join(10)
+        assert not alone.is_alive(), "the append of the observer waited for the writer of the scenario"
+        with closing(storage.open("math")) as session:
+            assert session.records.read("math", "child") is not None
+    finally:
+        held.release.set()
+    assert writer.ended() == AppendResult(writer.item, True)
+    assert storage.record_writes == {} and storage.writing_threads == set()
+
+
+def test_a_write_of_several_gives_each_new_record_its_answer_when_the_read_of_a_retried_one_fails(
+    storage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    storage.write_settings("math", ScenarioSettings(owner="acme"))
+    stored = record("i1")
+    storage.append_record(stored)
+    held = HeldWrites(storage, monkeypatch)
+
+    def fails(owner: str, item_ids: list[str]) -> None:
+        raise OSError("the stored content cannot be read")
+
+    monkeypatch.setattr(storage.data, "read_many", fails)
+    later = [record("i2"), replace(stored, created_at=5.0), record("i3")]
+    with ThreadPoolExecutor(4) as pool:
+        first, waiting = append_while_a_write_is_held(storage, held, pool, later)
+        assert first.result(10).inserted
+        # The write of the three stores the two new records and reads nothing. Only the call of the retried record
+        # reads the stored one, alone, and only that call fails.
+        assert waiting[0].result(10) == AppendResult(later[0], True)
+        assert isinstance(waiting[1].exception(10), OSError)
+        assert waiting[2].result(10) == AppendResult(later[2], True)
+    assert held.sizes == [1, 3, 1]
+    assert storage.record_writes == {}
+
+
+def test_every_new_record_of_a_write_reaches_the_observers_when_an_observer_is_interrupted(storage) -> None:
+    class InterruptedOnce(AcceptedRecords):
+        """Raises ``KeyboardInterrupt`` for the record ``i1``, after it kept its ID."""
+
+        def record_accepted(self, item: AgentRecord) -> None:
+            super().record_accepted(item)
+            if item.agent_record_id == "i1":
+                raise KeyboardInterrupt
+
+    observer = InterruptedOnce()
+    storage.observers = (observer,)
+    storage.write_settings("math", ScenarioSettings(owner="acme"))
+    with pytest.raises(KeyboardInterrupt):
+        storage.append_records("math", [record("i1"), record("i2"), record("i3")])
+    assert observer.accepted == ["i1", "i2", "i3"]
