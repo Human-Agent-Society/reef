@@ -345,8 +345,8 @@ def test_the_capture_proxy_of_a_trial_keeps_a_cut_stream_as_a_failed_call() -> N
     try:
         with endpoint:
             answer_chunks(endpoint, chunks)
-            proxy.register_trial("trial-1", upstream=endpoint.url, scenario="s", is_unrecorded=True)
-            status, body = post_json(f"http://127.0.0.1:{proxy.port}/t/trial-1", {"messages": [], "stream": True})
+            path = proxy.register_trial("trial-1", upstream=endpoint.url, scenario="s", is_unrecorded=True)
+            status, body = post_json(f"http://127.0.0.1:{proxy.port}{path}", {"messages": [], "stream": True})
             # The failed call is in the store before the agent has its error event, so a call that the agent sends
             # again comes after it.
             turns = proxy.unregister_trial("trial-1")
@@ -371,7 +371,7 @@ def test_an_agent_gets_the_error_of_a_failed_call_also_when_the_capture_observer
     proxy = SharedCaptureProxy()
     proxy.start()
     try:
-        proxy.register_trial(
+        path = proxy.register_trial(
             "trial-1",
             upstream=f"http://127.0.0.1:{port}",
             scenario="s",
@@ -379,7 +379,7 @@ def test_an_agent_gets_the_error_of_a_failed_call_also_when_the_capture_observer
             observer=FailingObserver(),
         )
         with pytest.raises(urllib.error.HTTPError) as refused:
-            post_json(f"http://127.0.0.1:{proxy.port}/t/trial-1", {"messages": []})
+            post_json(f"http://127.0.0.1:{proxy.port}{path}", {"messages": []})
         turns = proxy.unregister_trial("trial-1")
     finally:
         proxy.stop()
