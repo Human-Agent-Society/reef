@@ -24,7 +24,8 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from reef_client.provider_protocol import MODEL_CALL_ROUTES
-from reef_client.serve import CapturedTurn, CaptureStore, Exchange, Relay, ServeConfig, build_handler
+from reef_client.serve import CapturedTurn, CaptureStore, Exchange, Relay, ServeConfig, ServeState, build_handler
+from reef_client.upstream import UpstreamPool
 
 from reef.core.errors import InternalError, inference_aborted
 from reef.protocol.headers import ROLLOUT_HEADER, SCENARIO_HEADER, TAG_HEADER_PREFIX
@@ -238,6 +239,10 @@ class BaseCaptureProxy:
         self.listen_host = listen_host
         self.server: CaptureProxyServer | None = None
 
+    def close_upstream_connections(self) -> None:
+        """Close the connections to the upstream that wait for a next call. Nothing here: a proxy that keeps such
+        connections overrides it, and ``stop`` calls it."""
+
     @property
     def port(self) -> int:
         if self.server is None:
@@ -259,6 +264,7 @@ class BaseCaptureProxy:
             self.server.shutdown()
             self.server.server_close()
             self.server = None
+        self.close_upstream_connections()
 
 
 class CaptureProxy(BaseCaptureProxy):
@@ -274,7 +280,10 @@ class CaptureProxy(BaseCaptureProxy):
 
     ``observer``, when set, gets each captured call as it lands (``CaptureObserver``). The captures that ``drain``
     returns say whether the call is answered (``call_answered``). With ``keeps_bodies`` false, they have no request
-    body, and no response body when the call is answered (``TaggedStore``)."""
+    body, and no response body when the call is answered (``TaggedStore``).
+
+    A call takes the connection to the upstream that the call before left open (``UpstreamPool``, which the handler
+    of ``build_handler`` holds); ``stop`` closes the ones that wait."""
 
     def __init__(
         self,
@@ -297,11 +306,21 @@ class CaptureProxy(BaseCaptureProxy):
         )
         self.tags.update(tags or {})
         self.store = TaggedStore(self.tags, observer, keeps_bodies=keeps_bodies)
-        super().__init__(build_handler(self.config, self.store), listen_host)
+        handler = build_handler(self.config, self.store)
+        #: What the requests of the handler share, with the pool of kept connections to the upstream.
+        self.serve_state: ServeState = vars(handler)["state"]
+        super().__init__(handler, listen_host)
 
     def drain(self) -> list[dict[str, Any]]:
         """The captures since the last drain or publish, each with the tags in force when it landed."""
         return self.store.drain()
+
+    def close_upstream_connections(self) -> None:
+        # A closed pool keeps nothing, so a proxy that starts again gets a new one.
+        state = self.serve_state
+        if state.pool is not None:
+            state.pool.close()
+            state.pool = UpstreamPool(idle_s=state.pool.idle_s)
 
 
 @dataclass(frozen=True)
@@ -346,8 +365,9 @@ class TrialCallRelay(Relay):
         path: str,
         request: dict[str, Any] | None,
         client_stream: bool,
+        pool: UpstreamPool | None = None,
     ) -> None:
-        super().__init__(client, timeout_s=timeout_s)
+        super().__init__(client, timeout_s=timeout_s, pool=pool)
         self.store = store
         self.path = path
         self.request = request
@@ -392,13 +412,22 @@ class SharedCaptureProxy(BaseCaptureProxy):
     Values: ``routes`` maps active ``trial_id`` strings to ``TrialCaptureRoute`` objects guarded by ``routes_lock``.
     Purpose: ``TaskRolloutRunner`` keeps one server open across a batch of rollouts, registering and draining each
     trial independently so N concurrent trials use one listening socket and zero per-trial server start/stop loops.
-    Each call to a model route lands in the store of its trial (``TrialCallRelay``).
+    Each call to a model route lands in the store of its trial (``TrialCallRelay``). ``pool`` keeps the connections
+    to the upstreams between two calls, for every trial: a call then costs no handshake with the upstream. A
+    ``POST`` that reaches a kept connection as the upstream closes it fails with 502 and is not sent again
+    (``reef_client.upstream``). ``stop`` closes the connections that wait.
     """
 
     def __init__(self, *, listen_host: str = "127.0.0.1") -> None:
         self.routes: dict[str, TrialCaptureRoute] = {}
         self.routes_lock = threading.Lock()
+        self.pool = UpstreamPool()
         super().__init__(self.build_shared_handler(), listen_host)
+
+    def close_upstream_connections(self) -> None:
+        # A closed pool keeps nothing, so a proxy that starts again gets a new one.
+        self.pool.close()
+        self.pool = UpstreamPool()
 
     def build_shared_handler(self) -> type[BaseHTTPRequestHandler]:
         proxy = self
@@ -463,6 +492,7 @@ class SharedCaptureProxy(BaseCaptureProxy):
                     path=forward_path,
                     request=body_json if captured else None,
                     client_stream=client_stream,
+                    pool=proxy.pool,
                 )
                 relay.forward(
                     self.command,

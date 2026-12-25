@@ -1,0 +1,149 @@
+"""The gateway and the capture proxies send the calls of an agent on one connection to their upstream.
+
+A relay without a pool opens a connection for each call. Each of the three servers holds an ``UpstreamPool``, hands
+it to its relays, and closes the connections that wait when it stops.
+"""
+
+from __future__ import annotations
+
+import json
+import threading
+import urllib.request
+from collections.abc import Iterator, Mapping
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any, ClassVar
+
+import pytest
+
+from reef.harness.capture import CaptureProxy, SharedCaptureProxy
+from reef.harness.gateway import AgentGateway, ModelCalls
+from reef.harness.runs.model_binding import ModelBinding
+
+COMPLETION = {"id": "c1", "choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}}]}
+EVENT = {"id": "c1", "choices": [{"index": 0, "delta": {"content": "hi"}}]}
+
+
+class Upstream(BaseHTTPRequestHandler):
+    """Counts the connections that reach it; a stream for a request with ``stream``, else a completion."""
+
+    protocol_version = "HTTP/1.1"
+    connections: ClassVar[int] = 0
+    requests: ClassVar[int] = 0
+
+    def log_message(self, format: str, *args: Any) -> None:
+        pass
+
+    def setup(self) -> None:
+        super().setup()
+        Upstream.connections += 1
+
+    def do_POST(self) -> None:
+        request = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+        Upstream.requests += 1
+        if request.get("stream"):
+            body = f"data: {json.dumps(EVENT)}\n\ndata: [DONE]\n\n".encode()
+            kind = "text/event-stream"
+        else:
+            body = json.dumps(COMPLETION).encode()
+            kind = "application/json"
+        self.send_response(200)
+        self.send_header("Content-Type", kind)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("x-reef-agent-record-id", f"rec-{Upstream.requests}")
+        self.end_headers()
+        self.wfile.write(body)
+
+
+@pytest.fixture
+def upstream() -> Iterator[str]:
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    Upstream.connections = 0
+    Upstream.requests = 0
+    yield f"http://127.0.0.1:{server.server_address[1]}"
+    server.shutdown()
+    server.server_close()
+
+
+class Calls(ModelCalls):
+    def spend(self) -> None:
+        pass
+
+    def record(self, entry: Mapping[str, Any]) -> None:
+        pass
+
+    def note(self, kind: str, text: str, *, failed: bool = False) -> None:
+        pass
+
+
+def post(url: str, payload: Mapping[str, Any]) -> int:
+    request = urllib.request.Request(url, json.dumps(payload).encode(), {"Content-Type": "application/json"})
+    with urllib.request.urlopen(request, timeout=10) as response:
+        response.read()
+        return int(response.status)
+
+
+def ask_five(url: str) -> None:
+    """Three completions and two streams, each on a connection of its own to the server under test."""
+    for stream in (False, True, False, True, False):
+        assert post(url, {"model": "m", "messages": [], "stream": stream}) == 200
+
+
+def test_the_gateway_sends_its_calls_on_one_connection_and_closes_it_when_it_stops(upstream: str) -> None:
+    gateway = AgentGateway(ModelBinding(upstream, "bound", "key", api="openai"), Calls())
+    gateway.start()
+    try:
+        ask_five(f"{gateway.base_url}/v1/chat/completions")
+        assert (Upstream.requests, Upstream.connections) == (5, 1)
+        first = gateway.pool
+        kept = first.waiting[0][2]
+    finally:
+        gateway.stop()
+    assert kept.sock is None and len(first) == 0
+    # A gateway that starts again keeps connections again, in a new pool.
+    gateway.start()
+    try:
+        assert gateway.pool is not first
+        ask_five(f"{gateway.base_url}/v1/chat/completions")
+        assert (Upstream.requests, Upstream.connections) == (10, 2)
+    finally:
+        gateway.stop()
+
+
+def test_the_shared_proxy_sends_the_calls_of_every_trial_on_one_connection(upstream: str) -> None:
+    proxy = SharedCaptureProxy()
+    proxy.start()
+    try:
+        stores = [proxy.register_trial(name, upstream=upstream, scenario="s") for name in ("t1", "t2")]
+        for name in ("t1", "t2"):
+            ask_five(f"http://127.0.0.1:{proxy.port}/t/{name}/v1/chat/completions")
+        assert (Upstream.requests, Upstream.connections) == (10, 1)
+        # Each trial still has its own calls, each with the receipt of its own answer.
+        receipts = [[turn["receipt"] for turn in store.drain()] for store in stores]
+        assert receipts == [[f"rec-{n}" for n in range(1, 6)], [f"rec-{n}" for n in range(6, 11)]]
+        first = proxy.pool
+        kept = first.waiting[0][2]
+    finally:
+        proxy.stop()
+    assert kept.sock is None and len(first) == 0 and proxy.pool is not first
+
+
+def test_the_proxy_of_one_rollout_closes_its_kept_connection_when_it_stops(upstream: str) -> None:
+    proxy = CaptureProxy(upstream, "s")
+    proxy.start()
+    try:
+        ask_five(f"http://127.0.0.1:{proxy.port}/v1/chat/completions")
+        assert (Upstream.requests, Upstream.connections) == (5, 1)
+        first = proxy.serve_state.pool
+        assert first is not None
+        kept = first.waiting[0][2]
+    finally:
+        proxy.stop()
+    assert kept.sock is None and len(first) == 0
+    proxy.start()
+    try:
+        ask_five(f"http://127.0.0.1:{proxy.port}/v1/chat/completions")
+        assert (Upstream.requests, Upstream.connections) == (10, 2)
+        assert len(proxy.drain()) == 10
+    finally:
+        proxy.stop()
