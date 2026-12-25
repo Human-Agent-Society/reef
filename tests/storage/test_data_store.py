@@ -1793,6 +1793,24 @@ def test_a_create_reads_the_parents_of_its_calls_before_it_takes_the_lock(postgr
         assert node_counts(store) == (2, 3), "call-2 continues the node of call-1"
 
 
+def test_a_node_stored_after_the_new_one_took_its_sequence_is_no_parent(store, monkeypatch):
+    store.create("acme", calls(1))
+    candidates = TrajectoryNodes.candidates
+
+    def with_a_later_node(self, connection, new_nodes):
+        found = candidates(self, connection, new_nodes)
+        # A writer that took a later sequence stored a node of the same request before this read.
+        for found_list in found.values():
+            found_list.extend([replace(each, sequence=each.sequence + 1_000_000) for each in found_list])
+        return found
+
+    monkeypatch.setattr(TrajectoryNodes, "candidates", with_a_later_node)
+    store.create("acme", calls(2))
+    monkeypatch.undo()
+    assert store.record_links("acme", ["coding/call-2"])["coding/call-2"].parent == "coding/call-1"
+    assert store.read("acme", "coding/call-2").content == calls(2)[0].content
+
+
 def test_a_parent_released_after_the_read_is_no_parent(postgres_config, tmp_path, monkeypatch):
     url, schema = postgres_config
     task_files = LocalTaskFileStore(tmp_path / "task-files")

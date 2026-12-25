@@ -22,7 +22,7 @@ from reef.core.trajectory.index import CallKey, ParentCandidate, best_parent, re
 from reef.core.trajectory.payloads import atif_agent
 from reef.protocol.base import ReefError, canonical_json
 from reef.storage.data.segments import SegmentLine, SegmentPartition
-from reef.storage.sql.tables import ScopedTable, batches
+from reef.storage.sql.tables import IN_LIST_SIZE, ScopedTable, batches
 
 #: The columns that place a row's content in a segment, NULL for content in the row itself.
 SEGMENT_COLUMNS = ("segment_id", "segment_offset", "segment_length")
@@ -253,7 +253,11 @@ class TrajectoryNodes:
         scenarios of ``new_nodes`` that have one of the values of ``wanted`` in each of its columns."""
         table = self.nodes.table
         scenarios = sorted({node.scenario for node in new_nodes})
-        for scenario_batch, *value_batches in product(batches(scenarios), *map(batches, wanted.values())):
+        # The lists of one statement share the variable limit of SQLite that ``IN_LIST_SIZE`` keeps.
+        size = IN_LIST_SIZE // (1 + len(wanted))
+        for scenario_batch, *value_batches in product(
+            batches(scenarios, size), *(batches(values, size) for values in wanted.values())
+        ):
             newest = (
                 select(func.max(table.c.node_sequence))
                 .where(
@@ -309,7 +313,8 @@ class TrajectoryNodes:
         prefixes = sorted({prefix for _, prefix, _ in following})
         scenarios = sorted({node.scenario for node, _, _ in following})
         reply_counts: dict[str, set[int]] = {}
-        for scenario_batch, batch in product(batches(scenarios), batches(prefixes)):
+        half = IN_LIST_SIZE // 2
+        for scenario_batch, batch in product(batches(scenarios, half), batches(prefixes, half)):
             for prefix, reply_count in connection.execute(
                 select(nodes.list_sha256, nodes.reply_count)
                 .where(
@@ -374,9 +379,16 @@ class TrajectoryNodes:
         children: dict[int, int] = {}
         for node in new_nodes:
             shape = node.shape
+            # A reader goes over the nodes in sequence order, so a parent comes before its child. A writer that took
+            # a later sequence can store a node of the same request before this write reads the candidates again.
             parent = best_parent(
                 node.key,
-                (found for prefix in node.key.prefix_sha256 for found in candidates.get((node.scenario, prefix), ())),
+                (
+                    found
+                    for prefix in node.key.prefix_sha256
+                    for found in candidates.get((node.scenario, prefix), ())
+                    if found.sequence < node.node_sequence
+                ),
                 node.declared_parent,
             )
             start = 0 if parent is None else parent.entry_count
