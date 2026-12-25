@@ -1202,14 +1202,22 @@ def test_a_discard_that_cannot_mark_the_cache_entry_still_deletes_the_ref(
     # The read makes the cache entry that the discard marks.
     backend.contents.materialize("staged:1")
 
+    files_again = root_tree(tmp_path / "files-again", {"AGENTS.md": "staged again"}).local_path
+    assert files_again is not None
+    backend.contents.store("staged:2", files_again)
+    backend.contents.materialize("staged:2")
+
     def _refused(path: Path, *args: object, **kwargs: object) -> None:
         raise PermissionError(errno.EACCES, "Permission denied", str(path))
 
-    monkeypatch.setattr(Path, "touch", _refused)
-    backend.contents.discard("staged:1")
-    with pytest.raises(ArtifactNotFoundError):
-        backend.contents.commit("staged:1")
-    assert "cannot mark the discarded content" in caplog.text
+    # The marker cannot be written, or the cache directory cannot be read.
+    for name, method in (("staged:1", "touch"), ("staged:2", "is_dir")):
+        with monkeypatch.context() as patched:
+            patched.setattr(Path, method, _refused)
+            backend.contents.discard(name)
+        with pytest.raises(ArtifactNotFoundError):
+            backend.contents.commit(name)
+    assert caplog.text.count("cannot mark the discarded content") == 2
 
 
 @pytest.mark.integration

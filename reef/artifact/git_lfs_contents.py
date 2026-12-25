@@ -239,9 +239,10 @@ class GitLFSContents(StoredContents):
         it: a later sweep does (``GitLFSArtifactBackend.reclaim_discarded``). A marker that cannot be written is
         logged: the entry then stays on this host's disk, and the discard still removes the content's ref."""
         for commit in commits:
-            if (self.workspace.cache_dir / commit).is_dir():
-                marker = self.workspace.cache_dir / f"{commit}{DISCARDED_SUFFIX}"
-                try:
+            marker = self.workspace.cache_dir / f"{commit}{DISCARDED_SUFFIX}"
+            try:
+                # Python 3.12's is_dir raises PermissionError for a cache directory that this process cannot read.
+                if (self.workspace.cache_dir / commit).is_dir():
                     marker.touch()
-                except OSError:
-                    logger.warning("cannot mark the discarded content at %s", marker, exc_info=True)
+            except OSError:
+                logger.warning("cannot mark the discarded content at %s", marker, exc_info=True)
