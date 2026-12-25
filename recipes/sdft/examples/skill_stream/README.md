@@ -55,7 +55,9 @@ Reef runs each round in a Docker container of its own, on the host's Docker:
 - The stack's port is open at the address of Docker's bridge only. The containers of the task and of the rounds reach
   Reef there, and other machines do not.
 
-`run.sh` makes a random token for the stack, in `RUN_DIR/token`.
+`run.sh` makes a random token for the stack, in `RUN_DIR/token`. Use a dedicated run directory owned by the account
+running the script, under a parent that other accounts cannot modify. The launcher restricts the directory and token to
+that account.
 
 The run reads these environment variables:
 
