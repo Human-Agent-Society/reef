@@ -184,6 +184,9 @@ class TrainingJobWorker(QueueWorker):
         super().stop()
         self.component.close()
 
+    # Each round also checks the lost runs, at the interval of ``poll_seconds``.
+    held_looks = False
+
     def run_once(self) -> bool:
         self.check_lost_runs()
         return super().run_once()

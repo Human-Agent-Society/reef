@@ -16,6 +16,7 @@ import weakref
 from abc import ABC, abstractmethod
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
+from typing import ClassVar
 
 from reef.core.closing import CloseErrors
 from reef.core.errors import ConfigError, InternalError
@@ -360,8 +361,9 @@ class QueueWorker(ServiceWorker):
     """A worker that takes the items of some kinds from one queue and runs each one, until it stops.
 
     Values: ``queue`` holds the items; ``queue_name`` and ``kinds`` name the items that it takes; ``worker_id``
-    names it in leases; ``poll_seconds`` is the longest wait after a look that found no item, a positive number: the
-    wait ends when this process gives the queue an item (``WorkQueue.wait_for_work``); ``slots``
+    names it in leases; ``poll_seconds`` is the longest time of a look that found no item and the wait after it, a
+    positive number: the wait ends when this process gives the queue an item (``WorkQueue.wait_for_work``), and a
+    look that the queue holds can last longer (``held_looks``); ``slots``
     is the number of items that it runs at once, a positive integer. ``permanent_errors`` are the errors of
     ``run_item`` that a retry cannot fix, since the item's input stays the same: ``ValueError`` by default, and a
     subclass names its own.
@@ -400,6 +402,10 @@ class QueueWorker(ServiceWorker):
 
     #: An optional identifier shared by workers that can cancel the same local runs.
     run_scope: str | None = None
+    #: Whether the queue can hold a look of the worker's thread until an item comes (``WorkQueue.take_held``). A
+    #: held look can last longer than ``poll_seconds``, so a subclass whose rounds do other work at that interval
+    #: sets it to False.
+    held_looks: ClassVar[bool] = True
     permanent_errors: tuple[type[Exception], ...] = (ValueError,)
     keeps_log = False
     first_deferral_seconds = 30.0
@@ -441,6 +447,8 @@ class QueueWorker(ServiceWorker):
         self.stopped = QueueWorkerStop(queue, queue_name)
         self.slot_freed = threading.Event()
         self.thread: threading.Thread | None = None
+        #: Whether ``run`` is in its loop: only its looks are held, a direct call of ``run_once`` answers at once.
+        self.looping = False
         self.last_poll_at: float | None = None
         self.last_lease_at: float | None = None
         self.lease_pool = LeasePool(self.queue, self.worker_id, max_concurrency=self.slots)
@@ -546,12 +554,21 @@ class QueueWorker(ServiceWorker):
         self.lease_pool.close()
 
     def run(self) -> None:
+        self.looping = True
+        try:
+            self.run_rounds()
+        finally:
+            self.looping = False
+
+    def run_rounds(self) -> None:
+        """Look for an item and run it, again and again, until the worker stops."""
         while True:
             # Read before the check of the stop and before the look: a stop or an item that comes after the read ends
             # the wait at once.
             announcements = self.queue.announcements(self.queue_name)
             if self.stopped.is_set():
                 return
+            looked_at = time.monotonic()
             try:
                 took = self.run_once()
             except Exception:
@@ -564,7 +581,11 @@ class QueueWorker(ServiceWorker):
                     self.slot_freed.wait(timeout=self.poll_seconds)
                     self.slot_freed.clear()
                 else:
-                    self.queue.wait_for_work(self.queue_name, announcements, self.poll_seconds)
+                    # A queue can hold the look itself until an item comes (``WorkQueue.take_held``): the wait is
+                    # what is left of ``poll_seconds`` after the look.
+                    remaining = self.poll_seconds - (time.monotonic() - looked_at)
+                    if remaining > 0:
+                        self.queue.wait_for_work(self.queue_name, announcements, remaining)
 
     def requeue_expired(self) -> None:
         """Return the expired items of every queue (``WorkMaintenance.requeue_expired``) and log a warning for each one
@@ -576,7 +597,9 @@ class QueueWorker(ServiceWorker):
     def run_once(self) -> bool:
         """Take one item and run it; return whether there was one. With more than one slot, start the item on a
         thread of its own and return at once; return False when every slot is busy. A stopped worker takes no
-        item, and gives back an item that it took while it began to stop (``WorkQueue.give_back``)."""
+        item, and gives back an item that it took while it began to stop (``WorkQueue.give_back``). In the loop of
+        ``run``, a worker with ``held_looks`` lets the queue hold the look until an item comes
+        (``WorkQueue.take_held``)."""
         if self.stopped.is_set() or not self.free_slots.acquire(blocking=False):
             return False
         now = time.monotonic()
@@ -600,7 +623,8 @@ class QueueWorker(ServiceWorker):
                     with schedule.lock:
                         schedule.next_at = 0.0
                     raise
-            item = self.queue.take(
+            take = self.queue.take_held if self.held_looks and self.looping else self.queue.take
+            item = take(
                 self.queue_name,
                 self.worker_id,
                 list(self.kinds),

@@ -227,6 +227,34 @@ class WorkQueue(ABC):
         with self.arrivals:
             self.arrivals.wait_for(lambda: self.announced.get(queue, 0) != seen, timeout=seconds)
 
+    def wait_for_announcement(self, seen: int, seconds: float) -> int:
+        """Wait until ``announce`` ran, for any queue, after the number of its runs was ``seen``, at most ``seconds``.
+        Return the number of its runs for all queues.
+
+        One thread relays the announcements of every queue to waiters that cannot block, such as the waiting claims
+        on the event loop of the Data Service.
+        """
+        with self.arrivals:
+            self.arrivals.wait_for(lambda: sum(self.announced.values()) != seen, timeout=seconds)
+            return sum(self.announced.values())
+
+    def take_held(
+        self,
+        queue: str,
+        worker_id: str,
+        kinds: Sequence[str],
+        *,
+        run_scope: str | None = None,
+        fair_group: FairGroup | None = None,
+    ) -> WorkItem | None:
+        """``take`` for a worker that waits after a look that found no item.
+
+        A queue whose server can tell a waiting call of a new item holds the call for a limited time when it finds
+        no item, and takes the item that comes in that time. This one answers at once, as ``take`` does, and the
+        worker waits with ``wait_for_work``.
+        """
+        return self.take(queue, worker_id, kinds, run_scope=run_scope, fair_group=fair_group)
+
     def attempts_allowed(self, queue: str) -> int:
         """How many times a worker can take one item of ``queue``, without the attempts that a worker gave back."""
         return self.max_attempts.get(queue, self.default_attempts)

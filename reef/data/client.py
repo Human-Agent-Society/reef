@@ -34,6 +34,11 @@ from reef.storage.coordination.work_queue import (
 )
 
 
+#: How long the Data Service holds a claim of a waiting worker that finds no item. A worker that stops waits for the
+#: answer of its claim, so this is also the longest time that a stop of an idle worker takes.
+CLAIM_WAIT_SECONDS = 1
+
+
 class RemoteWorkQueue(RemoteWorkReads):
     """A synchronous, thread-safe HTTP implementation of every work queue operation.
 
@@ -75,6 +80,8 @@ class RemoteWorkQueue(RemoteWorkReads):
             transport=transport,
         )
         self.lock_queue = lock_queue
+        # A held claim answers after ``CLAIM_WAIT_SECONDS``: a client with a shorter time limit does not hold.
+        self.held_seconds = CLAIM_WAIT_SECONDS if timeout_seconds >= 2 * CLAIM_WAIT_SECONDS else 0
         self.clock = HostClock()
         self.claim_lock = threading.Lock()
         self.claims: OrderedDict[tuple[str, str, int, int, str], dict[str, object]] = OrderedDict()
@@ -185,12 +192,41 @@ class RemoteWorkQueue(RemoteWorkReads):
         fair_group: FairGroup | None = None,
         item_ids: Collection[str] | None = None,
     ) -> WorkItem | None:
+        return self.claim(queue, worker_id, kinds, 0, run_scope, fair_group, item_ids)
+
+    def take_held(
+        self,
+        queue: str,
+        worker_id: str,
+        kinds: Sequence[str],
+        *,
+        run_scope: str | None = None,
+        fair_group: FairGroup | None = None,
+    ) -> WorkItem | None:
+        """``take``, but the Data Service holds a claim that finds no item for ``held_seconds`` and takes the item
+        that comes in that time. A claim that must sample the server's time (``HostClock.due``) is not held: the
+        time of a held answer says little about the time of the server at any moment of the call."""
+        wait = 0 if self.clock.due else self.held_seconds
+        return self.claim(queue, worker_id, kinds, wait, run_scope, fair_group, None)
+
+    def claim(
+        self,
+        queue: str,
+        worker_id: str,
+        kinds: Sequence[str],
+        wait_seconds: int,
+        run_scope: str | None,
+        fair_group: FairGroup | None,
+        item_ids: Collection[str] | None,
+    ) -> WorkItem | None:
+        """Send one claim. The Data Service answers a claim that finds no item after ``wait_seconds``, or with the
+        item that comes before."""
         resource = self.resource(queue)
         body: dict[str, object] = {
             "worker_id": worker_id,
             resource.filter_field: [resource.operation(kind) for kind in kinds],
             "limit": 1,
-            "wait_seconds": 0,
+            "wait_seconds": wait_seconds,
             "lease_seconds": self.lease_seconds,
             "run_scope": run_scope,
         }
@@ -201,7 +237,7 @@ class RemoteWorkQueue(RemoteWorkReads):
         asked = time.monotonic()
         value = self.http.request_json("POST", self.collection_path(queue, "claims"), body)
         server_time = None if value is None else optional_time(value.get("server_time"), "server_time")
-        if server_time is not None:
+        if server_time is not None and not wait_seconds:
             self.clock.record(asked, time.monotonic(), server_time)
         items = self.response_items(value, "assignments")
         return items[0] if items else None

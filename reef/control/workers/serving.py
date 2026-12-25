@@ -290,6 +290,9 @@ class ServingWorker(QueueWorker):
             self.owner = None
         self.repositories.clear()
 
+    # Each round also takes the ownership and queues the stops that are due, at the interval of ``poll_seconds``.
+    held_looks = False
+
     def run_once(self) -> bool:
         if self.stopped.is_set():
             return False

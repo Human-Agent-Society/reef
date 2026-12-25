@@ -34,6 +34,7 @@ from reef.core.values import strict_json_object
 from reef.core.work.catalog import CONTRACTS
 from reef.core.work.evaluation import EVALUATIONS_QUEUE
 from reef.core.work.samples import RECORD_SELECTION_KIND, SAMPLES_QUEUE
+from reef.data.arrivals import QueueArrivals
 from reef.data.assignments import parse_claim_request, worker_operation
 from reef.data.records import record_operation
 from reef.data.serving import serving_operation
@@ -423,6 +424,12 @@ def register_internal_routes(
         role: hashlib.sha256(require_text(token, "queue token").encode()).digest() for role, token in tokens.items()
     }
     claim_key = signing_key(queue).encode()
+    arrivals = QueueArrivals(queue)
+
+    async def close_arrivals(_: web.Application) -> None:
+        arrivals.close()
+
+    app.on_cleanup.append(close_arrivals)
     routes: set[web.AbstractRoute] = set()
     app[QUEUE_ROUTES] = routes
     operations: dict[web.AbstractRoute, tuple[str, str]] = {}
@@ -462,6 +469,8 @@ def register_internal_routes(
             wait = read_int(body, "wait_seconds", default=0) if action == "claims" else 0
             deadline = time.monotonic() + wait
             while True:
+                # Read before the look: an item that comes during the look ends the wait at once.
+                announced = arrivals.seen(name) if wait else 0
                 try:
                     status, encoded = await asyncio.to_thread(
                         queue_request,
@@ -493,7 +502,9 @@ def register_internal_routes(
                                 "poll_after_seconds": 0.2,
                             }
                         )
-                    await asyncio.sleep(min(0.2, remaining))
+                    # The look every 0.2 s finds what no call of this process announced: an item of another
+                    # process, and an item whose time came.
+                    await arrivals.wait(name, announced, min(0.2, remaining))
         except PermissionError:
             return problem(403, "forbidden", "the role cannot perform this operation")
         except (TaskNotFoundError, ScenarioNotFoundError):
