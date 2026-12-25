@@ -6,7 +6,7 @@ and Anthropic Messages. Its own operations are under ``/reef/``.
 
 This page holds what all routes share, then `every route <#routes>`__ with a link to its entry. `Connect an agent
 <../user-guide/connect-an-agent.rst>`__ walks through a model call and its report. The scripts of a recipe use
-Python in place of these routes: `Round script API <recipe-script-api.rst>`__.
+Python in place of these routes: `Recipe script API <recipe-script-api.rst>`__.
 
 A first call
 ------------
