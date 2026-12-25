@@ -2439,9 +2439,7 @@ def test_a_requeue_schedule_finalizer_runs_on_a_thread_that_holds_the_registry_l
 
 
 @pytest.mark.unit
-def test_a_slow_polling_worker_does_not_delay_the_requeue_scan_of_a_fast_sibling(
-    queue, monkeypatch
-) -> None:
+def test_a_slow_polling_worker_does_not_delay_the_requeue_scan_of_a_fast_sibling(queue, monkeypatch) -> None:
     from reef.execution.workers import QueueWorker
 
     class RecordingWorker(QueueWorker):
@@ -2621,9 +2619,7 @@ def test_lease_pool_recovers_from_executor_and_submit_failures(queue, monkeypatc
 
 
 @pytest.mark.unit
-def test_one_slot_worker_holds_slot_until_pending_renewal_ends_and_keeps_timed_drain(
-    queue, monkeypatch
-) -> None:
+def test_one_slot_worker_holds_slot_until_pending_renewal_ends_and_keeps_timed_drain(queue, monkeypatch) -> None:
     from reef.execution.workers import QueueWorker
 
     monkeypatch.setattr(queue, "lease_seconds", 1.5)

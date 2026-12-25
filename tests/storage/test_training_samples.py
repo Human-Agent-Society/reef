@@ -433,7 +433,9 @@ def test_a_task_that_the_scenario_uses_through_benchmarks_is_listed_for_each_use
     assert samples.read(["task-a"]) == ()
 
 
-def test_imported_tasks_of_one_split_open_no_task_of_the_other_and_ended_records_are_not_consumed(scenario, monkeypatch):
+def test_imported_tasks_of_one_split_open_no_task_of_the_other_and_ended_records_are_not_consumed(
+    scenario, monkeypatch
+):
     samples = scenario.samples
     scenario.task("train-task", "train")
     scenario.task("eval-task", "eval")

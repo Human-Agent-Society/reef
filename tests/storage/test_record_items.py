@@ -12,12 +12,10 @@ from reef.core.evaluation.calls import EvaluationCall, EvaluationCallSummary
 from reef.core.model_calls import CallSummary
 from reef.core.trajectory.atif import make_trajectory
 from reef.protocol.records import AgentRecord, RequestType
-from reef.storage.data import item_kinds as item_kinds_module
 from reef.storage.data.item_kinds import copied_record
 from reef.storage.data.items import ScenarioArchivedError
 from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.data.queries import ItemFilter
-from reef.storage.scenario import record_items as record_items_module
 from reef.storage.scenario.record_items import (
     ItemRecordStore,
     RunCallStore,
