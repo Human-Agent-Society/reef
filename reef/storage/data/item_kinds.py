@@ -310,9 +310,14 @@ def record_digest(content: Mapping[str, Any], request_values: RequestValues | No
     """The digest of a record item's ``content``: ``json_digest`` without ``created_at``.
 
     An agent sends its whole conversation again in each call. With ``request_values``, only the messages that they do
-    not hold are encoded; the digest is the same either way."""
+    not hold are encoded; the digest is the same either way, and so is the error for content that is no JSON."""
     digested = {key: value for key, value in content.items() if key != "created_at"}
-    encoded = None if request_values is None else record_json(digested, request_values)
+    try:
+        encoded = None if request_values is None else record_json(digested, request_values)
+    except (TypeError, ValueError, AttributeError, LookupError, RecursionError):
+        # ``json_digest`` judges content that is no JSON. A message without an ATIF form has a digest, and ``call_key``
+        # reports it when the store links the record.
+        encoded = None
     return json_digest(digested) if encoded is None else hashlib.sha256(b"".join(encoded)).hexdigest()
 
 

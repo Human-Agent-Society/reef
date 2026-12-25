@@ -1276,6 +1276,8 @@ def test_a_request_that_was_sent_often_reads_as_few_candidates_as_one_that_was_s
         {"input": [{"role": "user", "content": "x"}], "instructions": "i", "tools": [{"name": "t"}]},
         {"input": "no list"},
         {"messages": [{"role": "user", "content": {1: "x"}}]},
+        # A message without an ATIF form: the digest needs only its JSON.
+        {"messages": [{"role": "assistant", "tool_calls": [{"id": "c", "function": "f"}]}]},
     ],
 )
 def test_the_digest_of_a_record_is_the_digest_of_its_json(payload):
