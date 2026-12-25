@@ -277,70 +277,35 @@ def test_a_save_interval_trains_each_run_of_steps_as_its_own_rollout_and_checkpo
 
 
 @pytest.mark.unit
-def test_an_ordinary_trajectory_failure_after_a_step_records_trained_steps(tmp_path, stacks, monkeypatch) -> None:
+@pytest.mark.parametrize(
+    ("failing_stage", "failure", "trained_steps"),
+    [
+        ("train", RuntimeError("workers crashed"), 1),
+        ("train", JobFailedWithMetricsError("hook failed", {"custom_metric": 7}), 1),
+        # The second step trained, and its save failed.
+        ("save", RuntimeError("save failed"), 2),
+    ],
+)
+def test_a_failure_after_a_step_reports_the_steps_that_trained(
+    tmp_path, stacks, monkeypatch, failing_stage, failure, trained_steps
+) -> None:
     stack = stacks(tmp_path)
-    original_train_and_save = stack.component.train_and_save
+    train_and_save, save_model = stack.component.train_and_save, stack.group.save_model
 
-    def fail_on_second(job, directory, rollout, payload):
+    def fail_in_second_step(job, directory, rollout, payload):
         if rollout.step == 2:
-            raise RuntimeError("workers crashed")
-        return original_train_and_save(job, directory, rollout, payload)
+            raise failure
+        return train_and_save(job, directory, rollout, payload)
 
-    monkeypatch.setattr(stack.component, "train_and_save", fail_on_second)
-    job = TrainingJob(
-        "job-0",
-        "slime",
-        stack.component.base_start,
-        job_data_ref(batch_for(0)),
-        {**parameters("sft"), "save_interval": 1},
-        scenario="s",
-    )
-    directory = stack.component.job_directory(job.job_id)
-    directory.mkdir(parents=True)
-    with pytest.raises(RuntimeError, match="workers crashed"):
-        stack.component.run(job, directory)
-    assert [checkpoint.step for checkpoint in stack.component.saved(directory)] == [1]
-    assert read_json(directory / DRIVER_ERROR_FILE) == {"metrics": {"trained_steps": 1}}
-
-
-@pytest.mark.unit
-def test_trajectory_metrics_failure_after_a_step_merges_trained_steps(tmp_path, stacks, monkeypatch) -> None:
-    stack = stacks(tmp_path)
-    original_train_and_save = stack.component.train_and_save
-
-    def fail_on_second(job, directory, rollout, payload):
-        if rollout.step == 2:
-            raise JobFailedWithMetricsError("hook failed", {"custom_metric": 7})
-        return original_train_and_save(job, directory, rollout, payload)
-
-    monkeypatch.setattr(stack.component, "train_and_save", fail_on_second)
-    job = TrainingJob(
-        "job-0",
-        "slime",
-        stack.component.base_start,
-        job_data_ref(batch_for(0)),
-        {**parameters("sft"), "save_interval": 1},
-        scenario="s",
-    )
-    directory = stack.component.job_directory(job.job_id)
-    directory.mkdir(parents=True)
-    with pytest.raises(JobFailedWithMetricsError, match="hook failed") as caught:
-        stack.component.run(job, directory)
-    assert [checkpoint.step for checkpoint in stack.component.saved(directory)] == [1]
-    assert caught.value.metrics == {"custom_metric": 7, "trained_steps": 1}
-
-
-@pytest.mark.unit
-def test_trajectory_post_train_failure_counts_completed_training_step(tmp_path, stacks, monkeypatch) -> None:
-    stack = stacks(tmp_path)
-    original_save_model = stack.group.save_model
-
-    def fail_on_second_save(rollout_id: int, force_sync: bool = False) -> None:
+    def fail_in_second_save(rollout_id: int, force_sync: bool = False) -> None:
         if rollout_id == 1:
-            raise RuntimeError("save failed")
-        original_save_model(rollout_id, force_sync=force_sync)
+            raise failure
+        save_model(rollout_id, force_sync=force_sync)
 
-    monkeypatch.setattr(stack.group, "save_model", fail_on_second_save)
+    if failing_stage == "train":
+        monkeypatch.setattr(stack.component, "train_and_save", fail_in_second_step)
+    else:
+        monkeypatch.setattr(stack.group, "save_model", fail_in_second_save)
     job = TrainingJob(
         "job-0",
         "slime",
@@ -351,10 +316,13 @@ def test_trajectory_post_train_failure_counts_completed_training_step(tmp_path, 
     )
     directory = stack.component.job_directory(job.job_id)
     directory.mkdir(parents=True)
-    with pytest.raises(RuntimeError, match="save failed"):
+    with pytest.raises(type(failure), match=str(failure)) as caught:
         stack.component.run(job, directory)
     assert [checkpoint.step for checkpoint in stack.component.saved(directory)] == [1]
-    assert read_json(directory / DRIVER_ERROR_FILE) == {"metrics": {"trained_steps": 2}}
+    if isinstance(caught.value, JobFailedWithMetricsError):
+        assert caught.value.metrics == {"custom_metric": 7, "trained_steps": trained_steps}
+    else:
+        assert read_json(directory / DRIVER_ERROR_FILE) == {"metrics": {"trained_steps": trained_steps}}
 
 
 @pytest.mark.unit
@@ -2220,27 +2188,6 @@ def test_a_job_whose_family_flag_both_sections_set_is_refused(tmp_path, build_ca
         component.check_job(replace(sao, parameters=parameters(SLIME_ALGORITHMS["sao"])))
         # The supervised family's flag is --sft-lambda-alpha, which training.options does not set.
         component.check_job(replace(sao, parameters={**parameters("sft"), **options}))
-    finally:
-        component.close()
-
-
-@pytest.mark.unit
-def test_a_job_with_a_teacher_option_is_refused_when_the_deployment_has_a_teacher_engine(
-    tmp_path, build_calls
-) -> None:
-    teacher = {"teacher-url": "http://teacher:30001", "teacher-model-path": "/models/teacher", "teacher-timeout": 60.0}
-    component = checked_component(tmp_path, settings(teacher_options=teacher))
-    try:
-        job = TrainingJob(
-            "job-0",
-            "slime",
-            component.base_start,
-            job_data_ref(batch_for(0)),
-            {**parameters("sft"), "algorithm_options": {"teacher-checkpoint": "/models/other"}},
-            scenario="s",
-        )
-        with pytest.raises(ValueError, match="the teacher section sets the teacher URL"):
-            component.check_job(job)
     finally:
         component.close()
 

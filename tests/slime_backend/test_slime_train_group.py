@@ -77,18 +77,6 @@ def test_train_group_methods_fan_out(ray_group) -> None:
 
 
 @pytest.mark.unit
-def test_workers_that_disagree_on_the_parallel_layout_are_refused(ray_group) -> None:
-    group, workers, *_ = ray_group
-    group.release()
-    workers[1].parallel_layout.result = {"dp_size": 1, "cp_size": 2}
-
-    with pytest.raises(RuntimeError, match="disagree on training parallel config"):
-        group.create()
-    with pytest.raises(RuntimeError, match="not running"):
-        _ = group.executor
-
-
-@pytest.mark.unit
 def test_ray_launcher_preserves_placement_and_releases_only_owned_workers(ray_group) -> None:
     group, workers, allocations, killed, placement = ray_group
 

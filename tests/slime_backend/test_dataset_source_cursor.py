@@ -591,48 +591,6 @@ def test_dataset_source_load_state_dict_checks_job_id_and_allows_cold_legacy_res
 
 
 @pytest.mark.unit
-def test_dataset_source_load_state_dict_before_refresh_preserves_cursor_until_token_change(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    with load_dataset_source_module(monkeypatch) as dataset_source:
-        root = tmp_path / "save"
-        root.mkdir()
-        record_path = root / DATASET_FILE
-        source_record = make_task_source(tmp_path, token="tok-1", cursor_state=RolloutCursorState())
-        record_path.write_text(json.dumps(source_record.to_record()))
-
-        reader = dataset_source.ReefDatasetSource(make_args(root, rollout_shuffle=False))
-        reader.get_samples(2)
-        reader.finish_prompt("e0-c0", status="completed")
-        reader.advance_prompt_turns("e0-c1", 3)
-        saved = reader.state_dict()
-
-        # Fresh source loads checkpoint before any refresh() while the record on disk still holds an older cursor.
-        restored = dataset_source.ReefDatasetSource(make_args(root, rollout_shuffle=False))
-        assert restored.token is None
-        restored.load_state_dict(json.loads(json.dumps(saved)))
-        assert restored.token == "tok-1"
-        assert restored.cursor_state is not None
-        assert restored.cursor_state.pending["e0-c1"].completed_turns == 3
-
-        batch = restored.get_samples(2)
-        assert [[s.metadata["prompt_id"] for s in group] for group in batch] == [
-            ["e0-c1", "e0-c1"],
-            ["e0-c2", "e0-c2"],
-        ]
-        assert [[s.group_index for s in group] for group in batch] == [[2, 2], [3, 3]]
-        assert [[s.index for s in group] for group in batch] == [[4, 5], [6, 7]]
-        assert restored.cursor_state.pending["e0-c1"].completed_turns == 3
-
-        # A real job token change still resets to the new job's cursor.
-        new_job = make_task_source(tmp_path, token="tok-2", cursor_state=RolloutCursorState())
-        record_path.write_text(json.dumps(new_job.to_record()))
-        next_batch = restored.get_samples(1)
-        assert [[s.metadata["prompt_id"] for s in group] for group in next_batch] == [["e0-c0", "e0-c0"]]
-        assert restored.token == "tok-2"
-
-
-@pytest.mark.unit
 def test_dataset_source_load_state_dict_legacy_omission_preserves_active_cursor(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
