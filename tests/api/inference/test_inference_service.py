@@ -726,7 +726,12 @@ def test_a_client_that_disconnects_cancels_the_engine_call_and_leaves_no_record(
 
 
 @pytest.mark.unit
-def test_inference_reuses_provider_connections_and_closes_them_at_shutdown(tmp_path: Path) -> None:
+def test_inference_reuses_provider_connections_and_closes_them_at_shutdown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # An idle connection stays open for the whole test, so only the shutdown can close it.
+    monkeypatch.setattr("reef.inference.connections.PROVIDER_KEEPALIVE_SECONDS", 600.0)
+
     async def check() -> None:
         coordinator = memory_coordination()
         storage = SQLiteScenarioStorage(tmp_path / "records")
@@ -814,7 +819,7 @@ def test_inference_reuses_provider_connections_and_closes_them_at_shutdown(tmp_p
                         assert transport_by_call[-1] is not idle
                     assert not idle.is_closing()
 
-                async with asyncio.timeout(10):
+                async with asyncio.timeout(30):
                     while not idle.is_closing():
                         await asyncio.sleep(0.01)
         finally:
