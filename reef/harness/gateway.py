@@ -158,6 +158,9 @@ class AgentGateway:
         class Handler(BaseHTTPRequestHandler):
             # A streamed answer is relayed in chunks, which HTTP/1.0 does not have.
             protocol_version = "HTTP/1.1"
+            # A reply leaves in two writes or more. With Nagle's algorithm the second one waits for the client's
+            # acknowledgement of the first, which a client that waits for the reply delays by about 40 ms.
+            disable_nagle_algorithm = True
 
             def do_POST(self) -> None:
                 path = self.path.split("?", 1)[0]
