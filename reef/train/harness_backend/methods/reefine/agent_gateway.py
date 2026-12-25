@@ -25,7 +25,7 @@ from typing import Any
 
 from reef_client.serve import Exchange
 
-from reef.harness.gateway import AgentGateway, AgentTool, ModelCalls, refuse
+from reef.harness.gateway import AgentGateway, AgentTool, ModelCalls, refuse, respond_encoded
 from reef.harness.runs.model_binding import ModelBinding
 from reef.train.harness_backend.multimodal import MULTIMODAL_ROUTES, MultimodalProvider
 
@@ -135,11 +135,7 @@ def relay_models_request(client: BaseHTTPRequestHandler, url: str, api_key: str)
     except (urllib.error.URLError, TimeoutError, OSError) as error:
         refuse(client, 502, f"the provider did not answer: {error}")
         return
-    client.send_response(status)
-    client.send_header("Content-Type", "application/json")
-    client.send_header("Content-Length", str(len(body)))
-    client.end_headers()
-    client.wfile.write(body)
+    respond_encoded(client, status, body)
 
 
 __all__ = ["ReefineGateway"]

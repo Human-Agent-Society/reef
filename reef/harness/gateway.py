@@ -360,8 +360,12 @@ class AgentGateway:
 
 
 def respond(client: BaseHTTPRequestHandler, status: int, body: Mapping[str, Any]) -> None:
-    """Answer ``client`` with ``body`` as JSON, and tell it when the connection closes after the answer."""
-    data = json.dumps(body, default=str).encode()
+    """Answer ``client`` with ``body`` as JSON."""
+    respond_encoded(client, status, json.dumps(body, default=str).encode())
+
+
+def respond_encoded(client: BaseHTTPRequestHandler, status: int, data: bytes) -> None:
+    """Answer ``client`` with the JSON text ``data``, and tell it when the connection closes after the answer."""
     client.send_response(status)
     client.send_header("Content-Type", "application/json")
     client.send_header("Content-Length", str(len(data)))
@@ -496,6 +500,7 @@ __all__ = [
     "reply_text",
     "reply_tool_calls",
     "respond",
+    "respond_encoded",
     "sse_usage",
     "tool_summary",
 ]
