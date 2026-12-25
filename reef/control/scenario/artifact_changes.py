@@ -225,29 +225,33 @@ class ArtifactChanges:
         trainer cannot start from the artifact, and ``CommitPendingError`` while
         a training result waits for its commit.
         """
-        # The start can import weights for minutes: readers of the snapshots wait only for the record.
+        # The start can import weights for minutes: readers of the snapshots wait only for the record
+        # and the trainer's change.
         with self.commits.lock:
             selected, snapshot = self.artifacts.resolve_artifact(artifact_id, component)
             component_trainer = self.artifacts.component_trainer(selected.component)
             self.artifacts.require_no_pending_commit("set the training start")
             start = training_start(component_trainer, snapshot, single=self.artifacts.binding.components.single)
-            with self.commits.publication_lock:
-                record = self.append_operation_record(
-                    "train_from",
-                    snapshot.ref,
-                    component=self.artifacts.component_on_record(component_trainer.component),
-                )
-                self.commits.advance_to(record)
-            # The record is stored before the trainer changes: ``start_from`` cancels a running job, and a
-            # cancelled job cannot run again when the store refuses the record.
+            # The record is stored before the trainer changes: the change cancels a running job, and a cancelled job
+            # cannot run again when the store refuses the record. The trainer stays held from its check of a pending
+            # result to its change, so no job result becomes pending in between. Its lock comes after the
+            # publication lock, as in a training commit.
+            record: CommitRecord | None = None
             try:
-                component_trainer.trainer.data.start_from(start)
+                with self.commits.publication_lock, component_trainer.trainer.data.starting_from(start):
+                    record = self.append_operation_record(
+                        "train_from",
+                        snapshot.ref,
+                        component=self.artifacts.component_on_record(component_trainer.component),
+                    )
+                    self.commits.advance_to(record)
             except Exception:
-                logger.exception(
-                    "scenario %s: commit %d records a training start that the trainer did not take",
-                    self.commits.name,
-                    record.commit_number,
-                )
+                if record is not None:
+                    logger.exception(
+                        "scenario %s: commit %d records a training start that the trainer did not take",
+                        self.commits.name,
+                        record.commit_number,
+                    )
                 raise
             return selected
 

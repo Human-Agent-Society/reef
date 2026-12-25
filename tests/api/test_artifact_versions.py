@@ -9,7 +9,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
-from threading import Event
+from threading import Event, Thread, current_thread
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
@@ -24,7 +24,7 @@ from reef.control.api.app import create_app
 from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.training_starts import resume_training_starts
-from reef.control.trainers.job_loop import JobLoopState
+from reef.control.trainers.job_loop import JobLoop, JobLoopState
 from reef.control.trainers.trainer import Trainer
 from reef.core.training_jobs import SavedCheckpoint
 from reef.inference.contracts import InferenceHandler
@@ -248,10 +248,10 @@ def test_a_restart_takes_the_start_of_a_train_from_record_that_the_trainer_did_n
         state = dict(scenario.trainer.state)
         records = len(scenario.store.history())
 
-        def fail(start: str) -> None:
+        def fail(loop: JobLoop, state: JobLoopState, start: str) -> JobLoopState:
             raise RuntimeError("the component did not cancel the job")
 
-        monkeypatch.setattr(scenario.trainer.data, "start_from", fail)
+        monkeypatch.setattr(JobLoop, "started_from", fail)
         with pytest.raises(RuntimeError, match="did not cancel"):
             value.artifacts.train_from("math", target["artifact_id"])
         monkeypatch.undo()
@@ -265,6 +265,45 @@ def test_a_restart_takes_the_start_of_a_train_from_record_that_the_trainer_did_n
         resume_training_starts(scenario.commit_artifacts)
         named = SnapshotStart.from_text(JobLoopState.from_dict(scenario.trainer.state).start)
         assert named is not None and named.revision == record.snapshot.revision
+
+
+@pytest.mark.unit
+def test_a_poll_that_starts_while_the_train_from_record_is_stored_reads_the_new_start(tmp_path, monkeypatch) -> None:
+    """A job result that became pending after the trainer's check would make the call raise with its record stored,
+    and the job's end would then commit the start before."""
+    value, _, _ = dispatcher(tmp_path)
+    with value:
+        train(value, 1)
+        train(value, 2)
+        scenario = value.lifecycle.registry.get_or_create("math")
+        target = value.artifacts.list_artifacts("math")[-2]
+        wait_for_serving(value)
+        job_loop = scenario.trainer.job_loop_required()
+        polled_starts: list[str] = []
+
+        def poll(state: JobLoopState) -> None:
+            # The scenario's worker polls too: only the poll of this test counts.
+            if current_thread() is polling:
+                polled_starts.append(state.start)
+
+        monkeypatch.setattr(job_loop, "poll", poll)
+        append = scenario.commits.append
+        polling = Thread(target=scenario.trainer.jobs.poll_jobs)
+
+        def append_while_a_poll_starts(record: CommitRecord) -> CommitRecord:
+            stored = append(record)
+            polling.start()
+            # The poll waits for the trainer's change, so it does not end here.
+            polling.join(0.5)
+            return stored
+
+        monkeypatch.setattr(scenario.commits, "append", append_while_a_poll_starts)
+        value.artifacts.train_from("math", target["artifact_id"])
+        polling.join(10)
+        assert not polling.is_alive()
+        new_start = JobLoopState.from_dict(scenario.trainer.state).start
+        assert polled_starts == [new_start]
+        assert scenario.store.history()[-1].operation == "train_from"
 
 
 @pytest.mark.unit

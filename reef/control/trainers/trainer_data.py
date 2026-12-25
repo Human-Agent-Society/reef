@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import logging
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import replace
 from threading import Lock
 from typing import Any
@@ -235,9 +236,22 @@ class TrainerData:
         """Set the training start to ``start``, what ``import_start`` gave for an artifact, and cancel the running
         job that continues the start before (``JobLoop.started_from``). Raise ``CommitPendingError`` while a commit is
         in preparation."""
+        with self.starting_from(start):
+            pass
+
+    @contextmanager
+    def starting_from(self, start: str) -> Iterator[None]:
+        """Hold the trainer while the caller's block runs, then do what ``start_from(start)`` does.
+
+        The block stores the record of the start. No training result becomes pending between the check and the
+        change of the start, so the trainer takes the start that the record names. Raise ``CommitPendingError``
+        before the block while a commit is in preparation. When the block raises, the trainer does not change.
+        The block must not call a method of the trainer that takes its lock.
+        """
         with self.trainer._lock:
             if self.trainer.pending_commit is not None:
                 raise CommitPendingError("cannot set the training start while a training result waits for its commit")
+            yield
             loop_state = JobLoopState.from_dict(self.trainer._state)
             self.trainer._state = self.trainer.job_loop_required().started_from(loop_state, start).to_dict()
 
