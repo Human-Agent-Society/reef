@@ -9,7 +9,6 @@ recipe names, and it can print them: ``HiddenValues`` replaces them before Reef 
 from __future__ import annotations
 
 import os
-import re
 import stat
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
@@ -59,32 +58,42 @@ class HiddenValues:
         """``data`` from the byte ``start``, with its mark in the place of each value. A value that begins before
         ``start`` and ends after it also becomes its mark. Two values that overlap become their two marks, or one when
         the marks are equal; a value inside another one counts as a part of it."""
-        if not self.marks:
-            return data[start:]
+        found = []
+        for value in self.marks:
+            begin = data.find(value)
+            while begin >= 0:
+                found.append((begin, begin + len(value), value))
+                begin = data.find(value, begin + 1)
+        return self.replace_found(data, found, start)
+
+    def hide_in_error(self, error: str) -> str:
+        """``error`` with its mark in the place of each value, and of each end of a value with at least
+        ``MIN_HIDDEN_BYTES``: an error can quote the end of a line, whose cut can fall inside a value."""
+        data = error.encode("utf-8", "replace")
+        found = []
+        for value in self.marks:
+            last = data.find(value[-MIN_HIDDEN_BYTES:])
+            while last >= 0:
+                begin, end = last, last + MIN_HIDDEN_BYTES
+                while begin > 0 and end - begin < len(value) and data[begin - 1] == value[begin - end - 1]:
+                    begin -= 1
+                found.append((begin, end, value))
+                last = data.find(value[-MIN_HIDDEN_BYTES:], last + 1)
+        return self.replace_found(data, found).decode("utf-8", "replace")
+
+    def replace_found(self, data: bytes, found: Iterable[tuple[int, int, bytes]], start: int = 0) -> bytes:
+        """``data`` from the byte ``start``, with the marks of ``found``: the begin, the end and the value of each place
+        that no text may show, in any order."""
         parts, position, last_mark = [], start, ""
-        longest_first = sorted(self.marks, key=len, reverse=True)
-        # The lookahead consumes nothing, so it also finds a value that begins inside another one.
-        for match in re.finditer(b"(?=(" + b"|".join(map(re.escape, longest_first)) + b"))", data):
-            begin, end = match.span(1)
+        for begin, end, value in sorted(found, key=lambda place: (place[0], -place[1])):
             if end <= position:
                 continue
-            mark = self.marks[match[1]]
+            mark = self.marks[value]
             parts.append(data[position:begin])
             if begin >= position or mark != last_mark:
                 parts.append(mark.encode())
             position, last_mark = end, mark
         return b"".join((*parts, data[position:]))
-
-    def hide_in_error(self, error: str) -> str:
-        """``error`` with its mark in the place of each value, and of each end of a value with at least
-        ``MIN_HIDDEN_BYTES``: an error can quote the end of a line, whose cut can fall inside a value."""
-        data = self.hide(error.encode("utf-8", "replace"))
-        for value, mark in self.marks.items():
-            for length in range(min(len(value) - 1, len(data)), MIN_HIDDEN_BYTES - 1, -1):
-                if value[-MIN_HIDDEN_BYTES:] not in data:
-                    break
-                data = data.replace(value[-length:], mark.encode())
-        return data.decode("utf-8", "replace")
 
 
 def read_output_end(path: Path, hidden: HiddenValues) -> ScriptOutput | None:

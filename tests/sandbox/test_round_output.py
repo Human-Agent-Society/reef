@@ -137,3 +137,7 @@ def test_overlapping_values_and_a_value_with_white_space_leave_no_part() -> None
 def test_an_error_shows_no_end_of_a_value() -> None:
     assert HIDDEN.hide_in_error(f"src exited 1: {SRC[-40:]}") == f"src exited 1: {TOKEN_MARK}"
     assert HIDDEN.hide_in_error("nothing to hide") == "nothing to hide"
+    # A cut inside a value that overlaps another one.
+    overlapping = HiddenValues.of_round((), {"A": "0123abcdefgh", "B": "fghijklmnopqrstu"})
+    assert overlapping.hide_in_error("exited 1: abcdefghijklmnopqrstu") == "exited 1: [secret A][secret B]"
+    assert overlapping.hide_in_error("exited 1: ijklmnopqrstu.") == "exited 1: [secret B]."
