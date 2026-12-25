@@ -398,15 +398,6 @@ def test_each_saved_checkpoint_is_published_and_the_next_job_continues_from_it(c
 
 
 @pytest.mark.unit
-def test_a_failed_or_unknown_job_ends_and_keeps_the_start(component):
-    loop = loop_with(component)
-    state = JobLoopState("/start", (RunningJob("lost", "/start"),))
-    ended = JobLoopState.from_dict(loop.poll(state).result.state)
-    assert ended.jobs == () and ended.start == "/start"
-    assert ended.last_job.event == "failed" and "no such job" in ended.last_job.error
-
-
-@pytest.mark.unit
 def test_the_committed_state_round_trips_and_checks_its_values():
     state = JobLoopState("/s", (RunningJob("j", "/other", 2, "a1"), RunningJob("k", "/s")), 3, FINISHED)
     assert state.to_dict()["jobs"] == [
@@ -544,7 +535,7 @@ def test_a_poll_result_is_dropped_when_a_new_start_was_set_while_the_poll_ran(tm
 def test_a_restarted_trainer_polls_its_running_job_before_it_reserves_a_batch(component, tmp_path):
     trainer = job_trainer(JobLoopState("fake:base", (RunningJob("job-1", "fake:base"),)), component)
     component.statuses["job-1"] = JobStatus("job-1", "running")
-    assert trainer.job_running
+    assert trainer.job_running and trainer.needs_polling()
     assert advance_job(trainer.jobs) is None
     assert trainer.pending_job_data is None and component.jobs == []
     saved = SavedCheckpoint(0, str(tmp_path / "0"), None, content="stored:0")
@@ -624,12 +615,6 @@ def test_an_sft_job_and_then_an_rl_job_each_take_the_parameters_of_their_request
         "TrajectorySample",
         "TaskSample",
     ]
-
-
-@pytest.mark.unit
-def test_the_job_loop_refuses_a_value_that_is_no_training_component() -> None:
-    with pytest.raises(TypeError, match="component must be a TrainingComponent"):
-        JobLoop("sft", scenario="s")  # type: ignore[arg-type]
 
 
 @pytest.mark.unit

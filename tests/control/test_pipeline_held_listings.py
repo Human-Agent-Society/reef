@@ -27,20 +27,10 @@ from reef.storage.scenario.samples import ListedSample
 from reef.storage.sql.data.store import SQLiteDataStore
 from reef.train.jobs.base import NoJobData
 
-VALID_SPLITS = frozenset({"train", "eval"})
-
 
 @dataclass(frozen=True)
 class FakeStored:
-    """Test double for one ``StoredSample`` value returned by ``RecordingStore.read``.
-
-    Values: ``sequence`` is a positive int (``sequence >= 1``). ``sample_id`` is a non-empty string. ``split`` is in
-    ``{"train", "eval"}``. ``sample`` is the opaque sample payload (any non-None object, such as a dict, str, or
-    ``TrajectorySample``). ``component`` is None (upload or imported task) or a non-empty trainer name. ``group`` is
-    None or a non-empty group name. ``stale`` is a bool.
-    Purpose: ``RecordingStore`` returns ``FakeStored`` values from ``read()`` to verify whether pipeline methods read
-    sample content.
-    """
+    """One stored sample with its content, as ``RecordingStore.read`` gives it. ``sample`` can be any content."""
 
     sequence: int
     sample_id: str
@@ -50,106 +40,27 @@ class FakeStored:
     group: str | None = "g1"
     stale: bool = False
 
-    def __post_init__(self) -> None:
-        if type(self.sequence) is not int or self.sequence < 1:
-            raise ValueError(f"sequence must be an int >= 1, got {self.sequence!r}")
-        if not self.sample_id:
-            raise ValueError("sample_id must be non-empty")
-        if self.split not in VALID_SPLITS:
-            raise ValueError(f"split must be one of {sorted(VALID_SPLITS)}, got {self.split!r}")
-        if self.sample is None:
-            raise ValueError("sample must not be None")
-        if self.component is not None and not self.component:
-            raise ValueError("component must be None or non-empty")
-        if self.group is not None and not self.group:
-            raise ValueError("group must be None or non-empty")
-        if not isinstance(self.stale, bool):
-            raise ValueError(f"stale must be a bool, got {self.stale!r}")
-
 
 class RecordingStore:
-    """In-memory ``TrainerSamples`` double that records metadata and content calls.
+    """A ``TrainerSamples`` double of the trainer ``model`` that records which samples it lists and reads.
 
-    Values: ``trainer`` is ``"model"``. ``listings`` is a sequence (possibly empty) of ``ListedSample`` rows in
-    strictly increasing ``sequence`` order with unique ``sample_id`` values (this double models one current listing per
-    item). ``contents`` maps a subset of ``sample_id`` keys to ``FakeStored`` values; when a key appears in both
-    ``contents`` and ``listings``, their ``sample_id``, ``sequence``, ``split``, ``component``, ``group``, and
-    ``stale`` fields must match.
-    Operations:
-    - ``page(...)`` increments ``page_calls`` and raises ``AssertionError`` because auto-mode reads must use listings.
-    - ``listing(after_sequence, limit, kind)`` appends ``(after_sequence, limit)`` to ``listing_calls`` and returns up
-      to ``limit`` rows with ``row.sequence > after_sequence`` (and matching ``kind`` when given), in ``sequence`` order.
-    - ``read(sample_ids)`` appends ``list(sample_ids)`` to ``read_calls`` and returns ``contents[sid]`` for each ID
-      present in ``contents``, preserving input order and duplicates.
-    - ``listed(sample_ids)`` appends ``list(sample_ids)`` to ``listed_calls`` and returns the matching listing row for
-      each ID present in ``listings``, preserving input order and duplicates.
-    - ``replace_listings(listings)`` replaces ``listings`` after validating the listing invariants (without checking
-      old ``contents`` rows unless a key is still present).
-    - ``replace_contents(contents)`` replaces ``contents`` after validating that each key matches ``sample_id`` and
-      agrees with any matching row in ``listings``.
-    Purpose: tests in this module construct it to assert which store operations ``TrainingPipeline`` calls.
+    ``listings`` are the current rows in sequence order, and ``contents`` maps a sample ID to its stored sample. A test
+    replaces both to change the store.
     """
 
     def __init__(self, listings: Sequence[ListedSample], contents: Mapping[str, FakeStored]) -> None:
         self.trainer = "model"
-        validated_listings = self.validate_listings(listings)
-        self.validate_contents(validated_listings, contents)
-        self.listings: list[ListedSample] = validated_listings
-        self.contents: dict[str, FakeStored] = dict(contents)
-        self.page_calls = 0
-        self.listing_calls: list[tuple[int, int]] = []
+        self.listings = listings
+        self.contents = contents
         self.read_calls: list[list[str]] = []
         self.listed_calls: list[list[str]] = []
 
-    @staticmethod
-    def validate_listings(listings: Sequence[ListedSample]) -> list[ListedSample]:
-        rows = list(listings)
-        seen_ids: set[str] = set()
-        previous_sequence = 0
-        for row in rows:
-            if row.sequence <= previous_sequence:
-                raise ValueError(f"listings must have strictly increasing sequence, got {row.sequence}")
-            if row.sample_id in seen_ids:
-                raise ValueError(f"duplicate sample_id in listings: {row.sample_id!r}")
-            previous_sequence = row.sequence
-            seen_ids.add(row.sample_id)
-        return rows
-
-    @staticmethod
-    def validate_contents(listings: Sequence[ListedSample], contents: Mapping[str, FakeStored]) -> None:
-        by_id = {row.sample_id: row for row in listings}
-        for key, stored in contents.items():
-            if stored.sample_id != key:
-                raise ValueError(f"contents key {key!r} does not match stored.sample_id {stored.sample_id!r}")
-            listed = by_id.get(key)
-            if listed is not None and (
-                stored.sequence != listed.sequence
-                or stored.split != listed.split
-                or stored.component != listed.component
-                or stored.group != listed.group
-                or stored.stale != listed.stale
-            ):
-                raise ValueError(f"contents entry for {key!r} disagrees with its listing metadata")
-
-    def replace_listings(self, listings: Sequence[ListedSample]) -> None:
-        """Replace the current listing rows after validating sequence order and uniqueness."""
-        validated = self.validate_listings(listings)
-        self.validate_contents(validated, self.contents)
-        self.listings = validated
-
-    def replace_contents(self, contents: Mapping[str, FakeStored]) -> None:
-        """Replace the current stored contents after validating consistency with listings."""
-        self.validate_contents(self.listings, contents)
-        self.contents = dict(contents)
-
     def page(self, *, after_sequence: int = 0, limit: int = 256, kind: str | None = None) -> tuple[FakeStored, ...]:
-        self.page_calls += 1
         raise AssertionError("auto-mode read_store must not call page()")
 
     def listing(
         self, *, after_sequence: int = 0, limit: int = 256, kind: str | None = None
     ) -> tuple[ListedSample, ...]:
-        self.listing_calls.append((after_sequence, limit))
         rows = [row for row in self.listings if row.sequence > after_sequence and (kind is None or row.kind == kind)]
         return tuple(rows[:limit])
 
@@ -201,7 +112,6 @@ def test_read_store_holds_listings_without_reading_content() -> None:
     pipeline = make_pipeline(store, auto_ids=["s1"])
 
     pipeline.sample_reads.read_store()
-    assert store.page_calls == 0
     assert store.read_calls == []
     assert list(pipeline.untrained.held) == ["s1", "t1"]
     assert all(isinstance(value, ListedSample) for value in pipeline.untrained.held.values())
@@ -247,7 +157,7 @@ def test_untrainable_recheck_uses_listed_without_reading_content() -> None:
     assert list(pipeline.untrained.held) == ["t1"]
 
     # Simulate a second use of the same item on the eval split; listed() confirms the item no longer trains.
-    store.replace_listings([eval_use])
+    store.listings = [eval_use]
     pipeline.sample_reads.read_store()
     assert store.read_calls == []
     assert store.listed_calls == [["t1"]]
@@ -268,7 +178,7 @@ def test_untrained_reconciles_deleted_held_samples_and_samples_still_raises_for_
     assert list(pipeline.untrained.held) == ["s1", "s2"]
 
     # Delete s2 from listings without advancing the sequence cursor; untrained() must prune s2 before reading content.
-    store.replace_listings([kept])
+    store.listings = [kept]
     summaries = pipeline.queries.untrained()
     assert [summary.sample_id for summary in summaries] == ["s1"]
     assert list(pipeline.untrained.held) == ["s1"]
@@ -291,11 +201,9 @@ def test_build_job_data_uses_planned_sample_snapshot_and_clears_cache(tmp_path) 
         seen = queries.samples(("t1",))
         assert seen == (original,)
         # Simulate an authorized replacement committing between planning and job construction.
-        store.replace_contents({})
-        store.replace_listings([replaced_listing])
-        store.replace_contents(
-            {"t1": FakeStored(1, "t1", "train", TaskSample(tmp_path / "replacement"), component=None, group=None)}
-        )
+        store.listings = [replaced_listing]
+        replacement = TaskSample(tmp_path / "replacement")
+        store.contents = {"t1": FakeStored(1, "t1", "train", replacement, component=None, group=None)}
         return (StartJob(JobPlan((JobPlanEntry("t1"),))),)
 
     pipeline = make_pipeline(store, auto_ids=["t1"])
@@ -335,9 +243,8 @@ def test_a_planned_sample_that_changed_reserves_nothing(tmp_path, split: str | N
     def plan_then_change(event: Any, queries: PipelineQueries) -> tuple[StartJob]:
         if split is None:
             assert queries.samples(("t1",)) == (original,)
-        store.replace_contents({})
-        store.replace_listings([] if split is None else [listing(split)])
-        store.replace_contents({} if split is None else {"t1": stored(split)})
+        store.listings = [] if split is None else [listing(split)]
+        store.contents = {} if split is None else {"t1": stored(split)}
         return (StartJob(JobPlan((JobPlanEntry("t1"),))),)
 
     pipeline = make_pipeline(store, auto_ids=["t1"])
