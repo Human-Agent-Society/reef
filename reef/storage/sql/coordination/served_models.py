@@ -112,11 +112,14 @@ class SQLServedModels(ServedModelsWriter, ServingRequests):
                             table.c.queue == SERVING_QUEUE, table.c.created_sequence.in_(sorted(sequences.values()))
                         )
                     ).mappings()
-                    requests.update(
-                        (row["scenario"], item_from_row(row))
-                        for row in rows.all()
-                        if sequences.get(row["scenario"]) == row["created_sequence"]
-                    )
+                    for row in rows.all():
+                        if sequences.get(row["scenario"]) != row["created_sequence"]:
+                            continue
+                        try:
+                            requests[row["scenario"]] = item_from_row(row)
+                        except (ValueError, TypeError):
+                            # Left out: the publish of that scenario reads its request alone, and fails alone.
+                            logger.exception("could not read the serving request of scenario %s", row["scenario"])
         except SQLAlchemyError:
             # As from a store that cannot read them all at once: the caller reads the request of each scenario alone.
             logger.exception("could not read the serving requests of %d scenarios at once", len(scenarios))

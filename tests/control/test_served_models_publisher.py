@@ -383,6 +383,25 @@ def test_a_store_gives_the_current_request_of_each_scenario_that_has_one(monkeyp
 
 
 @pytest.mark.unit
+def test_a_request_that_does_not_read_leaves_only_its_scenario_out(monkeypatch) -> None:
+    store = coordination(lease_seconds=4000)
+    publisher = ServedModelsPublisher(
+        ManyRegistry(Runtime(), 3), store, Instance(), instance_id="control", stop_delay_seconds=60
+    )
+    publisher.acquire(now=0.0)
+    published_round(publisher, now=0.0)
+    read = sql_served_models.item_from_row
+
+    def fail_for_s1(row):
+        if row["scenario"] == "s1":
+            raise ValueError("the payload of s1 is no JSON")
+        return read(row)
+
+    monkeypatch.setattr(sql_served_models, "item_from_row", fail_for_s1)
+    assert sorted(store.serving_requests.current_requests(["s0", "s1", "s2"])) == ["s0", "s2"]
+
+
+@pytest.mark.unit
 def test_a_manual_retry_starts_at_once_and_resets_the_delay() -> None:
     store = coordination(lease_seconds=4000)
     registry = Registry(Runtime())
