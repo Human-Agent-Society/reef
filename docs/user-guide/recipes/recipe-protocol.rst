@@ -136,9 +136,12 @@ This ``src`` trains on the runs with a score of 1 and proposes the result. It as
    reef.resume_when(new_records=1, after_sequence=reports[-1]["sequence"], request_type="report")
 
 A set takes at most 1000 records. The number of the round is in each key, so the next round trains again. It opens after
-a report that this round did not read. `minimal's script
-<../../developer-guide/write-a-recipe.rst#the-round-script>`__ also trains on each run once, and handles a round
-without a passed run and an attempt that runs again.
+a report that this round did not read.
+
+The example is short, so it has two limits. The training must end within ``src.timeout_sec``. An attempt that runs again
+after a new report asks for another set under the same key, and Reef refuses it. `minimal's script
+<../../developer-guide/write-a-recipe.rst#the-round-script>`__ has neither limit: it stores its plan, and it proposes the
+result in a later round. It also trains on each run once, and handles a round without a passed run.
 
 The methods make the HTTP calls of the table, and ``wait`` repeats one until the job ends. ``propose`` is this request:
 
