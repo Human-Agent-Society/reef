@@ -7,6 +7,7 @@ deployment's storage events, and the deployment's task import.
 
 from __future__ import annotations
 
+import logging
 from abc import ABC, abstractmethod
 from collections import OrderedDict, deque
 from collections.abc import Sequence
@@ -30,6 +31,7 @@ MAX_KEPT_RECORD_STORES = 1024
 MAX_GROUPED_RECORDS = 32
 #: What an append raises for the record itself: other content for its ID, or a value that is no JSON or that the parse
 #: of its messages does not take. In a write of several records, such an error can come from the record of any call.
+#: The call of that record gets it again when it appends alone, so the failed write of several is not logged.
 REFUSED_RECORD_ERRORS = (
     RecordConflictError,
     ValueError,
@@ -38,6 +40,18 @@ REFUSED_RECORD_ERRORS = (
     LookupError,
     RecursionError,
 )
+
+logger = logging.getLogger(__name__)
+
+
+class GroupWriteError(Exception):
+    """A write of several records of one scenario that failed.
+
+    Values: the message names the scenario and the number of records. ``__cause__`` is the error of the write.
+
+    Purpose: ``ItemScenarioStorage.append_group`` raises it, and ``append_record`` takes it in the same call. Each
+    call of the write then appends its own record alone, so an error reaches only the call whose record gives it.
+    """
 
 
 @dataclass(eq=False)
@@ -141,11 +155,13 @@ class ItemScenarioStorage(ScenarioStorage, ABC):
         the scenario and one transaction for all of them. A call alone waits for no other call, and each call
         returns only after its record is stored.
 
-        When a write of several fails for one of its records (``REFUSED_RECORD_ERRORS``), each of their calls appends
-        its own record alone, so that only the call of the refused record fails. When the write fails otherwise, the
-        call that wrote raises the error and the others append alone. A call from a thread that writes, such as one of
-        an observer, appends alone, whatever its scenario: two threads that write cannot wait for each other. A call
-        whose wait is interrupted, as by ``KeyboardInterrupt``, leaves the calls that wait (``leave_record_write``).
+        When a write of several fails, each of its calls appends its own record alone, also the call that wrote. So
+        each call gets the outcome of its own record: a record that the store refuses (``REFUSED_RECORD_ERRORS``), or
+        a retried record whose stored content cannot be read, fails only its own call. Another error of the write is
+        logged. A record that the failed write stored is then a retry for its call, which gets ``inserted=False``.
+        A call from a thread that writes, such as one of an observer, appends alone, whatever its scenario: two
+        threads that write cannot wait for each other. A call whose wait is interrupted, as by
+        ``KeyboardInterrupt``, leaves the calls that wait (``leave_record_write``).
         """
         scenario = record.scenario
         mine = WaitingRecord(record)
@@ -174,11 +190,10 @@ class ItemScenarioStorage(ScenarioStorage, ABC):
             self.writing_threads.add(get_ident())
         results: tuple[AppendResult, ...] | None = None
         try:
-            try:
-                results = self.append_records(scenario, [call.record for call in group])
-            except REFUSED_RECORD_ERRORS:
-                if len(group) == 1:
-                    raise
+            results = self.append_group(scenario, [call.record for call in group])
+        except GroupWriteError as failed:
+            if not isinstance(failed.__cause__, REFUSED_RECORD_ERRORS):
+                logger.warning("%s; each of its calls appends alone", failed, exc_info=failed.__cause__)
         finally:
             with self.record_writes_lock:
                 self.writing_threads.discard(get_ident())
@@ -214,6 +229,17 @@ class ItemScenarioStorage(ScenarioStorage, ABC):
                 waiting[0].woken.set()
             else:
                 self.record_writes.pop(scenario)
+
+    def append_group(self, scenario: str, records: Sequence[AgentRecord]) -> tuple[AppendResult, ...]:
+        """``append_records`` for the calls that one write takes. A failed write of one record raises its error. A
+        failed write of several raises ``GroupWriteError`` from its error: that error can be the error of the record
+        of any call, also after the store wrote the records."""
+        try:
+            return self.append_records(scenario, records)
+        except Exception as error:
+            if len(records) == 1:
+                raise
+            raise GroupWriteError(f"a write of {len(records)} records of scenario {scenario!r} failed") from error
 
     def append_records(self, scenario: str, records: Sequence[AgentRecord]) -> tuple[AppendResult, ...]:
         """Append ``records``, which are records of ``scenario``, in one write, and return the answer of the store for
