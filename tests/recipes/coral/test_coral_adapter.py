@@ -239,18 +239,19 @@ def test_duplicate_reports_share_a_deterministic_id():
     assert other != first["agent_record_id"]
 
 
-def test_report_with_missing_references_still_carries_parent_links():
-    report = AttemptReport(  # no references: receipts lost
-        scenario="s",
-        agent_id="a",
-        commit_hash="c",
-        score=0.0,
-        status="crashed",
-    )
-    payload = report.payload()
-    assert "references" not in payload
-    assert payload["score"] == 0.0
-    assert payload["metadata"]["coral"]["status"] == "crashed"
+def test_a_report_carries_the_attempts_parent_and_the_references_that_it_has():
+    kwargs = {"scenario": "s", "agent_id": "a", "commit_hash": "c", "score": 0.0, "status": "crashed"}
+    linked = AttemptReport(**kwargs, parent_hash="p", run_id="run-7", references=("rec-1",)).payload()
+    assert linked["references"] == ["rec-1"] and linked["score"] == 0.0
+    assert linked["metadata"]["coral"] == {
+        "agent_id": "a",
+        "commit_hash": "c",
+        "status": "crashed",
+        "parent_hash": "p",
+        "run_id": "run-7",
+    }
+    # Without a receipt the report names no reference.
+    assert "references" not in AttemptReport(**kwargs).payload()
 
 
 def test_torn_journal_line_is_skipped_not_fatal(tmp_path):
