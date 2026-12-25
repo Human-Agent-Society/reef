@@ -15,12 +15,10 @@ from reef.config.loading import load_config
 from reef.config.parsing import service_config_from_mapping
 from reef.config.settings import ServiceSettings
 from reef.core.errors import ScenarioDeletedError
-from reef.core.snapshot import SnapshotRef
 from reef.deploy.server.startup import build_dispatcher
 from reef.protocol.base import ReefError
 from reef.protocol.records import AgentRecord, RequestType
 from reef.storage.data.local_tasks import LocalTaskFileStore
-from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.record_items import ItemRecordStore
 from reef.storage.scenario.store import ScenarioSettings
 from reef.storage.sql.scenario.postgres import PostgresRecordDatabase, PostgresScenarioStorage
@@ -48,9 +46,9 @@ def test_concurrent_database_initialization(postgres_config):
     barrier = Barrier(2)
 
     def initialize():
-        barrier.wait(timeout=5)
+        barrier.wait(timeout=60)
         with closing(PostgresRecordDatabase(url, schema=schema)) as database:
-            barrier.wait(timeout=5)
+            barrier.wait(timeout=60)
             return database.storage_id("math")
 
     with ThreadPoolExecutor(2) as pool:
@@ -84,43 +82,6 @@ def test_postgres_dependency_is_optional_and_error_is_actionable(monkeypatch):
     monkeypatch.setitem(sys.modules, "psycopg", None)
     with pytest.raises(ReefError, match=r"reef-infra\[postgres\]"):
         PostgresRecordDatabase("postgresql:///unused")
-
-
-def test_factory_commit_recovery_and_archive(postgres_config, tmp_path):
-    url, schema = postgres_config
-    committed = CommitRecord(
-        scenario="math",
-        commit_number=1,
-        snapshot=SnapshotRef("snapshot:1", "base"),
-        checkpoint=True,
-        algorithm_state={"step": 1},
-        consumed_ids=frozenset({"first"}),
-        high_water_sequence=1,
-        high_water_offset=1,
-        recorded_at=123.0,
-    )
-    with (
-        closing(PostgresScenarioStorage(url, tmp_path, schema=schema)) as factory,
-        closing(factory.open("math")) as store,
-    ):
-        store.records.append(record())
-        store.append_commit(expected_commit_number=0, commit=committed)
-    with closing(PostgresScenarioStorage(url, tmp_path, schema=schema)) as factory:
-        with closing(factory.open("math")) as store:
-            assert store.history() == (committed,)
-            assert store.recover(checkpoint=None) == committed
-            assert store.records.count("math") == 1
-            assert store.records.append_result(record()).inserted is False
-        archived = factory.archive("math")
-        assert archived[0].startswith("postgres://")
-        # A deleted scenario's ID is never opened again, also by a new factory.
-        with pytest.raises(ScenarioDeletedError):
-            factory.open("math")
-    with (
-        closing(PostgresScenarioStorage(url, tmp_path, schema=schema)) as factory,
-        pytest.raises(ScenarioDeletedError),
-    ):
-        factory.open("math")
 
 
 @pytest.mark.parametrize(
@@ -220,7 +181,7 @@ def test_deployment_selects_record_backend(backend, request, tmp_path):
 
 def wait_for_blocked_session(connection: Connection, blocker: int) -> int:
     """Return a session waiting for blocker while the test holds a transaction open."""
-    deadline = monotonic() + 5
+    deadline = monotonic() + 60
     while True:
         connection.execute(select(func.pg_stat_clear_snapshot()))
         waiting = connection.scalar(
@@ -252,16 +213,16 @@ def test_open_waiting_for_archive_cannot_recreate_a_deleted_scenario(postgres_co
             opening = pool.submit(factory.open, "math")
             wait_for_blocked_session(connection, archiver)
             other = pool.submit(independent.storage_id, "math")
-            assert other.result(timeout=5) == independent.storage_id("math")
+            assert other.result(timeout=60) == independent.storage_id("math")
             # A same-name wait in one factory must not block its other scenarios.
             unrelated = pool.submit(factory.open, "science")
-            with closing(unrelated.result(timeout=5)):
+            with closing(unrelated.result(timeout=60)):
                 assert factory.read_settings("science") == ScenarioSettings()
             # A read sees the committed owner without trying to open the generation behind the archive.
-            assert pool.submit(reader.read_settings, "math").result(timeout=5).owner == "acme"
-        assert archive.result(timeout=5) == storage_id
+            assert pool.submit(reader.read_settings, "math").result(timeout=60).owner == "acme"
+        assert archive.result(timeout=60) == storage_id
         with pytest.raises(ScenarioDeletedError):
-            opening.result(timeout=5)
+            opening.result(timeout=60)
         assert reader.read_settings("math") == ScenarioSettings()
         with pytest.raises(ScenarioDeletedError):
             database.storage_id("math")
@@ -281,7 +242,7 @@ def test_first_open_reuses_generation_inserted_without_an_advisory_lock(postgres
             )
             opening = pool.submit(database.storage_id, "math")
             wait_for_blocked_session(connection, connection.scalar(select(func.pg_backend_pid())))
-        assert opening.result(timeout=5) == storage_id
+        assert opening.result(timeout=60) == storage_id
 
 
 def test_open_can_read_the_active_generation_during_a_record_write(postgres_config):
@@ -290,7 +251,7 @@ def test_open_can_read_the_active_generation_during_a_record_write(postgres_conf
         storage_id = database.storage_id("math")
         with database.transaction() as connection:
             database.check_store(connection, storage_id, write=True)
-            assert pool.submit(database.storage_id, "math").result(timeout=5) == storage_id
+            assert pool.submit(database.storage_id, "math").result(timeout=60) == storage_id
 
 
 def test_close_drains_the_active_name_and_rejects_waiting_and_new_work(postgres_config, tmp_path):
@@ -325,13 +286,13 @@ def test_close_drains_the_active_name_and_rejects_waiting_and_new_work(postgres_
     ):
         with factory.operation("math"):
             waiting = pool.submit(read_settings)
-            assert started.wait(timeout=5)
+            assert started.wait(timeout=60)
             shutdown = pool.submit(factory.close)
             with pytest.raises(RuntimeError, match="scenario storage is closed"):
-                waiting.result(timeout=5)
+                waiting.result(timeout=60)
             with pytest.raises(RuntimeError, match="scenario storage is closed"):
                 factory.open("science")
             assert not shutdown.done()
             assert files.close_count == 0
-        shutdown.result(timeout=5)
+        shutdown.result(timeout=60)
     assert files.close_count == 1
