@@ -110,8 +110,9 @@ class CommitArtifacts:
             None,
         )
 
-    def artifact_status(self) -> dict[str, dict[str, str | None]]:
+    def artifact_status(self, records: tuple[CommitRecord, ...] | None = None) -> dict[str, dict[str, str | None]]:
         """Each component's active artifact and training start, by ``artifact_id``; ``None`` where none is known.
+        ``records`` is the durable commit history when the caller has it; else it is read.
 
         The active artifact is the component's artifact in the active
         selection. A trainer's training start is the artifact of its newest
@@ -123,7 +124,8 @@ class CommitArtifacts:
         """
         names = self.component_names()
         queries = self.commits.snapshot_queries
-        records = queries.records()
+        if records is None:
+            records = queries.records()
         creation = queries.creation_artifact.revision
 
         def bound(revision: str, name: str) -> str | None:

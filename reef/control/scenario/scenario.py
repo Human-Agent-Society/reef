@@ -427,7 +427,12 @@ class Scenario:
         component = self.served_component()
         if component is None:
             raise ReefError(f"scenario {self.name!r} has no unique component for inference")
-        active = self.artifact_status()[component]["active"] if self.store.durable else None
+        return self.selected_artifact_id(component, self.artifact_status() if self.store.durable else {})
+
+    def selected_artifact_id(self, component: str, status: Mapping[str, Mapping[str, str | None]]) -> str:
+        """The selected artifact of the served ``component``. ``status`` is the ``artifact_status``, or empty for a
+        store that keeps no history."""
+        active = status[component]["active"] if status else None
         if active is not None:
             return active
         if component == "weights" and self.missing_weights():
@@ -435,6 +440,20 @@ class Scenario:
         return self.repository.selection(self.repository.require_current_artifact(), (component,)).components[
             component
         ]
+
+    def published_artifacts(self) -> tuple[str, tuple[str, ...]]:
+        """The ``serving_artifact_id``, and the active artifact of each component that has one.
+
+        Only for the process that commits the scenario. It reads the commit history again after each of its commits,
+        and no other process adds one, so it needs no read of the store while nothing is committed."""
+        component = self.served_component()
+        if component is None:
+            raise ReefError(f"scenario {self.name!r} has no unique component for inference")
+        with self.snapshot_queries.publication_lock:
+            records = self.snapshot_queries.projection_records(self.commit_number)
+            status = self.commit_artifacts.artifact_status(records)
+        active = tuple(each["active"] for each in status.values() if each["active"] is not None)
+        return self.selected_artifact_id(component, status if self.store.durable else {}), active
 
     def served_artifact_id(self) -> str | None:
         """The artifact that serves requests, or None before inference publishes a route.

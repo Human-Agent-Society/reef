@@ -10,6 +10,7 @@ from threading import Event, RLock, Thread
 from types import SimpleNamespace
 
 import pytest
+from sqlalchemy.event import listen, remove
 from tests.support.polling import became_true, wait_for_value
 from tests.support.serving import published_round
 
@@ -63,9 +64,7 @@ class Registry:
             name="math",
             runtime=runtime,
             serves=True,
-            artifact_status=lambda: {"weights": {"active": runtime.artifact_id, "training_start": None}},
-            served_component=lambda: "weights",
-            serving_artifact_id=lambda: runtime.artifact_id,
+            published_artifacts=lambda: (runtime.artifact_id, (runtime.artifact_id,)),
             artifact_selection=lambda ref=None: ArtifactSelection(
                 {"weights": runtime.artifact_id if ref is None else "older-weights"}
             ),
@@ -298,6 +297,62 @@ def test_control_retries_a_failed_request_after_a_delay_that_doubles_up_to_an_ho
     assert published_round(publisher, now=moment + 1)
     replaced = store.serving_requests.current_request("math")
     assert replaced.payload["artifact_id"] == "artifact-2" and replaced.metadata == {}
+
+
+class ManyRegistry(Registry):
+    """A registry that loaded ``count`` scenarios, ``s0`` to ``s<count - 1>``, which select one artifact."""
+
+    def __init__(self, runtime: Runtime, count: int) -> None:
+        super().__init__(runtime)
+        self.scenarios = {f"s{n}": SimpleNamespace(**{**vars(self.scenario), "name": f"s{n}"}) for n in range(count)}
+
+    def loaded_scenarios(self) -> tuple[SimpleNamespace, ...]:
+        return tuple(self.scenarios.values())
+
+    def get_optional(self, scenario: str) -> SimpleNamespace | None:
+        return self.scenarios.get(scenario)
+
+
+@pytest.mark.unit
+def test_a_round_of_idle_scenarios_reads_the_store_as_often_for_many_as_for_one() -> None:
+    counts = []
+    for count in (1, 12):
+        runtime, store = Runtime(), coordination()
+        publisher = ServedModelsPublisher(
+            ManyRegistry(runtime, count), store, Instance(), instance_id="control", stop_delay_seconds=60
+        )
+        publisher.acquire(now=0.0)
+        published_round(publisher, now=0.0)
+        statements: list[str] = []
+
+        def keep(*event: object, statements: list[str] = statements) -> None:
+            statements.append(str(event[2]))
+
+        listen(store.database.engine, "before_cursor_execute", keep)
+        published_round(publisher, now=1.0)
+        remove(store.database.engine, "before_cursor_execute", keep)
+        counts.append(len(statements))
+        # The next round still notices what changed in one of them.
+        runtime.artifact_id = "artifact-2"
+        published_round(publisher, now=2.0)
+        requests = store.serving_requests.current_requests([f"s{n}" for n in range(count)])
+        assert [each.payload["artifact_id"] for each in requests.values()] == ["artifact-2"] * count
+    assert counts[0] == counts[1]
+
+
+@pytest.mark.unit
+def test_a_store_gives_the_current_request_of_each_scenario_that_has_one() -> None:
+    store = coordination(lease_seconds=4000)
+    registry = ManyRegistry(Runtime(), 3)
+    publisher = ServedModelsPublisher(registry, store, Instance(), instance_id="control", stop_delay_seconds=60)
+    publisher.acquire(now=0.0)
+    published_round(publisher, now=0.0)
+    publisher.publish(registry.scenarios["s1"], redeploy=True, now=1.0)
+    names = ["s0", "s1", "s2", "unknown"]
+    assert store.serving_requests.current_requests(names) == {
+        name: store.serving_requests.current_request(name) for name in names[:3]
+    }
+    assert store.serving_requests.current_requests([]) == {}
 
 
 @pytest.mark.unit

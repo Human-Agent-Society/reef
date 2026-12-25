@@ -5,10 +5,10 @@ from __future__ import annotations
 
 import json
 import math
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Mapping, Sequence
 from typing import cast
 
-from sqlalchemy import ColumnElement, and_, delete, exists, insert, not_, select
+from sqlalchemy import ColumnElement, and_, delete, exists, func, insert, not_, select
 from sqlalchemy.engine import Connection, RowMapping
 
 from reef.core.messages import EmptyMessage
@@ -35,6 +35,7 @@ from reef.storage.sql.coordination.control_lease import SQLControlLease
 from reef.storage.sql.coordination.database import SERVED_SEQUENCE, SequenceCounter
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 from reef.storage.sql.coordination.work_queue_rows import item_from_row
+from reef.storage.sql.tables import batches
 
 
 def served_from_row(row: RowMapping) -> ServedArtifact:
@@ -75,6 +76,26 @@ class SQLServedModels(ServedModelsWriter, ServingRequests):
     def current_request(self, scenario: str) -> WorkItem | None:
         with self.database.read() as connection:
             return self.request_in(connection, scenario)
+
+    def current_requests(self, scenarios: Sequence[str]) -> dict[str, WorkItem]:
+        table = self.tables.work_item
+        requests: dict[str, WorkItem] = {}
+        with self.database.read() as connection:
+            for batch in batches(scenarios):
+                newest = (
+                    select(func.max(table.c.created_sequence))
+                    .where(table.c.queue == SERVING_QUEUE, table.c.kind == SERVING_KIND, table.c.scenario.in_(batch))
+                    .group_by(table.c.scenario)
+                )
+                rows = connection.execute(
+                    select(table).where(
+                        table.c.queue == SERVING_QUEUE,
+                        table.c.scenario.in_(batch),
+                        table.c.created_sequence.in_(newest),
+                    )
+                ).mappings()
+                requests.update((row["scenario"], item_from_row(row)) for row in rows.all())
+        return requests
 
     def request(
         self,
