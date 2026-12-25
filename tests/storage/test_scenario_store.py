@@ -7,6 +7,7 @@ import multiprocessing
 import subprocess
 import sys
 import textwrap
+import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import closing, suppress
 from dataclasses import replace
@@ -722,3 +723,129 @@ def test_a_storage_keeps_the_record_stores_of_the_last_scenarios_until_it_closes
     for scenario in ("code", "math"):
         with pytest.raises(RuntimeError, match="closed"):
             storage.append_record(record("i2", scenario=scenario))
+
+
+class HeldWrites:
+    """Holds the first write of the records of a storage until the test sets ``release``, and keeps the number of
+    records of each write in ``sizes``. ``started`` is set when the first write began. With ``fails_groups``, a write
+    of several records raises ``OSError``."""
+
+    def __init__(self, storage, monkeypatch: pytest.MonkeyPatch, *, fails_groups: bool = False) -> None:
+        self.sizes: list[int] = []
+        self.started, self.release = Event(), Event()
+        write = storage.append_records
+
+        def held(scenario: str, records: list[AgentRecord]) -> tuple[AppendResult, ...]:
+            self.sizes.append(len(records))
+            if len(self.sizes) == 1:
+                self.started.set()
+                assert self.release.wait(10)
+            if fails_groups and len(records) > 1:
+                raise OSError("the write of several records failed")
+            return write(scenario, records)
+
+        monkeypatch.setattr(storage, "append_records", held)
+
+
+def append_while_a_write_is_held(storage, held: HeldWrites, pool: ThreadPoolExecutor, later: list[AgentRecord]):
+    """Append ``i0``, and append each record of ``later`` while the write of ``i0`` is held. Let the write go once
+    every one of them waits, and return the future of ``i0`` and the futures of ``later``."""
+    first = pool.submit(storage.append_record, record("i0"))
+    assert held.started.wait(10)
+    waiting = [pool.submit(storage.append_record, item) for item in later]
+    deadline = time.monotonic() + 10
+    while len(storage.record_writes["math"].waiting) < len(later):
+        assert time.monotonic() < deadline, "the appends did not wait for the write"
+        time.sleep(0.005)
+    held.release.set()
+    return first, waiting
+
+
+def test_the_appends_that_wait_for_a_write_are_written_together(storage, monkeypatch: pytest.MonkeyPatch) -> None:
+    observer = AcceptedRecords()
+    storage.observers = (observer,)
+    storage.write_settings("math", ScenarioSettings(owner="acme"))
+    held = HeldWrites(storage, monkeypatch)
+    later = [record(f"i{number}") for number in range(1, 6)]
+    with ThreadPoolExecutor(6) as pool:
+        first, waiting = append_while_a_write_is_held(storage, held, pool, later)
+        assert first.result(10).inserted
+        # Each call gets the answer for its own record.
+        assert [future.result(10) for future in waiting] == [AppendResult(item, True) for item in later]
+    assert held.sizes == [1, 5]
+    assert storage.record_writes == {}
+    assert sorted(observer.accepted) == [f"i{number}" for number in range(6)]
+    with closing(storage.open("math")) as session:
+        assert session.records.count("math") == 6
+
+
+def test_one_write_takes_a_limited_number_of_the_waiting_appends(storage, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(item_storage, "MAX_GROUPED_RECORDS", 2)
+    storage.write_settings("math", ScenarioSettings(owner="acme"))
+    held = HeldWrites(storage, monkeypatch)
+    with ThreadPoolExecutor(6) as pool:
+        first, waiting = append_while_a_write_is_held(
+            storage, held, pool, [record(f"i{number}") for number in range(1, 6)]
+        )
+        assert all(future.result(10).inserted for future in (first, *waiting))
+    assert held.sizes == [1, 2, 2, 1]
+    assert storage.record_writes == {}
+
+
+def test_a_refused_record_of_a_write_of_several_fails_only_its_own_call(
+    storage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    storage.write_settings("math", ScenarioSettings(owner="acme"))
+    stored = record("i1")
+    storage.append_record(stored)
+    held = HeldWrites(storage, monkeypatch)
+    later = [record("i2"), replace(stored, payload={"text": "other"}), record("i3")]
+    with ThreadPoolExecutor(4) as pool:
+        first, waiting = append_while_a_write_is_held(storage, held, pool, later)
+        assert first.result(10).inserted
+        assert waiting[0].result(10) == AppendResult(later[0], True)
+        with pytest.raises(RecordConflictError):
+            waiting[1].result(10)
+        assert waiting[2].result(10) == AppendResult(later[2], True)
+    # The write of the three is refused, and then each call appends its own record.
+    assert held.sizes == [1, 3, 1, 1, 1]
+    assert storage.record_writes == {}
+    with closing(storage.open("math")) as session:
+        assert session.records.read("math", "i1") == stored and session.records.count("math") == 4
+
+
+def test_the_calls_of_a_failed_write_of_several_append_alone(storage, monkeypatch: pytest.MonkeyPatch) -> None:
+    storage.write_settings("math", ScenarioSettings(owner="acme"))
+    held = HeldWrites(storage, monkeypatch, fails_groups=True)
+    later = [record(f"i{number}") for number in range(1, 4)]
+    with ThreadPoolExecutor(4) as pool:
+        first, waiting = append_while_a_write_is_held(storage, held, pool, later)
+        assert first.result(10).inserted
+        errors = [future.exception(10) for future in waiting]
+    # The call that wrote the three raises the error of the write. The two others append alone.
+    assert sorted(type(error).__name__ for error in errors) == ["NoneType", "NoneType", "OSError"]
+    assert held.sizes == [1, 3, 1, 1]
+    assert storage.record_writes == {}
+    assert storage.append_record(record("i9")).inserted
+    with closing(storage.open("math")) as session:
+        assert session.records.count("math") == 4
+
+
+def test_an_append_of_the_thread_that_writes_does_not_wait_for_itself(storage) -> None:
+    class AppendsAnother(RecordObserver):
+        """Appends the record ``child`` when the storage accepted the record ``parent``."""
+
+        def __init__(self) -> None:
+            self.child: AppendResult | None = None
+
+        def record_accepted(self, item: AgentRecord) -> None:
+            if item.agent_record_id == "parent":
+                self.child = storage.append_record(record("child"))
+
+    observer = AppendsAnother()
+    storage.observers = (observer,)
+    storage.write_settings("math", ScenarioSettings(owner="acme"))
+    with ThreadPoolExecutor(1) as pool:
+        assert pool.submit(storage.append_record, record("parent")).result(10).inserted
+    assert observer.child is not None and observer.child.inserted
+    assert storage.record_writes == {}
