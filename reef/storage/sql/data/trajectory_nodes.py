@@ -307,13 +307,14 @@ class TrajectoryNodes:
         if not following:
             return
         prefixes = sorted({prefix for _, prefix, _ in following})
+        scenarios = sorted({node.scenario for node, _, _ in following})
         reply_counts: dict[str, set[int]] = {}
-        for batch in batches(prefixes):
+        for scenario_batch, batch in product(batches(scenarios), batches(prefixes)):
             for prefix, reply_count in connection.execute(
                 select(nodes.list_sha256, nodes.reply_count)
                 .where(
                     self.nodes.condition(),
-                    nodes.scenario.in_(sorted({node.scenario for node, _, _ in following})),
+                    nodes.scenario.in_(scenario_batch),
                     nodes.list_sha256.in_(batch),
                     nodes.reply_count > 0,
                 )

@@ -1118,13 +1118,15 @@ def test_a_call_that_names_the_call_it_follows_is_linked_to_it_when_its_content_
     assert store.record_links("acme", ["coding/second-2"])["coding/second-2"].parent == linked
 
 
-def long_conversation(record_id: str, message_count: int, parent: str | None = None) -> AgentRecord:
-    """A call of ``coding`` whose request is the first ``message_count`` messages of one long conversation."""
+def long_conversation(
+    record_id: str, message_count: int, parent: str | None = None, *, scenario: str = "coding"
+) -> AgentRecord:
+    """A call of ``scenario`` whose request is the first ``message_count`` messages of one long conversation."""
     messages = [
         {"role": "assistant" if index % 2 else "user", "content": f"message {index}"} for index in range(message_count)
     ]
     record = AgentRecord.create(
-        scenario="coding",
+        scenario=scenario,
         request_type=RequestType.INFERENCE,
         payload={"model": "m", "messages": messages, "response": {}},
         agent_record_id=record_id,
@@ -1629,6 +1631,24 @@ def test_one_call_takes_more_items_than_one_statement_has_variables(tmp_path):
         store.create("acme", [rollout_call(index, 1, 0) for index in range(180)])
         rollouts = [(index, 0) for index in range(610)]
         assert len(store.call_totals.read("acme", "coding", "e1", rollouts)) == 180
+
+
+def test_one_create_takes_calls_of_more_scenarios_than_one_statement_has_variables(tmp_path):
+    """The lookup of the parents sends the scenarios of one create in bounded lists, also for the calls that do not
+    resend the reply of the call before them."""
+    task_files = LocalTaskFileStore(tmp_path / "task-files")
+    with closing(task_files), closing(SQLiteDataStore(tmp_path / "data", task_files)) as store:
+        for read_only in (False, True):
+            with store.transaction(read_only=read_only) as connection:
+                connection.connection.driver_connection.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 600)
+        scenarios = [f"s{index:04d}" for index in range(610)]
+        for name, count in (("first", 1), ("next", 3)):
+            calls_of_all = [long_conversation(name, count, scenario=scenario) for scenario in scenarios]
+            store.create("acme", [record_item(record) for record in calls_of_all])
+        links = store.record_links("acme", [f"{scenario}/next" for scenario in scenarios])
+        assert [links[f"{scenario}/next"].parent for scenario in scenarios] == [
+            f"{scenario}/first" for scenario in scenarios
+        ]
 
 
 def test_a_large_create_numbers_its_new_items_in_input_order(store):
