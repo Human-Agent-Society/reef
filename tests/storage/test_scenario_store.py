@@ -8,6 +8,7 @@ import subprocess
 import sys
 import textwrap
 import time
+from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import closing, suppress
 from dataclasses import replace
@@ -1126,6 +1127,41 @@ def test_an_append_that_is_interrupted_before_it_writes_leaves_the_scenario_with
     assert isinstance(Append(storage, record("interrupted")).ended(), KeyboardInterrupt)
     assert storage.record_writes == {} and storage.writing_threads == set()
     # The scenario has no writer that never writes: the next call writes at once.
+    later = Append(storage, record("i1"))
+    assert later.ended() == AppendResult(later.item, True)
+    with closing(storage.open("math")) as session:
+        assert session.records.read("math", "interrupted") is None and session.records.count("math") == 1
+
+
+@pytest.mark.parametrize("interrupted_step", ["the queue is made", "the call leaves the queue"])
+def test_an_append_that_is_interrupted_at_a_step_of_its_queue_leaves_the_scenario_without_a_writer(
+    storage, monkeypatch: pytest.MonkeyPatch, interrupted_step: str
+) -> None:
+    """The two steps around the queue of a scenario's first call: the making of the queue with the call in it, and
+    the exit of the call from the queue after it entered its group."""
+
+    class InterruptedQueue(deque):
+        """The queue of the waiting appends, interrupted once: when it is made, or at its first ``popleft``."""
+
+        interrupts = 1
+
+        def __init__(self, calls) -> None:
+            if interrupted_step == "the queue is made" and InterruptedQueue.interrupts:
+                InterruptedQueue.interrupts -= 1
+                raise KeyboardInterrupt
+            super().__init__(calls)
+
+        def popleft(self):
+            if interrupted_step == "the call leaves the queue" and InterruptedQueue.interrupts:
+                InterruptedQueue.interrupts -= 1
+                raise KeyboardInterrupt
+            return super().popleft()
+
+    storage.write_settings("math", ScenarioSettings(owner="acme"))
+    monkeypatch.setattr(item_storage, "deque", InterruptedQueue)
+    assert isinstance(Append(storage, record("interrupted")).ended(), KeyboardInterrupt)
+    assert storage.record_writes == {} and storage.writing_threads == set()
+    # No queue is left that makes the next call wait for a writer that is gone.
     later = Append(storage, record("i1"))
     assert later.ended() == AppendResult(later.item, True)
     with closing(storage.open("math")) as session:

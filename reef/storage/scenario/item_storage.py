@@ -195,9 +195,14 @@ class ItemScenarioStorage(ScenarioStorage, ABC):
             with self.record_writes_lock:
                 is_nested = get_ident() in self.writing_threads
                 if not is_nested:
-                    mine.leads = scenario not in self.record_writes
-                    waits = not mine.leads
-                    self.record_writes.setdefault(scenario, deque()).append(mine)
+                    waiting = self.record_writes.get(scenario)
+                    if waiting is None:
+                        mine.leads = True
+                        # One step puts the queue with the call in it: no queue is ever there without a call.
+                        self.record_writes[scenario] = deque([mine])
+                    else:
+                        waiting.append(mine)
+                        waits = True
             if is_nested:
                 return self.append_alone(scenario, record)
             if waits:
@@ -241,18 +246,20 @@ class ItemScenarioStorage(ScenarioStorage, ABC):
         ``group`` holds the calls whose records the call took to write, its own first, and ``results`` what the
         write answered for each; it is shorter than ``group``, or empty, when the write did not end. A call that took
         a group is no writer any more, gives each other call of the group its result and wakes it, and lets the
-        oldest waiting call write next. A call that took no group and still waits, because its wait was
-        interrupted, leaves the queue, and when it was the one to write next, the call behind it writes in its
-        place. A call that another write took, or that never waited, owes nothing.
+        oldest waiting call write next. A call that still waits, because an interruption ended it, leaves the
+        queue first, and when it was the one to write, the call behind it writes in its place. A call that another
+        write took, or that never waited, owes nothing.
         """
         with self.record_writes_lock:
             waiting = self.record_writes.get(scenario)
-            hands_over = bool(group)
+            # The call ends, so it must not stay in the queue: not when its wait was interrupted, and not when an
+            # interruption came between its entry into the group and its exit from the queue.
+            still_waits = waiting is not None and any(call is mine for call in waiting)
+            if waiting is not None and still_waits:
+                waiting.remove(mine)
+            hands_over = bool(group) or (still_waits and mine.leads)
             if group:
                 self.writing_threads.discard(get_ident())
-            elif waiting is not None and any(call is mine for call in waiting):
-                waiting.remove(mine)
-                hands_over = mine.leads
             if hands_over and waiting is not None:
                 if waiting:
                     waiting[0].leads = True
