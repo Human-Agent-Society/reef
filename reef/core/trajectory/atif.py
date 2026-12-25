@@ -178,8 +178,9 @@ class TrajectoryBuilder:
     Values: ``include_records`` says whether the trajectory keeps the summary of each record (``call_summary``) in
     ``extra.reef.records``. ``entries`` holds the message entries so far: each new request message once
     (``copied``) and each response (not copied). ``history`` is the request and the responses of the last record
-    added, the only messages that a new record is compared with, and ``simple_history`` the ``simple_history_message``
-    of each, which a resent message keeps, so that a record costs little more than its new messages. ``kept`` holds the summaries of the records when
+    added, the only messages that a new record is compared with. ``simple_history`` has the same length as
+    ``history``: the ``simple_history_message`` of each of its messages. A resent message keeps its flag, so that a
+    record costs little more than its new messages. ``kept`` holds the summaries of the records when
     ``include_records`` is true and is empty otherwise. ``record_ids`` holds the ID of each record added, in order;
     ``first`` and ``last`` are the first and the last record added, both None exactly when none was added.
     ``unfinished_entries`` is the number of entries at the end of ``entries`` that hold the last record's reply when
