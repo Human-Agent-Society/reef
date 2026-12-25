@@ -187,6 +187,9 @@ class AgentGateway:
                 gateway.post(self, path[len(prefix) :], payload)
 
             def do_GET(self) -> None:
+                if self.headers.get("Transfer-Encoding") or self.headers.get("Content-Length", "0") != "0":
+                    # A body of a GET stays unread, so the connection cannot serve another request.
+                    self.close_connection = True
                 path, _, query = self.path.partition("?")
                 if not secrets.compare_digest(path[: len(prefix)], prefix):
                     respond(self, 404, {"error": "not found"})
@@ -357,11 +360,13 @@ class AgentGateway:
 
 
 def respond(client: BaseHTTPRequestHandler, status: int, body: Mapping[str, Any]) -> None:
-    """Answer ``client`` with ``body`` as JSON."""
+    """Answer ``client`` with ``body`` as JSON, and tell it when the connection closes after the answer."""
     data = json.dumps(body, default=str).encode()
     client.send_response(status)
     client.send_header("Content-Type", "application/json")
     client.send_header("Content-Length", str(len(data)))
+    if client.close_connection:
+        client.send_header("Connection", "close")
     client.end_headers()
     client.wfile.write(data)
 

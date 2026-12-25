@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import socket
 import threading
@@ -190,6 +191,45 @@ def test_a_model_call_reaches_the_binding_and_an_observer_gets_it_whole(provider
     assert first.response["choices"][0]["finish_reason"] == "stop"
     assert (second.response, second.client_stream) == (COMPLETION, False)
     assert (third.status, third.response) == (429, {"error": {"message": "slow down"}})
+
+
+@pytest.mark.parametrize(
+    ("header", "body"), [("Transfer-Encoding: chunked", b"0\r\n\r\n"), ("Content-Length: 2", b"{}")]
+)
+@pytest.mark.parametrize(("route", "status"), [("/tools", 200), ("/v1/models", 404)])
+def test_a_get_with_a_body_gets_one_answer_and_the_connection_closes(header, body, route, status):
+    gateway = AgentGateway(ModelBinding("http://127.0.0.1:1", "bound", "key", api="openai"), Calls(cap=1), (Echo(),))
+    gateway.start()
+    try:
+        path = urlsplit(f"{gateway.base_url}{route}").path
+        with socket.create_connection(("127.0.0.1", gateway.port), timeout=10) as client:
+            client.sendall(f"GET {path} HTTP/1.1\r\nHost: gateway\r\n{header}\r\n\r\n".encode() + body)
+            answer = b"".join(iter(lambda: client.recv(65536), b""))
+        head, _, content = answer.partition(b"\r\n\r\n")
+        assert head.startswith(f"HTTP/1.1 {status} ".encode())
+        assert b"Connection: close" in head
+        # The body is not read as a second request, whose answer would follow the first one.
+        assert f"Content-Length: {len(content)}".encode() in head
+        json.loads(content)
+    finally:
+        gateway.stop()
+
+
+def test_a_get_without_a_body_keeps_the_connection_open():
+    gateway = AgentGateway(ModelBinding("http://127.0.0.1:1", "bound", "key", api="openai"), Calls(cap=1), (Echo(),))
+    gateway.start()
+    client = http.client.HTTPConnection("127.0.0.1", gateway.port, timeout=10)
+    try:
+        path = urlsplit(f"{gateway.base_url}/tools").path
+        for _ in range(2):
+            client.request("GET", path)
+            answer = client.getresponse()
+            assert (answer.status, answer.getheader("Connection")) == (200, None)
+            assert [tool["name"] for tool in json.loads(answer.read())["tools"]] == ["echo"]
+            assert client.sock is not None
+    finally:
+        client.close()
+        gateway.stop()
 
 
 def test_a_binding_that_does_not_answer_is_a_502_and_no_captured_call():
