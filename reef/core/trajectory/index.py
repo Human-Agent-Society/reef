@@ -100,8 +100,12 @@ class RequestValues:
 
     def value(self, value: Any, provider: str, *, system: bool = False) -> RequestValue:
         """The ``RequestValue`` of the provider value ``value``: the one made before for the same bytes, else a new
-        one, which it keeps."""
-        name = (provider, system, value_bytes(value))
+        one, which it keeps. It does not keep a value that is too deep for pickle."""
+        try:
+            name = (provider, system, value_bytes(value))
+        except RecursionError:
+            # JSON can encode a deeper value than pickle can, so such a value still has a key.
+            return RequestValue(atif_form(value, provider, system=system))
         found = self.made.get(name)
         if found is None:
             found = self.made[name] = RequestValue(atif_form(value, provider, system=system))
@@ -549,8 +553,10 @@ def conversations(records: Sequence[AgentRecord]) -> list[list[AgentRecord]]:
     """The inference records of ``records`` linked into conversations by ``TrajectoryIndex``, in the order of their
     first records. Each conversation holds its records oldest first, without the calls that a retry replaced."""
     index = TrajectoryIndex()
+    # Each call resends the messages of the calls before it.
+    request_values = RequestValues()
     for record in records:
-        index.add(record)
+        index.add(record, request_values)
     by_id = {record.agent_record_id: record for record in records}
     return [[by_id[record_id] for record_id in calls] for calls in index.conversations(list(by_id))]
 

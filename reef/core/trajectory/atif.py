@@ -157,9 +157,14 @@ def simple_history_message(message: Mapping[str, Any]) -> bool:
     )
 
 
-def same_history_message(previous: Mapping[str, Any], current: Mapping[str, Any], provider: str) -> bool:
-    # Python treats several numeric types as equal. Only use direct equality for the string/null wire shape.
-    if simple_history_message(previous) and simple_history_message(current) and previous == current:
+def same_history_message(
+    previous: Mapping[str, Any], current: Mapping[str, Any], provider: str, *, previous_is_simple: bool
+) -> bool:
+    """Whether ``current`` is the message ``previous``, in any spelling. ``previous_is_simple`` is the
+    ``simple_history_message`` of ``previous``."""
+    # Python treats several numeric types as equal. Only use direct equality for the string/null wire shape: a message
+    # that equals one of that shape has it too.
+    if previous_is_simple and previous == current:
         return True
     return value_bytes(previous) == value_bytes(current) or canonical_json(
         atif_form(previous, provider)
@@ -173,8 +178,12 @@ class TrajectoryBuilder:
     Values: ``include_records`` says whether the trajectory keeps the summary of each record (``call_summary``) in
     ``extra.reef.records``. ``entries`` holds the message entries so far: each new request message once
     (``copied``) and each response (not copied). ``history`` is the request and the responses of the last record
-    added, the only messages that a new record is compared with. ``kept`` holds the summaries of the records when
-    ``include_records`` is true and is empty otherwise. ``record_ids`` holds the ID of each record added, in order;
+    added, the only messages that a new record is compared with. ``simple_history`` has the same length as
+    ``history``: the ``simple_history_message`` of each of its messages. A resent message keeps its flag, so that a
+    record compares a resent message of the simple shape by its value alone. A record checks and pickles a resent
+    message of another shape, such as an Anthropic message with content blocks, each time. ``kept`` holds the
+    summaries of the records when ``include_records`` is true and is empty otherwise.
+    ``record_ids`` holds the ID of each record added, in order;
     ``first`` and ``last`` are the first and the last record added, both None exactly when none was added.
     ``unfinished_entries`` is the number of entries at the end of ``entries`` that hold the last record's reply when
     that reply is unfinished (``unfinished_reason``), else 0. ``last_replies`` holds the reply messages of the last
@@ -188,6 +197,7 @@ class TrajectoryBuilder:
     include_records: bool = True
     entries: list[list[dict[str, Any]]] = field(default_factory=list)
     history: list[Mapping[str, Any]] = field(default_factory=list)
+    simple_history: list[bool] = field(default_factory=list)
     kept: list[dict[str, Any]] = field(default_factory=list)
     record_ids: list[str] = field(default_factory=list)
     first: AgentRecord | None = None
@@ -215,11 +225,13 @@ class TrajectoryBuilder:
             self.entries = self.entries[: -self.unfinished_entries]
         provider = message_provider(record.payload)
         request, responses = exchange_messages(record.payload)
-        shared = 0
-        for previous, current in zip(self.history, request, strict=False):
-            if not same_history_message(previous, current, provider):
+        simple: list[bool] = []
+        for previous, was_simple, current in zip(self.history, self.simple_history, request, strict=False):
+            if not same_history_message(previous, current, provider, previous_is_simple=was_simple):
                 break
-            shared += 1
+            # A client can spell the message another way, so a message keeps its flag only with its value.
+            simple.append((was_simple and previous == current) or simple_history_message(current))
+        shared = len(simple)
         asked = len(self.history) - len(self.last_replies)
         if shared >= asked and is_start_of_reply(request[asked:], self.last_replies, provider):
             self.entries = self.entries[: -len(self.last_replies)]
@@ -244,6 +256,10 @@ class TrajectoryBuilder:
         self.unfinished_entries = 0 if reason is None else len(reply)
         self.last_replies = list(responses) if reason is None else []
         self.history = [*request, *self.last_replies]
+        self.simple_history = [
+            *simple[:shared],
+            *(simple_history_message(message) for message in self.history[shared:]),
+        ]
         self.record_ids.append(record.agent_record_id)
         if self.include_records:
             self.kept.append(call_summary(record))
