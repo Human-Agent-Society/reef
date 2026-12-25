@@ -191,19 +191,73 @@ def test_sync_holds_trainer_lock_while_storing_record(tmp_path: Path, monkeypatc
         run_step(scenario, jobs, "1")
         active = scenario.artifact_selection()
         append = scenario.commits.append
-        held_during_append: list[bool] = []
+        activate = scenario.commits.repository.activate
+        advance_to = scenario.commits.advance_to
+        held_during: list[tuple[str, bool]] = []
 
-        def check_lock_on_append(record):
+        def record_lock(stage: str) -> None:
             held = not scenario.trainer._lock.acquire(blocking=False)
             if not held:
                 scenario.trainer._lock.release()
-            held_during_append.append(held)
+            held_during.append((stage, held))
+
+        def check_append(record):
+            record_lock("append")
             return append(record)
 
-        monkeypatch.setattr(scenario.commits, "append", check_lock_on_append)
+        def check_activate(ref, *, expected):
+            record_lock("activate")
+            return activate(ref, expected=expected)
+
+        def check_advance(record):
+            record_lock("advance_to")
+            return advance_to(record)
+
+        monkeypatch.setattr(scenario.commits, "append", check_append)
+        monkeypatch.setattr(scenario.commits.repository, "activate", check_activate)
+        monkeypatch.setattr(scenario.commits, "advance_to", check_advance)
         dispatcher.artifacts.sync_artifact(
             "demo", Artifact.local(tmp_path / "person"), component=COMPONENT, expected_selection=active, metrics={}
         )
-        assert held_during_append == [True]
+        assert held_during == [("append", True), ("activate", True), ("advance_to", True)]
+    finally:
+        dispatcher.close()
+
+
+def test_a_sync_with_a_lost_append_acknowledgment_reconciles_the_training_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    trees = []
+    dispatcher, scenario, jobs = harness_scenario(
+        tmp_path, lambda workspace, services: trees.append(workspace.tree()) or MARKER
+    )
+    snapshots = snapshot_files(scenario)
+    person = PI_SEED.apply(TreePatch(changed_rules("person rules\n")))
+    person.write(tmp_path / "person")
+    try:
+        run_step(scenario, jobs, "1")
+        active = scenario.artifact_selection()
+        state = dict(scenario.trainer.state)
+        append = scenario.commits.append
+
+        def append_then_lose_ack(record):
+            append(record)
+            raise OSError("lost append acknowledgment")
+
+        monkeypatch.setattr(scenario.commits, "append", append_then_lose_ack)
+        synced = dispatcher.artifacts.sync_artifact(
+            "demo", Artifact.local(tmp_path / "person"), component=COMPONENT, expected_selection=active, metrics={}
+        )
+        monkeypatch.undo()
+
+        # The durable sync record is reconciled across active selection, commit sequence, and live trainer state.
+        assert scenario.artifact_selection().components[COMPONENT] == synced.artifact_id
+        assert scenario.commit_number == scenario.store.history()[-1].commit_number
+        assert scenario.trainer.state != state
+        assert snapshots.head(COMPONENT) == ArtifactTextFiles(synced.artifact_id, dict(person.files))
+
+        # The next training step starts from the synced tree rather than the stale pre-sync start.
+        run_step(scenario, jobs, "2")
+        assert trees == [PI_SEED, person]
     finally:
         dispatcher.close()

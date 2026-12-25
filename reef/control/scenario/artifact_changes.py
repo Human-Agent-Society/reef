@@ -407,13 +407,30 @@ class ArtifactChanges:
                 start = training_start(component_trainer, published, single=self.artifacts.binding.components.single)
                 # Hold the trainer lock across record persistence and activation so reserve_job cannot interleave.
                 with component_trainer.trainer.starting_from(start):
-                    record = self.append_operation_record(
-                        "sync",
-                        published_ref,
-                        component=None if self.artifacts.binding.components.single else component,
-                        components=self.artifacts.recorded_components(published, published_ref.revision),
-                        metrics=metrics,
-                    )
+                    try:
+                        record = self.append_operation_record(
+                            "sync",
+                            published_ref,
+                            component=None if self.artifacts.binding.components.single else component,
+                            components=self.artifacts.recorded_components(published, published_ref.revision),
+                            metrics=metrics,
+                        )
+                    except Exception:
+                        # A lost append acknowledgment can leave the sync record on file: reconcile it before
+                        # releasing the trainer lock so history, active selection, and trainer stay aligned.
+                        reconciled = next(
+                            (
+                                row
+                                for row in self.commits.store.history()
+                                if row.commit_number == next_commit_number
+                                and row.operation == "sync"
+                                and row.snapshot == published_ref
+                            ),
+                            None,
+                        )
+                        if reconciled is None:
+                            raise
+                        record = reconciled
                     self.commits.repository.activate(published_ref, expected=current_ref)
                     self.commits.advance_to(record)
             except Exception:
