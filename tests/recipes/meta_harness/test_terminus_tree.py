@@ -128,7 +128,7 @@ def test_a_task_that_cannot_name_a_trial_file_is_refused(task: str) -> None:
 def test_the_trial_file_always_lands_inside_the_session_directory(tmp_path: Path, task: str, name: str) -> None:
     sessions = tmp_path / "sessions"
     written = runner.write_trial(runner.trial_record(task, {"acc": 1.0}, tmp_path), sessions)
-    assert written.resolve().parent == sessions.resolve() and name in written.name
+    assert written.resolve() == sessions.resolve() / f"{name}.json"
 
 
 def _trajectory(steps: list) -> str:
