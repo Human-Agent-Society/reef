@@ -1,7 +1,7 @@
 """Value types, constants, errors, and parsers for recipe runs and rounds (RFC #2370).
 
 ``reef.control.recipe.rounds.store`` persists these values in a scenario's
-``recipe-runs`` task store. ``reef.control.recipe.rounds.loop`` and
+``recipe-runs`` store of state documents. ``reef.control.recipe.rounds.loop`` and
 ``reef.control.api.routes.recipe_rounds`` read and validate them.
 """
 

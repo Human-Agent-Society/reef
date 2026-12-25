@@ -1,7 +1,7 @@
 """Persistence store for a scenario's recipe runs and of the rounds of each run (RFC #2370).
 
 A scenario runs at most one recipe at a time: a recipe run (``RecipeRun``) holds the recipe directory's source, the
-config of the run, and its state. ``ScenarioRecipeRuns`` keeps the runs in the scenario's task store
+config of the run, and its state. ``ScenarioRecipeRuns`` keeps the runs in the scenario's store of state documents
 ``recipe-runs``; ``ScenarioRounds`` keeps the rounds of one run there, the state of each of its scripts (``state``
 for ``src``, ``tests_state`` for ``tests``), the fingerprint of the training request of each ``train`` key, the
 evaluation of each ``evaluate`` key of a script, the plan of each ``register_set`` and ``register_tasks`` key, the
@@ -46,8 +46,8 @@ from reef.core.errors import RequestStatusError
 from reef.core.http.auth import RoundPhase
 from reef.core.recipe_rounds.round_values import RoundSummary
 from reef.protocol.base import JsonValue, json_copy
-from reef.storage.data.tasks import TaskStore, TaskStoreReads
 from reef.storage.scenario.evaluations import StoredEvaluation
+from reef.storage.scenario.state_documents import StateStore, StateStoreReads
 
 RECIPE_RUNS_LOCK = threading.Lock()
 SCENARIO_RUNS_GENERATION: dict[str, int] = {}
@@ -69,29 +69,29 @@ def runs_generation(scenario: str) -> tuple[int, int]:
         return SCENARIO_RUNS_GENERATION.get(scenario, 0), GLOBAL_RUNS_STATE["generation"]
 
 
-def read_run(store: TaskStoreReads, run_id: str) -> RecipeRun | None:
-    """The run ``run_id`` in ``store``, a scenario's task store ``recipe-runs``, or None when it holds no such run."""
+def read_run(store: StateStoreReads, run_id: str) -> RecipeRun | None:
+    """The run ``run_id`` in ``store``, a scenario's store of state documents ``recipe-runs``, or None when it holds no such run."""
     if not RUN_ID_PATTERN.fullmatch(run_id):
         return None
     document = store.state_document(f"{RUN_KEY_PREFIX}{run_id}")
     return None if document is None else RecipeRun.from_document(json.loads(document))
 
 
-def read_newest_rounds(store: TaskStoreReads, run_id: str, count: int) -> tuple[RoundRecord, ...]:
-    """The records of the ``count`` highest rounds of the run ``run_id`` in ``store``, a scenario's task store
-    ``recipe-runs``, in increasing order of round; ``count`` is from 1."""
+def read_newest_rounds(store: StateStoreReads, run_id: str, count: int) -> tuple[RoundRecord, ...]:
+    """The records of the ``count`` highest rounds of the run ``run_id`` in ``store``, a scenario's store of state
+    documents ``recipe-runs``, in increasing order of round; ``count`` is from 1."""
     documents = store.latest_state_documents(prefix=f"{RUN_KEY_PREFIX}{run_id}/round/", count=count)
     return tuple(RoundRecord.from_document(json.loads(document)) for document in documents.values())
 
 
 class ScenarioRecipeRuns:
-    """The recipe runs of one scenario, in the scenario's task store ``recipe-runs``: one record for each run.
+    """The recipe runs of one scenario, in the scenario's store of state documents ``recipe-runs``: one record for each run.
 
     At most one record has the state ``running``: ``start`` checks it under the scenario's lock, which the caller holds
     around each call. ``reports`` is the loaded scenario's ``run_reports``.
     """
 
-    def __init__(self, store: TaskStore, reports: RunReports, *, scenario: str | None = None) -> None:
+    def __init__(self, store: StateStore, reports: RunReports, *, scenario: str | None = None) -> None:
         self.store = store
         self.reports = reports
         self.scenario = scenario
@@ -200,13 +200,13 @@ class ScenarioRecipeRuns:
 
 class ScenarioRounds:
     """The rounds of one recipe run, the state of its two scripts, the summary of each decided round and the files
-    that the last decided round carried, in the scenario's task store ``recipe-runs``.
+    that the last decided round carried, in the scenario's store of state documents ``recipe-runs``.
 
     The current round is the record of the highest round. Each round keeps the record of its latest attempt. The
     caller holds the scenario's lock around each call.
     """
 
-    def __init__(self, store: TaskStore, run_id: str) -> None:
+    def __init__(self, store: StateStore, run_id: str) -> None:
         self.store = store
         self.run_id = run_id
         self.prefix = f"{RUN_KEY_PREFIX}{run_id}/"
@@ -372,7 +372,7 @@ class ScenarioRounds:
 
 def scenario_recipe_runs(current: Scenario) -> ScenarioRecipeRuns:
     """The recipe runs of the scenario ``current``. The caller holds the scenario's lock."""
-    return ScenarioRecipeRuns(current.store.tasks.open(RUNS_STORE_NAME), current.run_reports, scenario=current.name)
+    return ScenarioRecipeRuns(current.store.states.open(RUNS_STORE_NAME), current.run_reports, scenario=current.name)
 
 
 def running_report_schema(current: Scenario) -> dict[str, JsonValue] | None:
@@ -389,7 +389,7 @@ def running_report_schema(current: Scenario) -> dict[str, JsonValue] | None:
 
 def scenario_recipe_rounds(current: Scenario, run_id: str) -> ScenarioRounds:
     """The rounds of the run ``run_id`` of the scenario ``current``. The caller holds the scenario's lock."""
-    return ScenarioRounds(current.store.tasks.open(RUNS_STORE_NAME), run_id)
+    return ScenarioRounds(current.store.states.open(RUNS_STORE_NAME), run_id)
 
 
 def round_evaluation(

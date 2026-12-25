@@ -24,13 +24,11 @@ from aiohttp import ClientSession, web
 from harbor.models.agent.context import AgentContext
 from harbor.models.task.config import MCPServerConfig
 
-from reef.evaluation.harness.evaluator import container_binding
-from reef.evaluation.harness.scoring import verifier_reward
 from reef.execution.sandbox.process import ProgramLaunchError
 from reef.harness.adapters import get_adapter
 from reef.harness.adapters.descriptor import RenderError
 from reef.harness.deps import DEP_BUILDS, DependencyBuild, artifact_deps
-from reef.harness.harbor import runner, uv_runtime
+from reef.harness.harbor import uv_runtime
 from reef.harness.harbor.agent import (
     AGENT_SETUP_TIMEOUT_SECONDS,
     CONTAINER_INSTRUCTION,
@@ -59,8 +57,7 @@ from reef.harness.harbor.node_runtime import (
     node_build_name,
     node_cpu,
 )
-from reef.harness.harbor.rollouts import RolloutRow, TaskLab
-from reef.harness.harbor.runner import adapter_agent_kwargs, run_harbor_task, task_agent_tools, tree_agent
+from reef.harness.harbor.runner import adapter_agent_kwargs, task_agent_tools, tree_agent
 from reef.harness.harbor.uv_runtime import (
     PYTHON_VERSION,
     UV_BUILDS,
@@ -73,40 +70,11 @@ from reef.harness.harbor.uv_runtime import (
     uv_archive,
     uv_build_name,
 )
-from reef.harness.runs.model_binding import ModelBinding
-from reef.harness.runs.run import TaskRunError, headless_env
-from reef.harness.runs.trajectory import failed_trial_error
+from reef.harness.runs.run import headless_env
 from reef.harness.tree.render import render_tree
 from reef.harness.tree.tree import HarnessTree
 
 SESSION_EVENT = {"type": "message", "message": {"role": "assistant", "content": [{"type": "text", "text": "391"}]}}
-
-
-class StandInLab(TaskLab):
-    """A trial that writes what ``AdapterAgent`` leaves in the agent's log directory, or nothing when ``ran`` is
-    false, and keeps the agent spec it got."""
-
-    def __init__(self, trials: Path, rewards: Mapping[str, float], *, ran: bool = True, error: str = "") -> None:
-        self.trials = trials
-        self.rewards = rewards
-        self.ran = ran
-        self.error = error
-        self.agents: list[Mapping[str, object]] = []
-
-    async def run(self, task_path, agent, *, key, tags, overrides) -> RolloutRow:
-        self.agents.append(agent)
-        trial = self.trials / key
-        if self.ran:
-            sessions = trial / "agent" / "sessions"
-            sessions.mkdir(parents=True)
-            (sessions / "session.jsonl").write_text(json.dumps(SESSION_EVENT) + "\n")
-            (trial / "agent" / "command.json").write_text(json.dumps({"exit_code": 0, "stdout": "", "stderr": ""}))
-        else:
-            trial.mkdir(parents=True)
-        return RolloutRow(rewards=dict(self.rewards), error=self.error, trial_uri=trial.as_uri())
-
-    async def build_environment(self, task_path, *, overrides) -> str:
-        return ""
 
 
 def harbor_task(root: Path) -> Path:
@@ -118,73 +86,7 @@ def harbor_task(root: Path) -> Path:
     return task
 
 
-def test_the_agent_plays_the_task_in_its_container_and_the_verifier_reward_scores_it(tmp_path: Path) -> None:
-    pi = get_adapter("pi")
-    task = harbor_task(tmp_path)
-    lab = StandInLab(tmp_path / "trials", {"reward": 1.0})
-    result = run_harbor_task(pi, {"pi-agent/AGENTS.md": "Be exact.\n"}, str(task), keep_dir=tmp_path / "kept", lab=lab)
-
-    assert result.exit_code == 0
-    assert result.trajectory[0]["type"] == "verifier" and result.trajectory[1:] == (SESSION_EVENT,)
-    assert verifier_reward(str(task), result) == 1.0
-    assert (tmp_path / "kept" / "session.jsonl").is_file()
-    (agent,) = lab.agents
-    kwargs = agent["kwargs"]
-    assert agent["import_path"] == "reef.harness.harbor.agent:AdapterAgent"
-    assert agent["override_setup_timeout_sec"] == AGENT_SETUP_TIMEOUT_SECONDS
-    assert (kwargs["package"], kwargs["version"]) == (pi.install.package, pi.install.version)
-    assert kwargs["argv"] == list(pi.argv) and kwargs["sessions"] == pi.trajectory_path
-    # The run's environment points the agent at the root in the container, where the tree lands.
-    assert kwargs["env"]["PI_CODING_AGENT_DIR"] == f"{CONTAINER_ROOT}/pi-agent"
-    assert not Path(kwargs["files_dir"]).exists()  # the staged tree goes with the run
-
-
-@pytest.mark.parametrize(("platform", "expected"), [("linux", "state/task-runs"), ("darwin", "home/.reef/runs")])
-def test_a_run_has_its_directory_under_the_work_directory_except_on_macos(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, platform: str, expected: str
-) -> None:
-    monkeypatch.setattr(runner, "sys", SimpleNamespace(platform=platform))
-    monkeypatch.setenv("HOME", str(tmp_path / "home"))
-    lab = StandInLab(tmp_path / "trials", {"reward": 1.0})
-    work_directory = tmp_path / "state" / "task-runs"
-    run_harbor_task(get_adapter("pi"), {}, str(harbor_task(tmp_path)), lab=lab, work_directory=work_directory)
-
-    # Docker reads the run's files at this path, and the directory goes when the run ends.
-    (agent,) = lab.agents
-    assert Path(agent["kwargs"]["files_dir"]).parent.parent == tmp_path / expected
-    assert list((tmp_path / expected).iterdir()) == []
-
-
-@pytest.mark.parametrize("made", [True, False], ids=["the run directory", "its parent"])
-def test_a_work_directory_that_cannot_hold_the_run_is_a_launch_error(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, made: bool
-) -> None:
-    monkeypatch.setattr(runner, "sys", SimpleNamespace(platform="linux"))
-    work_directory = tmp_path / "state"
-    if made:
-
-        def refuse(**kwargs: object) -> str:
-            assert kwargs["dir"] == work_directory
-            raise PermissionError("the directory is read-only")
-
-        monkeypatch.setattr(runner.tempfile, "mkdtemp", refuse)
-    else:
-        work_directory.write_text("a file")
-    with pytest.raises(TaskRunError, match=r"cannot create a run directory in .*state"):
-        run_harbor_task(get_adapter("pi"), {}, str(harbor_task(tmp_path)), work_directory=work_directory)
-
-
-def test_a_trial_that_never_ran_the_agent_is_a_failed_trial_with_its_error(tmp_path: Path) -> None:
-    lab = StandInLab(tmp_path / "trials", {}, ran=False, error="the image did not build")
-    result = run_harbor_task(get_adapter("pi"), {}, str(harbor_task(tmp_path)), lab=lab)
-
-    assert result.exit_code == 1 and result.stderr == "the image did not build"
-    assert failed_trial_error(result.trajectory) == "the image did not build"
-
-
-def test_only_an_adapter_with_an_npm_uv_or_git_install_and_a_text_prompt_plays_a_task_in_a_container(
-    tmp_path: Path,
-) -> None:
+def test_only_an_adapter_with_an_npm_uv_or_git_install_and_a_text_prompt_plays_a_task_in_a_container() -> None:
     assert all(
         can_run_in_task_container(get_adapter(name))
         for name in ("claude", "pi", "opencode", "codex", "python", "hermes")
@@ -192,10 +94,6 @@ def test_only_an_adapter_with_an_npm_uv_or_git_install_and_a_text_prompt_plays_a
     # An adapter whose own command takes the task directory runs it itself; native declares no install.
     assert not can_run_in_task_container(replace(get_adapter("pi"), takes_task_directory=True))
     assert not can_run_in_task_container(get_adapter("native"))
-    with pytest.raises(TaskRunError, match="'native' cannot play a Harbor task directory"):
-        run_harbor_task(get_adapter("native"), {}, str(harbor_task(tmp_path)))
-    with pytest.raises(TaskRunError, match="is not a Harbor task directory"):
-        run_harbor_task(get_adapter("pi"), {}, str(tmp_path / "missing"))
 
 
 class RecordingEnvironment:
@@ -1650,15 +1548,6 @@ def test_codex_turns_its_own_sandbox_off_in_a_tasks_container_and_not_on_the_ree
     assert argv[mode] == "workspace-write"
     # The two commands differ only in the sandbox.
     assert spec["kwargs"]["argv"] == [*argv[:mode], "danger-full-access", *argv[mode + 1 :]]
-
-
-def test_a_container_reaches_a_loopback_model_route_at_the_agent_host() -> None:
-    route = ModelBinding(base_url="http://127.0.0.1:8901/reef/scenarios/s/evaluation", model="m")
-    assert container_binding(route, "host.docker.internal").base_url == (
-        "http://host.docker.internal:8901/reef/scenarios/s/evaluation"
-    )
-    public = ModelBinding(base_url="https://api.example.com", model="m")
-    assert container_binding(public, "host.docker.internal") == public
 
 
 def test_the_tools_that_a_task_gives_its_agent_are_found_in_its_config(tmp_path: Path) -> None:

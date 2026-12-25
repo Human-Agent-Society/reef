@@ -31,6 +31,7 @@ from reef.core.training_jobs import JobStatus
 from reef.evaluation.harness.settings import EvaluationSettings
 from reef.harness.adapters.descriptor import AdapterDescriptor
 from reef.harness.tree.tree import HarnessTree, TreePatch
+from reef.protocol.samples import TaskSample
 from reef.protocol.training.job_data import JobData
 from reef.storage.data.training_job import TrainingJob
 from reef.train.component import TrainingArtifactLayout
@@ -49,7 +50,7 @@ class ComparingMethod(IdleMethod):
         cls, config: Mapping[str, Any], descriptor: AdapterDescriptor, evaluation: EvaluationSettings
     ) -> None:
         if evaluation.policy != "compare":
-            raise PluginConfigError(f"evolution.evaluation.policy must be compare, not {evaluation.policy}")
+            raise PluginConfigError(f"evaluation.policy must be compare, not {evaluation.policy}")
 
 
 def component_of(tmp_path: Path, method) -> HarnessTrainingComponent:
@@ -217,6 +218,26 @@ def test_starts_and_jobs_are_checked_before_a_job_runs(tmp_path: Path) -> None:
     evaluation = {"policy": "compare", "statistic": "mean", "scorer": scorer, "tasks": ["task"]}
     compared = HarnessJobSettings(comparing, EvaluationSettings.from_config(evaluation, setting="evaluation"))
     assert component.job_objects(compared).settings == compared
+    component.close()
+
+
+@pytest.mark.unit
+def test_a_job_with_train_tasks_and_no_scorer_is_refused_at_its_check(tmp_path: Path) -> None:
+    component = component_of(tmp_path, lambda workspace, services: None)
+    task = tmp_path / "train-one"
+    task.mkdir()
+    (task / "instruction.md").write_text("Do the task.\n")
+    tasks = job_data_ref(JobData("tasks", (TaskSample(task),)))
+    traces = job(component, "one", start=seed_start(component, tmp_path))
+    # The registered objects of this job hold a scorer.
+    component.check_job(replace(traces, data=tasks))
+    # A method that no code registered runs without one. It takes trajectories, and no tasks.
+    unscored = replace(traces, parameters={"objective": "reefine"})
+    component.check_job(unscored)
+    with pytest.raises(ValueError, match=r"train tasks needs a scorer: set JobObjects\.scorer"):
+        component.check_job(replace(unscored, data=tasks))
+    with pytest.raises(ValueError, match="needs a scorer"):
+        component.submit(replace(unscored, data=tasks))
     component.close()
 
 

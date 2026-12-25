@@ -1,5 +1,5 @@
 """HTTP routes of the scenarios: the reads of what each scenario stores, and the changes that control makes to a
-scenario, its recipe and its training work."""
+scenario, its uploaded recipe directories and its training work."""
 
 from __future__ import annotations
 

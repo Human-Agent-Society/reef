@@ -489,7 +489,7 @@ def test_round_loop_skips_idle_scenarios_and_closed_runs_in_steady_state(tmp_pat
                 yield acquired
 
         monkeypatch.setattr(dispatcher.lifecycle.registry, "lock_for", counting_lock_for)
-        store = dispatcher.lifecycle.registry.require("s").store.tasks.open("recipe-runs")
+        store = dispatcher.lifecycle.registry.require("s").store.states.open("recipe-runs")
         real_keys = store.state_document_keys
 
         def counting_keys(*, prefix: str = ""):
@@ -534,7 +534,7 @@ def test_a_start_stopped_between_its_writes_leaves_no_run_that_the_open_index_mi
 @pytest.mark.unit
 def test_each_read_of_the_rounds_and_runs_is_one_query_of_the_keys_that_it_needs(tmp_path: Path) -> None:
     with closing(SQLiteScenarioStorage(tmp_path)) as storage, closing(storage.open("s")) as session:
-        runs = ScenarioRecipeRuns(session.tasks.open(RUNS_STORE_NAME), RunReports(), scenario="s")
+        runs = ScenarioRecipeRuns(session.states.open(RUNS_STORE_NAME), RunReports(), scenario="s")
         ended = runs.start("source", "weights", {})
         ended = runs.end(ended, "stopped", "done")
         run = runs.start("source", "weights", {})
@@ -571,7 +571,7 @@ def test_many_threads_check_a_round_in_the_store_and_open_no_session(
         closing(control.open("s")) as session,
         ThreadPoolExecutor(16) as pool,
     ):
-        store = session.tasks.open(RUNS_STORE_NAME)
+        store = session.states.open(RUNS_STORE_NAME)
         run = ScenarioRecipeRuns(store, RunReports(), scenario="s").start("source", "weights", {})
         rounds = ScenarioRounds(store, run.run_id)
         record = rounds.open(0, 1, None, None)

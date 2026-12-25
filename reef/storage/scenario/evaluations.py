@@ -143,12 +143,10 @@ def check_evaluation_labels(labels: object) -> dict[str, str]:
 class EvaluationRecipeCall:
     """The call of a recipe that started an evaluation.
 
-    Values: ``trainer`` is the key of the trainer whose recipe asked for the evaluation: a component name, or ``""``
-    for the only trainer of a scenario. ``call_id`` is the non-empty ``call_id`` of the recipe's ``StartEvaluation``.
-
-    A script of a recipe round (RFC #2370) makes a call too (``of_round``). Its ``trainer`` is ``ROUND_TRAINER_PREFIX``
-    and the component that the recipe trains. No component name has a ``/``, so no trainer's own call looks like it,
-    whatever ``call_id`` its recipe chose.
+    Values: a script of a recipe round (RFC #2370) makes the call (``of_round``). ``trainer`` is then
+    ``ROUND_TRAINER_PREFIX`` and the component that the recipe trains, and ``call_id`` names the run, the script and its
+    key. A stored call of an earlier Reef has another ``trainer``: a component name, or ``""`` for the only trainer of
+    a scenario. No component name has a ``/``, so no such call looks like one of a round. ``call_id`` is non-empty.
 
     Purpose: control gives it to the store when it starts an evaluation for a recipe, and the evaluation routes give it
     as ``recipe_call``, so a reader tells a recipe's evaluation from a client's.

@@ -2,7 +2,7 @@
 
 ``HarnessDeploymentSettings`` is the deployment's ``harness`` section: the adapter, the models, the sandbox and the
 agent that every harness job of the process runs with. ``HarnessJobSettings`` are the
-settings of one job: the method, the evaluation and the limits.
+settings of one job: the method and the evaluation.
 """
 
 from __future__ import annotations
@@ -15,10 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from reef.core.config import Settings, config_option
-from reef.core.errors import ConfigError
-from reef.core.tasks.split import TaskSplitError, manifest_task_paths
 from reef.evaluation.harness.settings import EvaluationSettings
-from reef.harness.adapters.descriptor import AdapterDescriptor
 
 #: The directory of the harness training component's jobs and starts under ``harness.state_dir``.
 TRAINING_DIR = ".training"
@@ -115,88 +112,30 @@ class HarnessDeploymentSettings(Settings):
         return Path(self.state_dir).expanduser().resolve() / TRAINING_DIR
 
 
-@dataclass(frozen=True)
-class JobLimits:
-    """The budgets of harness jobs.
-
-    Values: every count is an integer ≥ 0, where 0 turns its limit off.
-    ``max_steps`` caps jobs without a request; ``max_failure_streak`` skips
-    such jobs after that many rejections in a row;
-    ``max_model_calls_per_step`` caps one job's model calls;
-    ``max_runs_per_step`` caps the runs the method's
-    ``services.evaluate`` runs in one job.
-    Purpose: ``HarnessJobSettings`` holds it; the backend reads it in the job.
-    """
-
-    max_steps: int = 0
-    max_failure_streak: int = 0
-    max_model_calls_per_step: int = 0
-    max_runs_per_step: int = 0
-
-    def __post_init__(self) -> None:
-        for label, value in (
-            ("max_steps", self.max_steps),
-            ("max_failure_streak", self.max_failure_streak),
-            ("max_model_calls_per_step", self.max_model_calls_per_step),
-            ("max_runs_per_step", self.max_runs_per_step),
-        ):
-            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-                raise ValueError(f"evolution.{label} must be at least 0 (0 turns the limit off)")
-
-
 def plugin_name(setting: str | Mapping[str, Any]) -> str:
     """A stable text form of a plugin setting: the reference, or its JSON with sorted keys."""
     return setting if isinstance(setting, str) else json.dumps(dict(setting), sort_keys=True, default=str)
 
 
-def configured_tasks(evaluation: EvaluationSettings) -> tuple[str, ...]:
-    """The configured evaluation tasks: ``evaluation.tasks``, or the eval tasks that the task manifest names.
-
-    Raise ``ConfigError`` for a manifest that cannot be read and for one that names no eval task.
-    """
-    if evaluation.task_manifest is None or evaluation.tasks_root is None:
-        return evaluation.tasks
-    try:
-        paths = manifest_task_paths(
-            Path(evaluation.task_manifest).expanduser(), Path(evaluation.tasks_root).expanduser(), "eval"
-        )
-    except TaskSplitError as exc:
-        raise ConfigError(str(exc)) from exc
-    if not paths:
-        raise ConfigError(f"evolution.evaluation.task_manifest {evaluation.task_manifest} names no eval tasks")
-    return tuple(str(path) for path in paths)
-
-
 @dataclass(frozen=True)
 class HarnessJobSettings:
-    """The settings of a harness job: the method, the evaluation and the limits.
+    """The settings of a harness job: the method and the evaluation.
 
     Values: ``method`` is a plugin setting that names a ``HarnessAlgorithm``. ``evaluation`` is how the job evaluates
-    its candidate, and ``limits`` its budgets. ``evaluation_class`` is the ``package.module:ClassName`` of an
-    ``Evaluation`` class whose policy name is ``evaluation.policy``; ``None`` is the built-in class of
-    ``evaluation.policy``. ``offline`` is True when the jobs roll out the imported train tasks.
+    its candidate.
     The settings hold no object that runs.
     Purpose: the harness training component reads them from a job's parameters (``of_parameters``) and builds the
-    job's method, scorer and evaluation from them.
+    job's method, scorer and evaluation policy from them.
     """
 
     method: str | Mapping[str, Any]
     evaluation: EvaluationSettings
-    limits: JobLimits = field(default_factory=JobLimits)
-    evaluation_class: str | None = None
-    offline: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.method, (str, Mapping)) or not self.method:
             raise ValueError("harness.method must name the HarnessAlgorithm that evolves the tree")
-        if not isinstance(self.evaluation, EvaluationSettings) or not isinstance(self.limits, JobLimits):
-            raise TypeError("HarnessJobSettings holds EvaluationSettings and JobLimits")
-        if self.evaluation_class is not None and (
-            not isinstance(self.evaluation_class, str) or ":" not in self.evaluation_class
-        ):
-            raise ValueError("harness.evaluation_class must be a package.module:ClassName")
-        if not isinstance(self.offline, bool):
-            raise ValueError("harness.offline must be true or false")
+        if not isinstance(self.evaluation, EvaluationSettings):
+            raise TypeError("HarnessJobSettings holds EvaluationSettings")
 
     def to_json(self) -> dict[str, Any]:
         """The settings as a JSON object, for ``key``. ``evaluation`` has
@@ -208,9 +147,6 @@ class HarnessJobSettings:
         return {
             "method": self.method if isinstance(self.method, str) else dict(self.method),
             "evaluation": evaluation,
-            "limits": dataclasses.asdict(self.limits),
-            "evaluation_class": self.evaluation_class,
-            "offline": self.offline,
         }
 
     @classmethod
@@ -221,8 +157,8 @@ class HarnessJobSettings:
         ``BUILTIN_METHODS`` or a ``package.module:Name`` reference. ``algorithm_options`` is the method's config, and
         can be missing.
 
-        The parameters choose the method alone. The job runs with no evaluation of its own (the ``none`` policy) and no
-        limits: the scenario's activation rule decides whether its tree serves. A method that needs an evaluation
+        The parameters choose the method alone. The job runs with no evaluation of its own (the ``none`` policy):
+        the scenario's activation rule decides whether its tree serves. A method that needs an evaluation
         refuses the job when the component checks it (``HarnessAlgorithm.check_recipe``). Raise ``ValueError`` for a
         job that names no method, for an ``objective`` that is not a non-empty text, and for an ``evaluation`` or a
         ``harness`` key.
@@ -245,23 +181,10 @@ class HarnessJobSettings:
         """The settings as one text, equal for equal settings: the JSON of ``to_json`` with sorted keys."""
         return json.dumps(self.to_json(), sort_keys=True, default=str)
 
-    def task_directories(self, descriptor: AdapterDescriptor) -> bool:
-        """Whether the runs play Harbor task directories rather than prompts: always for an adapter whose
-        command takes a task directory, else when the evaluation reads a task manifest or the imported tasks, or the
-        jobs roll out the imported train tasks."""
-        return (
-            descriptor.takes_task_directory
-            or self.evaluation.task_manifest is not None
-            or self.evaluation.imported_tasks
-            or self.offline
-        )
-
 
 __all__ = [
     "TRAINING_DIR",
     "HarnessDeploymentSettings",
     "HarnessJobSettings",
-    "JobLimits",
-    "configured_tasks",
     "plugin_name",
 ]

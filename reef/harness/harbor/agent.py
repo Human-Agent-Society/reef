@@ -417,8 +417,8 @@ class AdapterAgent(BridgedAgent):
     it while the command runs (:meth:`bridged`). ``packages`` and
     ``commands`` are the npm install's more packages and commands, which an
     npm agent's bundle holds (``agent_bundle``).
-    Purpose: :func:`run_harbor_task` names this class in the agent spec of a
-    Harbor trial; Harbor builds it with these keyword arguments.
+    Purpose: it is the base of ``TreeAgent``, which the agent spec of a Harbor
+    trial names (``tree_agent``); Harbor builds it with these keyword arguments.
     """
 
     #: Harbor refuses a task with a ``skills_dir`` for an agent that does not declare this. ``run`` copies the

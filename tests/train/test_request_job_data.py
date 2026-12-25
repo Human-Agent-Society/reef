@@ -248,7 +248,7 @@ def test_a_request_trains_an_imported_train_task_and_no_eval_task(tmp_path: Path
     assert (directory.kind, directory.sample_count) == ("task", 1)
     with pytest.raises(ValueError, match="cannot train the samples"):
         job_data.check_request(training_request("held"))
-    # A trainer whose requests name trajectories alone takes no task.
-    trajectories = RequestJobData(job_data.samples, RequestInputs())
-    with pytest.raises(ValueError, match="cannot train the samples"):
+    # A trainer whose requests name trajectories alone, such as a harness trainer, refuses a task as it is filed.
+    trajectories = RequestJobData(job_data.samples, RequestInputs(request_text=True))
+    with pytest.raises(ValueError, match=r"\['task-a'\]: its requests take trajectories, not tasks"):
         trajectories.check_request(training_request("task-a"))

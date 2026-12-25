@@ -26,7 +26,6 @@ from reef.core.snapshot import SnapshotRef
 from reef.protocol.base import ReefError
 from reef.protocol.records import AgentRecord, RequestType
 from reef.storage.data.items import ScenarioArchivedError, StoredItem
-from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.data.queries import ItemFilter
 from reef.storage.scenario import item_storage
 from reef.storage.scenario.commit_history import CommitHistoryScenarioStore
@@ -209,7 +208,7 @@ def test_close_is_idempotent_and_rejects_further_use(session, monkeypatch):
     with pytest.raises(RuntimeError, match="store is closed"):
         session.observe(CommitObserver())
     with pytest.raises(RuntimeError, match="closed"):
-        session.tasks.open("tasks")
+        session.states.open("runs")
 
 
 def test_a_storage_closes_each_resource_and_reports_each_failed_close(storage, monkeypatch, caplog):
@@ -265,13 +264,11 @@ def test_a_storage_closes_each_observer_also_after_an_interrupt_of_another(stora
 
 def sqlite_session(*, database=None, initial_commit_number=0):
     opened = SQLiteScenarioDatabase(database)
-    files = LocalTaskFileStore()
-    tasks = opened.task_storage(files, "math")
     return CommitHistoryScenarioStore(
         "math",
         memory_records(),
         opened.commit_history(),
-        tasks=tasks,
+        states=opened.state_storage(),
         training_state=opened.training_state(),
         evaluations=opened.evaluation_store(),
         database=opened,

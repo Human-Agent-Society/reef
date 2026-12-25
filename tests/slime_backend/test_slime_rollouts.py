@@ -544,7 +544,7 @@ def test_a_job_without_an_agent_runs_terminus_2_that_ends_at_a_full_context_and_
     # Without summarization, a full context raises Harbor's context error, which the agent's run turns into its end.
     assert "name" not in default_agent and default_agent["kwargs"]["enable_summarize"] is False
     assert default_agent["model_name"] == "openai//models/m"
-    # The class is the harness's own, so training imports no part of the task generator.
+    # The class is the harness's own.
     agent_class = import_class(default_agent["import_path"])
     assert agent_class is ContextEndedTerminus2 and issubclass(agent_class, Terminus2)
     # A named agent keeps its own configuration, and with it its own handling of a full context.

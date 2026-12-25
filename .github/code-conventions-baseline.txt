@@ -94,7 +94,6 @@ any-annotation|reef/inference/remote/service.py|2
 any-annotation|reef/integration/tinker/sampling.py|7
 any-annotation|reef/integration/tinker/service.py|4
 any-annotation|reef/observability/wandb.py|11
-any-annotation|reef/protocol/reports.py|7
 any-annotation|reef/protocol/samples/__init__.py|2
 any-annotation|reef/protocol/training/modalities.py|1
 any-annotation|reef/routing/managed/policy.py|1
@@ -223,7 +222,7 @@ broad-except|reef/observability/wandb.py|12
 broad-except|reef/routing/lifecycle_app.py|1
 broad-except|reef/routing/managed/deployment_controller.py|7
 broad-except|reef/storage/coordination/work_leases.py|4
-broad-except|reef/storage/scenario/observer.py|2
+broad-except|reef/storage/scenario/observer.py|1
 broad-except|reef/storage/sql/data/writes.py|2
 broad-except|reef/train/harness_backend/component.py|1
 broad-except|reef/train/harness_backend/methods/reefine/answer.py|1
@@ -253,7 +252,6 @@ class-docstring|reef/harness/adapters/pi/render.py|1
 class-docstring|reef/harness/gateway.py|1
 class-docstring|reef/harness/runners/native/serve.py|2
 class-docstring|reef/protocol/records.py|1
-class-docstring|reef/protocol/reports.py|1
 class-docstring|reef/train/slime_backend/reef_adapters/training_job/storage.py|2
 class-docstring|reef/train/task_rollouts.py|1
 suppression|recipes/openclawrl/examples/openclawrl/user_sim/personas.py|2
@@ -273,7 +271,6 @@ suppression|reef/inference/chat_conversion.py|1
 suppression|reef/inference/dialects.py|1
 suppression|reef/observability/wandb.py|2
 suppression|reef/storage/scenario/commits.py|1
-suppression|reef/train/harness_backend/component.py|1
 suppression|reef/train/slime_backend/objectives/__init__.py|1
 suppression|reef/train/slime_backend/objectives/distill/objective.py|2
 suppression|reef/train/slime_backend/objectives/loss_families.py|1
@@ -339,7 +336,7 @@ suppression|tests/storage/test_data_queue_messages.py|6
 suppression|tests/storage/test_data_store.py|1
 suppression|tests/storage/test_evaluation_store.py|1
 suppression|tests/storage/test_targeted_artifact_copy.py|3
-suppression|tests/storage/test_task_store.py|1
+suppression|tests/storage/test_task_file_store.py|1
 suppression|tests/storage/test_work_queue.py|3
 suppression|tests/support/native_harness.py|3
 suppression|tests/support/native_serve.py|2
@@ -478,7 +475,6 @@ underscore-name|reef/inference/types.py|10
 underscore-name|reef/integration/tinker/sampling.py|8
 underscore-name|reef/observability/open_telemetry.py|12
 underscore-name|reef/observability/wandb.py|55
-underscore-name|reef/protocol/reports.py|8
 underscore-name|reef/routing/managed/deployment_controller_policy.py|1
 underscore-name|reef/storage/scenario/commit_history.py|23
 underscore-name|reef/storage/sql/coordination/work_queue_claims.py|1

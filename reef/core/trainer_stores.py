@@ -11,7 +11,7 @@ from typing import Any, Self
 class TrainerStores:
     """The key of each component's trainer in the stores of a scenario of several components.
 
-    A trainer's key names its train counts, its consumed records and its task stores, and its training commits name
+    A trainer's key names its train counts and its consumed records, and its training commits name
     it as their component. A scenario that one trainer trained before it had several keeps that trainer under the key
     ``""``, and the commits of that trainer name no component.
 

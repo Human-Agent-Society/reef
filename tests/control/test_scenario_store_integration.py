@@ -20,12 +20,13 @@ from reef.core.work.scenario import DELETES_QUEUE
 from reef.protocol.records import AgentRecord, RequestType
 from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.data.store import DataStore
-from reef.storage.data.tasks import TaskFileStore, TaskStorage
+from reef.storage.data.tasks import TaskFileStore
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.evaluations import EvaluationStore
 from reef.storage.scenario.observer import CommitObserver
 from reef.storage.scenario.records import RecordRetention, RecordStore
 from reef.storage.scenario.samples import TrainingState
+from reef.storage.scenario.state_documents import StateStorage
 from reef.storage.scenario.store import ScenarioSettings, ScenarioStorage, ScenarioStore
 from reef.storage.sql.data.store import SQLiteDataStore
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
@@ -51,8 +52,8 @@ class OpaqueStore(ScenarioStore):
         return self._inner.durable
 
     @property
-    def tasks(self) -> TaskStorage:
-        return self._inner.tasks
+    def states(self) -> StateStorage:
+        return self._inner.states
 
     @property
     def training_state(self) -> TrainingState:
@@ -193,8 +194,8 @@ def test_a_storage_that_only_opens_sessions_closes_the_session_of_each_read_and_
     with closing(OpaqueStorage(tmp_path)) as storage:
         assert storage.append_record(trace("first")).inserted
         assert not storage.append_record(trace("first")).inserted
-        with storage.task_reads("math") as reads:
-            assert reads.open("tasks").state_documents() == {}
+        with storage.state_reads("math") as reads:
+            assert reads.open("runs").state_documents() == {}
             assert storage.sessions[-1].close_count == 0
         assert [session.close_count for session in storage.sessions] == [1, 1, 1]
         storage.archive("math")

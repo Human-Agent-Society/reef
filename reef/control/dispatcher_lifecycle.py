@@ -234,14 +234,6 @@ class DispatcherLifecycle(ScenarioLifecycle, ControlInstance):
                 instance.name,
             )
 
-    def at_newest_commit(self, current: Scenario) -> Scenario:
-        """``current`` in a process that runs control. In any other process, the loaded instance of its scenario at
-        its newest commit (``locked_scenario``), which can be a new instance. Call it without the scenario's lock."""
-        if self.access.runs_control:
-            return current
-        with self.access.locked(current.name) as newest:
-            return newest
-
     def close_replaced(self, instance: Scenario) -> None:
         """Close a reloaded scenario's old instance once no local cycle runs on it."""
         self.local_workers.close_replaced(instance)

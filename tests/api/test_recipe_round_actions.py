@@ -705,7 +705,7 @@ def test_a_report_with_calls_gives_one_sample_of_exactly_these_calls(tmp_path: P
             ([{"record": "r", "calls": ["a1", "t1"]}], {}),
             ([{"record": "r", "calls": ["a1", "a2"], "teacher": teacher}], {}),
             ([{"record": "r", "calls": ["a1", "a2"], "teachers": [{"hint": "", "messages": None}]}], {}),
-            # The route runs no samples class.
+            # The route takes no class that makes the samples.
             (["r"], {"samples": {"class": "reef.plugins.samples:ScoredRolloutSamples"}}),
             ([{"record": "r", "calls": [f"c{number}" for number in range(10_001)]}], {}),
         ):

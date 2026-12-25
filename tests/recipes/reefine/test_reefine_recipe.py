@@ -32,7 +32,7 @@ def test_the_method_reads_its_own_config() -> None:
         with pytest.raises(PluginConfigError):
             ReefineMethod.from_config(config)
     # The gateway is the deployment's: the method's config does not take it.
-    with pytest.raises(PluginConfigError, match=r"method\.config\.multimodal .*set harness\.multimodal"):
+    with pytest.raises(PluginConfigError, match=r"algorithm_options\.multimodal .*set harness\.multimodal"):
         ReefineMethod.from_config({"multimodal": {"api_key": "sk-or"}})
 
 

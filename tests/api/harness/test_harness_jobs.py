@@ -42,7 +42,6 @@ from tests.support.harness_jobs import (
 )
 from tests.support.harness_service import backend_step, create_harness_scenario, harness_dispatcher, run_step
 from tests.support.strategies import resolve_task_scorer
-from tests.support.task_split import write_split_manifest
 from tests.support.trajectories import recorded_trajectory
 
 from reef.artifact.artifact import Artifact
@@ -53,7 +52,6 @@ from reef.core.errors import ConfigError
 from reef.core.evaluation.policy import RolloutRequest
 from reef.core.prompts import untrusted_text
 from reef.core.tasks.harbor import HarborTask, write_harbor_task
-from reef.core.tasks.split import TaskSplit
 from reef.evaluation.harness.evaluator import HarnessCandidateEvaluator
 from reef.evaluation.harness.policy import ComparePolicy, FloorPolicy, NoEvaluationPolicy
 from reef.evaluation.harness.runner import BatchRuns, TaskEvaluationWorker, evaluation_selection
@@ -116,7 +114,6 @@ def step(backend: HarnessBackend, state=None, *samples) -> TrainingCommit:
 #: The keys of a job's settings that refuse it, by what is wrong, each with the words of its refusal.
 INVALID_SETTINGS = {
     "no-method": ({"method": None}, r"harness\.method must name the HarnessAlgorithm"),
-    "run-budget": ({"limits": {"max_runs_per_step": -1}}, r"evolution\.max_runs_per_step must be at least 0"),
     "policy": ({"evaluation": {"policy": "best"}}, r"evaluation\.policy must be one of compare, floor, none"),
     "statistic": ({"evaluation": {"statistic": "median"}}, r"evaluation\.statistic must be one of wins, mean"),
     "margin": ({"evaluation": {"min_margin": -1}}, r"evaluation\.min_margin must be at least 0"),
@@ -124,14 +121,7 @@ INVALID_SETTINGS = {
     "repeats": ({"evaluation": {"repeats": 0}}, r"evaluation\.repeats must be at least 1"),
     "timeout": ({"evaluation": {"task_timeout_s": 0}}, r"evaluation\.task_timeout_s must be positive"),
     "residue-type": ({"evaluation": {"forbid_residue": "maybe"}}, r"evaluation\.forbid-residue must be a valid bool"),
-    "collector-alone": (
-        {"evaluation": {"collector": f"{SUPPORT}:NoCollection"}},
-        r"collector applies only with evaluation\.collect_failures",
-    ),
-    "no-tasks": (
-        {"evaluation": {"tasks": []}},
-        "needs tasks, a task_manifest or imported_tasks unless its policy is none",
-    ),
+    "no-tasks": ({"evaluation": {"tasks": []}}, "needs tasks unless its policy is none"),
     "no-scorer": ({"evaluation": {"scorer": None}}, "requires a scorer unless the evaluation policy is none"),
 }
 
@@ -183,24 +173,11 @@ def test_the_policy_name_builds_the_publication_policy_that_decides_a_job(
 
 
 class KeepByMean(ComparePolicy):
-    """A publication policy that a job names: the candidate's mean score against the head tree's. Its constructor
-    takes no ``min_scored_share``, so a job that sets no share builds it."""
-
-    setting_defaults = {"statistic": "mean"}
+    """A publication policy that a job's objects name. Its constructor takes no ``min_scored_share``, so a job that
+    sets no share builds it."""
 
     def __init__(self, evaluator: HarnessCandidateEvaluator, *, statistic: str, min_margin: float) -> None:
         super().__init__(evaluator, statistic=statistic, min_margin=min_margin)
-
-
-def test_a_job_whose_policy_takes_no_scored_share_fails_its_check() -> None:
-    """KeepByMean takes no min_scored_share: a job that sets one fails when it is checked, before a candidate."""
-    unshared = job_settings(evaluation_class=f"{__name__}:KeepByMean")
-    shared = job_settings({"min_scored_share": 0.5}, evaluation_class=f"{__name__}:KeepByMean")
-    component = harness_component(deployed_live(unshared))
-    assert objects_of(component).policy_class is KeepByMean
-    with pytest.raises(ValueError, match=r"evolution\.evaluation does not build KeepByMean: .*min_scored_share"):
-        component.job_objects(shared)
-    assert shared.key() not in component.built_objects
 
 
 class AnyCandidateScore(Evaluation):
@@ -212,16 +189,25 @@ class AnyCandidateScore(Evaluation):
         return scores.candidate is not None
 
 
-def test_a_job_whose_evaluation_is_not_built_with_the_scored_share_fails_its_check() -> None:
-    """An evaluation built without arguments would ignore min_scored_share, so a job that sets one fails its check."""
-    unshared = job_settings({"policy": "floor"}, evaluation_class=f"{__name__}:AnyCandidateScore")
-    shared = job_settings({"policy": "floor", "min_scored_share": 0.5}, evaluation_class=unshared.evaluation_class)
+@pytest.mark.parametrize(
+    ("policy_class", "problem"),
+    [
+        # Its constructor takes no such argument.
+        (KeepByMean, "the job's evaluation does not build KeepByMean: .*min_scored_share"),
+        # An evaluation built without arguments would ignore the share.
+        (AnyCandidateScore, "AnyCandidateScore is not built with min_scored_share"),
+    ],
+)
+def test_objects_whose_policy_is_not_built_with_the_scored_share_are_refused(
+    policy_class: type[Evaluation], problem: str
+) -> None:
+    """Code that registers objects learns of a policy that their settings cannot build before a job has a candidate."""
+    unshared, shared = job_settings(), job_settings({"min_scored_share": 0.5})
     component = harness_component(deployed_live(unshared))
-    objects = component.job_objects(unshared)
-    with pytest.raises(ValueError, match="AnyCandidateScore is not built with min_scored_share"):
-        component.job_objects(shared)
-    # Objects that code registers pass the same check before the component keeps them.
-    with pytest.raises(ValueError, match="AnyCandidateScore is not built with min_scored_share"):
+    objects = dataclasses.replace(component.job_objects(unshared), policy_class=policy_class)
+    component.add_job_objects(objects)
+    assert component.job_objects(unshared).policy_class is policy_class
+    with pytest.raises(ValueError, match=problem):
         component.add_job_objects(dataclasses.replace(objects, settings=shared))
     assert shared.key() not in component.built_objects
 
@@ -281,35 +267,6 @@ def test_a_start_that_fails_validation_is_refused_naming_the_problem(
     HarnessTree(files).write(tmp_path / "start")
     with pytest.raises(ValueError, match=rf"the harness tree fails validation: .*{problem}"):
         harness_component(live).import_start(tmp_path / "start")
-
-
-def test_a_split_manifest_gives_the_evaluation_its_eval_task_directories(tmp_path: Path) -> None:
-    root = tmp_path / "tasks"
-    for name in ("held-1", "held-2", "train-1"):
-        write_task(root, name)
-    write_split_manifest(tmp_path / "split.json", TaskSplit(("train-1",), ("held-1", "held-2"), 0, 0.5))
-    manifest = {"tasks": [], "task_manifest": str(tmp_path / "split.json"), "tasks_root": str(root)}
-    harness = {"binary": str(make_pi_binary(tmp_path)), "state_dir": str(tmp_path / "state")}
-
-    def backend(**evaluation: Any) -> HarnessBackend:
-        settings = job_settings({**manifest, **evaluation})
-        return build_harness_backend(HarnessJobs(settings), deployed_live(settings, harness=harness))
-
-    with closing(backend()) as built:
-        assert built.tasks.seed_tasks == (str(root / "held-1"), str(root / "held-2")) and built.task_directories
-    with pytest.raises(ValueError, match="one task source, not tasks and task_manifest"):
-        backend(tasks=["x"])
-    with pytest.raises(ValueError, match=r"task_manifest and evaluation\.tasks_root go together"):
-        backend(tasks_root=None)
-    write_split_manifest(tmp_path / "empty.json", TaskSplit(("train-1",), (), 0, 0))
-    with pytest.raises(ConfigError, match="names no eval tasks"):
-        backend(task_manifest=str(tmp_path / "empty.json"))
-    (root / "held-2" / "instruction.md").write_text("changed")
-    with pytest.raises(ConfigError, match=r"held-2.*does not match its digest"):
-        backend()
-
-
-# -- the executors and the served model ------------------------------------------------------------
 
 
 def test_a_deployment_selects_the_run_executor(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -599,7 +556,6 @@ def test_a_wave_keeps_its_finished_runs_when_another_run_raises(tmp_path: Path) 
             with pytest.raises(RuntimeError, match="run scorer bug"):
                 backend.evaluator.runs(PI_SEED, ["good", "bad"], repeats=1, step=1)
             assert [record.task for record in backend.history.runs] == ["good"]
-        assert backend.evaluator.runs_to_run(PI_SEED, ["good", "bad"], repeats=1) == 1
     finally:
         backend.close()
 
@@ -825,31 +781,7 @@ def test_a_task_run_with_atif_steps_scores_by_its_verifier() -> None:
     assert scored.score == RolloutScore.scored(1.0) and scored.failure is None and scored.reply is None
 
 
-# -- the evaluation tasks grown from traffic ------------------------------------------------------
-
-
-def test_collect_failures_grows_the_evaluation_from_traffic(tmp_path: Path) -> None:
-    """With collection on, a failing trace's prompt becomes a permanent evaluation task: the seed tasks are the
-    floor, and the evaluation runs the union. Collection is off by default."""
-    seen: list[str] = []
-
-    def score(task, result):
-        seen.append(task)
-        return marker_score(task, result)
-
-    backend, _ = harness_backend(
-        tmp_path, lambda workspace, services: MARKER, score=score, evaluation={"collect_failures": True}
-    )
-    result = step(backend, None, *traced("real request A"))
-    # The evaluation ran the seed task and the collected prompt, on both sides.
-    assert "task one" in seen and "real request A" in seen
-    assert result.metrics["evaluation_task_count"] == 2
-    assert result.state["collected_tasks"] == ["real request A"]
-
-    (tmp_path / "off").mkdir()
-    frozen, _ = harness_backend(tmp_path / "off", lambda workspace, services: MARKER)
-    result = step(frozen, None, *traced("real request A"))
-    assert result.state["collected_tasks"] == [] and result.metrics["evaluation_task_count"] == 1
+# -- the material of a job -------------------------------------------------------------------------
 
 
 def test_the_method_reads_each_traces_record_and_client(tmp_path: Path) -> None:

@@ -12,7 +12,7 @@ from reef.control.recipe.rounds.models import RUNS_STORE_NAME, RoundRecord
 from reef.control.recipe.rounds.store import read_newest_rounds, read_run
 from reef.core.errors import RequestStatusError
 from reef.core.http.auth import RoundCredential
-from reef.storage.data.tasks import TaskStoreReads
+from reef.storage.scenario.state_documents import StateStoreReads
 from reef.storage.scenario.store import ScenarioStorage
 
 
@@ -23,7 +23,7 @@ class RoundClosedError(RequestStatusError):
         super().__init__(message, code="round_closed", status=403)
 
 
-def current_round(store: TaskStoreReads, credential: RoundCredential) -> RoundRecord:
+def current_round(store: StateStoreReads, credential: RoundCredential) -> RoundRecord:
     """The current record of the credential's run in ``store``, the scenario's store of recipe runs.
 
     ``RoundClosedError`` when the run does not run, or its current record has another round or attempt than the
@@ -49,8 +49,8 @@ def require_open_round(storage: ScenarioStorage, credential: RoundCredential) ->
     It reads the scenario's store in ``storage`` and changes nothing, so it needs no lock and no loaded scenario. Each
     call reads the store: with a kept answer, a script of a closed round could call a model. It blocks on the store:
     call it off the event loop."""
-    with storage.task_reads(credential.scenario) as tasks:
-        record = current_round(tasks.open(RUNS_STORE_NAME), credential)
+    with storage.state_reads(credential.scenario) as states:
+        record = current_round(states.open(RUNS_STORE_NAME), credential)
     require_stage(record, credential)
 
 

@@ -1,6 +1,6 @@
 """Agent records and record stores for tests.
 
-``inference``, ``token_inference``, ``report``, ``recorded_call`` and ``teacher_context_report`` build one record each.
+``inference``, ``token_inference``, ``report`` and ``recorded_call`` build one record each.
 ``item_records`` and ``memory_records`` open the record items of one scenario in a data store.
 """
 
@@ -8,7 +8,6 @@ from __future__ import annotations
 
 from typing import Any
 
-from reef.core.reports.teacher_context import TeacherContextReport
 from reef.protocol.records import AgentRecord, RequestType
 from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.data.store import DataStore
@@ -70,18 +69,4 @@ def recorded_call(record: str, task: str | None, *, calls_tool: bool = False, sc
     payload = {"messages": messages, "response": {"choices": [{"message": message}]}}
     return AgentRecord.create(
         scenario=scenario, request_type=RequestType.INFERENCE, payload=payload, agent_record_id=record, created_at=0.0
-    )
-
-
-def teacher_context_report(
-    agent_record_id: str, references: tuple[str, ...], teacher_context: str = "100 degrees Celsius."
-) -> AgentRecord:
-    """The report record ``agent_record_id`` of scenario ``science`` that gives ``teacher_context`` for ``references``."""
-    body = TeacherContextReport(teacher_context=teacher_context).to_dict(references=references)
-    return AgentRecord.create(
-        scenario="science",
-        request_type=RequestType.REPORT,
-        payload=body,
-        agent_record_id=agent_record_id,
-        references=references,
     )

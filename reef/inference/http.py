@@ -578,7 +578,7 @@ def error_text(body: bytes, content_encoding: str | None) -> str:
 class InferenceProxyRuntime(InferenceRuntime):
     """Inference runtime that wraps an HTTP inference handler.
 
-    Returned by the ``inference_proxy`` runtime type for no-update recipes.
+    Returned by the ``inference_proxy`` runtime type, for a deployment that trains no weights.
     Holds an HttpInferenceHandler with provider-native auth
     and exposes it via inference_handler, which forwards each request to the
     provider in its native format. It binds no weights: nothing ties a Reef

@@ -214,7 +214,7 @@ def empty_artifact(tmp_path):
 
 
 def test_a_job_saves_one_checkpoint_and_the_next_job_continues_from_it(component, client, objective):
-    # The samples class decides which samples are too stale; the component trains what it receives.
+    # The recipe decides which samples are too stale; the component trains what it receives.
     first = train(component, JobData("older", (item("old:0"),)), reference(objective))
     assert first.state == "finished" and first.metrics["optimizer_steps"] == 1
     (checkpoint,) = first.checkpoints
@@ -996,7 +996,7 @@ def test_scenario_commits_recovers_activates_and_trains_from_remote_checkpoint(d
         first.records.accept_request(
             "math", request_body("scored", parameters={"objective": reference(objective)}), request_id="r1"
         )
-        # The samples service, the jobs queue and the training worker each take a turn: wait longer.
+        # Control, the jobs queue and the training worker each take a turn: wait longer.
         deadline = time.monotonic() + 120
         # Submission, the checkpoint's publication and the job's end each commit a step.
         while (loop_state(scenario).finished_jobs < 1) and time.monotonic() < deadline:

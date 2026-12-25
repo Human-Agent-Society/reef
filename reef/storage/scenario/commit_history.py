@@ -17,12 +17,12 @@ from contextlib import AbstractContextManager, contextmanager
 from threading import RLock
 
 from reef.protocol.base import ReefError
-from reef.storage.data.tasks import TaskStorage
 from reef.storage.scenario.commits import CommitRecord, CommitSnapshots
 from reef.storage.scenario.evaluations import EvaluationStore
 from reef.storage.scenario.observer import CommitObserver, notify_committed
 from reef.storage.scenario.records import RecordStore
 from reef.storage.scenario.samples import TrainingState
+from reef.storage.scenario.state_documents import StateStorage
 from reef.storage.scenario.store import ScenarioStore, ScenarioStoreConflictError
 
 
@@ -109,7 +109,7 @@ class Closeable(ABC):
 
 
 class CommitHistoryScenarioStore(ScenarioStore):
-    """One open session of a scenario: its records, task stores, training state, evaluations and commits.
+    """One open session of a scenario: its records, state documents, training state, evaluations and commits.
 
     Values: ``scenario`` is a non-empty name. ``records``, ``tasks``,
     ``training_state``, ``evaluations`` and ``commit_history`` hold that
@@ -132,7 +132,7 @@ class CommitHistoryScenarioStore(ScenarioStore):
         records: RecordStore,
         commit_history: CommitHistory,
         *,
-        tasks: TaskStorage,
+        states: StateStorage,
         training_state: TrainingState,
         evaluations: EvaluationStore,
         database: Closeable | None = None,
@@ -150,7 +150,7 @@ class CommitHistoryScenarioStore(ScenarioStore):
         self._scenario = scenario
         self._records = records
         self._database = database
-        self._tasks = tasks
+        self._states = states
         self._training_state = training_state
         self._evaluations = evaluations
         self._commit_history = commit_history
@@ -173,10 +173,10 @@ class CommitHistoryScenarioStore(ScenarioStore):
         return self._commit_history.durable
 
     @property
-    def tasks(self) -> TaskStorage:
+    def states(self) -> StateStorage:
         with self._lock:
             self._ensure_open()
-            return self._tasks
+            return self._states
 
     @property
     def training_state(self) -> TrainingState:

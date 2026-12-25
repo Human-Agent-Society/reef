@@ -24,24 +24,24 @@ def test_a_jobs_retired_references_resolve() -> None:
 
     settings = HarnessJobSettings.of_parameters({"objective": method, "algorithm_options": {"trial_timeout_s": 60}})
     assert settings.method == {"module": method, "config": {"trial_timeout_s": 60}}
-    algorithm = build_method(settings.method, setting="evolution.method")
+    algorithm = build_method(settings.method, setting="parameters.objective")
     assert isinstance(algorithm, ReefineMethod) and algorithm.trial_timeout_s == 60
     assert isinstance(TaskScorer.from_setting(scorer, setting="scorer"), VerifierRewardScorer)
 
 
 @pytest.mark.parametrize("name", sorted(BUILTIN_METHODS))
 def test_each_built_in_name_and_its_reference_name_one_method(name: str) -> None:
-    by_name = method_reference(name, setting="evolution.method").plugin_class
-    assert by_name is method_reference(BUILTIN_METHODS[name], setting="evolution.method").plugin_class
+    by_name = method_reference(name, setting="parameters.objective").plugin_class
+    assert by_name is method_reference(BUILTIN_METHODS[name], setting="parameters.objective").plugin_class
 
 
 def test_a_job_builds_a_method_by_its_name() -> None:
-    built = build_method({"module": "reefine", "config": {"trial_timeout_s": 60}}, setting="evolution.method")
+    built = build_method({"module": "reefine", "config": {"trial_timeout_s": 60}}, setting="parameters.objective")
     assert type(built) is ReefineMethod and built.trial_timeout_s == 60
     # A built method passes through, as a Python caller may give one.
-    assert build_method(built, setting="evolution.method") is built
-    with pytest.raises(PluginConfigError, match=r"unknown evolution\.method 'reefine-2'; use one of: reefine"):
-        method_reference("reefine-2", setting="evolution.method")
+    assert build_method(built, setting="parameters.objective") is built
+    with pytest.raises(PluginConfigError, match=r"unknown parameters\.objective 'reefine-2'; use one of: reefine"):
+        method_reference("reefine-2", setting="parameters.objective")
 
 
 def test_the_files_that_the_methods_read_ship_in_the_wheel() -> None:

@@ -493,7 +493,7 @@ def test_slime_deployment_refuses_a_training_hyperparameter(tmp_path, option):
     raw = training_config()
     raw["training"]["options"][option] = "4"
     with pytest.raises(
-        DeployConfigError, match=r"training\.options sets the training hyperparameters .*job-parameters"
+        DeployConfigError, match=r"training\.options sets the training hyperparameters .*parameters\.options"
     ):
         resolve_deployment_config(raw, None, tmp_path / "serve.yaml")
 

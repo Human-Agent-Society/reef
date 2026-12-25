@@ -350,7 +350,7 @@ class TrainingBackendFacts(ABC):
         """The backend's own default parameters of a job of ``kind`` samples; an empty mapping for none.
 
         Each key is a parameter of this backend. Its value is the one that a job of ``kind`` trains with when
-        neither the recipe nor the training request names the parameter. The result validates against
+        the training request does not name the parameter. The result validates against
         ``parameters_schema(kind)``, and it is the same at every call, because a job's parameters are part of its
         identity. The default declares none: a backend that reads its own defaults when it runs a job needs no
         value here.
@@ -649,8 +649,8 @@ class TrainingArtifactLayout(ArtifactLayout):
     ``facts.artifact_format`` is not None: the snapshots then hold weight files, which the serving runtimes read
     through ``ArtifactWeightFiles``.
 
-    Purpose: ``reef.control.scenario.live_objects.scenario_components`` binds it on the weight component of a weight
-    recipe. In control the component is the jobs queue's view, which asks the training service. The inference
+    Purpose: ``reef.control.scenario.live_objects.scenario_components`` binds it on the weight component of a
+    deployment that trains weights. In control the component is the jobs queue's view, which asks the training service. The inference
     service binds the facts alone: it loads artifacts that control admitted and stores no import.
     """
 

@@ -32,7 +32,6 @@ from reef.evaluation.harness.history import History
 from reef.evaluation.harness.policy import POLICY_CLASSES
 from reef.evaluation.harness.scoring import TaskScorer
 from reef.evaluation.harness.settings import EvaluationSettings
-from reef.evaluation.harness.tasks import TaskCollector
 from reef.execution.executor.config import ExecutorSettings, role_executor_settings
 from reef.execution.sandbox.config import build_executor
 from reef.execution.sandbox.process import ProgramExecutor
@@ -50,7 +49,7 @@ from reef.train.harness_backend.component import HarnessTrainingComponent, JobOb
 from reef.train.harness_backend.contract import AgentExecution, HarnessAlgorithm, HarnessJob
 from reef.train.harness_backend.job_values import ArtifactTextFiles, CommittedArtifacts
 from reef.train.harness_backend.services import JobServices
-from reef.train.harness_backend.settings import HarnessDeploymentSettings, HarnessJobSettings, JobLimits
+from reef.train.harness_backend.settings import HarnessDeploymentSettings, HarnessJobSettings
 from reef.train.harness_backend.workspace import Workspace
 
 #: The fake pi scores itself: its session event carries the rendered rules text, so a scorer can prefer a tree whose
@@ -129,7 +128,7 @@ class TreeArtifacts(CommittedArtifacts):
 #: The method setting of jobs whose method is a Python object: the test's component holds that object for the jobs'
 #: settings (``HarnessTrainingComponent.add_job_objects``), so the setting is never built.
 TEST_METHOD = "tests.support.harness_jobs:IdleMethod"
-#: The keys of the deployment's ``harness`` section that a test can set beside the job limits.
+#: The keys of the deployment's ``harness`` section that a test can set in ``harness_jobs``.
 DEPLOYMENT_KEYS = frozenset({"adapter", "binary", "models", "model_metadata", "state_dir", "agent", "multimodal"})
 #: The tasks that the jobs of ``harness_jobs`` evaluate a candidate on, unless a test gives others.
 TASKS = ("task one",)
@@ -141,7 +140,7 @@ class HarnessJobs:
 
     Values: ``settings`` are the settings of each job. ``seed`` is the tree of the scenario's root snapshot.
     Purpose: ``harness_jobs`` makes one beside the live objects that run its jobs. ``HarnessJobs()`` is the one that it
-    makes when a test gives it no evaluation, limits or seed.
+    makes when a test gives it no evaluation or seed.
     """
 
     settings: HarnessJobSettings = field(
@@ -179,17 +178,18 @@ def harness_jobs(
     """The jobs of ``method`` on the fake pi binary, and the live objects of a deployment that runs them: the runtime
     ``runtime()`` and a harness training component whose state is under ``tmp_path``.
 
-    ``evaluation`` sets ``EvaluationSettings`` fields beside ``tasks``. ``fields`` sets ``JobLimits`` fields, and
+    ``evaluation`` sets ``EvaluationSettings`` fields beside ``tasks``. ``fields`` sets
     fields of the deployment's ``harness`` section (``HarnessDeploymentSettings``), by their names.
     ``worker_executor`` places the run workers (``execution.evolution``), and ``models`` are the deployment's named
     models. ``method``, ``score`` and ``agent`` are as ``harness_live`` takes them.
     """
     deployment = harness_deployment(tmp_path, fields)
+    if fields:
+        raise TypeError(f"unknown fields: {sorted(fields)}")
     jobs = HarnessJobs(
         HarnessJobSettings(
             method=TEST_METHOD,
             evaluation=EvaluationSettings(tasks=tasks, **dict(evaluation or {})),
-            limits=JobLimits(**fields),
         ),
         seed,
     )
@@ -222,7 +222,6 @@ def harness_live(
     method: Any,
     *,
     score: Any = marker_score,
-    collector: TaskCollector | None = None,
     policy_class: type[Evaluation] | None = None,
     agent: AgentSettings | None = None,
     live: LiveObjects | None = None,
@@ -233,7 +232,7 @@ def harness_live(
     """``live`` with a new harness training component on the deployment ``deployment`` (the defaults when None) and
     the models of ``live`` with ``models`` named: objects, not config entries, so a test can give a fake model. The
     component's jobs with ``settings`` run with objects: ``method`` (a ``Method``, or a function), the scorer
-    ``score`` (a ``TaskScorer``, a function, or None for none), the ``collector`` and ``policy_class`` (the class of
+    ``score`` (a ``TaskScorer``, a function, or None for none), and ``policy_class`` (the class of
     the settings' policy when None). ``agent`` is the deployment's coding agent. The runs use the local executor.
     ``live`` defaults to the runtime ``runtime()`` alone."""
     live = LiveObjects(runtime=runtime()) if live is None else live
@@ -252,7 +251,6 @@ def harness_live(
             settings,
             resolve_method(method),
             None if score is None else resolve_task_scorer(score),
-            collector,
             policy_class or POLICY_CLASSES[settings.evaluation.policy],
         ),
     )
@@ -352,13 +350,9 @@ def deployed_live(
 
 def job_settings(evaluation: Mapping[str, Any] | None = None, **fields: Any) -> HarnessJobSettings:
     """The settings of a job of ``IdleMethod`` on one task that ``FixedScorer`` scores. ``evaluation`` sets further
-    keys of the evaluation as a config writes them, and ``fields`` replaces fields of the settings; ``limits`` is a
-    mapping of the fields of ``JobLimits``."""
+    keys of the evaluation as a config writes them, and ``fields`` replaces fields of the settings."""
     given = {"tasks": ["t"], "scorer": f"{__name__}:FixedScorer", **dict(evaluation or {})}
-    limits = JobLimits(**fields.pop("limits", {}))
-    settings = HarnessJobSettings(
-        TEST_METHOD, EvaluationSettings.from_config(given, setting="evolution.evaluation"), limits
-    )
+    settings = HarnessJobSettings(TEST_METHOD, EvaluationSettings.from_config(given, setting="evaluation"))
     return replace(settings, **fields)
 
 
@@ -465,23 +459,13 @@ class FixedScorer(TaskScorer):
         return self.fixed
 
 
-class NoCollection(TaskCollector):
-    """A collector that collects no prompt.
-
-    Purpose: a test names it in the settings of a job's evaluation.
-    """
-
-    def collect(self, samples: tuple[TrajectorySample, ...]) -> list[str]:
-        return []
-
-
 def job_services(
     workspace: Workspace,
     models: ModelBindings,
     record: list[dict[str, Any]] | None = None,
     agent: AgentExecution | None = None,
 ) -> JobServices:
-    """The backend's services of ``workspace``'s job, made before the method runs: ``models`` with no budget, every
+    """The backend's services of ``workspace``'s job, made before the method runs: ``models``, every
     call in ``record``, no scorer, and the coding agent ``agent``. The head is the tree in ``harness/``."""
     return JobServices(
         workspace=workspace,
@@ -490,7 +474,7 @@ def job_services(
         history=History.open(workspace.history_dir),
         head=workspace.tree().checksum(),
         models=models,
-        job_calls=JobCalls(0, [] if record is None else record),
+        job_calls=JobCalls([] if record is None else record),
         agent=agent,
     )
 
@@ -505,7 +489,6 @@ __all__ = [
     "FixedScorer",
     "HarnessJobs",
     "IdleMethod",
-    "NoCollection",
     "TreeArtifacts",
     "build_harness_backend",
     "changed_rules",
