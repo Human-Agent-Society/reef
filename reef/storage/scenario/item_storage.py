@@ -21,7 +21,7 @@ from reef.protocol.base import ReefError
 from reef.protocol.records import AgentRecord
 from reef.storage.data.items import ScenarioArchivedError
 from reef.storage.data.store import DataStore
-from reef.storage.scenario.observer import CommitObserver, RecordObserver, close_observers
+from reef.storage.scenario.observer import CommitObserver, RecordObserver, close_observers, notify_accepted
 from reef.storage.scenario.record_items import ItemRecordStore
 from reef.storage.scenario.records import AppendResult, RecordConflictError, RecordStore
 from reef.storage.scenario.samples import SampleStore
@@ -82,12 +82,13 @@ def appended_many(store: RecordStore, records: Sequence[AgentRecord]) -> tuple[A
     return store.append_many(records)
 
 
-def appended_new(store: RecordStore, records: Sequence[AgentRecord]) -> tuple[AppendResult | None, ...]:
-    """What ``store`` answers for each of ``records`` that one write stored, and None for each other one. Only the
-    record store of items stores them without a read of the stored records (``ItemRecordStore.append_new``)."""
-    if isinstance(store, ItemRecordStore):
-        return store.append_new(records)
-    return tuple(result if result.inserted else None for result in store.append_many(records))
+def stored_new(store: RecordStore, records: Sequence[AgentRecord]) -> tuple[AppendResult | None, ...]:
+    """What ``store`` answers for each of ``records`` that one write stored, and None for each other one
+    (``ItemRecordStore.store_new``). Only the record store of items stores records without a read of the stored
+    ones and without a word to the observers; ``TypeError`` for another store."""
+    if not isinstance(store, ItemRecordStore):
+        raise TypeError(f"a write of several records needs the record store of items, not {type(store).__name__}")
+    return store.store_new(records)
 
 
 class ItemScenarioStorage(ScenarioStorage, ABC):
@@ -110,7 +111,7 @@ class ItemScenarioStorage(ScenarioStorage, ABC):
       with the training state of ``session``.
     - ``append_record(record)`` appends without a session: the record store needs only the scenario's owner and
       generation (``stored_records``). Calls for one scenario that come while a thread writes are written together
-      by the next write (``append_new_records``).
+      by the next write (``store_new_records``).
     - ``close_observers()`` closes each observer once, in order, even when an earlier close fails.
 
     Purpose: the bundled storages subclass it, and give ``observers`` to each session that ``open`` makes. Deployment
@@ -171,14 +172,18 @@ class ItemScenarioStorage(ScenarioStorage, ABC):
         """``ScenarioStorage.append_record`` without a session, for all the calls of a scenario that wait.
 
         One thread at a time writes the records of a scenario. A call that comes meanwhile waits, and the next
-        write takes every waiting record, at most ``MAX_GROUPED_RECORDS``, in one ``append_new_records``: one read
+        write takes every waiting record, at most ``MAX_GROUPED_RECORDS``, in one ``store_new_records``: one read
         of the scenario and one transaction for all of them. A call alone waits for no other call, and each call
         returns only after its record is stored.
 
         A write of several stores the new records and reads no stored one. The call of a record that the write did
         not store, a retry, appends it alone and so reads the stored record itself: what that read does cannot reach
-        another call. When a write of several fails, each of its calls appends its own record alone, also the call
-        that wrote. So each call gets the outcome of its own record: a record that the store refuses
+        another call. The call that wrote gives the stored records to the observers once it kept the answers of
+        the store, so an interruption of an observer ends that call alone, and each other call still gets the
+        answer for its record.
+
+        When a write of several fails, each of its calls appends its own record alone, also the call that wrote.
+        So each call gets the outcome of its own record: a record that the store refuses
         (``REFUSED_RECORD_ERRORS``) fails only its own call. Another error of the write is logged, because the
         calls that append alone need not meet it again.
 
@@ -229,6 +234,9 @@ class ItemScenarioStorage(ScenarioStorage, ABC):
                     # error then; another error of the write may reach no call.
                     if not isinstance(failed.__cause__, REFUSED_RECORD_ERRORS):
                         logger.warning("%s; each of its calls appends alone", failed, exc_info=failed.__cause__)
+                # After the answers are kept: an interruption of an observer then ends this call alone, and each
+                # other call of the group still gets the answer for its record.
+                notify_accepted(self.record_observers, [result for result in results if result is not None])
         finally:
             self.end_record_write(scenario, mine, group, results)
         stored = results[0] if results else None
@@ -288,10 +296,10 @@ class ItemScenarioStorage(ScenarioStorage, ABC):
                     self.writing_threads.discard(writer)
 
     def append_group(self, scenario: str, records: Sequence[AgentRecord]) -> tuple[AppendResult | None, ...]:
-        """``append_new_records`` for the calls that one write of several takes. A failed write raises
+        """``store_new_records`` for the calls that one write of several takes. A failed write raises
         ``GroupWriteError`` from its error: that error can be the error of the record of any call."""
         try:
-            return self.append_new_records(scenario, records)
+            return self.store_new_records(scenario, records)
         except Exception as error:
             raise GroupWriteError(f"a write of {len(records)} records of scenario {scenario!r} failed") from error
 
@@ -300,12 +308,13 @@ class ItemScenarioStorage(ScenarioStorage, ABC):
         each, in their order (``RecordStore.append_many``, in ``written_records``)."""
         return self.written_records(scenario, partial(appended_many, records=records))
 
-    def append_new_records(self, scenario: str, records: Sequence[AgentRecord]) -> tuple[AppendResult | None, ...]:
+    def store_new_records(self, scenario: str, records: Sequence[AgentRecord]) -> tuple[AppendResult | None, ...]:
         """Store those of ``records``, which are records of ``scenario``, that the scenario does not hold, in one
         write. Return for each record the answer of the store when this write stored it, and None when it did not:
         the scenario held a record of its ID, or an earlier one of ``records`` has it
-        (``ItemRecordStore.append_new``, in ``written_records``). No stored record is read."""
-        return self.written_records(scenario, partial(appended_new, records=records))
+        (``ItemRecordStore.store_new``, in ``written_records``). No stored record is read, and the observers are
+        not told: the caller tells them once it kept the answers."""
+        return self.written_records(scenario, partial(stored_new, records=records))
 
     def written_records(self, scenario: str, write: Callable[[RecordStore], Written]) -> Written:
         """What ``write`` returns for the record store of ``scenario``.

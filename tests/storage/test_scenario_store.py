@@ -729,14 +729,14 @@ def test_a_storage_keeps_the_record_stores_of_the_last_scenarios_until_it_closes
 class HeldWrites:
     """Holds the first write of the records of a storage until the test sets ``release``, and keeps the number of
     records of each write in ``sizes``: a write of one record or of a call alone (``append_records``), and a write
-    of several (``append_new_records``). ``started`` is set when the first write began. With ``fails_groups``, a
+    of several (``store_new_records``). ``started`` is set when the first write began. With ``fails_groups``, a
     write of several records raises ``OSError``."""
 
     def __init__(self, storage, monkeypatch: pytest.MonkeyPatch, *, fails_groups: bool = False) -> None:
         self.sizes: list[int] = []
         self.started, self.release = Event(), Event()
         self.fails_groups = fails_groups
-        for name in ("append_records", "append_new_records"):
+        for name in ("append_records", "store_new_records"):
             monkeypatch.setattr(storage, name, partial(self.held, getattr(storage, name)))
 
     def held(self, write, scenario: str, records: list[AgentRecord]):
@@ -1223,6 +1223,34 @@ def test_an_append_alone_that_is_interrupted_before_its_write_is_no_thread_that_
     with pytest.raises(KeyboardInterrupt):
         storage.append_alone("math", record("i1"))
     assert storage.writing_threads == {get_ident()}
+
+
+def test_an_interrupted_observer_of_a_write_of_several_ends_only_the_call_that_wrote(
+    storage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class InterruptedFor(AcceptedRecords):
+        """Raises ``KeyboardInterrupt`` for the record ``i1``, after it kept its ID."""
+
+        def record_accepted(self, item: AgentRecord) -> None:
+            super().record_accepted(item)
+            if item.agent_record_id == "i1":
+                raise KeyboardInterrupt
+
+    observer = InterruptedFor()
+    storage.observers = (observer,)
+    storage.write_settings("math", ScenarioSettings(owner="acme"))
+    held = HeldWrites(storage, monkeypatch)
+    later = [record("i1"), record("i2"), record("i3")]
+    with ThreadPoolExecutor(4) as pool:
+        # The call of ``i1`` writes the three and tells the observers.
+        first, waiting = append_while_a_write_is_held(storage, held, pool, later)
+        assert first.result(10).inserted
+        assert isinstance(waiting[0].exception(10), KeyboardInterrupt)
+        # The two other calls get the answer of the write for their record, which that write stored.
+        assert [future.result(10) for future in waiting[1:]] == [AppendResult(item, True) for item in later[1:]]
+    assert held.sizes == [1, 3]
+    assert sorted(observer.accepted) == ["i0", "i1", "i2", "i3"]
+    assert storage.record_writes == {} and storage.writing_threads == set()
 
 
 def test_every_new_record_of_a_write_reaches_the_observers_when_an_observer_is_interrupted(storage) -> None:
