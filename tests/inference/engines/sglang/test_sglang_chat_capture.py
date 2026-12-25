@@ -1677,6 +1677,121 @@ def test_streamed_tool_turns_agree_with_the_buffered_result(
 
 
 @pytest.mark.unit
+def test_a_streamed_sentence_with_parallel_tool_calls_finishes_when_the_text_ends_in_a_break(tmp_path) -> None:
+    """SGLang's qwen3_coder stream emits the newline between calls; the completed parse keeps the sentence's breaks."""
+    first = '<tool_call>{"name":"read","arguments":{"path":"a.py"}}</tool_call>'
+    second = '<tool_call>{"name":"read","arguments":{"path":"b.py"}}</tool_call>'
+    chunks = ("I will read.\n\n", first, "\n", second)
+
+    class ParallelCallParser:
+        def __init__(self) -> None:
+            self.block = None
+            self.count = 0
+
+        def has_tool_call(self, text):
+            return "<tool_call>" in text
+
+        def parse_non_stream(self, text):
+            paths = []
+            rest = text
+            while "<tool_call>" in rest:
+                _, _, rest = rest.partition("<tool_call>")
+                body, _, rest = rest.partition("</tool_call>")
+                paths.append(json.loads(body)["arguments"]["path"])
+            return text[: text.find("<tool_call>")], [
+                SimpleNamespace(name="read", parameters=json.dumps({"path": path})) for path in paths
+            ]
+
+        def parse_stream_chunk(self, text):
+            # Complete calls arrive as one chunk; the newline between them is ordinary streamed text.
+            if self.block is None and "<tool_call>" not in text:
+                return text, []
+            self.block = (self.block or "") + text
+            if "</tool_call>" not in self.block:
+                return "", []
+            call = self.parse_non_stream(self.block)[1][0]
+            index, self.block = self.count, None
+            self.count += 1
+            return "", [SimpleNamespace(tool_index=index, name=call.name, parameters=call.parameters)]
+
+    async def run() -> None:
+        async def generate(request):
+            native = await request.json()
+
+            def event(text, token_ids, total, *, finished):
+                return {
+                    "text": text,
+                    "output_ids": token_ids,
+                    "meta_info": {
+                        "finish_reason": {"type": "stop"} if finished else None,
+                        "completion_tokens": total,
+                        "output_token_logprobs": [[-0.5, token_id] for token_id in token_ids],
+                    },
+                }
+
+            if not native["stream"]:
+                return web.json_response(
+                    event("".join(chunks), list(range(20, 20 + len(chunks))), len(chunks), finished=True)
+                )
+            response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+            await response.prepare(request)
+            for index, chunk in enumerate(chunks):
+                item = event(chunk, [20 + index], index + 1, finished=index + 1 == len(chunks))
+                await response.write(f"data: {json.dumps(item)}\n\n".encode())
+            await response.write(b"data: [DONE]\n\n")
+            return response
+
+        app = web.Application()
+        app.router.add_post("/generate", generate)
+        async with TestServer(app) as server:
+            backend = SGLangInferenceHandler(
+                str(server.make_url("")).rstrip("/"),
+                model_path="model",
+                tokenizer=FakeTokenizer(),
+                tool_call_parser="qwen3_coder",
+                client=RecordingClient(ParallelCallParser),
+            )
+            payload = {
+                "model": "served-model",
+                "messages": [{"role": "user", "content": "read them"}],
+                "tools": [
+                    {
+                        "type": "function",
+                        "function": {"name": "read", "parameters": {"type": "object"}},
+                    }
+                ],
+                "max_tokens": len(chunks),
+            }
+            artifact = local_artifact(tmp_path)
+            buffered = await backend.inference(artifact, "/v1/chat/completions", payload)
+            stream = await backend.inference_stream(artifact, "/v1/chat/completions", {**payload, "stream": True})
+            body = b"".join([chunk async for chunk in stream.chunks])
+
+        recorded = stream_record(stream, body, complete=True)
+        events = [json.loads(line[6:]) for line in body.splitlines() if line.startswith(b"data: {")]
+        streamed_text = "".join(
+            choice["delta"].get("content") or "" for event in events for choice in event["choices"]
+        )
+        announced = [
+            delta
+            for event in events
+            for choice in event["choices"]
+            for delta in choice["delta"].get("tool_calls", [])
+            if "id" in delta
+        ]
+        assert body.endswith(b"data: [DONE]\n\n")
+        assert streamed_text == "I will read.\n\n\n"
+        assert [delta["index"] for delta in announced] == [0, 1]
+        assert recorded["choices"][0]["message"]["content"] == buffered["choices"][0]["message"]["content"]
+        assert recorded["choices"][0]["message"]["content"] == "I will read.\n\n"
+        assert [
+            json.loads(call["function"]["arguments"]) for call in recorded["choices"][0]["message"]["tool_calls"]
+        ] == [{"path": "a.py"}, {"path": "b.py"}]
+
+    asyncio.run(run())
+
+
+@pytest.mark.unit
 def test_tool_argument_json_comparison_ignores_layout_without_coercing_types() -> None:
     assert (
         remaining_tool_arguments('{"path":"out.txt","enabled":true}', '{ "enabled": true, "path": "out.txt" }') == ""
