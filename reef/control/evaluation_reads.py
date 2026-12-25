@@ -211,10 +211,9 @@ class EvaluationReads(EvaluationCallReads):
             items = kept
         sequence = changes.sequence
         if len(items) != changes.count:
-            found = self.rollouts(evaluation_id, scenario, payload=False)
-            items = {item.id: item for item in found}
-            # The whole read holds each change of these items up to the newest that it shows.
-            sequence = max(sequence, max((item.changed_sequence for item in found), default=0))
+            # The whole read comes after the read of the changes, so it holds each change up to ``sequence``. A
+            # sequence that it shows is no such bound: a queue can read the set in pages, one after the other.
+            items = {item.id: item for item in self.rollouts(evaluation_id, scenario, payload=False)}
         with self.running_rollouts_lock:
             # A read that began later can have stored newer items already.
             if self.running_rollouts_kept.get(key, (0, {}))[0] <= sequence:

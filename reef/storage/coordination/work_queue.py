@@ -128,9 +128,9 @@ class PrefixChanges:
 
     A reader that keeps the items of the set replaces those in ``items`` by ID. When it then holds another number
     of items than ``count``, an item was removed, or one came between the two parts of the read: it reads the whole
-    set again (``WorkQueue.items``), and keeps ``sequence``, or the largest ``changed_sequence`` of the set when that
-    is larger. A queue that does not read ``items`` and ``count`` from one state counts last, so that an item that
-    comes or goes in between makes the numbers differ.
+    set again (``WorkQueue.items``), and keeps ``sequence``. A queue that does not read ``items`` and ``count`` from
+    one state counts last, so that an item that comes or goes in between makes the numbers differ. A queue that
+    reads the set in parts at different times gives as ``sequence`` a change that it read before the first part.
 
     Purpose: a ``WorkQueue`` makes it. ``EvaluationReads.running_rollouts`` reads the rollouts of a running
     evaluation with it, whose status a client asks for again and again while few of them change.
@@ -565,6 +565,9 @@ class WorkQueue(ABC):
 
         ``after_sequence`` is an integer from 0; the other arguments are non-empty strings, and only ``id_prefix``
         can have surrounding spaces. Raise ValueError for an invalid argument.
+
+        This default reads the set with ``items``, and gives as ``sequence`` the newest change that the read shows. A
+        queue whose ``items`` reads the set in parts at different times gives another ``sequence``.
         """
         check_prefix_changes(queue, after_sequence, scenario, kind, id_prefix)
         items = self.items(queue, scenario=scenario, kind=kind, id_prefix=id_prefix, payload=False)

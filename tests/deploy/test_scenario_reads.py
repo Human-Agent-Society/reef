@@ -180,9 +180,29 @@ def test_the_status_of_a_running_evaluation_reads_only_the_rollouts_that_changed
             (1, 1),
         ]
         # A removed rollout changes no other one: the reader counts them and reads them all again.
+        cursors: list[int] = []
+        prefix_changes = queue.prefix_changes
+        monkeypatch.setattr(
+            queue,
+            "prefix_changes",
+            lambda name, after, **kwargs: cursors.append(after) or prefix_changes(name, after, **kwargs),
+        )
+        rollouts = reader.rollouts
+
+        def changed_before_the_whole_read(*args, **kwargs):
+            # A rollout changes after the reader read the changes and before the whole read.
+            queue.write_metadata(EVALUATIONS_QUEUE, rollout_ids[0], "note", 1)
+            return rollouts(*args, **kwargs)
+
+        rollout_ids = [item.id for item in reader.running_rollouts("e1", "math")]
         assert queue.maintenance.delete_final(finished_before=float("inf")) == 1
-        assert progress(reads_all=True)["ended"] == 0
+        monkeypatch.setattr(reader, "rollouts", changed_before_the_whole_read)
         assert len(reader.running_rollouts("e1", "math")) == 3
+        monkeypatch.setattr(reader, "rollouts", rollouts)
+        assert progress()["ended"] == 0
+        # The whole read gives no cursor: a queue can read it in pages, one after the other. The next read goes on
+        # after the changes that the reader read before it.
+        assert cursors[-2] == cursors[-3]
 
 
 @pytest.mark.unit

@@ -36,6 +36,8 @@ MAX_CACHED_CLAIMS = 4096
 READ_PAGE_SIZE = 200
 #: The most changes of a queue that ``RemoteWorkReads.prefix_changes`` reads before it reads the whole set instead.
 PREFIX_FEED_LIMIT = 2000
+#: The first step of ``RemoteWorkReads.feed_tail`` past a change that it read.
+TAIL_PROBE_STEP = 1024
 
 
 class RemoteWorkReads(WorkQueue):
@@ -46,7 +48,9 @@ class RemoteWorkReads(WorkQueue):
     server reads changes without payloads. ``resource``, ``collection_path`` and ``item_path`` give the path of a
     registered queue. ``response_item`` decodes an item of a response and keeps the credential that comes with it.
     ``read_items`` and ``read_pages`` ask for at most ``READ_PAGE_SIZE`` items in a request, and halve a request that
-    the server refuses for its size.
+    the server refuses for its size. ``feed_tails`` maps a queue to the ``changed_sequence`` of a change of it that
+    ``prefix_changes`` read last, so that the next search of a set needs few reads to find a recent one
+    (``feed_tail``).
 
     Purpose: ``RemoteWorkQueue`` inherits it, and adds the claim and every change of an item.
     """
@@ -56,6 +60,7 @@ class RemoteWorkReads(WorkQueue):
     claims: OrderedDict[tuple[str, str, int, int, str], dict[str, object]]
     claims_by_attempt: dict[tuple[str, str, int, int], dict[str, dict[str, object]]]
     changes_supports_payload: bool
+    feed_tails: dict[str, int]
 
     def resource(self, queue: str) -> Resource:
         """The registered domain resource for this queue; unknown queues have no HTTP fallback."""
@@ -250,25 +255,46 @@ class RemoteWorkReads(WorkQueue):
     def prefix_changes(
         self, queue: str, after_sequence: int, *, scenario: str, kind: str, id_prefix: str
     ) -> PrefixChanges:
-        """As ``WorkQueue.prefix_changes``, with the routes that the Data Service has: the changes of the queue
-        after ``after_sequence`` (``changes``), of which the answer keeps those of the set, and then the count
+        """As ``WorkQueue.prefix_changes``, with the routes that the Data Service has: the changes of the queue after
+        ``after_sequence`` (``changes``), of which the answer keeps those of the set, and then the count
         (``prefix-state-counts``).
 
-        The first read, and a read that finds ``PREFIX_FEED_LIMIT`` changes of the queue or more, reads the whole
-        set (``search``). After the second kind, ``sequence`` is that of the last change that it read: the next read
-        goes on from there, and the whole set, which was read later, holds each change up to it."""
+        The search of a set (``search``) reads its pages one after the other, so an item of an early page can change
+        before a later page is read. So ``sequence`` is never a sequence that a search read: it is that of a change
+        that was read before the search, and the search holds every change up to it. The first read finds one near
+        the newest change (``feed_tail``), then reads the whole set. A read that finds ``PREFIX_FEED_LIMIT`` changes
+        of the queue or more reads the whole set after them. A change that this reader cannot read, such as one that
+        is too large or of an unknown operation, also gives the whole set, with ``after_sequence`` as ``sequence``:
+        the changes of the queue cannot make a read of the set fail."""
         check_prefix_changes(queue, after_sequence, scenario, kind, id_prefix)
+
+        def whole_set(sequence: int) -> PrefixChanges:
+            found = self.items(queue, scenario=scenario, kind=kind, id_prefix=id_prefix, payload=False)
+            return PrefixChanges(len(found), found, sequence)
+
         if after_sequence == 0:
-            return super().prefix_changes(queue, 0, scenario=scenario, kind=kind, id_prefix=id_prefix)
-        changes = self.read_changes(queue, after_sequence, limit=PREFIX_FEED_LIMIT, payload=False)
-        sequence = changes[-1].changed_sequence if changes else after_sequence
-        if len(changes) >= PREFIX_FEED_LIMIT:
-            whole = super().prefix_changes(queue, 0, scenario=scenario, kind=kind, id_prefix=id_prefix)
-            return PrefixChanges(whole.count, whole.items, sequence)
+            return whole_set(self.feed_tail(queue))
+        latest: dict[str, WorkItem] = {}
+        sequence = after_sequence
+        try:
+            # Pages of the size of one request: each request reads new changes, so the number of requests is bounded.
+            for _ in range(PREFIX_FEED_LIMIT // READ_PAGE_SIZE):
+                page = self.read_changes(queue, sequence, limit=READ_PAGE_SIZE, payload=False)
+                for item in page:
+                    latest[item.id] = item
+                if page:
+                    sequence = page[-1].changed_sequence
+                    self.feed_tails[queue] = max(self.feed_tails.get(queue, 0), sequence)
+                if len(page) < READ_PAGE_SIZE:
+                    break
+            else:
+                return whole_set(sequence)
+        except (RemoteQueueSizeError, ValueError):
+            return whole_set(after_sequence)
         mine = sorted(
             (
                 item
-                for item in changes
+                for item in latest.values()
                 if item.scenario == scenario and item.kind == kind and item.id.startswith(id_prefix)
             ),
             key=lambda item: item.created_sequence,
@@ -276,6 +302,41 @@ class RemoteWorkReads(WorkQueue):
         # The count comes last, as ``PrefixChanges`` asks. The marker only fills the route's field.
         counts = self.prefix_state_counts(queue, scenario=scenario, kind=kind, id_prefix=id_prefix, marker="marked")
         return PrefixChanges(sum(count for count, _, _ in counts.values()), tuple(mine), sequence)
+
+    def feed_tail(self, queue: str) -> int:
+        """The ``changed_sequence`` of a change of ``queue`` that a read now finds near the newest, or 0 for a queue
+        without a change. Each read asks for the first change after a sequence, so the answer is a change that was
+        stored before the call returned. The reads start at ``feed_tails``, step forward in doubling steps from
+        ``TAIL_PROBE_STEP`` until a read finds nothing, and then halve the gap: about two reads for each doubling of
+        the distance to the newest change."""
+
+        def first_after(sequence: int) -> int | None:
+            found = self.read_changes(queue, sequence, limit=1, payload=False)
+            return found[0].changed_sequence if found else None
+
+        known = self.feed_tails.get(queue, 0)
+        step = TAIL_PROBE_STEP
+        # A read found no change after ``beyond``.
+        beyond: int | None = None
+        while beyond is None:
+            found = first_after(known + step)
+            if found is None:
+                beyond = known + step
+            else:
+                known = found
+                step *= 2
+        while known < beyond:
+            middle = (known + beyond) // 2
+            found = first_after(middle)
+            if found is None:
+                beyond = middle
+            else:
+                known = found
+                if found >= beyond:
+                    # A change came during the reads. It is recent enough.
+                    break
+        self.feed_tails[queue] = max(self.feed_tails.get(queue, 0), known)
+        return known
 
     def prefix_state_counts(
         self,

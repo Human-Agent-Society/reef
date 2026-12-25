@@ -287,7 +287,10 @@ def test_prefix_changes_read_the_changes_of_the_queue_and_the_whole_set_only_whe
             assert (body["scenario"], body["operation"], body["id_prefix"]) == ("scenario", "tinker", "job-")
             return httpx.Response(200, json={"counts": {"queued": [len(of_set), max(e.id for e in of_set), False]}})
         if route == "search":
-            found = sorted(of_set, key=lambda entry: entry.created_sequence)
+            found = sorted(
+                (entry for entry in of_set if entry.created_sequence > body["after_sequence"]),
+                key=lambda entry: entry.created_sequence,
+            )
         else:
             found = sorted(
                 (entry for entry in stored if entry.changed_sequence > body["after_sequence"]),
@@ -303,14 +306,15 @@ def test_prefix_changes_read_the_changes_of_the_queue_and_the_whole_set_only_whe
 
     asked = {"scenario": "scenario", "kind": "training_job:tinker", "id_prefix": "job-"}
     with remote_queue(respond) as queue:
-        # The first read is the whole set: the changes of a queue from 0 are its whole history.
+        # The first read is the whole set, after it found the newest change of the queue: the changes of a queue
+        # from 0 are its whole history.
         first = queue.prefix_changes("jobs", 0, **asked)
         assert (first.count, [entry.id for entry in first.items], first.sequence) == (
             3,
             ["job-1", "job-2", "job-3"],
-            13,
+            15,
         )
-        assert routes == ["search"]
+        assert set(routes[:-1]) == {"changes"} and routes[-1] == "search"
         # Later reads take the changes of the queue, keep those of the set, and go on after the last of them all.
         stored[1] = item(2, 16)
         stored.append(item(6, 17))
@@ -322,14 +326,75 @@ def test_prefix_changes_read_the_changes_of_the_queue_and_the_whole_set_only_whe
         assert all(entry.payload == {} for entry in second.items)
         assert queue.prefix_changes("jobs", second.sequence, **asked) == PrefixChanges(4, (), 18)
         # With too many changes the answer is the whole set, and the next read goes on after the changes read.
+        monkeypatch.setattr(client_reads, "READ_PAGE_SIZE", 1)
         monkeypatch.setattr(client_reads, "PREFIX_FEED_LIMIT", 2)
         stored.extend([item(8, 19), item(9, 20, item_id="other-9"), item(10, 21)])
         del routes[:]
         third = queue.prefix_changes("jobs", second.sequence, **asked)
         assert (third.count, len(third.items), third.sequence) == (6, 6, 20)
-        assert routes == ["changes", "search"]
+        assert routes[:2] == ["changes", "changes"] and set(routes[2:]) == {"search"}
+        del routes[:]
         fourth = queue.prefix_changes("jobs", third.sequence, **asked)
         assert (fourth.count, [entry.id for entry in fourth.items], fourth.sequence) == (6, ["job-10"], 21)
+        assert routes == ["changes", "changes", "prefix-state-counts"]
+
+
+def test_prefix_changes_never_go_past_a_change_that_a_search_page_missed():
+    """The search reads its pages one after the other. A rollout of the first page that changes before a later page
+    is read has its change found by the next read."""
+    stored = {
+        f"job-{index}": replace(queued_item(index), id=f"job-{index}", changed_sequence=10 + index) for index in (1, 2)
+    }
+    searched: list[int] = []
+
+    def respond(request):
+        route = request.url.path.rsplit("/", 1)[1]
+        body = json.loads(request.content)
+        if route == "prefix-state-counts":
+            return httpx.Response(200, json={"counts": {"queued": [len(stored), "job-2", False]}})
+        if route == "search":
+            searched.append(body["after_sequence"])
+            if len(searched) == 2:
+                # Between the two pages: job-1, already read, changes, then job-2 changes.
+                stored["job-1"] = replace(stored["job-1"], changed_sequence=13, metadata={"seen": "late"})
+                stored["job-2"] = replace(stored["job-2"], changed_sequence=14)
+            found = [entry for entry in stored.values() if entry.created_sequence > body["after_sequence"]]
+        else:
+            found = [entry for entry in stored.values() if entry.changed_sequence > body["after_sequence"]]
+        found.sort(key=lambda entry: entry.created_sequence if route == "search" else entry.changed_sequence)
+        page = found[: min(body["limit"], 1)] if route == "search" else found[: body["limit"]]
+        return httpx.Response(
+            200, json={"items": [task_response(entry) for entry in page], "has_more": len(found) > len(page)}
+        )
+
+    asked = {"scenario": "scenario", "kind": "training_job:tinker", "id_prefix": "job-"}
+    with remote_queue(respond) as queue:
+        first = queue.prefix_changes("jobs", 0, **asked)
+        assert [entry.metadata for entry in first.items] == [{}, {}]
+        second = queue.prefix_changes("jobs", first.sequence, **asked)
+        assert {entry.id: entry.metadata for entry in second.items}["job-1"] == {"seen": "late"}
+
+
+def test_prefix_changes_read_the_whole_set_when_a_change_of_the_queue_cannot_be_read():
+    stored = [replace(queued_item(index), id=f"job-{index}", changed_sequence=10 + index) for index in (1, 2)]
+
+    def respond(request):
+        route = request.url.path.rsplit("/", 1)[1]
+        body = json.loads(request.content)
+        if route == "changes" and body["after_sequence"] >= 11:
+            # A change of another item of the queue is larger than any response.
+            return httpx.Response(413, content=b"response too large")
+        if route == "search":
+            return httpx.Response(200, json={"items": [task_response(entry) for entry in stored], "has_more": False})
+        found = [entry for entry in stored if entry.changed_sequence > body["after_sequence"]]
+        return httpx.Response(
+            200, json={"items": [task_response(entry) for entry in found[: body["limit"]]], "has_more": False}
+        )
+
+    asked = {"scenario": "scenario", "kind": "training_job:tinker", "id_prefix": "job-"}
+    with remote_queue(respond) as queue:
+        later = queue.prefix_changes("jobs", 11, **asked)
+        assert (later.count, [entry.id for entry in later.items], later.sequence) == (2, ["job-1", "job-2"], 11)
 
 
 def test_changes_keeps_the_latest_row_when_an_item_changes_between_pages():
