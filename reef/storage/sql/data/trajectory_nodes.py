@@ -213,8 +213,8 @@ class TrajectoryNodes:
     ) -> dict[tuple[str, str], list[ParentCandidate]]:
         """The stored nodes among which ``best_parent`` finds the parent of each of ``new_nodes``, by ``(scenario,
         list_sha256)``. Of the nodes of a new node's scenario with its longest stored prefix, these are the newest and
-        the newest whose reply the request resends; and, when the request of the node that it declares as its parent is
-        a prefix of its own, that node.
+        the newest whose reply the request resends; and each node with the record ID that it declares as its parent,
+        which is a candidate when its request is a prefix of the new node's own.
 
         A call mostly extends the call before it by a few messages, so the ``PROBED_PREFIXES`` longest prefixes of
         each new node are looked up first, and the others only for a new node without a match. An agent that runs the
@@ -235,11 +235,10 @@ class TrajectoryNodes:
         ]
         self.add_newest(connection, candidates, by_prefix, {nodes.list_sha256: hashes_of(unmatched)}, new_nodes)
         self.add_resent(connection, candidates, new_nodes)
-        read_ids = {found.record_id for found_list in candidates.values() for found in found_list}
-        declared = {node.declared_parent for node in new_nodes if node.declared_parent is not None} - read_ids
-        self.add_newest(
-            connection, candidates, (nodes.node_sequence,), {nodes.agent_record_id: sorted(declared)}, new_nodes
-        )
+        # Two stored nodes can have one record ID: a record that is written again after a purge, while a child keeps
+        # the old node. ``best_parent`` takes the first of them, so each is read, also when one was read above.
+        declared = sorted({node.declared_parent for node in new_nodes if node.declared_parent is not None})
+        self.add_newest(connection, candidates, (nodes.node_sequence,), {nodes.agent_record_id: declared}, new_nodes)
         return candidates
 
     def add_newest(
@@ -367,6 +366,9 @@ class TrajectoryNodes:
                 candidates = {key: list(found_list) for key, found_list in read.items()}
             else:
                 candidates = self.candidates(connection, new_nodes)
+        # ``best_parent`` takes the first candidate with a declared ID: the nodes of one request are in arrival order.
+        for found_list in candidates.values():
+            found_list.sort(key=lambda found: found.sequence)
         values: list[dict[str, Any]] = []
         children: dict[int, int] = {}
         for node in new_nodes:

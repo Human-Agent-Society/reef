@@ -1147,6 +1147,26 @@ def test_a_call_finds_its_parent_however_many_messages_it_adds(store):
     }
 
 
+@pytest.mark.parametrize(("again", "newer"), [(1, False), (3, True)])
+def test_a_call_that_names_an_id_of_two_stored_calls_links_to_the_first_of_them(store, again, newer):
+    """A record that is written again under the ID of a purged one gives its ID to two nodes, while a child keeps the
+    old node. A call that names the ID links to the first of the two in the order of ``best_parent``: the shorter
+    request, then the earlier arrival. The other calls that the store holds do not change that."""
+    first = [record_item(long_conversation(name, count)) for name, count in (("named", 1), ("child", 2))]
+    old, _ = store.create("acme", first)
+    store.delete("acme", "coding/named")
+    store.deleted_items.purge("acme", "coding/named")
+    if newer:
+        # A newer call with the request of the old node: the old node is not the newest with its request.
+        store.create("acme", [record_item(long_conversation("same", 1))])
+    store.create("acme", [record_item(long_conversation("named", again))])
+    store.create("acme", [record_item(long_conversation("last", 4, parent="named"))])
+    nodes = store.nodes_table
+    with store.transaction() as connection:
+        parent = connection.scalar(select(nodes.c.parent_sequence).where(nodes.c.agent_record_id == "coding/last"))
+    assert parent == old.sequence
+
+
 def test_the_lookup_of_a_parent_does_not_grow_with_the_conversation(store):
     """A create at two lengths of a conversation runs the same statements with the same number of parameters."""
     statements: list[tuple[str, int]] = []
