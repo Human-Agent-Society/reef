@@ -10,8 +10,6 @@ from collections.abc import Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import replace
 
-from sqlalchemy.exc import SQLAlchemyError
-
 from reef.control.scenario.registry import ScenarioRegistry
 from reef.control.scenario.scenario import Scenario
 from reef.core.work.inference import (
@@ -332,12 +330,8 @@ class ServedModelsPublisher(IntervalWorker):
             self.next_lease_extend_at = moment + self.coordination.control_lease.lease_seconds / 3
         self.publishing = {name: running for name, running in self.publishing.items() if not running.done()}
         waiting = [current for current in self.registry.loaded_scenarios() if current.name not in self.publishing]
-        try:
-            requests = self.coordination.serving_requests.current_requests([current.name for current in waiting])
-        except (SQLAlchemyError, ReefError, OSError):
-            # Each publish then reads the request of its own scenario, as it does without this read.
-            logger.exception("control could not read the serving requests of %d scenarios at once", len(waiting))
-            requests = {}
+        # An empty mapping, as from a store that failed to read, lets each publish read the request of its scenario.
+        requests = self.coordination.serving_requests.current_requests([current.name for current in waiting])
         for current in waiting:
             self.publishing[current.name] = self.publish_threads.submit(
                 self.publish_in_round, current, now, requests.get(current.name)

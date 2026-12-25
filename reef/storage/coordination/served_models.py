@@ -122,7 +122,8 @@ class ServingRequests(ServingStatus):
 
     def current_requests(self, scenarios: Sequence[str]) -> Mapping[str, WorkItem]:
         """The ``current_request`` of each of ``scenarios`` that has one, by scenario, or an empty mapping from a store
-        that cannot read them all at once. The caller then reads the request of each scenario that it needs."""
+        that cannot read them all at once or whose read of them all failed. The caller then reads the request of each
+        scenario that it needs."""
         return {}
 
     @abstractmethod

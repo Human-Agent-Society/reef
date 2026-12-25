@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from threading import Event, RLock, Thread
@@ -11,6 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 from sqlalchemy.event import listen, remove
+from sqlalchemy.exc import OperationalError
 from tests.support.polling import became_true, wait_for_value
 from tests.support.serving import published_round
 
@@ -30,9 +31,9 @@ from reef.core.work.inference import (
     ScheduledStop,
     ServedBesideArtifact,
 )
-from reef.core.work.queue import WorkItem
 from reef.storage.coordination.served_models import ControlLeaseConflictError
 from reef.storage.coordination.store import Coordination
+from reef.storage.sql.coordination import served_models as sql_served_models
 from reef.storage.sql.coordination.control_lease import SQLControlLease
 from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
 from reef.storage.sql.coordination.served_models import SQLServedModels
@@ -351,10 +352,11 @@ def test_a_round_whose_read_of_all_requests_fails_publishes_each_scenario_alone(
     published_round(publisher, now=0.0)
     names = ["s0", "s1", "s2"]
 
-    def fail(scenarios: Sequence[str]) -> Mapping[str, WorkItem]:
-        raise OSError("the store did not answer")
+    def fail(scenarios: Sequence[str], size: int = 500) -> list[list[str]]:
+        raise OperationalError("SELECT", {}, OSError("the store did not answer"))
 
-    monkeypatch.setattr(store.serving_requests, "current_requests", fail)
+    # The read of all the requests fails; the read of each request alone does not use ``batches``.
+    monkeypatch.setattr(sql_served_models, "batches", fail)
     runtime.artifact_id = "artifact-2"
     published_round(publisher, now=1.0)
     monkeypatch.undo()

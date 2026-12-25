@@ -4,12 +4,14 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 from collections.abc import Collection, Mapping, Sequence
 from typing import cast
 
 from sqlalchemy import ColumnElement, and_, delete, exists, func, insert, not_, select
 from sqlalchemy.engine import Connection, RowMapping
+from sqlalchemy.exc import SQLAlchemyError
 
 from reef.core.messages import EmptyMessage
 from reef.core.serving import ServedArtifact
@@ -36,6 +38,8 @@ from reef.storage.sql.coordination.database import SERVED_SEQUENCE, SequenceCoun
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 from reef.storage.sql.coordination.work_queue_rows import item_from_row
 from reef.storage.sql.tables import batches
+
+logger = logging.getLogger(__name__)
 
 
 def served_from_row(row: RowMapping) -> ServedArtifact:
@@ -80,27 +84,34 @@ class SQLServedModels(ServedModelsWriter, ServingRequests):
     def current_requests(self, scenarios: Sequence[str]) -> dict[str, WorkItem]:
         table = self.tables.work_item
         requests: dict[str, WorkItem] = {}
-        with self.database.read() as connection:
-            for batch in batches(scenarios):
-                # The scenarios are bound once, and each newest sequence is joined with its own scenario.
-                newest = (
-                    select(table.c.scenario, func.max(table.c.created_sequence).label("created_sequence"))
-                    .where(table.c.queue == SERVING_QUEUE, table.c.kind == SERVING_KIND, table.c.scenario.in_(batch))
-                    .group_by(table.c.scenario)
-                    .subquery()
-                )
-                rows = connection.execute(
-                    select(table)
-                    .join(
-                        newest,
-                        and_(
-                            table.c.scenario == newest.c.scenario,
-                            table.c.created_sequence == newest.c.created_sequence,
-                        ),
+        try:
+            with self.database.read() as connection:
+                for batch in batches(scenarios):
+                    # The scenarios are bound once, and each newest sequence is joined with its own scenario.
+                    newest = (
+                        select(table.c.scenario, func.max(table.c.created_sequence).label("created_sequence"))
+                        .where(
+                            table.c.queue == SERVING_QUEUE, table.c.kind == SERVING_KIND, table.c.scenario.in_(batch)
+                        )
+                        .group_by(table.c.scenario)
+                        .subquery()
                     )
-                    .where(table.c.queue == SERVING_QUEUE, table.c.kind == SERVING_KIND)
-                ).mappings()
-                requests.update((row["scenario"], item_from_row(row)) for row in rows.all())
+                    rows = connection.execute(
+                        select(table)
+                        .join(
+                            newest,
+                            and_(
+                                table.c.scenario == newest.c.scenario,
+                                table.c.created_sequence == newest.c.created_sequence,
+                            ),
+                        )
+                        .where(table.c.queue == SERVING_QUEUE, table.c.kind == SERVING_KIND)
+                    ).mappings()
+                    requests.update((row["scenario"], item_from_row(row)) for row in rows.all())
+        except SQLAlchemyError:
+            # As from a store that cannot read them all at once: the caller reads the request of each scenario alone.
+            logger.exception("could not read the serving requests of %d scenarios at once", len(scenarios))
+            return {}
         return requests
 
     def request(
