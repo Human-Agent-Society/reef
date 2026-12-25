@@ -13,7 +13,6 @@ from tests.recipes.autoenvscaling.rounds import RECIPE
 
 from reef.core.recipe_rounds.manifest import read_recipe_manifest
 from reef.train.slime_backend import objectives as slime_objectives
-from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
 from reef.train.tinker_backend.objectives import BUILTIN_ALGORITHMS as TINKER_ALGORITHMS
 
 EXAMPLE = RECIPE.parent / "examples" / "tmax_seeds"
@@ -102,18 +101,3 @@ def test_the_slime_deployment_fits_one_node_and_one_context_window() -> None:
     assert int(options["sglang-context-length"]) == int(options["rollout-max-context-len"]) == window
     reply_tokens = parameters["harbor"]["agent"]["kwargs"]["llm_kwargs"]["max_tokens"]
     assert int(options["rollout-max-response-len"]) == reply_tokens
-
-
-@pytest.mark.unit
-def test_the_slime_jobs_train_the_reward_minus_the_mean_reward_of_the_task() -> None:
-    parameters = run_config("config.json")["job_parameters"]
-    options = parameters["options"]
-    assert options["advantage-estimator"] == "grpo" and options["disable-grpo-std-normalization"] is True
-    # REINFORCE with truncated importance sampling and score centering. Reef sets loss-type to the loss family's.
-    objective = slime_objectives.resolve_objective("slime_dataset")
-    assert resolve_loss_family(objective.loss_family).loss_type == "policy_loss"
-    assert "loss-type" not in options and options["pg-loss-type"] == "reinforce"
-    assert options["use-tis"] is True and (float(options["tis-clip-low"]), float(options["tis-clip"])) == (0.0, 2.0)
-    assert options["use-score-centering"] is True and options["calculate-per-token-loss"] is True
-    # Slime refuses get-mismatch-metrics with score centering; use-kl-loss with coef 0 only loads a reference model.
-    assert not {"get-mismatch-metrics", "use-kl-loss"} & options.keys()

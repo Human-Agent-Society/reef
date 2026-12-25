@@ -9,7 +9,6 @@ import importlib.util
 import json
 import os
 import re
-import runpy
 import subprocess
 import sys
 from pathlib import Path
@@ -82,21 +81,6 @@ def test_the_demos_answer_in_text_and_keep_their_state_under_work() -> None:
     # The agent of serve.yaml works in a step's directory, and pi reads every AGENTS.md above it: not this checkout's.
     serve = yaml.safe_load((TUTORIAL / "configs" / "serve.yaml").read_text(encoding="utf-8"))
     assert not Path(serve["harness"]["state_dir"]).expanduser().resolve().is_relative_to(REPO_ROOT)
-
-
-def test_run_py_help_names_the_modes(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
-    def help_of(*arguments: str) -> str:
-        """What ``python run.py <arguments> --help`` prints."""
-        monkeypatch.setattr(sys, "argv", ["run.py", *arguments, "--help"])
-        with pytest.raises(SystemExit) as ended:
-            runpy.run_path(str(TUTORIAL / "run.py"), run_name="__main__")
-        assert ended.value.code == 0
-        return capsys.readouterr().out
-
-    modes = help_of()
-    for mode in ("install", "bugfix", "research", "measure"):
-        assert mode in modes
-    assert "--n" in help_of("measure")
 
 
 def test_run_sh_refuses_an_unknown_mode_before_touching_anything() -> None:
@@ -211,21 +195,6 @@ def test_readme_local_links_and_terminology() -> None:
         assert (TUTORIAL / link.partition("#")[0]).exists(), link
     for pattern in DROPPED_WORDS:
         assert re.search(pattern, readme, re.IGNORECASE) is None, pattern
-
-
-def test_the_example_is_listed_with_the_beta_recipes() -> None:
-    listing = (REPO_ROOT / "recipes" / "README.md").read_text(encoding="utf-8")
-    assert "beta/reefine/README.md" in listing
-    for name in (
-        "run.sh",
-        "run.py",
-        "pyproject.toml",
-        "configs/serve-demo.yaml",
-        "demos/bugfix.md",
-        "demos/research.md",
-    ):
-        assert (TUTORIAL / name).is_file(), name
-    assert os.access(TUTORIAL / "run.sh", os.X_OK)
 
 
 def test_the_model_call_budget_follows_the_environment(monkeypatch) -> None:

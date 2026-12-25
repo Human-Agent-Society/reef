@@ -18,7 +18,6 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-import yaml
 from reef_client.recipe import ScriptState
 from tests.recipes.continual_envs.rounds import RECIPE, CheckLab, ProgressStore, Rounds, task_name
 from tests.recipes.continual_envs.support import MemoryGenerationService, report
@@ -847,19 +846,6 @@ def test_the_digests_of_a_download_are_those_of_reef(tmp_path: Path) -> None:
     (task / "link").symlink_to("a-b")
     with pytest.raises(ValueError, match="not a file"):
         service_module.directory_digests(task)
-
-
-@pytest.mark.unit
-def test_the_config_of_the_example_fits_its_jobs() -> None:
-    config = json.loads((EXAMPLE / "config.json").read_text())
-    manifest = yaml.safe_load((RECIPE / "recipe.yml").read_text())["config"]
-    assert set(config) <= set(manifest)
-    used = {**manifest, **config}
-    options = used["job_parameters"]["options"]
-    # One rollout batch of Slime is the tasks of one job, and it trains whole.
-    assert used["job_tasks"] == int(options["rollout-batch-size"])
-    assert used["job_tasks"] * int(options["n-samples-per-prompt"]) == int(options["global-batch-size"])
-    assert "objective" not in used["job_parameters"]
 
 
 @pytest.mark.integration

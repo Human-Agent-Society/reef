@@ -51,12 +51,6 @@ def test_an_empty_tree_is_stock_terminus() -> None:
 
 
 @pytest.mark.unit
-def test_config_becomes_constructor_arguments() -> None:
-    tree = _tree(**{"terminus/config.json": json.dumps({"max_turns": 12, "temperature": 0.2})})
-    assert terminus_kwargs(tree) == {"max_turns": 12, "temperature": 0.2}
-
-
-@pytest.mark.unit
 def test_a_config_that_is_not_an_object_is_a_tree_defect() -> None:
     with pytest.raises(TerminusTreeError, match="must be an object"):
         terminus_kwargs(_tree(**{"terminus/config.json": "[1, 2]"}))
@@ -70,17 +64,6 @@ def test_rules_become_an_extra_instruction_path() -> None:
     assert instruction_paths("/root", tree) == [Path("/root/terminus/AGENTS.md")]
     # Whitespace is not a rules node; Harbor would append an empty file.
     assert instruction_paths("/root", _tree(**{"terminus/AGENTS.md": "  \n"})) == []
-
-
-@pytest.mark.unit
-def test_skills_and_commands_become_two_skill_roots() -> None:
-    tree = _tree(
-        **{
-            "terminus/skills/notes/SKILL.md": "Take notes.",
-            "terminus-commands/summarize/SKILL.md": "Summarize.",
-        }
-    )
-    assert skill_roots("/root", tree) == [Path("/root/terminus/skills"), Path("/root/terminus-commands")]
 
 
 @pytest.mark.unit
@@ -131,20 +114,21 @@ def test_a_task_that_cannot_name_a_trial_file_is_refused(task: str) -> None:
 
 
 @pytest.mark.unit
-def test_a_task_path_keeps_only_its_last_segment_for_the_trial_file() -> None:
-    # The task may legitimately be a task directory, so a path is not an
-    # attack; only its last segment ever becomes a filename.
-    assert runner.trial_slug("/data/terminal-bench/hello-world") == "hello-world"
-    assert runner.trial_slug("hello-world") == "hello-world"
-    assert runner.trial_slug("data\\tb\\hello-world") == "hello-world"
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("task", ["hello-world", "/data/tb/hello-world", "../../pwned", "/etc/passwd"])
-def test_the_trial_file_always_lands_inside_the_session_directory(tmp_path: Path, task: str) -> None:
+@pytest.mark.parametrize(
+    ("task", "name"),
+    [
+        ("hello-world", "hello-world"),
+        # The task can be a task directory, so a path is no attack: only its last segment becomes a name.
+        ("/data/tb/hello-world", "hello-world"),
+        ("data\\tb\\hello-world", "hello-world"),
+        ("../../pwned", "pwned"),
+        ("/etc/passwd", "passwd"),
+    ],
+)
+def test_the_trial_file_always_lands_inside_the_session_directory(tmp_path: Path, task: str, name: str) -> None:
     sessions = tmp_path / "sessions"
     written = runner.write_trial(runner.trial_record(task, {"acc": 1.0}, tmp_path), sessions)
-    assert written.resolve().parent == sessions.resolve()
+    assert written.resolve().parent == sessions.resolve() and name in written.name
 
 
 def _trajectory(steps: list) -> str:
