@@ -126,7 +126,7 @@ This ``src`` trains on the runs with a score of 1 and proposes the result. It as
 
    reef = Reef.from_env()
    number = reef.round.round
-   reports = reef.records(request_type="report")
+   reports = list(reef.records(request_type="report"))
    passed = [row["agent_record_id"] for row in reports if row["score"] == 1.0]
    runs = reef.register_set(passed[-1000:], key=f"runs-{number}")
    reef.train(key=f"job-{number}", sets=[runs], objective="sft")
