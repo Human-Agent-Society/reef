@@ -300,8 +300,10 @@ class CaptureProxy(BaseCaptureProxy):
     Forwards to ``upstream`` with ``x-reef-scenario`` and the token, tags every
     call with ``tags`` as ``x-reef-tag-<name>`` headers, and keeps the receipts.
 
-    Only inference POSTs authenticated by the proxy key go upstream. The agent gets the upstream's answer as it is, a
-    stream's bytes unchanged. The proxy captures a streamed answer as the answer that the stream adds up to
+    ``api_key`` is a random key that the proxy makes at construction. The proxy forwards only a POST on a route of
+    ``INFERENCE_POST_PATHS`` whose ``Authorization: Bearer`` or ``x-api-key`` header holds this key, and removes both
+    headers before it forwards the call. It answers ``GET /_health`` without the key, and 404 to any other request.
+    The agent gets the upstream's answer as it is, a stream's bytes unchanged. The proxy captures a streamed answer as the answer that the stream adds up to
     (``SSEAccumulator``), with every field that the stream carried. With ``is_unrecorded``, every call carries
     ``ROLLOUT_HEADER``: Reef keeps no record of it.
 
@@ -370,7 +372,8 @@ class CaptureProxy(BaseCaptureProxy):
 class TrialCaptureRoute:
     """Per-trial routing entry held by ``SharedCaptureProxy``.
 
-    Values: ``route_key`` authenticates the trial client; ``upstream_root`` is the normalized
+    Values: ``route_key`` is the random key in the trial's path ``/t/<trial_id>/<route_key>``, which a request must
+    hold; ``upstream_root`` is the normalized
     ``scheme://netloc[/prefix]`` target URL; ``override_headers`` holds headers enforced on every forwarded call
     (lower-case names checked when replacing client headers); ``store`` is the trial's isolated ``TaggedStore``;
     ``capture_paths`` lists paths whose JSON exchanges are captured; ``timeout_s`` bounds the upstream request in seconds.
@@ -510,7 +513,8 @@ class SharedCaptureProxy(BaseCaptureProxy):
         keeps_bodies: bool = True,
         timeout_s: float = 7200.0,
     ) -> str:
-        """Register the trial and return its private proxy path."""
+        """Register ``trial_id`` and return its path on this proxy, ``/t/<trial_id>/<route_key>``: the agent's base URL
+        without the host. Only a POST on a route of ``INFERENCE_POST_PATHS`` under this path goes upstream."""
         if not TRIAL_ID_PATTERN.fullmatch(trial_id):
             raise ValueError(f"invalid trial id for shared capture proxy: {trial_id!r}")
         parsed = urlsplit(upstream)
