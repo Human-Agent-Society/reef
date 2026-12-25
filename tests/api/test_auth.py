@@ -13,6 +13,7 @@ from aiohttp.test_utils import TestClient, TestServer
 from reef import assembly
 from reef.core.errors import RequestStatusError
 from reef.core.http.auth import (
+    ROUND_TOKEN_PREFIX,
     BearerTokenAuthorizer,
     Caller,
     ClientCredential,
