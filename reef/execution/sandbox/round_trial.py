@@ -132,7 +132,15 @@ def run_round_trial(
         raise RoundTrialError(
             f"the round's Harbor run exited {run.exit_code}: {failure_output(run.stdout, run.stderr)}"
         )
+    return read_round_trial(jobs_path, manifest, runs_tests=round_task.runs_tests)
 
+
+def read_round_trial(jobs_path: Path, manifest: RecipeManifest, *, runs_tests: bool) -> RoundTrial:
+    """What the round of ``manifest`` left in ``jobs_path``, the jobs directory of a Harbor run that ended.
+
+    ``runs_tests`` is that of the round's task (``RoundTask``). Raise ``RoundTrialError`` when the directory does not
+    hold one readable trial result.
+    """
     results = sorted(jobs_path.glob("*/*/result.json"))
     if len(results) != 1:
         raise RoundTrialError(f"expected one trial result under {jobs_path}, found {len(results)}")
@@ -159,5 +167,5 @@ def run_round_trial(
         for path in manifest.carry
         if (trial_directory / "artifacts" / Path(*path.parts[1:])).exists()
     }
-    check = read_round_check(trial_directory) if round_task.runs_tests else None
+    check = read_round_check(trial_directory) if runs_tests else None
     return RoundTrial(trial_directory, src_error, check, carried)
