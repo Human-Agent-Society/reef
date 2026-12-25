@@ -129,6 +129,8 @@ def test_a_failed_readiness_preview_is_retried_until_the_deadline(case: Controll
 
 def test_bounded_recovery_closes_before_remove_and_opens_new_container_ids(case: ControllerCase) -> None:
     opened(case)
+    # As ``prepare`` leaves it.
+    case.controller.semantic_router_image = "sha256:" + "c" * 64
     previous_ids = case.controller.container_ids.copy()
     case.runtime.streams[-1].pending.append(ContainerEvent("router-0", "die"))
     case.controller.tick()

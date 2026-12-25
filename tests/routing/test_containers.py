@@ -1191,8 +1191,8 @@ def test_inspect_ends_a_slow_docker_socket_response_at_its_deadline(
             started = time.monotonic()
             with pytest.raises(ContainerCommandError):
                 DockerComposeRuntime().inspect(ownership, timeout_seconds=0.3)
-            # The whole response takes 20 seconds.
-            assert time.monotonic() - started < 10
+            # Room for a slow host, below any default of several seconds; the whole response takes 20 seconds.
+            assert time.monotonic() - started < 3
         finally:
             server.shutdown()
             server.server_close()
