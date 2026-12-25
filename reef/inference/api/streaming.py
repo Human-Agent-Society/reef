@@ -259,7 +259,8 @@ class SSERelay:
     known or when the route has none.
 
     The frames that arrive in one chunk go out in one write. A slow stream has one frame in a chunk, so no frame
-    waits for another.
+    waits for another. The frames before a frame that reports a failure go out in a write of their own, before the
+    relay keeps the failure: when that write raises, ``error`` is as it was, as when each frame had its own write.
 
     Purpose: the replica writes the record's receipt frames before the terminal event.
     """
@@ -297,18 +298,25 @@ class SSERelay:
         return self.terminal is not None
 
     async def write(self, frames: Iterable[bytes]) -> bool:
-        """Write ``frames`` to the client in one write, also those before a frame that raises; return whether the
-        terminal event arrived."""
+        """Write ``frames`` to the client, also those before a frame that raises; return whether the terminal event
+        arrived. The frames go out in one write, or in one more for each frame that reports a failure."""
         ready: list[bytes] = []
         try:
-            return self.relayed(frames, ready)
+            return await self.relayed(frames, ready)
         finally:
-            if ready:
-                await self.response.write(b"".join(ready))
+            await self.flush(ready)
 
-    def relayed(self, frames: Iterable[bytes], ready: list[bytes]) -> bool:
+    async def flush(self, ready: list[bytes]) -> None:
+        """Write the frames of ``ready`` to the client in one write. ``ready`` is empty after it, also when the
+        write raises."""
+        if ready:
+            data = b"".join(ready)
+            ready.clear()
+            await self.response.write(data)
+
+    async def relayed(self, frames: Iterable[bytes], ready: list[bytes]) -> bool:
         """Read ``frames`` in order and add each one that the client gets now to ``ready``; return whether the terminal
-        event arrived."""
+        event arrived. The frames before one that reports a failure are written first (``flush``)."""
         for frame in frames:
             unchecked = self.terminal is None and CHECKED_FRAME_BYTES.search(frame) is None
             if unchecked and self.captured_stream and (self.chat_identity or self.path != "/v1/chat/completions"):
@@ -347,6 +355,9 @@ class SSERelay:
                 if not self.text_done and not self.captured_stream:
                     self.text.add(parsed)
             if failure is not None:
+                # A client that left ends the stream at the frames before this one: their write raises, and the
+                # failure does not count. ``StreamRelay`` records a stream that such a client cut only with it.
+                await self.flush(ready)
                 self.error = self.error or failure
                 if failure != INFERENCE_ABORT_ERROR:
                     self.stream_error = self.stream_error or failure

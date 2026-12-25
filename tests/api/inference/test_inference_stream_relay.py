@@ -384,7 +384,12 @@ class EndedStreamHandler(ScriptedStreamHandler):
         )
 
 
-ENGINE_ERROR = EndedStreamHandler(b'event: error\ndata: {"type":"error","error":{"message":"engine down"}}\n\n')
+ENGINE_ERROR_FRAME = b'event: error\ndata: {"type":"error","error":{"message":"engine down"}}\n\n'
+ENGINE_ERROR = EndedStreamHandler(ENGINE_ERROR_FRAME)
+#: One chunk with a frame of the answer and then the engine's error.
+ENGINE_ERROR_AFTER_A_FRAME = EndedStreamHandler(
+    OPENROUTER_SSE.split("\n\n")[0].encode() + b"\n\n" + ENGINE_ERROR_FRAME
+)
 CAPTURED_ABORT = EndedStreamHandler(
     OPENROUTER_SSE.split("\n\n")[0].encode() + b"\n\n", {"choices": [{"index": 0, "finish_reason": "abort"}]}
 )
@@ -400,8 +405,10 @@ CAPTURED_ABORT = EndedStreamHandler(
         # The engine had already failed or aborted at the cut, so the client's cut is not the end of the call.
         (ENGINE_ERROR, True, {"complete": False}),
         (CAPTURED_ABORT, True, {"choices": [{"index": 0, "finish_reason": "abort"}]}),
+        # The cut is at the frame before the engine's error, so the relay has not read the error: the cut ends the call.
+        (ENGINE_ERROR_AFTER_A_FRAME, True, None),
     ],
-    ids=["reef-records", "client-records", "engine-error", "captured-abort"],
+    ids=["reef-records", "client-records", "engine-error", "captured-abort", "engine-error-after-the-cut"],
 )
 def test_a_stream_that_the_client_cuts_is_recorded_unless_the_client_records_it(
     relay_stores: tuple[Coordination, SQLiteScenarioStorage],

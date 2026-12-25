@@ -413,3 +413,42 @@ def test_the_frames_before_data_after_the_terminal_event_reach_the_client() -> N
     with pytest.raises(ValueError, match="after its terminal event"):
         asyncio.run(relay.feed(plain + plain + b"data: [DONE]\n\n" + plain))
     assert sink.written == [plain + plain]
+
+
+class ClientThatLeft(web.StreamResponse):
+    """The client's stream of a relay under test, after the client left: each write raises, as aiohttp's does."""
+
+    async def write(self, data: bytes | bytearray | memoryview) -> None:
+        raise ConnectionResetError("Cannot write to closing transport")
+
+
+@pytest.mark.parametrize("captured_stream", [False, True])
+@pytest.mark.parametrize(
+    "failure",
+    [b'data: {"error":{"message":"engine failed"}}\n\n', chat_chunk(index=0, delta={}, finish_reason="abort")],
+    ids=["error", "abort"],
+)
+def test_a_client_that_left_ends_the_stream_at_the_frames_before_a_failure_of_the_same_chunk(
+    failure: bytes, captured_stream: bool
+) -> None:
+    """For a client that records its cuts, ``StreamRelay`` keeps the record of such a stream only when the relay has
+    a failure."""
+    plain = chat_chunk(index=0, delta={"content": "partial"})
+
+    def relayed(chunk: bytes) -> SSERelay:
+        relay = SSERelay("/v1/chat/completions", ClientThatLeft(), for_codex=False, captured_stream=captured_stream)
+        with pytest.raises(ConnectionResetError):
+            asyncio.run(relay.feed(chunk))
+        return relay
+
+    # The write of the frames before the failure raises, so the relay does not keep the failure.
+    after_a_frame = relayed(plain + plain + failure)
+    assert after_a_frame.error is None and after_a_frame.stream_error is None
+    # The relay reads a frame before it writes it: a failure in the first frame counts.
+    assert relayed(failure + plain).error is not None
+
+    sink = WrittenFrames()
+    relay = SSERelay("/v1/chat/completions", sink, for_codex=False, captured_stream=captured_stream)
+    asyncio.run(relay.feed(plain + plain + failure + plain))
+    assert sink.written == [plain + plain, failure + plain]
+    assert relay.error is not None
