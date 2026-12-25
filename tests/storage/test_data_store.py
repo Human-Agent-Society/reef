@@ -1288,6 +1288,29 @@ def test_the_digest_of_a_record_is_the_digest_of_its_json(payload):
     assert digests == {json_digest({key: value for key, value in content.items() if key != "created_at"})}
 
 
+def test_the_digest_of_a_longer_conversation_encodes_only_its_new_messages(monkeypatch):
+    """A call resends its conversation. The digest of the next call encodes the messages that the call adds, and not
+    again the messages that the store kept, however long the conversation is."""
+    encoded: list[str] = []
+
+    def counted(value):
+        encoded.append(canonical_json(value))
+        return encoded[-1]
+
+    monkeypatch.setattr("reef.core.trajectory.index.canonical_json", counted)
+    monkeypatch.setattr("reef.storage.data.item_kinds.canonical_json", counted)
+    counts = []
+    for message_count in (40, 400):
+        values = RecentRequestValues()
+        record_digest(record_item(long_conversation("before", message_count)).content, values)
+        encoded.clear()
+        record_digest(record_item(long_conversation("after", message_count + 2)).content, values)
+        assert not any('"message 0"' in text for text in encoded)
+        assert any(f'"message {message_count + 1}"' in text for text in encoded)
+        counts.append(len(encoded))
+    assert counts[0] == counts[1]
+
+
 def test_writes_of_one_scenario_wait_and_writes_of_another_do_not(postgres_config, tmp_path):
     url, schema = postgres_config
     task_files = LocalTaskFileStore(tmp_path / "task-files")
