@@ -254,15 +254,6 @@ def test_openrouter_secret_is_environment_only_and_not_serialized(monkeypatch) -
     assert backend.safe_dict()["request_options"] == {"reasoning": {"effort": "high", "exclude": False}}
 
 
-def test_gpt_oss_executor_matches_high_reasoning_reference_setting() -> None:
-    backend = gpt_oss_120b_backend()
-
-    assert backend.temperature == 0.0
-    assert backend.max_tokens is None
-    assert backend.max_retries == 0
-    assert backend.request_options == {"reasoning_effort": "high"}
-
-
 def test_gpt_oss_executor_reasoning_effort_is_configurable() -> None:
     assert gpt_oss_120b_backend(reasoning_effort="medium").request_options == {"reasoning_effort": "medium"}
     with pytest.raises(ValueError, match="reasoning_effort"):

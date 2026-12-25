@@ -517,6 +517,9 @@ class SharedCaptureProxy(BaseCaptureProxy):
             """Serve the shared proxy, looking up each request's active trial and private route key."""
 
             protocol_version = "HTTP/1.1"
+            # A reply leaves in two writes or more. With Nagle's algorithm the second one waits for the client's
+            # acknowledgement of the first, which a client that waits for the reply delays by about 40 ms.
+            disable_nagle_algorithm = True
 
             def log_message(self, fmt: str, *args: Any) -> None:
                 pass

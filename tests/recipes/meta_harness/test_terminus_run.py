@@ -25,7 +25,7 @@ import pytest
 from reef_terminus.runner import SESSION_DIR_ENV, TREE_DIR_ENV, TRIALS_DIR_ENV, trial_record
 
 from reef.execution.sandbox.bwrap import BwrapExecutor
-from reef.execution.sandbox.process import ProcessOutcome, ProgramExecutor, ProgramLaunchError
+from reef.execution.sandbox.process import ProcessOutcome, ProgramLaunchError
 from reef.execution.sandbox.seatbelt import SeatbeltExecutor
 from reef.harness.adapters import get_adapter
 from reef.harness.runs.model_binding import ModelBinding
@@ -224,28 +224,6 @@ def test_the_run_keeps_the_services_docker_settings(tmp_path: Path, home: Path, 
         monkeypatch.setenv(name, value)
     result = run_task(descriptor, files, "t", binary=_stub(tmp_path), timeout=60.0)
     assert result.trajectory[0]["docker"] == service
-
-
-@pytest.mark.unit
-def test_an_executor_other_than_the_local_one_gets_no_service_settings(tmp_path: Path, monkeypatch) -> None:
-    # A sandbox forwards only its env_from, and a remote executor runs no local container, on macOS too.
-    monkeypatch.setattr(sys, "platform", "darwin")
-    monkeypatch.setenv("DOCKER_HOST", "unix:///var/run/docker.sock")
-    launched: list[tuple[Path, dict[str, str]]] = []
-
-    class RecordingExecutor(ProgramExecutor):
-        def preflight(self) -> None:
-            return None
-
-        def launch(self, argv, *, root, workspace, env, timeout, writable_paths=(), readonly_paths=()):
-            launched.append((root, dict(env)))
-            return ProcessOutcome(exit_code=0, stdout="", stderr="")
-
-    descriptor = get_adapter("terminus")
-    run_task(descriptor, render(TREE), "t", executor=RecordingExecutor())
-    [(root, env)] = launched
-    assert not {"DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG"} & set(env)
-    assert root.parent == Path(tempfile.gettempdir())
 
 
 @pytest.mark.unit

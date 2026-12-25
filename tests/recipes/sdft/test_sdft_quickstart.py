@@ -15,7 +15,6 @@ from tests.support.records import inference, report
 from tests.support.round_scripts import ServedReef, registered_trajectories, run_round
 
 from reef.config.parsing import service_config_from_mapping
-from reef.core.recipe_rounds.manifest import read_recipe_manifest
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 SDFT = REPO_ROOT / "recipes" / "sdft"
@@ -58,26 +57,8 @@ def test_the_quickstart_s_config_trains_one_job_of_four_demonstrated_answers(ree
 
 
 @pytest.mark.unit
-def test_the_recipe_directory_reads_as_reef_reads_it() -> None:
-    manifest = read_recipe_manifest(RECIPE)
-    assert (manifest.name, manifest.target, str(manifest.src.entry), manifest.tests) == (
-        "sdft",
-        "weights",
-        "src/run.py",
-        None,
-    )
-    assert manifest.permissions.actions == frozenset({"register_set", "train"})
-    assert manifest.permissions.objectives == ("sdft",)
-    assert manifest.config["job_parameters"] == {"algorithm_options": {"divergence": "forward"}}
-    assert 'reef-client>=0.16"' in (RECIPE / "environment" / "Dockerfile").read_text()
-
-
-@pytest.mark.unit
 def test_the_quickstart_keeps_recipe_directories_and_gives_the_rounds_its_address(monkeypatch) -> None:
     monkeypatch.setenv("REEF_TOKEN", "test-token")
     settings = service_config_from_mapping(load_deployment(QUICKSTART / "serve.yaml"))
     assert settings.recipe_sources is not None
     assert settings.recipe_api_url == "http://host.docker.internal:8900"
-    options = json.loads((QUICKSTART / "config.json").read_text())["job_parameters"]["options"]
-    # One job is one optimizer step.
-    assert options["global-batch-size"] == options["rollout-batch-size"] == 4

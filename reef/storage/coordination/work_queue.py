@@ -116,6 +116,32 @@ class WorkMaintenance(ABC):
 
 
 @dataclass(frozen=True)
+class PrefixChanges:
+    """The answer of ``WorkQueue.prefix_changes``: how a set of items, those of one queue, scenario and kind whose IDs
+    start with one prefix, changed since an earlier read.
+
+    Values: ``count`` is the number of items in the set, an int from 0. ``items`` holds each item of the set whose
+    ``changed_sequence`` is above the ``after_sequence`` of the read, in ``created_sequence`` order, each with an
+    empty payload as for ``WorkQueue.items``; it can hold others of the set too, up to all of them. ``sequence`` is
+    the ``after_sequence`` of the next read, an int from the one of this read: ``items`` holds every change of the
+    set up to it.
+
+    A reader that keeps the items of the set replaces those in ``items`` by ID. When it then holds another number
+    of items than ``count``, an item was removed, or one came between the two parts of the read: it reads the whole
+    set again (``WorkQueue.items``), and keeps ``sequence``. A queue that does not read ``items`` and ``count`` from
+    one state counts last, so that an item that comes or goes in between makes the numbers differ. A queue that
+    reads the set in parts at different times gives as ``sequence`` a change that it read before the first part.
+
+    Purpose: a ``WorkQueue`` makes it. ``EvaluationReads.running_rollouts`` reads the rollouts of a running
+    evaluation with it, whose status a client asks for again and again while few of them change.
+    """
+
+    count: int
+    items: tuple[WorkItem, ...]
+    sequence: int
+
+
+@dataclass(frozen=True)
 class WorkBacklog:
     """The open items of one queue at one moment, by whether a worker can take them.
 
@@ -531,6 +557,25 @@ class WorkQueue(ABC):
             counts[item.state] = (count + 1, max(greatest, item.id), marked or item.metadata.get(marker) is True)
         return counts
 
+    def prefix_changes(
+        self, queue: str, after_sequence: int, *, scenario: str, kind: str, id_prefix: str
+    ) -> PrefixChanges:
+        """What changed among the items of the given queue, scenario and kind whose IDs start with ``id_prefix``,
+        since the read that gave ``after_sequence`` (``PrefixChanges``). The first read passes 0.
+
+        ``after_sequence`` is an integer from 0; the other arguments are non-empty strings, and only ``id_prefix``
+        can have surrounding spaces. Raise ValueError for an invalid argument.
+
+        This default reads the set with ``items``, and gives as ``sequence`` the newest change that the read shows. A
+        queue whose ``items`` reads the set in parts at different times gives another ``sequence``.
+        """
+        check_prefix_changes(queue, after_sequence, scenario, kind, id_prefix)
+        items = self.items(queue, scenario=scenario, kind=kind, id_prefix=id_prefix, payload=False)
+        changed = tuple(item for item in items if item.changed_sequence > after_sequence)
+        return PrefixChanges(
+            len(items), changed, max((item.changed_sequence for item in changed), default=after_sequence)
+        )
+
     def page(
         self,
         queue: str,
@@ -630,6 +675,14 @@ def check_prefix_state_counts(queue: str, scenario: str, kind: str, id_prefix: s
     check_id_prefix(id_prefix)
 
 
+def check_prefix_changes(queue: str, after_sequence: int, scenario: str, kind: str, id_prefix: str) -> None:
+    """Check the inputs of ``WorkQueue.prefix_changes``."""
+    for value, name in ((queue, "queue"), (scenario, "scenario"), (kind, "kind")):
+        require_text(value, name)
+    require_integer(after_sequence, "after_sequence", minimum=0)
+    check_id_prefix(id_prefix)
+
+
 def check_page(state: str | None, before_sequence: int | None, limit: int) -> None:
     """Raise ValueError for an unknown state, a limit outside 1 to 1000, or a cursor below 1 (``WorkQueue.page``)."""
     if state is not None and state not in WORK_STATES:
@@ -652,6 +705,7 @@ def clock(now: float | None) -> float:
 __all__ = [
     "LEASE_EXPIRED_ERROR",
     "FairGroup",
+    "PrefixChanges",
     "WorkBacklog",
     "WorkConflictError",
     "WorkLeaseLostError",

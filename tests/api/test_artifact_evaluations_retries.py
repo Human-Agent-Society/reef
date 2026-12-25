@@ -32,9 +32,11 @@ from tests.support.artifact_evaluations import (
     evaluating_server,
     finished,
     harness_tree,
+    open_items,
     taken,
     tree_item,
 )
+from tests.support.polling import async_wait_for_value, async_wait_until
 from tests.support.runtime_stubs import served_weights_live
 from tests.support.trajectory_uploads import dispatcher_for
 
@@ -201,14 +203,6 @@ def test_a_resume_can_change_max_concurrent_rollouts(dispatcher_stack, tmp_path:
     def not_final() -> list[WorkItem]:
         return [item for item in queue.items(EVALUATIONS_QUEUE, scenario="s") if not item.final]
 
-    async def queued_rollouts(count: int) -> list[WorkItem]:
-        # A rollout enters the queue when the results thread settles the evaluation after a rollout ended.
-        for _ in range(200):
-            if len(not_final()) == count:
-                return not_final()
-            await asyncio.sleep(0.05)
-        raise AssertionError(f"the queue did not hold {count} rollouts that are not final")
-
     async def run() -> None:
         # No worker runs: the test takes each rollout and ends it.
         server = TestServer(create_app(dispatcher, tokens=TOKEN))
@@ -222,7 +216,7 @@ def test_a_resume_can_change_max_concurrent_rollouts(dispatcher_stack, tmp_path:
             }
             accepted = await (await client.post("/reef/scenarios/s/evaluations", headers=AUTH, json=body)).json()
             route = f"/reef/scenarios/s/evaluations/{accepted['evaluation_id']}"
-            await queued_rollouts(1)
+            await open_items(queue, 1)
             first = await taken(queue)
             queue.start(EVALUATIONS_QUEUE, first.id, "w")
             assert (await (await client.post(f"{route}/cancel", headers=AUTH)).json())["state"] == "failed"
@@ -242,7 +236,7 @@ def test_a_resume_can_change_max_concurrent_rollouts(dispatcher_stack, tmp_path:
             assert resumed.status == 202, await resumed.text()
             assert (await resumed.json())["request"]["max_concurrent_rollouts"] == limit
             running = 4 if limit is None else limit
-            await queued_rollouts(running)
+            await open_items(queue, running)
             for value in (1.0, 0.0, 1.0, 1.0):
                 item = await taken(queue)
                 assert len(not_final()) <= running
@@ -303,7 +297,7 @@ def test_a_retry_of_an_evaluation_that_too_many_failures_stopped_runs_on(
                     item = queue_retry(queue_name, item_id)
                     if not settlements:
                         settlements.append(pool.submit(settle, accepted["evaluation_id"]))
-                        assert at_lock.wait(10), "the settle did not reach the scenario lock"
+                        assert at_lock.wait(30), "the settle did not reach the scenario lock"
                     return item
 
                 monkeypatch.setattr(access, "locked", observed_lock)
@@ -422,13 +416,12 @@ def test_retry_after_a_failure_stop_leaves_unstarted_rollouts_for_resume(
                 assert item.id in failed_ids and item.attempt_count == 2
                 queue.finish(EVALUATIONS_QUEUE, item.id, "w", {"score": RolloutScore(1.0).to_json()})
 
-            for _ in range(200):
-                settled = await (await client.get(route, headers=AUTH)).json()
+            async def failed_evaluation() -> dict[str, Any] | None:
+                answer = await (await client.get(route, headers=AUTH)).json()
                 assert {item.id for item in queue.items(EVALUATIONS_QUEUE, scenario="s")} == retained
-                if settled["state"] == "failed":
-                    break
-                await asyncio.sleep(0.05)
-            assert settled["state"] == "failed"
+                return answer if answer["state"] == "failed" else None
+
+            settled = await async_wait_for_value(failed_evaluation)
             assert settled["error"] == "too many rollouts failed: 2 unstarted rollouts wait for a resume"
             assert (settled["progress"]["scored"], settled["progress"]["cancelled"]) == (len(retained), 0)
             assert (settled["progress"]["total"], settled["progress"]["ended"]) == (12, len(retained))
@@ -963,23 +956,16 @@ def test_an_evaluation_stops_when_too_many_of_its_ended_rollouts_fail_and_report
     queue = dispatcher.coordination.work_queue
 
     async def end(score: float | None, **limits: str | int) -> None:
-        for _ in range(200):
-            item = queue.take(EVALUATIONS_QUEUE, "w", [EVALUATION_ROLLOUT_KIND])
-            if item is not None:
-                break
-            await asyncio.sleep(0.05)
-        else:
-            raise AssertionError("no rollout was queued")
+        item = await taken(queue)
         queue.start(EVALUATIONS_QUEUE, item.id, "w")
         queue.finish(EVALUATIONS_QUEUE, item.id, "w", {"score": RolloutScore(score).to_json()} | limits)
 
     async def status(client: TestClient, route: str, ended: int) -> dict[str, Any]:
-        for _ in range(200):
+        async def read() -> dict[str, Any] | None:
             answer = await (await client.get(route, headers=AUTH)).json()
-            if answer["progress"]["ended"] == ended:
-                return answer
-            await asyncio.sleep(0.05)
-        raise AssertionError(f"the evaluation did not count {ended} ended rollouts")
+            return answer if answer["progress"]["ended"] == ended else None
+
+        return await async_wait_for_value(read, message=f"the evaluation did not count {ended} ended rollouts")
 
     async def run() -> None:
         # No worker runs: the test takes and ends each rollout itself, 12 rollouts of 2 tasks, 2 at once.
@@ -1042,13 +1028,11 @@ def test_an_evaluation_stops_when_too_many_of_its_ended_rollouts_fail_and_report
             assert listed[0]["progress"] == progress | {"eta_seconds": listed[0]["progress"]["eta_seconds"]}
 
             # Settling the ninth queues the eleventh rollout, which the failed evaluation then stops.
-            for _ in range(200):
+            async def one_rollout_waits() -> bool:
                 rows = (await (await client.get(f"{route}/rollouts", headers=AUTH)).json())["rollouts"]
-                if [row["state"] for row in rows].count("waiting") == 1:
-                    break
-                await asyncio.sleep(0.05)
-            else:
-                raise AssertionError("the eleventh rollout was not queued")
+                return [row["state"] for row in rows].count("waiting") == 1
+
+            await async_wait_until(one_rollout_waits, message="the eleventh rollout was not queued")
 
             # The tenth: 7 of 10 failed, over 50%. The evaluation fails, and the queued rollout is stopped.
             await end(None)
@@ -1117,10 +1101,7 @@ def test_the_end_of_an_evaluation_keeps_its_progress_and_a_list_reads_no_rollout
                 item = queue.take(EVALUATIONS_QUEUE, "w", [EVALUATION_ROLLOUT_KIND])
                 queue.finish(EVALUATIONS_QUEUE, item.id, "w", {"score": RolloutScore(1.0).to_json()})
             # No list reads the evaluation here: the end keeps the progress.
-            for _ in range(200):
-                if evaluation_reads.get("s", first).state == "finished":
-                    break
-                await asyncio.sleep(0.05)
+            await async_wait_until(lambda: evaluation_reads.get("s", first).state == "finished")
             progress = kept(first)[first]
             assert (progress["total"], progress["scored"], progress["mean_score"]) == (2, 2, 1.0)
             ended = await finished(client, first)
@@ -1250,6 +1231,10 @@ def test_the_list_reads_an_ended_evaluation_without_rollouts_once(
         return ()
 
     monkeypatch.setattr(evaluation_reads, "rollouts", no_rollouts)
+    # An evaluation that runs asks the queue for the rollouts that changed since its last read.
+    monkeypatch.setattr(
+        evaluation_reads, "running_rollouts", lambda evaluation_id, scenario: no_rollouts(evaluation_id, scenario)
+    )
 
     async def run() -> None:
         server = TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=evaluations))
@@ -1403,7 +1388,7 @@ def test_a_rollout_settles_its_evaluation_when_its_state_changes_and_not_for_a_l
 
     def settles(item: WorkItem, count: int) -> None:
         with drained:
-            assert drained.wait_for(lambda: drained_sequence >= item.changed_sequence, timeout=10), item
+            assert drained.wait_for(lambda: drained_sequence >= item.changed_sequence, timeout=30), item
         assert settled == ["e1"] * count
 
     item_id = "evaluation_rollout:e1:00000:00000"

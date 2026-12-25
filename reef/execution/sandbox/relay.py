@@ -212,6 +212,9 @@ class Relay:
         class Local(BaseHTTPRequestHandler):
             # Chunk framing makes an interrupted answer distinguishable from a complete one.
             protocol_version = "HTTP/1.1"
+            # A reply leaves in two writes or more. With Nagle's algorithm the second one waits for the client's
+            # acknowledgement of the first, which a client that waits for the reply delays by about 40 ms.
+            disable_nagle_algorithm = True
 
             def relay_request(self) -> None:
                 try:
@@ -277,6 +280,9 @@ class Relay:
 
         class Tunnel(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
+            # A reply leaves in two writes or more. With Nagle's algorithm the second one waits for the client's
+            # acknowledgement of the first, which a client that waits for the reply delays by about 40 ms.
+            disable_nagle_algorithm = True
 
             def answer(self, status: int, body: bytes = b"") -> None:
                 try:

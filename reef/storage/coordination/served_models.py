@@ -10,7 +10,7 @@ The queue messages and contracts are defined in ``reef.core.work.inference``.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Mapping, Sequence
 
 from reef.core.serving import ServedArtifact
 from reef.core.work.inference import ScenarioModel, ScheduledStop, ServePayload
@@ -119,6 +119,12 @@ class ServingRequests(ServingStatus):
     Each scenario has at most one current request. Control selects it under a control lease.
     The inference owner completes startup and stops, and recovers work after a takeover.
     """
+
+    def current_requests(self, scenarios: Sequence[str]) -> Mapping[str, WorkItem]:
+        """The ``current_request`` of each of ``scenarios`` that has one, by scenario, or an empty mapping from a store
+        that cannot read them all at once or whose read of them all failed. The caller then reads the request of each
+        scenario that it needs."""
+        return {}
 
     @abstractmethod
     def request(

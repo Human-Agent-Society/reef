@@ -213,7 +213,7 @@ class CheckpointWorker(QueueWorker):
         payload = JOB_KIND_CONTRACT.payload_of(item)
         self.queue.append_progress("jobs", item.id, self.worker_id, checkpoint(), number=0, claim=item)
         self.checkpoint_ready.set()
-        if not self.finish_allowed.wait(timeout=10):
+        if not self.finish_allowed.wait(timeout=60):
             raise TimeoutError("Control did not finish reading the checkpoint")
         if lease_lost.is_set():
             raise WorkLeaseLostError("The checkpoint worker lost its claim")
@@ -252,7 +252,7 @@ def test_control_worker_and_control_exchange_typed_work_over_http(tmp_path):
                 worker = CheckpointWorker(training)
                 execution = asyncio.create_task(asyncio.to_thread(worker.run_once))
                 try:
-                    assert await asyncio.to_thread(worker.checkpoint_ready.wait, 5)
+                    assert await asyncio.to_thread(worker.checkpoint_ready.wait, 30)
                     running = await asyncio.to_thread(control.read, "jobs", queued.id)
                     assert running is not None and running.state == "running"
                     assert JOB_KIND_CONTRACT.progress_of(running)[0].checkpoint.content == "checkpoint-content-1"
@@ -640,17 +640,17 @@ def test_long_poll_allows_another_http_request_to_submit_work(tmp_path):
                 client.post(
                     "/internal/v1/training/jobs/claim",
                     headers=headers("training", "waiting-claim"),
-                    json={"worker_id": "worker-1", "backends": ["tinker"], "wait_seconds": 3},
+                    json={"worker_id": "worker-1", "backends": ["tinker"], "wait_seconds": 20},
                 )
             )
             try:
                 await asyncio.sleep(0.15)
                 assert not poll.done()
                 submitted = await asyncio.wait_for(
-                    client.post("/internal/v1/training/jobs", headers=headers(), json=submission(job())), timeout=2
+                    client.post("/internal/v1/training/jobs", headers=headers(), json=submission(job())), timeout=10
                 )
                 assert submitted.status == 202, await submitted.text()
-                claimed = await asyncio.wait_for(poll, timeout=2)
+                claimed = await asyncio.wait_for(poll, timeout=10)
                 assert claimed.status == 200, await claimed.text()
                 assignments = (await claimed.json())["assignments"]
                 assert len(assignments) == 1 and assignments[0]["job_id"] == job().id

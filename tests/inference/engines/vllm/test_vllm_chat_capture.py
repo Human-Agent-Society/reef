@@ -11,13 +11,14 @@ import aiohttp
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
-from reef_client.provider_protocol import fold_stream, stream_events
+from reef_client.provider_protocol import SSEFrameDecoder, fold_stream, stream_events
 from tests.support.tokenizers import FakeTokenizer, TemplateTokenizer
 
 from reef.core.errors import UpstreamStatusError, inference_aborted
 from reef.harness.capture import call_answered
 from reef.inference.api.streaming import stream_record
 from reef.inference.chat_streaming import sse_failure
+from reef.inference.engines.vllm import chat as vllm_chat
 from reef.inference.engines.vllm.chat import (
     IncrementalTokenDecoder,
     ParsedToolCall,
@@ -279,7 +280,8 @@ def test_vllm_facade_streams_incremental_openai_frames() -> None:
             {"model": "served-model", "messages": [{"role": "user", "content": "hello"}], "max_tokens": 2},
         )
         assert received[0]["stream"] is True
-        frames = [frame async for frame in stream.chunks]
+        # The frames of the events that arrive together leave in one chunk.
+        frames = SSEFrameDecoder().feed(b"".join([chunk async for chunk in stream.chunks]))
         events = [json.loads(frame[len(b"data: ") :]) for frame in frames if frame != b"data: [DONE]\n\n"]
         assert frames[-1] == b"data: [DONE]\n\n"
         assert [event["choices"][0]["delta"] for event in events] == [
@@ -294,6 +296,128 @@ def test_vllm_facade_streams_incremental_openai_frames() -> None:
         assert stream.headers["Content-Type"].startswith("text/event-stream")
 
     asyncio.run(serve(generate_response(), run))
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/messages"])
+def test_a_chunk_of_events_gives_the_frames_of_its_events_with_one_thread_call(
+    monkeypatch: pytest.MonkeyPatch, path: str
+) -> None:
+    """An engine that is ahead of the relay gives several events in a chunk. The client gets the frames that it gets
+    for one event in a chunk, in fewer chunks, and the events of a chunk are decoded in one call of a thread."""
+    events = stream_events_for(generate_response(token_ids=[20, 21, 22, 23, 24, 25]))
+    encoded = [f"data: {json.dumps(event)}\n\n".encode() for event in events] + [b"data: [DONE]\n\n"]
+    monkeypatch.setattr(vllm_chat, "stream_ids", lambda: ("chat-1", "msg-1", 1))
+    decodes: list[int] = []
+    to_thread = asyncio.to_thread
+
+    async def counted(function, *arguments):
+        if function.__name__ == "decode_steps":
+            decodes.append(len(arguments[0]))
+        return await to_thread(function, *arguments)
+
+    monkeypatch.setattr(vllm_chat.asyncio, "to_thread", counted)
+
+    async def streamed(size: int) -> list[bytes]:
+        async def chunks():
+            for start in range(0, len(encoded), size):
+                yield b"".join(encoded[start : start + size])
+
+        async def fake_inference_stream(self, artifact, target_path, payload):
+            return InferenceStream(status=200, headers={}, chunks=chunks(), close=noop)
+
+        async def noop() -> None:
+            return
+
+        monkeypatch.setattr(HttpInferenceHandler, "inference_stream", fake_inference_stream)
+        backend = VLLMInferenceHandler("http://127.0.0.1:1", model_path="model", tokenizer=FakeTokenizer())
+        body = {"model": "served-model", "messages": [{"role": "user", "content": "hello"}], "max_tokens": 9}
+        stream = await backend.inference_stream(live_artifact(), path, body)
+        return [chunk async for chunk in stream.chunks]
+
+    one = asyncio.run(streamed(1))
+    one_decodes, decodes[:] = list(decodes), []
+    several = asyncio.run(streamed(4))
+    assert b"".join(several) == b"".join(one)
+    assert len(several) < len(one)
+    assert one_decodes == [1] * 6 and decodes == [4, 2]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("error", [ValueError("no such token"), RuntimeError("the tokenizer broke")])
+@pytest.mark.parametrize(
+    "failing", [(vllm_chat.IncrementalTokenDecoder, "push"), (vllm_chat.VLLMStreamCapture, "accept")]
+)
+def test_an_event_that_fails_in_a_chunk_keeps_the_text_of_the_events_before_it(
+    monkeypatch: pytest.MonkeyPatch, error: Exception, failing: tuple[type, str]
+) -> None:
+    events = stream_events_for(generate_response(token_ids=[20, 21, 22, 23]))
+    encoded = [f"data: {json.dumps(event)}\n\n".encode() for event in events]
+    monkeypatch.setattr(vllm_chat, "stream_ids", lambda: ("chat-1", "msg-1", 1))
+    step = getattr(*failing)
+    steps = 0
+
+    def failing_step(self, value):
+        nonlocal steps
+        steps += 1
+        if steps == 3:
+            raise error
+        return step(self, value)
+
+    monkeypatch.setattr(*failing, failing_step)
+
+    async def streamed(size: int) -> tuple[bytes, BaseException | None]:
+        async def chunks():
+            for start in range(0, len(encoded), size):
+                yield b"".join(encoded[start : start + size])
+
+        async def noop() -> None:
+            return
+
+        async def fake_inference_stream(self, artifact, target_path, payload):
+            return InferenceStream(status=200, headers={}, chunks=chunks(), close=noop)
+
+        monkeypatch.setattr(HttpInferenceHandler, "inference_stream", fake_inference_stream)
+        backend = VLLMInferenceHandler("http://127.0.0.1:1", model_path="model", tokenizer=FakeTokenizer())
+        body = {"model": "served-model", "messages": [{"role": "user", "content": "hello"}], "max_tokens": 9}
+        stream = await backend.inference_stream(live_artifact(), "/v1/chat/completions", body)
+        received = b""
+        try:
+            async for chunk in stream.chunks:
+                received += chunk
+        except Exception as raised:
+            return received, raised
+        return received, None
+
+    received, raised = asyncio.run(streamed(len(encoded)))
+    assert raised is error
+    texts = [
+        choice["delta"]["content"]
+        for frame in received.split(b"\n\n")
+        if frame.startswith(b"data: {")
+        for choice in json.loads(frame[6:]).get("choices", ())
+        if choice.get("delta", {}).get("content")
+    ]
+    assert len(texts) == 2
+    # The client gets the bytes that it gets for one event in each chunk: each frame once, in the same order.
+    steps = 0
+    assert asyncio.run(streamed(1)) == (received, error)
+
+
+@pytest.mark.unit
+def test_a_model_name_that_utf8_cannot_encode_fails_before_the_stream_opens(monkeypatch: pytest.MonkeyPatch) -> None:
+    opened: list[str] = []
+
+    async def fake_inference_stream(self, artifact, target_path, payload):
+        opened.append(target_path)
+        raise AssertionError("no stream opens for this request")
+
+    monkeypatch.setattr(HttpInferenceHandler, "inference_stream", fake_inference_stream)
+    backend = VLLMInferenceHandler("http://127.0.0.1:1", model_path="model", tokenizer=FakeTokenizer())
+    body = {"model": "\ud800", "messages": [{"role": "user", "content": "hello"}], "max_tokens": 9}
+    with pytest.raises(UnicodeEncodeError):
+        asyncio.run(backend.inference_stream(live_artifact(), "/v1/chat/completions", body))
+    assert opened == []
 
 
 @pytest.mark.unit

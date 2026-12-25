@@ -115,6 +115,14 @@ def closed_fields(value: Mapping[str, object], required: set[str], optional: set
         raise ValueError(f"invalid object fields: missing={sorted(missing)}, unknown={sorted(unknown)}")
 
 
+def own_object(value: JsonValue, name: str) -> dict[str, JsonValue]:
+    """``value``, a part of a value that ``object_value`` copied, when it is a JSON object; else raise ``ValueError``
+    naming the field, as ``object_value`` does."""
+    if not isinstance(value, dict):
+        raise ValueError(f"{name} must be a JSON object")
+    return value
+
+
 def task_incarnation(item: WorkItem) -> str:
     """Stable UUID for one queue ID allocation; a new creation sequence changes it."""
     identity = canonical_json(["reef-work-v1", item.queue, item.id, item.created_sequence])
@@ -131,6 +139,30 @@ def task_response(item: WorkItem, *, max_attempts: int = 3) -> dict[str, JsonVal
     integer_value(max_attempts, "max_attempts", minimum=1)
     if item.queue not in RESOURCES:
         raise ValueError("unknown queue resource")
+    return resource_fields(
+        item,
+        max_attempts,
+        object_value(item.payload, RESOURCES[item.queue].input_field),
+        None if item.result is None else object_value(item.result, "result"),
+        object_value(item.metadata, "metadata"),
+        [object_value(entry, "progress") for entry in item.progress],
+    )
+
+
+def resource_fields(
+    item: WorkItem,
+    max_attempts: int,
+    payload: JsonValue,
+    result: JsonValue,
+    metadata: JsonValue,
+    progress: JsonValue,
+) -> dict[str, JsonValue]:
+    """The resource of ``item`` (``task_response``) with ``payload``, ``result``, ``metadata`` and ``progress`` in
+    the fields that carry those four values of the item as they are. Each other field is derived from the item.
+    ``work_item`` passes None for the four to compare only the derived fields."""
+    integer_value(max_attempts, "max_attempts", minimum=1)
+    if item.queue not in RESOURCES:
+        raise ValueError("unknown queue resource")
     resource = RESOURCES[item.queue]
     charged = item.attempt_count - item.stopped_attempt_count
     terminal: JsonValue = None
@@ -142,7 +174,7 @@ def task_response(item: WorkItem, *, max_attempts: int = 3) -> dict[str, JsonVal
         resource.id_field: item.id,
         "status": item.state,
         "scenario": item.scenario,
-        resource.input_field: object_value(item.payload, resource.input_field),
+        resource.input_field: payload,
         "operation": resource.operation(item.kind),
         "incarnation": task_incarnation(item),
         "revision": item.changed_sequence,
@@ -162,9 +194,9 @@ def task_response(item: WorkItem, *, max_attempts: int = 3) -> dict[str, JsonVal
         "deferral_count": item.deferred_attempt_count,
         "terminal_reason": terminal,
         "error": item.error,
-        "result": None if item.result is None else object_value(item.result, "result"),
-        "metadata": object_value(item.metadata, "metadata"),
-        "progress": [object_value(entry, "progress") for entry in item.progress],
+        "result": result,
+        "metadata": metadata,
+        "progress": progress,
         "progress_count": len(item.progress),
         "submission_mode": item.submission_mode,
         "created_sequence": item.created_sequence,
@@ -228,7 +260,8 @@ def work_item(value: object) -> WorkItem:
     raw_progress = response["progress"]
     if not isinstance(raw_progress, list):
         raise ValueError("progress must be an array")
-    result = None if response["result"] is None else object_value(response["result"], "result")
+    # ``response`` is a copy that only this call holds, so the item takes its objects as they are.
+    result = None if response["result"] is None else own_object(response["result"], "result")
     error = response["error"]
     if error is not None and not isinstance(error, str):
         raise ValueError("error must be a string or null")
@@ -239,7 +272,7 @@ def work_item(value: object) -> WorkItem:
         id=require_text(response[resource.id_field], resource.id_field),
         scenario=require_text(response["scenario"], "scenario"),
         kind=resource.kind(require_text(response["operation"], "operation")),
-        payload=object_value(response[resource.input_field], resource.input_field),
+        payload=own_object(response[resource.input_field], resource.input_field),
         state=cast(WorkState, status),
         serial_key=None if serial_key is None else require_text(serial_key, "ordering_key"),
         available_at=number_value(response["available_at"], "available_at"),
@@ -254,17 +287,20 @@ def work_item(value: object) -> WorkItem:
             if response["lease_expires_at"] is None
             else number_value(response["lease_expires_at"], "lease_expires_at")
         ),
-        progress=tuple(object_value(entry, "progress entry") for entry in raw_progress),
+        progress=tuple(own_object(entry, "progress entry") for entry in raw_progress),
         result=result,
         error=error,
-        metadata=object_value(response["metadata"], "metadata"),
+        metadata=own_object(response["metadata"], "metadata"),
         created_sequence=integer_value(response["created_sequence"], "created_sequence", minimum=1),
         changed_sequence=integer_value(response["changed_sequence"], "changed_sequence", minimum=1),
         cancelled=response["terminal_reason"] == "cancelled",
         submission_mode=cast(Literal["append", "coalesce"], mode),
     )
-    expected = task_response(item, max_attempts=maximum)
-    projection = {field: child for field, child in response.items() if field != "lease"}
+    # The item holds the input, the result, the metadata and the progress of the response themselves, so a resource
+    # made of the item has them as the response does. Only the fields derived from the item can differ.
+    expected = resource_fields(item, maximum, None, None, None, None)
+    carried = (resource.input_field, "result", "metadata", "progress")
+    projection = {field: None if field in carried else child for field, child in response.items() if field != "lease"}
     for field in TIME_FIELDS:
         if projection[field] is not None:
             projection[field] = number_value(projection[field], field)

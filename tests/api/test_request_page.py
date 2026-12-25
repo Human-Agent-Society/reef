@@ -375,7 +375,7 @@ def holding_method(entered: Event, release: Event):
 
     def method(workspace, services):
         entered.set()
-        release.wait(30)
+        release.wait(60)
         return TreePatch(PATCH)
 
     return method
@@ -440,7 +440,7 @@ def test_the_page_follows_a_filed_request_from_proposing_to_its_result_by_a_brow
             assert [row["page_path"] for row in catalog["artifacts"]] == [
                 f"/reef/harness/artifacts/0/page?{urlencode(QUERY)}"
             ]
-            assert await asyncio.to_thread(entered.wait, 10)
+            assert await asyncio.to_thread(entered.wait, 30)
 
             # The link a browser opens: no header, the scenario and the page key in the query. The training
             # component writes the step's progress a moment after the method starts, so the page polls as a

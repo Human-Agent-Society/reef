@@ -512,7 +512,12 @@ class ItemRecordStore(RecordStore):
     def append_result(self, item: AgentRecord) -> AppendResult:
         return self.append_many([item])[0]
 
-    def append_many(self, items: Sequence[AgentRecord]) -> tuple[AppendResult, ...]:
+    def create_new(
+        self, items: Sequence[AgentRecord], *, notifies: bool
+    ) -> tuple[dict[str, AgentRecord], dict[str, StoredItem]]:
+        """Store the records of ``items`` that the scenario does not hold in one write, and with ``notifies`` give
+        them to the observers. Return the first of ``items`` with each record ID, and for each such ID the item that
+        the data store holds now, which says whether this write stored it."""
         if any(item.scenario != self.scenario for item in items):
             raise ValueError(f"the records of this store belong to scenario {self.scenario!r}")
         # A batch can give one record twice: the later one is a retry of the first.
@@ -527,8 +532,33 @@ class ItemRecordStore(RecordStore):
             )
         except ItemConflictError as error:
             raise RecordConflictError(str(error)) from error
-        stored = dict(zip(first, created, strict=True))
-        retry_ids = [result.item_id for result in created if not result.inserted]
+        if notifies:
+            # Before any read of the retried records: the items are stored now, also when such a read fails.
+            notify_accepted(
+                self.observers,
+                [AppendResult(item, True) for item, new in zip(first.values(), created, strict=True) if new.inserted],
+            )
+        return first, dict(zip(first, created, strict=True))
+
+    def store_new(self, items: Sequence[AgentRecord]) -> tuple[AppendResult | None, ...]:
+        """Store the records of ``items`` that the scenario does not hold in one write. Return
+        ``AppendResult(item, True)`` for each item that this write stored, and None for each other one: the scenario
+        held a record of its ID, or an earlier item has it. It reads no stored record, so a retry gets no receipt
+        here; ``append_many`` gives it one.
+
+        It does not give the stored records to the observers. Its caller does, with ``notify_accepted``, once it
+        kept the answers: the records can be those of several calls, and an interruption of an observer must not
+        cost another call its answer (``ItemScenarioStorage.append_record``)."""
+        _, stored = self.create_new(items, notifies=False)
+        results: list[AppendResult | None] = []
+        for item in items:
+            result = stored.pop(item.agent_record_id, None)
+            results.append(AppendResult(item, True) if result is not None and result.inserted else None)
+        return tuple(results)
+
+    def append_many(self, items: Sequence[AgentRecord]) -> tuple[AppendResult, ...]:
+        first, stored = self.create_new(items, notifies=True)
+        retry_ids = [result.item_id for result in stored.values() if not result.inserted]
         retried = (
             {item.item_id: self.record(item) for item in self.data.read_many(self.owner, retry_ids)}
             if retry_ids
@@ -542,7 +572,6 @@ class ItemRecordStore(RecordStore):
             else:
                 receipt = retried.get(f"{self.scenario}/{item.agent_record_id}", first[item.agent_record_id])
                 results.append(AppendResult(receipt, False))
-        notify_accepted(self.observers, results)
         return tuple(results)
 
     def existing_receipt(self, item: AgentRecord) -> AgentRecord | None:

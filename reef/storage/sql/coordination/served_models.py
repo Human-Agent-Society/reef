@@ -4,12 +4,14 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Mapping, Sequence
 from typing import cast
 
 from sqlalchemy import ColumnElement, and_, delete, exists, insert, not_, select
 from sqlalchemy.engine import Connection, RowMapping
+from sqlalchemy.exc import SQLAlchemyError
 
 from reef.core.messages import EmptyMessage
 from reef.core.serving import ServedArtifact
@@ -35,6 +37,9 @@ from reef.storage.sql.coordination.control_lease import SQLControlLease
 from reef.storage.sql.coordination.database import SERVED_SEQUENCE, SequenceCounter
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 from reef.storage.sql.coordination.work_queue_rows import item_from_row
+from reef.storage.sql.tables import IN_LIST_SIZE, batches
+
+logger = logging.getLogger(__name__)
 
 
 def served_from_row(row: RowMapping) -> ServedArtifact:
@@ -75,6 +80,51 @@ class SQLServedModels(ServedModelsWriter, ServingRequests):
     def current_request(self, scenario: str) -> WorkItem | None:
         with self.database.read() as connection:
             return self.request_in(connection, scenario)
+
+    def current_requests(self, scenarios: Sequence[str]) -> dict[str, WorkItem]:
+        table = self.tables.work_item
+        requests: dict[str, WorkItem] = {}
+        try:
+            with self.database.read() as connection:
+                # Each newest sequence is the first row of one scenario in the index by queue, scenario and sequence,
+                # as in ``request_in``: older requests, which a scenario keeps for days, are not read. A lookup binds
+                # five values with its limit, so a statement takes a fifth of the values of a list of ``IN_LIST_SIZE``.
+                for batch in batches(scenarios, IN_LIST_SIZE // 5):
+                    newest = [
+                        select(table.c.created_sequence)
+                        .where(
+                            table.c.queue == SERVING_QUEUE, table.c.kind == SERVING_KIND, table.c.scenario == scenario
+                        )
+                        .order_by(table.c.created_sequence.desc())
+                        .limit(1)
+                        .scalar_subquery()
+                        for scenario in batch
+                    ]
+                    sequences = {
+                        scenario: sequence
+                        for scenario, sequence in zip(batch, connection.execute(select(*newest)).one(), strict=True)
+                        if sequence is not None
+                    }
+                    if not sequences:
+                        continue
+                    rows = connection.execute(
+                        select(table).where(
+                            table.c.queue == SERVING_QUEUE, table.c.created_sequence.in_(sorted(sequences.values()))
+                        )
+                    ).mappings()
+                    for row in rows.all():
+                        if sequences.get(row["scenario"]) != row["created_sequence"]:
+                            continue
+                        try:
+                            requests[row["scenario"]] = item_from_row(row)
+                        except (ValueError, TypeError):
+                            # Left out: the publish of that scenario reads its request alone, and fails alone.
+                            logger.exception("could not read the serving request of scenario %s", row["scenario"])
+        except SQLAlchemyError:
+            # As from a store that cannot read them all at once: the caller reads the request of each scenario alone.
+            logger.exception("could not read the serving requests of %d scenarios at once", len(scenarios))
+            return {}
+        return requests
 
     def request(
         self,

@@ -52,15 +52,25 @@ def notify_committed(observers: Sequence[CommitObserver], commit: CommitRecord) 
 
 def notify_accepted(observers: Sequence[RecordObserver], results: Sequence[AppendResult]) -> None:
     """Give each record of ``results`` that was inserted for the first time to each of ``observers``, observer by
-    observer and in batch order; log an observer's error and go on."""
+    observer and in batch order; log an observer's error and go on. Another ``BaseException`` of an observer, such
+    as ``KeyboardInterrupt``, does not keep a record from the observers either: the first one is raised after the
+    last record, because the records of one write can be those of several callers."""
+    interrupts: list[BaseException] = []
     for observer in observers:
         for appended in results:
             if not appended.inserted:
                 continue
-            try:
-                observer.record_accepted(appended.item)
-            except Exception:
-                logger.exception("record observer failed on accepted record %s", appended.item.agent_record_id)
+            attempt = CloseErrors()
+            attempt.attempt(observer.record_accepted, appended.item)
+            for error in attempt.errors:
+                if isinstance(error, Exception):
+                    logger.error(
+                        "record observer failed on accepted record %s", appended.item.agent_record_id, exc_info=error
+                    )
+                else:
+                    interrupts.append(error)
+    if interrupts:
+        raise interrupts[0]
 
 
 def close_observers(observers: Sequence[CommitObserver]) -> None:

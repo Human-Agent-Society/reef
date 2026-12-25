@@ -24,9 +24,10 @@ from reef.inference.api.streaming import stream_record
 from reef.inference.chat_streaming import (
     ChatStreamRelay,
     _AnthropicEventWriter,
+    _OpenAIChunkWriter,
     remaining_tool_arguments,
     sse_failure,
-    sse_json_events,
+    sse_json_event_batches,
 )
 from reef.inference.engine_contracts import FixedEngineClients
 from reef.inference.engines.sglang.chat import NativeStreamCapture, SGLangGenerateClient, SGLangInferenceHandler
@@ -218,9 +219,63 @@ def test_native_terminal_marker_does_not_hide_a_late_failure(failure) -> None:
 
     async def run():
         with pytest.raises((ClientPayloadError, ValueError)):
-            [event async for event in sse_json_events(chunks())]
+            [events async for events in sse_json_event_batches(chunks())]
 
     asyncio.run(run())
+
+
+@pytest.mark.unit
+def test_the_events_of_a_chunk_come_as_one_list_and_those_before_a_bad_event_come_first() -> None:
+    async def read(*chunks: bytes) -> tuple[list[list[dict]], str | None]:
+        async def given():
+            for chunk in chunks:
+                yield chunk
+
+        batches = []
+        try:
+            async for events in sse_json_event_batches(given()):
+                batches.append(events)
+        except ValueError as error:
+            return batches, str(error)
+        return batches, None
+
+    first, second, third = (f'data: {{"text":"{text}"}}\n\n'.encode() for text in "abc")
+    done = b"data: [DONE]\n\n"
+    assert asyncio.run(read(first + second, b": comment\n\n", third[:9], third[9:] + done)) == (
+        [[{"text": "a"}, {"text": "b"}], [{"text": "c"}]],
+        None,
+    )
+    assert asyncio.run(read(first + b"data: 7\n\n" + second)) == (
+        [[{"text": "a"}]],
+        "native stream event must be a JSON object",
+    )
+    # An event that the last chunk leaves without its empty line is read at the end.
+    assert asyncio.run(read(first + second[:-2])) == ([[{"text": "a"}], [{"text": "b"}]], None)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("include_usage", [False, True])
+@pytest.mark.parametrize("value", ["plain", 'quote " and \\ and \n', "é 你好 \U0001f600 \x00 \u2028"])
+def test_a_delta_chunk_has_the_bytes_of_the_chunk_that_is_encoded_whole(include_usage: bool, value: str) -> None:
+    writer = _OpenAIChunkWriter('chat "1"', model="m é", created=7, include_usage=include_usage)
+    assert writer.text(value) == [writer._chunk({"content": value})]
+    assert writer.thinking(value) == [writer._chunk({"reasoning_content": value})]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("include_usage", [False, True])
+def test_a_delta_chunk_that_does_not_encode_raises_the_error_of_the_chunk_that_is_encoded_whole(
+    include_usage: bool,
+) -> None:
+    """Text with a lone surrogate has no UTF-8 form. The message of the error goes to the client and to the record,
+    and it names the position in the frame."""
+    writer = _OpenAIChunkWriter("chat-1", model="m", created=7, include_usage=include_usage)
+    for write, field in ((writer.text, "content"), (writer.thinking, "reasoning_content")):
+        with pytest.raises(UnicodeEncodeError) as whole:
+            writer._chunk({field: "ab\ud83dcd"})
+        with pytest.raises(UnicodeEncodeError) as delta:
+            write("ab\ud83dcd")
+        assert str(delta.value) == str(whole.value)
 
 
 @pytest.mark.unit
@@ -923,10 +978,11 @@ def test_streaming_anthropic_messages_emits_native_sse_and_records_the_message(t
                 },
             )
             iterator = stream.chunks.__aiter__()
-            chunks = [await anext(iterator), await anext(iterator), await anext(iterator)]
             # message_start and the first real content delta arrive while the
             # upstream generation is still blocked before its final token.
-            assert b'"type": "text_delta", "text": "ans"' in chunks[-1]
+            chunks = [await anext(iterator)]
+            while b'"type": "text_delta", "text": "ans"' not in chunks[-1]:
+                chunks.append(await anext(iterator))
             assert stream.record_response is None
             release_final.set()
             chunks.extend([chunk async for chunk in iterator])

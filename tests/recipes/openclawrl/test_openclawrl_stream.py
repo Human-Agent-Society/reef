@@ -73,7 +73,7 @@ CLEAN_REPLY = "so we take 15 minus 6 which gives 9, and to check it 9 plus 6 equ
 AI_REPLY = "**Final answer:** \n- 15 - 6 = 9\n- so the answer is 9"
 
 
-def _settled(session, timeout_s: float = 5.0):
+def _settled(session, timeout_s: float = 60.0):
     """The state once the judge's reaction has landed.
 
     /reply returns before the reaction exists so that a slow persona LLM can
@@ -164,14 +164,14 @@ class TestStudentSession:
         thread.start()
         base = f"http://{server.server_address[0]}:{server.server_address[1]}"
         try:
-            with urllib.request.urlopen(f"{base}/health", timeout=5) as response:
+            with urllib.request.urlopen(f"{base}/health", timeout=60) as response:
                 assert response.status == 200
             body = json.dumps({"text": CLEAN_REPLY}).encode()
             request = urllib.request.Request(f"{base}/reply", data=body, headers={"Content-Type": "application/json"})
-            with urllib.request.urlopen(request, timeout=5) as response:
+            with urllib.request.urlopen(request, timeout=60) as response:
                 reply = json.loads(response.read())
             assert "append" in reply["message"]
-            with urllib.request.urlopen(f"{base}/final", timeout=5) as response:
+            with urllib.request.urlopen(f"{base}/final", timeout=60) as response:
                 final = json.loads(response.read())
             assert final["reward"] == 1.0
         finally:

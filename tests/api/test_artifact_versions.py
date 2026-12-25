@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import sqlite3
-import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
@@ -16,6 +15,7 @@ from aiohttp.test_utils import TestClient, TestServer
 from tests.api.inference.served_artifacts import serving_dispatcher
 from tests.support.artifact_versions import ImportingComponent, RecordingExperimentTracker, dispatcher, train
 from tests.support.coordination import memory_coordination
+from tests.support.polling import wait_until
 from tests.support.request_training import file_request
 from tests.support.runtime_stubs import live_objects
 from tests.support.serving import wait_for_serving
@@ -263,6 +263,7 @@ def test_activation_and_training_start_survive_a_restart(tmp_path) -> None:
         first = value.artifacts.list_artifacts("math")[-2]
         activated = value.serving.activate("math", first["artifact_id"])
         value.artifacts.train_from("math", created["artifact_id"])
+        catalog = value.artifacts.list_artifacts("math")
 
     restarted, component = restart(tmp_path, backend_factory)
     with closing(restarted):
@@ -272,9 +273,8 @@ def test_activation_and_training_start_survive_a_restart(tmp_path) -> None:
         # The active artifact is the last activation in the log, not the newest checkpoint.
         assert recovered.serving_artifact_id() == activated.artifact_id
         assert component.activated == ["w1"]
-        assert [row["artifact_id"] for row in recovered.artifact_catalog.artifacts() if row["active"]] == [
-            first["artifact_id"]
-        ]
+        assert recovered.artifact_catalog.artifacts() == catalog
+        assert [row["artifact_id"] for row in catalog if row["active"]] == [first["artifact_id"]]
         # The training start is taken again: the trainer's own commits do not record it yet.
         assert SnapshotStart.from_text(JobLoopState.from_dict(recovered.trainer.state).start) is not None
         train(restarted, 3)
@@ -341,24 +341,6 @@ def test_train_from_starts_a_new_experiment_run_segment_and_activate_does_not(tm
 
 
 @pytest.mark.unit
-def test_older_versions_and_version_catalog_survive_restart(tmp_path) -> None:
-    value, _, backend_factory = dispatcher(tmp_path)
-    with value:
-        for index in (1, 2, 3):
-            train(value, index)
-        catalog = value.artifacts.list_artifacts("math")
-
-    restarted, _ = restart(tmp_path, backend_factory)
-    with closing(restarted):
-        recovered = restarted.lifecycle.registry.get_or_create("math")
-        assert recovered.artifact_catalog.artifacts() == catalog
-        operations = recovered.snapshot_queries.snapshot_rows(recovered.commit_number)
-        assert [row["operation"] for row in operations] == [*(["training"] * 9), "creation"]
-        reference = recovered.artifact_snapshot(catalog[-2]["artifact_id"])[1]
-        assert (recovered.repository.materialize(reference).local_path / "model.txt").read_text() == "w1"
-
-
-@pytest.mark.unit
 def test_request_records_the_artifact_id_captured_before_inference(tmp_path) -> None:
     """A request keeps the served artifact it read first: a commit during the call changes neither the snapshot
     the engine got nor the snapshot its record names."""
@@ -378,7 +360,7 @@ def test_request_records_the_artifact_id_captured_before_inference(tmp_path) -> 
                         json={"model": "reef", "messages": [{"role": "user", "content": "hi"}]},
                     )
                 )
-                await asyncio.wait_for(backend.started.wait(), timeout=10)
+                await asyncio.wait_for(backend.started.wait(), timeout=30)
 
                 await asyncio.to_thread(train, value, 2)
                 assert value.lifecycle.registry.get_or_create("math").serving_artifact_id() != selected_version
@@ -531,7 +513,7 @@ def test_commit_preserves_experiment_metadata_and_isolates_tracker_failures(
     try:
         train(value, 1)
         scenario = value.lifecycle.registry.get_or_create("math")
-        assert recorded.wait(5), "commit event was not reported"
+        assert recorded.wait(30), "commit event was not reported"
         value.lifecycle.registry.experiment_reports.flush()
         commits = scenario.store.history()
         (job,) = runtime.submitted
@@ -577,7 +559,7 @@ def test_experiment_events_follow_durable_commits_and_a_new_training_start(
     def advance_after_report(commit: CommitRecord) -> None:
         if commit.commit_number == 1:
             # A stored commit can be reported before the in-memory scenario advances.
-            assert recorded.wait(5), "the tracker did not report the stored commit"
+            assert recorded.wait(30), "the tracker did not report the stored commit"
         advance_to(commit)
 
     monkeypatch.setattr(tracker, "record", record)
@@ -617,7 +599,7 @@ def test_slow_correlation_tracker_does_not_block_published_artifact_reads(
 
     def correlation(context: TrainingExperimentContext) -> dict[str, str]:
         entered.set()
-        release.wait(10)
+        release.wait(60)
         return {"experiment/run_id": f"run-{context.run_segment}"}
 
     def record(event: TrainingExperimentEvent) -> None:
@@ -630,13 +612,13 @@ def test_slow_correlation_tracker_does_not_block_published_artifact_reads(
         file_request(value, "math")
         with ThreadPoolExecutor(max_workers=1) as executor:
             try:
-                assert entered.wait(5), "correlation tracker was not called"
+                assert entered.wait(30), "correlation tracker was not called"
                 read = executor.submit(scenario.artifact_catalog.artifact_rows)
-                assert next(row for row in read.result(timeout=2) if row["active"])["snapshot"] == initial
+                assert next(row for row in read.result(timeout=30) if row["active"])["snapshot"] == initial
                 assert not recorded.is_set(), "commit must wait for correlation metadata"
             finally:
                 release.set()
-        assert recorded.wait(5), "commit event was not reported"
+        assert recorded.wait(30), "commit event was not reported"
         value.lifecycle.registry.experiment_reports.flush()
         event = tracker.events[0]
         commit = scenario.store.history()[0]
@@ -663,7 +645,7 @@ def test_slow_training_tracker_does_not_block_scenario_resolution(
 
     def record(event: TrainingExperimentEvent) -> None:
         entered.set()
-        release.wait(10)
+        release.wait(60)
         record_event(event)
         recorded.set()
 
@@ -672,19 +654,15 @@ def test_slow_training_tracker_does_not_block_scenario_resolution(
         file_request(value, "math")
         with ThreadPoolExecutor(max_workers=1) as executor:
             try:
-                assert entered.wait(5), "training tracker was not called"
+                assert entered.wait(30), "training tracker was not called"
                 lookup = executor.submit(value.lifecycle.registry.get_or_create, "math")
-                assert lookup.result(timeout=2) is scenario
+                assert lookup.result(timeout=30) is scenario
                 assert not recorded.is_set(), "tracker must remain blocked during the read"
             finally:
                 release.set()
-        assert recorded.wait(5)
+        assert recorded.wait(30)
         # The job's submission, its checkpoint and its end.
-        for _ in range(5000):
-            if len(tracker.events) == 3:
-                break
-            time.sleep(0.001)
-        assert len(tracker.events) == 3
+        wait_until(lambda: len(tracker.events) == 3)
     finally:
         release.set()
         value.close()

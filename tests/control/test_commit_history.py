@@ -1176,6 +1176,58 @@ def test_snapshot_catalog_caches_projections_and_reads_history_once_per_commit(t
 
 
 @pytest.mark.unit
+def test_the_published_artifacts_follow_each_commit_and_read_no_history_between_commits(tmp_path) -> None:
+    from reef.artifact.artifact import Artifact
+
+    dispatcher = assemble_dispatcher(
+        InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
+        live=live_objects(),
+        local_artifact_dir=tmp_path / "staged",
+        scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
+        coordination=memory_coordination(),
+    ).start()
+    try:
+        scenario = dispatcher.lifecycle.registry.get_or_create("math")
+
+        def read_from_the_store() -> tuple[str, tuple[str, ...]]:
+            """What the publisher named before ``published_artifacts``: both values, each from a read of the history."""
+            active = tuple(
+                each["active"] for each in scenario.artifact_status().values() if each["active"] is not None
+            )
+            return scenario.serving_artifact_id(), active
+
+        first = scenario.serving_artifact_id()
+        assert scenario.published_artifacts() == read_from_the_store() == (first, (first,))
+        candidate = tmp_path / "v2"
+        candidate.mkdir()
+        (candidate / "model.txt").write_text("v2")
+        scenario.training_commits.commit(TrainingCommit(state=None, artifact=Artifact.local(candidate)))
+        second = scenario.serving_artifact_id()
+        assert second != first
+        assert scenario.published_artifacts() == read_from_the_store() == (second, (second,))
+        scenario.artifact_changes.activate(first)
+        assert scenario.published_artifacts() == read_from_the_store() == (first, (first,))
+
+        calls = 0
+        real_history = scenario.store.history
+        test_thread = threading.current_thread()
+
+        def counting_history():
+            nonlocal calls
+            # The dispatcher's publisher reads the history too, on its own threads: count the reads of this test.
+            if threading.current_thread() is test_thread:
+                calls += 1
+            return real_history()
+
+        scenario.store.history = counting_history
+        # Nothing was committed since the last call, so the publisher's read of an idle scenario reads no history.
+        assert scenario.published_artifacts() == (first, (first,))
+        assert calls == 0
+    finally:
+        dispatcher.close()
+
+
+@pytest.mark.unit
 def test_non_control_scenario_access_follows_activate_without_reloading(tmp_path, monkeypatch) -> None:
     from reef.artifact.artifact import Artifact
     from reef.control.scenario.access import ScenarioAccess

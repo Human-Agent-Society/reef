@@ -44,6 +44,7 @@ from reef.execution.workers import (
 )
 from reef.storage.coordination.store import instance_id
 from reef.storage.coordination.work_queue import (
+    PrefixChanges,
     WorkBacklog,
     WorkConflictError,
     WorkLeaseLostError,
@@ -79,6 +80,7 @@ __all__ = [
     "Message",
     "NewWork",
     "PostgresDataStore",
+    "PrefixChanges",
     "QueueWorker",
     "RolloutResult",
     "SQLiteDataStore",
