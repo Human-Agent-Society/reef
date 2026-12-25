@@ -65,10 +65,10 @@ class WaitingRecord:
     """One call of ``ItemScenarioStorage.append_record`` among the calls of its scenario.
 
     Values: ``record`` is the record of the call. ``leads`` is whether the call writes the waiting records, its own
-    first: the first call of a scenario does, and the others wait until ``woken`` is set, by the thread that wrote
-    before them. ``result`` is then what the store answered for ``record``, when that thread stored it. Else
-    ``leads`` says what the call does: with True it writes next; with False it appends its own record alone, because
-    the write that took it did not store it.
+    first: the first call of a scenario does, and the others wait until ``woken`` is set, by the call that wrote
+    before them, or that an interruption ended before it wrote. ``result`` is then what the store answered for
+    ``record``, when that call stored it. Else ``leads`` says what the call does: with True it writes next; with
+    False it appends its own record alone, because the write that took it did not store it.
     """
 
     record: AgentRecord
@@ -110,7 +110,7 @@ class ItemScenarioStorage(ScenarioStorage, ABC):
       with the training state of ``session``.
     - ``append_record(record)`` appends without a session: the record store needs only the scenario's owner and
       generation (``stored_records``). Calls for one scenario that come while a thread writes are written together
-      by the next write (``append_records``).
+      by the next write (``append_new_records``).
     - ``close_observers()`` closes each observer once, in order, even when an earlier close fails.
 
     Purpose: the bundled storages subclass it, and give ``observers`` to each session that ``open`` makes. Deployment
@@ -179,8 +179,8 @@ class ItemScenarioStorage(ScenarioStorage, ABC):
         not store, a retry, appends it alone and so reads the stored record itself: what that read does cannot reach
         another call. When a write of several fails, each of its calls appends its own record alone, also the call
         that wrote. So each call gets the outcome of its own record: a record that the store refuses
-        (``REFUSED_RECORD_ERRORS``) fails only its own call. Another error of the write is logged, because no call
-        gets it.
+        (``REFUSED_RECORD_ERRORS``) fails only its own call. Another error of the write is logged, because the
+        calls that append alone need not meet it again.
 
         A call from a thread that writes, such as one of an observer, appends alone, whatever its scenario: two
         threads that write cannot wait for each other. A call that ends early, as by ``KeyboardInterrupt``, at any
@@ -226,7 +226,7 @@ class ItemScenarioStorage(ScenarioStorage, ABC):
                     results = self.append_group(scenario, [call.record for call in group])
                 except GroupWriteError as failed:
                     # Each call of the group appends its own record alone. The call of a refused record gets its
-                    # error then; no call gets another error of the write.
+                    # error then; another error of the write may reach no call.
                     if not isinstance(failed.__cause__, REFUSED_RECORD_ERRORS):
                         logger.warning("%s; each of its calls appends alone", failed, exc_info=failed.__cause__)
         finally:
@@ -244,7 +244,7 @@ class ItemScenarioStorage(ScenarioStorage, ABC):
         """End the part of the call ``mine`` in the writes of ``scenario``, however the call ends.
 
         ``group`` holds the calls whose records the call took to write, its own first, and ``results`` what the
-        write answered for each; it is shorter than ``group``, or empty, when the write did not end. A call that took
+        write answered for each; it is empty when the write failed or did not run. A call that took
         a group is no writer any more, gives each other call of the group its result and wakes it, and lets the
         oldest waiting call write next. A call that still waits, because an interruption ended it, leaves the
         queue first, and when it was the one to write, the call behind it writes in its place. A call that another
@@ -275,10 +275,12 @@ class ItemScenarioStorage(ScenarioStorage, ABC):
         """Append ``record`` of ``scenario`` by itself (``append_records``), as a thread that writes: an append that
         an observer makes meanwhile does not wait."""
         writer = get_ident()
-        with self.record_writes_lock:
-            is_nested = writer in self.writing_threads
-            self.writing_threads.add(writer)
+        # True until the look: a call that ends before it must not take out what an outer write put in.
+        is_nested = True
         try:
+            with self.record_writes_lock:
+                is_nested = writer in self.writing_threads
+                self.writing_threads.add(writer)
             return self.append_records(scenario, [record])[0]
         finally:
             if not is_nested:

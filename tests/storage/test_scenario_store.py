@@ -14,7 +14,7 @@ from contextlib import closing, suppress
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
-from threading import Barrier, Event, Thread
+from threading import Barrier, Event, Thread, get_ident
 
 import pytest
 from sqlalchemy import event
@@ -1195,6 +1195,34 @@ def test_an_append_of_an_observer_during_an_append_alone_does_not_wait_for_the_w
         held.release.set()
     assert writer.ended() == AppendResult(writer.item, True)
     assert storage.record_writes == {} and storage.writing_threads == set()
+
+
+def test_an_append_alone_that_is_interrupted_before_its_write_is_no_thread_that_writes(storage) -> None:
+    class InterruptedThreads(set):
+        """The threads that write, interrupted when a thread is looked up or right after it entered."""
+
+        def __init__(self, threads: set[int], step: str) -> None:
+            super().__init__(threads)
+            self.step = step
+
+        def __contains__(self, thread: object) -> bool:
+            if self.step == "look up":
+                raise KeyboardInterrupt
+            return super().__contains__(thread)
+
+        def add(self, thread: int) -> None:
+            super().add(thread)
+            raise KeyboardInterrupt
+
+    storage.writing_threads = InterruptedThreads(set(), "enter")
+    with pytest.raises(KeyboardInterrupt):
+        storage.append_alone("math", record("i1"))
+    assert storage.writing_threads == set()
+    # In a thread that writes, the interrupted append leaves the entry of the outer write.
+    storage.writing_threads = InterruptedThreads({get_ident()}, "look up")
+    with pytest.raises(KeyboardInterrupt):
+        storage.append_alone("math", record("i1"))
+    assert storage.writing_threads == {get_ident()}
 
 
 def test_every_new_record_of_a_write_reaches_the_observers_when_an_observer_is_interrupted(storage) -> None:
