@@ -277,7 +277,9 @@ class Server(ServeState, ArtifactUpdateListener):
             self._proxy.start()
         except CaptureError as exc:
             raise ServeError(str(exc)) from exc
-        self.binding = replace(self._installed_binding, base_url=f"http://127.0.0.1:{self._proxy.port}")
+        self.binding = replace(
+            self._installed_binding, base_url=f"http://127.0.0.1:{self._proxy.port}", api_key=self._proxy.api_key
+        )
         # A crashed process leaves its mounts behind; none of them is current.
         self.mounts.clear()
         if self.self_tools:

@@ -78,17 +78,19 @@ class Calls(ModelCalls):
         pass
 
 
-def post(url: str, payload: Mapping[str, Any]) -> int:
-    request = urllib.request.Request(url, json.dumps(payload).encode(), {"Content-Type": "application/json"})
+def post(url: str, payload: Mapping[str, Any], headers: Mapping[str, str] | None = None) -> int:
+    request = urllib.request.Request(
+        url, json.dumps(payload).encode(), {"Content-Type": "application/json", **(headers or {})}
+    )
     with urllib.request.urlopen(request, timeout=10) as response:
         response.read()
         return int(response.status)
 
 
-def ask_five(url: str) -> None:
+def ask_five(url: str, headers: Mapping[str, str] | None = None) -> None:
     """Three completions and two streams, each on a connection of its own to the server under test."""
     for stream in (False, True, False, True, False):
-        assert post(url, {"model": "m", "messages": [], "stream": stream}) == 200
+        assert post(url, {"model": "m", "messages": [], "stream": stream}, headers) == 200
 
 
 def test_the_gateway_sends_its_calls_on_one_connection_and_closes_it_when_it_stops(upstream: str) -> None:
@@ -118,12 +120,12 @@ def test_the_shared_proxy_sends_the_calls_of_every_trial_on_one_connection(upstr
     proxy = SharedCaptureProxy()
     proxy.start()
     try:
-        stores = [proxy.register_trial(name, upstream=upstream, scenario="s") for name in ("t1", "t2")]
-        for name in ("t1", "t2"):
-            ask_five(f"http://127.0.0.1:{proxy.port}/t/{name}/v1/chat/completions")
+        paths = [proxy.register_trial(name, upstream=upstream, scenario="s") for name in ("t1", "t2")]
+        for path in paths:
+            ask_five(f"http://127.0.0.1:{proxy.port}{path}/v1/chat/completions")
         assert (Upstream.requests, Upstream.connections) == (10, 1)
         # Each trial still has its own calls, each with the receipt of its own answer.
-        receipts = [[turn["receipt"] for turn in store.drain()] for store in stores]
+        receipts = [[turn["receipt"] for turn in proxy.unregister_trial(name)] for name in ("t1", "t2")]
         assert receipts == [[f"rec-{n}" for n in range(1, 6)], [f"rec-{n}" for n in range(6, 11)]]
         first = proxy.pool
         kept = first.waiting[0][2]
@@ -134,7 +136,8 @@ def test_the_shared_proxy_sends_the_calls_of_every_trial_on_one_connection(upstr
     proxy.start()
     try:
         assert proxy.pool is not first
-        ask_five(f"http://127.0.0.1:{proxy.port}/t/t1/v1/chat/completions")
+        path = proxy.register_trial("t1", upstream=upstream, scenario="s")
+        ask_five(f"http://127.0.0.1:{proxy.port}{path}/v1/chat/completions")
         assert Upstream.connections == 2
     finally:
         proxy.stop()
@@ -142,9 +145,10 @@ def test_the_shared_proxy_sends_the_calls_of_every_trial_on_one_connection(upstr
 
 def test_the_proxy_of_one_rollout_closes_its_kept_connection_when_it_stops(upstream: str) -> None:
     proxy = CaptureProxy(upstream, "s")
+    key = {"Authorization": f"Bearer {proxy.api_key}"}
     proxy.start()
     try:
-        ask_five(f"http://127.0.0.1:{proxy.port}/v1/chat/completions")
+        ask_five(f"http://127.0.0.1:{proxy.port}/v1/chat/completions", key)
         assert (Upstream.requests, Upstream.connections) == (5, 1)
         first = proxy.serve_state.pool
         assert first is not None
@@ -154,7 +158,7 @@ def test_the_proxy_of_one_rollout_closes_its_kept_connection_when_it_stops(upstr
     assert kept.sock is None and len(first) == 0
     proxy.start()
     try:
-        ask_five(f"http://127.0.0.1:{proxy.port}/v1/chat/completions")
+        ask_five(f"http://127.0.0.1:{proxy.port}/v1/chat/completions", key)
         assert (Upstream.requests, Upstream.connections) == (10, 2)
         assert len(proxy.drain()) == 10
     finally:
@@ -166,9 +170,9 @@ def kept_alive(port: int) -> http.client.HTTPConnection:
     return http.client.HTTPConnection("127.0.0.1", port, timeout=10)
 
 
-def call_on(connection: http.client.HTTPConnection, path: str) -> int:
+def call_on(connection: http.client.HTTPConnection, path: str, headers: Mapping[str, str] | None = None) -> int:
     body = json.dumps({"model": "m", "messages": []})
-    connection.request("POST", path, body=body, headers={"Content-Type": "application/json"})
+    connection.request("POST", path, body=body, headers={"Content-Type": "application/json", **(headers or {})})
     response = connection.getresponse()
     response.read()
     return response.status
@@ -197,29 +201,30 @@ def test_a_call_that_arrives_after_the_gateway_stopped_leaves_no_connection_behi
 def test_a_call_that_arrives_after_the_shared_proxy_stopped_leaves_no_connection_behind(upstream: str) -> None:
     proxy = SharedCaptureProxy()
     proxy.start()
-    proxy.register_trial("t1", upstream=upstream, scenario="s")
+    path = proxy.register_trial("t1", upstream=upstream, scenario="s") + "/v1/chat/completions"
     with contextlib.closing(kept_alive(proxy.port)) as agent:
         try:
-            assert call_on(agent, "/t/t1/v1/chat/completions") == 200
+            assert call_on(agent, path) == 200
             pool = proxy.pool
             assert len(pool) == 1
         finally:
             proxy.stop()
         assert len(pool) == 0
-        assert call_on(agent, "/t/t1/v1/chat/completions") == 200
+        assert call_on(agent, path) == 200
         assert len(pool) == 0 and proxy.pool is pool
 
 
 def test_a_call_that_arrives_after_the_proxy_of_a_rollout_stopped_leaves_no_connection_behind(upstream: str) -> None:
     proxy = CaptureProxy(upstream, "s")
+    key = {"Authorization": f"Bearer {proxy.api_key}"}
     proxy.start()
     with contextlib.closing(kept_alive(proxy.port)) as agent:
         try:
-            assert call_on(agent, "/v1/chat/completions") == 200
+            assert call_on(agent, "/v1/chat/completions", key) == 200
             pool = proxy.serve_state.pool
             assert pool is not None and len(pool) == 1
         finally:
             proxy.stop()
         assert len(pool) == 0
-        assert call_on(agent, "/v1/chat/completions") == 200
+        assert call_on(agent, "/v1/chat/completions", key) == 200
         assert len(pool) == 0 and proxy.serve_state.pool is pool

@@ -6,8 +6,9 @@ and its receipt comes back here. When the verifier scores the rollout, one repor
 and digest under ``metadata.task``. A recipe's samples class turns those records into training
 samples the way it does for any report. The agent is the caller's choice: any name Harbor knows
 (``terminus-2`` unless told otherwise) or an import path, with the served model and the proxy filled
-into the ``{model}``, ``{base_url}`` and ``{api_key}`` placeholders of its configuration. The proxy
-listens on the host's loopback, which an agent running in the host process reaches; an agent that runs
+into the ``{model}``, ``{base_url}`` and ``{api_key}`` placeholders of its configuration. The base URL
+includes the trial's private route. The proxy listens on the host's loopback, which an agent running
+in the host process reaches; an agent that runs
 inside the task container (Harbor's installed agents) needs ``agent_host``, an address of this host the
 container can reach, and the proxy then listens on every interface.
 """
@@ -56,7 +57,7 @@ DEFAULT_AGENT: Mapping[str, object] = {
 #: The import path of Terminus 2 whose run ends for the verifier when its context is full, instead of failing
 #: (``ContextEndedTerminus2``). It takes the configuration of ``DEFAULT_AGENT``.
 CONTEXT_ENDED_TERMINUS = "reef.harness.harbor.terminus:ContextEndedTerminus2"
-#: What the agent presents as its key: the proxy replaces it with Reef's bearer, so no trial directory holds the token.
+#: A placeholder for SDKs that require a key. The trial's private URL authorizes access to the proxy.
 PLACEHOLDER_API_KEY = "reef"
 #: The file of a task directory that holds the task's own extra instructions.
 TASK_EXTRA_INSTRUCTIONS_FILE = "extra_instructions.md"
@@ -766,7 +767,7 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
         """Run the trial ``rollout_id`` through the shared capture proxy that sends calls to ``model`` on to
         ``inference_url``, or to ``reef_url`` when it is None; return its row and the captured calls."""
         with self.shared_capture_proxy() as proxy:
-            proxy.register_trial(
+            proxy_path = proxy.register_trial(
                 rollout_id,
                 upstream=inference_url if inference_url is not None else self.reef_url,
                 scenario=self.scenario,
@@ -777,7 +778,7 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
                 keeps_bodies=self.keeps_turns or not self.is_unrecorded,
             )
             try:
-                base_url = f"http://{self.agent_host or '127.0.0.1'}:{proxy.port}/t/{rollout_id}"
+                base_url = f"http://{self.agent_host or '127.0.0.1'}:{proxy.port}{proxy_path}"
                 agent = bound_agent(self.agent, model=model, base_url=base_url, api_key=PLACEHOLDER_API_KEY)
                 row = await self.lab.run(task_path, agent, key=rollout_id, tags=tags, overrides=overrides)
             finally:
