@@ -194,9 +194,16 @@ def test_a_model_call_reaches_the_binding_and_an_observer_gets_it_whole(provider
 
 
 @pytest.mark.parametrize(
-    ("header", "body"), [("Transfer-Encoding: chunked", b"0\r\n\r\n"), ("Content-Length: 2", b"{}")]
+    ("header", "body", "route", "status"),
+    [
+        ("Transfer-Encoding: chunked", b"0\r\n\r\n", "/tools", 200),
+        ("Transfer-Encoding: chunked", b"0\r\n\r\n", "/v1/models", 404),
+        ("Transfer-Encoding:\r\nTransfer-Encoding: chunked", b"0\r\n\r\n", "/tools", 200),
+        ("Content-Length: 2", b"{}", "/tools", 200),
+        ("Content-Length: 0\r\nContent-Length: 2", b"{}", "/tools", 400),
+        ("Content-Length: two", b"{}", "/tools", 400),
+    ],
 )
-@pytest.mark.parametrize(("route", "status"), [("/tools", 200), ("/v1/models", 404)])
 def test_a_get_with_a_body_gets_one_answer_and_the_connection_closes(header, body, route, status):
     gateway = AgentGateway(ModelBinding("http://127.0.0.1:1", "bound", "key", api="openai"), Calls(cap=1), (Echo(),))
     gateway.start()
@@ -221,8 +228,8 @@ def test_a_get_without_a_body_keeps_the_connection_open():
     client = http.client.HTTPConnection("127.0.0.1", gateway.port, timeout=10)
     try:
         path = urlsplit(f"{gateway.base_url}/tools").path
-        for _ in range(2):
-            client.request("GET", path)
+        for headers in ({}, {"Content-Length": "0"}, {}):
+            client.request("GET", path, headers=headers)
             answer = client.getresponse()
             assert (answer.status, answer.getheader("Connection")) == (200, None)
             assert [tool["name"] for tool in json.loads(answer.read())["tools"]] == ["echo"]

@@ -187,8 +187,14 @@ class AgentGateway:
                 gateway.post(self, path[len(prefix) :], payload)
 
             def do_GET(self) -> None:
-                if self.headers.get("Transfer-Encoding") or self.headers.get("Content-Length", "0") != "0":
-                    # A body of a GET stays unread, so the connection cannot serve another request.
+                try:
+                    has_body = "Transfer-Encoding" in self.headers or parse_content_length(self.headers) > 0
+                except ValueError as exc:
+                    self.close_connection = True
+                    respond(self, 400, {"error": str(exc)})
+                    return
+                if has_body:
+                    # The body stays unread, so the connection cannot serve another request.
                     self.close_connection = True
                 path, _, query = self.path.partition("?")
                 if not secrets.compare_digest(path[: len(prefix)], prefix):
