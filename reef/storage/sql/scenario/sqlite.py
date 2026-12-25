@@ -11,7 +11,7 @@ import shutil
 import time
 import uuid
 from collections import OrderedDict
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from threading import RLock
@@ -22,6 +22,7 @@ from sqlalchemy.engine import Connection
 from sqlalchemy.exc import DatabaseError, OperationalError
 from sqlalchemy.pool import NullPool
 
+from reef.core.closing import CloseErrors
 from reef.core.errors import ScenarioDeletedError
 from reef.core.trainer_stores import TrainerStores
 from reef.storage.data.local_tasks import LocalTaskFileStore
@@ -605,6 +606,18 @@ class SQLiteScenarioStorage(ItemScenarioStorage):
             destination = self._directory / "archived" / f"{key}-{stamp}-{uuid.uuid4().hex}"
             moved: list[str] = []
             database = paths[0]
+            if not database.exists():
+                # An archive that stopped after it moved the database left one or both WAL files, which another
+                # service can hold open with committed frames. They go beside that database: the newest archive that
+                # has the database and none of the files left here.
+                left = [path.name for path in paths[1:] if path.exists()]
+                earlier = sorted(
+                    path
+                    for path in (self._directory / "archived").glob(f"{key}-*")
+                    if (path / database.name).exists() and not any((path / name).exists() for name in left)
+                )
+                if earlier:
+                    destination = earlier[-1]
             for path in paths:
                 if not path.exists():
                     continue
@@ -640,27 +653,17 @@ class SQLiteScenarioStorage(ItemScenarioStorage):
                 self._memory_anchors.clear()
                 cached_databases = [database for _, database in self.settings_databases.values()]
                 self.settings_databases.clear()
-                errors: list[BaseException] = []
-
-                def _close(step: Callable[[], object]) -> None:
-                    try:
-                        step()
-                    except BaseException as exc:
-                        errors.append(exc)
-
-                try:
-                    for _, anchor in anchors:
-                        _close(anchor.close)
-                    for database in cached_databases:
-                        _close(database.close)
-                    if self._owns_data:
-                        # The data store shares the task file store, so it closes first.
-                        _close(self.data.close)
-                    _close(self.task_files.close)
-                finally:
-                    self.close_observers()
-                if errors:
-                    raise errors[0]
+                errors = CloseErrors()
+                for _, anchor in anchors:
+                    errors.attempt(anchor.close)
+                for database in cached_databases:
+                    errors.attempt(database.close)
+                if self._owns_data:
+                    # The data store shares the task file store, so it closes first.
+                    errors.attempt(self.data.close)
+                errors.attempt(self.task_files.close)
+                errors.attempt(self.close_observers)
+                errors.raise_first()
 
     def _ensure_open(self) -> None:
         if self._closed:

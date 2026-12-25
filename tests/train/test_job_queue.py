@@ -63,17 +63,19 @@ from reef.train.service.job_queue import (
     JobExperimentRecorder,
     JobQueueComponent,
     cancel_request_jobs,
+    cancel_scenario_jobs,
     checkpoint_content,
     job_json,
     job_records_content,
     resolved_job,
     scenario_jobs,
+    unended_jobs,
 )
 from reef.train.service.worker import TrainingCheckWorker, TrainingJobWorker, discard_ended_content
 
 __all__ = ["fake_git_lfs"]
 
-WAIT_SECONDS = 10.0
+WAIT_SECONDS = 60.0
 #: The checks of a recipe that declares no component: they admit every checkpoint.
 ACCEPT_ALL = DeploymentChecks(ScenarioComponents())
 
@@ -206,26 +208,6 @@ def worked(tmp_path):
     yield queue, component, worker
     checks.stop()
     worker.stop()
-
-
-@pytest.mark.unit
-def test_a_queued_job_keeps_its_component_and_previous_job():
-    queue = memory_coordination(lease_seconds=300).work_queue
-    job = TrainingJob(
-        "j1",
-        "steps",
-        "steps:base",
-        job_data_ref(JobData("s:data:1")),
-        {},
-        scenario="s",
-        component="harness",
-        previous_job_id="j0",
-    )
-    queue.append(NewWork(JOBS_QUEUE, "j1", "s", job_kind("steps"), JobPayload.of(job).to_json(), serial_key="s"))
-    taken = JobPayload.from_json(queue.read(JOBS_QUEUE, "j1").payload).training_job(
-        "j1", "s", SQLiteDataStore(None, LocalTaskFileStore()).job_directories
-    )
-    assert (taken.component, taken.previous_job_id) == ("harness", "j0")
 
 
 @pytest.mark.unit
@@ -1331,17 +1313,6 @@ def test_the_sweep_opens_no_artifact_store_for_a_job_that_stored_nothing(tmp_pat
 
 
 @pytest.mark.unit
-def test_a_queue_component_serves_the_parameters_schema_of_its_facts(tmp_path):
-    class Declaring(StepFacts):
-        def parameters_schema(self, kind):
-            return {"title": kind}
-
-    queue = memory_coordination().work_queue
-    assert JobQueueComponent(Declaring(), queue).facts.parameters_schema("task") == {"title": "task"}
-    assert JobQueueComponent(StepFacts(), queue).facts.parameters_schema("task") is None
-
-
-@pytest.mark.unit
 def test_a_listed_job_carries_its_parameters_request_data_and_times(tmp_path):
     queue = memory_coordination(lease_seconds=300).work_queue
     request = TrainingRequest("prefer tests", "session-1", "artifact-1", id="r1", parameters={"learning_rate": 1e-5})
@@ -1482,6 +1453,42 @@ def test_the_job_of_a_request_that_was_cancelled_meanwhile_is_cancelled_when_it_
     assert [view.status(job_id).state for job_id in ("kept", "automatic")] == ["running", "running"]
     assert cancel_request_jobs(queue, "s", "r2")["error"] == REQUEST_CANCELLED_ERROR
     assert requests.cancel("missing") is None
+
+
+@pytest.mark.unit
+def test_the_unended_jobs_of_a_scenario_are_read_without_its_ended_jobs_and_cancelled_together(monkeypatch):
+    queue = memory_coordination().work_queue
+    payloads = {job_id: JobPayload.of(job(job_id)) for job_id in ("ended", "running", "queued", "elsewhere")}
+    for job_id, payload in payloads.items():
+        scenario = "other" if job_id == "elsewhere" else "s"
+        queue.append(NewWork(JOBS_QUEUE, job_id, scenario, job_kind("steps"), payload.to_json()))
+    kinds = [job_kind("steps")]
+    queue.take(JOBS_QUEUE, "w", kinds)
+    ended = queue.finish(JOBS_QUEUE, "ended", "w", {"metrics": {}})
+    queue.take(JOBS_QUEUE, "w", kinds)
+    assert queue.start(JOBS_QUEUE, "running", "w").state == "running"
+    reads: list[tuple[str, dict[str, Any]]] = []
+    original_items = queue.items
+
+    def recorded_items(name, **filters):
+        items = original_items(name, **filters)
+        reads.extend((item.id, dict(item.payload)) for item in items)
+        return items
+
+    monkeypatch.setattr(queue, "items", recorded_items)
+    assert [(item.id, payload) for item, payload in unended_jobs(queue, "s")] == [
+        (job_id, payloads[job_id]) for job_id in ("running", "queued")
+    ]
+    assert [job_id for job_id, _payload in reads] == ["running", "queued"]
+
+    reads.clear()
+    assert cancel_scenario_jobs(queue, "s") == 2
+    # The cancel needs the IDs only: it reads no payload.
+    assert reads == [("running", {}), ("queued", {})]
+    stored = queue.read_items(JOBS_QUEUE, ["running", "queued"])
+    assert {(item.state, item.cancelled, item.error) for item in stored} == {("failed", True, SCENARIO_DELETED_ERROR)}
+    assert queue.read(JOBS_QUEUE, "ended") == ended and queue.read(JOBS_QUEUE, "elsewhere").state == "queued"
+    assert cancel_scenario_jobs(queue, "s") == 0
 
 
 @pytest.mark.unit

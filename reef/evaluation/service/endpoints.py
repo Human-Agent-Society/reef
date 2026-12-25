@@ -24,7 +24,7 @@ from reef.core.evaluation.calls import EvaluationCall, EvaluationTrajectory
 from reef.core.serving import ServedArtifact
 from reef.core.work.evaluation import EvaluationRollout
 from reef.evaluation.service.artifact_endpoint import ArtifactEndpoint, ProviderCooldowns
-from reef.evaluation.service.artifact_endpoint_server import ArtifactCallResponder, SharedArtifactEndpointHost
+from reef.evaluation.service.artifact_endpoint_server import SharedArtifactEndpointHost
 from reef.execution.workers import ItemDeferredError
 from reef.inference.contracts import InferenceRuntime
 from reef.protocol.base import ReefError
@@ -267,10 +267,6 @@ class LocalCandidateEndpoints(CandidateEndpoints):
             session_key=session_key,
             serving_config=rollout.serving_config,
         )
-        if not isinstance(endpoint, ArtifactCallResponder):
-            with endpoint as entered:
-                yield CandidateEndpoint(entered.url, None)
-            return
         host = self.ensure_shared_host()
         endpoint_id, url = host.register(endpoint)
         try:

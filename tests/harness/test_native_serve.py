@@ -47,6 +47,7 @@ from reef.harness.capture import CaptureProxy, SharedCaptureProxy
 from reef.harness.runners.native import serve, serve_types
 from reef.harness.runners.native.__main__ import main
 from reef.harness.runners.native.artifact_client import ArtifactClient, ArtifactClientError, EventWriter, HeadWatch
+from reef.harness.runners.native.host import NativeHost
 from reef.harness.runners.native.serve import Server
 from reef.harness.runners.native.serve_types import HARNESS_SNAPSHOT_FILE, ServeError
 from reef.harness.tree.checks import NATIVE_RESERVED_TOOL_NAMES
@@ -954,7 +955,7 @@ def test_out_of_order_release_is_discarded_and_stop_waits_for_prepare(tmp_path: 
         release_r2 = threading.Event()
         real_prepare = server.prepare_manifest
 
-        def controlled_prepare(pending):
+        def controlled_prepare(pending: serve._Pending) -> dict[str, Any] | tuple[dict[str, Any], HarnessTree]:
             if pending.artifact_id == "r2":
                 entered_r2.set()
                 release_r2.wait(timeout=5.0)
@@ -981,7 +982,7 @@ def test_out_of_order_release_is_discarded_and_stop_waits_for_prepare(tmp_path: 
         entered_bad = threading.Event()
         release_bad = threading.Event()
 
-        def failing_prepare(pending):
+        def failing_prepare(pending: serve._Pending) -> dict[str, Any] | tuple[dict[str, Any], HarnessTree]:
             if pending.artifact_id == "missing":
                 entered_bad.set()
                 release_bad.wait(timeout=5.0)
@@ -1004,7 +1005,7 @@ def test_out_of_order_release_is_discarded_and_stop_waits_for_prepare(tmp_path: 
         entered_stop = threading.Event()
         release_stop = threading.Event()
 
-        def stop_prepare(pending):
+        def stop_prepare(pending: serve._Pending) -> dict[str, Any] | tuple[dict[str, Any], HarnessTree]:
             entered_stop.set()
             release_stop.wait(timeout=5.0)
             return real_prepare(pending)
@@ -1035,7 +1036,7 @@ def test_an_idle_mount_loads_the_native_modules_under_the_turn_lock(tmp_path: Pa
         lock_held_at_build: list[bool] = []
         real_build = server.build_host
 
-        def recording_build(tree):
+        def recording_build(tree: HarnessTree) -> tuple[NativeHost, Path]:
             lock_held_at_build.append(server._turn_lock.locked())
             return real_build(tree)
 
@@ -1052,7 +1053,7 @@ def test_a_mount_requeued_behind_a_turn_reuses_its_fetched_manifest(tmp_path: Pa
         fetched: list[str] = []
         real_fetch = server.client.fetch
 
-        def counting_fetch(artifact_id):
+        def counting_fetch(artifact_id: str | None = None) -> dict[str, Any]:
             fetched.append(artifact_id)
             return real_fetch(artifact_id)
 
@@ -1060,7 +1061,7 @@ def test_a_mount_requeued_behind_a_turn_reuses_its_fetched_manifest(tmp_path: Pa
         real_prepare = server.prepare_manifest
         turn_started = []
 
-        def prepare_then_start_turn(pending):
+        def prepare_then_start_turn(pending: serve._Pending) -> dict[str, Any] | tuple[dict[str, Any], HarnessTree]:
             prepared = real_prepare(pending)
             if not turn_started:
                 # A turn takes the lock while the manifest is fetched, so the mount waits in the queue.
@@ -1088,7 +1089,7 @@ def test_a_mount_requeued_after_the_last_drain_of_another_mount_lands(tmp_path: 
         requeued: list[serve._Pending] = []
         real_drain = server._drain_pending
 
-        def drain_then_requeue():
+        def drain_then_requeue() -> None:
             real_drain()
             if not requeued:
                 # A second preparation puts its request back while this mount still holds the turn lock.

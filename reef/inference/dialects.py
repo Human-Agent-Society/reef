@@ -30,7 +30,7 @@ from reef_client.provider_protocol import SSE_DONE, SSEFrameDecoder, frame_data
 
 from reef.core.errors import INFERENCE_ABORT_ERROR, UpstreamStatusError, inference_aborted
 from reef.inference.anthropic import strip_billing_header_blocks
-from reef.inference.chat_streaming import sse_failure
+from reef.inference.chat_streaming import sse_failure, sse_frame
 from reef.inference.contracts import InferenceHandler
 from reef.inference.types import InferenceArtifact, InferenceStream
 from reef.protocol.base import JsonValue
@@ -578,7 +578,7 @@ class DeltaBatch:
         delta = {name: text if name != "tool_calls" else [{"index": index, "function": {"arguments": text}}]}
         event = {**self.event, "choices": [{"index": 0, "delta": delta, "finish_reason": None}]}
         self.key, self.parts = None, []
-        return f"data: {json.dumps(event, ensure_ascii=False)}\n\n".encode()
+        return sse_frame(event)
 
 
 class ChatFrames(httpx.AsyncByteStream):
@@ -623,7 +623,7 @@ def requested_tokens(chat: Mapping[str, Any]) -> dict[str, Any]:
 
 def event_bytes(event: Mapping[str, Any]) -> bytes:
     """The Server-Sent Events frame of ``event``, whose ``type`` names it."""
-    return f"event: {event['type']}\ndata: {json.dumps(event, ensure_ascii=False, separators=(',', ':'))}\n\n".encode()
+    return sse_frame(event, event=str(event["type"]), compact=True)
 
 
 # -- Dialects -----------------------------------------------------------------

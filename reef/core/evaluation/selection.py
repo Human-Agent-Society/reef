@@ -37,14 +37,6 @@ class EvaluationResult:
         if not isinstance(self.evaluator_version, str) or not self.evaluator_version:
             raise ValueError("evaluator_version must be a non-empty string")
 
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "evaluator": self.evaluator,
-            "evaluator_version": self.evaluator_version,
-            "metrics": dict(self.metrics),
-            "metadata": dict(self.metadata),
-        }
-
 
 @dataclass(frozen=True)
 class SelectionDecision:
@@ -63,15 +55,6 @@ class SelectionDecision:
             raise ValueError("policy must be a non-empty string")
         if not isinstance(self.reason, str) or not self.reason:
             raise ValueError("reason must be a non-empty string")
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "selected": self.selected,
-            "policy": self.policy,
-            "reason": self.reason,
-            "evaluation": self.evaluation.to_dict(),
-            "metrics": dict(self.metrics),
-        }
 
 
 class CandidateSelector(ABC):

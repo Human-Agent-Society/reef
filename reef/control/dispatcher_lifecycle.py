@@ -39,7 +39,8 @@ class DispatcherLifecycle(ScenarioLifecycle, ControlInstance):
     """Own scenario loading, replacement, deletion and training workers for one process.
 
     Service assembly builds this service as the lifecycle listener of its ScenarioRegistry (registry).
-    The registry uses the supplied scenario factory, admission policy and implicit creation setting.
+    The registry uses the supplied scenario factory, admission policy, implicit creation setting, deployment queue
+    and work retention.
     ScenarioAccess (access) and LocalTrainingWorkers (local_workers) use this registry. The workers
     start held and report to TrainingErrors (errors). ScenarioCandidates (candidates) and ScenarioWork (work) share
     access and the optional data store. Candidates also read the routes in served_models. Work also uses local_workers and the deployment queue.
@@ -59,10 +60,16 @@ class DispatcherLifecycle(ScenarioLifecycle, ControlInstance):
         data_store: DataStore | None,
         admission: ScenarioAdmission | None,
         allow_implicit_creation: bool,
+        work_retention_seconds: float,
         runs_control: bool,
     ) -> None:
         self.registry = ScenarioRegistry(
-            factory, lifecycle=self, allow_implicit_creation=allow_implicit_creation, admission=admission
+            factory,
+            lifecycle=self,
+            queue=queue,
+            work_retention_seconds=work_retention_seconds,
+            allow_implicit_creation=allow_implicit_creation,
+            admission=admission,
         )
         self.access = ScenarioAccess(self.registry, runs_control=runs_control)
         self.candidates = ScenarioCandidates(self.access, data_store, served_models)
@@ -151,6 +158,7 @@ class DispatcherLifecycle(ScenarioLifecycle, ControlInstance):
           next sweep.
 
         The item goes before the mark, so a stop between them leaves a whole scenario, whose item the sweep ends.
+        Every process also relies on that order to learn of the mark (``ScenarioRegistry.was_deleted``).
         A stop after the mark leaves a deleted scenario whose item the sweep finishes. Return ``{"scenario",
         "archived"}``, where ``archived`` names the archive of the registration.
         """

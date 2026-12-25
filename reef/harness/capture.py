@@ -389,12 +389,76 @@ class TrialCaptureRoute:
     timeout_s: float = 7200.0
 
 
+class TrialCallRelay(Relay):
+    """The relay of one call of a trial through ``SharedCaptureProxy``, which keeps the call in the trial's store.
+
+    Values: ``store`` is the trial's ``TaggedStore``. ``path`` is the path and query of the call upstream.
+    ``request`` is the JSON body of a call that the store keeps, or None for a call that it does not keep.
+    ``client_stream`` tells whether the client asked for a stream. ``started`` is the ``time.monotonic()`` at the
+    start of the call, and ``recorded`` is true once the call is in ``store``.
+    Purpose: the shared handler relays each call with one, and gives ``record_answer`` to ``forward`` as its
+    ``on_exchange``. A kept call lands in ``store`` once, before the client has the end of its answer: an answer that
+    ended, as the upstream gave it (``record_answer``), or a call whose upstream did not answer or stopped in its
+    stream, as status 502 with the body ``{"error": {"message": <why>}}`` (``reply_error``, ``stream_error``). So
+    an agent that tries a failed call again finds the failure in the store before its later call.
+    """
+
+    def __init__(
+        self,
+        client: BaseHTTPRequestHandler,
+        *,
+        timeout_s: float,
+        store: TaggedStore,
+        path: str,
+        request: dict[str, Any] | None,
+        client_stream: bool,
+    ) -> None:
+        super().__init__(client, timeout_s=timeout_s)
+        self.store = store
+        self.path = path
+        self.request = request
+        self.client_stream = client_stream
+        self.started = time.monotonic()
+        self.recorded = False
+
+    def record(self, status: int, response: dict[str, Any] | None, receipt: str | None, duration_s: float) -> None:
+        """Keep the call with ``status``, ``response``, ``receipt`` and ``duration_s`` in ``store``, once. Do nothing
+        for a call that the store does not keep, or that it already has."""
+        if self.request is None or self.recorded:
+            return
+        self.recorded = True
+        self.store.add(
+            CapturedTurn("", self.path, status, self.request, response, receipt, self.client_stream, duration_s)
+        )
+
+    def record_answer(self, exchange: Exchange) -> None:
+        """Keep ``exchange``, an answer of the upstream that ended."""
+        self.record(exchange.status, exchange.response, exchange.receipt, exchange.duration_s)
+
+    def reply_error(self, status: int, message: str) -> None:
+        """Keep the failed call, then give the client ``status`` with the error ``message``, also when the store's
+        observer raises. Its error then reaches the request handler."""
+        try:
+            self.record(status, {"error": {"message": message}}, None, time.monotonic() - self.started)
+        finally:
+            super().reply_error(status, message)
+
+    def stream_error(self, message: str, status: int = 502) -> None:
+        """Keep the failed call, then give the client the error event of ``message``, also when the store's observer
+        raises. After an answer that ended, the store already has the call, with its own status."""
+        try:
+            self.record(status, {"error": {"message": message}}, None, time.monotonic() - self.started)
+        finally:
+            super().stream_error(message, status)
+
+
 class SharedCaptureProxy(BaseCaptureProxy):
     """One in-process HTTP capture proxy shared by concurrent trials via ``/t/<trial_id>/<key>/...`` routes.
 
     Values: ``routes`` maps active ``trial_id`` strings to ``TrialCaptureRoute`` objects guarded by ``routes_lock``.
     Purpose: ``TaskRolloutRunner`` keeps one server open across a batch of rollouts, registering and draining each
     trial independently so N concurrent trials use one listening socket and zero per-trial server start/stop loops.
+    Each call to a model route lands in the store of its trial (``TrialCallRelay``).
     """
 
     def __init__(self, *, listen_host: str = "127.0.0.1") -> None:
@@ -458,29 +522,23 @@ class SharedCaptureProxy(BaseCaptureProxy):
                 if raw is not None:
                     headers["Content-Length"] = str(len(raw))
 
-                def record_exchange(exchange: Exchange) -> None:
-                    if request_route_path in route.capture_paths and body_json is not None:
-                        route.store.add(
-                            CapturedTurn(
-                                session_id="",
-                                path=forward_path,
-                                status=exchange.status,
-                                request=body_json,
-                                response=exchange.response,
-                                receipt=exchange.receipt,
-                                client_stream=client_stream,
-                                duration_s=exchange.duration_s,
-                            )
-                        )
-
-                Relay(self, timeout_s=route.timeout_s).forward(
+                captured = request_route_path in route.capture_paths and body_json is not None
+                relay = TrialCallRelay(
+                    self,
+                    timeout_s=route.timeout_s,
+                    store=route.store,
+                    path=forward_path,
+                    request=body_json if captured else None,
+                    client_stream=client_stream,
+                )
+                relay.forward(
                     self.command,
                     route.upstream_root + forward_path,
                     raw,
                     headers,
                     client_stream=client_stream,
                     include_usage=include_usage,
-                    on_exchange=record_exchange,
+                    on_exchange=relay.record_answer,
                 )
 
             def do_GET(self) -> None:

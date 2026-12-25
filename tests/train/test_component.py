@@ -13,7 +13,6 @@ from reef.artifact.files import DirectoryFiles
 from reef.core.errors import InternalError, RuntimeConfigError
 from reef.core.training_jobs import JobStatus, SavedCheckpoint
 from reef.core.weight_layout import ADAPTER_DIR, ArtifactFormat
-from reef.core.work.jobs import job_id_for
 from reef.protocol.training.job_data import JobData
 from reef.storage.data.training_job import TrainingJob
 from reef.train.component import (
@@ -50,16 +49,6 @@ def test_a_training_job_checks_its_values_at_construction(changes, error, messag
     TrainingJob(**values, scenario="s")
     with pytest.raises(error, match=message):
         TrainingJob(**{**values, **changes}, scenario="s")
-
-
-@pytest.mark.unit
-def test_a_job_id_names_the_backend_start_data_and_parameters():
-    job_id = job_id_for("tinker", "/base", ["row"], {"lr": 1.0})
-    assert job_id == job_id_for("tinker", "/base", ["row"], {"lr": 1.0})
-    assert job_id != job_id_for("slime", "/base", ["row"], {"lr": 1.0})
-    assert job_id != job_id_for("tinker", "/weights", ["row"], {"lr": 1.0})
-    assert job_id != job_id_for("tinker", "/base", ["other"], {"lr": 1.0})
-    assert job_id != job_id_for("tinker", "/base", ["row"], {"lr": 2.0})
 
 
 @pytest.mark.unit

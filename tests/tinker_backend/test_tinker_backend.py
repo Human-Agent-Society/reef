@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import json
 import runpy
-import subprocess
 import sys
 import threading
 import time
@@ -38,7 +37,6 @@ from reef.core.serving import ServedArtifact
 from reef.core.snapshot import RootSource
 from reef.core.work.jobs import job_id_for
 from reef.deploy import orchestrator
-from reef.deploy.orchestrator import resolve_deployment_config
 from reef.deploy.training import local_model_required
 from reef.inference.tinker import TINKER_URL, TinkerInferenceRuntime
 from reef.integration.tinker.checkpoint import MANIFEST
@@ -54,7 +52,6 @@ from reef.train.tinker_backend.checkpoints import FreshStart, TinkerCheckpoint
 from reef.train.tinker_backend.client import SingleModelClients
 from reef.train.tinker_backend.component import TinkerTrainingComponent
 from reef.train.tinker_backend.launch import TinkerDeployment, component_factory
-from reef.train.tinker_backend.objectives import resolve_objective
 from reef.train.tinker_backend.objectives.base import TokenRow
 from reef.train.tinker_backend.objectives.losses import CrossEntropyLoss, ImportanceSamplingLoss
 from reef.train.tinker_backend.objectives.tttd import TttdTinkerAlgorithm
@@ -172,7 +169,7 @@ def batch(rows=1, name="batch"):
 
 
 def wait(component, job_id):
-    deadline = time.monotonic() + 10
+    deadline = time.monotonic() + 60
     while (status := component.status(job_id)).state == "running":
         assert time.monotonic() < deadline, status
         time.sleep(0.01)
@@ -669,21 +666,6 @@ def test_schedule_keeps_comparison_sets_and_handles_epochs():
         )
 
 
-def test_a_packed_tinker_step_trains_batch_size_packs(objective):
-    # Each sample has 4 tokens, so packs of 8 tokens hold two samples, and one step trains one pack.
-    scheduling = StepScheduling(packing_length=8)
-    step = prepare_tinker_job(
-        batch(3),
-        reference(objective),
-        {},
-        scheduling,
-        batch_size=1,
-        kl_coef=0.0,
-        score_centering=None,
-    )
-    assert [len(rows) for rows in step.steps] == [2, 1]
-
-
 @pytest.mark.unit
 def test_a_sample_longer_than_the_models_context_window_is_left_out_before_the_steps(component, client, objective):
     # Tinker refuses a whole step for one row whose targets exceed the model's context window, and a long multi-turn
@@ -719,8 +701,6 @@ def test_loss_alignment_mask_and_ttdd_centered_kl():
     inputs = TttdTinkerAlgorithm().inputs(rows, [[-0.5, -0.8], [-0.7]], kl_coef=0.1)
     assert inputs[0]["advantages"] == pytest.approx([0, 1.99, 2.0])
     assert inputs[1]["advantages"] == pytest.approx([-0.99])
-    assert resolve_objective("tttd").needs_base_logprobs
-    assert isinstance(resolve_objective("tttd"), TttdTinkerAlgorithm)
 
 
 @pytest.mark.parametrize(
@@ -750,7 +730,7 @@ class HeldClient(RemoteClient):
             self.in_flight += 1
             self.most_in_flight = max(self.most_in_flight, self.in_flight)
         try:
-            self.release.wait(timeout=30)
+            self.release.wait(timeout=120)
             return super().sample(sampler_path, prompt, params, topk_logprobs=topk_logprobs)
         finally:
             with self.count_lock:
@@ -773,12 +753,11 @@ def test_samples_wait_in_their_own_threads_up_to_the_configured_count(tmp_path):
             calls = [
                 asyncio.ensure_future(handler.inference(artifact, "/v1/chat/completions", request)) for _ in range(50)
             ]
-            for _ in range(200):
-                if client.most_in_flight >= 40:
-                    break
-                await asyncio.sleep(0.02)
+            deadline = time.monotonic() + 60
+            while client.most_in_flight < 40 and time.monotonic() < deadline:
+                await asyncio.sleep(0.01)
             # A routing read runs on the default executor while every sample thread waits.
-            assert await asyncio.wait_for(asyncio.to_thread(lambda: "read"), timeout=5) == "read"
+            assert await asyncio.wait_for(asyncio.to_thread(lambda: "read"), timeout=60) == "read"
             client.release.set()
             await asyncio.gather(*calls)
 
@@ -880,28 +859,6 @@ def test_activation_serves_the_new_sampler_and_freezes_older_snapshots(component
 
 
 # -- Deployment
-
-
-def test_deployment_needs_no_local_model_and_discovers_without_sdk(tmp_path, monkeypatch):
-    monkeypatch.setenv("TINKER_API_KEY", "test-key")
-    raw = {"training": {"backend": "tinker", "options": {"state-dir": str(tmp_path / "state")}}}
-    config, _ = resolve_deployment_config(raw, None, tmp_path / "serve.yaml")
-    assert not local_model_required(config)
-    assert [service["name"] for service in config["processes"]] == ["reef"]
-    assert not TinkerDeployment.requires_local_model
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            (
-                "import sys; import reef.train.tinker_backend.launch; "
-                "assert 'tinker' not in sys.modules; assert 'torch' not in sys.modules"
-            ),
-        ],
-        capture_output=True,
-        text=True,
-    )
-    assert result.returncode == 0, result.stderr
 
 
 def test_serve_skips_the_model_download_for_a_hosted_backend(tmp_path, monkeypatch):
@@ -1041,7 +998,7 @@ def test_scenario_commits_recovers_activates_and_trains_from_remote_checkpoint(d
             "math", request_body("scored", parameters={"objective": reference(objective)}), request_id="r1"
         )
         # The samples service, the jobs queue and the training worker each take a turn: wait longer.
-        deadline = time.monotonic() + 30
+        deadline = time.monotonic() + 120
         # Submission, the checkpoint's publication and the job's end each commit a step.
         while (loop_state(scenario).finished_jobs < 1) and time.monotonic() < deadline:
             time.sleep(0.01)

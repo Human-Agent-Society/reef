@@ -29,10 +29,10 @@ import urllib.request
 import uuid
 from abc import ABC, abstractmethod
 from collections import Counter
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 from reef_client.client import ReefClient, ReefClientError
 
@@ -64,6 +64,8 @@ TASK_EXTRA_INSTRUCTIONS_FILE = "extra_instructions.md"
 #: A label rides every call as an ``x-reef-tag-<name>`` header; the service keeps the name in lower case.
 LABEL_NAME = re.compile(r"[a-z0-9][a-z0-9_.-]{0,63}")
 RESERVED_LABELS = ("task", "rollout")
+
+ResultT = TypeVar("ResultT")
 
 
 class TaskRolloutError(InternalError, RuntimeError):
@@ -145,6 +147,36 @@ class ReefEvalLab(TaskLab):
             task_path, {"name": "nop"}, key=uuid.uuid4().hex, tags={}, overrides={**overrides, "install_only": True}
         )
         return row.error
+
+
+async def stop_tasks(tasks: Sequence[asyncio.Task[Any]]) -> None:
+    """Cancel those of ``tasks`` that still run and wait for their cleanup. A task that a cancel has already reached,
+    such as the cancel of a ``gather`` that awaits it, gets no second one, which would interrupt its cleanup. A cancel
+    of this call raises after that cleanup, so it does not interrupt a trial that stops its sandbox; a second cancel
+    does."""
+    for task in tasks:
+        if not task.cancelling():
+            task.cancel()
+    cleanup = asyncio.gather(*tasks, return_exceptions=True)
+    try:
+        await asyncio.shield(cleanup)
+    except asyncio.CancelledError:
+        await cleanup
+        raise
+
+
+async def with_logging_flushed(work: Awaitable[ResultT]) -> ResultT:
+    """Await ``work``, the trials of a loop, and then their logging callbacks, also when ``work`` raises
+    (``flush_logging_callbacks``). Return what ``work`` returned. The loops are made ready first
+    (``use_rollout_loops``), so the wait also covers the callbacks of a lab that does not make them ready itself."""
+    # Imported here for the same reason as in ``ReefEvalLab.run``.
+    from reef.harness.harbor.event_loops import flush_logging_callbacks, use_rollout_loops
+
+    use_rollout_loops()
+    try:
+        return await work
+    finally:
+        await flush_logging_callbacks()
 
 
 #: The file under the agent's log directory that holds the command's exit code and output. ``AdapterAgent`` writes it.
@@ -496,7 +528,7 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
 
     def run(self, task_path: Path) -> TaskRollout:
         """Run one rollout of a task directory and report it when the verifier scored it."""
-        return asyncio.run(self.run_async(task_path))
+        return asyncio.run(with_logging_flushed(self.run_async(task_path)))
 
     def run_rollouts(self, requests: Sequence[RolloutRequest]) -> list[TaskRollout]:
         """Run one rollout of each request's task directory, ``concurrency`` at a time, in request order."""
@@ -504,7 +536,7 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
         async def run_all() -> list[TaskRollout]:
             return await self.run_rollouts_async(requests, asyncio.Semaphore(self.concurrency))
 
-        return asyncio.run(run_all())
+        return asyncio.run(with_logging_flushed(run_all()))
 
     async def run_rollouts_async(
         self, requests: Sequence[RolloutRequest], slots: asyncio.Semaphore
@@ -523,7 +555,8 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
         Raise ``ValueError`` before any rollout runs when a request names another harness or model than this
         runner's, a record directory, or a task that ``task_images`` does not list: Harbor keeps each trial under
         ``work_dir``. Raise ``TaskRolloutError`` before any rollout runs when a request's task directory has no
-        ``task.toml``.
+        ``task.toml``. When a rollout raises, cancel the other rollouts and builds, wait for their cleanup, and raise
+        its error.
         """
         for request in requests:
             if request.harness != self.harness:
@@ -543,10 +576,7 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
             for task_path, count in Counter(task_paths).items()
             if count > 1 and self.builds_environment_first(task_path)
         ]
-        builds = {
-            task_path: asyncio.ensure_future(self.build_task_environment(task_path, slots))
-            for task_path in build_task_paths
-        }
+        builds: dict[Path, asyncio.Task[str]] = {}
 
         async def run_one(task_path: Path) -> TaskRollout:
             build_error = await builds[task_path] if task_path in builds else ""
@@ -567,10 +597,16 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
             async with slots:
                 return await self.run_async(task_path)
 
-        if self.policy_model is not None:
-            with self.shared_capture_proxy():
-                return list(await asyncio.gather(*(run_one(task_path) for task_path in task_paths)))
-        return list(await asyncio.gather(*(run_one(task_path) for task_path in task_paths)))
+        with contextlib.nullcontext() if self.policy_model is None else self.shared_capture_proxy():
+            # The builds start once the capture proxy runs, so a proxy that does not start leaves no build behind.
+            for task_path in build_task_paths:
+                builds[task_path] = asyncio.create_task(self.build_task_environment(task_path, slots))
+            rollouts = [asyncio.create_task(run_one(task_path)) for task_path in task_paths]
+            try:
+                return list(await asyncio.gather(*rollouts))
+            finally:
+                # When one rollout raises, the batch has no result: the others stop before the caller goes on.
+                await stop_tasks([*rollouts, *builds.values()])
 
     def trial_environment(self, task_path: Path) -> HarborEnvironmentConfig:
         """The environment config of each trial and environment build of the task at ``task_path``: the time limits

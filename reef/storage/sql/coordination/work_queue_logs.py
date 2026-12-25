@@ -58,14 +58,14 @@ class SQLWorkLogs(WorkLogs, SQLWorkPart):
         items = self.database.tables.work_item
         batch_size = 100
         with self.database.connection(write=True) as connection:
-            if created_sequence is not None:
-                current = connection.scalar(
-                    select(items.c.created_sequence)
-                    .where(items.c.queue == queue, items.c.item_id == item_id)
-                    .with_for_update(read=True)
-                )
-                if current != created_sequence:
-                    return
+            # The lock makes a delete of the item wait for these lines, so that it deletes them with the item.
+            current = connection.scalar(
+                select(items.c.created_sequence)
+                .where(items.c.queue == queue, items.c.item_id == item_id)
+                .with_for_update(read=True)
+            )
+            if current is None or (created_sequence is not None and current != created_sequence):
+                return
             insert = sqlite_insert if connection.dialect.name == "sqlite" else postgresql_insert
             for start in range(0, len(rows), batch_size):
                 connection.execute(

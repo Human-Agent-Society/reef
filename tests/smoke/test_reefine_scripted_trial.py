@@ -167,34 +167,3 @@ export default function(pi) {
     outcome, report = run_script(tmp_path, files, plan)
     assert outcome.exit_code == 1 and not report["passed"]
     assert any("BROKEN_EXTENSION" in error for error in report["errors"])
-
-
-def test_script_checks_an_unrelated_verbosity_command(tmp_path: Path) -> None:
-    """The same trial mechanism checks a preference unrelated to tool restrictions."""
-    files = {
-        "extensions/verbosity.ts": """
-export default function(pi) {
-  let concise = false;
-  pi.registerCommand('verbosity', {description: 'Set answer verbosity', handler: async args => {
-    concise = args.trim() === 'concise';
-  }});
-  pi.on('before_agent_start', event => concise
-    ? {systemPrompt: event.systemPrompt + '\\nAnswer concisely.'} : undefined);
-}
-"""
-    }
-    plan = trial_script(
-        {
-            "steps": [
-                {"prompt": "/verbosity concise", "expect": {"model_called": False}},
-                {"prompt": "Explain a term", "expect": {"system_contains": ["Answer concisely."]}},
-                {"prompt": "/verbosity normal", "expect": {"model_called": False}},
-                {"prompt": "Explain a term", "expect": {"system_excludes": ["Answer concisely."]}},
-                {"prompt": "/verbosity concise"},
-                {"new_session": True},
-                {"prompt": "Explain a term", "expect": {"system_excludes": ["Answer concisely."]}},
-            ]
-        }
-    )
-    outcome, report = run_script(tmp_path, files, plan)
-    assert report["passed"] and outcome.exit_code == 0, (report, outcome.stderr)

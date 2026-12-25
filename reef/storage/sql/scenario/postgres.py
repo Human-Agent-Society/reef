@@ -21,6 +21,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.schema import CreateSchema
 
+from reef.core.closing import CloseErrors
 from reef.core.errors import ScenarioDeletedError
 from reef.core.trainer_stores import TrainerStores
 from reef.protocol.base import ReefError
@@ -575,13 +576,11 @@ class PostgresScenarioStorage(ItemScenarioStorage):
                 self.condition.wait()
             if not self.closed:
                 self.closed = True
-                try:
-                    self._database.close()
-                    if self._owns_data:
-                        # The data store shares the task file store, so it closes first.
-                        self.data.close()
-                finally:
-                    try:
-                        self.task_files.close()
-                    finally:
-                        self.close_observers()
+                errors = CloseErrors()
+                errors.attempt(self._database.close)
+                if self._owns_data:
+                    # The data store shares the task file store, so it closes first.
+                    errors.attempt(self.data.close)
+                errors.attempt(self.task_files.close)
+                errors.attempt(self.close_observers)
+                errors.raise_first()
