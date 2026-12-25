@@ -362,6 +362,25 @@ def test_opencode_binding_gives_the_model_its_limits_from_metadata_env_or_the_de
     )
 
 
+def test_claude_binding_tells_claude_code_the_context_window() -> None:
+    """Claude Code assumes a window of its own for a model id it does not recognize, so the binding states the
+    served model's window; a run's env wins over metadata, and the default stands in for an unknown window."""
+
+    def window(binding: ModelBinding) -> object:
+        ((target, data),) = binding.config_overlays(get_adapter("claude"))
+        assert target == "primary"
+        return data["env"]["CLAUDE_CODE_MAX_CONTEXT_TOKENS"]
+
+    binding = ModelBinding("http://up", "served", api_key="k", api="anthropic")
+    assert window(binding) == DEFAULT_CONTEXT_WINDOW
+    known = replace(binding, metadata=ModelMetadata(context_window=262144, reasoning=True))
+    assert window(known) == 262144
+    configured = known.with_env_limits({"REEF_CONTEXT_WINDOW": "65536"})
+    assert window(configured) == 65536
+    files = render_tree(HarnessTree({}), get_adapter("claude"), configured.config_overlays(get_adapter("claude")))
+    assert json.loads(files["claude/settings.json"])["env"]["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] == 65536
+
+
 def test_pi_and_codex_take_the_context_window_that_a_run_sets() -> None:
     """pi gets the binding's window always. Codex's catalog gets an entry only for known metadata or an explicit
     window: a guessed window would replace Codex's own handling of a model it does not know."""

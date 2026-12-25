@@ -48,7 +48,9 @@ sessions: {format: claude-session-jsonl, path: claude/projects}
 # How to point Claude Code at a model endpoint. Claude Code speaks the
 # Anthropic Messages API natively, so only the anthropic dialect is bound:
 # settings.json's `env` block redirects the client at Reef's endpoint, which
-# is Anthropic-compatible at {base_url}/v1/messages. Reef appends this set
+# is Anthropic-compatible at {base_url}/v1/messages. It also states the served
+# model's context window, which Claude Code otherwise guesses for a model id it
+# does not recognize and compacts too late. Reef appends this set
 # when it runs evaluation runs; the served tree never carries a provider.
 model:
   anthropic:
@@ -58,6 +60,7 @@ model:
           ANTHROPIC_BASE_URL: "{base_url}"
           ANTHROPIC_AUTH_TOKEN: "{api_key}"
           ANTHROPIC_MODEL: "{model}"
+          CLAUDE_CODE_MAX_CONTEXT_TOKENS: "{context_window}"
 # How the agent runs: one evaluation run in a root of its own (the command, and variables
 # beside the dirs), and on a person's machine a layer over the person's own configuration.
 run:
@@ -114,8 +117,8 @@ config:
       - key: [includeCoAuthoredBy, disableDeepLinkRegistration]
         match: IsDefault()
       - key: env
-        match: Each(Key(IsIn(["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "ANTHROPIC_MODEL"])))
-        reason: Reef's model binding chooses the endpoint, the credential and the model
+        match: Each(Key(IsIn(["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "ANTHROPIC_MODEL", "CLAUDE_CODE_MAX_CONTEXT_TOKENS"])))
+        reason: Reef's model binding chooses the endpoint, the credential, the model and its context window
   # Claude Code's own state file, where it reads the MCP servers of the user. Only Reef writes it, with the MCP
   # servers of a Harbor task; a run without them renders no such file.
   mcp:

@@ -20,7 +20,7 @@ import yaml
 
 from reef.harness.adapters import get_adapter
 from reef.harness.adapters.descriptor import RenderError
-from reef.harness.runs.model_binding import ModelBinding
+from reef.harness.runs.model_binding import DEFAULT_CONTEXT_WINDOW, ModelBinding
 from reef.harness.tree.render import render_tree
 from reef.harness.tree.tree import HarnessTree
 
@@ -79,7 +79,7 @@ def test_claude_refuses_a_key_the_descriptor_locks(data: dict[str, Any], bound: 
 
 
 def test_claude_writes_the_binding_env_only_beside_the_binding_token() -> None:
-    # A tree alone never carries the endpoint; the binding's three names pass because its token is beside them.
+    # A tree alone never carries the endpoint; the binding's names pass because its token is beside them.
     with pytest.raises(RenderError, match=re.escape("must not set env.ANTHROPIC_BASE_URL in claude/settings.json")):
         render("claude", config({"env": {"ANTHROPIC_BASE_URL": OTHER_URL}}), bound=False)
     files = render("claude", config({"env": {"ANTHROPIC_BASE_URL": OTHER_URL}}), bound=True, api="anthropic")
@@ -88,7 +88,16 @@ def test_claude_writes_the_binding_env_only_beside_the_binding_token() -> None:
         "ANTHROPIC_AUTH_TOKEN": "k-bound",
         "ANTHROPIC_BASE_URL": "http://127.0.0.1:8900",
         "ANTHROPIC_MODEL": "served",
+        "CLAUDE_CODE_MAX_CONTEXT_TOKENS": DEFAULT_CONTEXT_WINDOW,
     }
+
+
+def test_claude_binding_wins_the_context_window_over_the_tree() -> None:
+    files = render(
+        "claude", config({"env": {"CLAUDE_CODE_MAX_CONTEXT_TOKENS": "100000"}}), bound=True, api="anthropic"
+    )
+    env = json.loads(files["claude/settings.json"])["env"]
+    assert env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] == DEFAULT_CONTEXT_WINDOW
 
 
 @pytest.mark.parametrize(
