@@ -787,8 +787,8 @@ worker that has the setting, and no other worker takes it:
 
 Each round starts Docker and builds the image of the recipe again, without the layers of an earlier round. This must
 fit in 15 minutes, beside the timeouts of the two scripts. The whole round, with the files that come back, ends at most
-5 minutes after that time. Install large packages in a base image, and name it in the ``FROM`` line of
-``environment/Dockerfile``.
+5 minutes after that time; the deletion of the sandbox can take 30 seconds more. Install large packages in a base image,
+and name it in the ``FROM`` line of ``environment/Dockerfile``.
 
 A process deletes the sandboxes that an earlier process of the same host and the same ``storage.artifact-work-dir``
 left. So give each evaluation process its own directory. The provider's timeout ends every other sandbox.

@@ -39,11 +39,25 @@ class RecipeDirectory:
     report_schema: dict[str, JsonValue] | None
 
 
+def check_isolated(directory: Path, manifest: RecipeManifest) -> None:
+    """Raise ``RecipeConfigError`` when the recipe in ``directory`` cannot run where each round has a sandbox of its own
+    (``reef.execution.sandbox.round_machine.MachineTrials``): such a round gets no secrets, and has one environment."""
+    reason = None
+    if manifest.src.secrets:
+        reason = f"gets no secrets, and src.secrets names {sorted(manifest.src.secrets)}"
+    elif (directory / "environment" / "docker-compose.yaml").exists():
+        reason = "builds environment/Dockerfile only: remove environment/docker-compose.yaml"
+    if reason is not None:
+        raise RecipeConfigError(f"sandbox.recipe-rounds runs each round in a sandbox of its own, which {reason}")
+
+
 def read_recipe_directory(
     source: object,
     config: object,
     sources: RecipeSources,
     components: Mapping[str, frozenset[str] | None],
+    *,
+    isolated: bool = False,
 ) -> RecipeDirectory:
     """The checked recipe directory in the recipe source ``source``, with ``config`` merged into its manifest's config.
 
@@ -55,7 +69,7 @@ def read_recipe_directory(
     ``target``, or the recipe changes none (``NO_TARGET``); and each objective of ``permissions.objectives`` is a
     built-in name of the backend that trains the target: ``components`` maps each component to its backend's names
     (``TrainingBackendFacts.builtin_algorithms``), or to None for a backend that checks each job's objective itself.
-    Raise ``RecipeConfigError`` for a failed check.
+    With ``isolated``, each round runs in a sandbox of its own, and the recipe can run there (``check_isolated``). Raise ``RecipeConfigError`` for a failed check.
     """
     if not isinstance(config, Mapping):
         raise RecipeConfigError("the config of a recipe run is an object")
@@ -74,6 +88,8 @@ def read_recipe_directory(
             unpack_source(data, Path(directory))
             manifest = read_recipe_manifest(Path(directory))
             report_schema = read_report_schema(Path(directory), manifest)
+            if isolated:
+                check_isolated(Path(directory), manifest)
         except (RecipeSourceError, RecipeManifestError) as exc:
             raise RecipeConfigError(f"recipe source {digest}: {exc}") from exc
     check_config_keys(manifest, config)
