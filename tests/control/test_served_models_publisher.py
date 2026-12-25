@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from threading import Event, RLock, Thread
@@ -30,6 +30,7 @@ from reef.core.work.inference import (
     ScheduledStop,
     ServedBesideArtifact,
 )
+from reef.core.work.queue import WorkItem
 from reef.storage.coordination.served_models import ControlLeaseConflictError
 from reef.storage.coordination.store import Coordination
 from reef.storage.sql.coordination.control_lease import SQLControlLease
@@ -338,6 +339,27 @@ def test_a_round_of_idle_scenarios_reads_the_store_as_often_for_many_as_for_one(
         requests = store.serving_requests.current_requests([f"s{n}" for n in range(count)])
         assert [each.payload["artifact_id"] for each in requests.values()] == ["artifact-2"] * count
     assert counts[0] == counts[1]
+
+
+@pytest.mark.unit
+def test_a_round_whose_read_of_all_requests_fails_publishes_each_scenario_alone(monkeypatch) -> None:
+    runtime, store = Runtime(), coordination()
+    publisher = ServedModelsPublisher(
+        ManyRegistry(runtime, 3), store, Instance(), instance_id="control", stop_delay_seconds=60
+    )
+    publisher.acquire(now=0.0)
+    published_round(publisher, now=0.0)
+    names = ["s0", "s1", "s2"]
+
+    def fail(scenarios: Sequence[str]) -> Mapping[str, WorkItem]:
+        raise OSError("the store did not answer")
+
+    monkeypatch.setattr(store.serving_requests, "current_requests", fail)
+    runtime.artifact_id = "artifact-2"
+    published_round(publisher, now=1.0)
+    monkeypatch.undo()
+    requests = [store.serving_requests.current_request(name) for name in names]
+    assert [None if each is None else each.payload["artifact_id"] for each in requests] == ["artifact-2"] * 3
 
 
 @pytest.mark.unit

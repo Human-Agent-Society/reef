@@ -82,17 +82,23 @@ class SQLServedModels(ServedModelsWriter, ServingRequests):
         requests: dict[str, WorkItem] = {}
         with self.database.read() as connection:
             for batch in batches(scenarios):
+                # The scenarios are bound once, and each newest sequence is joined with its own scenario.
                 newest = (
-                    select(func.max(table.c.created_sequence))
+                    select(table.c.scenario, func.max(table.c.created_sequence).label("created_sequence"))
                     .where(table.c.queue == SERVING_QUEUE, table.c.kind == SERVING_KIND, table.c.scenario.in_(batch))
                     .group_by(table.c.scenario)
+                    .subquery()
                 )
                 rows = connection.execute(
-                    select(table).where(
-                        table.c.queue == SERVING_QUEUE,
-                        table.c.scenario.in_(batch),
-                        table.c.created_sequence.in_(newest),
+                    select(table)
+                    .join(
+                        newest,
+                        and_(
+                            table.c.scenario == newest.c.scenario,
+                            table.c.created_sequence == newest.c.created_sequence,
+                        ),
                     )
+                    .where(table.c.queue == SERVING_QUEUE, table.c.kind == SERVING_KIND)
                 ).mappings()
                 requests.update((row["scenario"], item_from_row(row)) for row in rows.all())
         return requests

@@ -10,6 +10,8 @@ from collections.abc import Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import replace
 
+from sqlalchemy.exc import SQLAlchemyError
+
 from reef.control.scenario.registry import ScenarioRegistry
 from reef.control.scenario.scenario import Scenario
 from reef.core.work.inference import (
@@ -98,13 +100,14 @@ class ServedModelsPublisher(IntervalWorker):
     passed after it ended (``publish``).
 
     **Threads.** To publish a scenario can take long: the read of its selection can wait for an upload in its artifact
-    store. The thread of the rounds therefore only renews the lease and hands each scenario to one of
-    ``PUBLISH_THREADS`` publish threads. It waits for none, so no scenario costs this instance its lease.
-    ``publishing`` holds the running publish of a scenario by name, and a round hands over no scenario whose last
-    publish still runs. A round reads the current requests of all scenarios at once, so that a deployment of many idle
-    scenarios costs one read for each round. ``publish`` and ``withdraw`` hold the scenario's registry lock before its ``scenario_locks``
-    entry, so that the write of an older selection never follows that of a newer one and callers that already hold
-    the registry lock (``scenario_committed``) cannot invert lock order; they wait for no other scenario.
+    store. The thread of the rounds therefore only renews the lease, reads the current requests of all scenarios at
+    once, and hands each scenario to one of ``PUBLISH_THREADS`` publish threads. It waits for no publish, so no
+    scenario costs this instance its lease. The one read lets a deployment of many idle scenarios cost one read for
+    each round; when it fails, each publish reads its own request. ``publishing`` holds the running publish of a
+    scenario by name, and a round hands over no scenario whose last publish still runs. ``publish`` and ``withdraw``
+    hold the scenario's registry lock before its ``scenario_locks`` entry, so that the write of an older selection
+    never follows that of a newer one and callers that already hold the registry lock (``scenario_committed``) cannot
+    invert lock order; they wait for no other scenario.
     The store checks the lease number of each write, so a publish writes nothing once another instance took the lease.
     An expired lease that no instance took keeps its number, and the store accepts the write.
     """
@@ -329,7 +332,12 @@ class ServedModelsPublisher(IntervalWorker):
             self.next_lease_extend_at = moment + self.coordination.control_lease.lease_seconds / 3
         self.publishing = {name: running for name, running in self.publishing.items() if not running.done()}
         waiting = [current for current in self.registry.loaded_scenarios() if current.name not in self.publishing]
-        requests = self.coordination.serving_requests.current_requests([current.name for current in waiting])
+        try:
+            requests = self.coordination.serving_requests.current_requests([current.name for current in waiting])
+        except (SQLAlchemyError, ReefError, OSError):
+            # Each publish then reads the request of its own scenario, as it does without this read.
+            logger.exception("control could not read the serving requests of %d scenarios at once", len(waiting))
+            requests = {}
         for current in waiting:
             self.publishing[current.name] = self.publish_threads.submit(
                 self.publish_in_round, current, now, requests.get(current.name)
