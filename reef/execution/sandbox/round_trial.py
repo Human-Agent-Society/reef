@@ -22,6 +22,7 @@ from reef.core.recipe_rounds.round_values import RoundCheckResult
 from reef.execution.processes import CURRENT_PROCESS_SCOPE, ProcessRequest, ProcessScope, ProcessScopeClosedError
 from reef.execution.sandbox.harbor_cli import failure_output, harbor_command, harbor_environment
 from reef.execution.sandbox.prepared_images import TaskImages
+from reef.execution.sandbox.round_output import SRC_OUTPUT_FILE, read_output_end
 from reef.protocol.base import ReefError
 
 STOP_GRACE_SECONDS = 30.0
@@ -155,9 +156,8 @@ def read_round_trial(jobs_path: Path, manifest: RecipeManifest, *, runs_tests: b
     exit_code_path = trial_directory / "agent" / "exit-code.txt"
     exit_code = exit_code_path.read_text(encoding="utf-8").strip() if exit_code_path.is_file() else "0"
     if exit_code not in ("", "0"):
-        output_path = trial_directory / "agent" / "oracle.txt"
-        output = output_path.read_text(encoding="utf-8", errors="replace") if output_path.is_file() else ""
-        lines = [line.strip() for line in output.splitlines() if line.strip()]
+        output = read_output_end(trial_directory / SRC_OUTPUT_FILE)
+        lines = [] if output is None else [line.strip() for line in output.text.splitlines() if line.strip()]
         last_line = lines[-1][-OUTPUT_LINE_CHARACTERS:] if lines else "no output"
         src_error = f"src exited {exit_code}: {last_line}"
     elif trial.exception_info is not None:

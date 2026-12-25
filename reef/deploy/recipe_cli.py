@@ -4,10 +4,10 @@
 packs the directory as a ``tar.gz`` (``pack_recipe_directory``), puts it at ``PUT /reef/recipe-sources/{sha256}``,
 and sends ``POST /reef/scenarios`` with ``recipe_run``: one request that creates the scenario when it does not exist,
 with ``--model`` as its model, and starts a run. A run that Reef refuses creates no scenario. ``reef recipe status``
-reads the runs, and ``reef recipe stop`` stops one. The address of Reef is ``--url`` or ``REEF_URL``, and each request
-takes the service token, ``--token`` or ``REEF_TOKEN`` (``server_options``). The Reef server must
-keep recipe sources (``reef.recipe-sources``) and run the rounds (``reef.recipe-api-url`` and an evaluation service
-with Harbor).
+reads the runs, ``reef recipe output`` prints what the scripts of a round printed, and ``reef recipe stop`` stops a run.
+The address of Reef is ``--url`` or ``REEF_URL``, and each request takes the service token, ``--token`` or
+``REEF_TOKEN`` (``server_options``). The Reef server must keep recipe sources (``reef.recipe-sources``) and run the
+rounds (``reef.recipe-api-url`` and an evaluation service with Harbor).
 """
 
 from __future__ import annotations
@@ -195,6 +195,19 @@ def run_recipe(
     return server.send("POST", "/reef/scenarios", creation)["recipe_run"]
 
 
+def output_text(answer: dict[str, Any]) -> str:
+    """The output of a round as text for a person: a line that names each script, then what it printed. ``answer`` is
+    that of ``GET .../recipe-runs/{run_id}/rounds/{round}/output``."""
+    parts = []
+    for script in ("src", "tests"):
+        output = answer[script]
+        note = ": no output" if output is None else ": the end of a longer output" if output["truncated"] else ""
+        parts.append(f"== {script}, round {answer['round']}, attempt {answer['attempt']}{note} ==\n")
+        text = "" if output is None else output["text"]
+        parts.append(text if not text or text.endswith("\n") else f"{text}\n")
+    return "".join(parts)
+
+
 def read_config(value: str) -> dict[str, Any]:
     """The JSON object of ``value``, or of the file that ``@PATH`` names; ``DeployConfigError`` for anything else."""
     try:
@@ -227,7 +240,7 @@ def server_options() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str]) -> None:
-    """Run ``reef recipe run|status|stop``. Raise ``DeployConfigError`` for an unusable directory or a refusal."""
+    """Run ``reef recipe run|status|output|stop``. Raise ``DeployConfigError`` for an unusable directory or a refusal."""
     parser = argparse.ArgumentParser(prog="reef recipe", description="Run recipe directories on a running Reef.")
     shared = server_options()
     commands = parser.add_subparsers(dest="command", required=True)
@@ -253,6 +266,18 @@ def main(argv: Sequence[str]) -> None:
         default=None,
         help="The run to print with its rounds (default: all runs, without rounds).",
     )
+    output = commands.add_parser(
+        "output",
+        parents=[shared],
+        help="Print what the scripts of a round printed.",
+        description="Print the end of what src and the tests of one attempt of a round printed, as text.",
+    )
+    output.add_argument("scenario", help="The scenario's name.")
+    output.add_argument("run_id", help="The run of the round: a run_id that reef recipe status prints.")
+    output.add_argument("round", type=int, help="The round, from 0.")
+    output.add_argument(
+        "--attempt", type=int, default=None, help="The attempt, from 1 (default: the newest one with an output)."
+    )
     stopping = commands.add_parser(
         "stop",
         parents=[shared],
@@ -269,6 +294,11 @@ def main(argv: Sequence[str]) -> None:
         answer = run_recipe(server, arguments.scenario, arguments.directory, model=arguments.model, config=config)
     elif arguments.command == "status":
         answer = server.call("GET", runs if arguments.run_id is None else f"{runs}/{quote(arguments.run_id)}")
+    elif arguments.command == "output":
+        query = "" if arguments.attempt is None else f"?attempt={arguments.attempt}"
+        path = f"{runs}/{quote(arguments.run_id)}/rounds/{arguments.round}/output{query}"
+        print(output_text(server.call("GET", path)), end="")
+        return
     else:
         answer = server.call("POST", f"{runs}/{quote(arguments.run_id)}/stop")
     print(json.dumps(answer, indent=2))

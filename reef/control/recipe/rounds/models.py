@@ -11,7 +11,7 @@ import hashlib
 import math
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal, get_args
 
 from reef.core.errors import RequestStatusError
@@ -35,6 +35,11 @@ OPEN_RUN_KEY_PREFIX = "open-run/"
 OPEN_RUNS_INDEX_KEY = "open-runs-indexed"
 #: The most characters of the reason of a ``finish``.
 MAX_REASON_CHARACTERS = 1000
+#: The most characters of the error of one attempt that its record keeps: the start.
+MAX_ATTEMPT_ERROR_CHARACTERS = 2000
+#: The newest rounds of a run whose output Reef keeps. A round has at most three attempts, and an attempt at most twice
+#: ``reef.core.work.recipe_rounds.MAX_OUTPUT_BYTES`` of text: so a run keeps at most about 8 MiB.
+KEPT_OUTPUT_ROUNDS = 20
 
 
 class RoundStoreError(ReefError, ValueError):
@@ -312,8 +317,56 @@ class TaskSetPlan:
 
 
 @dataclass(frozen=True)
+class RoundAttempt:
+    """When one attempt of a round ran, and why it failed.
+
+    Values: ``attempt`` is an integer from 1. ``started_at`` is the finite Unix time in seconds when control opened the
+    attempt, and ``ended_at`` the one when control took its end, or None while it runs. ``error`` says why the attempt
+    failed, or why control cancelled it: a non-empty text of at most ``MAX_ATTEMPT_ERROR_CHARACTERS``, or None.
+    ``started_at`` and ``ended_at`` are also None for an attempt of a release that kept no times. Purpose:
+    ``RoundRecord`` holds one for each attempt of its round, so a person sees why the round ran again.
+    """
+
+    attempt: int
+    started_at: float | None = None
+    ended_at: float | None = None
+    error: str | None = None
+
+    def __post_init__(self) -> None:
+        if not is_whole(self.attempt, 1):
+            raise RoundStoreError("an attempt is an integer from 1")
+        check_time(self.started_at, "started_at")
+        check_time(self.ended_at, "ended_at")
+        if self.error is not None and (not self.error or len(self.error) > MAX_ATTEMPT_ERROR_CHARACTERS):
+            raise RoundStoreError(f"an attempt's error is 1 to {MAX_ATTEMPT_ERROR_CHARACTERS} characters")
+        if self.error is not None and self.ended_at is None:
+            raise RoundStoreError("an attempt with an error ended")
+
+    def document(self) -> dict[str, JsonValue]:
+        """The attempt as a JSON object: each field under its name."""
+        return {
+            "attempt": self.attempt,
+            "started_at": self.started_at,
+            "ended_at": self.ended_at,
+            "error": self.error,
+        }
+
+    @classmethod
+    def from_document(cls, document: JsonValue) -> RoundAttempt:
+        """The attempt of ``document``, an object that ``document`` made."""
+        if not isinstance(document, dict):
+            raise RoundStoreError("a stored attempt is an object")
+        return cls(
+            require_int(document["attempt"]),
+            optional_time(document["started_at"]),
+            optional_time(document["ended_at"]),
+            optional_text(document["error"]),
+        )
+
+
+@dataclass(frozen=True)
 class RoundRecord:
-    """One attempt of one round of a scenario's recipe, as the round store keeps it.
+    """One round of a scenario's recipe with its newest attempt, as the round store keeps it.
 
     Values: ``round`` is an integer from 0 and ``attempt`` an integer from 1. ``stage`` is ``src`` while ``src``
     runs, ``tests`` while the tests run, and ``decided`` after control applied the decision. ``start_artifact`` is
@@ -330,6 +383,11 @@ class RoundRecord:
     ``activation_commit`` is the scenario's commit number, an integer from 0, when control first began to activate the
     round's choice, or None before it did. Purpose: a decision that runs again, since control stopped
     before the round was decided, reads from it whether the choice went live (``Scenario.was_active``).
+
+    ``attempts`` holds each attempt of the round, 1 to ``attempt`` in order, or nothing in a record of a release that
+    kept none. ``decided_at`` is the finite Unix time in seconds when control decided the round, or None before it did
+    and in such a record. Purpose: a person reads them with the run (``history``). The scripts of a round never see
+    them: an attempt's error can say what the tests did.
     """
 
     round: int
@@ -341,6 +399,8 @@ class RoundRecord:
     resume: RoundResume | None = None
     finish_reason: str | None = None
     activation_commit: int | None = None
+    attempts: tuple[RoundAttempt, ...] = ()
+    decided_at: float | None = None
 
     def __post_init__(self) -> None:
         if isinstance(self.round, bool) or not isinstance(self.round, int) or self.round < 0:
@@ -357,10 +417,33 @@ class RoundRecord:
             check_reason(self.finish_reason)
         if self.activation_commit is not None and self.activation_commit < 0:
             raise RoundStoreError("a round's activation commit is an integer from 0")
+        numbers = [entry.attempt for entry in self.attempts]
+        if numbers and numbers != [*range(1, self.attempt + 1)]:
+            raise RoundStoreError("a round's attempts are 1 to its attempt, in order")
+        check_time(self.decided_at, "decided_at")
+        if self.decided_at is not None and self.stage != "decided":
+            raise RoundStoreError("only a decided round has a decided_at")
+
+    def ending(self, ended_at: float, error: str | None = None) -> RoundRecord:
+        """This record, whose attempt ended at ``ended_at``, with the start of ``error`` when it failed. An attempt that
+        ended already keeps its end."""
+        attempts = self.attempts or tuple(RoundAttempt(number) for number in range(1, self.attempt + 1))
+        last = attempts[-1]
+        if last.ended_at is not None:
+            return self
+        text = None if error is None else error[:MAX_ATTEMPT_ERROR_CHARACTERS]
+        return replace(self, attempts=(*attempts[:-1], replace(last, ended_at=ended_at, error=text or None)))
 
     def document(self) -> dict[str, JsonValue]:
-        """The record as the JSON object that the store keeps. ``activation_commit`` is left out while it is None, so
-        the scripts of a round, which end before control decides it, never see it."""
+        """The record as the JSON object that the store keeps."""
+        return self.fields() | {
+            "attempts": [entry.document() for entry in self.attempts],
+            "decided_at": self.decided_at,
+        }
+
+    def fields(self) -> dict[str, JsonValue]:
+        """The keys of the record without ``attempts`` and ``decided_at``. ``activation_commit`` is left out while it is
+        None, so the scripts of a round, which end before control decides it, never see it."""
         document: dict[str, JsonValue] = {
             "round": self.round,
             "attempt": self.attempt,
@@ -376,8 +459,19 @@ class RoundRecord:
         return document
 
     def answer(self) -> dict[str, JsonValue]:
-        """The record as the JSON object that the routes answer: ``document`` with ``RoundResume.answer``."""
-        return self.document() | {"resume": None if self.resume is None else self.resume.answer()}
+        """The record as the JSON object that the round routes answer to a script: ``fields`` with
+        ``RoundResume.answer``."""
+        return self.fields() | {"resume": None if self.resume is None else self.resume.answer()}
+
+    def history(self) -> dict[str, JsonValue]:
+        """The times and the attempts of the round, which the run routes answer to a person beside ``answer``:
+        ``started_at`` of the newest attempt, ``decided_at``, and ``attempts``. Each is null in a record of a release
+        that kept none."""
+        return {
+            "started_at": self.attempts[-1].started_at if self.attempts else None,
+            "decided_at": self.decided_at,
+            "attempts": [entry.document() for entry in self.attempts] or None,
+        }
 
     @classmethod
     def from_document(cls, document: dict[str, JsonValue]) -> RoundRecord:
@@ -386,6 +480,10 @@ class RoundRecord:
         activation_commit = document.get("activation_commit")
         if not isinstance(candidates, list) or not all(isinstance(item, str) for item in candidates):
             raise RoundStoreError("a stored round's candidates are a list of artifact IDs")
+        # A record of a release that kept no attempts has neither attempts nor decided_at.
+        attempts = document.get("attempts", [])
+        if not isinstance(attempts, list):
+            raise RoundStoreError("a stored round's attempts are a list")
         return cls(
             round=require_int(document["round"]),
             attempt=require_int(document["attempt"]),
@@ -397,6 +495,8 @@ class RoundRecord:
             resume=None if document.get("resume") is None else RoundResume.from_document(document["resume"]),
             finish_reason=optional_text(document.get("finish_reason")),
             activation_commit=None if activation_commit is None else require_int(activation_commit),
+            attempts=tuple(RoundAttempt.from_document(entry) for entry in attempts),
+            decided_at=optional_time(document.get("decided_at")),
         )
 
 
@@ -412,6 +512,9 @@ class RecipeRun:
     name. ``report_schema`` is the JSON Schema of client reports that the manifest's ``report`` names, or None for a
     recipe that takes every report. ``state`` is ``running`` until the run ends: ``finished`` (a script finished it),
     ``stopped`` (a person stopped it) or ``failed``. ``reason`` explains an ended run, and is None while it runs.
+    ``name`` and ``version`` are the non-empty ones of the manifest. ``started_at`` and ``ended_at`` are finite Unix
+    times in seconds, and ``ended_at`` is None while the run runs. These four are None in a run of a release that did
+    not keep them.
     Purpose: ``ScenarioRecipeRuns`` keeps it; the run routes answer it, and the round loop runs the running one.
     """
 
@@ -424,6 +527,10 @@ class RecipeRun:
     actions: tuple[str, ...] = ()
     objectives: tuple[str, ...] = ()
     report_schema: dict[str, JsonValue] | None = None
+    name: str | None = None
+    version: str | None = None
+    started_at: float | None = None
+    ended_at: float | None = None
 
     def __post_init__(self) -> None:
         if not RUN_ID_PATTERN.fullmatch(self.run_id):
@@ -434,16 +541,26 @@ class RecipeRun:
             raise RoundStoreError(f"a run's state is one of {list(get_args(RunState))}")
         if (self.state == "running") != (self.reason is None):
             raise RoundStoreError("a run has a reason exactly when it ended")
+        if self.name == "" or self.version == "":
+            raise RoundStoreError("a run's name and version are non-empty texts or None")
+        check_time(self.started_at, "started_at")
+        check_time(self.ended_at, "ended_at")
+        if self.state == "running" and self.ended_at is not None:
+            raise RoundStoreError("a run that runs has no ended_at")
 
     def document(self) -> dict[str, JsonValue]:
         """The run as the JSON object that the store keeps and the run routes answer."""
         return {
             "run_id": self.run_id,
+            "name": self.name,
+            "version": self.version,
             "source": self.source,
             "target": self.target,
             "config": object_copy(self.config),
             "state": self.state,
             "reason": self.reason,
+            "started_at": self.started_at,
+            "ended_at": self.ended_at,
             "actions": list(self.actions),
             "objectives": list(self.objectives),
             "report_schema": None if self.report_schema is None else object_copy(self.report_schema),
@@ -470,6 +587,11 @@ class RecipeRun:
             actions=text_tuple(document.get("actions", [])),
             objectives=text_tuple(document.get("objectives", [])),
             report_schema=report_schema,
+            # A run of a release that did not keep these has none of them.
+            name=optional_text(document.get("name")),
+            version=optional_text(document.get("version")),
+            started_at=optional_time(document.get("started_at")),
+            ended_at=optional_time(document.get("ended_at")),
         )
 
 
@@ -504,6 +626,19 @@ def require_number(value: JsonValue) -> int | float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise RoundStoreError("a stored time is a number")
     return value
+
+
+def optional_time(value: JsonValue) -> float | None:
+    """``value`` as a float when it is a number, or None when it is None; else ``RoundStoreError``."""
+    return None if value is None else float(require_number(value))
+
+
+def check_time(value: float | None, name: str) -> None:
+    """Raise ``RoundStoreError`` unless ``value``, the time ``name``, is a finite number or None."""
+    if value is not None and (
+        isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value)
+    ):
+        raise RoundStoreError(f"{name} is a finite Unix time in seconds or None")
 
 
 def stage_of(value: JsonValue) -> RoundStage:
@@ -549,5 +684,5 @@ def require_int(value: JsonValue) -> int:
 def optional_text(value: JsonValue) -> str | None:
     """``value`` when it is a string or None; else ``RoundStoreError``."""
     if value is not None and not isinstance(value, str):
-        raise RoundStoreError("a stored artifact ID is a string")
+        raise RoundStoreError("a stored ID or text is a string")
     return value

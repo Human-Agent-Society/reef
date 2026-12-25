@@ -3,6 +3,7 @@ trial, decides it from what the trial left, and tries a failed round again befor
 
 from __future__ import annotations
 
+import json
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
@@ -18,7 +19,16 @@ from tests.support.trajectory_uploads import dispatcher_for
 from reef.control.operations import recipe_actions
 from reef.control.recipe.rounds.access import RoundClosedError, require_open_round
 from reef.control.recipe.rounds.loop import MAX_ATTEMPTS, RoundActivation, RoundChoiceError, RoundLoop
-from reef.control.recipe.rounds.models import RUNS_STORE_NAME, RoundRecord, RoundResume
+from reef.control.recipe.rounds.models import (
+    KEPT_OUTPUT_ROUNDS,
+    MAX_ATTEMPT_ERROR_CHARACTERS,
+    RUNS_STORE_NAME,
+    RecipeRun,
+    RoundAttempt,
+    RoundRecord,
+    RoundResume,
+    RoundStoreError,
+)
 from reef.control.recipe.rounds.store import (
     ScenarioRecipeRuns,
     ScenarioRounds,
@@ -32,7 +42,13 @@ from reef.core.http.auth import RoundCredential
 from reef.core.recipe_rounds.round_values import RoundCheckResult, RoundSummary
 from reef.core.records_types import RecordLoss
 from reef.core.work.evaluation import RECIPE_ROUND_KIND_CONTRACT
-from reef.core.work.recipe_rounds import RECIPE_ROUND_KIND, RECIPE_ROUNDS_QUEUE, RoundTrialResult
+from reef.core.work.recipe_rounds import (
+    RECIPE_ROUND_KIND,
+    RECIPE_ROUNDS_QUEUE,
+    RoundOutput,
+    RoundTrialResult,
+    ScriptOutput,
+)
 from reef.protocol.base import ReefError
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
@@ -163,6 +179,114 @@ def test_a_failed_round_runs_again_and_its_run_fails_after_the_last_attempt(tmp_
 
 
 @pytest.mark.integration
+def test_a_round_keeps_the_times_the_error_and_the_output_of_each_attempt(tmp_path: Path) -> None:
+    dispatcher, loop, _, run = open_loop(tmp_path, WITH_TESTS)
+    try:
+        began = time.time()
+        assert run.started_at is not None and run.started_at <= began and run.ended_at is None
+        failed = RoundOutput(ScriptOutput("Traceback\n"), None)
+        passed = RoundOutput(ScriptOutput("trained\n"), ScriptOutput("scored\n", True))
+        loop.step_scenario("s")
+        rounds = rounds_of(dispatcher, run)
+        assert rounds.current().history()["attempts"][0]["ended_at"] is None
+        finish_trial(dispatcher, RoundTrialResult("src failed: exit 1", output=failed))
+        loop.step_scenario("s")
+        first, second = rounds.current().attempts
+        assert first.error == "src failed: exit 1" and second.error is None and second.ended_at is None
+        assert began <= first.started_at <= first.ended_at <= second.started_at
+        finish_trial(dispatcher, RoundTrialResult(None, RoundCheckResult(None, "no better"), output=passed))
+        loop.step_scenario("s")
+
+        record = rounds.current()
+        assert record.attempts[0] == first and record.attempts[1].error is None
+        assert record.attempts[1].ended_at == record.decided_at
+        assert record.history()["started_at"] == second.started_at
+        assert rounds.output_attempts(0) == [1, 2]
+        assert (rounds.output(0, 1), rounds.output(0, 2), rounds.output(0, 3)) == (failed, passed, None)
+        # The scripts of a round learn none of it.
+        assert not {"attempts", "started_at", "decided_at", "output"} & set(record.answer())
+    finally:
+        dispatcher.close()
+
+
+@pytest.mark.integration
+def test_the_attempt_that_ends_a_run_keeps_its_own_error(tmp_path: Path) -> None:
+    dispatcher, loop, _, run = open_loop(tmp_path, SRC_ONLY)
+    try:
+        for attempt in range(1, MAX_ATTEMPTS + 1):
+            loop.step_scenario("s")
+            finish_trial(dispatcher, RoundTrialResult(f"src failed: try {attempt}" + "x" * 5000))
+        loop.step_scenario("s")
+        record = rounds_of(dispatcher, run).current()
+        assert record.stage == "decided" and len(record.attempts) == MAX_ATTEMPTS
+        for entry in record.attempts:
+            assert entry.error.startswith(f"src failed: try {entry.attempt}x")
+            assert len(entry.error) == MAX_ATTEMPT_ERROR_CHARACTERS and entry.ended_at is not None
+        ended = scenario_recipe_runs(dispatcher.lifecycle.registry.require("s")).read(run.run_id)
+        assert ended.started_at == run.started_at and ended.ended_at >= record.attempts[-1].started_at
+    finally:
+        dispatcher.close()
+
+
+@pytest.mark.integration
+def test_a_run_keeps_the_output_of_its_newest_rounds_and_the_first_output_of_an_attempt(tmp_path: Path) -> None:
+    dispatcher, _, _, run = open_loop(tmp_path, SRC_ONLY)
+    try:
+        rounds = rounds_of(dispatcher, run)
+        with dispatcher.lifecycle.registry.lock_for("s"):
+            for number in range(KEPT_OUTPUT_ROUNDS + 2):
+                record = rounds.open(number, 1, None, None)
+                rounds.write_output(record, RoundOutput(ScriptOutput(f"round {number}")))
+                rounds.write_output(record, RoundOutput(ScriptOutput("a repeat of the step")))
+                rounds.advance(record, "decided")
+            assert [rounds.output_attempts(number) for number in (0, 1, 2)] == [[], [], [1]]
+            assert rounds.output(2, 1) == RoundOutput(ScriptOutput("round 2"))
+            assert len(rounds.store.state_document_keys(prefix=f"{rounds.prefix}output/")) == KEPT_OUTPUT_ROUNDS
+    finally:
+        dispatcher.close()
+
+
+@pytest.mark.integration
+def test_a_round_of_a_release_that_kept_no_attempts_loads_and_goes_on(tmp_path: Path) -> None:
+    dispatcher, loop, _, run = open_loop(tmp_path, SRC_ONLY)
+    try:
+        loop.step_scenario("s")
+        rounds = rounds_of(dispatcher, run)
+        (key,) = rounds.store.state_document_keys(prefix=f"{rounds.prefix}round/")
+        old = json.loads(rounds.store.state_document(key))
+        del old["attempts"], old["decided_at"]
+        with dispatcher.lifecycle.registry.lock_for("s"):
+            rounds.store.write_state_document(key=key, document=json.dumps(old))
+        assert rounds.current().history() == {"started_at": None, "decided_at": None, "attempts": None}
+        finish_trial(dispatcher, RoundTrialResult("src failed"))
+        loop.step_scenario("s")
+        first, second = rounds.current().attempts
+        assert first.started_at is None and first.error == "src failed" and second.started_at is not None
+    finally:
+        dispatcher.close()
+
+
+@pytest.mark.unit
+def test_a_stored_run_or_round_without_the_new_keys_loads_and_a_wrong_value_is_refused() -> None:
+    run = RecipeRun("a" * 32, "0" * 64, "weights", {}, name="demo", version="1", started_at=1.5)
+    assert RecipeRun.from_document(run.document()) == run
+    old = {key: value for key, value in run.document().items() if key not in ("name", "version")}
+    del old["started_at"], old["ended_at"]
+    loaded = RecipeRun.from_document(old)
+    assert (loaded.name, loaded.version, loaded.started_at, loaded.ended_at) == (None, None, None, None)
+    record = RoundRecord(0, 2, "decided", None, None, attempts=(RoundAttempt(1), RoundAttempt(2, 1.0, 2.0)))
+    assert RoundRecord.from_document(record.document()) == record
+    with pytest.raises(RoundStoreError, match="ended_at"):
+        RecipeRun("a" * 32, "0" * 64, "weights", {}, ended_at=2.0)
+    with pytest.raises(RoundStoreError, match="finite Unix time"):
+        RoundAttempt(1, float("nan"))
+    with pytest.raises(RoundStoreError, match="1 to its attempt"):
+        RoundRecord(0, 2, "src", None, None, attempts=(RoundAttempt(2),))
+    with pytest.raises(RoundStoreError, match="decided_at"):
+        RoundRecord(0, 1, "src", None, None, decided_at=1.0)
+
+
+@pytest.mark.integration
 def test_a_recipe_without_tests_serves_its_last_candidate(tmp_path: Path) -> None:
     dispatcher, loop, activation, run = open_loop(tmp_path, SRC_ONLY)
     try:
@@ -219,7 +343,8 @@ def test_a_run_that_ended_has_its_open_round_closed_and_its_trial_cancelled(tmp_
         assert item is not None and item.final and item.error is not None
         (summary,) = rounds_of(dispatcher, run).summaries()
         assert summary.outcome == "failed" and summary.reason == "a person stopped the run"
-        assert rounds_of(dispatcher, run).current().stage == "decided"
+        record = rounds_of(dispatcher, run).current()
+        assert record.stage == "decided" and record.attempts[0].error == "a person stopped the run"
         loop.step_scenario("s")
         assert dispatcher.coordination.work_queue.take(RECIPE_ROUNDS_QUEUE, "worker", [RECIPE_ROUND_KIND]) is None
     finally:

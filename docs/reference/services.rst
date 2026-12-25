@@ -759,6 +759,8 @@ Run one attempt of one round of a recipe run as a Harbor trial: src, then the te
        the decision of the tests (``RoundCheckResult``), or null for a recipe without tests or a failed round.
    ``carry`` : string or null
        the base64 of the gzip tar of the files that the round carries to the next, at most ``MAX_CARRY_CHARACTERS`` characters; null when it carries none.
+   ``output`` : object
+       the end of what each script printed (``RoundOutput``), at most ``MAX_OUTPUT_BYTES`` bytes for each script, also of a failed round. Left out when Harbor stored none.
 
 ``scenario_deletes``
 ~~~~~~~~~~~~~~~~~~~~

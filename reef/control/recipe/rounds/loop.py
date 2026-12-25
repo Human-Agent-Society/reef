@@ -257,6 +257,9 @@ class RoundLoop(IntervalWorker):
         if not item.final:
             return
         result = RECIPE_ROUND_KIND_CONTRACT.result_of(item)
+        if result is not None and result.output is not None:
+            # First of all, so that no later step that stops leaves the attempt without its output.
+            rounds.write_output(record, result.output)
         if result is None or result.error is not None:
             error = "the round's trial failed" if result is None else result.error
             self.retry(current, run, manifest, runs, rounds, record, str(error))
@@ -299,7 +302,7 @@ class RoundLoop(IntervalWorker):
         reason = run.reason or f"the run {run.state}"
         self.queue.cancel(RECIPE_ROUNDS_QUEUE, round_item_id(run.run_id, record.round, record.attempt), reason)
         rounds.write_summary(RoundSummary(record.round, "failed", record.candidates, reason=reason))
-        rounds.advance(record, "decided")
+        rounds.advance(record, "decided", error=reason)
         (runs or scenario_recipe_runs(current)).mark_closed(run.run_id)
 
     def manifest(self, run: RecipeRun) -> RecipeManifest | str:
@@ -328,10 +331,12 @@ class RoundLoop(IntervalWorker):
         rounds: ScenarioRounds,
         round_number: int,
         attempt: int,
+        error: str | None = None,
     ) -> None:
-        """Open ``attempt`` of round ``round_number`` from what the scenario serves now, and queue its trial."""
+        """Open ``attempt`` of round ``round_number`` from what the scenario serves now, and queue its trial. ``error``
+        says why the attempt before it failed."""
         status = current.artifact_status().get(manifest.target, {})
-        record = rounds.open(round_number, attempt, status.get("training_start"), status.get("active"))
+        record = rounds.open(round_number, attempt, status.get("training_start"), status.get("active"), error=error)
         self.queue_trial(current, run, manifest, rounds, record)
 
     def queue_trial(
@@ -369,17 +374,18 @@ class RoundLoop(IntervalWorker):
     ) -> None:
         """Run the failed ``record`` again as its next attempt; after ``MAX_ATTEMPTS`` the run fails. The run ends
         before its round is decided: the next step closes the round (``close``), so a stop of control between the
-        writes never opens another round."""
+        writes never opens another round. The round's record keeps ``error`` with the attempt."""
         if record.attempt < MAX_ATTEMPTS:
-            # The error can hold the scripts' output, so it stays in the round's item and the run, not in the log.
+            # The error can hold the scripts' output, so it stays in the round's item and record, not in the log.
             logger.info(
                 "attempt %d of round %d of recipe run %s failed; trying again",
                 record.attempt,
                 record.round,
                 run.run_id,
             )
-            self.open(current, run, manifest, rounds, record.round, record.attempt + 1)
+            self.open(current, run, manifest, rounds, record.round, record.attempt + 1, error)
             return
+        rounds.end_attempt(record, error)
         ended = runs.end(run, "failed", f"round {record.round} failed {MAX_ATTEMPTS} times: {error}")
         self.close(current, ended, runs=runs)
 

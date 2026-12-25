@@ -19,7 +19,16 @@ from reef.control.recipe.sources import DirectorySources, source_digest
 from reef.core.http.auth import RoundCredential, round_token_for
 from reef.core.recipe_rounds.round_values import RoundCheckResult, RoundSummary
 from reef.core.work.inference import WITHDRAWAL, ServePayload
-from reef.core.work.recipe_rounds import RoundWork
+from reef.core.work.queue import NewWork
+from reef.core.work.recipe_rounds import (
+    RECIPE_ROUND_KIND,
+    RECIPE_ROUNDS_QUEUE,
+    RoundOutput,
+    RoundTrialResult,
+    RoundWork,
+    ScriptOutput,
+)
+from reef.execution.sandbox.round_output import SRC_OUTPUT_FILE, TESTS_OUTPUT_FILE, TOKEN_MARK
 from reef.execution.sandbox.round_trial import RoundTrial, RoundTrialError
 
 TOKEN = "service-token"
@@ -187,3 +196,53 @@ def test_a_round_that_cannot_run_answers_why(tmp_path: Path, monkeypatch) -> Non
 
     monkeypatch.setattr(round_worker, "run_round_trial", no_harbor)
     assert "Harbor did not start" in worker(tmp_path, sources).run_round("s", work_of(digest)).error
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("ending", ["decided", "src failed", "harbor failed"])
+def test_a_round_answers_what_its_scripts_printed_without_the_tokens(tmp_path: Path, monkeypatch, ending) -> None:
+    sources, digest = source(tmp_path)
+
+    def printing_trial(task, manifest, tokens, jobs_path, **_):
+        trial = jobs_path / "job" / "trial"
+        for name, text in ((SRC_OUTPUT_FILE, f"src {tokens.src}\n"), (TESTS_OUTPUT_FILE, f"tests {tokens.tests}\n")):
+            (trial / name).parent.mkdir(parents=True)
+            (trial / name).write_text(text)
+        if ending == "harbor failed":
+            raise RoundTrialError(f"harbor run exited 1: {tokens.tests}")
+        error = f"src exited 1: {tokens.src}" if ending == "src failed" else None
+        return RoundTrial(trial, error, None if error else RoundCheckResult(None, "none"), {})
+
+    monkeypatch.setattr(round_worker, "run_round_trial", printing_trial)
+    result = worker(tmp_path, sources).run_round("s", work_of(digest))
+
+    assert result.output == RoundOutput(ScriptOutput(f"src {TOKEN_MARK}\n"), ScriptOutput(f"tests {TOKEN_MARK}\n"))
+    assert (
+        result.error
+        == {
+            "decided": None,
+            "src failed": f"src failed: src exited 1: {TOKEN_MARK}",
+            "harbor failed": f"harbor run exited 1: {TOKEN_MARK}",
+        }[ending]
+    )
+
+
+@pytest.mark.unit
+def test_a_data_service_that_refuses_the_output_gets_the_result_without_it(tmp_path: Path, monkeypatch) -> None:
+    rounds = worker(tmp_path, None)
+    queue = rounds.queue
+    payload = work_of("0" * 64).to_json()
+    queue.append(NewWork(RECIPE_ROUNDS_QUEUE, "item", "s", RECIPE_ROUND_KIND, payload))
+    item = queue.take(RECIPE_ROUNDS_QUEUE, "w", [RECIPE_ROUND_KIND])
+    finish = queue.finish
+
+    def earlier_release(queue_name, item_id, worker_id, result, **options):
+        if "output" in result:
+            raise ValueError("result must use this operation's canonical format")
+        return finish(queue_name, item_id, worker_id, result, **options)
+
+    monkeypatch.setattr(queue, "finish", earlier_release)
+    result = RoundTrialResult("src failed", output=RoundOutput(ScriptOutput("Traceback\n")))
+    rounds.finish_item(item, result.to_json())
+    stored = queue.read(RECIPE_ROUNDS_QUEUE, "item")
+    assert stored.final and RoundTrialResult.from_json(stored.result) == RoundTrialResult("src failed")

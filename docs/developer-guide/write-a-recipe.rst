@@ -354,7 +354,8 @@ When a step fails:
    * - The run is ``failed``
      - The script failed in three attempts of one round, for example because the container does not reach
        ``reef.recipe-api-url``
-     - Read ``reason`` in ``reef recipe status demo``
+     - Read ``reason`` in ``reef recipe status demo``. ``reef recipe output demo RUN_ID ROUND`` prints what the scripts of
+       a round printed
    * - The run stays ``running``, and nothing trains
      - Fewer than ``job_samples`` reports scored ``min_score`` or more since the last job
      - Send more runs. A report needs ``score`` and ``references``

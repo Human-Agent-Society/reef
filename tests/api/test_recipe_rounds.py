@@ -11,8 +11,9 @@ from tests.support.round_scripts import TOKEN, bearer
 from tests.support.trajectory_uploads import dispatcher_for
 
 from reef.control.api.app import create_app
-from reef.control.recipe.rounds.models import RoundStoreError
+from reef.control.recipe.rounds.models import KEPT_OUTPUT_ROUNDS, RoundStoreError
 from reef.control.recipe.rounds.store import scenario_recipe_rounds, scenario_recipe_runs
+from reef.core.work.recipe_rounds import RoundOutput, ScriptOutput
 
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
 ROUND = "/reef/scenarios/s/rounds/v1"
@@ -118,5 +119,72 @@ def test_rounds_open_in_order(dispatcher_stack, tmp_path: Path) -> None:
             rounds.open(0, 2, None, None)
             with pytest.raises(RoundStoreError, match="cannot move"):
                 rounds.advance(record, "tests")
+
+    asyncio.run(run())
+
+
+@pytest.mark.integration
+def test_a_person_reads_the_attempts_and_the_output_of_a_round_and_a_script_does_not(
+    dispatcher_stack, tmp_path: Path
+) -> None:
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path))
+    dispatcher.lifecycle.round_loop.stop()
+
+    async def run() -> None:
+        async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
+            await client.post("/reef/scenarios", headers=AUTH, json={"name": "s"})
+            with dispatcher.lifecycle.access.locked("s") as current:
+                started = scenario_recipe_runs(current).start("0" * 64, "weights", {}, name="demo", version="2")
+                rounds = scenario_recipe_rounds(current, started.run_id)
+                first = rounds.open(0, 1, None, None)
+                rounds.write_output(first, RoundOutput(ScriptOutput("Traceback\n", True), None))
+                rounds.open(0, 2, None, None, error="src failed: KeyError")
+            path = f"/reef/scenarios/s/recipe-runs/{started.run_id}"
+
+            async def output(round: int | str, query: str = "", run: str = path, headers=AUTH):
+                answer = await client.get(f"{run}/rounds/{round}/output{query}", headers=headers)
+                return answer.status, await answer.json()
+
+            body = await (await client.get(path, headers=AUTH)).json()
+            assert (body["name"], body["version"], body["ended_at"]) == ("demo", "2", None)
+            assert body["started_at"] == started.started_at
+            (record,) = body["rounds"]
+            assert [entry["error"] for entry in record["attempts"]] == ["src failed: KeyError", None]
+            assert record["started_at"] == record["attempts"][1]["started_at"] and record["decided_at"] is None
+            assert "output" not in record
+
+            # The newest attempt that has an output, or the one that the query names.
+            printed = {"src": {"text": "Traceback\n", "truncated": True}, "tests": None}
+            assert await output(0) == (200, {"round": 0, "attempt": 1, **printed})
+            assert (await output(0, "?attempt=1"))[1]["attempt"] == 1
+            for asked, message in (
+                (output(0, "?attempt=2"), "attempt 2 of round 0 has not ended"),
+                (output(0, "?attempt=3"), "has no attempt 3"),
+                (output(0, "?attempt=0"), "has no attempt 0"),
+                (output(1), "has no round 1"),
+                (output(0, run=f"/reef/scenarios/s/recipe-runs/{'f' * 32}"), "has no recipe run"),
+            ):
+                status, answer = await asked
+                assert status == 404 and message in str(answer), (message, answer)
+            assert (await output("first"))[0] == 400 and (await output(0, "?attempt=x"))[0] == 400
+            assert (await output(-1))[0] == 400
+
+            # A round token opens neither the run nor its output, and its own round shows no attempt.
+            src = bearer(started.run_id, "src", attempt=2)
+            assert (await output(0, headers=src))[0] == 401
+            seen = await (await client.get(f"{ROUND}/round", headers=src)).json()
+            assert seen["attempt"] == 2 and not {"attempts", "started_at", "decided_at"} & set(seen)
+
+            with dispatcher.lifecycle.access.locked("s"):
+                rounds.advance(rounds.current(), "decided")
+                for number in range(1, KEPT_OUTPUT_ROUNDS + 1):
+                    record = rounds.open(number, 1, None, None)
+                    rounds.write_output(record, RoundOutput(ScriptOutput("")))
+                    rounds.advance(record, "decided")
+                rounds.advance(rounds.open(KEPT_OUTPUT_ROUNDS + 1, 1, None, None), "decided")
+            gone = await output(0)
+            assert gone[0] == 404 and f"newest {KEPT_OUTPUT_ROUNDS} rounds" in str(gone[1])
+            nothing = await output(KEPT_OUTPUT_ROUNDS + 1)
+            assert nothing[0] == 404 and "left no output" in str(nothing[1])
 
     asyncio.run(run())

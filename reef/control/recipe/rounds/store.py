@@ -5,8 +5,8 @@ config of the run, and its state. ``ScenarioRecipeRuns`` keeps the runs in the s
 ``recipe-runs``; ``ScenarioRounds`` keeps the rounds of one run there, the state of each of its scripts (``state``
 for ``src``, ``tests_state`` for ``tests``), the fingerprint of the training request of each ``train`` key, the
 evaluation of each ``evaluate`` key of a script, the plan of each ``register_set`` and ``register_tasks`` key, the
-summary of each decided round and the files that the last decided round carried. The round loop
-(``reef.control.recipe.rounds.loop``) opens, moves and decides the rounds; the round routes
+summary of each decided round, the files that the last decided round carried, and what the scripts of the newest rounds
+printed. The round loop (``reef.control.recipe.rounds.loop``) opens, moves and decides the rounds; the round routes
 (``reef.control.api.routes.recipe_rounds``) serve the scripts. Value types live in
 ``reef.control.recipe.rounds.models``.
 """
@@ -15,12 +15,14 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 import uuid
 from collections.abc import Iterable, Sequence
 from dataclasses import replace
 from typing import get_args
 
 from reef.control.recipe.rounds.models import (
+    KEPT_OUTPUT_ROUNDS,
     MAX_STATE_VALUE_BYTES,
     OPEN_RUN_KEY_PREFIX,
     OPEN_RUNS_INDEX_KEY,
@@ -29,6 +31,7 @@ from reef.control.recipe.rounds.models import (
     RUNS_STORE_NAME,
     FiledEvaluation,
     RecipeRun,
+    RoundAttempt,
     RoundRecord,
     RoundResume,
     RoundStage,
@@ -45,6 +48,7 @@ from reef.control.scenario.scenario import RunReports, Scenario
 from reef.core.errors import RequestStatusError
 from reef.core.http.auth import RoundPhase
 from reef.core.recipe_rounds.round_values import RoundSummary
+from reef.core.work.recipe_rounds import RoundOutput
 from reef.protocol.base import JsonValue, json_copy
 from reef.storage.scenario.evaluations import StoredEvaluation
 from reef.storage.scenario.state_documents import StateStore, StateStoreReads
@@ -163,10 +167,13 @@ class ScenarioRecipeRuns:
         actions: Iterable[str] = (),
         objectives: Sequence[str] = (),
         report_schema: dict[str, JsonValue] | None = None,
+        name: str | None = None,
+        version: str | None = None,
     ) -> RecipeRun:
         """Start a run of the recipe source ``source``, which trains the component ``target``, with ``config``, and
         permits ``src`` the ``actions`` and the ``objectives``. While it runs, Reef takes only reports that match
-        ``report_schema``, or every report for None. ``RunConflictError`` while a run runs."""
+        ``report_schema``, or every report for None. ``name`` and ``version`` are those of the recipe's manifest.
+        ``RunConflictError`` while a run runs."""
         self.require_no_run()
         run = RecipeRun(
             uuid.uuid4().hex,
@@ -176,6 +183,9 @@ class ScenarioRecipeRuns:
             actions=tuple(sorted(actions)),
             objectives=tuple(objectives),
             report_schema=report_schema,
+            name=name,
+            version=version,
+            started_at=time.time(),
         )
         return self.write(run)
 
@@ -184,7 +194,7 @@ class ScenarioRecipeRuns:
         stored = self.read(run.run_id)
         if stored is None or stored.state != "running":
             raise RunConflictError(f"recipe run {run.run_id} does not run")
-        return self.write(replace(stored, state=state, reason=reason))
+        return self.write(replace(stored, state=state, reason=reason, ended_at=time.time()))
 
     def write(self, run: RecipeRun) -> RecipeRun:
         """Index ``run`` as open, store it under its ID, and return it. The index entry comes first: a stop between the
@@ -199,11 +209,12 @@ class ScenarioRecipeRuns:
 
 
 class ScenarioRounds:
-    """The rounds of one recipe run, the state of its two scripts, the summary of each decided round and the files
-    that the last decided round carried, in the scenario's store of state documents ``recipe-runs``.
+    """The rounds of one recipe run, the state of its two scripts, the summary of each decided round, the files that
+    the last decided round carried and the output of the newest rounds, in the scenario's store of state documents
+    ``recipe-runs``.
 
-    The current round is the record of the highest round. Each round keeps the record of its latest attempt. The
-    caller holds the scenario's lock around each call.
+    The current round is the record of the highest round. Each round keeps one record, of its latest attempt, with the
+    times and the error of each earlier one. The caller holds the scenario's lock around each call.
     """
 
     def __init__(self, store: StateStore, run_id: str) -> None:
@@ -219,29 +230,57 @@ class ScenarioRounds:
         """The records of the ``count`` highest rounds, in increasing order of round; ``count`` is from 1."""
         return read_newest_rounds(self.store, self.run_id, count)
 
-    def open(self, round: int, attempt: int, start_artifact: str | None, serving_artifact: str | None) -> RoundRecord:
-        """Open ``attempt`` of ``round`` in the ``src`` stage, and return its record.
+    def read(self, round: int) -> RoundRecord | None:
+        """The record of ``round``, or None when the run opened no such round."""
+        document = self.store.state_document(f"{self.prefix}round/{round:09d}")
+        return None if document is None else RoundRecord.from_document(json.loads(document))
+
+    def open(
+        self,
+        round: int,
+        attempt: int,
+        start_artifact: str | None,
+        serving_artifact: str | None,
+        *,
+        error: str | None = None,
+    ) -> RoundRecord:
+        """Open ``attempt`` of ``round`` in the ``src`` stage, and return its record. ``error`` says why the attempt
+        before it failed: one write ends that attempt and opens this one.
 
         The round is the current round with the next attempt (the current attempt did not decide), or the round after
         a decided current round with attempt 1; the first round is round 0, attempt 1. ``RoundStoreError`` otherwise.
         """
         current = self.current()
+        now = time.time()
+        attempts: tuple[RoundAttempt, ...] = ()
         if current is None:
             expected = (0, 1)
         elif current.stage == "decided":
             expected = (current.round + 1, 1)
         else:
             expected = (current.round, current.attempt + 1)
+            attempts = current.ending(now, error).attempts
         if (round, attempt) != expected:
             raise RoundStoreError(f"the next round to open is round {expected[0]}, attempt {expected[1]}")
-        return self.write(RoundRecord(round, attempt, "src", start_artifact, serving_artifact))
+        attempts = (*attempts, RoundAttempt(attempt, now))
+        return self.write(RoundRecord(round, attempt, "src", start_artifact, serving_artifact, attempts=attempts))
 
-    def advance(self, record: RoundRecord, stage: RoundStage) -> RoundRecord:
+    def end_attempt(self, record: RoundRecord, error: str) -> RoundRecord:
+        """Keep that the attempt of ``record``, the current record, ended with ``error``, and that no other follows. An
+        attempt that ended already keeps its end."""
+        ended = record.ending(time.time(), error)
+        return record if ended == record else self.write(ended)
+
+    def advance(self, record: RoundRecord, stage: RoundStage, *, error: str | None = None) -> RoundRecord:
         """Move ``record``, the current record, to ``stage``: ``src`` to ``tests`` or ``decided``, ``tests`` to
-        ``decided``. ``RoundStoreError`` for another move or a record that is not current."""
+        ``decided``. ``decided`` ends the attempt, with ``error`` when control cancelled it. ``RoundStoreError`` for
+        another move or a record that is not current."""
         order = get_args(RoundStage)
         if self.current() != record or order.index(stage) <= order.index(record.stage):
             raise RoundStoreError(f"round {record.round} cannot move from {record.stage} to {stage}")
+        if stage == "decided":
+            now = time.time()
+            return self.write(replace(record.ending(now, error), stage=stage, decided_at=now))
         return self.write(replace(record, stage=stage))
 
     def propose(self, record: RoundRecord, artifact_id: str) -> RoundRecord:
@@ -343,6 +382,29 @@ class ScenarioRounds:
     def carry(self) -> str | None:
         """The files that the last decided round carried (``write_carry``), or None."""
         return self.store.state_document(f"{self.prefix}carry")
+
+    def write_output(self, record: RoundRecord, output: RoundOutput) -> None:
+        """Store ``output``, what the scripts of the attempt of ``record`` printed, and remove that of each round
+        before the newest ``KEPT_OUTPUT_ROUNDS``. An attempt that has an output keeps it."""
+        prefix = f"{self.prefix}output/"
+        key = f"{prefix}{record.round:09d}/{record.attempt}"
+        keys = self.store.state_document_keys(prefix=prefix)
+        if key in keys:
+            return
+        for stored in keys:
+            if int(stored.removeprefix(prefix).split("/")[0]) <= record.round - KEPT_OUTPUT_ROUNDS:
+                self.store.delete_state_document(key=stored)
+        self.store.write_state_document(key=key, document=json.dumps(output.document()))
+
+    def output_attempts(self, round: int) -> list[int]:
+        """The attempts of ``round`` whose output Reef keeps, in increasing order."""
+        prefix = f"{self.prefix}output/{round:09d}/"
+        return sorted(int(key.removeprefix(prefix)) for key in self.store.state_document_keys(prefix=prefix))
+
+    def output(self, round: int, attempt: int) -> RoundOutput | None:
+        """What the scripts of ``attempt`` of ``round`` printed (``write_output``), or None when Reef keeps none."""
+        document = self.store.state_document(f"{self.prefix}output/{round:09d}/{attempt}")
+        return None if document is None else RoundOutput.from_document(json.loads(document))
 
     def read_state(self, namespace: StateNamespace, key: str) -> JsonValue:
         """The value of ``key`` in ``namespace``, or None when it holds none."""
