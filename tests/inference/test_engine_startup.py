@@ -272,7 +272,9 @@ class Routers:
         router_module = SimpleNamespace(RouterArgs=dataclasses.make_dataclass("RouterArgs", []))
         monkeypatch.setitem(sys.modules, "sglang_router", SimpleNamespace(launch_router=router_module))
         monkeypatch.setitem(sys.modules, "sglang_router.launch_router", router_module)
-        monkeypatch.setattr(sglang_launch, "node_address_and_port", lambda start_port: ("10.0.0.5", start_port))
+        monkeypatch.setattr(
+            sglang_launch, "node_address_and_port", lambda start_port, *, host: (host or "10.0.0.5", start_port)
+        )
         monkeypatch.setattr(sglang_launch, "launch_router", self.launch)
         monkeypatch.setattr(sglang_launch, "wait_ready", self.wait_ready)
         monkeypatch.setattr(sglang_launch, "check_server_owner", self.check_server_owner)
@@ -293,11 +295,17 @@ class Routers:
     def wait_ready(self, url, router, timeout, *, path):
         if self.failures and not isinstance(self.failures[0], PortConflictError):
             raise self.failures.pop(0)
+        options = self.options[-1]
+        assert url == f"http://{options['host']}:{options['port']}" and path == "/health"
         router.ready = True
 
     def check_server_owner(self, host, port, server_pid):
         router = self.processes[-1]
-        assert router.ready and (host, port, server_pid) == ("10.0.0.5", self.options[-1]["port"], router.pid)
+        assert router.ready and (host, port, server_pid) == (
+            self.options[-1]["host"],
+            self.options[-1]["port"],
+            router.pid,
+        )
         if self.failures:
             raise self.failures.pop(0)
 
@@ -324,6 +332,21 @@ def test_router_probes_its_metrics_port_from_4000_on_the_node_address(monkeypatc
     # Without prometheus_host, the router serves metrics on loopback. The probe cannot see that port, so every stack
     # on the host would pick the same one.
     assert (options["prometheus_host"], options["prometheus_port"]) == ("10.0.0.5", metrics_port)
+
+
+def test_router_uses_configured_loopback_for_listener_and_engine_registration(monkeypatch):
+    routers = Routers(monkeypatch)
+    monkeypatch.setattr(sglang_launch.EngineStartup, "start", lambda self, group: None)
+    monkeypatch.setattr(sglang_launch.EngineStartup, "wait", lambda self: None)
+    cluster = SGLangCluster(
+        SGLangSettings("model", 1, 1, 1, router_port=30000, router_options={"host": "127.0.0.1"}), None
+    )
+    cluster.start()
+    (options,) = routers.options
+    assert options["host"] == options["prometheus_host"] == "127.0.0.1"
+    assert cluster.endpoint == "http://127.0.0.1:30000"
+    assert cluster.group is not None
+    assert cluster.group.router == ("127.0.0.1", 30000)
 
 
 @pytest.mark.parametrize(
