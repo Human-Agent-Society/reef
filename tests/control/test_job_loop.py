@@ -342,6 +342,19 @@ def test_a_new_start_cancels_only_the_job_that_continues_the_start_and_cancel_ca
 
 
 @pytest.mark.unit
+def test_a_new_start_marks_the_continuing_job_cancelled_when_the_component_does_not_cancel_it():
+    class NoCancel(FakeComponent):
+        def cancel(self, job_id: str) -> None:
+            raise OSError("the component did not answer")
+
+    loop = loop_with(NoCancel())
+    continuing = RunningJob("continuing", "fake:base")
+    moved = loop.started_from(JobLoopState("fake:base", (continuing,)), "fake:new")
+    # A record can already name the new start: the job that continues the start before publishes nothing.
+    assert moved == JobLoopState("fake:new", (replace(continuing, cancelled=True),))
+
+
+@pytest.mark.unit
 def test_a_job_that_continues_the_start_waits_for_the_end_of_a_cancelled_one():
     loop = loop_with(FakeComponent(runs_concurrent_jobs=True))
     state = loop.started_from(JobLoopState("fake:base", (RunningJob("old", "fake:base"),)), "fake:new")
