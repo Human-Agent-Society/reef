@@ -1940,7 +1940,7 @@ own takes the mapping form, with ``module`` and ``config``.
      - None
      - Across hosts, a disk that every host mounts
      - Real: `test_data_segments.py <../../tests/storage/test_data_segments.py>`__ and
-       `test_task_store.py <../../tests/storage/test_task_store.py>`__ write local directories
+       `test_task_file_store.py <../../tests/storage/test_task_file_store.py>`__ write local directories
    * - S3, for imports and exports only
      - ``s3://`` URIs of an artifact import, a data import and a data export
      - ``reef-infra[s3]``

@@ -96,6 +96,7 @@ class JobServices(Services):
         validation = self.check(tree)
         if not validation.passed:
             raise ValueError(f"the tree fails validation: {validation.message()}")
+        self.evaluator.check_runs(tasks, repeats=repeats)
         self.history.add_candidate(tree, step=self.workspace.step, origin="method", parent=self.head)
         self.job_calls.note("evaluate", f"scoring a tree on {len(tasks)} task(s), {repeats} repeat(s) each")
         started = self.history.next_run

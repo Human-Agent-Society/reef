@@ -277,24 +277,27 @@ def test_a_method_scores_trees_through_the_cache(tmp_path: Path) -> None:
     assert runs == [[1.0, 1.0], [1.0, 1.0]] and result.metrics["method_runs"] == 2
 
 
-#: Calls ``services.evaluate`` refuses whole, by why: whether the deployment has a scorer, the tree, the tasks, and the
-#: start of the refusal.
+#: Calls ``services.evaluate`` refuses whole, by why: whether the deployment has a scorer, the tree, the tasks, the
+#: repeats, and the start of the refusal.
 REFUSED_CALLS = {
-    "no-scorer": (False, PI_SEED.apply(MARKER), ("one",), "RuntimeError: the job has no scorer"),
-    "invalid-tree": (True, PI_SEED.apply(TreePatch({"notes.txt": "x"})), ("one",), "ValueError: the tree fails"),
-    "one-string": (True, PI_SEED.apply(MARKER), "one", "TypeError: tasks must be a sequence of tasks"),
+    "no-scorer": (False, PI_SEED.apply(MARKER), ("one",), 1, "RuntimeError: the job has no scorer"),
+    "invalid-tree": (True, PI_SEED.apply(TreePatch({"notes.txt": "x"})), ("one",), 1, "ValueError: the tree fails"),
+    "one-string": (True, PI_SEED.apply(MARKER), "one", 1, "TypeError: tasks must be a sequence of tasks"),
+    "no-repeats": (True, PI_SEED.apply(MARKER), ("one",), 0, "ValueError: repeats must be at least 1"),
 }
 
 
-@pytest.mark.parametrize(("scored", "tree", "tasks", "refusal"), REFUSED_CALLS.values(), ids=REFUSED_CALLS.keys())
+@pytest.mark.parametrize(
+    ("scored", "tree", "tasks", "repeats", "refusal"), REFUSED_CALLS.values(), ids=REFUSED_CALLS.keys()
+)
 def test_a_refused_evaluate_call_adds_no_candidate(
-    tmp_path: Path, scored: bool, tree: HarnessTree, tasks: tuple[str, ...] | str, refusal: str
+    tmp_path: Path, scored: bool, tree: HarnessTree, tasks: tuple[str, ...] | str, repeats: int, refusal: str
 ) -> None:
     refusals: list[str] = []
 
     def step(workspace, services):
         try:
-            services.evaluate(tree, tasks)
+            services.evaluate(tree, tasks, repeats=repeats)
         except (RuntimeError, TypeError, ValueError) as exc:
             refusals.append(f"{type(exc).__name__}: {exc}")
         return

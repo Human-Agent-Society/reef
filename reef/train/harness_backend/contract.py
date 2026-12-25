@@ -156,8 +156,8 @@ class Services(ABC):
         environment could not run the run, 0 when the tree gave no answer.
         A run in the history that did not fail is reused, so asking again
         costs nothing; ask for more repeats to get new samples. Raise
-        ``RuntimeError`` when the job has no scorer. Raise ``ValueError`` when ``tree`` fails ``check``, and
-        ``TypeError`` when ``tasks`` is one string. A refused call adds nothing
+        ``RuntimeError`` when the job has no scorer. Raise ``ValueError`` when ``tree`` fails ``check`` or
+        ``repeats`` is below 1, and ``TypeError`` when ``tasks`` is one string. A refused call adds nothing
         to the history.
         """
 

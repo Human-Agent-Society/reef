@@ -352,6 +352,13 @@ class HarnessTaskEvaluator(HarnessCandidateEvaluator, RolloutRunner[ScoredRun]):
             raise batch.error
         return [records[index] for index in range(len(requests))]
 
+    def check_runs(self, tasks: Sequence[str], *, repeats: int) -> None:
+        """Raise what :meth:`runs` would raise for these ``tasks`` and ``repeats`` before its first run: ``ValueError``
+        for ``repeats`` below 1, and the error of a task directory that cannot be read."""
+        require_repeats(repeats)
+        for task in tasks:
+            self.task_key(task)
+
     def runs(self, tree: HarnessTree, tasks: Sequence[str], *, repeats: int, step: int) -> tuple[RunRecord, ...]:
         """``repeats`` run records of ``tree`` on each task, task by task; cached ones are reused."""
         return tuple(self.run(run_requests(tree, tasks, repeats), step=step))
@@ -437,13 +444,17 @@ class HarnessTaskEvaluator(HarnessCandidateEvaluator, RolloutRunner[ScoredRun]):
         return EvaluationResult(evaluator="harness_runs", evaluator_version="2", metrics=metrics)
 
 
+def require_repeats(repeats: int) -> None:
+    if repeats < 1:
+        raise ValueError("repeats must be at least 1")
+
+
 def run_requests(tree: HarnessTree, tasks: Sequence[str], repeats: int) -> list[tuple[HarnessTree, str, int]]:
     """The ``(tree, task, repeat)`` requests of ``repeats`` runs of ``tree`` on each task, task by task.
 
     ``ValueError`` when ``repeats`` is below 1.
     """
-    if repeats < 1:
-        raise ValueError("repeats must be at least 1")
+    require_repeats(repeats)
     return [(tree, task, repeat) for task in tasks for repeat in range(repeats)]
 
 
