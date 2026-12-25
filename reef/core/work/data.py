@@ -558,12 +558,14 @@ DATA_SYNC_CONTRACT = QueueContract(
 
 
 def check_owner(owner: object) -> str:
-    """Return ``owner`` if it is a valid owner: a non-empty string without ``/``, other than ``.`` and ``..``.
+    """Return ``owner`` if it is a valid owner: a non-empty string without ``/`` or NUL, other than ``.`` and ``..``.
 
     These are the rules of a scenario name. Raise ``ValueError`` otherwise.
     """
     if not isinstance(owner, str) or not owner or "/" in owner or owner in (".", ".."):
         raise ValueError(f"owner must be a non-empty name without '/', got {owner!r}")
+    if "\0" in owner:
+        raise ValueError(f"owner must not contain a NUL character, got {owner!r}")
     return owner
 
 

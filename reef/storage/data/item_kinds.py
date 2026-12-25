@@ -25,6 +25,7 @@ from typing import Any
 
 from reef.core.evaluation.policy import ARTIFACT_KINDS
 from reef.core.records_types import stored_record_artifact_id
+from reef.core.values import check_finite_numbers
 from reef.protocol.base import canonical_json
 from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.samples import FILES_DIGEST_PATTERN, TrajectorySample
@@ -218,6 +219,7 @@ class JsonItemRules(ItemKindRules):
     ) -> str:
         if not isinstance(content, Mapping):
             raise ValueError(f"{self.kind} item {item_id!r} needs a JSON object as its content")
+        check_finite_numbers(content, f"{self.kind} item {item_id!r} content")
         self.check_json(item_id, content, metadata)
         return json_digest(content)
 
@@ -251,6 +253,7 @@ class RecordRules(JsonItemRules):
     ) -> str:
         if not isinstance(content, Mapping):
             raise ValueError(f"record item {item_id!r} needs a JSON object as its content")
+        check_finite_numbers(content, f"record item {item_id!r} content")
         self.check_json(item_id, content, metadata)
         return record_digest(content)
 
