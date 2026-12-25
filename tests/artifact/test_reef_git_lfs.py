@@ -1190,6 +1190,29 @@ def test_a_discard_whose_answer_is_lost_still_deletes_the_refs_of_the_clone(
 
 
 @pytest.mark.integration
+def test_a_discard_that_cannot_mark_the_cache_entry_raises_an_artifact_error_and_keeps_the_ref(
+    tmp_path: Path, fake_git_lfs: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backend = GitLFSRepositoryBackend(
+        "agent", tmp_path / "artifacts.git", work_dir=tmp_path / "work", cache_dir=tmp_path / "cache"
+    )
+    files = root_tree(tmp_path / "files", {"AGENTS.md": "staged"}).local_path
+    assert files is not None
+    backend.contents.store("staged:1", files)
+    commit = backend.contents.commit("staged:1")
+    # The read makes the cache entry that the discard marks.
+    backend.contents.materialize("staged:1")
+
+    def _refused(path: Path, *args: object, **kwargs: object) -> None:
+        raise PermissionError(errno.EACCES, "Permission denied", str(path))
+
+    monkeypatch.setattr(Path, "touch", _refused)
+    with pytest.raises(ArtifactPublicationError, match="cannot mark the discarded content"):
+        backend.contents.discard("staged:1")
+    assert backend.contents.commit("staged:1") == commit
+
+
+@pytest.mark.integration
 def test_a_discard_deletes_the_refs_of_the_clone_that_keep_the_content(tmp_path: Path, fake_git_lfs: None) -> None:
     def clone_commits(backend: GitLFSRepositoryBackend) -> list[str]:
         clone = backend.contents.workspace.clone_dir

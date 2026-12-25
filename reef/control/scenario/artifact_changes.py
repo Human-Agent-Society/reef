@@ -272,10 +272,13 @@ class ArtifactChanges:
         artifact store. Return the artifact of that content (``Artifact.content``), which has the ID of ``imported``.
 
         The content is for one ``commit_import``. The caller discards it afterwards (``discard_import``). A store that
-        fails can still have made the content, as when the answer of a push is lost, so this call discards it then."""
+        fails can still have made the content, as when the answer of a push is lost, so this call discards it then.
+        Raise ``CommitPendingError`` before the store while a training result waits for its commit, so a refused
+        import writes nothing; ``commit_import`` checks this again under the lock."""
         if imported.local_path is None:
             raise ReefError(f"scenario {self.commits.name!r}: an import needs its local files")
         self.artifacts.binding.components.validate(imported.local_path, component)
+        self.artifacts.require_no_pending_commit("import an artifact")
         name = f"staged:{imported.artifact_id}:{uuid.uuid4().hex}"
         stored = Artifact(imported.ref, None, metadata=imported.storage_metadata, content=name)
         try:

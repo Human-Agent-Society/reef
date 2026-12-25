@@ -263,13 +263,22 @@ def test_a_refused_import_changes_nothing(tmp_path, monkeypatch) -> None:
                 directory=store(tmp_path),
             )
         monkeypatch.setattr(Trainer, "has_pending_commit", property(lambda self: True))
+        stored_names: list[str] = []
+        store_files = InMemoryContents.store
+
+        def _store(contents: InMemoryContents, name: str, directory: Path) -> None:
+            stored_names.append(name)
+            store_files(contents, name, directory)
+
+        monkeypatch.setattr(InMemoryContents, "store", _store)
         with pytest.raises(CommitPendingError, match="cannot import an artifact"):
             value.artifacts.import_artifact(
                 "math", opened(tmp_path / "good"), None, source=source(tmp_path / "good"), directory=store(tmp_path)
             )
         assert len(scenario.store.history()) == steps
         assert value.artifacts.list_artifacts("math") == rows
-        # The refused import stored its files before it found the pending commit.
+        # The import found the pending commit before it wrote to the artifact store.
+        assert stored_names == []
         assert scenario.repository.backend.contents.by_name == {}
     finally:
         value.close()

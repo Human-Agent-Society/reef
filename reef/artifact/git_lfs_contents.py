@@ -232,7 +232,12 @@ class GitLFSContents(StoredContents):
     def mark_discarded(self, commits: Collection[str]) -> None:
         """Write the marker ``<commit>.discarded`` beside each cache entry of the discarded content ``commits``.
         Another process that shares the cache directory can still read the entry, so the discard does not remove
-        it: a later sweep does (``GitLFSArtifactBackend.reclaim_discarded``)."""
+        it: a later sweep does (``GitLFSArtifactBackend.reclaim_discarded``). Raise ``ArtifactPublicationError``
+        when a marker cannot be written."""
         for commit in commits:
             if (self.workspace.cache_dir / commit).is_dir():
-                (self.workspace.cache_dir / f"{commit}{DISCARDED_SUFFIX}").touch()
+                marker = self.workspace.cache_dir / f"{commit}{DISCARDED_SUFFIX}"
+                try:
+                    marker.touch()
+                except OSError as exc:
+                    raise ArtifactPublicationError(f"cannot mark the discarded content at {marker}: {exc}") from exc
