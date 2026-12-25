@@ -376,8 +376,8 @@ class Pump:
     running: set[int]
     scopes: set[ProcessScope | None]
 
-    def __init__(self, url, secret, port, *, tunnel_headers):
-        self.port = port
+    def __init__(self, url, secret, destination, *, tunnel_headers):
+        self.port = destination.port
 
     def start(self):
         self.started.wait(timeout=10)

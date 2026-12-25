@@ -37,8 +37,8 @@ def test_a_restart_keeps_the_running_run_and_an_ended_run_is_not_started_again(t
 
 
 @pytest.mark.integration
-def test_a_first_round_that_does_not_end_stops_the_start(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    served = ServedTraining(tmp_path, monkeypatch)
+def test_a_first_round_that_does_not_end_stops_the_start(tmp_path: Path) -> None:
+    served = ServedTraining(tmp_path)
     try:
         server = ReefServer(served.url, TOKEN)
         # The recipe's script refuses this grid, so each attempt of the first round fails.

@@ -16,6 +16,13 @@ this way, and every credential stays on the Reef side of them. A request to the 
 headers that the provider requires at that address (:meth:`RemoteSession.tunnel_headers`), and never follows a
 redirect.
 
+A run of whole containers needs no jail, since the sandbox itself holds it: :meth:`RemoteSession.write_tree`,
+:meth:`RemoteSession.execute` and :meth:`RemoteSession.read_tree` copy a directory in, run one command as root, and copy
+an untrusted directory out. :meth:`RemoteSession.forward_to` gives such a run another :class:`RelayDestination` than a
+port, at another address than the loopback one, and :meth:`RemoteSession.limit_network` closes its internet. A
+provider needs :meth:`RemoteSession.limit_network`, :meth:`RemoteSession.execute` and
+:meth:`RemoteSession.read_stream` for it.
+
 A sandbox carries its deployment as ``owner``; a Reef that stopped mid run never closed its sandbox, so before a
 process starts its first sandbox it stops the ones its deployment left (:meth:`RemoteExecutor.reap_once`), and
 never another deployment's.
@@ -34,6 +41,7 @@ import hashlib
 import io
 import json
 import logging
+import os
 import re
 import secrets
 import shlex
@@ -43,14 +51,17 @@ import struct
 import tarfile
 import tempfile
 import threading
-from abc import abstractmethod
+import time
+from abc import ABC, abstractmethod
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Generator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import closing, suppress
 from contextvars import copy_context
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, ClassVar, Self
+from typing import Any, BinaryIO, ClassVar, Self
+from urllib.parse import quote
 
 from aiohttp import (
     ClientConnectionError,
@@ -59,7 +70,9 @@ from aiohttp import (
     ClientResponseError,
     ClientSession,
     ClientTimeout,
+    DummyCookieJar,
 )
+from yarl import URL
 
 from reef.execution.sandbox.bwrap import TOOL_ISOLATION
 from reef.execution.sandbox.process import (
@@ -67,10 +80,12 @@ from reef.execution.sandbox.process import (
     ProcessOutcome,
     ProgramExecutor,
     ProgramLaunchError,
+    ProgramTimeoutError,
     SandboxProgram,
     SandboxUnavailableError,
 )
 from reef.execution.sandbox.relay import ANSWER_SECONDS, REOFFER_SECONDS
+from reef.execution.sandbox.untrusted_archive import UntrustedArchiveError, unpack_untrusted
 
 logger = logging.getLogger(__name__)
 
@@ -120,6 +135,12 @@ REAP_LOCK = threading.Lock()
 HOP_BY_HOP = frozenset(
     {"connection", "content-length", "host", "keep-alive", "te", "trailer", "transfer-encoding", "upgrade"}
 )
+#: The most bytes of each output stream that :meth:`RemoteSession.execute` returns: the last ones.
+MAX_OUTPUT_BYTES = 1024 * 1024
+#: The most seconds that a sandbox takes to pack or unpack a tree, and that Reef takes to read a packed one.
+TREE_COPY_S = 1800.0
+#: The characters that a URL keeps as they are: visible ASCII.
+VISIBLE_ASCII = "".join(map(chr, range(0x21, 0x7F)))
 #: The header with the relay's secret; :mod:`reef.execution.sandbox.relay` reads it.
 RELAY_SECRET_HEADER = "x-relay-secret"
 #: An HTTP header name: an RFC 9110 token.
@@ -290,6 +311,9 @@ class RemoteExecutor(ProgramExecutor):
     provider_options: ClassVar[frozenset[str]] = frozenset()
     #: The provider option that names an image holding the program, for an error message.
     image_option: ClassVar[str] = ""
+    #: Whether a session of this provider can limit its sandbox's network after the start
+    #: (:meth:`RemoteSession.limit_network`).
+    limits_network: ClassVar[bool] = False
 
     npm_package: str = ""
     timeout_s: float = 3600.0
@@ -422,7 +446,9 @@ class RemoteSession(ProgramExecutor):
     ``env`` is the deployment's explicit environment; every process gets it over the caller's. A subclass
     implements the provider's primitives (:meth:`write_file`, :meth:`read_file`, :meth:`run`, :meth:`start`,
     :meth:`public_url`, :meth:`stop`) and :meth:`launch`, and overrides :meth:`tunnel_headers` for a provider that
-    requires headers at a public address; this class forwards ports, copies roots and closes.
+    requires headers at a public address; this class forwards ports, copies roots and closes. A subclass whose
+    executor has ``limits_network`` also implements :meth:`limit_network`, :meth:`execute` and :meth:`read_stream`;
+    without them, these methods raise :class:`ProgramLaunchError`.
 
     :meth:`forward_all` starts several ports at the same time, so the primitives and :meth:`forward` must accept calls
     from several threads.
@@ -505,8 +531,19 @@ class RemoteSession(ProgramExecutor):
 
     def forward(self, port: int, tunnel_port: int) -> None:
         """Make the Reef host's ``127.0.0.1:port`` answer at the same address inside the sandbox."""
+        self.forward_to(LoopbackPort(port), port, tunnel_port)
+
+    def forward_to(
+        self, destination: RelayDestination, port: int, tunnel_port: int, *, address: str = "127.0.0.1"
+    ) -> None:
+        """Make ``destination`` answer at ``http://<address>:<port>`` inside the sandbox.
+
+        ``address`` is an IPv4 address that the sandbox has now, such as the one of a container bridge, or ``0.0.0.0``
+        for each of them. ``tunnel_port`` is the sandbox port that the provider exposes for the relay; no two forwards
+        of a session share it.
+        """
         secret = secrets.token_urlsafe(32)
-        secret_file = f"/root/reef-relay-{port}.secret"
+        secret_file = f"/root/reef-relay-{tunnel_port}.secret"
         try:
             with self.relay_lock:
                 if not self.relay_written:
@@ -515,14 +552,118 @@ class RemoteSession(ProgramExecutor):
             self.write_file(secret_file, secret.encode(), as_root=True)
             self.run(f"chmod 600 {secret_file}", as_root=True)
             self.start(
-                f"python3 /root/reef-relay.py --port {port} --tunnel-port {tunnel_port} --secret-file {secret_file}",
+                f"python3 /root/reef-relay.py --port {port} --tunnel-port {tunnel_port} --secret-file {secret_file}"
+                f" --address {shlex.quote(address)}",
                 as_root=True,
             )
-            pump = TunnelPump(self.public_url(tunnel_port), secret, port, tunnel_headers=self.tunnel_headers())
+            pump = TunnelPump(self.public_url(tunnel_port), secret, destination, tunnel_headers=self.tunnel_headers())
         except Exception as exc:
             raise ProgramLaunchError(f"the {self.provider} relay for port {port} did not start: {exc}") from exc
         pump.start()
         self.pumps.append(pump)
+
+    def limit_network(self, hosts: Sequence[str]) -> None:
+        """From now on, let the sandbox reach only ``hosts``: names, IP addresses and CIDR ranges. With none, the
+        sandbox has no internet. The Reef host still reaches the sandbox, so the relays go on.
+
+        Raise :class:`ProgramLaunchError` when the limit is not in place, also for a provider without
+        ``RemoteExecutor.limits_network``.
+        """
+        raise ProgramLaunchError(f"a {self.provider} sandbox cannot limit its network after the start")
+
+    def execute(
+        self, command: str, *, env: Mapping[str, str], timeout: float, stopped: threading.Event | None = None
+    ) -> ProcessOutcome:
+        """Run the shell ``command`` as root to its end, also for hours, outside the jail of :meth:`launch`.
+
+        ``env`` is added to the sandbox's own environment; the deployment's ``env`` is not. A nonzero exit is an
+        outcome, not an error. The outcome holds the end of each output stream, at most :data:`MAX_OUTPUT_BYTES`.
+
+        A command that is killed ends with the processes that it started, except those in a session of their own, such
+        as a container of a daemon. These end with the sandbox.
+
+        Raises:
+            ProgramTimeoutError: The command ran for ``timeout`` seconds, and was killed.
+            ProgramLaunchError: ``stopped`` was set, and the command was killed; or the sandbox was lost.
+        """
+        raise ProgramLaunchError(f"a {self.provider} sandbox runs no command outside the jail")
+
+    def read_stream(self, path: str) -> Generator[bytes, None, None]:
+        """The bytes of ``path`` in the sandbox, read as root, piece by piece. Closing it stops the read."""
+        raise ProgramLaunchError(f"a {self.provider} sandbox cannot give a file piece by piece")
+
+    def write_tree(self, directory: Path, remote: str) -> None:
+        """Copy the contents of ``directory`` to the absolute sandbox path ``remote``, owned by root. Files that are
+        there already stay, unless the copy holds the same name."""
+        archive = f"/root/reef-copy-{secrets.token_hex(6)}.tgz"
+        target = shlex.quote(remote)
+        try:
+            self.write_file(archive, pack(directory), as_root=True)
+        except Exception as exc:
+            raise ProgramLaunchError(f"could not copy {remote} to the {self.provider} sandbox: {exc}") from exc
+        outcome = self.execute(
+            f"mkdir -p {target} && tar xzf {archive} --no-same-owner -C {target} && rm -f {archive}",
+            env={},
+            timeout=TREE_COPY_S,
+        )
+        if outcome.exit_code != 0:
+            raise ProgramLaunchError(
+                f"could not copy {remote} to the {self.provider} sandbox: {outcome.stderr.strip()[-500:]}"
+            )
+
+    def read_tree(self, remote: str, directory: Path, *, max_bytes: int, max_files: int) -> None:
+        """Copy the sandbox directory ``remote`` into the new ``directory``.
+
+        The sandbox is not trusted. Raise :class:`ProgramLaunchError`, and leave no ``directory``, when the copy has
+        more than ``max_bytes``, compressed or unpacked, or more than ``max_files`` members; nothing is read further.
+        A member is a file, a directory or a link. Leave out each member that would land outside the copy, each link
+        that does not lead to something in it, and each device and pipe (:func:`unpack_untrusted`).
+
+        While it runs, the file system of ``directory`` needs room for the packed and the unpacked copy. A caller can
+        call it again after an error.
+        """
+        if os.path.lexists(directory):
+            raise FileExistsError(f"{directory} exists already")
+        archive = f"/root/reef-copy-{secrets.token_hex(6)}.tgz"
+        source = shlex.quote(remote)
+        outcome = self.execute(
+            f"test -d {source} || exit 2; tar czf {archive} -C {source} .", env={}, timeout=TREE_COPY_S
+        )
+        # GNU tar answers 1 when a file changed while it read it, as a container that still runs does to its logs.
+        if outcome.exit_code not in (0, 1):
+            raise ProgramLaunchError(
+                f"could not pack {remote} in the {self.provider} sandbox: {outcome.stderr.strip()[-500:]}"
+            )
+        directory.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            with tempfile.TemporaryFile(prefix="reef-copy-", dir=directory.parent) as packed:
+                self.download(archive, packed, max_bytes)
+                packed.seek(0)
+                unpack_untrusted(packed, directory, max_bytes=max_bytes, max_files=max_files)
+        except UntrustedArchiveError as exc:
+            raise ProgramLaunchError(f"Reef refused {remote} of the {self.provider} sandbox: {exc}") from exc
+        finally:
+            with suppress(ProgramLaunchError, ProgramTimeoutError):
+                self.execute(f"rm -f {archive}", env={}, timeout=60.0)
+
+    def download(self, path: str, target: BinaryIO, max_bytes: int) -> None:
+        """Write the sandbox's file ``path`` to ``target``; stop with an error after ``max_bytes`` or
+        :data:`TREE_COPY_S`."""
+        deadline = time.monotonic() + TREE_COPY_S
+        received = 0
+        try:
+            with closing(self.read_stream(path)) as chunks:
+                for chunk in chunks:
+                    received += len(chunk)
+                    if received > max_bytes:
+                        raise UntrustedArchiveError(f"it holds more than {max_bytes} bytes")
+                    if time.monotonic() > deadline:
+                        raise UntrustedArchiveError(f"it takes more than {TREE_COPY_S:g} s to read")
+                    target.write(chunk)
+        except UntrustedArchiveError:
+            raise
+        except Exception as exc:
+            raise ProgramLaunchError(f"could not read {path} of the {self.provider} sandbox: {exc}") from exc
 
     def push(self, root: Path) -> None:
         """Copy ``root`` into the sandbox at its sandbox path."""
@@ -578,11 +719,44 @@ def loopback_url(port: int, target: object) -> str:
     return f"http://127.0.0.1:{port}{target}"
 
 
+class RelayDestination(ABC):
+    """Where a :class:`TunnelPump` sends the requests that the processes of a sandbox made.
+
+    Purpose: the pump asks it for the URL of each request, so one relay can reach a whole port of the Reef host
+    (:class:`LoopbackPort`) or only some routes of a service. The sandbox chooses the method and the target, so an
+    implementation answers a URL only for a request that it accepts.
+
+    The pump requests exactly the URL that :meth:`url` answers. It resolves no ``..`` in the path, decodes no
+    percent-encoding, and gives the process each redirect without following it. The service behind the URL can resolve
+    them, so an implementation that accepts only some paths refuses a target with a ``.`` or ``..`` segment, also a
+    percent-encoded one.
+    """
+
+    @abstractmethod
+    def url(self, method: str, target: object) -> str:
+        """The absolute URL for the request target ``target`` that the sandbox chose; ``ValueError`` refuses it, and
+        the process gets HTTP 400 with the error's text."""
+
+
+@dataclass(frozen=True)
+class LoopbackPort(RelayDestination):
+    """Each path of one loopback port of the Reef host (:func:`loopback_url`).
+
+    Values: ``port`` is a TCP port on which a service of the Reef host listens.
+    Purpose: :meth:`RemoteSession.forward` makes the port answer at the same address inside the sandbox.
+    """
+
+    port: int
+
+    def url(self, method: str, target: object) -> str:
+        return loopback_url(self.port, target)
+
+
 class TunnelPump:
-    """Answer the relay's requests from the Reef host: poll ``/next``, send each to the local port, stream the
+    """Answer the relay's requests from the Reef host: poll ``/next``, send each to the destination, stream the
     answer back as ``/reply`` pieces. Runs its own event loop on a thread.
 
-    Values: ``url`` is the relay's public address and ``port`` the Reef host's loopback port. ``headers`` holds
+    Values: ``url`` is the relay's public address, and ``destination`` answers where each request goes. ``headers`` holds
     ``tunnel_headers`` and the relay's ``secret`` in :data:`RELAY_SECRET_HEADER`. In ``tunnel_headers``, each name
     is an HTTP token and each value visible ASCII text (:data:`HEADER_VALUE`). No two names are equal ignoring case,
     and no name is :data:`RELAY_SECRET_HEADER`. The constructor raises ``ValueError`` for other headers; its message
@@ -591,10 +765,10 @@ class TunnelPump:
     ID whose reply the relay took is kept ``COMPLETED_RETENTION_S``, one whose reply was lost as long as the relay
     can offer it again (``UNANSWERED_RETENTION_S``), and never more than ``MAX_COMPLETED_REQUESTS`` IDs. A reply
     upload that the relay stops reading for ``UPLOAD_STALL_S`` fails, so it cannot hold a poller.
-    Purpose: :meth:`RemoteSession.forward` makes one for each forwarded port. Each request to the relay (``/ready``,
+    Purpose: :meth:`RemoteSession.forward_to` makes one for each destination. Each request to the relay (``/ready``,
     ``/next``, ``/reply``) carries ``headers`` and never follows a redirect: a redirect fails the request, so no
-    header reaches another address. A request to the local port carries only the headers that the sandbox's process
-    sent.
+    header reaches another address. A request to the destination carries only the headers that the sandbox's process
+    sent. The process gets a redirect or a cookie of the destination as it is: the pump neither follows nor keeps one.
     """
 
     STREAM_CONTENT_TYPE = "application/x-reef-reply-stream"
@@ -608,7 +782,7 @@ class TunnelPump:
         self,
         url: str,
         secret: str,
-        port: int,
+        destination: RelayDestination,
         *,
         pollers: int = POLLERS,
         tunnel_headers: Mapping[str, str] | None = None,
@@ -626,7 +800,7 @@ class TunnelPump:
                 raise ValueError(f"the tunnel header {name} occurs twice, ignoring case")
             folded_names.add(folded_name)
         self.url = url
-        self.port = port
+        self.destination = destination
         self.pollers = pollers
         self.active: set[str] = set()
         self.completed: OrderedDict[str, float] = OrderedDict()
@@ -662,7 +836,10 @@ class TunnelPump:
     async def main(self) -> None:
         self.task = asyncio.current_task()
         try:
-            async with ClientSession(trust_env=True) as tunnel, ClientSession(auto_decompress=False) as local:
+            async with (
+                ClientSession(trust_env=True) as tunnel,
+                ClientSession(auto_decompress=False, cookie_jar=DummyCookieJar()) as local,
+            ):
                 if not await self.wait_ready(tunnel):
                     return
                 self.ready.set()
@@ -808,18 +985,23 @@ class TunnelPump:
             name: value for name, value in (request.get("headers") or {}).items() if name.lower() not in HOP_BY_HOP
         }
         body = base64.b64decode(request.get("body") or "")
+        method = str(request.get("method") or "GET")
         try:
             try:
-                url = loopback_url(self.port, request.get("path") or "/")
+                accepted = self.destination.url(method, request.get("path") or "/")
             except ValueError as refused:
                 await post_stream(static_reply(400, {"Content-Type": "text/plain"}, str(refused).encode("utf-8")))
                 return True
+            # The URL as the destination accepted it: yarl would resolve its dot segments. A character that a request
+            # line cannot hold is percent-encoded.
+            url = URL(quote(accepted, safe=VISIBLE_ASCII), encoded=True)
             try:
                 async with local.request(
-                    str(request.get("method") or "GET"),
+                    method,
                     url,
                     headers=headers,
                     data=body or None,
+                    allow_redirects=False,
                     timeout=ClientTimeout(total=None, sock_read=3600),
                 ) as response:
                     head = {
@@ -864,6 +1046,8 @@ class TunnelPump:
 
 __all__ = [
     "REMOTE_TASK_ENVIRONMENTS",
+    "LoopbackPort",
+    "RelayDestination",
     "RemoteExecutor",
     "RemoteSession",
     "TunnelPump",

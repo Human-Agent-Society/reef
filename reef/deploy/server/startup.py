@@ -47,6 +47,8 @@ from reef.evaluation.service.task_templates import DockerfileTemplateBuilder, Ta
 from reef.evaluation.service.template_worker import TaskTemplateWorker
 from reef.evaluation.service.trials import TrialObserver
 from reef.evaluation.service.worker import EvaluationRolloutWorker
+from reef.execution.sandbox.config import round_executor
+from reef.execution.sandbox.round_machine import HostTrials, MachineTrials, RoundTrials
 from reef.execution.workers import SERVICE_NAMES, ServiceSet
 from reef.inference.api.routed_inference import InferenceRetryPolicy
 from reef.inference.contracts import InferenceHandler
@@ -276,13 +278,32 @@ def with_service_connections(
 
     The result holds the served endpoint of a deployment of several components (``composes_components``): this
     service's ``served_url``, else ``default_served_url``, with ``evaluation_token``. It holds
-    ``recipe_sources`` and the setting ``recipe_api_url``.
+    ``recipe_sources``, the setting ``recipe_api_url``, and whether the rounds take secrets.
     """
     if composes_components(settings):
         # A composite's evaluation calls come back to this Reef, so they sample the snapshot it serves.
         served_url = settings.served_url or default_served_url(settings.host, settings.port)
         live = replace(live, served_endpoint=ServedEndpoint(url=served_url, token=evaluation_token))
-    return replace(live, recipe_sources=recipe_sources, recipe_api_url=settings.recipe_api_url)
+    return replace(
+        live,
+        recipe_sources=recipe_sources,
+        recipe_api_url=settings.recipe_api_url,
+        rounds_take_secrets=settings.recipe_round_sandbox is None,
+    )
+
+
+def round_trials(settings: ServiceSettings, environ: Mapping[str, str], work_directory: Path) -> RoundTrials:
+    """How the evaluation service runs the Harbor trial of each round, whose files are below ``work_directory``.
+
+    With ``sandbox.recipe-rounds``, each round gets a cloud sandbox of its own. One sandbox starts now to check the
+    image, so a deployment that cannot run a round does not start: raise ``ReefError`` then. Without the setting,
+    Harbor runs on this host in ``sandbox.tasks.provider``.
+    """
+    if settings.recipe_round_sandbox is None:
+        return HostTrials(settings.recipe_harbor, settings.task_sandbox_provider, environ)
+    trials = MachineTrials(round_executor(settings.recipe_round_sandbox, environ, owner_anchor=work_directory))
+    trials.check_image()
+    return trials
 
 
 def data_jobs(dispatcher: Dispatcher, sources: ArtifactSources, writers: ArchiveWriters) -> tuple[DataJob, ...]:
@@ -435,14 +456,13 @@ def add_server_workers(
 
     - With ``evaluation``: an ``EvaluationRolloutWorker``, which serves each rollout's candidate itself from the
       scenario's repository, a ``TaskTemplateWorker`` with ``TEMPLATE_BUILD_SLOTS`` slots of its own, and a
-      ``RoundTrialWorker``, which runs the rounds of the recipe runs with ``reef.recipe-harbor`` in the sandbox
-      provider of the task sandboxes.
+      ``RoundTrialWorker``, which runs the rounds of the recipe runs (``round_trials``).
     - With ``control`` but not ``harness``, in a deployment that evolves a harness: a ``HarnessSyncWorker``, which
       commits the imports that the harness service sends.
     - With ``data`` and a data store: a ``DataWorker``.
 
     Raise what ``from_setting`` raises for a bad ``evaluation.trial_observer`` or
-    ``evaluation.task_template_builder``.
+    ``evaluation.task_template_builder``, and what ``round_trials`` raises.
     """
     if dispatcher.services.runs_evaluation:
         dispatcher.workers.add(
@@ -483,6 +503,7 @@ def add_server_workers(
                 slots=TEMPLATE_BUILD_SLOTS,
             )
         )
+        round_directory = Path(settings.artifact_work_dir) / "recipe-rounds"
         dispatcher.workers.add(
             RoundTrialWorker(
                 dispatcher.coordination.work_queue,
@@ -491,11 +512,9 @@ def add_server_workers(
                 recipe_api_url=live.recipe_api_url,
                 served_url=settings.served_url,
                 serving=dispatcher.coordination.serving_requests,
-                harbor=settings.recipe_harbor,
-                environment=settings.task_sandbox_provider,
-                work_directory=Path(settings.artifact_work_dir) / "recipe-rounds",
+                trials=round_trials(settings, environ, round_directory),
+                work_directory=round_directory,
                 worker_id=instance_id("recipe-rounds"),
-                environ=environ,
             )
         )
     if dispatcher.services.runs_control and not dispatcher.services.runs_harness and harness_adapter(live) is not None:

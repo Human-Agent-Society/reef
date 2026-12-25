@@ -103,6 +103,58 @@ def remote_executor(
     return executor
 
 
+def round_executor_class(sandbox: Mapping[str, object]) -> type[RemoteExecutor]:
+    """The provider class that ``sandbox``, the deployment's ``sandbox.recipe-rounds``, selects.
+
+    ``provider`` is a cloud sandbox: ``e2b``, or the ``package.module:ClassName`` reference of another
+    ``RemoteExecutor`` subclass. The class limits the network of a running sandbox
+    (``RemoteExecutor.limits_network``), and reads the other keys, its ``provider_options``. Raise
+    ``PluginConfigError`` for every other value. The check reads no credential and starts no sandbox.
+    """
+    setting = "sandbox.recipe-rounds"
+    kind = sandbox.get("provider")
+    if kind is None:
+        raise PluginConfigError(f"{setting} needs a provider: e2b or 'package.module:ClassName'")
+    if kind in ("none", "host"):
+        raise PluginConfigError(
+            f"{setting}.provider {kind} does not start a sandbox for each round: use e2b or "
+            "'package.module:ClassName', or leave out the section to run the rounds in sandbox.tasks.provider"
+        )
+    if not selects_remote_executor(kind):
+        raise PluginConfigError(f"unknown {setting}.provider {kind!r}; use e2b or 'package.module:ClassName'")
+    executor_class = remote_executor_class(str(kind), setting=f"{setting}.provider")
+    if not executor_class.limits_network:
+        raise PluginConfigError(
+            f"{setting}.provider {kind} cannot limit the network of a running sandbox, which each round needs"
+        )
+    unknown = sorted(set(sandbox) - {"provider"} - executor_class.provider_options)
+    if unknown:
+        raise PluginConfigError(
+            f"{setting} takes provider and the options of {kind}, {sorted(executor_class.provider_options)}, "
+            f"not {unknown}"
+        )
+    return executor_class
+
+
+def round_executor(sandbox: Mapping[str, object], environ: Mapping[str, str], *, owner_anchor: Path) -> RemoteExecutor:
+    """Build the executor whose sandboxes run the recipe rounds, from the deployment's ``sandbox.recipe-rounds``.
+
+    ``round_executor_class`` states what ``sandbox`` holds. ``owner_anchor`` is a directory that only the round worker
+    of this deployment uses: it names the deployment on the sandboxes, so a restart stops the ones that a previous
+    process left. Raise ``PluginConfigError`` for a refused section, also for one that names no image: the image of these
+    sandboxes holds Docker and Harbor, and Reef builds none.
+    """
+    executor_class = round_executor_class(sandbox)
+    options = {key: value for key, value in sandbox.items() if key != "provider"}
+    executor = executor_class.from_config(options, environ)
+    if not executor.has_image():
+        raise PluginConfigError(
+            f"sandbox.recipe-rounds needs {executor_class.image_option or 'an image'}: an image with Docker and "
+            "Harbor, built from docker/Dockerfile.recipe-round"
+        )
+    return replace(executor, owner=deployment_owner(owner_anchor))
+
+
 def build_executor(
     sandbox: Mapping[str, object] | None, *, environ: Mapping[str, str] | None = None
 ) -> ProgramExecutor:

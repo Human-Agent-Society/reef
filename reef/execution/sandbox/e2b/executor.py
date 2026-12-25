@@ -23,8 +23,9 @@ import random
 import threading
 import time
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Generator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, ClassVar, Self
@@ -72,6 +73,8 @@ CREATE_KEY_LABEL = "reef_create_key"
 CREATE_CAPACITY_FIRST_PAUSE_S = 1.0
 CREATE_CAPACITY_MAX_PAUSE_S = 16.0
 CREATE_CAPACITY_WAIT_S = 60.0
+#: How long the request that kills a command can take, in seconds.
+KILL_TIMEOUT_S = 10.0
 #: The templates that this process found or built (:func:`template_key`), and one lock for each template that it looked
 #: for, so that concurrent opens build a missing one once.
 CONFIRMED_TEMPLATES: set[tuple[str, str]] = set()
@@ -244,6 +247,7 @@ class E2BExecutor(RemoteExecutor):
     provider: ClassVar[str] = "e2b"
     provider_options: ClassVar[frozenset[str]] = frozenset({"e2b_api_key", "e2b_api_key_env", "e2b_template"})
     image_option: ClassVar[str] = "e2b_template"
+    limits_network: ClassVar[bool] = True
 
     api_key: str = field(default="", repr=False)
     template: str = ""
@@ -457,6 +461,10 @@ class E2BSession(RemoteSession):
     def read_file(self, path: str) -> bytes:
         return bytes(self.sandbox.files.read(path, format="bytes"))
 
+    def read_stream(self, path: str) -> Generator[bytes, None, None]:
+        with self.sandbox.files.read(path, format="stream", user="root") as reader:
+            yield from reader
+
     def run(self, command: str, *, as_root: bool = False) -> None:
         if as_root:
             self.sandbox.commands.run(command, user="root")
@@ -478,9 +486,55 @@ class E2BSession(RemoteSession):
         token = self.sandbox.traffic_access_token
         return {TRAFFIC_ACCESS_TOKEN_HEADER: token} if token else {}
 
+    def limit_network(self, hosts: Sequence[str]) -> None:
+        """Replace the sandbox's network configuration: ``hosts`` only, or no internet.
+
+        E2B finds a host by its name on ports 80 and 443 only, so another port needs an IP address or a CIDR range. A
+        name can start with ``*.``. E2B's ranges are IPv4: a sandbox has no IPv6 route, and the service refuses
+        ``::/0``.
+        """
+        from e2b import ALL_TRAFFIC
+
+        try:
+            if hosts:
+                self.sandbox.update_network({"allow_out": list(hosts), "deny_out": [ALL_TRAFFIC]})
+            else:
+                self.sandbox.update_network({"allow_internet_access": False})
+        except Exception as exc:
+            raise ProgramLaunchError(f"could not limit the network of the E2B sandbox: {exc}") from exc
+
     def stop(self) -> None:
         self.keeper.stop()
         self.sandbox.kill()
+
+    def kill_command(self, process_id: int | None, record: str = "") -> None:
+        """Kill ``process_id``, if there is one, and the process group in ``<record>.pid``; log a failure."""
+        try:
+            if record:
+                self.sandbox.commands.run(
+                    f"kill -KILL -- -$(cat {record}.pid) || true", user="root", timeout=KILL_TIMEOUT_S
+                )
+            if process_id is not None:
+                self.sandbox.commands.kill(process_id)
+        except Exception as exc:
+            logger.warning("could not stop the E2B process %s: %s", process_id, exc)
+
+    def read_start(self, path: str, max_bytes: int) -> bytes:
+        """The first ``max_bytes`` of ``path`` in the sandbox; nothing is read further."""
+        data = bytearray()
+        with closing(self.read_stream(path)) as chunks:
+            for chunk in chunks:
+                data += chunk
+                if len(data) >= max_bytes:
+                    break
+        return bytes(data[:max_bytes])
+
+    def execute(
+        self, command: str, *, env: Mapping[str, str], timeout: float, stopped: threading.Event | None = None
+    ) -> ProcessOutcome:
+        from reef.execution.sandbox.e2b.commands import RecordedCommand
+
+        return RecordedCommand(self, command, timeout).run(env, stopped or threading.Event())
 
     def launch(
         self,
@@ -493,38 +547,23 @@ class E2BSession(RemoteSession):
         writable_paths: Sequence[Path] = (),
         readonly_paths: Sequence[Path] = (),
     ) -> ProcessOutcome:
-        from connectrpc.code import Code
-        from connectrpc.errors import ConnectError
         from e2b import CommandExitException, TimeoutException
-        from e2b.sandbox_sync.commands.command_handle import CommandHandle
+
+        from reef.execution.sandbox.e2b.commands import LAUNCH_RETRIES, wait_process
 
         command, envs = remote_command(argv, {**env, **self.env}, root)
         command = protected_command(command, envs, root, workspace, writable_paths, readonly_paths)
         cwd = f"{remote_root(root)}/{workspace.relative_to(root).as_posix()}"
-        process: CommandHandle | None = None
+        process_id: int | None = None
         finished = False
         try:
             self.push(root)
             deadline = time.monotonic() + timeout
             process = self.sandbox.commands.run(command, envs=envs, cwd=cwd, timeout=timeout, background=True)
             process_id = process.pid
-            for attempt in range(3):
-                try:
-                    if attempt:
-                        remaining_seconds = deadline - time.monotonic()
-                        if remaining_seconds <= 0:
-                            raise TimeoutException("the command deadline expired while reconnecting")
-                        process = self.sandbox.commands.connect(process_id, timeout=remaining_seconds)
-                    result = process.wait()
-                    finished = True
-                    return ProcessOutcome(result.exit_code, result.stdout, result.stderr)
-                except ConnectError as exc:
-                    if exc.code not in (Code.INTERNAL, Code.UNKNOWN, Code.UNAVAILABLE) or attempt == 2:
-                        raise
-                    # Reattach to the same PID: replaying a command could repeat its side effects.
-                    process.disconnect()
-                    logger.warning("the E2B command connection dropped; reconnecting to process %s", process_id)
-            raise ProgramLaunchError("the E2B command connection could not be restored")
+            result = wait_process(self.sandbox, process, deadline, LAUNCH_RETRIES, threading.Event())
+            finished = True
+            return ProcessOutcome(result.exit_code, result.stdout, result.stderr)
         except CommandExitException as exc:
             finished = True
             return ProcessOutcome(exc.exit_code, exc.stdout, exc.stderr)
@@ -533,11 +572,8 @@ class E2BSession(RemoteSession):
         except Exception as exc:
             raise ProgramLaunchError(f"the E2B sandbox could not run the process: {exc}") from exc
         finally:
-            if process is not None and not finished:
-                try:
-                    self.sandbox.commands.kill(process.pid)
-                except Exception as exc:
-                    logger.warning("could not stop the E2B process %s: %s", process.pid, exc)
+            if process_id is not None and not finished:
+                self.kill_command(process_id)
             try:
                 self.pull(root)
             except Exception as exc:

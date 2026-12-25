@@ -19,9 +19,14 @@ the host's Docker socket.
 
 ```text
 docker/
-  Dockerfile.reef    the image, with the targets reef (the default) and tttd
-  patch/             fixes to Slime that the build applies
+  Dockerfile.reef           the image, with the targets reef (the default) and tttd
+  Dockerfile.recipe-round   the image of the one-time sandbox of a recipe round
+  patch/                    fixes to Slime that the build applies
 ```
+
+`Dockerfile.recipe-round` holds Docker and Harbor. [Run each round in a one-time
+sandbox](https://reefinfra.ai/docs/user-guide/production/#run-each-round-in-a-one-time-sandbox) shows how to build an
+E2B template from it.
 
 There is no docker-compose layer. `reef serve -c <config>` derives the processes from the deployment file and starts
 each one directly, with PID and log files in `reef.run-dir` (`.reef/run` by default). It starts only the processes that

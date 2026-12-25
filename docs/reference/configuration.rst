@@ -128,6 +128,12 @@ The host of the evaluation service needs the provider:
    * - ``modal``
      - ``reef-infra[modal]``, ``MODAL_TOKEN_ID`` and ``MODAL_TOKEN_SECRET``
 
+- ``sandbox.recipe-rounds`` gives each round of a recipe run a cloud sandbox of its own, in place of
+  ``sandbox.tasks.provider`` (`Run each round in a one-time sandbox
+  <../user-guide/production.rst#run-each-round-in-a-one-time-sandbox>`__). Its keys are ``provider`` and the options of
+  the provider. ``e2b`` takes ``e2b_template``, which is required, and ``e2b_api_key`` or ``e2b_api_key_env``. Another
+  provider is the ``package.module:ClassName`` of a ``RemoteExecutor`` that sets ``limits_network`` (`Sandbox
+  <../developer-guide/production-interfaces.rst#sandbox>`__).
 - The rollouts of a task job run where the job says: ``harbor.sandbox`` on Slime (`Task jobs on Slime
   <configuration-training.rst#task-jobs-on-slime>`__), ``rollout.sandbox`` on Tinker.
 - ``sandbox.harness-agent`` selects where a harness method's coding agent runs (`The sandbox of the agent

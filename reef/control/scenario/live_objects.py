@@ -89,6 +89,8 @@ class LiveObjects:
       is None when the deployment keeps none.
     - ``recipe_api_url`` is the http or https URL at which the scripts of a round reach control
       (``reef.recipe-api-url``), or None when the deployment sets none.
+    - ``rounds_take_secrets`` says whether a round gets the values of ``src.secrets``. It is False when each round
+      runs in a sandbox of its own (``sandbox.recipe-rounds``).
 
     The facts of a backend are ``training_facts`` and ``harness_facts``: a component's own ``facts``, or the facts
     that the field holds. They write the default start of a new scenario and check a root and an import
@@ -110,6 +112,7 @@ class LiveObjects:
     harness_models: HarnessModels | None = None
     recipe_sources: RecipeSources | None = None
     recipe_api_url: str | None = None
+    rounds_take_secrets: bool = True
 
     def __post_init__(self) -> None:
         if self.runtime is not None and not isinstance(self.runtime, InferenceRuntime):

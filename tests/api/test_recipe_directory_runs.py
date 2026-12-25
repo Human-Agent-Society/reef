@@ -288,6 +288,33 @@ def test_a_deployment_that_cannot_run_a_round_refuses_the_start_of_a_run(
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("sandbox", [None, {"provider": "e2b", "e2b_template": "reef-recipe-round"}])
+def test_a_recipe_with_secrets_does_not_start_where_each_round_has_a_sandbox_of_its_own(
+    tmp_path: Path, sandbox: dict[str, str] | None
+) -> None:
+    """Control reads the setting alone: only the evaluation service needs the provider's credentials."""
+    settings = replace(deployment(tmp_path), recipe_round_sandbox=sandbox)
+    app = assembly.build_app(settings, environ={}, components=frozenset({"control", "data"}))
+    source = directory_source(MANIFEST.replace(b"timeout_sec: 600", b"timeout_sec: 600, secrets: [HF_TOKEN]"))
+    start = {"source": source_digest(source)}
+
+    async def run() -> None:
+        async with TestClient(TestServer(app)) as client:
+            assert (await client.post("/reef/scenarios", headers=AUTH, json={"name": "a"})).status == 201
+            await client.put(f"/reef/recipe-sources/{start['source']}", headers=AUTH, data=source)
+            answer = await client.post(RUNS, headers=AUTH, json=start)
+            text = await answer.text()
+            runs = (await (await client.get(RUNS, headers=AUTH)).json())["runs"]
+            if sandbox is None:
+                assert answer.status == 201 and len(runs) == 1, text
+            else:
+                assert answer.status == 400 and runs == [], text
+                assert "sandbox.recipe-rounds" in text and "src.secrets names ['HF_TOKEN']" in text
+
+    asyncio.run(run())
+
+
+@pytest.mark.unit
 def test_a_run_start_names_a_source_and_holds_a_directory() -> None:
     directory = RecipeDirectory(RecipeManifest.parse(yaml.safe_load(MANIFEST)), None)
     assert RecipeRunStart("a" * 64, directory).directory is directory

@@ -99,7 +99,8 @@ Reef refuses a key that this page does not list, and a file that the manifest na
    * - ``src.secrets``
      - List
      - ``[]``
-     - Variables of the evaluation service's environment that ``src`` gets (`Network and secrets <recipe-scripts.rst#network-and-secrets>`__)
+     - Variables of the evaluation service's environment that ``src`` gets (`Network and secrets <recipe-scripts.rst#network-and-secrets>`__).
+       A deployment with ``sandbox.recipe-rounds`` refuses a recipe that names one
    * - ``tests``
      - Object
      - No tests
