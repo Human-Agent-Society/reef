@@ -12,6 +12,7 @@ import pytest
 
 from reef.assembly import ScenarioReads, ServiceSettings, build_dispatcher, open_coordination
 from reef.control.scenario.registration import ModelStart
+from reef.core.work.evaluation import item_position
 from reef.plugins.data_store import evaluation_call_item
 from reef.plugins.evaluation import ArtifactEvaluationRequest, EvaluationReads, PolicyModel
 from reef.plugins.work_queue import (
@@ -21,6 +22,7 @@ from reef.plugins.work_queue import (
     EvaluationCallSummary,
     EvaluationRollout,
 )
+from reef.protocol.evaluation.scores import RolloutScore
 from reef.storage.data.queries import ItemFilter
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.testing.samples import scenario_samples
@@ -107,6 +109,80 @@ def test_standalone_reader_exports_stored_trajectory_after_reopen(tmp_path: Path
         assert reader.trajectories_json("math", "missing", 0, 0) is None
         (trajectory,) = reader.trajectories_json("math", "eval", 0, 0)
         assert trajectory["extra"]["reef"]["records"][0]["agent_record_id"] == "eval:0:0:1:0"
+
+
+@pytest.mark.unit
+def test_the_status_of_a_running_evaluation_reads_only_the_rollouts_that_changed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    deployment = settings(tmp_path)
+    request = ArtifactEvaluationRequest(
+        "artifact-1", "weights", {"name": "native"}, task_names=("a", "b"), rollouts_per_task=2
+    )
+    with scenario_session(deployment, "math", owner="acme") as session:
+        session.evaluations.create(evaluation_id="e1", request=request, owner="worker", created_at=1)
+        stored = session.evaluations.read("e1")
+    with (
+        closing(
+            open_coordination("sqlite", agent_record_dir=deployment.agent_record_dir, record_database_url=None)
+        ) as coordination,
+        closing(ScenarioReads.open(deployment)) as reads,
+    ):
+        queue = coordination.work_queue
+        kind = EVALUATION_ROLLOUT_KIND_CONTRACT
+
+        def add(task_index: int, repeat: int) -> None:
+            name = request.task_names[task_index]
+            rollout = EvaluationRollout(
+                "math",
+                "e1",
+                "artifact-1",
+                "weights",
+                task_index,
+                name,
+                repeat,
+                PolicyModel("m"),
+                {"name": "native"},
+                "docker",
+                {},
+            )
+            queue.append(kind.new_work(EVALUATIONS_QUEUE, rollout.item_id(), "math", kind.kind, rollout))
+
+        # The rollouts enter the queue out of their order.
+        for position in ((1, 0), (0, 1), (0, 0)):
+            add(*position)
+        reader = EvaluationReads(reads, queue, reads.data)
+        whole_reads: list[str] = []
+        items = queue.items
+        monkeypatch.setattr(
+            queue, "items", lambda *args, **kwargs: whole_reads.append(args[0]) or items(*args, **kwargs)
+        )
+
+        def progress(*, reads_all: bool = False) -> dict:
+            before = len(whole_reads)
+            (status,) = reader.status_json("math", [stored])
+            assert (len(whole_reads) > before) == reads_all
+            assert reader.running_rollouts("e1", "math") == reader.rollouts("e1", "math", payload=False)
+            return status["progress"]
+
+        assert (progress()["ended"], progress()["running"]) == (0, 0)
+        taken = queue.take(EVALUATIONS_QUEUE, "worker", [kind.kind])
+        assert progress()["running"] == 1
+        queue.finish(EVALUATIONS_QUEUE, taken.id, "worker", {"score": RolloutScore(1.0).to_json()})
+        assert (progress()["ended"], progress()["running"], progress()["mean_score"]) == (1, 0, 1.0)
+        # A rollout that comes later takes its place in the order.
+        add(1, 1)
+        assert progress()["ended"] == 1
+        assert [item_position(item.id)[1:] for item in reader.running_rollouts("e1", "math")] == [
+            (0, 0),
+            (0, 1),
+            (1, 0),
+            (1, 1),
+        ]
+        # A removed rollout changes no other one: the reader counts them and reads them all again.
+        assert queue.maintenance.delete_final(finished_before=float("inf")) == 1
+        assert progress(reads_all=True)["ended"] == 0
+        assert len(reader.running_rollouts("e1", "math")) == 3
 
 
 @pytest.mark.unit

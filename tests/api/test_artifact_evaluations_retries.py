@@ -1250,6 +1250,10 @@ def test_the_list_reads_an_ended_evaluation_without_rollouts_once(
         return ()
 
     monkeypatch.setattr(evaluation_reads, "rollouts", no_rollouts)
+    # An evaluation that runs asks the queue for the rollouts that changed since its last read.
+    monkeypatch.setattr(
+        evaluation_reads, "running_rollouts", lambda evaluation_id, scenario: no_rollouts(evaluation_id, scenario)
+    )
 
     async def run() -> None:
         server = TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=evaluations))

@@ -19,11 +19,13 @@ from reef.data.http_client import DataClient, RemoteQueueSizeError
 from reef.data.wire import check_path_identifier
 from reef.protocol.base import JsonValue, require_integer
 from reef.storage.coordination.work_queue import (
+    PrefixChanges,
     WorkBacklog,
     WorkQueue,
     check_id_prefix,
     check_kinds,
     check_page,
+    check_prefix_changes,
     check_prefix_state_counts,
     check_states,
 )
@@ -32,6 +34,8 @@ from reef.storage.coordination.work_queue import (
 MAX_CACHED_CLAIMS = 4096
 #: Bound read requests before adapting them to the server's JSON size limit.
 READ_PAGE_SIZE = 200
+#: The most changes of a queue that ``RemoteWorkReads.prefix_changes`` reads before it reads the whole set instead.
+PREFIX_FEED_LIMIT = 2000
 
 
 class RemoteWorkReads(WorkQueue):
@@ -242,6 +246,36 @@ class RemoteWorkReads(WorkQueue):
             # Omit the field when unfiltered so older servers remain compatible.
             body["states"] = list(check_states(states))
         return self.read_pages(queue, "search", body)
+
+    def prefix_changes(
+        self, queue: str, after_sequence: int, *, scenario: str, kind: str, id_prefix: str
+    ) -> PrefixChanges:
+        """As ``WorkQueue.prefix_changes``, with the routes that the Data Service has: the changes of the queue
+        after ``after_sequence`` (``changes``), of which the answer keeps those of the set, and then the count
+        (``prefix-state-counts``).
+
+        The first read, and a read that finds ``PREFIX_FEED_LIMIT`` changes of the queue or more, reads the whole
+        set (``search``). After the second kind, ``sequence`` is that of the last change that it read: the next read
+        goes on from there, and the whole set, which was read later, holds each change up to it."""
+        check_prefix_changes(queue, after_sequence, scenario, kind, id_prefix)
+        if after_sequence == 0:
+            return super().prefix_changes(queue, 0, scenario=scenario, kind=kind, id_prefix=id_prefix)
+        changes = self.read_changes(queue, after_sequence, limit=PREFIX_FEED_LIMIT, payload=False)
+        sequence = changes[-1].changed_sequence if changes else after_sequence
+        if len(changes) >= PREFIX_FEED_LIMIT:
+            whole = super().prefix_changes(queue, 0, scenario=scenario, kind=kind, id_prefix=id_prefix)
+            return PrefixChanges(whole.count, whole.items, sequence)
+        mine = sorted(
+            (
+                item
+                for item in changes
+                if item.scenario == scenario and item.kind == kind and item.id.startswith(id_prefix)
+            ),
+            key=lambda item: item.created_sequence,
+        )
+        # The count comes last, as ``PrefixChanges`` asks. The marker only fills the route's field.
+        counts = self.prefix_state_counts(queue, scenario=scenario, kind=kind, id_prefix=id_prefix, marker="marked")
+        return PrefixChanges(sum(count for count, _, _ in counts.values()), tuple(mine), sequence)
 
     def prefix_state_counts(
         self,
