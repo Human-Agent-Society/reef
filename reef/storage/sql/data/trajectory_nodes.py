@@ -250,9 +250,14 @@ class TrajectoryNodes:
         new_nodes: Sequence[NewNode],
     ) -> None:
         """Add to ``candidates`` the newest of the stored nodes with the same values of ``group``, among those of the
-        scenarios of ``new_nodes`` that have one of the values of ``wanted`` in each of its columns."""
+        scenarios of ``new_nodes`` that have one of the values of ``wanted`` in each of its columns. When the new
+        nodes have their sequences, only the nodes before the first of them count."""
         table = self.nodes.table
         scenarios = sorted({node.scenario for node in new_nodes})
+        # Inside the lock of the scope, the new nodes have their sequences (``append_many``). A node that another
+        # writer stored with a later sequence is no parent, so it must not hide the newest older node of its group.
+        first_sequence = min((node.node_sequence for node in new_nodes), default=0)
+        earlier = (table.c.node_sequence < first_sequence,) if first_sequence else ()
         # The lists of one statement share the variable limit of SQLite that ``IN_LIST_SIZE`` keeps.
         size = IN_LIST_SIZE // (1 + len(wanted))
         for scenario_batch, *value_batches in product(
@@ -264,6 +269,7 @@ class TrajectoryNodes:
                     self.nodes.condition(),
                     table.c.scenario.in_(scenario_batch),
                     *(column.in_(batch) for column, batch in zip(wanted, value_batches, strict=True)),
+                    *earlier,
                 )
                 .group_by(*group)
             )

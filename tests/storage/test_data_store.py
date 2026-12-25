@@ -1880,6 +1880,37 @@ def test_a_second_read_of_the_candidates_keeps_the_stored_ones_of_the_first(stor
     assert store.read("acme", "coding/call-2").content == calls(2)[0].content
 
 
+def test_a_later_node_of_a_request_does_not_hide_an_older_one_from_a_write(store, monkeypatch):
+    """Inside the lock, the new nodes have their sequences. A node of the same request that a writer stored with a
+    later sequence is no parent, and the newest node before the write is still a candidate."""
+    store.create(
+        "acme", [record_item(conversation(name, 1, scenario="coding")) for name in ("older", "newest", "later")]
+    )
+    nodes, items = store.nodes_table, store.items_table
+    with store.transaction() as connection:
+        later = connection.execute(
+            select(nodes.c.node_sequence)
+            .join(items, (items.c.owner == nodes.c.owner) & (items.c.sequence == nodes.c.node_sequence))
+            .where(items.c.item_id == "coding/later")
+        ).scalar_one()
+    read = TrajectoryNodes.candidates
+    prepared = []
+
+    def keep_the_new_nodes(self, connection, new_nodes):
+        prepared.extend(new_nodes)
+        return read(self, connection, new_nodes)
+
+    monkeypatch.setattr(TrajectoryNodes, "candidates", keep_the_new_nodes)
+    store.create("acme", [record_item(conversation("next", 2, scenario="coding"))])
+    monkeypatch.undo()
+    # The same node as if the write had taken the sequence of ``later``, and read its candidates in the lock.
+    new_node = replace(prepared[0], node_sequence=later)
+    with store.transaction(read_only=True) as connection:
+        found = store.trajectory_nodes("acme").candidates(connection, [new_node])
+    record_ids = {candidate.record_id for found_list in found.values() for candidate in found_list}
+    assert "coding/newest" in record_ids and "coding/later" not in record_ids
+
+
 def test_a_parent_released_after_the_read_is_no_parent(postgres_config, tmp_path, monkeypatch):
     url, schema = postgres_config
     task_files = LocalTaskFileStore(tmp_path / "task-files")
