@@ -158,7 +158,7 @@ class Sandbox:
     def set_timeout(self, seconds: int) -> None:
         pass
 
-    def kill(self) -> bool:
+    def kill(self, *, request_timeout: float) -> bool:
         return True
 
 

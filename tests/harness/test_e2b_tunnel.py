@@ -980,7 +980,7 @@ def test_a_run_longer_than_e2bs_ceiling_opens_within_it_and_keeps_its_sandbox_al
             extended.append(seconds)
             renewed.set()
 
-        def kill(self):
+        def kill(self, *, request_timeout):
             return True
 
     def create(**options):
@@ -1021,7 +1021,7 @@ class CreatedSandbox:
     def set_timeout(self, seconds: int) -> None:
         pass
 
-    def kill(self) -> bool:
+    def kill(self, *, request_timeout: float) -> bool:
         return True
 
 

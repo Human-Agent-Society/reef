@@ -189,7 +189,7 @@ class Sandbox:
         done("create")
         return Sandbox(directory)
 
-    def kill(self) -> None:
+    def kill(self, **options: object) -> None:
         fail("kill")
         (self.directory / "killed").touch()
         done("kill")

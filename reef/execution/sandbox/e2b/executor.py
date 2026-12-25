@@ -76,6 +76,9 @@ CREATE_CAPACITY_MAX_PAUSE_S = 16.0
 CREATE_CAPACITY_WAIT_S = 60.0
 #: How long the request that kills a command can take, in seconds.
 KILL_TIMEOUT_S = 10.0
+#: The seconds that the request to delete a sandbox may take, whatever the options say. The end of a run waits for it, and
+#: the timeout of the sandbox ends one that stays.
+DELETE_TIMEOUT_S = 30.0
 #: The templates that this process found or built (:func:`template_key`), and one lock for each template that it looked
 #: for, so that concurrent opens build a missing one once.
 CONFIRMED_TEMPLATES: set[tuple[str, str]] = set()
@@ -404,7 +407,7 @@ class E2BExecutor(RemoteExecutor):
             session = self.new_session(sandbox)
         except BaseException:
             try:
-                sandbox.kill()
+                sandbox.kill(request_timeout=DELETE_TIMEOUT_S)
             except Exception:
                 logger.exception("failed to kill E2B sandbox")
             raise
@@ -506,7 +509,7 @@ class E2BSession(RemoteSession):
 
     def stop(self) -> None:
         self.keeper.stop()
-        self.sandbox.kill()
+        self.sandbox.kill(request_timeout=DELETE_TIMEOUT_S)
 
     def kill_command(self, process_id: int | None, record: str = "") -> None:
         """Kill the process group in ``<record>.pid``, and ``process_id``, if there is one. Log a failure, and still try
