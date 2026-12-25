@@ -7,6 +7,8 @@ installed-package tests do not depend on documentation schemas or YAML tools.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import json
 from dataclasses import replace
 from pathlib import Path
 from urllib.parse import quote
@@ -330,6 +332,55 @@ def test_wire_round_trip_preserves_legacy_times_progress_and_metadata() -> None:
     altered = {**response, "revision": 24}
     with pytest.raises(ValueError, match="projection"):
         work_item(altered)
+
+
+def test_a_decoded_resource_takes_each_field_of_the_response_or_refuses_it() -> None:
+    """The decode compares only the fields that it derives from the item, and gives the item the input, the result,
+    the metadata and the progress of the response. So no change of a field of a response is lost: it changes the
+    item, or the decode refuses the response."""
+    item = WorkItem(
+        queue="evaluations",
+        id="evaluation_rollout:s:e1:0:0",
+        scenario="s",
+        kind="evaluation_rollout",
+        payload={"tree": {"files": {"a.md": "text"}}},
+        state="finished",
+        created_at=1.5,
+        available_at=1.5,
+        started_at=2.0,
+        ended_at=3.0,
+        attempt_count=1,
+        result={"score": 1.0},
+        progress=({"step": 1},),
+        metadata={"agent_calls": {"1": 2}},
+        created_sequence=5,
+        changed_sequence=9,
+    )
+    response = json.loads(json.dumps(task_response(item)))
+    decoded = work_item(response)
+    assert decoded == item
+    carried = [name for name in response if response[name] in (item.payload, item.result, item.metadata)]
+    assert len(carried) == 3
+    for name in (*carried, "progress"):
+        changed = [{"other": 1}] if name == "progress" else {"other": 1}
+        assert work_item({**response, name: changed}) != item
+        with pytest.raises(ValueError, match=r"JSON object|array"):
+            work_item({**response, name: "text"})
+    with pytest.raises(ValueError, match="progress entry must be a JSON object"):
+        work_item({**response, "progress": ["text"]})
+    for name, value in response.items():
+        if name in carried or name == "progress":
+            continue
+        # ``max_attempts`` belongs to the queue and not to the item, so a budget with other charged attempts is tried.
+        for other in ("another", 77, None, {"max_attempts": 9, "charged_attempts": 5}):
+            if other == value:
+                continue
+            with contextlib.suppress(ValueError):
+                assert work_item({**response, name: other}) != item, name
+    # The item holds copies: a later change of the response does not reach it.
+    response[carried[0]]["tree"]["files"]["a.md"] = "changed"
+    response["progress"][0]["step"] = 2
+    assert decoded == item
 
 
 def test_resource_decoding_rejects_ambiguous_identity_and_legacy_wrappers() -> None:
