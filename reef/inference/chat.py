@@ -626,6 +626,9 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         normalized: list[dict[str, Any]] = []
         for message in messages:
             entry = dict(message)
+            if entry.get("role") == "developer":
+                # Chat templates know system, not developer; training renders developer as system too.
+                entry["role"] = "system"
             tool_calls = entry.get("tool_calls")
             if isinstance(tool_calls, list):
                 normalized_calls = []
@@ -643,6 +646,18 @@ class TokenNativeChatHandler(HttpInferenceHandler):
                     normalized_call["function"] = function
                     normalized_calls.append(normalized_call)
                 entry["tool_calls"] = normalized_calls
+            if (
+                entry.get("role") == "system"
+                and len(normalized) == 1
+                and normalized[0].get("role") == "system"
+                and (normalized[0].get("content") is None or isinstance(normalized[0].get("content"), str))
+                and (entry.get("content") is None or isinstance(entry.get("content"), str))
+            ):
+                # Some templates, such as Qwen's, refuse a system message that is not the first one. A client may
+                # send both a system and a developer message, so the leading ones become one.
+                first = normalized[0]
+                first["content"] = f"{first.get('content') or ''}\n\n{entry.get('content') or ''}"
+                continue
             normalized.append(entry)
         return normalized
 

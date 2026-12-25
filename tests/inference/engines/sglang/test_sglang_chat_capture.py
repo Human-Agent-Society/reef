@@ -321,6 +321,68 @@ def test_chat_facade_forwards_only_an_explicit_lora_path() -> None:
 
 
 @pytest.mark.unit
+def test_developer_message_reaches_the_template_as_a_system_message(tmp_path) -> None:
+    async def run() -> None:
+        async def generate(request):
+            return web.json_response(
+                {
+                    "text": "Paris",
+                    "output_ids": [20],
+                    "meta_info": {"finish_reason": {"type": "stop"}, "completion_tokens": 1},
+                }
+            )
+
+        app = web.Application()
+        app.router.add_post("/generate", generate)
+        server = TestServer(app)
+        await server.start_server()
+        try:
+            tokenizer = FakeTokenizer()
+            backend = SGLangInferenceHandler(
+                str(server.make_url("")).rstrip("/"), model_path="model", tokenizer=tokenizer
+            )
+            response = await backend.inference(
+                local_artifact(tmp_path),
+                "/v1/chat/completions",
+                {
+                    "model": "served-model",
+                    "messages": [
+                        {"role": "developer", "content": "Answer in French."},
+                        {"role": "user", "content": "What is the capital of Italy?"},
+                    ],
+                    "max_tokens": 5,
+                },
+            )
+        finally:
+            await server.close()
+
+        assert tokenizer.rendered_messages == (
+            [
+                {"role": "system", "content": "Answer in French."},
+                {"role": "user", "content": "What is the capital of Italy?"},
+            ],
+            {},
+        )
+        assert response["choices"][0]["message"]["content"] == "Paris"
+
+    asyncio.run(run())
+
+
+@pytest.mark.unit
+def test_leading_system_and_developer_messages_become_one() -> None:
+    assert SGLangInferenceHandler._template_messages(
+        [
+            {"role": "system", "content": "Be brief."},
+            {"role": "developer", "content": "Answer in French."},
+            {"role": "user", "content": "hello"},
+        ]
+    ) == [
+        {"role": "system", "content": "Be brief.\n\nAnswer in French."},
+        {"role": "user", "content": "hello"},
+    ]
+
+
+@pytest.mark.unit
 def test_chat_facade_answers_from_engine_native_ids_without_retokenizing(tmp_path) -> None:
     async def run() -> None:
         async def generate(request):

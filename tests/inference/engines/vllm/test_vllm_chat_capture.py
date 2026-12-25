@@ -157,6 +157,35 @@ def test_pinned_vllm_chat_sends_the_selected_weight_name_and_the_base_model() ->
 
 
 @pytest.mark.unit
+def test_developer_message_reaches_the_template_as_a_system_message() -> None:
+    async def run(base_url, received):
+        tokenizer = FakeTokenizer()
+        backend = VLLMInferenceHandler(base_url, model_path="model", tokenizer=tokenizer)
+        response = await backend.inference(
+            live_artifact(),
+            "/v1/chat/completions",
+            {
+                "model": "served-model",
+                "messages": [
+                    {"role": "developer", "content": "Answer in French."},
+                    {"role": "user", "content": "hello"},
+                ],
+                "max_tokens": 2,
+            },
+        )
+        assert tokenizer.rendered_messages == (
+            [
+                {"role": "system", "content": "Answer in French."},
+                {"role": "user", "content": "hello"},
+            ],
+            {},
+        )
+        assert response["choices"][0]["message"]["content"] == "<20><21>"
+
+    asyncio.run(serve(generate_response(), run))
+
+
+@pytest.mark.unit
 def test_vllm_facade_answers_from_engine_ids_without_retokenizing() -> None:
     async def run(base_url, received):
         tokenizer = FakeTokenizer()
