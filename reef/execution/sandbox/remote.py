@@ -51,12 +51,11 @@ import struct
 import tarfile
 import tempfile
 import threading
-import time
 from abc import ABC, abstractmethod
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Generator, Mapping, Sequence
+from collections.abc import AsyncIterator, Generator, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import closing, suppress
+from contextlib import closing, contextmanager, suppress
 from contextvars import copy_context
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -137,7 +136,8 @@ HOP_BY_HOP = frozenset(
 )
 #: The most bytes of each output stream that :meth:`RemoteSession.execute` returns: the last ones.
 MAX_OUTPUT_BYTES = 1024 * 1024
-#: The most seconds that a sandbox takes to pack or unpack a tree, and that Reef takes to read a packed one.
+#: The most seconds that a sandbox takes to pack or unpack a tree. The read or the write of a packed one has no limit of
+#: its own: the owner of the session ends it with :meth:`RemoteSession.close`.
 TREE_COPY_S = 1800.0
 #: The characters that a URL keeps as they are: visible ASCII.
 VISIBLE_ASCII = "".join(map(chr, range(0x21, 0x7F)))
@@ -459,7 +459,10 @@ class RemoteSession(ProgramExecutor):
 
     def __init__(self, *, env: Mapping[str, str] | None = None) -> None:
         self.env = dict(env or {})
+        #: Whether the sandbox is gone, and whether :meth:`close` was called; the lock guards both and the pumps.
         self.closed = False
+        self.closing = False
+        self.close_lock = threading.Lock()
         self.pumps: list[TunnelPump] = []
         #: Whether the relay script is in the sandbox; the lock lets one of several ports write it.
         self.relay_written = False
@@ -560,7 +563,12 @@ class RemoteSession(ProgramExecutor):
         except Exception as exc:
             raise ProgramLaunchError(f"the {self.provider} relay for port {port} did not start: {exc}") from exc
         pump.start()
-        self.pumps.append(pump)
+        with self.close_lock:
+            if not self.closing:
+                self.pumps.append(pump)
+                return
+        pump.stop()
+        raise ProgramLaunchError(f"the {self.provider} sandbox is closed")
 
     def limit_network(self, hosts: Sequence[str]) -> None:
         """From now on, let the sandbox reach only ``hosts``: names, IP addresses and CIDR ranges. With none, the
@@ -571,9 +579,7 @@ class RemoteSession(ProgramExecutor):
         """
         raise ProgramLaunchError(f"a {self.provider} sandbox cannot limit its network after the start")
 
-    def execute(
-        self, command: str, *, env: Mapping[str, str], timeout: float, stopped: threading.Event | None = None
-    ) -> ProcessOutcome:
+    def execute(self, command: str, *, env: Mapping[str, str], timeout: float) -> ProcessOutcome:
         """Run the shell ``command`` as root to its end, also for hours, outside the jail of :meth:`launch`.
 
         ``env`` is added to the sandbox's own environment; the deployment's ``env`` is not. A nonzero exit is an
@@ -584,7 +590,7 @@ class RemoteSession(ProgramExecutor):
 
         Raises:
             ProgramTimeoutError: The command ran for ``timeout`` seconds, and was killed.
-            ProgramLaunchError: ``stopped`` was set, and the command was killed; or the sandbox was lost.
+            ProgramLaunchError: The sandbox was lost, such as by a :meth:`close` in another thread.
         """
         raise ProgramLaunchError(f"a {self.provider} sandbox runs no command outside the jail")
 
@@ -595,17 +601,15 @@ class RemoteSession(ProgramExecutor):
     def write_tree(self, directory: Path, remote: str) -> None:
         """Copy the contents of ``directory`` to the absolute sandbox path ``remote``, owned by root. Files that are
         there already stay, unless the copy holds the same name."""
-        archive = f"/root/reef-copy-{secrets.token_hex(6)}.tgz"
         target = shlex.quote(remote)
-        try:
-            self.write_file(archive, pack(directory), as_root=True)
-        except Exception as exc:
-            raise ProgramLaunchError(f"could not copy {remote} to the {self.provider} sandbox: {exc}") from exc
-        outcome = self.execute(
-            f"mkdir -p {target} && tar xzf {archive} --no-same-owner -C {target} && rm -f {archive}",
-            env={},
-            timeout=TREE_COPY_S,
-        )
+        with self.copy_archive() as archive:
+            try:
+                self.write_file(archive, pack(directory), as_root=True)
+            except Exception as exc:
+                raise ProgramLaunchError(f"could not copy {remote} to the {self.provider} sandbox: {exc}") from exc
+            outcome = self.execute(
+                f"mkdir -p {target} && tar xzf {archive} --no-same-owner -C {target}", env={}, timeout=TREE_COPY_S
+            )
         if outcome.exit_code != 0:
             raise ProgramLaunchError(
                 f"could not copy {remote} to the {self.provider} sandbox: {outcome.stderr.strip()[-500:]}"
@@ -624,32 +628,37 @@ class RemoteSession(ProgramExecutor):
         """
         if os.path.lexists(directory):
             raise FileExistsError(f"{directory} exists already")
-        archive = f"/root/reef-copy-{secrets.token_hex(6)}.tgz"
         source = shlex.quote(remote)
-        outcome = self.execute(
-            f"test -d {source} || exit 2; tar czf {archive} -C {source} .", env={}, timeout=TREE_COPY_S
-        )
-        # GNU tar answers 1 when a file changed while it read it, as a container that still runs does to its logs.
-        if outcome.exit_code not in (0, 1):
-            raise ProgramLaunchError(
-                f"could not pack {remote} in the {self.provider} sandbox: {outcome.stderr.strip()[-500:]}"
+        with self.copy_archive() as archive:
+            outcome = self.execute(
+                f"test -d {source} || exit 2; tar czf {archive} -C {source} .", env={}, timeout=TREE_COPY_S
             )
-        directory.parent.mkdir(parents=True, exist_ok=True)
+            # GNU tar answers 1 when a file changed while it read it, as a container that still runs does to its logs.
+            if outcome.exit_code not in (0, 1):
+                raise ProgramLaunchError(
+                    f"could not pack {remote} in the {self.provider} sandbox: {outcome.stderr.strip()[-500:]}"
+                )
+            directory.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                with tempfile.TemporaryFile(prefix="reef-copy-", dir=directory.parent) as packed:
+                    self.download(archive, packed, max_bytes)
+                    packed.seek(0)
+                    unpack_untrusted(packed, directory, max_bytes=max_bytes, max_files=max_files)
+            except UntrustedArchiveError as exc:
+                raise ProgramLaunchError(f"Reef refused {remote} of the {self.provider} sandbox: {exc}") from exc
+
+    @contextmanager
+    def copy_archive(self) -> Iterator[str]:
+        """The sandbox path of a new archive for one copy of a tree. It is removed at the end, also after a failure."""
+        archive = f"/root/reef-copy-{secrets.token_hex(6)}.tgz"
         try:
-            with tempfile.TemporaryFile(prefix="reef-copy-", dir=directory.parent) as packed:
-                self.download(archive, packed, max_bytes)
-                packed.seek(0)
-                unpack_untrusted(packed, directory, max_bytes=max_bytes, max_files=max_files)
-        except UntrustedArchiveError as exc:
-            raise ProgramLaunchError(f"Reef refused {remote} of the {self.provider} sandbox: {exc}") from exc
+            yield archive
         finally:
             with suppress(ProgramLaunchError, ProgramTimeoutError):
                 self.execute(f"rm -f {archive}", env={}, timeout=60.0)
 
     def download(self, path: str, target: BinaryIO, max_bytes: int) -> None:
-        """Write the sandbox's file ``path`` to ``target``; stop with an error after ``max_bytes`` or
-        :data:`TREE_COPY_S`."""
-        deadline = time.monotonic() + TREE_COPY_S
+        """Write the sandbox's file ``path`` to ``target``; stop with an error after ``max_bytes``."""
         received = 0
         try:
             with closing(self.read_stream(path)) as chunks:
@@ -657,8 +666,6 @@ class RemoteSession(ProgramExecutor):
                     received += len(chunk)
                     if received > max_bytes:
                         raise UntrustedArchiveError(f"it holds more than {max_bytes} bytes")
-                    if time.monotonic() > deadline:
-                        raise UntrustedArchiveError(f"it takes more than {TREE_COPY_S:g} s to read")
                     target.write(chunk)
         except UntrustedArchiveError:
             raise
@@ -693,16 +700,20 @@ class RemoteSession(ProgramExecutor):
         self.pumps.clear()
 
     def close(self) -> None:
-        if self.closed:
-            return
-        self.stop_pumps()
-        try:
-            self.stop()
-        except Exception as exc:
-            raise ProgramLaunchError(
-                f"could not stop the {self.provider} sandbox; its provider timeout still applies"
-            ) from exc
-        self.closed = True
+        """Stop the tunnel and the sandbox. Any thread can call it, more than once, also while another thread waits in a
+        call of the session: that call then fails."""
+        with self.close_lock:
+            if self.closed:
+                return
+            self.closing = True
+            self.stop_pumps()
+            try:
+                self.stop()
+            except Exception as exc:
+                raise ProgramLaunchError(
+                    f"could not stop the {self.provider} sandbox; its provider timeout still applies"
+                ) from exc
+            self.closed = True
 
 
 def loopback_url(port: int, target: object) -> str:

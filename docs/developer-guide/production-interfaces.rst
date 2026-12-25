@@ -1234,11 +1234,11 @@ Sandbox
      - With ``limits_network``
      - The image of a recipe round is built, and before a script starts
      - Nothing. From then on, the sandbox reaches only ``hosts``, or no internet without them; a raise ends the round
-   * - ``RemoteSession.execute(command, *, env, timeout, stopped=None)``
+   * - ``RemoteSession.execute(command, *, env, timeout)``
      - With ``limits_network``
      - Each command of a recipe round, such as the image's build and Harbor
      - A ``ProcessOutcome`` with the last 1 MiB of each output stream. The command runs as root, outside the jail, with
-       the variables of ``env``. The provider kills it after ``timeout`` seconds, or when ``stopped`` is set.
+       the variables of ``env``. The provider kills it after ``timeout`` seconds.
    * - ``RemoteSession.read_stream(path)``
      - With ``limits_network``
      - A recipe round ended: ``read_tree`` copies Harbor's jobs directory with it
@@ -1355,10 +1355,11 @@ Each subsection names a ``provider``:
 
 - ``sandbox.recipe-rounds`` gives each recipe round a cloud sandbox of its own (`Run each round in a one-time sandbox
   <../user-guide/production.rst#run-each-round-in-a-one-time-sandbox>`__). It takes ``e2b`` or a class reference. The
-  class sets ``limits_network`` to True, and its sessions implement the three methods that this needs. Its image holds Docker and Harbor
-  (`docker/Dockerfile.recipe-round <../../docker/Dockerfile.recipe-round>`__), so ``has_image()`` must be True.
-  ``from_config`` gets the options of ``provider_options`` only: the section refuses ``forward_ports`` and
-  ``env_from``.
+  class sets ``limits_network`` to True, and its sessions implement the three methods that this needs. Its image holds
+  Docker and Harbor (`docker/Dockerfile.recipe-round <../../docker/Dockerfile.recipe-round>`__): the section must set
+  the option that ``image_option`` names. ``from_config`` gets the options of ``provider_options`` only: the section
+  refuses ``forward_ports`` and ``env_from``. A stop of the round, or its time limit, closes the session from another
+  thread while a call still waits, so ``stop`` must work then.
 
 One evaluation process holds ``evaluation.max-sandboxes`` sandboxes at once (4 by default), in any environment.
 

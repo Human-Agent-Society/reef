@@ -1,6 +1,6 @@
 """The evaluation service's worker of recipe rounds: it runs each round of a recipe run as a Harbor trial (RFC #2370).
 
-Control's round loop (``reef.control.recipe.rounds.loop``) queues one ``recipe_round`` item for each attempt of a
+Control's round loop (``reef.control.recipe.rounds.loop``) queues one item for each attempt of a
 round. ``RoundTrialWorker`` takes it, unpacks the recipe directory from the deployment's recipe sources, writes the
 round's Harbor task with the files that the previous round carried, mints the round's two tokens, runs the trial, and
 answers what the scripts left and printed (``RoundTrialResult``). The tokens are made here from the deployment's
@@ -25,15 +25,9 @@ from reef.core.http.auth import RoundCredential, RoundPhase, round_token_for
 from reef.core.http.public import EVALUATION, NAMED_MODELS, ROUND
 from reef.core.recipe_rounds.manifest import RecipeManifest, RecipeManifestError, read_recipe_manifest
 from reef.core.recipe_rounds.round_task import RoundContext, RoundNetwork, RoundTaskError, write_round_task
-from reef.core.work.evaluation import RECIPE_ROUND_KIND_CONTRACT
+from reef.core.work.evaluation import round_work_of
 from reef.core.work.inference import SERVE_KIND_CONTRACT
-from reef.core.work.recipe_rounds import (
-    MAX_CARRY_CHARACTERS,
-    RECIPE_ROUND_KIND,
-    RECIPE_ROUNDS_QUEUE,
-    RoundTrialResult,
-    RoundWork,
-)
+from reef.core.work.recipe_rounds import MAX_CARRY_CHARACTERS, RECIPE_ROUNDS_QUEUE, RoundTrialResult, RoundWork
 from reef.execution.processes import CURRENT_PROCESS_SCOPE, ProcessScope
 from reef.execution.sandbox.round_machine import RoundTrials
 from reef.execution.sandbox.round_output import HiddenValues, read_round_output
@@ -107,14 +101,15 @@ def named_models_url(served_url: str, scenario: str) -> str:
 
 
 class RoundTrialWorker(QueueWorker):
-    """The worker of the ``recipe_round`` items of one evaluation process.
+    """The worker of the round trials of one evaluation process.
 
     Values: as ``QueueWorker``, on ``RECIPE_ROUNDS_QUEUE``. ``sources`` holds the recipe directories, or is None in a
     deployment that keeps none. ``tokens`` are the deployment's service tokens, which key the round tokens.
     ``recipe_api_url`` is where the scripts reach control, or None. ``served_url`` is where ``src`` reaches the model
     routes, or None when they have the address of ``recipe_api_url``. ``serving`` says whether a scenario serves a
     model (``serves_model``). ``trials`` runs the Harbor trial of each round, on this host or in a sandbox of its
-    own. ``work_directory`` holds a directory for each round while it runs.
+    own, and names the kinds of the items that the worker takes. ``work_directory`` holds a directory for each round
+    while it runs.
 
     Each item ends with a ``RoundTrialResult``. A round that cannot run (no sources, no API URL, tokens that expire
     before the trial could end, a missing or refused secret, a refused recipe or a failed Harbor run) ends with its
@@ -137,9 +132,7 @@ class RoundTrialWorker(QueueWorker):
         worker_id: str,
         poll_seconds: float = 1.0,
     ) -> None:
-        super().__init__(
-            queue, RECIPE_ROUNDS_QUEUE, [RECIPE_ROUND_KIND], worker_id=worker_id, poll_seconds=poll_seconds
-        )
+        super().__init__(queue, RECIPE_ROUNDS_QUEUE, trials.kinds, worker_id=worker_id, poll_seconds=poll_seconds)
         self.sources = sources
         self.tokens = tuple(tokens)
         self.recipe_api_url = recipe_api_url
@@ -149,7 +142,7 @@ class RoundTrialWorker(QueueWorker):
         self.work_directory = work_directory
 
     def run_item(self, item: WorkItem, lease_lost: threading.Event) -> Mapping[str, JsonValue]:
-        work = RECIPE_ROUND_KIND_CONTRACT.payload_of(item)
+        work = round_work_of(item)
         scope = ProcessScope()
         done = threading.Event()
 

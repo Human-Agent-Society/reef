@@ -5,6 +5,9 @@ from __future__ import annotations
 
 import asyncio
 import random
+import shutil
+import threading
+import time
 import urllib.parse
 from collections.abc import Sequence
 from dataclasses import replace
@@ -15,6 +18,7 @@ import pytest
 import yarl
 from aiohttp import web
 from aiohttp.test_utils import TestServer
+from tests.support.polling import wait_until
 from tests.support.remote_sandbox_plugin import STAND_IN_PROVIDER
 from tests.support.round_machines import MACHINE_PROVIDER, Machine, MachineExecutor
 from tests.support.round_trials import trial_result
@@ -36,6 +40,9 @@ from reef.execution.sandbox.remote import deployment_owner
 from reef.execution.sandbox.round_machine import MachineTrials, RoundRoutes
 from reef.execution.sandbox.round_trial import RoundTokens, RoundTrial, RoundTrialError
 
+#: The seconds of a round whose scripts take 150 s, and ``COPY_SECONDS`` with which that round ends after 0.5 s.
+TIMEOUT = 1050.0
+SHORT_COPY = 0.5 - TIMEOUT
 TOKENS = RoundTokens("src-token", "tests-token")
 REEF = RoundNetwork(
     "https://reef.test/base/reef/scenarios/s/rounds/v1",
@@ -65,7 +72,7 @@ def plain_round(
         (recipe / relative).parent.mkdir(parents=True, exist_ok=True)
         (recipe / relative).write_text(text)
     manifest = read_recipe_manifest(recipe)
-    trials = MachineTrials(MachineExecutor())
+    trials = MachineTrials(MachineExecutor(), tmp_path)
     task = write_round_task(
         recipe,
         manifest,
@@ -79,8 +86,8 @@ def plain_round(
 
 def run(tmp_path: Path, machine: Machine, task: RoundTask, manifest: RecipeManifest) -> RoundTrial:
     executor = MachineExecutor(machine=machine, owner="owner", timeout_s=60.0)
-    return MachineTrials(executor).run(
-        task, manifest, TOKENS, tmp_path / "jobs", reef=REEF, secrets={}, timeout_seconds=1050.0
+    return MachineTrials(executor, tmp_path / "work").run(
+        task, manifest, TOKENS, tmp_path / "jobs", reef=REEF, secrets={}, timeout_seconds=TIMEOUT
     )
 
 
@@ -96,8 +103,8 @@ def test_a_round_runs_in_one_sandbox_and_its_network_closes_before_a_script_star
         *("limit", "forward", "iptables", "harbor run", "read", "close"),
     ]
     assert trial.src_error is None and trial.check is not None and trial.check.reward == 0.5
-    # The sandbox lives as long as the whole trial may take, under the deployment's owner.
-    assert (machine.timeout_s, machine.owner) == (1050.0, "owner")
+    # The sandbox lives as long as the whole trial and the copy of its files may take, under the deployment's owner.
+    assert (machine.timeout_s, machine.owner) == (TIMEOUT + round_machine.COPY_SECONDS, "owner")
     assert machine.hosts == ("huggingface.co",)
     assert machine.listens == (round_machine.BRIDGE_ADDRESS, round_machine.ROUND_PORT)
 
@@ -146,7 +153,7 @@ def failed(stderr: str) -> ProcessOutcome:
         ("iptables", failed("no such chain"), "ports of the sandbox did not close: exit", ["forward", "iptables"]),
         ("harbor run", failed("Traceback"), "Harbor run failed: exit code 2: Traceback", ["harbor run", "read"]),
         ("read", ProgramLaunchError("too large"), "the round's sandbox failed: too large", ["harbor run", "read"]),
-        ("harbor run", ProgramLaunchError("sandbox lost"), "sandbox failed: sandbox lost", ["iptables", "harbor run"]),
+        ("harbor run", ProgramLaunchError("sandbox lost"), "sandbox failed: sandbox lost", ["harbor run", "read"]),
     ],
 )
 def test_a_step_that_fails_ends_the_round_and_deletes_its_sandbox(
@@ -162,19 +169,33 @@ def test_a_step_that_fails_ends_the_round_and_deletes_its_sandbox(
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("ending", [failed("Traceback"), ProgramTimeoutError("slow")], ids=["failed", "too long"])
+@pytest.mark.parametrize(
+    ("ending", "message"),
+    [
+        (failed("Traceback"), "Harbor run failed"),
+        (ProgramTimeoutError("slow"), "Harbor run failed"),
+        (ProgramLaunchError("could not read the command's output"), "could not read the command's output"),
+    ],
+    ids=["failed", "too long", "no answer"],
+)
 def test_the_output_of_the_scripts_comes_back_after_a_failed_harbor_run(
-    tmp_path: Path, ending: ProcessOutcome | Exception
+    tmp_path: Path, monkeypatch, ending: ProcessOutcome | Exception, message: str
 ) -> None:
     task, manifest = plain_round(tmp_path)
-    machine = Machine(answers={"harbor run": ending}, left={"agent/oracle.txt": "step 1\n"})
-    with pytest.raises(RoundTrialError, match="Harbor run failed"):
-        run(tmp_path, machine, task, manifest)
-    assert (tmp_path / "jobs" / "job" / "trial" / "agent" / "oracle.txt").read_text() == "step 1\n"
-    # The reason of the failure stays when the output does not come back either.
-    machine.answers["read"] = ProgramLaunchError("sandbox lost")
-    with pytest.raises(RoundTrialError, match="Harbor run failed"):
-        run(tmp_path, machine, task, manifest)
+    left, jobs = {"agent/oracle.txt": "step 1\n"}, tmp_path / "jobs"
+    with pytest.raises(RoundTrialError, match=message):
+        run(tmp_path, Machine(answers={"harbor run": ending}, left=left), task, manifest)
+    assert (jobs / "job" / "trial" / "agent" / "oracle.txt").read_text() == "step 1\n"
+    # The reason of the failure stays when the output does not come back, or not before the round's limit.
+    shutil.rmtree(jobs)
+    lost = Machine(answers={"harbor run": ending, "read": ProgramLaunchError("sandbox lost")})
+    with pytest.raises(RoundTrialError, match=message):
+        run(tmp_path, lost, task, manifest)
+    monkeypatch.setattr(round_machine, "COPY_SECONDS", SHORT_COPY)
+    slow = Machine(answers={"harbor run": ending}, left=left, pending="read")
+    with pytest.raises(RoundTrialError, match=message):
+        run(tmp_path, slow, task, manifest)
+    check_nothing_is_left(tmp_path, slow)
 
 
 @pytest.mark.unit
@@ -182,7 +203,7 @@ def test_the_build_of_the_image_never_takes_the_time_of_the_scripts(tmp_path: Pa
     task, manifest = plain_round(tmp_path)
     machine = Machine()
     with pytest.raises(RoundTrialError, match="the round's image did not build: no time was left"):
-        MachineTrials(MachineExecutor(machine=machine)).run(
+        MachineTrials(MachineExecutor(machine=machine), tmp_path / "work").run(
             task, manifest, TOKENS, tmp_path / "jobs", reef=REEF, secrets={}, timeout_seconds=150.0
         )
     assert machine.steps[-1] == "close"
@@ -196,16 +217,44 @@ def test_a_sandbox_that_is_not_deleted_does_not_lose_the_round(tmp_path: Path) -
     assert trial.check is not None and trial.check.reward == 1.0
 
 
+#: Each call of a round that can wait for the provider: the start of the sandbox, an upload, the start of a command, a
+#: command, a change of the network, and a download.
+CALLS = ("open", "write", "start", "docker build", "limit", "forward", "harbor run", "read")
+
+
+def check_nothing_is_left(tmp_path: Path, machine: Machine) -> None:
+    """The call that waited answers now, after its round ended: no further step starts, and its thread deletes what it
+    has."""
+    before = list(machine.steps)
+    machine.released.set()
+    wait_until(lambda: not list((tmp_path / "work").iterdir()))
+    if machine.pending == "open":
+        assert before == ["open"] and machine.steps == ["open", "close"]
+    else:
+        assert before[-2:] == [machine.pending, "close"] and machine.steps == before
+    assert not (tmp_path / "jobs").exists()
+
+
 @pytest.mark.unit
-def test_a_stop_of_the_round_reaches_the_command_in_the_sandbox(tmp_path: Path) -> None:
+@pytest.mark.parametrize("pending", CALLS)
+def test_a_stop_ends_the_round_at_once_whatever_call_waits(tmp_path: Path, pending: str) -> None:
     task, manifest = plain_round(tmp_path)
     scope = ProcessScope()
-    machine = Machine(stopping=scope)
+    machine = Machine(pending=pending)
+    stops: list[float] = []
+
+    def stop() -> None:
+        assert machine.waiting.wait(10)
+        stops.append(time.monotonic())
+        scope.request_stop()
+
+    threading.Thread(target=stop, daemon=True).start()
     binding = CURRENT_PROCESS_SCOPE.set(scope)
     try:
         with pytest.raises(RoundTrialError, match="was stopped"):
             run(tmp_path, machine, task, manifest)
-        assert machine.steps[-1] == "close" and scope.wait_closed(1.0)
+        assert time.monotonic() - stops[0] < 1 and scope.wait_closed(1.0)
+        check_nothing_is_left(tmp_path, machine)
         # A round that starts after the stop opens no sandbox.
         with pytest.raises(RoundTrialError, match="did not start"):
             run(tmp_path, late := Machine(), task, manifest)
@@ -215,15 +264,40 @@ def test_a_stop_of_the_round_reaches_the_command_in_the_sandbox(tmp_path: Path) 
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("pending", CALLS)
+def test_the_limit_ends_the_round_whatever_call_waits(tmp_path: Path, monkeypatch, pending: str) -> None:
+    task, manifest = plain_round(tmp_path)
+    monkeypatch.setattr(round_machine, "COPY_SECONDS", SHORT_COPY)
+    machine = Machine(pending=pending)
+    with pytest.raises(RoundTrialError, match="did not finish in time"):
+        run(tmp_path, machine, task, manifest)
+    check_nothing_is_left(tmp_path, machine)
+
+
+@pytest.mark.unit
+def test_the_thread_of_a_round_deletes_its_own_directory(tmp_path: Path) -> None:
+    task, manifest = plain_round(tmp_path)
+    trial = run(tmp_path, Machine(left={"result.json": trial_result(rewards={"reward": 1.0})}), task, manifest)
+    assert trial.check is not None and (tmp_path / "jobs" / "job" / "trial" / "result.json").exists()
+    wait_until(lambda: not list((tmp_path / "work").iterdir()))
+
+
+@pytest.mark.unit
 def test_a_recipe_with_secrets_gets_no_value_and_no_sandbox(tmp_path: Path) -> None:
     task, manifest = plain_round(tmp_path, secrets=["HF_TOKEN"])
     machine = Machine()
-    trials = MachineTrials(MachineExecutor(machine=machine))
+    trials = MachineTrials(MachineExecutor(machine=machine), tmp_path / "work")
     with pytest.raises(RoundTrialError, match=r"gets no secrets, and the recipe names \['HF_TOKEN'\]"):
         trials.secrets(manifest)
     with pytest.raises(ValueError, match="gets no secrets"):
         trials.run(
-            task, manifest, TOKENS, tmp_path / "jobs", reef=REEF, secrets={"HF_TOKEN": "value"}, timeout_seconds=1050.0
+            task,
+            manifest,
+            TOKENS,
+            tmp_path / "jobs",
+            reef=REEF,
+            secrets={"HF_TOKEN": "value"},
+            timeout_seconds=TIMEOUT,
         )
     assert machine.steps == []
 
@@ -253,6 +327,8 @@ def test_an_environment_that_needs_more_than_its_dockerfile_gets_no_sandbox(tmp_
         ({"provider": STAND_IN_PROVIDER}, "cannot limit the network of a running sandbox"),
         ({"provider": "tests.sandbox.no_such_module:Provider"}, "sandbox.recipe-rounds.provider"),
         ({"provider": "e2b", "e2b_templates": "x"}, r"not \['e2b_templates'\]"),
+        ({"provider": "e2b"}, r"needs e2b_template: an image with Docker and Harbor.*Dockerfile\.recipe-round"),
+        ({"provider": MACHINE_PROVIDER, "image": " "}, "needs image: an image with Docker and Harbor"),
         ({"provider": MACHINE_PROVIDER, "image": "x", "forward_ports": [1]}, r"not \['forward_ports'\]"),
         ({"provider": MACHINE_PROVIDER, "image": "x", "env_from": ["A"]}, r"not \['env_from'\]"),
     ],
@@ -263,11 +339,7 @@ def test_a_provider_that_cannot_run_a_round_is_refused(section: dict[str, object
 
 
 @pytest.mark.unit
-def test_the_executor_of_the_rounds_needs_an_image_and_has_an_owner_of_its_own(tmp_path: Path) -> None:
-    with pytest.raises(
-        PluginConfigError, match=r"needs image: an image with Docker and Harbor.*Dockerfile\.recipe-round"
-    ):
-        round_executor({"provider": MACHINE_PROVIDER}, {}, owner_anchor=tmp_path)
+def test_the_executor_of_the_rounds_has_an_owner_of_its_own(tmp_path: Path) -> None:
     executor = round_executor(
         {"provider": MACHINE_PROVIDER, "image": "x"}, {}, owner_anchor=tmp_path / "recipe-rounds"
     )
@@ -276,17 +348,17 @@ def test_the_executor_of_the_rounds_needs_an_image_and_has_an_owner_of_its_own(t
 
 
 @pytest.mark.unit
-def test_the_image_check_opens_one_sandbox_without_an_owner() -> None:
+def test_the_image_check_opens_one_sandbox_without_an_owner(tmp_path: Path) -> None:
     machine = Machine()
-    MachineTrials(MachineExecutor(machine=machine, owner="owner")).check_image()
+    MachineTrials(MachineExecutor(machine=machine, owner="owner"), tmp_path).check_image()
     assert machine.steps == ["open", "command -v dockerd", "close"] and machine.owner == ""
 
     machine = Machine(answers={"command -v dockerd": failed("harbor: not found")})
     with pytest.raises(SandboxUnavailableError, match=r"Dockerfile\.recipe-round.*harbor: not found"):
-        MachineTrials(MachineExecutor(machine=machine)).check_image()
+        MachineTrials(MachineExecutor(machine=machine), tmp_path).check_image()
     for error in (ProgramLaunchError("bad key"), ImportError("no module e2b")):
         with pytest.raises(SandboxUnavailableError, match=f"did not start: {error}"):
-            MachineTrials(MachineExecutor(machine=Machine(answers={"open": error}))).check_image()
+            MachineTrials(MachineExecutor(machine=Machine(answers={"open": error})), tmp_path).check_image()
 
 
 # The routes that the relay of a round takes.
@@ -460,7 +532,7 @@ def test_the_executor_of_a_round_keeps_a_longer_timeout_of_its_provider(tmp_path
     task, manifest = plain_round(tmp_path)
     machine = Machine(left={"result.json": trial_result(rewards={"reward": 0.0})})
     executor = replace(MachineExecutor(machine=machine), timeout_s=5000.0)
-    MachineTrials(executor).run(
-        task, manifest, TOKENS, tmp_path / "jobs", reef=REEF, secrets={}, timeout_seconds=1050.0
+    MachineTrials(executor, tmp_path / "work").run(
+        task, manifest, TOKENS, tmp_path / "jobs", reef=REEF, secrets={}, timeout_seconds=TIMEOUT
     )
     assert machine.timeout_s == 5000.0

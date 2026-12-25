@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 import time
 import tomllib
 from contextlib import closing
@@ -286,13 +287,15 @@ def test_a_failed_harbor_run_in_a_sandbox_of_its_own_answers_what_its_scripts_pr
         machine.answers["read"] = ProgramLaunchError("the sandbox is gone")
     scope = ProcessScope()
     if ending == "stopped":
-        machine.stopping = scope
+        machine.pending = "harbor run"
+        threading.Thread(target=lambda: machine.waiting.wait(10) and scope.request_stop(), daemon=True).start()
     binding = CURRENT_PROCESS_SCOPE.set(scope)
     try:
-        trials = MachineTrials(MachineExecutor(machine=machine))
+        trials = MachineTrials(MachineExecutor(machine=machine), tmp_path / "work")
         result = worker(tmp_path, sources, trials=trials).run_round("s", work)
     finally:
         CURRENT_PROCESS_SCOPE.reset(binding)
+        machine.released.set()
 
     assert machine.steps[-1] == "close" and result.error is not None and token not in result.error
     if ending in ("harbor failed", "too long"):
@@ -307,7 +310,7 @@ def test_a_failed_harbor_run_in_a_sandbox_of_its_own_answers_what_its_scripts_pr
 def test_a_recipe_with_secrets_does_not_run_in_a_sandbox_of_its_own(tmp_path: Path) -> None:
     sources, digest = source(tmp_path)
     machine = Machine()
-    trials = MachineTrials(MachineExecutor(machine=machine))
+    trials = MachineTrials(MachineExecutor(machine=machine), tmp_path / "work")
     error = worker(tmp_path, sources, trials=trials).run_round("s", work_of(digest)).error
     assert error == "a round in a sandbox of its own gets no secrets, and the recipe names ['HF_TOKEN']"
     assert machine.steps == []

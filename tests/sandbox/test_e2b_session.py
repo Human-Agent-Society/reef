@@ -9,7 +9,6 @@ import os
 import signal
 import subprocess
 import sys
-import threading
 import time
 from collections.abc import Iterator
 from contextlib import closing
@@ -36,20 +35,27 @@ os.execvp(sys.argv[1], sys.argv[1:])
 
 
 class Stream:
-    """One output stream of a command, as the SDK's ``CommandHandle``. ``failure`` ends it before the command."""
+    """One output stream of a command, as the SDK's ``CommandHandle``. ``failure`` ends it before the command, and
+    ``timeout`` after that many seconds, or never when it is 0."""
 
-    def __init__(self, process: subprocess.Popen[bytes], failure: Exception | None, after_exit: bool) -> None:
+    def __init__(
+        self, process: subprocess.Popen[bytes], failure: Exception | None, after_exit: bool, timeout: float
+    ) -> None:
         self.process = process
         self.pid = process.pid
         self.failure = failure
         self.after_exit = after_exit
+        self.timeout = timeout or None
 
     def wait(self) -> SimpleNamespace:
         if self.failure is not None:
             if self.after_exit:
                 self.process.wait()
             raise self.failure
-        exit_code = self.process.wait()
+        try:
+            exit_code = self.process.wait(self.timeout)
+        except subprocess.TimeoutExpired as exc:
+            raise e2b.TimeoutException("the stream timed out") from exc
         if exit_code != 0:
             raise e2b.CommandExitException(stdout="", stderr="", exit_code=exit_code, error=None)
         return SimpleNamespace(exit_code=0, stdout="", stderr="")
@@ -74,10 +80,12 @@ class Commands:
         self.options: list[dict[str, object]] = []
         self.connects = 0
 
-    def stream(self, process: subprocess.Popen[bytes]) -> Stream:
-        return Stream(process, self.failures.pop(0) if self.failures else None, self.after_exit)
+    def stream(self, process: subprocess.Popen[bytes], timeout: float) -> Stream:
+        return Stream(process, self.failures.pop(0) if self.failures else None, self.after_exit, timeout)
 
-    def run(self, command: str, *, background: bool = False, envs: dict[str, str] | None = None, **options) -> Stream:
+    def run(
+        self, command: str, *, background: bool = False, envs: dict[str, str] | None = None, timeout: float, **options
+    ) -> Stream:
         if self.unreachable:
             raise e2b.SandboxUnreachableException("no route")
         process = subprocess.Popen(
@@ -87,10 +95,10 @@ class Commands:
         )
         if not background:
             process.wait(timeout=60)
-            return Stream(process, None, False)
+            return Stream(process, None, False, timeout)
         self.started.append(process)
-        self.options.append(options)
-        return self.stream(process)
+        self.options.append({"timeout": timeout, **options})
+        return self.stream(process, timeout)
 
     def connect(self, pid: int, timeout: float) -> Stream:
         self.connects += 1
@@ -100,7 +108,7 @@ class Commands:
         assert pid == process.pid and timeout > 0
         if process.poll() is not None:
             raise e2b.NotFoundException(f"process {pid} not found")
-        return self.stream(process)
+        return self.stream(process, timeout)
 
     def kill(self, pid: int) -> bool:
         if self.unreachable:
@@ -160,7 +168,6 @@ def sandbox(tmp_path: Path, monkeypatch) -> Iterator[Sandbox]:
     (tmp_path / "bin" / "setsid").write_text(SETSID)
     (tmp_path / "bin" / "setsid").chmod(0o755)
     monkeypatch.setattr(commands, "RECORDED_RETRIES", replace(commands.RECORDED_RETRIES, pause_s=0.02))
-    monkeypatch.setattr(commands, "STOP_POLL_S", 0.05)
     running = Sandbox(tmp_path)
     yield running
     for process in running.commands.started:
@@ -261,28 +268,6 @@ def children(tmp_path: Path) -> Iterator[Path]:
 BUSY = 'trap \'\' TERM HUP INT; sleep 600 & echo $! >"$CHILD.new"; mv "$CHILD.new" "$CHILD"; wait'
 
 
-def test_a_stop_kills_the_command_and_its_children_at_once(session: E2BSession, sandbox: Sandbox, children) -> None:
-    stopped = threading.Event()
-    stops: list[float] = []
-
-    def stop() -> None:
-        wait_until(children.exists)
-        stops.append(time.monotonic())
-        stopped.set()
-
-    thread = threading.Thread(target=stop)
-    thread.start()
-    with pytest.raises(ProgramLaunchError, match="was stopped"):
-        session.execute(BUSY, env={"CHILD": str(children)}, timeout=600, stopped=stopped)
-    ended = time.monotonic()
-    thread.join()
-    assert ended - stops[0] < 5
-    wait_until(lambda: not alive(int(children.read_text())))
-    with pytest.raises(ProgramLaunchError, match="before its start"):
-        session.execute("true", env={}, timeout=600, stopped=stopped)
-    assert len(sandbox.commands.started) == 1
-
-
 def test_a_command_past_its_limit_is_killed(session: E2BSession, sandbox: Sandbox, children) -> None:
     with pytest.raises(ProgramTimeoutError, match="ran past its 2 s limit"):
         session.execute(BUSY, env={"CHILD": str(children)}, timeout=2)
@@ -290,14 +275,31 @@ def test_a_command_past_its_limit_is_killed(session: E2BSession, sandbox: Sandbo
     wait_until(lambda: sandbox.commands.started[0].poll() is not None)
 
 
-def test_a_stop_does_not_wait_for_a_sandbox_that_no_longer_answers(session: E2BSession, sandbox: Sandbox) -> None:
-    stopped = threading.Event()
-    timer = threading.Timer(0.5, lambda: (setattr(sandbox.commands, "unreachable", True), stopped.set()))
-    timer.start()
-    started = time.monotonic()
-    with pytest.raises(ProgramLaunchError, match="was stopped"):
-        session.execute("sleep 30", env={}, timeout=600, stopped=stopped)
-    assert time.monotonic() - started < 10
+def test_a_status_that_comes_after_the_limit_does_not_count(
+    session: E2BSession, sandbox: Sandbox, monkeypatch
+) -> None:
+    """The command ends while no stream is open, and the read of its status takes longer than the command had."""
+    sandbox.commands.failures, sandbox.commands.after_exit = drops()[:1], True
+    read = session.read_start
+
+    def read_late(path: str, max_bytes: int) -> bytes:
+        time.sleep(1.5)
+        return read(path, max_bytes)
+
+    monkeypatch.setattr(session, "read_start", read_late)
+    with pytest.raises(ProgramTimeoutError, match="ran past its 1 s limit"):
+        session.execute("true", env={}, timeout=1)
+
+
+def test_a_process_is_killed_also_when_its_group_cannot_be(session: E2BSession, sandbox: Sandbox, monkeypatch) -> None:
+    process = sandbox.commands.run("exec sleep 30", background=True, user="root", timeout=0).process
+
+    def refused(command: str, **options) -> None:
+        raise e2b.SandboxUnreachableException("no route")
+
+    monkeypatch.setattr(sandbox.commands, "run", refused)
+    session.kill_command(process.pid, "/root/reef-command-1")
+    assert process.wait(10) == -signal.SIGKILL
 
 
 def test_a_lost_sandbox_ends_the_command_with_an_error(session: E2BSession, sandbox: Sandbox, monkeypatch) -> None:

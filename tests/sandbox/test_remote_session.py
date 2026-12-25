@@ -7,6 +7,7 @@ import socket
 import sys
 import threading
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -17,7 +18,7 @@ from tests.support.local_session import LocalSession
 from reef.execution.sandbox import remote
 from reef.execution.sandbox.modal.executor import ModalExecutor, ModalSession
 from reef.execution.sandbox.process import ProgramLaunchError
-from reef.execution.sandbox.remote import LoopbackPort, RelayDestination, RemoteExecutor
+from reef.execution.sandbox.remote import LoopbackPort, RelayDestination, RemoteExecutor, TunnelPump
 
 pytestmark = pytest.mark.unit
 
@@ -233,9 +234,6 @@ def test_a_tree_over_a_limit_is_refused_without_reading_on(tmp_path: Path, monke
     with pytest.raises(ProgramLaunchError, match="more than 4000 bytes"):
         session.read_tree(str(place), copy, max_bytes=4000, max_files=10)
     assert session.pieces_read == 5
-    monkeypatch.setattr(remote, "TREE_COPY_S", 0.0)
-    with pytest.raises(ProgramLaunchError, match="takes more than 0 s to read"):
-        session.read_tree(str(place), copy, max_bytes=100_000, max_files=10)
 
     def dropped(path: str):
         yield b"\0"
@@ -271,6 +269,51 @@ def test_a_tree_that_the_sandbox_cannot_take_raises(tmp_path: Path, monkeypatch,
     task.mkdir()
     with pytest.raises(ProgramLaunchError, match=r"could not copy .*/file to the local sandbox"):
         session.write_tree(task, str(tmp_path / "file"))
+    # The archive does not stay, also when the sandbox could not unpack it.
+    assert list(session.home.iterdir()) == []
+
+
+def test_two_threads_can_close_a_session(monkeypatch, session: LocalSession) -> None:
+    stops: list[str] = []
+    stopping, go_on = threading.Event(), threading.Event()
+
+    def stop() -> None:
+        stops.append("stop")
+        stopping.set()
+        assert go_on.wait(10)
+
+    monkeypatch.setattr(session, "stop", stop)
+    closers = [threading.Thread(target=session.close) for _ in range(2)]
+    for closer in closers:
+        closer.start()
+    assert stopping.wait(10)
+    go_on.set()
+    for closer in closers:
+        closer.join(10)
+    session.close()
+    assert stops == ["stop"] and session.closed
+
+
+def test_a_session_closes_while_its_tunnel_starts_and_keeps_no_tunnel(monkeypatch, session: LocalSession) -> None:
+    starting, go_on = threading.Event(), threading.Event()
+    stopped: list[TunnelPump] = []
+
+    def start(pump: TunnelPump) -> None:
+        starting.set()
+        assert go_on.wait(10)
+
+    monkeypatch.setattr(TunnelPump, "start", start)
+    monkeypatch.setattr(TunnelPump, "stop", lambda pump: stopped.append(pump))
+    monkeypatch.setattr(session, "start", lambda command, as_root: None)
+    with ThreadPoolExecutor(1) as pool:
+        forward = pool.submit(session.forward, 80, 21080)
+        assert starting.wait(10)
+        session.close()
+        assert session.closed and not forward.done()
+        go_on.set()
+        with pytest.raises(ProgramLaunchError, match="the local sandbox is closed"):
+            forward.result(10)
+    assert len(stopped) == 1 and session.pumps == []
 
 
 def test_a_provider_without_the_parts_of_a_container_run_says_so() -> None:

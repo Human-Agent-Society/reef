@@ -108,7 +108,8 @@ def round_executor_class(sandbox: Mapping[str, object]) -> type[RemoteExecutor]:
 
     ``provider`` is a cloud sandbox: ``e2b``, or the ``package.module:ClassName`` reference of another
     ``RemoteExecutor`` subclass. The class limits the network of a running sandbox
-    (``RemoteExecutor.limits_network``), and reads the other keys, its ``provider_options``. Raise
+    (``RemoteExecutor.limits_network``), and reads the other keys, its ``provider_options``. The option
+    ``image_option`` must be set: these sandboxes need an image with Docker and Harbor, and Reef builds none. Raise
     ``PluginConfigError`` for every other value. The check reads no credential and starts no sandbox.
     """
     setting = "sandbox.recipe-rounds"
@@ -133,6 +134,11 @@ def round_executor_class(sandbox: Mapping[str, object]) -> type[RemoteExecutor]:
             f"{setting} takes provider and the options of {kind}, {sorted(executor_class.provider_options)}, "
             f"not {unknown}"
         )
+    if executor_class.image_option and not str(sandbox.get(executor_class.image_option) or "").strip():
+        raise PluginConfigError(
+            f"{setting} needs {executor_class.image_option}: an image with Docker and Harbor, built from "
+            "docker/Dockerfile.recipe-round"
+        )
     return executor_class
 
 
@@ -141,17 +147,11 @@ def round_executor(sandbox: Mapping[str, object], environ: Mapping[str, str], *,
 
     ``round_executor_class`` states what ``sandbox`` holds. ``owner_anchor`` is a directory that only the round worker
     of this deployment uses: it names the deployment on the sandboxes, so a restart stops the ones that a previous
-    process left. Raise ``PluginConfigError`` for a refused section, also for one that names no image: the image of these
-    sandboxes holds Docker and Harbor, and Reef builds none.
+    process left. Raise ``PluginConfigError`` for a refused section.
     """
     executor_class = round_executor_class(sandbox)
     options = {key: value for key, value in sandbox.items() if key != "provider"}
     executor = executor_class.from_config(options, environ)
-    if not executor.has_image():
-        raise PluginConfigError(
-            f"sandbox.recipe-rounds needs {executor_class.image_option or 'an image'}: an image with Docker and "
-            "Harbor, built from docker/Dockerfile.recipe-round"
-        )
     return replace(executor, owner=deployment_owner(owner_anchor))
 
 

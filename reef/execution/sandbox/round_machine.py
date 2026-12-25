@@ -13,6 +13,8 @@ The round worker holds one ``RoundTrials``. ``HostTrials`` runs Harbor on the wo
    (``RoundRoutes``). The containers reach no other port of the sandbox.
 4. Harbor runs with the round's two tokens in its environment. Its jobs directory comes back as the data of a machine
    that nobody trusts, also when Harbor failed, and the sandbox is deleted.
+
+``MachineRound`` does these steps on a thread, and ends them at a stop of the round or at its time limit.
 """
 
 from __future__ import annotations
@@ -20,10 +22,14 @@ from __future__ import annotations
 import logging
 import re
 import shlex
+import shutil
+import tempfile
 import threading
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
+from concurrent.futures import Future
+from contextvars import copy_context
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import ClassVar
@@ -31,6 +37,7 @@ from urllib.parse import unquote, urlsplit
 
 from reef.core.recipe_rounds.manifest import RecipeManifest
 from reef.core.recipe_rounds.round_task import SRC_TOKEN_VARIABLE, TESTS_TOKEN_VARIABLE, RoundNetwork, RoundTask
+from reef.core.work.recipe_rounds import ISOLATED_RECIPE_ROUND_KIND, RECIPE_ROUND_KIND
 from reef.execution.processes import CURRENT_PROCESS_SCOPE, ProcessScope, ProcessScopeClosedError
 from reef.execution.sandbox.harbor_cli import failure_output, harbor_command
 from reef.execution.sandbox.process import ProgramLaunchError, ProgramTimeoutError, SandboxUnavailableError
@@ -59,6 +66,9 @@ MAX_LEFT_FILES = 20_000
 #: the service.
 DOCKER_START_SECONDS = 120.0
 STEP_SECONDS = 60.0
+#: How long the files of a round may take to come back, beside ``timeout_seconds`` of ``RoundTrials.run``: Harbor can use
+#: all of that time, and its output comes back also then.
+COPY_SECONDS = 300.0
 IMAGE_CHECK_SECONDS = 120.0
 DOCKER_LOG = "/var/log/reef-dockerd.log"
 #: The start of ``dockerd``, unless the image starts it itself. ``--bip`` gives the bridge the address that the round's
@@ -100,12 +110,13 @@ class RoundTrials(ABC):
     """How the evaluation service makes the Harbor trial of each round.
 
     Values: ``image`` is the name of the round's image in the Docker engine that Harbor uses, or None when Harbor
-    builds it from the task's ``environment/``.
+    builds it from the task's ``environment/``. ``kinds`` holds the kinds of the round items that may run here.
     Purpose: ``RoundTrialWorker`` holds one. It writes the round's task with ``image`` and ``script_network``, then
     calls ``run`` with the values of ``secrets``. Another kind of machine for the rounds is another subclass.
     """
 
     image: ClassVar[str | None] = None
+    kinds: ClassVar[tuple[str, ...]] = (RECIPE_ROUND_KIND,)
 
     @abstractmethod
     def script_network(self, reef: RoundNetwork) -> RoundNetwork:
@@ -132,9 +143,9 @@ class RoundTrials(ABC):
         """Run ``round_task`` once, and answer what it left in the new directory ``jobs_path``.
 
         ``reef`` is the network that ``script_network`` got for this round, and ``secrets`` what ``self.secrets``
-        answered for ``manifest``. ``timeout_seconds`` covers the two scripts
-        and all else that the trial needs. A stop of the ``CURRENT_PROCESS_SCOPE`` stops the trial. Raise
-        ``RoundTrialError`` for a trial that did not end: ``jobs_path`` can then hold the output that its scripts
+        answered for ``manifest``. ``timeout_seconds`` covers the two scripts and all else that Harbor needs; its files
+        can take longer to come back from another machine. A stop of the ``CURRENT_PROCESS_SCOPE`` stops the trial.
+        Raise ``RoundTrialError`` for a trial that did not end: ``jobs_path`` can then hold the output that its scripts
         wrote before.
         """
 
@@ -252,20 +263,154 @@ def check_plain_path(path: str) -> None:
         path = once_more
 
 
-class StopSignal(ProcessScope):
-    """A process scope without processes, which sets the event ``stopped`` when its owner asks it to stop.
+class MachineRound(ProcessScope):
+    """The work of one round in its sandbox, on a daemon thread, and the one place that ends it (``finish``).
 
-    Purpose: ``MachineTrials`` attaches one to the scope of the round, so the stop of a round reaches the command that
-    runs in the sandbox (``RemoteSession.execute``).
+    Values: ``executor`` starts the sandbox, and ``work_directory`` gets a directory that only the thread uses.
+    ``round_task``, ``manifest``, ``tokens`` and ``reef`` are those of ``RoundTrials.run``. ``harbor_end`` and ``limit``
+    are times of ``time.monotonic``: Harbor ends before the first, and the round before the second. ``session`` is the
+    sandbox, ``failure`` why Harbor failed, and ``jobs`` the thread's copy of its jobs directory; each is None before.
+    ``done`` ends with the work. ``changed`` is set at the end of the work and at a stop, and ``left`` once ``finish``
+    waits no longer.
+
+    Purpose: a call to a cloud service can wait for minutes, and no thread can interrupt another in it. So ``finish``
+    waits for the thread, for a stop of the scope of the round, to which this scope is attached, and for the limit. Then
+    it deletes the sandbox, whatever call the thread is in. A thread that it leaves behind writes to its own directory
+    only, and deletes that one, and also a sandbox that starts only then.
     """
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        executor: RemoteExecutor,
+        work_directory: Path,
+        round_task: RoundTask,
+        manifest: RecipeManifest,
+        tokens: RoundTokens,
+        reef: RoundNetwork,
+        timeout_seconds: float,
+    ) -> None:
         super().__init__()
-        self.stopped = threading.Event()
+        self.executor = replace(executor, timeout_s=max(executor.timeout_s, timeout_seconds + COPY_SECONDS))
+        self.work_directory = work_directory
+        self.round_task = round_task
+        self.manifest = manifest
+        self.tokens = tokens
+        self.reef = reef
+        self.harbor_end = time.monotonic() + timeout_seconds
+        self.limit = self.harbor_end + COPY_SECONDS
+        self.session: RemoteSession | None = None
+        self.session_lock = threading.Lock()
+        self.failure: Exception | None = None
+        self.jobs: Path | None = None
+        self.done: Future[None] = Future()
+        self.changed = threading.Event()
+        self.left = threading.Event()
 
     def request_stop(self, *, grace_seconds: float | None = None) -> None:
         super().request_stop(grace_seconds=grace_seconds)
-        self.stopped.set()
+        self.changed.set()
+
+    def finish(self, jobs_path: Path) -> None:
+        """Start the work, wait for its end, and move Harbor's jobs directory to ``jobs_path``, also after a failed
+        run. Raise the error of the work, or ``RoundTrialError`` after a stop or at the limit."""
+        self.work_directory.mkdir(parents=True, exist_ok=True)
+        own = Path(tempfile.mkdtemp(prefix="machine-", dir=self.work_directory))
+        threading.Thread(
+            target=copy_context().run, args=(self.work, own), name="reef-round-machine", daemon=True
+        ).start()
+        try:
+            self.changed.wait(self.limit - time.monotonic())
+            if self.done.done():
+                if self.jobs is not None:
+                    shutil.move(self.jobs, jobs_path)
+                self.done.result()
+            elif self.closed:
+                raise RoundTrialError("the round's Harbor run was stopped")
+            else:
+                raise self.failure or RoundTrialError("the round's sandbox did not finish in time")
+        finally:
+            with self.session_lock:
+                self.left.set()
+            if self.session is not None:
+                close(self.session)
+
+    def work(self, own: Path) -> None:
+        """Do the steps of the module docstring, and delete the directory ``own`` once ``finish`` no longer needs it."""
+        try:
+            session = self.open()
+            self.prepare(session)
+            self.run_harbor(session, own / "jobs")
+        except (RoundTrialError, ProgramLaunchError, ProgramTimeoutError, ImportError, OSError) as exc:
+            self.done.set_exception(exc)
+        except BaseException as exc:
+            # A fault of the code: the caller gets it, and the thread logs it.
+            self.done.set_exception(exc)
+            raise
+        else:
+            self.done.set_result(None)
+        finally:
+            self.changed.set()
+            self.left.wait()
+            shutil.rmtree(own, ignore_errors=True)
+
+    def open(self) -> RemoteSession:
+        """Start the sandbox. ``finish`` deletes it, unless it already left."""
+        session = self.executor.open()
+        with self.session_lock:
+            if not self.left.is_set():
+                self.session = session
+                return session
+        close(session)
+        raise ProgramLaunchError("the round ended before its sandbox started")
+
+    def prepare(self, session: RemoteSession) -> None:
+        """Do steps 1 to 3 of the module docstring. The image's build must leave the scripts their own time."""
+        session.write_tree(self.round_task.directory, MACHINE_TASK)
+        session.start(START_DOCKER, as_root=True)
+        run_step(session, "Docker did not start", WAIT_FOR_DOCKER, {}, DOCKER_START_SECONDS)
+
+        scripts_seconds = self.manifest.src.timeout_seconds
+        if self.manifest.tests is not None:
+            scripts_seconds += self.manifest.tests.timeout_seconds
+        build_seconds = self.harbor_end - time.monotonic() - scripts_seconds
+        build = f"docker build --tag {ROUND_IMAGE} {MACHINE_TASK}/environment"
+        run_step(session, "the round's image did not build", build, {}, build_seconds)
+
+        # No script ran yet, and no token is in the sandbox.
+        session.limit_network(self.manifest.src.egress)
+        session.forward_to(RoundRoutes.of(self.reef), ROUND_PORT, TUNNEL_PORT_BASE, address=BRIDGE_ADDRESS)
+        run_step(session, "the ports of the sandbox did not close", ONLY_THE_RELAY, {}, STEP_SECONDS)
+
+    def run_harbor(self, session: RemoteSession, jobs: Path) -> None:
+        """Run Harbor, and copy its jobs directory to ``jobs``. After a failed run too: the directory holds the output
+        of the scripts. The error stays that of Harbor then, also when the copy fails."""
+        options = ["--yes"] + ([] if self.round_task.runs_tests else ["--disable-verification"])
+        harbor = harbor_command(
+            "harbor", Path(MACHINE_TASK), "oracle", Path(MACHINE_JOBS), environment="docker", options=options
+        )
+        environment = {
+            "TYPER_STANDARD_TRACEBACK": "1",
+            SRC_TOKEN_VARIABLE: self.tokens.src,
+            TESTS_TOKEN_VARIABLE: self.tokens.tests,
+        }
+        command = f"cd {MACHINE_TASK} && exec {shlex.join(harbor)}"
+        try:
+            run_step(
+                session, "the round's Harbor run failed", command, environment, self.harbor_end - time.monotonic()
+            )
+        except (RoundTrialError, ProgramLaunchError) as exc:
+            if self.left.is_set():
+                raise
+            self.failure = exc
+        try:
+            session.read_tree(MACHINE_JOBS, jobs, max_bytes=MAX_LEFT_BYTES, max_files=MAX_LEFT_FILES)
+            self.jobs = jobs
+        except (ProgramLaunchError, ProgramTimeoutError) as exc:
+            if self.failure is None:
+                raise
+            logger.warning("the output of a failed recipe round was not copied: %s", exc)
+        if self.failure is not None:
+            raise self.failure
 
 
 class MachineTrials(RoundTrials):
@@ -273,15 +418,19 @@ class MachineTrials(RoundTrials):
 
     Values: ``executor`` is a cloud sandbox provider that can limit the network of a running sandbox
     (``RemoteExecutor.limits_network``), with an image or template, without forwarded ports and without environment
-    variables of its own (``reef.execution.sandbox.config.round_executor`` checks this).
+    variables of its own (``reef.execution.sandbox.config.round_executor`` checks this). ``work_directory`` gets a
+    directory for each round, which holds the files that come back until ``run`` moves them.
     Purpose: a deployment with ``sandbox.recipe-rounds``. Only the task directory and the two tokens go into the
     sandbox, so a recipe with ``src.secrets`` is refused. ``src`` and ``tests`` share the machine and its network.
     """
 
     image: ClassVar[str | None] = ROUND_IMAGE
+    #: Also a round that was queued before the deployment got these sandboxes.
+    kinds: ClassVar[tuple[str, ...]] = (ISOLATED_RECIPE_ROUND_KIND, RECIPE_ROUND_KIND)
 
-    def __init__(self, executor: RemoteExecutor) -> None:
+    def __init__(self, executor: RemoteExecutor, work_directory: Path) -> None:
         self.executor = executor
+        self.work_directory = work_directory
 
     def script_network(self, reef: RoundNetwork) -> RoundNetwork:
         def relayed(url: str) -> str:
@@ -339,105 +488,25 @@ class MachineTrials(RoundTrials):
                 "a round in a sandbox of its own builds environment/Dockerfile only: remove "
                 "environment/docker-compose.yaml"
             )
-        stop = StopSignal()
-        scope = CURRENT_PROCESS_SCOPE.get()
-        deadline = time.monotonic() + timeout_seconds
+        machine = MachineRound(self.executor, self.work_directory, round_task, manifest, tokens, reef, timeout_seconds)
         try:
-            if scope is not None:
-                scope.attach(stop)
-            session = replace(self.executor, timeout_s=max(self.executor.timeout_s, timeout_seconds)).open()
-            try:
-                self.prepare(session, round_task, manifest, reef, deadline, stop.stopped)
-                self.run_harbor(session, round_task, tokens, jobs_path, deadline, stop.stopped)
-            finally:
-                close(session)
+            if (scope := CURRENT_PROCESS_SCOPE.get()) is not None:
+                scope.attach(machine)
+            machine.finish(jobs_path)
         except ProcessScopeClosedError as exc:
             raise RoundTrialError("the process scope is closing; the round did not start") from exc
         except (ProgramLaunchError, ProgramTimeoutError) as exc:
-            if stop.stopped.is_set():
-                raise RoundTrialError("the round's Harbor run was stopped") from exc
             raise RoundTrialError(f"the round's sandbox failed: {exc}") from exc
         return read_round_trial(jobs_path, manifest, runs_tests=round_task.runs_tests)
 
-    def prepare(
-        self,
-        session: RemoteSession,
-        round_task: RoundTask,
-        manifest: RecipeManifest,
-        reef: RoundNetwork,
-        deadline: float,
-        stopped: threading.Event,
-    ) -> None:
-        """Do steps 1 to 3 of the module docstring in ``session``. ``deadline`` is a time of ``time.monotonic``: the
-        image's build must leave the scripts their own time before it."""
-        session.write_tree(round_task.directory, MACHINE_TASK)
-        session.start(START_DOCKER, as_root=True)
-        run_step(session, "Docker did not start", WAIT_FOR_DOCKER, {}, DOCKER_START_SECONDS, stopped)
 
-        scripts_seconds = manifest.src.timeout_seconds
-        if manifest.tests is not None:
-            scripts_seconds += manifest.tests.timeout_seconds
-        build_seconds = deadline - time.monotonic() - scripts_seconds
-        build = f"docker build --tag {ROUND_IMAGE} {MACHINE_TASK}/environment"
-        run_step(session, "the round's image did not build", build, {}, build_seconds, stopped)
-
-        # No script ran yet, and no token is in the sandbox.
-        session.limit_network(manifest.src.egress)
-        session.forward_to(RoundRoutes.of(reef), ROUND_PORT, TUNNEL_PORT_BASE, address=BRIDGE_ADDRESS)
-        run_step(session, "the ports of the sandbox did not close", ONLY_THE_RELAY, {}, STEP_SECONDS, stopped)
-
-    def run_harbor(
-        self,
-        session: RemoteSession,
-        round_task: RoundTask,
-        tokens: RoundTokens,
-        jobs_path: Path,
-        deadline: float,
-        stopped: threading.Event,
-    ) -> None:
-        """Run Harbor in ``session`` until ``deadline`` at most, and copy its jobs directory to ``jobs_path``. After a
-        failed run too: the directory holds the output of the scripts."""
-        options = ["--yes"] + ([] if round_task.runs_tests else ["--disable-verification"])
-        harbor = harbor_command(
-            "harbor", Path(MACHINE_TASK), "oracle", Path(MACHINE_JOBS), environment="docker", options=options
-        )
-        environment = {
-            "TYPER_STANDARD_TRACEBACK": "1",
-            SRC_TOKEN_VARIABLE: tokens.src,
-            TESTS_TOKEN_VARIABLE: tokens.tests,
-        }
-        command = f"cd {MACHINE_TASK} && exec {shlex.join(harbor)}"
-        try:
-            run_step(
-                session, "the round's Harbor run failed", command, environment, deadline - time.monotonic(), stopped
-            )
-        except RoundTrialError:
-            try:
-                self.copy_jobs(session, jobs_path)
-            except (ProgramLaunchError, ProgramTimeoutError) as exc:
-                logger.warning("the output of a failed recipe round was not copied: %s", exc)
-            raise
-        self.copy_jobs(session, jobs_path)
-
-    def copy_jobs(self, session: RemoteSession, jobs_path: Path) -> None:
-        """Copy Harbor's jobs directory from the sandbox to the new directory ``jobs_path``."""
-        session.read_tree(MACHINE_JOBS, jobs_path, max_bytes=MAX_LEFT_BYTES, max_files=MAX_LEFT_FILES)
-
-
-def run_step(
-    session: RemoteSession,
-    failure: str,
-    command: str,
-    env: Mapping[str, str],
-    timeout: float,
-    stopped: threading.Event,
-) -> None:
+def run_step(session: RemoteSession, failure: str, command: str, env: Mapping[str, str], timeout: float) -> None:
     """Run ``command`` in the sandbox of ``session``. Raise ``RoundTrialError``, which starts with ``failure``, when it
     exits with an error or runs longer than ``timeout`` seconds."""
     if timeout <= 0:
         raise RoundTrialError(f"{failure}: no time was left for it")
     try:
-        outcome = session.execute(command, env=env, timeout=timeout, stopped=stopped)
+        outcome = session.execute(command, env=env, timeout=timeout)
     except ProgramTimeoutError as exc:
         raise RoundTrialError(f"{failure}: it did not finish within {timeout:.0f} s") from exc
     if outcome.exit_code != 0:

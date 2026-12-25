@@ -23,10 +23,11 @@ import random
 import threading
 import time
 import uuid
-from collections.abc import Generator, Mapping, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import dataclass, field, replace
+from functools import partial
 from pathlib import Path
 from typing import Any, ClassVar, Self
 
@@ -508,16 +509,20 @@ class E2BSession(RemoteSession):
         self.sandbox.kill()
 
     def kill_command(self, process_id: int | None, record: str = "") -> None:
-        """Kill ``process_id``, if there is one, and the process group in ``<record>.pid``; log a failure."""
-        try:
-            if record:
-                self.sandbox.commands.run(
-                    f"kill -KILL -- -$(cat {record}.pid) || true", user="root", timeout=KILL_TIMEOUT_S
-                )
-            if process_id is not None:
-                self.sandbox.commands.kill(process_id)
-        except Exception as exc:
-            logger.warning("could not stop the E2B process %s: %s", process_id, exc)
+        """Kill the process group in ``<record>.pid``, and ``process_id``, if there is one. Log a failure, and still try
+        the other kill."""
+        commands = self.sandbox.commands
+        kills: list[Callable[[], object]] = []
+        if record:
+            kill_group = f"kill -KILL -- -$(cat {record}.pid) || true"
+            kills.append(partial(commands.run, kill_group, user="root", timeout=KILL_TIMEOUT_S))
+        if process_id is not None:
+            kills.append(partial(commands.kill, process_id))
+        for kill in kills:
+            try:
+                kill()
+            except Exception as exc:
+                logger.warning("could not stop the E2B process %s: %s", process_id, exc)
 
     def read_start(self, path: str, max_bytes: int) -> bytes:
         """The first ``max_bytes`` of ``path`` in the sandbox; nothing is read further."""
@@ -529,12 +534,10 @@ class E2BSession(RemoteSession):
                     break
         return bytes(data[:max_bytes])
 
-    def execute(
-        self, command: str, *, env: Mapping[str, str], timeout: float, stopped: threading.Event | None = None
-    ) -> ProcessOutcome:
-        from reef.execution.sandbox.e2b.commands import RecordedCommand
+    def execute(self, command: str, *, env: Mapping[str, str], timeout: float) -> ProcessOutcome:
+        from reef.execution.sandbox.e2b.commands import run_recorded
 
-        return RecordedCommand(self, command, timeout).run(env, stopped or threading.Event())
+        return run_recorded(self, command, env, timeout)
 
     def launch(
         self,
@@ -561,7 +564,7 @@ class E2BSession(RemoteSession):
             deadline = time.monotonic() + timeout
             process = self.sandbox.commands.run(command, envs=envs, cwd=cwd, timeout=timeout, background=True)
             process_id = process.pid
-            result = wait_process(self.sandbox, process, deadline, LAUNCH_RETRIES, threading.Event())
+            result = wait_process(self.sandbox, process, deadline, LAUNCH_RETRIES)
             finished = True
             return ProcessOutcome(result.exit_code, result.stdout, result.stderr)
         except CommandExitException as exc:

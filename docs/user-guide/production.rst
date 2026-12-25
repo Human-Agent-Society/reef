@@ -754,6 +754,14 @@ host then needs no Docker for the rounds.
 
 At its start, the evaluation service opens one sandbox to check the template. It does not start when the check fails.
 
+Control and the evaluation service read the setting, so give both the same file. Control then queues each round for a
+worker that has the setting, and no other worker takes it:
+
+- Before you set it, update every process to a Reef version that knows it, and stop the runs of recipes that name
+  ``src.secrets``. The other runs go on.
+- After you remove it, a round that is already in the queue waits for a worker that has it. Stop its run, and start the
+  run again.
+
 .. list-table::
    :header-rows: 1
 
@@ -777,9 +785,9 @@ At its start, the evaluation service opens one sandbox to check the template. It
      - Refused: a run of a recipe that names a secret does not start. Name a model outside Reef in
        ``inference.models``
 
-Each round starts Docker and builds the image of the recipe again, without the layers of an earlier round. This and
-the copies must fit in 15 minutes, beside the timeouts of the two scripts. Install large packages in a base image, and
-name it in the ``FROM`` line of ``environment/Dockerfile``.
+Each round starts Docker and builds the image of the recipe again, without the layers of an earlier round. This must
+fit in 15 minutes, beside the timeouts of the two scripts. The files that come back have 5 minutes more. Install large
+packages in a base image, and name it in the ``FROM`` line of ``environment/Dockerfile``.
 
 A process deletes the sandboxes that an earlier process of the same host and the same ``storage.artifact-work-dir``
 left. So give each evaluation process its own directory. The provider's timeout ends every other sandbox.

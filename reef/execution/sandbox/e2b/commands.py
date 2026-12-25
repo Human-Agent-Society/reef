@@ -2,7 +2,7 @@
 
 The stream of a command can end while the command still runs. :func:`wait_process` then opens a new stream to the same
 process, as another start could repeat the command's side effects. A stream gives only the output from its start on, so
-:class:`RecordedCommand`, which runs for hours, keeps the command's output and exit status in files of the sandbox: a
+:func:`run_recorded`, whose command runs for hours, keeps the command's output and exit status in files of the sandbox: a
 drop loses neither.
 
 This module needs the E2B SDK; :mod:`reef.execution.sandbox.e2b.executor` loads it when a command starts.
@@ -14,11 +14,8 @@ import logging
 import math
 import secrets
 import shlex
-import threading
 import time
 from collections.abc import Mapping
-from concurrent.futures import Future, wait
-from contextvars import copy_context
 from dataclasses import dataclass
 
 from connectrpc.code import Code
@@ -41,8 +38,6 @@ logger = logging.getLogger(__package__)
 
 #: How long a new stream must last, in seconds, for Reef to forget the drops before it.
 STEADY_STREAM_S = 10.0
-#: How often a recorded command looks whether to stop, in seconds.
-STOP_POLL_S = 0.5
 
 
 @dataclass(frozen=True)
@@ -53,7 +48,7 @@ class StreamRetries:
     ``ConnectError``. ``ends`` holds the subclasses of ``drops`` that no new stream can help, such as the exit of the
     command. Reef opens at most ``count`` (0 or more) new streams, for at most ``outage_s`` seconds; a stream that
     lasts ``STEADY_STREAM_S`` starts both again. ``pause_s`` is the wait before each new stream but the first.
-    Purpose: ``E2BSession.launch`` and :class:`RecordedCommand` give theirs to :func:`wait_process`.
+    Purpose: ``E2BSession.launch`` and :func:`run_recorded` give theirs to :func:`wait_process`.
     """
 
     drops: tuple[type[Exception], ...]
@@ -78,13 +73,10 @@ RECORDED_RETRIES = StreamRetries(
 )
 
 
-def wait_process(
-    sandbox: Sandbox, process: CommandHandle, deadline: float, retries: StreamRetries, given_up: threading.Event
-) -> CommandResult:
+def wait_process(sandbox: Sandbox, process: CommandHandle, deadline: float, retries: StreamRetries) -> CommandResult:
     """Wait for the command of ``process``, also over a drop of its stream, until the monotonic ``deadline``.
 
-    Raise the last error of a stream when ``retries`` allows no new one or ``given_up`` is set, and ``TimeoutException``
-    after the deadline.
+    Raise the last error of a stream when ``retries`` allows no new one, and ``TimeoutException`` after the deadline.
     """
     process_id = process.pid
     stream: CommandHandle | None = process
@@ -109,10 +101,11 @@ def wait_process(
             (isinstance(failure, ConnectError) and failure.code not in retries.codes)
             or reconnects >= retries.count
             or now - failing_since > retries.outage_s
-            or (reconnects > 0 and given_up.wait(retries.pause_s))
-            or given_up.is_set()
         ):
             raise failure
+        if reconnects > 0:
+            time.sleep(retries.pause_s)
+            now = time.monotonic()
         if stream is not None:
             stream.disconnect()
         remaining = deadline - now
@@ -138,87 +131,40 @@ def recorded_command(command: str, record: str) -> str:
     )
 
 
-class RecordedCommand:
-    """One command that runs to its end as root in the sandbox of ``session``, also for hours.
+def run_recorded(session: E2BSession, command: str, env: Mapping[str, str], timeout: float) -> ProcessOutcome:
+    """Run ``command`` as root to its end in the sandbox of ``session``, also for hours (``E2BSession.execute``).
 
-    Values: ``record`` is the sandbox path with which the command's files start (:func:`recorded_command`).
-    ``deadline`` is the monotonic time after which the command is killed. ``status`` gets the exit status, or the
-    ``ProgramLaunchError`` or ``ProgramTimeoutError`` that hides it. ``given_up`` is set when nothing waits for it.
-    Purpose: ``E2BSession.execute`` makes one for each command.
+    The stream and the record give the exit status; the output comes from the record. A status that comes only after
+    ``timeout`` seconds does not count: nothing says that the command ended in time.
     """
-
-    def __init__(self, session: E2BSession, command: str, timeout: float) -> None:
-        self.session = session
-        self.command = command
-        self.timeout = timeout
-        self.record = f"/root/reef-command-{secrets.token_hex(8)}"
-        self.deadline = time.monotonic() + timeout
-        self.status: Future[int] = Future()
-        self.given_up = threading.Event()
-
-    def run(self, env: Mapping[str, str], stopped: threading.Event) -> ProcessOutcome:
-        if stopped.is_set():
-            raise ProgramLaunchError("the command was stopped before its start")
-        process: CommandHandle | None = None
+    record = f"/root/reef-command-{secrets.token_hex(8)}"
+    deadline = time.monotonic() + timeout
+    process: CommandHandle | None = None
+    try:
+        process = session.sandbox.commands.run(
+            recorded_command(command, record), envs=dict(env), user="root", timeout=timeout, background=True
+        )
         try:
-            process = self.session.sandbox.commands.run(
-                recorded_command(self.command, self.record),
-                envs=dict(env),
-                user="root",
-                timeout=self.timeout,
-                background=True,
-            )
-            # The stream blocks until its next event, so another thread waits on it: this one sees the stop in time.
-            threading.Thread(
-                target=copy_context().run, args=(self.follow, process), name="reef-e2b-command", daemon=True
-            ).start()
-            exit_code = self.wait(stopped)
-        except BaseException as exc:
-            self.given_up.set()
-            self.session.kill_command(None if process is None else process.pid, self.record)
-            if isinstance(exc, Exception) and not isinstance(exc, (ProgramLaunchError, ProgramTimeoutError)):
-                raise ProgramLaunchError(f"the E2B sandbox could not run the command: {exc}") from exc
-            raise
-        try:
-            stdout, stderr = (
-                self.session.read_start(f"{self.record}.{stream}", MAX_OUTPUT_BYTES).decode("utf-8", "replace")
-                for stream in ("out", "err")
-            )
-        except Exception as exc:
-            raise ProgramLaunchError(f"could not read the command's output in the E2B sandbox: {exc}") from exc
-        return ProcessOutcome(exit_code, stdout, stderr)
-
-    def wait(self, stopped: threading.Event) -> int:
-        """The exit status, unless ``stopped`` is set or the deadline passes first."""
-        while True:
-            wait([self.status], timeout=min(STOP_POLL_S, max(self.deadline - time.monotonic(), 0.0)))
-            if self.status.done():
-                return self.status.result()
-            if stopped.is_set():
-                raise ProgramLaunchError("the command was stopped")
-            if time.monotonic() >= self.deadline:
-                raise ProgramTimeoutError(f"the command ran past its {self.timeout:g} s limit in the E2B sandbox")
-
-    def follow(self, process: CommandHandle) -> None:
-        """Give ``status`` its value once the command of ``process`` ends or is lost."""
-        try:
-            self.status.set_result(self.exit_status(process))
-        except (ProgramLaunchError, ProgramTimeoutError) as exc:
-            self.status.set_exception(exc)
-
-    def exit_status(self, process: CommandHandle) -> int:
-        try:
-            try:
-                result = wait_process(self.session.sandbox, process, self.deadline, RECORDED_RETRIES, self.given_up)
-                return int(result.exit_code)
-            except CommandExitException as exc:
-                return int(exc.exit_code)
-            except NotFoundException:
-                # The command ended while no stream was open. It wrote its status last.
-                return int(self.session.read_start(f"{self.record}.status", 16))
-        except Exception as exc:
-            if time.monotonic() >= self.deadline:
-                raise ProgramTimeoutError(
-                    f"the command ran past its {self.timeout:g} s limit in the E2B sandbox"
-                ) from exc
-            raise ProgramLaunchError(f"the E2B sandbox lost the command: {exc}") from exc
+            exit_code = int(wait_process(session.sandbox, process, deadline, RECORDED_RETRIES).exit_code)
+        except CommandExitException as exc:
+            exit_code = int(exc.exit_code)
+        except NotFoundException:
+            # The command ended while no stream was open. It wrote its status last.
+            exit_code = int(session.read_start(f"{record}.status", 16))
+        if time.monotonic() >= deadline:
+            raise TimeoutException("the exit status came after the deadline")
+    except Exception as exc:
+        late = time.monotonic() >= deadline
+        session.kill_command(None if process is None else process.pid, record)
+        if late:
+            raise ProgramTimeoutError(f"the command ran past its {timeout:g} s limit in the E2B sandbox") from exc
+        failure = "could not run the command" if process is None else "lost the command"
+        raise ProgramLaunchError(f"the E2B sandbox {failure}: {exc}") from exc
+    try:
+        stdout, stderr = (
+            session.read_start(f"{record}.{stream}", MAX_OUTPUT_BYTES).decode("utf-8", "replace")
+            for stream in ("out", "err")
+        )
+    except Exception as exc:
+        raise ProgramLaunchError(f"could not read the command's output in the E2B sandbox: {exc}") from exc
+    return ProcessOutcome(exit_code, stdout, stderr)

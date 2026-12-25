@@ -295,6 +295,9 @@ def test_a_recipe_with_secrets_does_not_start_where_each_round_has_a_sandbox_of_
     """Control reads the setting alone: only the evaluation service needs the provider's credentials."""
     settings = replace(deployment(tmp_path), recipe_round_sandbox=sandbox)
     app = assembly.build_app(settings, environ={}, components=frozenset({"control", "data"}))
+    # Control queues the rounds of such a deployment for the workers that have these sandboxes.
+    kind = "recipe_round" if sandbox is None else "recipe_round_isolated"
+    assert app[REQUEST_HANDLING_KEY].dispatcher.lifecycle.round_loop.round_kind == kind
     source = directory_source(MANIFEST.replace(b"timeout_sec: 600", b"timeout_sec: 600, secrets: [HF_TOKEN]"))
     start = {"source": source_digest(source)}
 

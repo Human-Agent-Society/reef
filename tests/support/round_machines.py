@@ -11,7 +11,6 @@ from typing import ClassVar, Self
 
 from tests.support.remote_sandbox_plugin import StandInRemoteExecutor
 
-from reef.execution.processes import ProcessScope
 from reef.execution.sandbox import round_machine
 from reef.execution.sandbox.process import ProcessOutcome, ProgramLaunchError
 from reef.execution.sandbox.remote import RelayDestination, RemoteSession
@@ -24,7 +23,8 @@ class Machine:
     Values: ``answers`` maps a part of a command to its outcome or its error; another command ends with exit code 0.
     ``left`` holds the files of the jobs directory. ``steps`` lists each call in order, and ``commands`` each executed
     command with its environment and timeout. ``timeout_s`` and ``owner`` are those of the executor that opened it.
-    ``stopping`` is a process scope that the Harbor run asks to stop: the run then waits for its own stop.
+    ``pending`` is a step whose call answers only once ``released`` is set, also when the sandbox closes before:
+    ``waiting`` is set while it waits. A call of a sandbox that is ``closed`` fails.
     """
 
     answers: dict[str, ProcessOutcome | Exception] = field(default_factory=dict)
@@ -37,8 +37,22 @@ class Machine:
     destination: RelayDestination | None = None
     listens: tuple[str, int] | None = None
     task: dict[str, str] = field(default_factory=dict)
-    stopping: ProcessScope | None = None
+    pending: str = ""
+    waiting: threading.Event = field(default_factory=threading.Event)
+    released: threading.Event = field(default_factory=threading.Event)
+    closed: bool = False
     close_error: Exception | None = None
+
+    def step(self, name: str) -> None:
+        """Record the call ``name``, and raise the error that ``answers`` has for it."""
+        self.steps.append(name)
+        if name == self.pending:
+            self.waiting.set()
+            assert self.released.wait(30)
+        if self.closed:
+            raise ProgramLaunchError("the sandbox is closed")
+        if isinstance(error := self.answers.get(name), Exception):
+            raise error
 
 
 class MachineSession(RemoteSession):
@@ -53,19 +67,14 @@ class MachineSession(RemoteSession):
     def forward_to(
         self, destination: RelayDestination, port: int, tunnel_port: int, *, address: str = "127.0.0.1"
     ) -> None:
-        self.machine.steps.append("forward")
+        self.machine.step("forward")
         self.machine.destination, self.machine.listens = destination, (address, port)
 
     def limit_network(self, hosts: Sequence[str]) -> None:
-        self.machine.steps.append("limit")
+        self.machine.step("limit")
         self.machine.hosts = tuple(hosts)
-        if (error := self.machine.answers.get("limit")) is not None:
-            assert isinstance(error, Exception)
-            raise error
 
-    def execute(
-        self, command: str, *, env: Mapping[str, str], timeout: float, stopped: threading.Event | None = None
-    ) -> ProcessOutcome:
+    def execute(self, command: str, *, env: Mapping[str, str], timeout: float) -> ProcessOutcome:
         step = next(
             (
                 name
@@ -74,29 +83,21 @@ class MachineSession(RemoteSession):
             ),
             command,
         )
-        self.machine.steps.append(step)
         self.machine.commands.append((command, dict(env), timeout))
-        if step == "harbor run" and self.machine.stopping is not None:
-            assert stopped is not None and not stopped.is_set()
-            self.machine.stopping.request_stop()
-            assert stopped.wait(5)
-            raise ProgramLaunchError("the command was killed")
+        self.machine.step(step)
         answer = self.machine.answers.get(step, ProcessOutcome(0, "", ""))
-        if isinstance(answer, Exception):
-            raise answer
+        assert isinstance(answer, ProcessOutcome)
         return answer
 
     def write_tree(self, directory: Path, remote: str) -> None:
-        self.machine.steps.append("write")
+        self.machine.step("write")
         self.machine.task = {
             str(path.relative_to(directory)): path.read_text() for path in directory.rglob("*") if path.is_file()
         }
 
     def read_tree(self, remote: str, directory: Path, *, max_bytes: int, max_files: int) -> None:
-        self.machine.steps.append("read")
+        self.machine.step("read")
         assert max_bytes == round_machine.MAX_LEFT_BYTES and max_files == round_machine.MAX_LEFT_FILES
-        if isinstance(error := self.machine.answers.get("read"), Exception):
-            raise error
         directory.mkdir()
         for relative, text in self.machine.left.items():
             path = directory / "job" / "trial" / relative
@@ -105,11 +106,12 @@ class MachineSession(RemoteSession):
 
     def start(self, command: str, *, as_root: bool = False) -> None:
         assert as_root
-        self.machine.steps.append("start")
+        self.machine.step("start")
         self.machine.commands.append((command, {}, 0.0))
 
     def close(self) -> None:
         self.machine.steps.append("close")
+        self.machine.closed = True
         if self.machine.close_error is not None:
             raise self.machine.close_error
 
@@ -152,10 +154,8 @@ class MachineExecutor(StandInRemoteExecutor):
         return bool(self.image)
 
     def open(self) -> RemoteSession:
-        self.machine.steps.append("open")
         self.machine.timeout_s, self.machine.owner = self.timeout_s, self.owner
-        if isinstance(error := self.machine.answers.get("open"), Exception):
-            raise error
+        self.machine.step("open")
         return MachineSession(self.machine)
 
 

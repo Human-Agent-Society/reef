@@ -41,14 +41,17 @@ from reef.control.scenario.scenario import RunReports
 from reef.core.http.auth import RoundCredential
 from reef.core.recipe_rounds.round_values import RoundCheckResult, RoundSummary
 from reef.core.records_types import RecordLoss
-from reef.core.work.evaluation import RECIPE_ROUND_KIND_CONTRACT
+from reef.core.work.evaluation import round_work_of
 from reef.core.work.recipe_rounds import (
+    ISOLATED_RECIPE_ROUND_KIND,
     RECIPE_ROUND_KIND,
     RECIPE_ROUNDS_QUEUE,
     RoundOutput,
     RoundTrialResult,
     ScriptOutput,
+    round_item_id,
 )
+from reef.execution.sandbox.round_machine import HostTrials
 from reef.protocol.base import ReefError
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
@@ -89,7 +92,7 @@ def recipe_source(tmp_path: Path, manifest: bytes) -> tuple[DirectorySources, st
     return sources, source_digest(data)
 
 
-def open_loop(tmp_path: Path, manifest: bytes):
+def open_loop(tmp_path: Path, manifest: bytes, *, isolated: bool = False):
     """A dispatcher with the scenario ``s``, a loop over it, and the started run of the recipe of ``manifest``."""
     dispatcher = dispatcher_for(tmp_path)
     # The dispatcher's own loop keeps no recipe sources: stop it, so only the test's loop steps the run.
@@ -97,19 +100,20 @@ def open_loop(tmp_path: Path, manifest: bytes):
     dispatcher.lifecycle.registry.get_or_create("s")
     sources, digest = recipe_source(tmp_path, manifest)
     activation = RecordedActivation()
-    loop = RoundLoop(dispatcher.lifecycle.registry, dispatcher.coordination.work_queue, sources, activation)
+    queue = dispatcher.coordination.work_queue
+    loop = RoundLoop(dispatcher.lifecycle.registry, queue, sources, activation, isolated=isolated)
     with dispatcher.lifecycle.registry.lock_for("s"):
         run = scenario_recipe_runs(dispatcher.lifecycle.registry.require("s")).start(digest, "weights", {"lr": 1e-5})
     return dispatcher, loop, activation, run
 
 
-def finish_trial(dispatcher, result: RoundTrialResult):
+def finish_trial(dispatcher, result: RoundTrialResult, kind: str = RECIPE_ROUND_KIND):
     """Take the queued round item as the evaluation service would, and finish it with ``result``; return its
     payload."""
-    item = dispatcher.coordination.work_queue.take(RECIPE_ROUNDS_QUEUE, "worker", [RECIPE_ROUND_KIND])
+    item = dispatcher.coordination.work_queue.take(RECIPE_ROUNDS_QUEUE, "worker", [kind])
     assert item is not None
     dispatcher.coordination.work_queue.finish(RECIPE_ROUNDS_QUEUE, item.id, "worker", result.to_json(), claim=item)
-    return RECIPE_ROUND_KIND_CONTRACT.payload_of(item)
+    return round_work_of(item)
 
 
 def rounds_of(dispatcher, run):
@@ -154,6 +158,29 @@ def test_a_round_with_tests_serves_their_choice_and_the_next_round_reads_its_sum
         assert summary.metrics == {"score": 0.8}
         carried = unpack_carry(second.carry, (PurePosixPath("/work/notes"),), tmp_path / "carried")
         assert carried[PurePosixPath("/work/notes")].read_text() == "round 0\n"
+    finally:
+        dispatcher.close()
+
+
+@pytest.mark.integration
+def test_a_round_that_needs_a_sandbox_of_its_own_says_so_in_the_queue(tmp_path: Path) -> None:
+    from reef.control.operations.recipe_rounds import stop_recipe_run
+
+    dispatcher, loop, _, run = open_loop(tmp_path, SRC_ONLY, isolated=True)
+    queue = dispatcher.coordination.work_queue
+    try:
+        loop.step_scenario("s")
+        # A worker that runs the rounds on its host, such as one of an earlier release, takes the other kind only.
+        assert queue.take(RECIPE_ROUNDS_QUEUE, "host", HostTrials.kinds) is None
+        work = finish_trial(dispatcher, RoundTrialResult(None), ISOLATED_RECIPE_ROUND_KIND)
+        assert (work.run_id, work.round) == (run.run_id, 0)
+        loop.step_scenario("s")
+        loop.step_scenario("s")
+        assert rounds_of(dispatcher, run).current().round == 1
+        stop_recipe_run(dispatcher.lifecycle.access, "s", run.run_id)
+        loop.step_scenario("s")
+        assert rounds_of(dispatcher, run).current().stage == "decided"
+        assert queue.read(RECIPE_ROUNDS_QUEUE, round_item_id(run.run_id, 1, 1)).final
     finally:
         dispatcher.close()
 

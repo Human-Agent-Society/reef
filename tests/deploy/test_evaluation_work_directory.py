@@ -53,6 +53,7 @@ def test_the_trials_of_evaluations_and_rounds_run_under_the_deployments_state_di
     assert rounds.work_directory == tmp_path / "artifact-work" / "recipe-rounds"
     assert isinstance(rounds.trials, HostTrials)
     assert (rounds.trials.harbor, rounds.trials.environment) == ("harbor", "docker")
+    assert list(rounds.kinds) == ["recipe_round"]
 
 
 def test_the_rounds_get_sandboxes_of_their_own_after_a_check_of_the_image(tmp_path: Path, monkeypatch) -> None:
@@ -64,6 +65,7 @@ def test_the_rounds_get_sandboxes_of_their_own_after_a_check_of_the_image(tmp_pa
     )
     [rounds] = [worker for worker in evaluation_workers(settings).workers if isinstance(worker, RoundTrialWorker)]
     assert isinstance(rounds.trials, MachineTrials) and checked == [rounds.trials]
+    assert list(rounds.kinds) == ["recipe_round_isolated", "recipe_round"]
     assert rounds.trials.executor.owner == deployment_owner(tmp_path / "artifact-work" / "recipe-rounds")
 
 

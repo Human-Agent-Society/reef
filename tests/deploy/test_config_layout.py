@@ -311,6 +311,10 @@ def named_model(name, **entry):
             {"sandbox": {"recipe-rounds": {"provider": "none"}}},
             "sandbox.recipe-rounds.provider none does not start a sandbox for each round",
         ),
+        (
+            {"sandbox": {"recipe-rounds": {"provider": "e2b"}}},
+            "sandbox.recipe-rounds needs e2b_template: an image with Docker and Harbor",
+        ),
         ({"harness": {"multimodal": {"preset": "nope"}}}, "harness.multimodal.preset must be one of"),
         ({"harness": {"multimodal": {"url": "gw.example"}}}, "harness.multimodal.url must be an absolute http"),
     ],

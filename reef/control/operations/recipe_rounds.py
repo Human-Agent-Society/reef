@@ -95,7 +95,7 @@ def check_recipe_run(live: LiveObjects, scenario: str, body: object) -> RecipeRu
 
     ``body`` is an object with ``source``, the digest of a recipe source, and optionally ``config``, an object merged
     into the manifest's ``config`` (``read_recipe_directory``). Raise ``ValueError`` for a refused one, also for a recipe
-    with ``src.secrets`` where the rounds take none (``LiveObjects.rounds_take_secrets``), and
+    with ``src.secrets`` where the rounds get none (``LiveObjects.rounds_isolated``), and
     ``NotImplementedError`` for a deployment without a setting that each run needs (``run_sources``).
     """
     if not isinstance(body, Mapping):
@@ -114,7 +114,7 @@ def check_recipe_run(live: LiveObjects, scenario: str, body: object) -> RecipeRu
     except RecipeConfigError as exc:
         raise ValueError(f"scenario {scenario!r} refused the recipe: {exc}") from exc
     secrets = directory.manifest.src.secrets
-    if secrets and not live.rounds_take_secrets:
+    if secrets and live.rounds_isolated:
         raise ValueError(
             f"scenario {scenario!r} refused the recipe: sandbox.recipe-rounds runs each round in a sandbox of its own, "
             f"which gets no secrets, and src.secrets names {sorted(secrets)}"

@@ -288,7 +288,7 @@ def with_service_connections(
         live,
         recipe_sources=recipe_sources,
         recipe_api_url=settings.recipe_api_url,
-        rounds_take_secrets=settings.recipe_round_sandbox is None,
+        rounds_isolated=settings.recipe_round_sandbox is not None,
     )
 
 
@@ -301,7 +301,8 @@ def round_trials(settings: ServiceSettings, environ: Mapping[str, str], work_dir
     """
     if settings.recipe_round_sandbox is None:
         return HostTrials(settings.recipe_harbor, settings.task_sandbox_provider, environ)
-    trials = MachineTrials(round_executor(settings.recipe_round_sandbox, environ, owner_anchor=work_directory))
+    executor = round_executor(settings.recipe_round_sandbox, environ, owner_anchor=work_directory)
+    trials = MachineTrials(executor, work_directory)
     trials.check_image()
     return trials
 

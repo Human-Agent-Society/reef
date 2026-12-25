@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import subprocess
 import sys
-import threading
 from collections.abc import Generator, Mapping
 from pathlib import Path
 from typing import ClassVar
@@ -47,9 +46,7 @@ class LocalSession(RemoteSession):
             subprocess.Popen(["/bin/sh", "-c", f"exec {self.here(command)}"], stdout=subprocess.DEVNULL)
         )
 
-    def execute(
-        self, command: str, *, env: Mapping[str, str], timeout: float, stopped: threading.Event | None = None
-    ) -> ProcessOutcome:
+    def execute(self, command: str, *, env: Mapping[str, str], timeout: float) -> ProcessOutcome:
         # The tar of macOS adds a file for the attributes of each file, unless COPYFILE_DISABLE is set.
         ran = subprocess.run(
             ["/bin/sh", "-c", self.here(command)],
