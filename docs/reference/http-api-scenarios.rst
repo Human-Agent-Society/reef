@@ -707,8 +707,8 @@ Archive a scenario
 
    **Served by:** `control <services.rst#control>`__
 
-Archives a scenario. Its running work cannot commit and its training jobs end. Published snapshots stay in the
-artifact repository.
+Archives a scenario. Its running work cannot commit, and its training jobs and queued training requests end.
+Published snapshots stay in the artifact repository.
 
 **Request:** no body.
 

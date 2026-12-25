@@ -18,6 +18,7 @@ from threading import Lock
 
 from reef.artifact.backend import ArtifactBackend
 from reef.control.scenario.registry import ScenarioRegistry
+from reef.control.training_requests import ScenarioTrainingRequests
 from reef.control.workers.served_models import ServedModelsPublisher
 from reef.core.messages import EmptyMessage
 from reef.core.work.scenario import DELETE_KIND, DELETES_QUEUE, ScenarioCleanupResult, cleanup_key
@@ -27,7 +28,7 @@ from reef.protocol.base import ReefError
 from reef.storage.coordination.work_leases import LeaseExtender
 from reef.storage.coordination.work_queue import WorkLeaseLostError, WorkQueue
 from reef.train.component import TrainingComponent
-from reef.train.service.job_queue import archive_item_id, cancel_scenario_jobs
+from reef.train.service.job_queue import SCENARIO_DELETED_ERROR, archive_item_id, cancel_scenario_jobs
 
 logger = logging.getLogger(__name__)
 
@@ -178,7 +179,8 @@ class DeletedScenarioCleanup:
 
         - The inference service stops serving the scenario (``ServedModelsPublisher.withdraw``). The delete did
           this already, unless it stopped after its mark or ran in a process without control.
-        - Every job of the scenario that has not ended is cancelled (``cancel_scenario_jobs``).
+        - Every job of the scenario that has not ended is cancelled (``cancel_scenario_jobs``), and then every
+          training request that no commit consumed (``ScenarioTrainingRequests.cancel_all``).
         - Every stored content of the scenario leaves the artifact store (``StoredContents.discard_all``).
           A training worker that stores after this finds the mark and discards what it stored. Then this process
           drops its backend of the scenario and its local state (``ArtifactBackend.forget_scenario``).
@@ -201,6 +203,7 @@ class DeletedScenarioCleanup:
             if self.publisher is not None:
                 self.publisher.withdraw(scenario)
             cancel_scenario_jobs(self.queue, scenario)
+            ScenarioTrainingRequests(self.queue, scenario).cancel_all(SCENARIO_DELETED_ERROR)
             try:
                 self.backends.open_deleted(scenario).contents.discard_all()
             finally:

@@ -1171,6 +1171,26 @@ def test_the_sweep_keeps_no_job_of_a_deleted_scenario(
 
 
 @pytest.mark.unit
+def test_deleting_a_scenario_ends_its_queued_requests_and_no_other(tmp_path: Path, deployment: Deployment) -> None:
+    """No service takes the requests of a deleted scenario, so without the delete they stay queued for good."""
+    dispatcher = deployment.open(StubTrainingComponent(tmp_path / "checkpoints"))
+    scenario = loaded(dispatcher)
+    requests = [queue_request(scenario, name) for name in ("t1", "t2")]
+    other = dispatcher.lifecycle.registry.get_or_create("physics")
+    kept = other.training_requests.file(TrainingRequest("train", "", "", id="t3", samples=("s1",)))
+    dispatcher.lifecycle.delete_scenario("math")
+    queue = dispatcher.coordination.work_queue
+
+    def ended() -> bool:
+        items = [queue.read(TRAINING_REQUESTS_QUEUE, request_id) for request_id in requests]
+        return all(item is not None and item.cancelled and item.error == SCENARIO_DELETED_ERROR for item in items)
+
+    # The cleanup runs in control's sweep, after the delete returned.
+    assert became_true(ended)
+    assert queue.read(TRAINING_REQUESTS_QUEUE, kept.id) == kept
+
+
+@pytest.mark.unit
 def test_a_successful_submission_starts_the_time_of_failed_submissions_again(
     tmp_path: Path, deployment: Deployment, monkeypatch: pytest.MonkeyPatch
 ) -> None:
