@@ -10,7 +10,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections import OrderedDict, deque
 from collections.abc import Sequence
-from contextlib import suppress
+from contextlib import closing, suppress
 from dataclasses import dataclass, field, replace
 from threading import Event, Lock, get_ident
 
@@ -28,6 +28,16 @@ from reef.storage.scenario.task_import import TaskImport
 MAX_KEPT_RECORD_STORES = 1024
 #: The most records of one scenario that ``ItemScenarioStorage.append_record`` writes at once.
 MAX_GROUPED_RECORDS = 32
+#: What an append raises for the record itself: other content for its ID, or a value that is no JSON or that the parse
+#: of its messages does not take. In a write of several records, such an error can come from the record of any call.
+REFUSED_RECORD_ERRORS = (
+    RecordConflictError,
+    ValueError,
+    TypeError,
+    AttributeError,
+    LookupError,
+    RecursionError,
+)
 
 
 @dataclass
@@ -46,22 +56,6 @@ class WaitingRecord:
     leads: bool = False
 
 
-@dataclass
-class RecordWrites:
-    """The appends of one scenario while a thread writes its records.
-
-    Values: ``writer`` is the identifier of the thread that writes now (``threading.get_ident``), or 0 between the
-    end of a write and the start of the next. ``waiting`` holds the calls that wait for the next write, the oldest
-    first. The oldest writes next, and takes its own record and those behind it.
-
-    Purpose: ``ItemScenarioStorage.append_record`` makes one when a scenario has no writer and removes it when no
-    call waits.
-    """
-
-    writer: int
-    waiting: deque[WaitingRecord] = field(default_factory=deque)
-
-
 class ItemScenarioStorage(ScenarioStorage, ABC):
     """Scenario storage whose records are record items of ``data`` (RFC #1219).
 
@@ -70,8 +64,9 @@ class ItemScenarioStorage(ScenarioStorage, ABC):
     time to those that are ``RecordObserver`` (``record_observers``). ``task_import`` is the deployment's task
     import, or None. ``record_stores`` maps a scenario to its ``ItemRecordStore``, at most ``MAX_KEPT_RECORD_STORES``
     entries from the least to the most recently used, for scenarios with an owner other than their own name;
-    ``record_stores_lock`` guards it. ``record_writes`` maps a scenario to the appends that wait while one thread
-    writes its records; ``record_writes_lock`` guards it.
+    ``record_stores_lock`` guards it. ``record_writes`` has a key for each scenario whose records a thread
+    writes, or is about to write: the calls that wait for the next write, the oldest first. ``writing_threads`` holds
+    the identifiers (``threading.get_ident``) of the threads that write now. ``record_writes_lock`` guards both.
 
     Operations:
 
@@ -94,7 +89,8 @@ class ItemScenarioStorage(ScenarioStorage, ABC):
         self.task_import = task_import
         self.record_stores: OrderedDict[str, ItemRecordStore] = OrderedDict()
         self.record_stores_lock = Lock()
-        self.record_writes: dict[str, RecordWrites] = {}
+        self.record_writes: dict[str, deque[WaitingRecord]] = {}
+        self.writing_threads: set[int] = set()
         self.record_writes_lock = Lock()
 
     @property
@@ -145,26 +141,19 @@ class ItemScenarioStorage(ScenarioStorage, ABC):
         the scenario and one transaction for all of them. A call alone waits for no other call, and each call
         returns only after its record is stored.
 
-        When the store refuses a record of a write of several (``RecordConflictError``, ``ValueError``), each of
-        their calls appends its own record alone, so that only the call of the refused record fails. When the
-        write fails otherwise, the call that wrote raises the error and the others append alone. A call from the
-        thread that writes, such as one of an observer, appends alone and does not wait for itself.
+        When a write of several fails for one of its records (``REFUSED_RECORD_ERRORS``), each of their calls appends
+        its own record alone, so that only the call of the refused record fails. When the write fails otherwise, the
+        call that wrote raises the error and the others append alone. A call from a thread that writes, such as one of
+        an observer, appends alone, whatever its scenario: two threads that write cannot wait for each other.
         """
         scenario = record.scenario
         mine = WaitingRecord(record)
         with self.record_writes_lock:
-            writes = self.record_writes.get(scenario)
-            if writes is not None and writes.writer == get_ident():
-                writes = None
-                leads = False
-            elif writes is None:
-                writes = self.record_writes[scenario] = RecordWrites(get_ident())
-                writes.waiting.append(mine)
-                leads = True
-            else:
-                writes.waiting.append(mine)
-                leads = False
-        if writes is None:
+            is_nested = get_ident() in self.writing_threads
+            leads = not is_nested and scenario not in self.record_writes
+            if not is_nested:
+                self.record_writes.setdefault(scenario, deque()).append(mine)
+        if is_nested:
             return self.append_records(scenario, [record])[0]
         if not leads:
             mine.woken.wait()
@@ -174,27 +163,28 @@ class ItemScenarioStorage(ScenarioStorage, ABC):
                 return self.append_records(scenario, [record])[0]
         # This thread writes. Its own call is the oldest that waits.
         with self.record_writes_lock:
-            writes.writer = get_ident()
-            group = [writes.waiting.popleft() for _ in range(min(len(writes.waiting), MAX_GROUPED_RECORDS))]
+            waiting = self.record_writes[scenario]
+            group = [waiting.popleft() for _ in range(min(len(waiting), MAX_GROUPED_RECORDS))]
+            self.writing_threads.add(get_ident())
         results: tuple[AppendResult, ...] | None = None
         try:
             try:
-                results = self.append_records(scenario, [waiting.record for waiting in group])
-            except (RecordConflictError, ValueError):
+                results = self.append_records(scenario, [call.record for call in group])
+            except REFUSED_RECORD_ERRORS:
                 if len(group) == 1:
                     raise
         finally:
             with self.record_writes_lock:
-                writes.writer = 0
-                if writes.waiting:
-                    writes.waiting[0].leads = True
-                    writes.waiting[0].woken.set()
+                self.writing_threads.discard(get_ident())
+                if waiting:
+                    waiting[0].leads = True
+                    waiting[0].woken.set()
                 else:
                     self.record_writes.pop(scenario)
-            for index, waiting in enumerate(group):
-                if waiting is not mine:
-                    waiting.result = None if results is None else results[index]
-                    waiting.woken.set()
+            for index, call in enumerate(group):
+                if call is not mine:
+                    call.result = None if results is None else results[index]
+                    call.woken.set()
         if results is None:
             return self.append_records(scenario, [record])[0]
         return results[0]
@@ -218,8 +208,9 @@ class ItemScenarioStorage(ScenarioStorage, ABC):
                 return kept.append_many(records)
         stored = self.stored_records(scenario)
         if stored is None:
-            # The storage holds no settings of the scenario: each record goes the way of a session.
-            return tuple(ScenarioStorage.append_record(self, record) for record in records)
+            # The storage holds no settings of the scenario: the records go the way of a session, all or none.
+            with closing(self.open(scenario)) as session:
+                return session.records.append_many(records)
         if stored.owner != scenario:
             with self.record_stores_lock:
                 self.record_stores[scenario] = stored

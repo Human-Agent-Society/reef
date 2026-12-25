@@ -556,6 +556,11 @@ class ItemRecordStore(RecordStore):
             )
         except ItemConflictError as error:
             raise RecordConflictError(str(error)) from error
+        # Before the read of the retried records: the items are stored now, also when that read fails.
+        notify_accepted(
+            self.observers,
+            [AppendResult(item, True) for item, new in zip(first.values(), created, strict=True) if new.inserted],
+        )
         stored = dict(zip(first, created, strict=True))
         retry_ids = [result.item_id for result in created if not result.inserted]
         retried = (
@@ -571,7 +576,6 @@ class ItemRecordStore(RecordStore):
             else:
                 receipt = retried.get(f"{self.scenario}/{item.agent_record_id}", first[item.agent_record_id])
                 results.append(AppendResult(receipt, False))
-        notify_accepted(self.observers, results)
         return tuple(results)
 
     def existing_receipt(self, item: AgentRecord) -> AgentRecord | None:

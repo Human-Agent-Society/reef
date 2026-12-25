@@ -13,7 +13,7 @@ from contextlib import closing, suppress
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
-from threading import Barrier, Event
+from threading import Barrier, Event, Thread
 
 import pytest
 from sqlalchemy import event
@@ -754,7 +754,7 @@ def append_while_a_write_is_held(storage, held: HeldWrites, pool: ThreadPoolExec
     assert held.started.wait(10)
     waiting = [pool.submit(storage.append_record, item) for item in later]
     deadline = time.monotonic() + 10
-    while len(storage.record_writes["math"].waiting) < len(later):
+    while len(storage.record_writes["math"]) < len(later):
         assert time.monotonic() < deadline, "the appends did not wait for the write"
         time.sleep(0.005)
     held.release.set()
@@ -792,19 +792,27 @@ def test_one_write_takes_a_limited_number_of_the_waiting_appends(storage, monkey
     assert storage.record_writes == {}
 
 
+@pytest.mark.parametrize(
+    ("payload", "error"),
+    [
+        ({"text": "other"}, RecordConflictError),
+        ({"text": {"no JSON"}}, TypeError),
+        ({"messages": [{"role": "assistant", "tool_calls": [{"function": 5}]}], "response": None}, AttributeError),
+    ],
+)
 def test_a_refused_record_of_a_write_of_several_fails_only_its_own_call(
-    storage, monkeypatch: pytest.MonkeyPatch
+    storage, monkeypatch: pytest.MonkeyPatch, payload: dict[str, object], error: type[Exception]
 ) -> None:
     storage.write_settings("math", ScenarioSettings(owner="acme"))
     stored = record("i1")
     storage.append_record(stored)
     held = HeldWrites(storage, monkeypatch)
-    later = [record("i2"), replace(stored, payload={"text": "other"}), record("i3")]
+    later = [record("i2"), replace(stored, payload=payload), record("i3")]
     with ThreadPoolExecutor(4) as pool:
         first, waiting = append_while_a_write_is_held(storage, held, pool, later)
         assert first.result(10).inserted
         assert waiting[0].result(10) == AppendResult(later[0], True)
-        with pytest.raises(RecordConflictError):
+        with pytest.raises(error):
             waiting[1].result(10)
         assert waiting[2].result(10) == AppendResult(later[2], True)
     # The write of the three is refused, and then each call appends its own record.
@@ -849,3 +857,70 @@ def test_an_append_of_the_thread_that_writes_does_not_wait_for_itself(storage) -
         assert pool.submit(storage.append_record, record("parent")).result(10).inserted
     assert observer.child is not None and observer.child.inserted
     assert storage.record_writes == {}
+
+
+def test_the_observers_of_two_scenarios_can_append_to_the_other_scenario(storage) -> None:
+    other = {"math": "code", "code": "math"}
+
+    class AppendsToTheOther(RecordObserver):
+        """Appends a record to the other scenario while the threads of both scenarios write a ``parent``."""
+
+        def __init__(self) -> None:
+            self.both_write = Barrier(2)
+
+        def record_accepted(self, item: AgentRecord) -> None:
+            if item.agent_record_id == "parent":
+                self.both_write.wait(10)
+                storage.append_record(record("child", scenario=other[item.scenario]))
+
+    storage.observers = (AppendsToTheOther(),)
+    for scenario in other:
+        storage.write_settings(scenario, ScenarioSettings(owner="acme"))
+    # Daemon threads: when they wait for each other, the test fails and the run ends.
+    threads = [
+        Thread(target=storage.append_record, args=(record("parent", scenario=scenario),), daemon=True)
+        for scenario in other
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(10)
+    assert not any(thread.is_alive() for thread in threads), "the two writes wait for each other"
+    for scenario in other:
+        with closing(storage.open(scenario)) as session:
+            assert session.records.count(scenario) == 2
+
+
+def test_a_refused_write_of_a_scenario_without_settings_stores_none_of_its_records(
+    storage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    observer = AcceptedRecords()
+    storage.observers = (observer,)
+    held = HeldWrites(storage, monkeypatch)
+    later = [record("i1"), record("i2"), replace(record("i0"), payload={"text": "other"})]
+    with ThreadPoolExecutor(4) as pool:
+        first, waiting = append_while_a_write_is_held(storage, held, pool, later)
+        assert first.result(10).inserted
+        with pytest.raises(RecordConflictError):
+            waiting[2].result(10)
+        # The refused write stored nothing, so each other call inserts its own record.
+        assert [future.result(10) for future in waiting[:2]] == [AppendResult(item, True) for item in later[:2]]
+    assert held.sizes == [1, 3, 1, 1, 1]
+    assert sorted(observer.accepted) == ["i0", "i1", "i2"]
+
+
+def test_the_observers_get_the_new_records_of_a_write_that_cannot_read_its_retried_record(
+    storage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    observer = AcceptedRecords()
+    storage.observers = (observer,)
+    storage.write_settings("math", ScenarioSettings(owner="acme"))
+    storage.append_record(record("i1"))
+
+    def fails(owner: str, item_ids: list[str]) -> None:
+        raise OSError("the stored content cannot be read")
+
+    monkeypatch.setattr(storage.data, "read_many", fails)
+    with pytest.raises(OSError, match="cannot be read"):
+        storage.append_records("math", [record("i2"), record("i1")])
+    assert observer.accepted == ["i1", "i2"]
