@@ -348,8 +348,9 @@ class TrajectoryNodes:
 
         The parent of each is as ``append`` gives, also among the earlier ones of ``new_nodes``. ``read`` is None, or
         the ``candidates`` of ``new_nodes`` that the caller read before it took the lock of the scope. When one of
-        them was released in between, a child must not refer to it, and the candidates are read again. A node stored
-        in between is not a candidate, so a new node can get a shorter parent. Its entries are still complete.
+        them was released in between, a child must not refer to it, and the candidates are read again; the ones of the
+        first read that are still stored stay. A node stored in between with a later sequence is not a parent, so a new
+        node can get a shorter parent. Its entries are still complete.
         """
         if not new_nodes:
             return
@@ -366,10 +367,15 @@ class TrajectoryNodes:
                         select(table.c.node_sequence).where(self.nodes.condition(), table.c.node_sequence.in_(batch))
                     )
                 )
-            if stored == read_sequences:
-                candidates = {key: list(found_list) for key, found_list in read.items()}
-            else:
-                candidates = self.candidates(connection, new_nodes)
+            candidates = {
+                key: [found for found in found_list if found.sequence in stored] for key, found_list in read.items()
+            }
+            if stored != read_sequences:
+                # A released node can hide an older one of its request, so the candidates are read again. A node that
+                # a writer stored in between can hide a stored one of the first read in turn, so those stay.
+                for key, found_list in self.candidates(connection, new_nodes).items():
+                    kept = candidates.setdefault(key, [])
+                    kept.extend(found for found in found_list if found not in kept)
         # ``best_parent`` takes the first candidate with a declared ID: the nodes of one request are in arrival order.
         for found_list in candidates.values():
             found_list.sort(key=lambda found: found.sequence)

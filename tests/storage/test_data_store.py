@@ -33,6 +33,7 @@ from reef.core.evaluation.calls import (
 from reef.core.model_calls import CallSummary
 from reef.core.records_types import RecordLoss
 from reef.core.trajectory.index import (
+    ParentCandidate,
     RecentRequestValues,
     RecordLink,
     TrajectoryIndex,
@@ -1849,6 +1850,32 @@ def test_a_node_stored_after_the_new_one_took_its_sequence_is_no_parent(store, m
     monkeypatch.setattr(TrajectoryNodes, "candidates", with_a_later_node)
     store.create("acme", calls(2))
     monkeypatch.undo()
+    assert store.record_links("acme", ["coding/call-2"])["coding/call-2"].parent == "coding/call-1"
+    assert store.read("acme", "coding/call-2").content == calls(2)[0].content
+
+
+def test_a_second_read_of_the_candidates_keeps_the_stored_ones_of_the_first(store, monkeypatch):
+    store.create("acme", calls(1))
+    candidates = TrajectoryNodes.candidates
+    reads = []
+
+    def released_then_hidden(self, connection, new_nodes):
+        found = candidates(self, connection, new_nodes)
+        reads.append(found)
+        if len(reads) == 1:
+            # A node of another request that is released before the write: the write reads the candidates again.
+            found["coding", "released"] = [ParentCandidate(1_000_000, 1, 0, None, "released")]
+            return found
+        # In between, a writer that took a later sequence stored a node of the request of call-1. The second read
+        # gives the newest node of each request, so it does not have call-1.
+        return {
+            key: [replace(each, sequence=each.sequence + 2_000_000) for each in found] for key, found in found.items()
+        }
+
+    monkeypatch.setattr(TrajectoryNodes, "candidates", released_then_hidden)
+    store.create("acme", calls(2))
+    monkeypatch.undo()
+    assert len(reads) == 2
     assert store.record_links("acme", ["coding/call-2"])["coding/call-2"].parent == "coding/call-1"
     assert store.read("acme", "coding/call-2").content == calls(2)[0].content
 
