@@ -10,6 +10,7 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
+from reef import assembly
 from reef.core.errors import RequestStatusError
 from reef.core.http.auth import (
     ROUND_TOKEN_PREFIX,
@@ -292,7 +293,8 @@ def round_token(scenario: str = "mine", *, expires_at: int | None = None, phase:
     """The round token of round 3, attempt 1, of ``scenario`` for the service token ``secret``."""
     credential = RoundCredential(scenario, "run-1", 3, 1, phase, expires_at or int(time.time()) + 600)  # type: ignore[arg-type]
     token = round_token_for("secret", credential)
-    assert token is not None
+    # A deployment tells a round token from its own credentials by this prefix.
+    assert token is not None and token.startswith(assembly.ROUND_TOKEN_PREFIX)
     return token
 
 
