@@ -263,6 +263,22 @@ def test_a_delta_chunk_has_the_bytes_of_the_chunk_that_is_encoded_whole(include_
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("include_usage", [False, True])
+def test_a_delta_chunk_that_does_not_encode_raises_the_error_of_the_chunk_that_is_encoded_whole(
+    include_usage: bool,
+) -> None:
+    """Text with a lone surrogate has no UTF-8 form. The message of the error goes to the client and to the record,
+    and it names the position in the frame."""
+    writer = _OpenAIChunkWriter("chat-1", model="m", created=7, include_usage=include_usage)
+    for write, field in ((writer.text, "content"), (writer.thinking, "reasoning_content")):
+        with pytest.raises(UnicodeEncodeError) as whole:
+            writer._chunk({field: "ab\ud83dcd"})
+        with pytest.raises(UnicodeEncodeError) as delta:
+            write("ab\ud83dcd")
+        assert str(delta.value) == str(whole.value)
+
+
+@pytest.mark.unit
 def test_native_stream_capture_rejects_cumulative_chunks() -> None:
     capture = NativeStreamCapture()
     capture.accept(

@@ -344,7 +344,12 @@ class _OpenAIChunkWriter(_StreamWriter):
 
     def delta_chunk(self, delta: Mapping[str, Any]) -> bytes:
         """``_chunk(delta)``, with only ``delta`` encoded anew."""
-        return self.delta_start + json.dumps(delta, ensure_ascii=False).encode() + self.delta_end
+        try:
+            return self.delta_start + json.dumps(delta, ensure_ascii=False).encode() + self.delta_end
+        except UnicodeEncodeError:
+            # Text with a lone surrogate has no UTF-8 form. ``_chunk`` raises the error of the whole frame, whose
+            # message names the position in the frame: the client and the record get that message.
+            return self._chunk(delta)
 
     def _chunk(self, delta: Mapping[str, Any] | str, **choice_fields: Any) -> bytes:
         finish_reason = choice_fields.pop("finish_reason", None)
