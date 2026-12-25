@@ -219,20 +219,6 @@ def test_state_documents_survive_a_restart_and_archive_retires_them(open_durable
             storage.open("math")
 
 
-def test_the_archive_retires_the_generated_tasks_of_an_older_reef(open_durable_storage):
-    """No code reads these rows, and they go with the scenario as its other rows do."""
-    with closing(open_durable_storage()) as storage:
-        with closing(storage.open("math")) as session:
-            store = session.states.open("runs")
-            tables = store.table.metadata.tables
-            (documents,) = (table for table in tables.values() if table.name == "task_document")
-            with store.database._transaction(write=True) as connection:
-                connection.execute(documents.insert().values(**store.key, document_key="old", document="kept"))
-        storage.archive("math")
-        with pytest.raises(ScenarioDeletedError):
-            storage.open("math")
-
-
 def test_an_archived_postgres_session_writes_no_state_document(postgres_config, tmp_path):
     url, schema = postgres_config
     with (

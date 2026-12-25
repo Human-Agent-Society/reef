@@ -21,7 +21,7 @@ from reef.storage.sql.scenario.evaluations import (
     evaluation_table,
 )
 from reef.storage.sql.scenario.samples import stage_record_log_table, stage_record_table
-from reef.storage.sql.scenario.state_documents import generated_task_tables, state_document_table
+from reef.storage.sql.scenario.state_documents import state_document_table
 
 
 PG_MAX_IDENTIFIER_LENGTH = 63
@@ -55,7 +55,6 @@ def build_all_metadata(schema: str) -> list[tuple[str, MetaData]]:
     stage_record_table(scenario_md, foreign_key=fk)
     stage_record_log_table(scenario_md, foreign_key=fk)
     state_document_table(scenario_md, foreign_key=fk)
-    generated_task_tables(scenario_md, foreign_key=fk)
     evaluation_table(scenario_md, foreign_key=fk)
     evaluation_digest_table(scenario_md)
     evaluation_recipe_call_table(scenario_md)
