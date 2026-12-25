@@ -167,6 +167,8 @@ class SQLiteScenarioDatabase(SQLScenarioDatabase):
                     memory_locks[memory_name] = shared_lock
                 self.transaction_lock = shared_lock
         super().__init__(_SCENARIO_SETTING)
+        self.current_at: int | None = None
+        self.settings_read: tuple[int, ScenarioSettings] | None = None
         if memory_name is not None:
             url = URL.create(
                 "sqlite+pysqlite",
@@ -236,8 +238,13 @@ class SQLiteScenarioDatabase(SQLScenarioDatabase):
         ``upgrade_schema``. Raises ``ReefError`` when a later Reef wrote the tables.
         """
         with self.transaction_lock:
-            if self.is_current():
+            version = self.data_version()
+            if version == self.current_at:
                 return
+            if self.is_current():
+                self.current_at = version
+                return
+            self.current_at = self.settings_read = None
             with self._connection.begin():
                 # Serialize the table creation across concurrent openers.
                 self._connection.exec_driver_sql("BEGIN IMMEDIATE")
@@ -250,6 +257,26 @@ class SQLiteScenarioDatabase(SQLScenarioDatabase):
                     first_version=SCENARIO_FIRST_VERSION,
                 )
                 create_added_indexes(self._connection, _METADATA)
+
+    def data_version(self) -> int:
+        """SQLite's ``PRAGMA data_version`` of the connection: a number that changes when another connection, of this
+        process or of another, commits a change to the database. A commit of this connection does not change it."""
+        with self.transaction_lock:
+            # The driver starts no transaction for a PRAGMA, so the connection's own cursor reads it.
+            return int(self._connection.connection.execute("PRAGMA data_version").fetchone()[0])
+
+    def read_settings(self) -> ScenarioSettings:
+        """The scenario's settings; defaults when none are stored. The settings of the last read are the answer while
+        no other connection has changed the database since (``data_version``) and this one has started no write."""
+        with self.transaction_lock:
+            version = self.data_version()
+            read = self.settings_read
+            if read is not None and read[0] == version:
+                return read[1]
+            settings = super().read_settings()
+            # A change that came after ``version`` was read gives a new version, so the next read asks the database.
+            self.settings_read = (version, settings)
+            return settings
 
     def _initialize(self) -> None:
         with self.transaction_lock:
@@ -264,7 +291,12 @@ class SQLiteScenarioDatabase(SQLScenarioDatabase):
             # The driver's legacy mode does not begin a transaction for SELECT.
             # Writes also lock before reading retry state across connections.
             self._connection.exec_driver_sql("BEGIN IMMEDIATE" if write else "BEGIN")
-            yield self._connection
+            try:
+                yield self._connection
+            finally:
+                if write:
+                    # The data version does not show a write of this connection.
+                    self.current_at = self.settings_read = None
 
     def advance_owner_change(self, expected: ScenarioSettings) -> ScenarioSettings | None:
         with self._transaction(write=True) as connection:
