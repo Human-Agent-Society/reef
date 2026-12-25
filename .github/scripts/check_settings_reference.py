@@ -224,11 +224,7 @@ EXCLUDED = {
     "reef.config.layout.DeploymentSettings": "its fields are top-level keys of the reef section",
     "reef.evaluation.harness.settings.EvaluationSettings": "the evaluation of a harness job, which no deployment sets",
     "reef.train.harness_backend.agent.method.AgentMethodSettings": "the options of one harness training method",
-    "reef.train.jobs.base.JobsSettings": "the config of a recipe's jobs class",
-    "reef.train.jobs.traces.TraceJobDataSettings": "the config of a recipe's jobs class",
-    "reef.samples.recorded.SampleAssemblySettings": "the config of a recipe's samples class",
-    "reef.samples.trajectories.TrajectorySettings": "the config of a recipe's samples class",
-    "reef.samples.generated_tasks.settings.GeneratedTaskSettings": "the config of a recipe's samples class",
+    "reef.samples.recorded.SampleAssemblySettings": "how a round or a task rollout makes samples from calls",
     "reef.inference.remote.runtime.RemoteServingRuntimeSettings": "Reef builds this config from the inference section",
     "reef.integration.tinker.weights.TinkerSamplerWeightsSettings": "the Tinker backend builds this config",
 }

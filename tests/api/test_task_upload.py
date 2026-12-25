@@ -151,8 +151,8 @@ def test_a_scenario_without_a_recipe_takes_train_tasks_and_trains_nothing_on_its
         assert direct.status == 201, await direct.text()
         current = dispatcher.lifecycle.registry.require("s")
         samples = dispatcher.storage.sample_store("s", current.store)
-        assert [task.sample_id for task in samples.imported_tasks(split="train")] == ["p", "t"]
-        assert [each.trainer.pipeline.context.training_mode for each in current.trainers] == ["manual"]
+        imported = [(task.sample_id, task.split) for task in samples.listed_imported_tasks()]
+        assert {("p", "train"), ("t", "train")} <= set(imported)
         assert dispatcher.coordination.work_queue.items(JOBS_QUEUE, scenario="s") == ()
 
     served(dispatcher, check)

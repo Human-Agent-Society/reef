@@ -8,8 +8,8 @@ from pathlib import Path
 from threading import Event
 
 import pytest
+from tests.support.component_trainers import wait_for_job_check
 from tests.support.coordination import memory_coordination
-from tests.support.polling import wait_until
 from tests.support.request_training import queue_request
 from tests.support.runtime_stubs import StubTrainingComponent, live_objects
 
@@ -20,8 +20,6 @@ from reef.control.assembly import assemble_dispatcher
 from reef.control.scenario.scenario import Scenario
 from reef.core.errors import CommitPendingError
 from reef.core.training_jobs import SavedCheckpoint
-from reef.core.work.jobs import JobCheckPayload
-from reef.core.work.training import CHECKS_QUEUE
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.scenario.commit_history import CommitHistoryScenarioStore
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
@@ -122,23 +120,6 @@ def _prepare(scenario: Scenario) -> TrainingCommit:
     return result
 
 
-def _wait_for_job_check(scenario: Scenario) -> None:
-    """Ask the training service to check the trainer's next job, and wait for its answer: the trainer's next cycle
-    then submits the job."""
-    job_loop = scenario.trainer.job_loop_required()
-    component = job_loop.component
-    assert isinstance(component, JobQueueComponent)
-    wait_until(lambda: scenario.next_commit() is None and job_loop.waiting_job is not None)
-    job = job_loop.waiting_job
-    assert job is not None
-
-    def answered() -> bool:
-        item = component.queue.read(CHECKS_QUEUE, JobCheckPayload.of(job).item_id)
-        return item is not None and item.final
-
-    wait_until(answered, message="the training service did not check the job")
-
-
 def _model_text(artifact: Artifact) -> str:
     local_path = artifact.materialize().local_path
     assert local_path is not None
@@ -156,7 +137,7 @@ def test_snapshot_reads_remain_live_during_local_training(local_scenario, submis
     expected_selection = scenario.artifact_selection()
     queue_request(scenario)
     # The cycle that waits is the one that submits the job, so the job's check has its answer first.
-    _wait_for_job_check(scenario)
+    wait_for_job_check(scenario)
     submission_hold.block = True
     writer_started = Event()
 

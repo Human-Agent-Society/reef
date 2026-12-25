@@ -114,8 +114,8 @@ def test_control_services_do_not_import_the_dispatcher() -> None:
     [
         ("control.scenario.registration", "control.scenario.factory"),
         ("control.scenario.factory_recovery", "control.scenario.factory"),
-        ("control.trainers.sample_selection", "control.trainers.pipeline"),
-        ("control.trainers.pipeline_job_data", "control.trainers.pipeline"),
+        ("control.trainers.trainer_requests", "control.trainers.request_job_data"),
+        ("control.trainers.request_job_data", "control.trainers.trainer"),
         ("evaluation.service.rollout_results", "evaluation.service.worker"),
         ("control.scenario.artifact_changes", "control.scenario.training_commits"),
         ("control.evaluation_reads", "control.scenario"),
@@ -447,8 +447,7 @@ def test_scenario_state_enters_only_through_injected_storage() -> None:
     for path in sorted((REPO_ROOT / "reef/control/scenario").rglob("*.py")):
         imported = module_imports(path)
         # Scenario state and served routes enter through injected storage readers. The data store of the job data
-        # directories, the queue of the samples service and the data service's reads are injected too: the process
-        # gives them in its ``LiveObjects``.
+        # directories and the work queue are injected too: the process gives them in its ``LiveObjects``.
         storage_imports = set(_imports_of(imported, "reef.storage")) - set(
             _imports_of(imported, "reef.storage.scenario.records")
             + _imports_of(imported, "reef.storage.scenario.store")
@@ -457,7 +456,6 @@ def test_scenario_state_enters_only_through_injected_storage() -> None:
                 "reef.storage.coordination.served_models.ServedModels",
                 "reef.storage.data.store.DataStore",
                 "reef.storage.coordination.work_queue.WorkQueue",
-                "reef.storage.scenario.data_service.DataServiceReads",
             ]
         )
         assert storage_imports == set(), str(path.relative_to(REPO_ROOT))
@@ -701,7 +699,7 @@ def test_protocol_imports_without_site_packages_or_service_implementations() -> 
             "-c",
             (
                 "import importlib, pkgutil, reef.protocol, sys; "
-                "from reef.protocol.samples import SampleKind, SampleResult, TaskSample, TrajectorySample; "
+                "from reef.protocol.samples import SampleKind, TaskSample, TrajectorySample; "
                 "from reef.protocol.samples.generator import TaskGenerationRequest; "
                 "from reef.protocol.training import JobData, JobDataKind, JobOutcome, TrainingRequest, trajectories; "
                 "from reef.protocol.evaluation import Evaluation, VersionScores; "
@@ -730,7 +728,7 @@ def test_work_registry_is_independent_of_http_and_service_implementations() -> N
                 "import sys; "
                 "from reef.core.work.catalog import QUEUES, CONTRACTS; "
                 "assert not any(m.startswith('reef.core.http') for m in sys.modules); "
-                "from reef.core.http import data, generator, public, records, remote, scenarios; "
+                "from reef.core.http import data, public, records, remote, scenarios; "
                 "assert tuple(CONTRACTS.values()) == QUEUES; "
                 "assert not set(sys.modules).intersection({'reef.storage', 'reef.data', 'reef.execution', "
                 "'reef.control', 'reef.inference', 'reef.samples', 'reef.train', 'reef.evaluation', 'reef.harness', "
@@ -908,10 +906,9 @@ def test_the_tinker_pieces_that_training_shares_never_import_inference_or_traini
 
 
 def test_task_generation_contracts_do_not_depend_on_their_consumers() -> None:
-    # The generated-task recipe owns the generator interface.
-    imported = module_imports(source_of("reef.samples.generated_tasks.generator"))
-    for dependency in ("reef.train", "recipes"):
-        assert _imports_of(imported, dependency) == []
+    imported = module_imports(source_of("reef.protocol.samples.generator"))
+    for dependency in ("reef.train", "reef.control.recipe", "recipes"):
+        assert _imports_of(imported, dependency) == [], dependency
 
 
 def test_execution_jobs_depend_only_on_processes_lifecycle_and_the_cancellation_wait() -> None:
@@ -935,58 +932,16 @@ def test_processes_depend_only_on_the_standard_library_lifecycle_and_the_base_er
     assert all(target.split(".")[0] in sys.stdlib_module_names for target in imports)
 
 
-def test_record_to_sample_stage_depends_only_on_contracts_below_training() -> None:
-    # The trainer and the recipes import the stage, so it never imports them or the generator.
+def test_samples_depend_only_on_contracts_below_training() -> None:
+    # Control, the training backends and the recipes import the package, so it never imports them.
     allowed = (
         "reef.core",
-        "reef.execution.jobs",
         "reef.protocol.records",
         "reef.protocol.reports",
-        "reef.protocol.samples.Sample",
-        "reef.protocol.samples.SampleResult",
-        "reef.protocol.samples.SampleStatus",
-        "reef.protocol.samples.TaskSample",
         "reef.protocol.samples.TrajectorySample",
-        "reef.protocol.training.job_data",
-        "reef.samples.context",
         "reef.samples",
     )
     for path in sorted((REPO_ROOT / "reef" / "samples").glob("*.py")):
-        if path.name == "context.py":
-            # The pipeline context serves both stages; the next test holds its rule.
-            continue
-        for target in module_imports(path):
-            if target.startswith("reef.samples.generator"):
-                raise AssertionError(f"{path.relative_to(REPO_ROOT)} imports the generator: {target}")
-            if target == "reef" or target.startswith("reef."):
-                assert any(
-                    target == prefix or target.startswith(prefix + ".") for prefix in allowed
-                ), f"{path.relative_to(REPO_ROOT)} imports {target}"
-
-
-def test_task_to_job_stage_depends_only_on_contracts_below_training() -> None:
-    # The pipeline and the recipes import the stage, so it never imports them.
-    allowed = (
-        "reef.core",
-        "reef.observability",
-        "reef.protocol.records",
-        "reef.protocol.reports",
-        "reef.protocol.samples.SAMPLE_KINDS",
-        "reef.protocol.samples.Sample",
-        "reef.protocol.samples.SampleKind",
-        "reef.protocol.samples.TrajectorySample",
-        "reef.protocol.training.job_data",
-        "reef.samples.context",
-        "reef.samples",
-        "reef.storage.scenario.samples",
-        "reef.storage.data.tasks",
-        "reef.train.jobs",
-    )
-    paths = [
-        *sorted((REPO_ROOT / "reef" / "train" / "jobs").rglob("*.py")),
-        REPO_ROOT / "reef" / "samples" / "context.py",
-    ]
-    for path in paths:
         for target in module_imports(path):
             if target == "reef" or target.startswith("reef."):
                 assert any(

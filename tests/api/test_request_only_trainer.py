@@ -42,9 +42,9 @@ def test_a_scenario_without_a_recipe_trains_the_samples_that_a_request_names(dis
             assert (await client.post("/reef/scenarios", headers=AUTH, json={"name": "s"})).status in (200, 201)
             assert (await upload_trajectories(client, AUTH, "t1", "t2", "t3")).status == 201
             current = dispatcher.lifecycle.registry.get_or_create("s")
-            stored = [item.sample_id for item in dispatcher.storage.sample_store("s", current.store).page()]
+            stored = [item.sample_id for item in dispatcher.storage.sample_store("s", current.store).listing()]
             assert len(stored) == 3
-            # No request, no job: the trainer runs in manual mode.
+            # No request, no job.
             await asyncio.sleep(0.2)
             assert batches == []
 

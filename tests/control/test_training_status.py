@@ -24,7 +24,6 @@ from reef.control.training_errors import TrainingErrors, local_error_source
 from reef.control.workers import training as training_workers
 from reef.control.workers.training import LocalBackendWorker, LocalTrainingWorkers
 from reef.protocol.training.job_data import JobOutcome
-from reef.samples.context import PipelineContext
 
 pytestmark = pytest.mark.unit
 
@@ -33,7 +32,7 @@ def scenario_double(
     *,
     needs_polling: bool = False,
     job_data_ready: bool = False,
-    pipeline_status: dict | None = None,
+    record_loss: dict | None = None,
     runtime=None,
     last_training_commit: dict | None = None,
     job_loop=None,
@@ -41,13 +40,12 @@ def scenario_double(
 ) -> SimpleNamespace:
     """A scenario with one trainer; it carries what the status, the local workers and ``Dispatcher.close`` read."""
     trainer = SimpleNamespace(
-        pipeline=SimpleNamespace(context=PipelineContext("s")),
         trains=True,
         needs_polling=lambda: needs_polling,
         job_loop=job_loop,
         state={} if state is None else state,
         job_data_ready=lambda: job_data_ready,
-        pipeline_status=lambda: dict(pipeline_status or {}),
+        record_loss_status=lambda: dict(record_loss or {}),
     )
     return SimpleNamespace(
         trainer=trainer,
@@ -77,12 +75,12 @@ def training_status(scenario: SimpleNamespace, others: Mapping[str, SimpleNamesp
     return TrainingStatus(LiveObjects(), registry_double(scenario, others), TrainingErrors())
 
 
-def test_status_exposes_the_ready_state_and_the_pipeline_status_without_job_fields() -> None:
-    outcome = {"failed_steps": [{"step": 1, "reason": "mixed_artifact_ids", "artifact_ids": ["old", "new"]}]}
-    status = training_status(scenario_double(job_data_ready=True, pipeline_status=outcome)).build()["scenarios"]["s"]
+def test_status_exposes_the_ready_state_and_the_record_loss_without_job_fields() -> None:
+    loss = {"record_data_incomplete": True, "evicted_record_count": 2, "evicted_body_bytes": 10}
+    status = training_status(scenario_double(job_data_ready=True, record_loss=loss)).build()["scenarios"]["s"]
 
     assert status["job_data_ready"] is True
-    assert status["pipeline"] == {**outcome, "pending_requests": 0}
+    assert status["pipeline"] == {**loss, "pending_requests": 0}
     assert "training_mode" not in status
     # The trainer has no job loop.
     assert "training_jobs" not in status
@@ -254,8 +252,8 @@ def test_an_idle_worker_sleeps_until_the_next_record() -> None:
     assert worker_wait_timeout(scenario_double()) is None
 
 
-def test_a_worker_whose_trainer_needs_polling_looks_again_without_a_record() -> None:
-    # A running job saves checkpoints, and a judgment makes a batch ready, without a new record waking the worker.
+def test_a_worker_whose_trainer_needs_polling_looks_again_without_a_request() -> None:
+    # A running job saves checkpoints without a new request that wakes the worker.
     assert worker_wait_timeout(scenario_double(needs_polling=True)) == training_workers.POLL_SECONDS
 
 

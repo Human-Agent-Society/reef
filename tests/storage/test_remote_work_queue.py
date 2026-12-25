@@ -639,13 +639,6 @@ def test_a_response_without_has_more_is_one_final_page():
             ["rollout", "template"],
         ),
         (
-            "samples",
-            ["record_selection", "make_samples", "generate_tasks"],
-            "/samples/generations",
-            "operations",
-            ["record_selection", "make_samples", "generate_tasks"],
-        ),
-        (
             "serving",
             ["serve", "stop_serving", "serve_artifact"],
             "/serving/requests",

@@ -15,8 +15,8 @@ from reef.control.workers.store_changes import ScenarioWork
 from reef.core.activation import ActivationRule
 from reef.core.recipe_rounds.report_schema import request_body_schema
 from reef.core.serving_config import ServingConfig
-from reef.core.values import deep_merge
 from reef.evaluation.activation import activation_setting, check_rule_can_activate, scenario_activation_reference
+from reef.protocol.records import RequestType
 from reef.protocol.samples import SAMPLE_KINDS
 from reef.storage.data.sync import ScenarioUses
 from reef.storage.scenario.evaluations import EvaluationSource, EvaluationStore
@@ -46,7 +46,8 @@ class DispatcherSettings(ItemSync, ScenarioUses, EvaluationSource):
         self.serving = serving
 
     def scenario_contract(self, scenario: str) -> dict[str, Any]:
-        """What ``scenario`` accepts. ``parameters_schema`` is the JSON Schema of a training job's parameters, by the
+        """What ``scenario`` accepts. ``required_request_types`` names the records that a scenario can
+        store. ``parameters_schema`` is the JSON Schema of a training job's parameters, by the
         kind of its samples: only the kinds whose schema the training backend's facts declare
         (``TrainingBackendFacts.parameters_schema``). ``report_schema`` is the JSON Schema of a report body that the
         scenario's running recipe run stores (``RecipeRun.report_schema``, with ``agent_record_id``:
@@ -55,7 +56,6 @@ class DispatcherSettings(ItemSync, ScenarioUses, EvaluationSource):
         registry = self.work.access.registry
         with registry.lock_for(scenario):
             current = registry.require(scenario)
-            pipeline = current.trainer.pipeline
             component = current.training_component
             schemas = {
                 kind: None if component is None else component.facts.parameters_schema(kind) for kind in SAMPLE_KINDS
@@ -63,10 +63,8 @@ class DispatcherSettings(ItemSync, ScenarioUses, EvaluationSource):
             run = scenario_recipe_runs(current).running()
             return {
                 "scenario": scenario,
-                # The class name of the trainer's jobs class.
-                "jobs": pipeline.facts.jobs_class.rpartition(":")[2].rpartition(".")[2],
-                "status": dict(current.trainer.pipeline_status()),
-                "required_request_types": sorted(rt.value for rt in pipeline.facts.request_types),
+                "status": dict(current.trainer.record_loss_status()),
+                "required_request_types": [kind.value for kind in RequestType],
                 "parameters_schema": {kind: schema for kind, schema in schemas.items() if schema is not None},
                 "report_schema": (
                     None if run is None or run.report_schema is None else request_body_schema(run.report_schema)
@@ -235,7 +233,6 @@ class DispatcherSettings(ItemSync, ScenarioUses, EvaluationSource):
             except ValueError:
                 effective_serving = current.effective_serving_config(ServingConfig())
             stepping = current.stepping_trainers()[0].trainer
-            job_parameters = stepping.pipeline.context.job_parameters
             # The job loop reads the component's defaults again when it submits a job, and they are not part of a
             # job's ID (``reef.control.trainers.job_loop.JobLoop.submit``). Here they tell a client what a job would train with.
             component = None if stepping.job_loop is None else stepping.job_loop.component
@@ -249,11 +246,7 @@ class DispatcherSettings(ItemSync, ScenarioUses, EvaluationSource):
                 "served": self.serving.served_mapping(current),
                 "model": current.model,
                 "job_parameters": {
-                    kind: (
-                        dict(parameters)
-                        if component is None
-                        else deep_merge(component.facts.job_defaults(kind), parameters)
-                    )
-                    for kind, parameters in job_parameters.items()
+                    kind: {} if component is None else dict(component.facts.job_defaults(kind))
+                    for kind in SAMPLE_KINDS
                 },
             }

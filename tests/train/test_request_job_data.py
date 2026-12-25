@@ -1,38 +1,37 @@
-"""The data of a training request's job: the samples that the request names, in the trainer of a scenario without a
-recipe."""
+"""The data of a training request's job: the samples that the request names, as a trainer writes them."""
 
 from __future__ import annotations
 
-from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import pytest
 from tests.support.harbor_tasks import task_for
-from tests.support.sample_entries import request_entries
 from tests.support.samples import open_sample_store
 
-from reef.control.recipe.classic import REQUEST_BATCH_SAMPLES
-from reef.control.trainers.pipeline import TrainingPipeline
-from reef.control.trainers.pipeline_job_data import PipelineStores
+from reef.control.trainers.request_job_data import (
+    REQUEST_BATCH_SAMPLES,
+    RequestDataError,
+    RequestInputs,
+    RequestJobData,
+)
+from reef.core.errors import InternalError
 from reef.core.tasks.harbor import write_harbor_task
-from reef.core.training_request import TrainingRequest
+from reef.core.training_request import TrainingRequest, request_parameter
 from reef.core.work.data import MAX_QUERY_LIMIT
 from reef.protocol.samples import TrajectorySample
 from reef.protocol.training.job_data import JobData
-from reef.samples.context import PipelineContext
 from reef.storage.data.items import NewItem
-from reef.storage.data.job_data import StoredJobData, WrittenSamples, job_data_key
+from reef.storage.data.job_data import job_data_key
 from reef.storage.scenario.samples import SampleStore
-from reef.train.jobs.sft import SFTJobData
 
 TRAJECTORY = TrajectorySample({"schema_version": "ATIF-v1.4", "agent": {"name": "fixture"}, "steps": [{"step_id": 1}]})
 
 
-def request_pipeline(stores: PipelineStores | None = None) -> TrainingPipeline:
-    """The pipeline of a scenario without a recipe: ``manual``, with ``SFTJobData``."""
-    context = PipelineContext("s", training_mode="manual")
-    return TrainingPipeline(context, stores=stores, jobs=SFTJobData(context, None, None))
+def request_job_data(directory: Path | None = None, inputs: RequestInputs | None = None) -> RequestJobData:
+    """The job data of the only trainer of the scenario ``s``, whose requests name ``inputs``."""
+    _session, samples = open_sample_store(directory, "s")
+    return RequestJobData(samples.for_trainer(""), RequestInputs() if inputs is None else inputs)
 
 
 def upload_metadata(samples: SampleStore) -> dict[str, Any]:
@@ -50,48 +49,56 @@ def upload(samples: SampleStore, *trajectory_ids: str) -> None:
 
 def training_request(*samples: str) -> TrainingRequest:
     """A queued request that names ``samples``."""
-    payload = {"text": "train", "session": "s-1", "artifact_id": "r-1", "parameters": {"rollout": {}}}
+    payload = {"text": "train", "session": "s-1", "artifact_id": "r-1", "parameters": {"seed": 3}}
     return TrainingRequest.from_json({**payload, **({"samples": list(samples)} if samples else {})}, request_id="t")
 
 
 @pytest.mark.unit
 def test_a_request_names_stored_samples_of_one_kind_that_the_trainer_can_train(tmp_path: Path) -> None:
-    processor = request_pipeline()
-    upload(processor.store.store, "upload")
-    samples = processor.store.store
+    job_data = request_job_data(inputs=RequestInputs(imported_tasks=True))
+    samples = job_data.samples.store
+    upload(samples, "upload")
     metadata = {"kind": "task", "scenarios": {samples.scenario: "train"}}
     samples.data.create(
         samples.owner, [NewItem("task", write_harbor_task(task_for("task", "record", 9000), tmp_path), metadata)]
     )
-    processor.sample_reads.check_request(training_request("upload"))
+    job_data.check_request(training_request("upload"))
     with pytest.raises(ValueError, match="one kind"):
-        processor.sample_reads.check_request(training_request("upload", "task"))
-    # The trainer "other" of the scenario made this sample.
+        job_data.check_request(training_request("upload", "task"))
+    # The trainer "other" of the scenario made this sample, in an older Reef.
     metadata = {
         **upload_metadata(samples),
         "origin": {"scenario": samples.scenario, "component": "other", "records": []},
     }
     samples.data.create(samples.owner, [NewItem("of-other", TRAJECTORY.trajectory, metadata)])
     with pytest.raises(ValueError, match=r"cannot train the samples \['of-other'\]"):
-        processor.sample_reads.check_request(training_request("upload", "of-other"))
+        job_data.check_request(training_request("upload", "of-other"))
     with pytest.raises(ValueError, match="holds no samples"):
-        processor.sample_reads.check_request(training_request("missing"))
+        job_data.check_request(training_request("missing"))
     with pytest.raises(ValueError, match="names no samples"):
-        processor.sample_reads.check_request(training_request())
+        job_data.check_request(training_request())
     # A sample that left the scenario after the request was filed is left out of its job.
-    assert [
-        stored.sample_id for stored, _ in request_entries(processor.sample_reads, training_request("upload", "gone"))
-    ] == ["upload"]
+    assert job_data.write(training_request("upload", "gone")).sample_ids == ("upload",)
 
 
 @pytest.mark.unit
-def test_a_request_reads_its_samples_in_batches_and_a_poll_does_not_read_them_again(
+def test_a_job_that_reads_its_request_needs_no_sample_and_gets_the_request_in_its_parameters() -> None:
+    job_data = request_job_data(inputs=RequestInputs(request_text=True))
+    request = training_request()
+    job_data.check_request(request)
+    written = job_data.write(request)
+    assert (written.sample_ids, written.directory.sample_count, written.directory.kind) == ((), 0, None)
+    assert job_data.job_parameters(request) == {"seed": 3, "request": request_parameter(request)}
+
+
+@pytest.mark.unit
+def test_the_check_of_a_request_reads_its_samples_in_pages_and_the_queue_reads_none(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    processor = request_pipeline()
+    job_data = request_job_data()
     names = [f"upload-{index}" for index in range(MAX_QUERY_LIMIT + 1)]
-    upload(processor.store.store, *names)
-    data = processor.store.store.data
+    upload(job_data.samples.store, *names)
+    data = job_data.samples.data
     read_many, reads = data.read_many, []
 
     def counted(owner: str, item_ids: Any, **options: Any) -> Any:
@@ -108,28 +115,23 @@ def test_a_request_reads_its_samples_in_batches_and_a_poll_does_not_read_them_ag
     monkeypatch.setattr(SampleStore, "read", counted_read)
     request = training_request(*names)
     pages = [(MAX_QUERY_LIMIT, False), (1, False)]
-    processor.sample_reads.check_request(request)
+    job_data.check_request(request)
     assert reads == pages, "the check reads the listing of the samples, one page at a time, without content"
-    processor.queue_requests([request])
-    assert processor.sample_reads.holds_job_data(None) and processor.sample_reads.holds_job_data(None)
-    assert reads == pages * 2, "the pipeline decides once whether it takes a queued request"
+    job_data.requests.refresh([request], None)
+    assert job_data.next_request() == request
+    assert reads == pages, "the queue reads no sample"
     assert held == [], "a check reads no sample content"
-    # A sample that left the scenario does not stop the pipeline from taking the request.
-    gone = replace(training_request("gone", names[0]), id="with-gone")
-    processor.job_data.discard_request(request.id)
-    processor.queue_requests([gone])
-    assert processor.sample_reads.holds_job_data(None)
 
 
 @pytest.mark.unit
-def test_a_batching_stage_writes_a_requests_job_data_in_batches_and_holds_one(
+def test_a_request_is_written_in_batches_and_the_trainer_holds_no_row(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Control builds a request's job data, and a request can name gigabytes of trajectories. So a stage that
-    reads each sample on its own writes the rows in batches, and the pipeline holds one batch, not the request."""
-    processor = request_pipeline()
+    """Control builds a request's job data, and a request can name gigabytes of trajectories. So the trainer writes
+    the rows in batches and holds none of them after."""
+    job_data = request_job_data()
     names = [f"upload-{index}" for index in range(MAX_QUERY_LIMIT + 1)]
-    upload(processor.store.store, *names)
+    upload(job_data.samples.store, *names)
     read, held = SampleStore.read, []
 
     def counted_read(store: SampleStore, sample_ids: Any) -> Any:
@@ -137,47 +139,30 @@ def test_a_batching_stage_writes_a_requests_job_data_in_batches_and_holds_one(
         return read(store, sample_ids)
 
     monkeypatch.setattr(SampleStore, "read", counted_read)
-    processor.queue_requests([training_request(*names)])
-    data = processor.build_job_data(None)
-
-    # The check of the queued request reads no content. The recipe reads the samples to plan the job, and the
-    # pipeline reads them again to write the plan's rows.
+    request = training_request(*names)
+    directory = job_data.write(request).directory
     assert max(held) <= REQUEST_BATCH_SAMPLES, "every read holds one small batch of samples at a time"
-    assert sum(held) == 2 * len(names), "the recipe's plan and the written rows each read the samples once"
-    assert data.samples == (), "the rows are written, so the data holds none of them"
-    assert isinstance(data, StoredJobData)
-    assert StoredJobData.from_dict(data.to_dict()) == data
-    assert data.written_samples == WrittenSamples("trajectory", len(names))
-    assert (data.sample_count, data.sample_kind) == (len(names), "trajectory")
-    # The job's parameters come from the kind of the written samples, which the data no longer holds.
-    assert processor.classic_recipe.jobs.job_parameters(data, ()) == {"rollout": {}}
-
-    directory = processor.job_data.pending.directory
-    assert directory is not None and (directory.sample_count, directory.kind) == (len(names), "trajectory")
+    assert sum(held) == len(names), "each sample is read once, when its row is written"
+    assert (directory.sample_count, directory.kind) == (len(names), "trajectory")
     rows = directory.read().samples
     assert [row.trajectory for row in rows] == [TRAJECTORY.trajectory] * len(names)
     # The batches give the key that the same rows give in one piece, so two jobs of equal rows still share one
     # directory and one job ID.
-    assert directory.key == job_data_key(JobData(data.data_id, rows))
+    assert directory.key == job_data_key(JobData(job_data.data_id(request), rows))
 
 
 @pytest.mark.unit
-def test_building_a_requests_job_data_again_reuses_its_directory_until_a_sample_changes(
+def test_writing_a_request_again_reuses_its_directory_until_a_sample_changes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A job that waits for the check of its component releases its data, and the worker polls every two seconds.
-    So the pipeline keeps what it wrote and reads no sample content again while the request names the same ones."""
-    processor = request_pipeline()
+    """A job that waits for the check of its component is submitted again every two seconds. So the trainer keeps what
+    it wrote and reads no sample content again while the request names the same samples."""
+    job_data = request_job_data()
     names = [f"upload-{index}" for index in range(3)]
-    upload(processor.store.store, *names)
+    upload(job_data.samples.store, *names)
     request = training_request(*names)
-    other = replace(request, id="other")
-    processor.queue_requests([request, other])
-    first = processor.build_job_data(None)
-    with pytest.raises(ValueError, match="reserved"):
-        processor.job_data.discard_request(request.id)
-    assert processor.job_data.discard_request(other.id) == {other.id}
-    written = processor.job_data.pending.directory
+    job_data.requests.refresh([request], None)
+    first = job_data.write(request)
 
     read, reads = SampleStore.read, []
 
@@ -186,60 +171,84 @@ def test_building_a_requests_job_data_again_reuses_its_directory_until_a_sample_
         return read(store, sample_ids)
 
     monkeypatch.setattr(SampleStore, "read", counted_read)
-    processor.job_data.release(first.data_id)
-    again = processor.build_job_data(None)
-
+    assert job_data.write(request) is first and first.sample_ids == tuple(names)
     assert reads == [], "the poll reads no sample content again"
-    assert processor.job_data.pending.directory == written, "it submits the job with the directory that it wrote"
-    assert (again.data_id, again.written_samples) == (first.data_id, first.written_samples)
-    assert processor.job_data.pending.reserved_sample_ids == tuple(names), "its commit consumes the same samples"
 
     # A sample that changed gives another directory, so the job trains what the request names now.
-    processor.job_data.release(again.data_id)
-    store = processor.store.store
+    store = job_data.samples.store
     store.data.update(store.owner, [names[0]], {"group_id": "g1"})
-    changed = processor.build_job_data(None)
+    changed = job_data.write(request)
     assert reads, "a changed sample is read again"
-    assert processor.job_data.pending.directory != written, "and its rows give another directory"
+    assert changed.directory.key != first.directory.key, "and its rows give another directory"
 
-    # A refresh may omit a reserved request before acknowledgement, then return a stale list.
-    processor.queue_requests([])
-    assert request.id in processor.job_data.acknowledge(changed.data_id)
-    processor.queue_requests([request, other])
-    assert not processor.sample_reads.holds_job_data(None)
+    # A refresh may omit a reserved request before its commit, then return a stale list.
+    job_data.requests.refresh([], None)
+    job_data.consume(request.id)
+    assert job_data.written is None
+    job_data.requests.refresh([request], None)
+    assert job_data.next_request() is None
 
 
 @pytest.mark.unit
-def test_the_data_of_a_failed_request_holds_no_sample_and_reads_none(monkeypatch: pytest.MonkeyPatch) -> None:
-    processor = request_pipeline()
-    upload(processor.store.store, "upload")
+def test_the_cache_holds_the_state_that_was_checked_and_no_state_around_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A sample has a group for the time of one listing and loses it after. The rows of that directory have the group,
+    so the trainer writes the request again; and a state that comes back gives its directory again."""
+    job_data = request_job_data()
+    store = job_data.samples.store
+    upload(store, "upload")
     request = training_request("upload")
+    listed, read = SampleStore.listed, SampleStore.read
 
-    def refuse(store: SampleStore, sample_ids: Any) -> Any:
-        raise AssertionError("a failed request reads no sample")
+    def grouped(method: Any) -> Any:
+        def call(samples: SampleStore, sample_ids: Any) -> Any:
+            samples.data.update(samples.owner, ["upload"], {"group_id": "g"})
+            try:
+                return method(samples, sample_ids)
+            finally:
+                samples.data.update(samples.owner, ["upload"], {"group_id": None})
 
-    monkeypatch.setattr(SampleStore, "read", refuse)
-    # The queue gives the failure of a request that a client cancelled, or whose step failed.
-    processor.queue_requests([request], {request.id: "cancelled by request"})
-    assert processor.sample_reads.holds_job_data(None)
-    data = processor.build_job_data(None)
-    assert (data.data_id, data.samples, data.request) == (f"s:request:{request.id}", (), request)
-    # The trainer releases the data and consumes the request alone (``TrainerJobs.skip_failed_request``).
-    processor.job_data.release(data.data_id)
-    assert processor.job_data.discard_request(request.id) == frozenset({request.id})
-    assert not processor.sample_reads.holds_job_data(None)
+        return call
+
+    with monkeypatch.context() as patched:
+        patched.setattr(SampleStore, "listed", grouped(listed))
+        # The listing saw the group, and the read does not.
+        with pytest.raises(InternalError, match="changed while their job data was written"):
+            job_data.write(request)
+        assert job_data.written is None
+        patched.setattr(SampleStore, "read", grouped(read))
+        [row] = job_data.write(request).directory.read().samples
+        assert row.group_id == "g"
+    [row] = job_data.write(request).directory.read().samples
+    assert row.group_id is None
+
+
+@pytest.mark.unit
+def test_a_cached_directory_passes_the_check_of_the_samples_again(tmp_path: Path) -> None:
+    job_data = request_job_data(tmp_path / "records", RequestInputs(imported_tasks=True))
+    samples = job_data.samples.store
+    task = write_harbor_task(task_for("task", "record", 9000), tmp_path)
+    samples.data.create(samples.owner, [NewItem("task", task, {"kind": "task", "scenarios": {"s": "train"}})])
+    request = training_request("task")
+    first = job_data.write(request)
+    samples.data.update(samples.owner, ["task"], {"scenarios": {"s": "eval"}})
+    with pytest.raises(RequestDataError, match="cannot train the samples"):
+        job_data.write(request)
+    samples.data.update(samples.owner, ["task"], {"scenarios": {"s": "train"}})
+    assert job_data.write(request) is first
 
 
 @pytest.mark.unit
 def test_a_request_trains_an_imported_train_task_and_no_eval_task(tmp_path: Path) -> None:
-    _session, samples = open_sample_store(tmp_path / "records", "s")
+    job_data = request_job_data(tmp_path / "records", RequestInputs(imported_tasks=True))
+    samples = job_data.samples.store
     for name, record, port, split in (("task-a", "record-1", 9000, "train"), ("held", "record-2", 9001, "eval")):
         task = write_harbor_task(task_for(name, record, port), tmp_path)
         samples.data.create(samples.owner, [NewItem(name, task, {"kind": "task", "scenarios": {"s": split}})])
-    processor = request_pipeline(PipelineStores(samples=samples.for_trainer("")))
-    processor.queue_requests([training_request("task-a")])
-    data = processor.build_job_data(None)
-    assert (data.sample_kind, data.sample_count) == ("task", 1)
-    assert processor.classic_recipe.jobs.job_parameters(data, ()) == {"rollout": {}}
+    directory = job_data.write(training_request("task-a")).directory
+    assert (directory.kind, directory.sample_count) == ("task", 1)
     with pytest.raises(ValueError, match="cannot train the samples"):
-        processor.sample_reads.check_request(training_request("held"))
+        job_data.check_request(training_request("held"))
+    # A trainer whose requests name trajectories alone takes no task.
+    trajectories = RequestJobData(job_data.samples, RequestInputs())
+    with pytest.raises(ValueError, match="cannot train the samples"):
+        trajectories.check_request(training_request("task-a"))

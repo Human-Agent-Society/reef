@@ -117,7 +117,6 @@ def step(backend: HarnessBackend, state=None, *samples) -> TrainingCommit:
 INVALID_SETTINGS = {
     "no-method": ({"method": None}, r"harness\.method must name the HarnessAlgorithm"),
     "run-budget": ({"limits": {"max_runs_per_step": -1}}, r"evolution\.max_runs_per_step must be at least 0"),
-    "unknown-limit": ({"limits": {"batch_size": 2}}, "batch_size"),
     "policy": ({"evaluation": {"policy": "best"}}, r"evaluation\.policy must be one of compare, floor, none"),
     "statistic": ({"evaluation": {"statistic": "median"}}, r"evaluation\.statistic must be one of wins, mean"),
     "margin": ({"evaluation": {"min_margin": -1}}, r"evaluation\.min_margin must be at least 0"),

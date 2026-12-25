@@ -528,7 +528,6 @@ def test_commit_preserves_experiment_metadata_and_isolates_tracker_failures(
         ]
         for event in tracker.events:
             assert event.context.backend == "stub"
-            assert event.context.backend_config == {"job_parameters": {"trajectory": {}, "task": {}}}
         for commit in commits:
             if tracker_fails:
                 assert "experiment/run_id" not in commit.metrics

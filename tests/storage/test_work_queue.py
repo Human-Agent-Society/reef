@@ -747,17 +747,17 @@ def test_a_request_reuses_the_queued_item_of_its_key_and_ended_items_go_after_th
 @pytest.mark.unit
 def test_a_request_makes_the_queued_item_of_its_key_available_no_later_than_it_asks(open_coordination):
     queue = open_coordination().queue
-    later = queue.request("samples", "s", "record_selection", "record_selection:s", {}, available_at=60, now=0)
-    queue.append(NewWork("samples", "pass-2", "s", "record_selection", {}, available_at=60), now=0)
+    later = queue.request("data", "s", "record_copy", "record_copy:s", {}, available_at=60, now=0)
+    queue.append(NewWork("data", "pass-2", "s", "record_copy", {}, available_at=60), now=0)
     assert later.available_at == 60
-    assert queue.take("samples", "w", ["record_selection"], now=1) is None
+    assert queue.take("data", "w", ["record_copy"], now=1) is None
     # A request for a later time leaves it; a request for now moves it to now.
-    assert queue.request("samples", "s", "record_selection", "record_selection:s", {}, available_at=90, now=1) == later
-    moved = queue.request("samples", "s", "record_selection", "record_selection:s", {}, now=2)
+    assert queue.request("data", "s", "record_copy", "record_copy:s", {}, available_at=90, now=1) == later
+    moved = queue.request("data", "s", "record_copy", "record_copy:s", {}, now=2)
     assert (moved.id, moved.available_at) == (later.id, 2)
-    assert queue.take("samples", "w", ["record_selection"], now=2).id == later.id
-    assert queue.take("samples", "w", ["record_selection"], now=59) is None
-    assert queue.take("samples", "w", ["record_selection"], now=60).id == "pass-2"
+    assert queue.take("data", "w", ["record_copy"], now=2).id == later.id
+    assert queue.take("data", "w", ["record_copy"], now=59) is None
+    assert queue.take("data", "w", ["record_copy"], now=60).id == "pass-2"
 
 
 class FailingWorker(QueueWorker):

@@ -10,7 +10,8 @@ row (``failed_cycle_delay_seconds``); a cycle that ends without an error
 clears the wait. A reload after a failure starts a new worker, which keeps the
 wait, so a cycle that always fails does not run again at once.
 A submission that fails without a refusal of the job is repeated in this way, because the training backend may have
-accepted the job and only its answer is lost (``LocalTrainingWorkers.settle_submission_error``).
+accepted the job and only its answer is lost (``LocalTrainingWorkers.settle_submission_error``). The write of the
+job's data is part of the submission.
 The workers also close the instances that a reload replaced.
 """
 
@@ -33,7 +34,7 @@ from reef.inference.types import RuntimeContractError
 
 logger = logging.getLogger(__name__)
 
-#: How soon a worker whose trainer has a training job or a pipeline background job running looks again.
+#: How soon a worker whose trainer has a job that runs, or that waits for its check, looks again.
 POLL_SECONDS = 2.0
 #: How long a worker waits after the first failed cycle in a row; each further failure doubles the wait.
 FIRST_RETRY_SECONDS = 2.0
@@ -58,7 +59,7 @@ def failed_cycle_delay_seconds(failures: int) -> float:
 
 
 class SubmissionRepeatedError(InternalError):
-    """The submission of a request's job failed without a refusal, so the request stays queued and the next cycle
+    """The submission of a request's job, or the write of its data, failed without a refusal, so the request stays queued and the next cycle
     submits it again. The message names the request and the cause."""
 
 
@@ -397,12 +398,14 @@ class LocalTrainingWorkers:
                 if repeated is not None:
                     raise repeated from exc
                 raise
-            if result is None:
-                return False
-            if current.trainer_for(component).submitted_request_id is not None:
-                # The submission succeeded: a later failure of the request starts its time again.
+            trainer = current.trainer_for(component)
+            if trainer.job_check_waits or trainer.submitted_request_id is not None:
+                # The submission succeeded, or it only waits for the check of its job: a later failure of the request
+                # starts its time again.
                 with self.lock:
                     self.failed_submissions.pop((scenario, component), None)
+            if result is None:
+                return False
             pending_cancel: PendingDeleteCancel | None = None
             # Keep only the short commit and recovery window under the scenario
             # registry lock. Candidate generation above can take minutes and must
@@ -447,9 +450,10 @@ class LocalTrainingWorkers:
     def settle_submission_error(
         self, current: Scenario, cause: Exception, component: str | None = None
     ) -> SubmissionRepeatedError | None:
-        """Fail the reserved request of ``component`` or leave it queued, after its submission raised ``cause``.
+        """Fail the reserved request of ``component`` or leave it queued, after the write of its data or its
+        submission raised ``cause``.
 
-        A refusal (``SUBMISSION_REFUSALS``) fails the request. After any other error the request stays queued, and the
+        A refusal (``SUBMISSION_REFUSALS``), such as a ``RequestDataError``, fails the request. After any other error the request stays queued, and the
         next cycle submits it again. A request names one job (``JobLoop.job_id``), so the trainer then records the job
         that the training backend accepted before, if there is one. Return the error that says so, for the training
         status, and None for any other result. The request fails when an error still occurs

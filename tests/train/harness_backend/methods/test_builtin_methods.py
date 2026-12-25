@@ -10,7 +10,6 @@ import pytest
 
 from reef.core.plugins import PluginConfigError
 from reef.evaluation.harness.scoring import TaskScorer, VerifierRewardScorer
-from reef.evaluation.harness.settings import EvaluationSettings
 from reef.train.harness_backend.methods import BUILTIN_METHODS, build_method, method_reference
 from reef.train.harness_backend.methods.reefine.algorithm import ReefineMethod
 from reef.train.harness_backend.settings import HarnessJobSettings
@@ -19,25 +18,15 @@ REPO_ROOT = Path(__file__).resolve().parents[4]
 METHODS = REPO_ROOT / "reef" / "train" / "harness_backend" / "methods"
 
 
-def test_queued_harness_jobs_resolve_retired_references_without_changing_the_payload() -> None:
+def test_a_jobs_retired_references_resolve() -> None:
     method = "reef.train.harness_backend.methods.reefine:ReefineMethod"
     scorer = "reef.evaluation.harness:VerifierRewardScorer"
 
-    evaluation = {"tasks": ["math"], "scorer": scorer, "policy": "compare", "statistic": "mean"}
-    payload = HarnessJobSettings(
-        method={"module": method, "config": {"trial_timeout_s": 60}},
-        evaluation=EvaluationSettings.from_config(evaluation, setting="evolution.evaluation"),
-    ).to_json()
-
-    settings = HarnessJobSettings.of_parameters({"harness": payload})
+    settings = HarnessJobSettings.of_parameters({"objective": method, "algorithm_options": {"trial_timeout_s": 60}})
+    assert settings.method == {"module": method, "config": {"trial_timeout_s": 60}}
     algorithm = build_method(settings.method, setting="evolution.method")
     assert isinstance(algorithm, ReefineMethod) and algorithm.trial_timeout_s == 60
-    assert isinstance(TaskScorer.from_setting(settings.evaluation.scorer, setting="scorer"), VerifierRewardScorer)
-    assert settings == HarnessJobSettings.of_parameters(
-        {"harness": payload, "objective": method, "algorithm_options": {"trial_timeout_s": 60}}
-    )
-    assert payload["method"] == {"module": method, "config": {"trial_timeout_s": 60}}
-    assert payload["evaluation"]["scorer"] == scorer
+    assert isinstance(TaskScorer.from_setting(scorer, setting="scorer"), VerifierRewardScorer)
 
 
 @pytest.mark.parametrize("name", sorted(BUILTIN_METHODS))

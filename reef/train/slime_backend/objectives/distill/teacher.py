@@ -14,8 +14,8 @@ happen lazily in the first pre-train hook rather than at actor init: a
 colocated actor sleeps between the two with its process groups retired,
 and the backup walks the model through them.
 
-The pass is Slime's own ``forward_only`` over the teacher sequences the
-samples class built (the teacher's prompt ids followed by the student's response
+The pass is Slime's own ``forward_only`` over the teacher sequences of the
+samples (the teacher's prompt ids followed by the student's response
 ids verbatim), packed under the token budget. Its callback keeps, per sample,
 what the loss needs at every response position:
 

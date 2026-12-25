@@ -30,7 +30,6 @@ from reef.core.work.evaluation import (
 from reef.core.work.inference import StartupReport
 from reef.core.work.jobs import JobPayload, JobRequestSummary
 from reef.core.work.queue import NewWork, WorkItem, WorkLogLine
-from reef.core.work.samples import SampleWork, SetToMake
 from reef.data.worker import DataWorker
 from reef.evaluation.service.template_worker import TaskTemplateWorker
 from reef.evaluation.service.worker import EvaluationRolloutWorker
@@ -85,9 +84,7 @@ __all__ = [
     "QueueWorker",
     "RolloutResult",
     "SQLiteDataStore",
-    "SampleWork",
     "ServiceWorker",
-    "SetToMake",
     "StartupReport",
     "TaskTemplateWorker",
     "TrainingJob",

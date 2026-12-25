@@ -20,7 +20,6 @@ from reef.artifact.backend import ArtifactBackend
 from reef.control.scenario.registry import ScenarioRegistry
 from reef.control.workers.served_models import ServedModelsPublisher
 from reef.core.messages import EmptyMessage
-from reef.core.work.samples import SAMPLES_QUEUE
 from reef.core.work.scenario import DELETE_KIND, DELETES_QUEUE, ScenarioCleanupResult, cleanup_key
 from reef.core.work.training import CHECKS_QUEUE
 from reef.execution.workers import IntervalWorker
@@ -28,7 +27,7 @@ from reef.protocol.base import ReefError
 from reef.storage.coordination.work_leases import LeaseExtender
 from reef.storage.coordination.work_queue import WorkLeaseLostError, WorkQueue
 from reef.train.component import TrainingComponent
-from reef.train.service.job_queue import SCENARIO_DELETED_ERROR, archive_item_id, cancel_scenario_jobs
+from reef.train.service.job_queue import archive_item_id, cancel_scenario_jobs
 
 logger = logging.getLogger(__name__)
 
@@ -186,8 +185,6 @@ class DeletedScenarioCleanup:
         - Each training service is asked to move aside what its component keeps for the scenario
           (``JobQueueComponent.archive_scenario``, item ``archive_item_id``). An archive item that failed is queued
           again, once in each call.
-        - The items of the samples queue that an earlier Reef left for the scenario are cancelled: no service runs them
-          any more.
         - The storage archives the scenario's records, commits, tasks, samples and settings
           (``ScenarioStorage.archive``).
         - The cleanup waits for every archive item to finish.
@@ -217,8 +214,6 @@ class DeletedScenarioCleanup:
                 archive = self.queue.read(CHECKS_QUEUE, item_id)
                 if archive is not None and archive.state == "failed":
                     self.queue.retry(CHECKS_QUEUE, item_id)
-            left = [item.id for item in self.queue.items(SAMPLES_QUEUE, scenario=scenario) if not item.final]
-            self.queue.cancel_items(SAMPLES_QUEUE, left, SCENARIO_DELETED_ERROR)
         deadline = time.monotonic() + self.answer_seconds
         with self.record_retention_lock, self.registry.lock_for(scenario):
             archived = self.registry.archive_store(scenario)

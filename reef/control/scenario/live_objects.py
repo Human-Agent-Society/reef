@@ -31,7 +31,6 @@ from reef.inference.contracts import InferenceRuntime
 from reef.inference.lifecycle import RuntimeLifecycle
 from reef.protocol.base import ReefError
 from reef.storage.data.store import DataStore
-from reef.storage.scenario.data_service import DataServiceReads
 from reef.train.component import (
     ScenarioRoot,
     TrainingArtifactLayout,
@@ -87,8 +86,6 @@ class LiveObjects:
       runtime's own endpoint.
     - ``harness_models`` are the models of the harness runs (``harness_models``): the runtime as the model under
       test and the deployment's named models, or ``None`` when the deployment evolves no harness.
-    - ``data_service`` is where a trainer reads a scenario's stores, the data service
-      (``reef.storage.scenario.data_service.DataServiceReads``), or ``None`` to read them in this process.
     - ``recipe_sources`` keeps the uploaded recipe directories that a recipe run names (``reef.recipe-sources``), or
       is None when the deployment keeps none.
     - ``recipe_api_url`` is the http or https URL at which the scripts of a round reach control
@@ -112,7 +109,6 @@ class LiveObjects:
     data_store: DataStore | None = None
     served_endpoint: ServedEndpoint | None = None
     harness_models: HarnessModels | None = None
-    data_service: DataServiceReads | None = None
     recipe_sources: RecipeSources | None = None
     recipe_api_url: str | None = None
 

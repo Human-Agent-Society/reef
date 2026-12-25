@@ -46,31 +46,6 @@ MESSAGES: list[dict[str, JsonValue]] = [
     },
     {"kind": "serve_artifact", "payload": {"selection": {"weights": "artifact-a1"}, "component": "weights"}},
     {"kind": "inference-owner", "payload": {}},
-    {"kind": "record_selection", "payload": {"scenario": "demo", "component": "weights"}},
-    {
-        "kind": "make_samples",
-        "payload": {
-            "component": "weights",
-            "trainer": "",
-            "samples": "reef.samples.traces:InferenceSamples",
-            "samples_config": {},
-            "report_type": None,
-            "sets": [{"set_id": "record-1", "kind": "trajectory", "record_ids": ["record-1"], "next_record_id": None}],
-        },
-    },
-    {
-        "kind": "generate_tasks",
-        "payload": {
-            "component": "weights",
-            "trainer": "",
-            "samples": "reef.samples.generated_tasks.samples:GeneratedTaskSamples",
-            "samples_config": {},
-            "report_type": None,
-            "generation": 0,
-            "source_record_ids": [],
-            "generation_settings": None,
-        },
-    },
     {
         "kind": "training_request:demo",
         "payload": {"text": "Improve the explanation.", "session": "", "artifact_id": "artifact-a1", "requires": []},
@@ -208,19 +183,6 @@ MESSAGES: list[dict[str, JsonValue]] = [
     {"kind": "serve", "payload": {}},
     {"kind": "training_check:tinker", "payload": {"check": "artifact", "names": {"model": "example/model"}}},
     {"kind": "training_check:tinker", "payload": {"check": "archive"}},
-    {
-        "kind": "generate_tasks",
-        "payload": {
-            "component": "weights",
-            "trainer": "",
-            "samples": "reef.samples.generated_tasks.samples:GeneratedTaskSamples",
-            "samples_config": {},
-            "report_type": None,
-            "generation": None,
-            "source_record_ids": [],
-            "generation_settings": None,
-        },
-    },
 ]
 
 
@@ -237,7 +199,7 @@ def test_registered_messages_cross_the_http_boundary(tmp_path: Path, message: di
     if kind == "inference-owner":
         scenario = "inference"
     producer = {"stop_serving": "inference", "serve_artifact": "evaluation"}.get(kind, contract.producers[0])
-    consumer = "samples" if kind in {"make_samples", "generate_tasks"} else contract.consumers[0]
+    consumer = contract.consumers[0]
     resource = RESOURCES[contract.name]
     item_id = f"resource:{kind}"
     path = f"/internal/v1{resource.path}"
@@ -406,21 +368,21 @@ def test_raw_resource_endpoints_reject_generic_queue_envelopes(tmp_path: Path) -
                 "task_id": "legacy",
                 "scenario": "demo",
                 "message": {
-                    "kind": "record_selection",
-                    "payload": {"scenario": "demo", "component": "weights"},
+                    "kind": "training_check:tinker",
+                    "payload": {"check": "archive"},
                 },
             }
             response = await client.post(
-                server.make_url("/internal/v1/queues/samples/tasks"),
+                server.make_url("/internal/v1/queues/training_checks/tasks"),
                 headers={**headers("control", "old-path"), "Authorization": "Bearer public-secret"},
                 json=old,
             )
             assert response.status == 404
             response = await client.post(
-                server.make_url("/internal/v1/samples/generations"), headers=headers("control", "old-body"), json=old
+                server.make_url("/internal/v1/training/checks"), headers=headers("control", "old-body"), json=old
             )
             assert response.status == 422, await response.text()
-            assert queue.items("samples") == ()
+            assert queue.items("training_checks") == ()
 
     asyncio.run(run())
 
@@ -518,16 +480,9 @@ def test_data_client_paths_match_every_server_action() -> None:
     assert data.response_schemas()["Claim"]["required"] == ["incarnation", "attempt", "worker_id", "token"]
 
 
-def test_data_access_requires_public_command_admission_and_separates_sample_consumers() -> None:
+def test_data_access_requires_public_command_admission() -> None:
     from reef.core.http.resources import data_access
-    from reef.core.work.samples import MAKE_SAMPLES_KIND, RECORD_SELECTION_KIND
 
     assert not data_access("control", "jobs", "unknown", {})
     assert not data_access("training", "records", "list", {})
     assert data_access("control", "records", "list", {})
-    for role, allowed, refused in (
-        ("control", RECORD_SELECTION_KIND, MAKE_SAMPLES_KIND),
-        ("samples", MAKE_SAMPLES_KIND, RECORD_SELECTION_KIND),
-    ):
-        assert data_access(role, "samples", "claims", {"operations": [allowed]})
-        assert not data_access(role, "samples", "claims", {"operations": [allowed, refused]})

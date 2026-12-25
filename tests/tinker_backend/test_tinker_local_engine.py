@@ -12,7 +12,7 @@ from types import ModuleType, SimpleNamespace
 import pytest
 import yaml
 from tests.support.config_helpers import connect_training_objects
-from tests.support.job_data import job_data_ref
+from tests.support.job_data import content_job_id, job_data_ref
 from tests.support.runtime_stubs import RunningEngines
 
 from reef.artifact.artifact import Artifact
@@ -20,7 +20,6 @@ from reef.config.parsing import service_config_from_mapping
 from reef.core.errors import DeployConfigError, RuntimeConfigError
 from reef.core.plugins import class_reference
 from reef.core.weight_layout import ArtifactFormat, ArtifactWeights
-from reef.core.work.jobs import job_id_for
 from reef.deploy.orchestrator import resolve_deployment_config
 from reef.deploy.server.serving import serving_runtime_config
 from reef.deploy.training import local_model_required
@@ -244,7 +243,7 @@ def train(component, inference, objective, scenario, sample, start=None):
     data = JobData("b", (item(sample),))
     parameters = {"objective": class_reference(type(objective))}
     start = component.base_start if start is None else start
-    job_id = job_id_for(component.facts.name, start, data.to_dict()["samples"], parameters)
+    job_id = content_job_id(component.facts.name, start, data.to_dict()["samples"], parameters)
     component.submit(TrainingJob(job_id, component.facts.name, start, job_data_ref(data), parameters, scenario="s"))
     deadline = time.monotonic() + 60
     while (status := component.status(job_id)).state == "running":

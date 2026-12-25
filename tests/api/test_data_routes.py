@@ -6,7 +6,6 @@ import asyncio
 import gc
 import io
 import json
-import ssl
 import tarfile
 import threading
 import weakref
@@ -14,8 +13,6 @@ from collections.abc import Iterable, Sequence
 from dataclasses import replace
 from pathlib import Path
 
-import certifi
-import httpx
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
@@ -32,36 +29,23 @@ from tests.support.trajectory_uploads import (
 )
 
 from reef.artifact.memory import InMemoryRepositoryBackend
-from reef.config.settings import ServiceSettings
 from reef.control.api.app import create_app
 from reef.control.assembly import assemble_dispatcher
 from reef.control.data_access import DataAccess
 from reef.control.operations import data as data_operations
 from reef.control.workers.data_sync import DataSyncWorker
 from reef.core.http.auth import BearerTokenAuthorizer, Caller, RequestAuthorizer
+from reef.core.http.origins import service_url
 from reef.core.http.routes import PublicRoute, RouteTarget
 from reef.core.tasks.harbor import write_harbor_task
 from reef.core.work.data import DATA_SYNC_QUEUE
 from reef.core.work.queue import WorkItem
 from reef.data.http_client import DataClient
-from reef.deploy.server.startup import data_credentials
 from reef.protocol.records import AgentRecord, RequestType
-from reef.samples.service.records import ServiceRecordReader, TrainerRecords
 from reef.storage.coordination.work_queue import WorkQueue
 from reef.storage.data.items import ItemNotFoundError, StoredItem
 from reef.storage.data.queries import ItemFilter
 from reef.storage.data.store import DataStore
-from reef.storage.data.tasks import GenerationState, TaskStoreError, TaskStoreReads
-from reef.storage.scenario import data_service
-from reef.storage.scenario.data_service import (
-    DataServiceCredentials,
-    DataServiceReads,
-    ServiceSampleListing,
-    ServiceTaskReads,
-    ServiceTaskStoreReads,
-    StaticDataServiceCredentials,
-    read_json,
-)
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
@@ -1356,123 +1340,19 @@ def test_a_deployment_that_trains_no_weights_stores_an_item_with_an_image(tmp_pa
     served(dispatcher, check)
 
 
-def test_a_task_store_reads_its_generations_tasks_and_documents_without_loading_the_scenario(tmp_path: Path) -> None:
+def test_the_sample_listing_takes_one_kind_and_refuses_an_unknown_one(tmp_path: Path) -> None:
     dispatcher = dispatcher_for(tmp_path, live=upload_live())
 
     async def check(client: TestClient) -> None:
         assert (await client.post("/reef/scenarios", headers=AUTH, json={"name": "math"})).status == 201
-        session = dispatcher.storage.open("math")
-        store = session.tasks.open("weights/generated-tasks")
-        store.begin_generation(generation=0, source_record_ids=("r1",))
-        directories = tuple(
-            write_harbor_task(task_for(name, "r1", port), tmp_path / "candidates")
-            for name, port in (("task-a", 9000), ("task-b", 9001))
-        )
-        store.write_candidates(generation=0, directories=directories)
-        published = store.publish_task(generation=0, index=0, split="train")
-        store.reject_task(generation=0, index=1, reason="the checks failed")
-        complete = store.complete_generation(generation=0)
-        store.begin_generation(generation=1, source_record_ids=())
-        store.write_document(key="rollout/task-a", document='{"rewards": [1.0]}')
-        store.write_document(key="delivered/0", document="{}")
-        store.write_state_document(key="generator/cursor", document="7")
-        session.close()
-        base = "/reef/scenarios/math/task-store"
-        name = {"name": "weights/generated-tasks"}
-
-        read = await (await client.get(base, headers=AUTH, params=name)).json()
-        assert read == {
-            "scenario": "math",
-            "store": "weights/generated-tasks",
-            "generations": [
-                complete.to_json(),
-                {"generation": 1, "source_record_ids": [], "candidates": None, "is_complete": False},
-            ],
-            "tasks": [published.to_json()],
-        }
-        assert GenerationState.from_json(read["generations"][0]) == complete
-        documents = await (
-            await client.get(f"{base}/documents", headers=AUTH, params={**name, "prefix": "rollout/"})
-        ).json()
-        assert documents["documents"] == {"rollout/task-a": '{"rewards": [1.0]}'}
-        state = await (await client.get(f"{base}/state-documents", headers=AUTH, params=name)).json()
-        assert state["documents"] == {"generator/cursor": "7"}
-        # A store that holds nothing yet is empty; a store needs a name, and the scenario must exist.
-        empty = await (await client.get(base, headers=AUTH, params={"name": "other"})).json()
-        assert (empty["generations"], empty["tasks"]) == ([], [])
-        assert (await client.get(base, headers=AUTH)).status == 400
-        assert (await client.get("/reef/scenarios/nowhere/task-store", headers=AUTH, params=name)).status == 404
-
-    served(dispatcher, check)
-
-
-def test_the_data_service_client_reads_a_task_store_as_the_store_does(tmp_path: Path) -> None:
-    dispatcher = dispatcher_for(tmp_path, live=upload_live())
-
-    async def check(client: TestClient) -> None:
-        assert (await client.post("/reef/scenarios", headers=AUTH, json={"name": "math"})).status == 201
-        session = dispatcher.storage.open("math")
-        store = session.tasks.open("generated-tasks")
-        store.begin_generation(generation=0, source_record_ids=("r1",))
-        store.write_candidates(
-            generation=0, directories=(write_harbor_task(task_for("task-a", "r1", 9000), tmp_path / "candidates"),)
-        )
-        store.publish_task(generation=0, index=0, split="train")
-        store.complete_generation(generation=0)
-        store.write_document(key="rollout/task-a", document="{}")
-        store.write_state_document(key="generator/cursor", document="7")
-        store.write_state_document(key="cursor", document="8")
-        url = str(client.make_url("")).rstrip("/")
-        reads = ServiceTaskReads(url, StaticDataServiceCredentials(TOKEN), "math").open("generated-tasks")
-
-        def read_all(source: TaskStoreReads) -> tuple:
-            return (
-                source.generations(),
-                source.generation(0),
-                source.generation(1),
-                source.tasks(split="train"),
-                source.tasks(split="eval"),
-                dict(source.documents()),
-                source.state_document("generator/cursor"),
-                source.state_document("missing"),
-                source.state_document_keys(prefix="generator/"),
-                source.state_documents(prefix="generator/"),
-                source.state_documents(nested=False),
-                source.latest_state_documents(prefix="", count=1),
-            )
-
-        # The client blocks, so it runs off the server's event loop.
-        assert await asyncio.to_thread(read_all, reads) == read_all(store)
-        # The sample listing of the data service lists what the sample store lists, one kind at a time.
         uploaded = await upload_trajectories(client, AUTH, "t1", scenario="math", base="/reef/namespaces/math/data")
         assert uploaded.status == 201, await uploaded.text()
-        listing = DataServiceReads(url, StaticDataServiceCredentials(TOKEN)).sample_listing("math")
-        local = dispatcher.storage.sample_store("math", session)
-        assert local is not None
-        for kind in ("trajectory", "task", None):
-            listed = await asyncio.to_thread(listing.listing, after_sequence=0, limit=10, kind=kind)
-            assert listed == local.listing(after_sequence=0, limit=10, kind=kind)
-        assert [sample.sample_id for sample in listed] == ["t1"]
+        for kind, listed in (("trajectory", ["t1"]), ("task", [])):
+            response = await client.get("/reef/scenarios/math/samples", headers=AUTH, params={"kind": kind})
+            assert response.status == 200
+            assert [sample["sample_id"] for sample in (await response.json())["samples"]] == listed
         refused = await client.get("/reef/scenarios/math/samples", headers=AUTH, params={"kind": "report"})
         assert refused.status == 400
-        # The records that a stage reads again come from the data service as the trainer reads them.
-        records = dispatcher.storage.open("math").records
-        written = [
-            records.append(
-                AgentRecord.create(scenario="math", request_type=RequestType.REPORT, payload={"score": float(index)})
-            )
-            for index in range(3)
-        ]
-        ids = [record.agent_record_id for record in written]
-        reader = ServiceRecordReader(url, StaticDataServiceCredentials(TOKEN), "math")
-        local = TrainerRecords(records, dispatcher.storage.sample_store("math", session))
-        assert await asyncio.to_thread(reader.read_many, [*ids, "missing"]) == local.read_many([*ids, "missing"])
-        too_many = [("record_id", f"r{index}") for index in range(101)]
-        assert (await client.get("/reef/scenarios/math/record-reads", headers=AUTH, params=too_many)).status == 400
-        session.close()
-        wrong = ServiceTaskReads(url, StaticDataServiceCredentials("wrong-token"), "math").open("generated-tasks")
-        with pytest.raises(TaskStoreError, match="401"):
-            await asyncio.to_thread(wrong.generations)
 
     served(dispatcher, check)
 
@@ -1495,13 +1375,12 @@ class UserAuthorizer(RequestAuthorizer):
 
 
 @pytest.mark.parametrize("accepts_service_tokens", [True, False])
-def test_the_reads_of_other_services_need_an_authorizer_that_accepts_their_credential(
+def test_a_user_key_reads_its_scenario_and_a_service_token_needs_an_authorizer_that_accepts_it(
     tmp_path: Path, accepts_service_tokens: bool
 ) -> None:
     dispatcher = dispatcher_for(tmp_path, live=upload_live())
     dispatcher.lifecycle.registry.get_or_create("math")
     dispatcher.lifecycle.registry.get_or_create("other")
-    credentials = data_credentials(ServiceSettings(tokens=(TOKEN,)), {})
     authorizer = UserAuthorizer({"key-1": "math", "": "math"}, (TOKEN,) if accepts_service_tokens else ())
 
     async def run() -> None:
@@ -1512,95 +1391,14 @@ def test_the_reads_of_other_services_need_an_authorizer_that_accepts_their_crede
             for keyless in ({}, {"x-user-key": ""}):
                 assert (await client.get("/reef/scenarios/math/samples", headers=keyless)).status == 401
             assert (await client.post("/reef/scenarios", headers=user, json={"name": "new"})).status == 401
-            # The check of the guide reads each route that the other services read.
-            for route in (
-                "task-store?name=generated-tasks",
-                "task-store/documents?name=generated-tasks",
-                "task-store/state-documents?name=generated-tasks&prefix=",
-                "samples",
-                "record-reads?record_id=none",
-            ):
+            for route in ("samples", "tasks"):
                 checked = await client.get(f"/reef/scenarios/math/{route}", headers=AUTH)
                 assert checked.status == (200 if accepts_service_tokens else 401), route
-            reads = DataServiceReads(str(client.make_url("")).rstrip("/"), credentials).task_reads("math")
-            opened = reads.open("generated-tasks")
-            if accepts_service_tokens:
-                assert await asyncio.to_thread(opened.generations) == ()
-            else:
-                with pytest.raises(TaskStoreError, match="401"):
-                    await asyncio.to_thread(opened.generations)
 
     try:
         asyncio.run(run())
     finally:
         dispatcher.close()
-
-
-def test_a_deployment_that_names_the_data_service_gives_the_stages_its_reads(tmp_path: Path) -> None:
-    live = replace(
-        upload_live(),
-        data_service=DataServiceReads(
-            url="https://data.internal:8000/", credentials=StaticDataServiceCredentials("data-token")
-        ),
-    )
-    dispatcher = dispatcher_for(tmp_path, live=live)
-
-    async def check(client: TestClient) -> None:
-        assert (await client.post("/reef/scenarios", headers=AUTH, json={"name": "math"})).status == 201
-        with dispatcher.lifecycle.access.locked("math") as scenario:
-            reads = scenario.trainer.pipeline.context.task_reads
-        assert isinstance(reads, ServiceTaskReads)
-        opened = reads.open("generated-tasks")
-        assert (opened.url, opened.credentials.credential("math"), opened.scenario) == (
-            "https://data.internal:8000",
-            "data-token",
-            "math",
-        )
-        assert isinstance(scenario.trainer.pipeline.context.records, ServiceRecordReader)
-
-    served(dispatcher, check)
-
-
-class ScenarioCredentials(DataServiceCredentials):
-    """Gives ``TOKEN`` for the scenarios that ``config["scenarios"]`` names, and refuses every other scenario, as a
-    source of credentials for one scenario each does."""
-
-    def __init__(self, scenarios: list[str]) -> None:
-        self.scenarios = scenarios
-        self.asked: list[str] = []
-
-    @classmethod
-    def from_config(cls, config, *, environ):
-        return cls(list(config["scenarios"]))
-
-    def credential(self, scenario: str) -> str | None:
-        self.asked.append(scenario)
-        if scenario not in self.scenarios:
-            raise TaskStoreError(f"no credential for {scenario}")
-        return TOKEN
-
-
-def test_each_read_sends_the_credential_that_the_deployment_gives_for_its_scenario(tmp_path: Path) -> None:
-    dispatcher = dispatcher_for(tmp_path, live=upload_live())
-    settings = ServiceSettings(
-        data_url="https://data.internal",
-        data_credentials={"module": f"{__name__}:ScenarioCredentials", "config": {"scenarios": ["math"]}},
-    )
-    credentials = data_credentials(settings, {})
-    assert isinstance(credentials, ScenarioCredentials) and credentials.scenarios == ["math"]
-    assert data_credentials(ServiceSettings(tokens=("t1",)), {}).credential("math") == "t1"
-
-    async def check(client: TestClient) -> None:
-        for name in ("math", "other"):
-            assert (await client.post("/reef/scenarios", headers=AUTH, json={"name": name})).status == 201
-        url = str(client.make_url("")).rstrip("/")
-        reads = DataServiceReads(url, credentials)
-        assert await asyncio.to_thread(reads.task_reads("math").open("generated-tasks").generations) == ()
-        with pytest.raises(TaskStoreError, match="no credential for other"):
-            await asyncio.to_thread(reads.sample_listing("other").listing)
-        assert credentials.asked == ["math", "other"]
-
-    served(dispatcher, check)
 
 
 @pytest.mark.parametrize(
@@ -1615,15 +1413,6 @@ def test_each_read_sends_the_credential_that_the_deployment_gives_for_its_scenar
     ],
 )
 def test_a_data_service_url_that_could_expose_the_token_is_refused(url: str, error: str) -> None:
-    credentials = StaticDataServiceCredentials(TOKEN)
-    with pytest.raises(ValueError, match=error):
-        DataServiceReads(url, credentials)
-    with pytest.raises(ValueError, match=error):
-        ServiceTaskReads(url, credentials, "math")
-    with pytest.raises(ValueError, match=error):
-        ServiceTaskStoreReads(url, credentials, "math", "generated-tasks")
-    with pytest.raises(ValueError, match=error):
-        ServiceSampleListing(url, credentials, "math")
     with pytest.raises(ValueError, match=error):
         DataClient(url, token=TOKEN)
 
@@ -1632,49 +1421,14 @@ def test_a_data_service_url_that_could_expose_the_token_is_refused(url: str, err
     ("url", "kept"),
     [
         ("https://data.internal:8000/", "https://data.internal:8000"),
-        (" https://data.internal/reef-data/ ", "https://data.internal/reef-data"),
+        ("https://data.internal/reef-data/", "https://data.internal/reef-data"),
         ("http://localhost:8000", "http://localhost:8000"),
         ("http://127.0.0.1:8000", "http://127.0.0.1:8000"),
         ("http://[::1]:8000", "http://[::1]:8000"),
     ],
 )
 def test_a_data_service_url_over_https_or_loopback_is_kept(url: str, kept: str) -> None:
-    assert DataServiceReads(url, StaticDataServiceCredentials(TOKEN)).url == kept
-
-
-def test_a_data_service_read_ignores_proxies_and_trusts_the_configured_certificates(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The token goes to the data service, not to a proxy of the environment. A private certificate authority in
-    ``SSL_CERT_FILE`` still signs the service's certificate."""
-    bundle = Path(certifi.where()).read_text()
-    first = bundle[bundle.index("-----BEGIN CERTIFICATE-----") : bundle.index("-----END CERTIFICATE-----") + 25]
-    authority = tmp_path / "authority.pem"
-    authority.write_text(first + "\n")
-    monkeypatch.setenv("SSL_CERT_FILE", str(authority))
-    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.invalid:3128")
-    requests = []
-
-    class Client:
-        def __init__(self, **options: object) -> None:
-            requests.append(options)
-
-        def get(self, url: str, **_: object) -> httpx.Response:
-            return httpx.Response(200, json={"tasks": []}, request=httpx.Request("GET", url))
-
-        def close(self) -> None:
-            pass
-
-    # The reads share one client per process: make a new one under the environment above.
-    monkeypatch.setattr(data_service, "HTTP_CLIENT_HOLDER", [])
-    monkeypatch.setattr(httpx, "Client", Client)
-    read_json("https://data.example", TOKEN, "/reef/v1/tasks", {})
-    read_json("https://data.example", TOKEN, "/reef/v1/tasks", {})
-    [options] = requests
-    assert options["trust_env"] is False
-    certificates = options["verify"]
-    assert isinstance(certificates, ssl.SSLContext)
-    assert len(certificates.get_ca_certs()) == 1
+    assert service_url(url, "the URL") == kept
 
 
 @pytest.mark.unit
@@ -1689,7 +1443,6 @@ def test_collections_use_aggregate_counts_and_batched_export_and_sync(
     from reef.control.operations.data import delete_item, delete_items, sync_touched
     from reef.control.operations.data_transfer import run_export
     from reef.core.work.data import DataExportRequest
-    from reef.protocol.records import AgentRecord, RequestType
     from reef.storage.data.items import NewItem
     from reef.storage.data.local_tasks import LocalTaskFileStore
     from reef.storage.scenario.record_items import record_item

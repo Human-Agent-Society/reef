@@ -247,7 +247,7 @@ class Scenario:
         a local step in a scenario with several trainers; the dispatcher still
         runs one step of the scenario at a time. Reading state that is
         not part of a transaction (objective identity, consumption
-        watermarks, stage schema) is safe here; do not reserve job data
+        watermarks, stage schema) is safe here; do not reserve a request
         or replace results through this handle.
         """
         return self.stepping_trainers()[0].trainer
@@ -295,7 +295,7 @@ class Scenario:
         """Prepare ``component``'s next commit: a running job's checkpoint or end, or a job's submission.
 
         The caller runs one step of the scenario at a time, as the dispatcher's cycle lock does. Thus no training
-        commit of another trainer lands while the step runs, and an activation refuses to run while the job data is
+        commit of another trainer lands while the step runs, and an activation refuses to run while a request is
         reserved. News of a running job reads only the job's state, so it takes no commit lock. A submission of a
         lone trainer holds the commit lock. With several trainers it runs outside that lock.
         """
@@ -313,34 +313,33 @@ class Scenario:
             return self.prepare_job(component)
 
     def prepare_job(self, component: str | None) -> TrainingCommit | None:
-        """Submit ``component``'s next job when the job's data is ready. The job of a request that names
-        ``train_from`` starts from that artifact (``ArtifactChanges.request_start``); any other job continues the
-        training start."""
+        """Submit the job of ``component``'s next request, or return None when none waits. The job of a request that
+        names ``train_from`` starts from that artifact (``ArtifactChanges.request_start``); any other job continues the
+        training start. The request is reserved first, so ``fail_pending_request`` finds it after any error."""
         component_trainer = self.commit_artifacts.component_trainer(component)
         trainer = component_trainer.trainer
-        data = trainer.jobs.reserve_job()
-        if data is None:
+        request = trainer.jobs.reserve_job()
+        if request is None:
             return None
         component = component_trainer.component
-        request = data.request
-        failure = None if request is None else trainer.pipeline.requests.failure(request.id)
-        if request is not None and failure is not None and self.training_requests is not None:
+        failure = trainer.request_failure(request.id)
+        if failure is not None and self.training_requests is not None:
             # A submission can add the job and lose the answer, so the job of a failed request may be in the queue.
             recorded = {job.job_id for each in self.trainers for job in each.trainer.running_jobs}
             self.training_requests.cancel_unrecorded_jobs(request.id, failure, recorded)
         # A failed request submits no job, so it takes no start: an import that failed must not fail again.
-        if request is None or request.train_from is None or failure is not None:
+        if request.train_from is None or failure is not None:
             # The job listing names the artifact of the training start, which the commit history holds.
             return trainer.jobs.submit_job(
-                data, train_from_artifact_id=self.artifact_status()[component]["training_start"]
+                request, train_from_artifact_id=self.artifact_status()[component]["training_start"]
             )
         artifact_id = request.train_from
         _, snapshot = self.commit_artifacts.resolve_artifact(artifact_id, component)
         start = training_start(component_trainer, snapshot, single=self.commit_artifacts.binding.components.single)
-        return trainer.jobs.submit_job(data, start=start, train_from_artifact_id=artifact_id)
+        return trainer.jobs.submit_job(request, start=start, train_from_artifact_id=artifact_id)
 
     def fail_pending_request(self, error: str, component: str | None = None) -> bool:
-        """Store that ``component``'s reserved request failed with ``error``, so that its next job data is a skip row,
+        """Store that ``component``'s reserved request failed with ``error``, so that its next step is a skip row,
         also after a reload or a restart; return whether a request was reserved. When the store cannot keep the
         failure, this raises and the request stays queued."""
         trainer = self.trainer_for(component)
@@ -487,7 +486,7 @@ class Scenario:
 
     def used_record(self, record_id: str) -> AgentRecord | None:
         """The record item of another scenario that this scenario uses, read as its record, or None."""
-        return self.stepping_trainers()[0].trainer.data.used_record(record_id)
+        return self.stepping_trainers()[0].trainer.used_record(record_id)
 
     def artifact_status(self) -> dict[str, dict[str, str | None]]:
         """Each component's active artifact and training start; see :meth:`CommitArtifacts.artifact_status`."""
@@ -514,9 +513,8 @@ class Scenario:
         """Tear down what this scenario instance owns: trainers, then its storage session.
 
         The dispatcher calls this on shutdown and when a durable reload
-        replaces the instance — the one guarantee stages with background
-        workers rely on (see :meth:`TrainingPipeline.close`). Safe to call more
-        than once; the trainers close first so no stage thread can touch
+        replaces the instance. Safe to call more
+        than once; the trainers close first so no training thread can touch
         the record store after it closes.
         """
         with self.commits.lock:

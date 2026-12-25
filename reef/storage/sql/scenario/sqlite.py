@@ -1,6 +1,6 @@
 """SQLite scenario databases and scenario storage.
 
-Each scenario has one database file for its commits, settings, generated tasks, training state and evaluations. Its
+Each scenario has one database file for its commits, settings, task stores, training state and evaluations. Its
 records are record items in the storage's data store (RFC #1219).
 """
 
@@ -76,7 +76,7 @@ _SCENARIO_SETTING = Table(
 )
 TASK_TABLES = task_tables(_METADATA)
 STAGE_RECORD_TABLE = ScopedTable(stage_record_table(_METADATA))
-STAGE_RECORD_LOG_TABLE = ScopedTable(stage_record_log_table(_METADATA))
+stage_record_log_table(_METADATA)
 EVALUATION_TABLE = ScopedTable(evaluation_table(_METADATA))
 EVALUATION_START_TABLE = ScopedTable(evaluation_start_table(_METADATA))
 EVALUATION_DIGEST_TABLE = evaluation_digest_table(_METADATA)
@@ -316,7 +316,7 @@ class SQLiteScenarioDatabase(SQLScenarioDatabase):
 
     def training_state(self) -> SQLTrainingState:
         """Open the training state of the scenario in this database."""
-        return SQLTrainingState(self, COMMIT_TABLE, STAGE_RECORD_TABLE, STAGE_RECORD_LOG_TABLE)
+        return SQLTrainingState(self, COMMIT_TABLE, STAGE_RECORD_TABLE)
 
     def evaluation_store(self) -> SQLEvaluationStore:
         """Open the artifact evaluations in this database."""
@@ -362,7 +362,7 @@ MAX_CACHED_SETTINGS_DATABASES = 64
 class SQLiteScenarioStorage(ItemScenarioStorage):
     """Open hashed SQLite database paths and manage their lifecycle.
 
-    Each scenario has one database file for its commits, settings, generated tasks, training state and evaluations.
+    Each scenario has one database file for its commits, settings, task stores, training state and evaluations.
     Its records are record items in ``data`` (``ItemRecordStore``). Without a directory, all state is in memory and
     lasts for the storage: every session of one scenario reads and writes the same memory database, as the services
     of one process share the store.

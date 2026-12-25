@@ -251,14 +251,6 @@ ROUTES = MappingProxyType(
         ),
         "system.get_status": PublicRoute("GET", "/reef/status", access="read"),
         "tasks.get_tasks": PublicRoute("GET", "/reef/scenarios/{scenario}/tasks", access="read"),
-        "tasks.get_record_reads": PublicRoute("GET", "/reef/scenarios/{scenario}/record-reads", access="read"),
-        "tasks.get_task_store": PublicRoute("GET", "/reef/scenarios/{scenario}/task-store", access="read"),
-        "tasks.get_store_documents": PublicRoute(
-            "GET", "/reef/scenarios/{scenario}/task-store/documents", access="read"
-        ),
-        "tasks.get_state_documents": PublicRoute(
-            "GET", "/reef/scenarios/{scenario}/task-store/state-documents", access="read"
-        ),
         "inference.post_chat_completions": PublicRoute(
             "POST", "/v1/chat/completions", access="use", scenario_header=True, credentials=CLIENT_ROUTE
         ),

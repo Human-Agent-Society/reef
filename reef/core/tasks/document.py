@@ -1,7 +1,4 @@
-"""The JSON form of a Harbor task: the document of its digest, which a client also sends.
-
-It reads plain fields, so a client needs no Harbor loader.
-"""
+"""The JSON form of a Harbor task: the document of its digest."""
 
 from __future__ import annotations
 

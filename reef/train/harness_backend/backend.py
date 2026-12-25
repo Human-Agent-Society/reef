@@ -80,7 +80,7 @@ class JobProgress:
     """Where the running job stands, for a page a person watches.
 
     Values: ``request_id`` names the request the job answers, ``None``
-    for an automatic job. ``phase`` is one of
+    for a job without one. ``phase`` is one of
     ``JOB_PHASES``: ``"running tasks"`` while an offline job runs the head
     tree on its train tasks, ``"evaluating"`` while the evaluation's
     tasks run, and ``"proposing"`` at any other time from the moment the

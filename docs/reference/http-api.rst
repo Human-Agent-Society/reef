@@ -528,14 +528,6 @@ Read, change and delete items; deleted items, collections and the sets that a sc
      - Update a stored set
    * - `GET /reef/scenarios/{scenario}/tasks <http-api-data-items.rst#get-reef-scenarios-scenario-tasks>`__
      - List a scenario's tasks
-   * - `GET /reef/scenarios/{scenario}/record-reads <http-api-data-items.rst#get-reef-scenarios-scenario-record-reads>`__
-     - Read a scenario's records by ID
-   * - `GET /reef/scenarios/{scenario}/task-store <http-api-data-items.rst#get-reef-scenarios-scenario-task-store>`__
-     - Read a scenario's task store
-   * - `GET /reef/scenarios/{scenario}/task-store/documents <http-api-data-items.rst#get-reef-scenarios-scenario-task-store-documents>`__
-     - Read a task store's documents
-   * - `GET /reef/scenarios/{scenario}/task-store/state-documents <http-api-data-items.rst#get-reef-scenarios-scenario-task-store-state-documents>`__
-     - Read a task store's state documents
    * - `GET /reef/namespaces/{owner}/deleted-items <http-api-data-items.rst#get-reef-namespaces-owner-deleted-items>`__
      - List deleted items
    * - `POST /reef/namespaces/{owner}/deleted-items/restore <http-api-data-items.rst#post-reef-namespaces-owner-deleted-items-restore>`__

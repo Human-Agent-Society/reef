@@ -3,9 +3,8 @@
 import pytest
 
 from reef.control.ingest import member_share, replay_selection, resolve_selection
-from reef.control.recipe.interface.plan import JobPlan, JobPlanEntry
 from reef.control.trainers.memory_store import memory_data_store
-from reef.control.trainers.pipeline_job_data import PlanBatches
+from reef.control.trainers.request_job_data import RequestBatches, RequestDataError
 from reef.core.training_request import TrainingRequest, request_parameter
 from reef.protocol.base import MessageError
 from reef.protocol.samples import TrajectorySample
@@ -204,18 +203,29 @@ def test_sets_cannot_split_the_copies_of_a_comparison_group():
     assert resolved(2, 2).repeated_samples == {"a": 2, "b": 2}
 
 
-def test_a_group_that_the_recipe_makes_of_two_sets_needs_one_repeat():
-    samples = trajectory_samples(one="a", two="b")
-    request = TrainingRequest("fit", "", "", id="fit")
-    plan = JobPlan((JobPlanEntry("a", group="g"), JobPlanEntry("b", group="g")))
-    for second, is_refused in ((1, True), (2, False)):
-        sets = request_sets([{"name": "one", "repeat": 2}, {"name": "two", "repeat": second}])
-        resolved = resolve_selection(request, sets, samples)
-        if is_refused:
-            with pytest.raises(ValueError, match="same repeat"):
-                PlanBatches.of(samples, plan, resolved, "d")
-        else:
-            assert PlanBatches.of(samples, plan, resolved, "d").read_repeats(0) == (2, 2)
+def test_a_group_that_a_trainer_of_an_older_reef_made_needs_one_repeat():
+    samples = memory_samples("s", memory_data_store())
+    origin = {"scenario": "s", "component": "", "records": []}
+    for name in ("a", "b"):
+        metadata = {"kind": "trajectory", "scenarios": {"s": "train"}, "origin": origin, "group": "g"}
+        samples.data.create("s", [NewItem(name, TRAJECTORY, metadata)])
+    trainer_samples = samples.for_trainer("")
+    listed = trainer_samples.listed(["a", "b"])
+    with pytest.raises(ValueError, match="same repeat"):
+        RequestBatches.of(trainer_samples, listed, {"a": 2})
+    batches = RequestBatches.of(trainer_samples, listed, {"a": 2, "b": 2})
+    assert batches.read_repeats(0) == (2, 2)
+    # The rows of the group train as one comparison set.
+    assert [sample.group_id for sample in batches.read_batch(0)] == ["g", "g"]
+    # A trajectory with a group of its own trains in that one, whatever group the store holds for it.
+    samples.data.update("s", ["b"], {"group_id": "own"})
+    listed = trainer_samples.listed(["a", "b", "gone"])
+    assert [entry.training_group for entry in listed] == ["g", "own"]
+    batches = RequestBatches.of(trainer_samples, listed, {"a": 2})
+    assert [sample.group_id for sample in batches.read_batch(0)] == ["g", "own"]
+    samples.data.update("s", ["b"], {"group_id": "g"})
+    with pytest.raises(RequestDataError, match="need the same repeat"):
+        RequestBatches.of(trainer_samples, trainer_samples.listed(["a", "b"]), {"a": 2})
 
 
 def test_a_retry_of_a_request_without_sources_cannot_add_a_repeat():

@@ -66,11 +66,6 @@ class WeightAlgorithm:
     supports_multiple_epochs: bool = False
     #: The rows that one optimizer step keeps together: ``"sample"`` or ``"comparison_set"``.
     rollout_unit: Literal["sample", "comparison_set"] = "sample"
-    #: How many artifacts the data of a job may lag behind the served one: a non-negative int, or None for data of
-    #: any age. 0 trains only the data of the served artifact: an on-policy loss. Control marks the
-    #: samples past the bound stale (``reef.samples.staleness.lags_behind``), and no job trains them. A recipe file
-    #: sets another bound as ``recipe.algorithm.max-artifact-lag``.
-    max_artifact_lag: ClassVar[int | None] = 0
 
     def __init_subclass__(cls, **kwargs: object) -> None:
         super().__init_subclass__(**kwargs)
@@ -139,12 +134,12 @@ def resolve_algorithm(objective: str, builtins: Mapping[str, str], base: type[Al
     """The algorithm that a job's ``objective`` parameter names, on the backend of ``base``.
 
     ``objective`` is a name of ``builtins`` (the backend's built-in names, as references), else itself a
-    ``package.module:Name`` reference. The class is
-    imported (``reef.core.plugins.import_plugin_class``) and built without arguments, at each call.
-    ``ValueError``: the name is unknown (``check_objective_name``); the algorithm declares no name (and so no
-    ``loss_family``), or a ``supports_multiple_epochs`` that is not a bool; or a name of ``builtins`` gives a class of
-    another name. ``PluginConfigError``, a ``ValueError``: a reference is malformed, its module does not import, or it
-    names no concrete subclass of ``base``.
+    ``package.module:Name`` reference. The class is imported (``reef.core.plugins.import_plugin_class``) and built
+    without arguments, at each call. ``ValueError``: the name is unknown (``check_objective_name``); the algorithm
+    declares no name (and so no ``loss_family``), a ``supports_multiple_epochs`` that is not a bool, or a
+    ``max_artifact_lag``, which nothing reads; or a name of ``builtins`` gives a class of another name.
+    ``PluginConfigError``, a ``ValueError``: a reference is malformed, its module does not import, or it names no
+    concrete subclass of ``base``.
     """
     backend = base.backend.capitalize()
     check_objective_name(objective, builtins, backend)
@@ -155,6 +150,10 @@ def resolve_algorithm(objective: str, builtins: Mapping[str, str], base: type[Al
         raise ValueError(f"{reference!r} must declare a non-empty name")
     if not isinstance(algorithm.supports_multiple_epochs, bool):
         raise ValueError(f"{reference!r} must declare supports_multiple_epochs as a bool")
+    if any("max_artifact_lag" in vars(declared) for declared in type(algorithm).__mro__):
+        raise ValueError(
+            f"{reference!r} declares max_artifact_lag, which has no effect; the recipe leaves old data out"
+        )
     if reference != objective and name != objective:
         raise ValueError(f"the built-in objective {objective!r} is a class whose name is {name!r}")
     return algorithm

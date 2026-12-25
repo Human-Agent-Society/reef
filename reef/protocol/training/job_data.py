@@ -2,7 +2,7 @@
 
 Reef submits one training job for each ``JobData`` value. The training
 framework cuts the value's items into its own optimizer batches. When the job
-ends, its ``JobOutcome`` is what the training pipeline learns about it.
+ends, its ``JobOutcome`` is what the trainer learns about it.
 """
 
 from __future__ import annotations
@@ -28,19 +28,18 @@ def sample_modalities(sample: Sample) -> frozenset[str]:
 class JobData:
     """The data of one training job: an ID, the samples in order, and the training request, if any.
 
-    Values: ``data_id`` is the ID that the training pipeline assigns,
-    ``<scenario>:data:<number>`` for automatic data and
-    ``<scenario>:request:<request id>`` for a request's data.
+    Values: ``data_id`` is the ID that the trainer assigns,
+    ``<scenario>:request:<request id>``.
     ``samples`` is a tuple of ``TrajectorySample`` and ``TaskSample`` values in
-    the order of the jobs class; it can be empty, for a harness step
+    the order that they train in; it can be empty, for a harness step
     that runs a request with no held samples. ``request`` is the training request that
     the data carries, or None. The constructor refuses other sample types.
-    Purpose: ``Jobs.make_job_data`` makes it, and the training component
+    Purpose: control's trainer makes it, and the training component
     (``TrainingJob.data``) or the harness backend reads it. The consuming
     algorithm decides which sample kinds it supports and refuses the others
     explicitly.
 
-    One job's data holds samples of one kind: ``Jobs.job_parameters`` and the job data directory refuse data
+    One job's data holds samples of one kind: the job data directory refuses data
     with both trajectories and tasks. The component reads the samples from that directory
     (``reef.storage.data.job_data``), so they must hold only JSON values (``to_dict``).
     """
@@ -115,8 +114,6 @@ class JobData:
                 if request_value is None
                 else TrainingRequest.from_json(request_value, request_id=request_value["id"])
             )
-            if value.get("written_samples") is not None:
-                raise ValueError("read a written batch summary with StoredJobData.from_dict")
             return cls(
                 value["data_id"],
                 tuple(samples),
@@ -167,8 +164,7 @@ class JobOutcome:
     ``finished`` or ``failed``; ``metrics`` is the component's telemetry for the whole job, a mapping that
     encodes as JSON and that Reef records without reading, such as a task job's ``rollout_rewards``;
     ``error`` is a non-empty string exactly when ``event`` is ``failed``. Purpose: the weight trainer's job
-    loop makes it when it commits a job's end and keeps the last one in its state; the trainer's record selection gives it to
-    the samples class's stage (``SampleStage.job_ended``).
+    loop makes it when it commits a job's end and keeps the last one in its state.
     """
 
     job_id: str

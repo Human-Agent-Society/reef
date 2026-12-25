@@ -15,9 +15,6 @@ from reef.core.trajectory.rendering import trained_turns
 from reef.core.trajectory.streams import recorded_response
 from reef.inference.api.streaming import stream_record
 from reef.protocol.records import AgentRecord, RequestType
-from reef.samples.context import PipelineContext
-from reef.samples.reports import ReportSamples
-from reef.samples.trajectories import TrajectorySamples
 
 DIALECTS = ("chat", "messages", "responses")
 
@@ -121,21 +118,6 @@ def test_a_reply_cut_before_its_first_token_adds_no_step(dialect: str) -> None:
 
 
 @pytest.mark.parametrize("dialect", DIALECTS)
-def test_the_run_and_the_trajectory_train_the_same_replies(dialect: str) -> None:
-    calls = interrupted_conversation(dialect)
-    context = PipelineContext(scenario="s")
-    stage = TrajectorySamples.from_config({}, context=context, environ={}).make_stage(context)
-    for record in calls:
-        stage.push(record)
-    stage.advance(float("inf"))
-    (ready,) = stage.take_ready_units()
-    ((set_id, (sample,)),) = ready.samples
-    assert set_id == "last" and sample.source_agent_record_ids == ("first", "last")
-    assert turns_of(sample.trajectory) == turns_of(make_trajectory(calls).trajectory)
-    assert stage.releasable_record_ids() == {"cut"}
-
-
-@pytest.mark.parametrize("dialect", DIALECTS)
 def test_a_reply_that_the_client_kept_only_the_start_of_is_context(dialect: str) -> None:
     """A proxy that reads an answer to its end after the client left gives Reef a finished reply."""
     first, _, last = interrupted_conversation(dialect)
@@ -176,43 +158,6 @@ def test_a_reply_whose_tool_call_the_client_did_not_get_is_context() -> None:
 
     assert trained(message) == [1, 3]
     assert trained({"role": "assistant", "content": "Let me look."}) == [3]
-
-
-def test_a_run_that_ends_at_an_interrupted_reply_trains_the_calls_before_it() -> None:
-    context = PipelineContext(scenario="s")
-    stage = TrajectorySamples.from_config({}, context=context, environ={}).make_stage(context)
-    for record in interrupted_conversation("chat")[:2]:
-        stage.push(record)
-    stage.advance(float("inf"))
-    (ready,) = stage.take_ready_units()
-    assert [set_id for set_id, _ in ready.samples] == ["first"]
-    assert stage.releasable_record_ids() == {"cut"}
-
-
-@pytest.mark.parametrize(("end", "sources"), [("last", ("first", "last", "report")), ("cut", None)])
-def test_a_report_trains_past_an_interrupted_call_but_not_on_one(end: str, sources: tuple[str, ...] | None) -> None:
-    context = PipelineContext(scenario="s")
-    stage = ReportSamples(context).make_stage(context)
-    for record in interrupted_conversation("chat"):
-        stage.push(record)
-    stage.push(
-        AgentRecord.create(
-            agent_record_id="report",
-            scenario="s",
-            request_type=RequestType.REPORT,
-            payload={"score": 1.0, "references": [end]},
-        )
-    )
-    ready = stage.take_ready_units()
-    assert [sample.source_agent_record_ids for unit in ready for _, (sample,) in unit.samples] == (
-        [] if sources is None else [sources]
-    )
-    for unit in ready:
-        # One write stores the samples and ends the interrupted call.
-        assert unit.unit.consumed_ids() == {"first", "cut", "last", "report"}
-        stage.consume(unit.unit)
-    # The interrupted call is released with the report, though its sample does not name it.
-    assert stage.releasable_record_ids() == {"first", "cut", "report", *([] if end == "cut" else ["last"])}
 
 
 def test_an_unfinished_reply_keeps_only_its_whole_tool_calls() -> None:

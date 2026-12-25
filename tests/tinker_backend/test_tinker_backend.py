@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 import yaml
 from tests.support.coordination import memory_coordination
-from tests.support.job_data import job_data_ref
+from tests.support.job_data import content_job_id, job_data_ref
 from tests.support.local_rounds import run_rounds
 from tests.support.round_scripts import TOKEN
 from tests.support.served_app import Served
@@ -35,7 +35,6 @@ from reef.core.evaluation.policy import PolicyModel
 from reef.core.plugins import class_reference
 from reef.core.serving import ServedArtifact
 from reef.core.snapshot import RootSource
-from reef.core.work.jobs import job_id_for
 from reef.deploy import orchestrator
 from reef.deploy.training import local_model_required
 from reef.inference.tinker import TINKER_URL, TinkerInferenceRuntime
@@ -184,7 +183,7 @@ def submit(component, data, objective_name, *, start=None, schedule=None, **para
         **parameters,
     }
     start = component.base_start if start is None else start
-    job_id = job_id_for(component.facts.name, start, data.to_dict()["samples"], parameters)
+    job_id = content_job_id(component.facts.name, start, data.to_dict()["samples"], parameters)
     component.submit(TrainingJob(job_id, component.facts.name, start, job_data_ref(data), parameters, scenario="s"))
     return job_id
 

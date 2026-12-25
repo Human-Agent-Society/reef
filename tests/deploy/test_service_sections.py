@@ -40,7 +40,7 @@ def test_from_sections_round_trips_with_flat_service_settings() -> None:
         training=TrainingSection(training_max_jobs=2),
         teacher=TeacherSection(teacher_model_path="/models/teacher", teacher_num_gpus=2),
         storage=StorageSection(work_max_attempts=5),
-        data=DataSection(data_url="http://127.0.0.1:9100"),
+        data=DataSection(max_task_archive_bytes=4096),
         evaluation=EvaluationSection(evaluation_max_sandboxes=8),
     )
     assert settings.server.host == "127.0.0.1"
@@ -49,7 +49,7 @@ def test_from_sections_round_trips_with_flat_service_settings() -> None:
     assert settings.training.training_max_jobs == 2
     assert settings.teacher.teacher_model_path == "/models/teacher"
     assert settings.storage.work_max_attempts == 5
-    assert settings.data.data_url == "http://127.0.0.1:9100"
+    assert settings.max_task_archive_bytes == settings.data.max_task_archive_bytes == 4096
     assert settings.evaluation.evaluation_max_sandboxes == 8
     assert dataclasses.asdict(settings)["port"] == 9001
     assert dataclasses.replace(settings, port=9002).server.port == 9002

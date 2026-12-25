@@ -18,12 +18,4 @@ from it.
   ``ArtifactEvaluated`` with ``Activate`` or ``KeepInactive`` (``reef.core.activation``). The committer and the
   evaluation results act on its answer. The built-in rules live in ``reef.evaluation``.
 - ``errors`` holds the errors of recipes.
-
-The other modules run the jobs of training requests inside control's trainers:
-
-- ``stages`` holds ``PipelineSettings``, the samples class and the jobs class of a trainer with their configs.
-- ``classic`` holds ``ClassicRecipe``: those classes through the decision interface. Control's training pipeline runs
-  every trainer through it.
-- ``interface`` holds the decision interface of RFC #1861: the events that control gives, the decisions that it gets
-  back, and the job plan.
 """

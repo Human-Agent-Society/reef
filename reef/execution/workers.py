@@ -72,9 +72,6 @@ def forget_requeue_schedule(key: int, schedule: RequeueSchedule) -> None:
 #: The services of a deployment. ``reef serve --service NAME`` runs one in a process; the one-process layout runs
 #: all of them in one process, on the same interfaces.
 SERVICE_NAMES = ("control", "inference", "training", "evaluation", "data", "harness")
-#: The names that a queue contract and a queue token can hold: the services, and ``samples``, whose items the queue
-#: ``samples`` still defines although no service of its own runs them.
-QUEUE_ROLES = (*SERVICE_NAMES, "samples")
 
 
 def service_names(names: object) -> frozenset[str]:
@@ -893,7 +890,6 @@ class ServiceWorkers:
 
 
 __all__ = [
-    "QUEUE_ROLES",
     "SERVICE_NAMES",
     "ItemAttemptFailedError",
     "ItemDeferredError",

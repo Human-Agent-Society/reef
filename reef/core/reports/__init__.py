@@ -2,8 +2,7 @@
 
 A report is the second thing a harness sends Reef, after the inference it
 refers to (``AgentRecord``). The shared reports live in ``core`` because the service
-validates a report at ingress, the scenario binds its type, the recipe
-declares it, and the samples classes rehydrate it — packages that do not depend
+validates a report at ingress, and the makers of samples read it again — packages that do not depend
 on each other. ``ScoredRolloutReport`` is the shared score-only vocabulary, ``TeacherContextReport`` the shared
 vocabulary of distillation (a rollout and the text its teacher sees);
 method-specific contracts live with their method packages.

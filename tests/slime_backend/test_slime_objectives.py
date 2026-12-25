@@ -54,6 +54,10 @@ class TextEpochsObjective(ExampleObjective):
     supports_multiple_epochs = "yes"  # type: ignore[assignment]
 
 
+class LaggedObjective(ExampleObjective):
+    max_artifact_lag = 2
+
+
 def plain_preparation(batch, state):
     return TrainingSignal("skip", state)
 
@@ -112,6 +116,7 @@ def test_a_class_reference_resolves_without_any_table():
         ("SlimeAlgorithm", "names an abstract class"),
         ("NamelessObjective", "non-empty name"),
         ("TextEpochsObjective", "supports_multiple_epochs as a bool"),
+        ("LaggedObjective", "declares max_artifact_lag"),
     ],
 )
 def test_a_reference_to_no_valid_objective_is_refused(reference, message):
@@ -165,9 +170,8 @@ def test_a_distillation_algorithm_is_a_built_in_name(objective, algorithm_class)
     assert loss_family_reference(algorithm) == objective
     assert resolve_loss_family(objective) is resolve_loss_family(BUILTIN_ALGORITHMS[objective])
     assert algorithm.worker_function_problems() == []
-    # A distillation teacher scores the weights that a job starts with: one pass over the data, and on-policy data.
+    # A distillation teacher scores the weights that a job starts with: one pass over the data.
     assert not algorithm.supports_multiple_epochs
-    assert algorithm_class.max_artifact_lag == 0
 
 
 @pytest.mark.parametrize("objective", ["sft", "slime_dataset", "sdft", "opd", "opsd", "sdpo", "tttd", "openclawrl"])

@@ -125,7 +125,7 @@ def test_queue_url_rejects_credentials_and_non_http_targets(url: str) -> None:
         "[]",
         '{"control":"first","control":"second"}',
         '{"unknown":"secret"}',
-        '{"control":"same","samples":"same"}',
+        '{"control":"same","training":"same"}',
         '{"control":"public-service-token"}',
         '{"control":null}',
         "not-json",
@@ -138,6 +138,16 @@ def test_data_queue_credentials_are_explicit_and_separate(tokens: str) -> None:
             public_tokens=("public-service-token",),
         )
     assert data_queue_settings({}, public_tokens=()) is None
+
+
+@pytest.mark.parametrize("role", ["contrl", "samples"])
+def test_an_unknown_role_beside_a_known_one_stops_the_start_and_the_error_names_the_roles(role: str) -> None:
+    tokens = {"control": "control-token", role: "other-token"}
+    with pytest.raises(ValueError, match="unknown service role; the roles are control, inference, training") as error:
+        data_queue_settings(
+            {"REEF_QUEUE_DEPLOYMENT": "example", "REEF_QUEUE_TOKENS": json.dumps(tokens)}, public_tokens=()
+        )
+    assert "other-token" not in str(error.value)
 
 
 @pytest.mark.parametrize("service", ["control", "evaluation", "harness"])
@@ -406,7 +416,7 @@ def test_dispatcher_setup_failure_closes_both_queue_resources(tmp_path: Path, mo
     assert coordination.database.closed
     assert coordination.database.queue.http.client.is_closed
     with pytest.raises(ReefError, match="closed"):
-        local_queue.items("samples")
+        local_queue.items("jobs")
 
 
 class ClosingResource(CoordinationResource):

@@ -31,7 +31,7 @@ from reef.core.evaluation.calls import (
 from reef.core.model_calls import CallSummary
 from reef.core.records_types import RecordLoss
 from reef.core.trajectory.index import RecordLink, TrajectoryIndex, call_key, trajectory_calls
-from reef.core.work.data import INSTANCE_ID_PATTERN, MAX_QUERY_LIMIT
+from reef.core.work.data import INSTANCE_ID_PATTERN, ITEM_KINDS, MAX_QUERY_LIMIT
 from reef.deploy.server.startup import build_dispatcher
 from reef.protocol.base import ReefError, canonical_json
 from reef.protocol.records import AgentRecord, RequestType
@@ -1219,7 +1219,7 @@ def test_a_deleted_item_leaves_every_read_until_a_restore_brings_it_back(store):
         "acme", [trajectory("t1", "one", trajectory_sets=["week-1"], scenarios={"coding": "train"})]
     )
     store.holds.hold("acme", "review", "trajectory_set", "week-1", "train")
-    last_use = store.uses.last_sequence("acme", "coding")
+    last_use = last_use_sequence(store, "coding")
     started = time.time()
 
     assert store.delete("acme", "t1") is True
@@ -2343,6 +2343,13 @@ def benchmark_task(tmp_path, name: str, *benchmarks: str, **metadata) -> NewItem
     return NewItem(name, directory, {"kind": "task", "benchmarks": list(benchmarks), **metadata})
 
 
+def last_use_sequence(store, scenario: str) -> int:
+    """The sequence of the newest use by ``scenario`` of an item of acme, or 0 when it has none."""
+    uses = store.uses.page("acme", scenario, kinds=ITEM_KINDS, content=False)
+    assert len(uses) < MAX_QUERY_LIMIT, "the page holds every use"
+    return uses[-1].sequence if uses else 0
+
+
 def uses_of(store, scenario: str, after: int = 0, kind: str = "task") -> list[tuple[str, str, str | None]]:
     """Each use by ``scenario`` of an item of ``kind`` of acme after ``after``, in use order: item, split, held set."""
     uses = store.uses.page("acme", scenario, kinds=(kind,), after=after, content=False)
@@ -2367,9 +2374,9 @@ def test_a_scenario_that_holds_a_benchmark_uses_its_tasks_without_a_write_to_the
     assert store.holds.holders("acme", "benchmark", ["math", "lists"]) == ("coding",)
     assert store.holds.holders("acme", "trajectory_set", ["math"]) == ()
     # The same hold again changes nothing, and another owner's scenario holds nothing of acme.
-    last = store.uses.last_sequence("acme", "coding")
+    last = last_use_sequence(store, "coding")
     store.holds.hold("acme", "coding", "benchmark", "math", "train")
-    assert store.uses.last_sequence("acme", "coding") == last
+    assert last_use_sequence(store, "coding") == last
     assert store.holds.hold("other", "coding", "benchmark", "math", "train").item_count == 0
     for arguments in (
         ("coding", "benchmark", "", "train"),
@@ -2392,7 +2399,7 @@ def test_a_task_has_one_use_for_its_own_mark_and_one_for_each_held_benchmark_of_
     assert [item.item_id for item in store.query("acme", ItemFilter(scenario="coding"))] == ["add"]
 
     # A scenario can hold one benchmark in both splits: the holds are apart, and each gives its own use.
-    last = store.uses.last_sequence("acme", "coding")
+    last = last_use_sequence(store, "coding")
     assert store.holds.hold("acme", "coding", "benchmark", "easy", "eval").split == "eval"
     assert uses_of(store, "coding", after=last) == [("add", "eval", "easy")]
     assert [(hold.name, hold.split) for hold in store.holds.of_scenario("acme", "coding")] == [
@@ -2416,7 +2423,7 @@ def test_a_task_that_joins_or_leaves_a_held_benchmark_joins_or_leaves_the_scenar
     store.create("acme", [benchmark_task(tmp_path, "add", "math"), benchmark_task(tmp_path, "sort")])
     store.holds.hold("acme", "coding", "benchmark", "math", "train")
     store.holds.hold("acme", "review", "benchmark", "math", "eval")
-    last = store.uses.last_sequence("acme", "coding")
+    last = last_use_sequence(store, "coding")
 
     # A patch of the benchmarks and a new item both give the holding scenarios a use, after the earlier uses.
     store.update("acme", ["sort"], {"benchmarks": ["math", "lists"]})
@@ -2450,7 +2457,7 @@ def test_a_task_that_joins_or_leaves_a_held_benchmark_joins_or_leaves_the_scenar
     assert ("add", "train", "math") not in uses_of(store, "coding")
     assert [use[0] for use in uses_of(store, "review")] == ["sort", "mul"]
     # A deleted item and replaced files: the uses end, or begin again.
-    last = store.uses.last_sequence("acme", "coding")
+    last = last_use_sequence(store, "coding")
     changed = tmp_path / "changed" / "mul"
     changed.mkdir(parents=True)
     (changed / "instruction.md").write_text("Multiply.\n")
@@ -2510,7 +2517,7 @@ def test_a_scenario_that_holds_a_trajectory_set_uses_its_trajectories(store, tmp
     assert uses_of(store, "coding") == [] and store.read("acme", "t1").scenarios == {}
 
     # A trajectory joins the set by a patch or by its create, and leaves it with another set.
-    last = store.uses.last_sequence("acme", "coding")
+    last = last_use_sequence(store, "coding")
     store.update("acme", ["t3"], {"trajectory_sets": ["day-1"]})
     store.create("acme", [trajectory("t4", "four", trajectory_sets=["day-1"])])
     assert uses_of(store, "coding", after=last, kind="trajectory") == [
@@ -2554,7 +2561,7 @@ def test_a_scenario_that_holds_a_collection_follows_the_benchmarks_of_the_collec
     assert store.holds.holders("acme", "collection", ["coding"]) == ()
 
     # A benchmark that joins the collection under it joins the scenario, in the split of the hold.
-    last = store.uses.last_sequence("acme", "review")
+    last = last_use_sequence(store, "review")
     store.task_collections.write("acme", TaskCollection("coding", benchmarks=("lite", "full")))
     assert uses_of(store, "review", after=last) == [("sort", "eval", "full")]
     # A task that joins a held benchmark joins the scenario too.
@@ -2566,9 +2573,9 @@ def test_a_scenario_that_holds_a_collection_follows_the_benchmarks_of_the_collec
 
     # A benchmark that the scenario holds itself and through the collection gives one use. The release of the
     # collection keeps the benchmark that the scenario holds itself, and a hold in the other split is apart.
-    last = store.uses.last_sequence("acme", "review")
+    last = last_use_sequence(store, "review")
     store.holds.hold("acme", "review", "benchmark", "full", "eval")
-    assert store.uses.last_sequence("acme", "review") == last
+    assert last_use_sequence(store, "review") == last
     store.holds.hold("acme", "review", "collection", "coding", "train")
     assert uses_of(store, "review", after=last) == [("sort", "train", "full"), ("mul", "train", "full")]
     assert store.holds.release("acme", "review", "collection", "all", "eval")

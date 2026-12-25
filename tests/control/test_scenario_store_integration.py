@@ -15,11 +15,9 @@ from reef.control.assembly import assemble_dispatcher
 from reef.control.scenario.factory import ScenarioFactory
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.trainers.trainer import Trainer
-from reef.control.trainers.trainer_data import TrainerData
 from reef.core.errors import ScenarioDeletedError
 from reef.core.work.scenario import DELETES_QUEUE
 from reef.protocol.records import AgentRecord, RequestType
-from reef.samples.base import NoSamples
 from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.data.store import DataStore
 from reef.storage.data.tasks import TaskFileStore, TaskStorage
@@ -249,11 +247,11 @@ def test_injected_storage_keeps_records_in_the_data_store_that_retention_prunes(
 def test_failed_construction_closes_injected_store(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure_point: str
 ) -> None:
-    def fail_trainers(*args: object, **kwargs: object) -> NoSamples:
+    def fail_trainers(*args: object, **kwargs: object) -> None:
         raise RuntimeError("injected trainers failure")
 
     if failure_point == "trainers":
-        monkeypatch.setattr(NoSamples, "from_config", fail_trainers)
+        monkeypatch.setattr("reef.control.scenario.factory.build_trainers", fail_trainers)
     factory = OpaqueStorage(tmp_path / "private-store", fail_recovery=failure_point == "recovery")
     dispatcher = assemble_dispatcher(
         backend_factory(tmp_path),
@@ -296,7 +294,7 @@ def test_failed_reload_closes_new_trainer_and_session(tmp_path: Path, monkeypatc
             if failure_point == "binding":
                 patch.setattr(ScenarioFactory, "scenario_binding", fail_restore)
             else:
-                patch.setattr(TrainerData, "restore_consumed_records", fail_restore)
+                patch.setattr(Trainer, "restore_consumed_records", fail_restore)
             with pytest.raises(RuntimeError, match=f"injected {failure_point} failure"):
                 dispatcher.lifecycle.registry.reload("math")
         assert dispatcher.lifecycle.registry.get_or_create("math") is current

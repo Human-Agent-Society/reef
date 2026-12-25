@@ -297,8 +297,8 @@ class CommitArtifacts:
             commit_number=commit_number,
             algorithm_state=prepared.algorithm_state,
             record_progress=RecordProgress(
-                high_water_sequence=prepared.high_water_sequence,
-                high_water_offset=prepared.high_water_offset,
+                high_water_sequence=0,
+                high_water_offset=0,
                 consumed_ids=prepared.consumed_ids,
             ),
             metrics=prepared.metrics,

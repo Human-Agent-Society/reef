@@ -1,17 +1,13 @@
-"""Split generated tasks into a train split and an eval split by the records they came from.
+"""The split of Harbor tasks into train and eval tasks, saved as a manifest file.
 
-Two tasks made from a shared agent record go to the same split, so nothing
-the train split saw comes back, reworded, in the evaluation. A task keeps its
-split after it gets one. A split can be saved as a manifest file, which the
-rollout runner and the harness evaluation read.
+A task import, the rollout runner and the harness evaluation read a manifest, which names the tasks of each split.
 """
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -24,10 +20,6 @@ MANIFEST_KEYS = ("version", "seed", "eval_fraction", "train", "eval")
 
 class TaskSplitError(ReefError):
     """A split request or manifest that cannot be honored."""
-
-
-class TaskSplitConflictError(TaskSplitError):
-    """New tasks share source records with tasks in the train split and with tasks in the eval split."""
 
 
 @dataclass(frozen=True)
@@ -68,22 +60,6 @@ def checked_split(split: str, names: object) -> tuple[str, ...]:
     return tuple(sorted(listed))
 
 
-def checked_source_records(sources: Mapping[str, Iterable[str]]) -> dict[str, tuple[str, ...]]:
-    """Check that ``sources`` maps task names to record ids, and return each task's ids as a tuple."""
-    if not isinstance(sources, Mapping) or any(not isinstance(name, str) or not name for name in sources):
-        raise TaskSplitError("sources must map non-empty task names to their record ids")
-    record_ids_by_task: dict[str, tuple[str, ...]] = {}
-    for name, record_ids in sources.items():
-        try:
-            listed = tuple(record_ids)
-        except TypeError:
-            raise TaskSplitError(f"sources of {name!r} must be a sequence of non-empty record ids") from None
-        if isinstance(record_ids, str) or any(not isinstance(record_id, str) or not record_id for record_id in listed):
-            raise TaskSplitError(f"sources of {name!r} must be a sequence of non-empty record ids")
-        record_ids_by_task[name] = listed
-    return record_ids_by_task
-
-
 def read_split_manifest(path: Path) -> TaskSplit:
     """Read the split manifest at ``path``: a JSON object with the keys ``MANIFEST_KEYS``."""
     try:
@@ -114,27 +90,6 @@ def read_split_manifest(path: Path) -> TaskSplit:
         raise TaskSplitError(f"{path}: {exc}") from exc
 
 
-def task_groups(record_ids_by_task: Mapping[str, Iterable[str]]) -> list[list[str]]:
-    """Connected components of tasks over shared record ids, each sorted by name."""
-    parent: dict[str, str] = {name: name for name in record_ids_by_task}
-
-    def find(name: str) -> str:
-        while parent[name] != name:
-            parent[name] = parent[parent[name]]
-            name = parent[name]
-        return name
-
-    owner: dict[str, str] = {}
-    for name in sorted(record_ids_by_task):
-        for record_id in record_ids_by_task[name]:
-            first = owner.setdefault(record_id, name)
-            parent[find(name)] = find(first)
-    members: dict[str, list[str]] = {}
-    for name in sorted(record_ids_by_task):
-        members.setdefault(find(name), []).append(name)
-    return [sorted(group) for group in members.values()]
-
-
 def manifest_task_paths(manifest_path: Path, root: Path, split: str) -> tuple[Path, ...]:
     """The task directories one split of a manifest names under ``root``, each read back before it is trusted."""
     if split not in ("train", "eval"):
@@ -150,52 +105,3 @@ def manifest_task_paths(manifest_path: Path, root: Path, split: str) -> tuple[Pa
             raise TaskSplitError(f"{manifest_path}: {split} task {name!r}: {exc}") from exc
         paths.append(path)
     return tuple(paths)
-
-
-def extend_split_by_source(
-    *,
-    previous: TaskSplit,
-    previous_sources: Mapping[str, Iterable[str]],
-    sources: Mapping[str, Iterable[str]],
-) -> TaskSplit:
-    """Assign new tasks to a split and keep the split of each assigned task.
-
-    Tasks that share a source record form a group. A group with assigned
-    tasks in one split adds its new tasks to that split. A group with assigned
-    tasks in both splits raises ``TaskSplitConflictError``. A group with no
-    assigned task goes to eval when a seeded hash of its record ids falls
-    below ``eval_fraction``. The hash does not depend on the other groups, so
-    a split that grows one task at a time keeps the expected eval fraction.
-    """
-    existing_names = set(previous.train) | set(previous.eval)
-    if set(previous_sources) != existing_names:
-        raise TaskSplitError("previous_sources must describe exactly the previously assigned tasks")
-    if existing_names & set(sources):
-        raise TaskSplitError("new sources must not replace an existing task's source references")
-    combined = checked_source_records(sources={**previous_sources, **sources})
-    training = set(previous.train)
-    evaluation = set(previous.eval)
-    for group in task_groups(combined):
-        new_names = set(group) - existing_names
-        if not new_names:
-            continue
-        has_training = bool(training.intersection(group))
-        has_evaluation = bool(evaluation.intersection(group))
-        if has_training and has_evaluation:
-            raise TaskSplitConflictError(f"split conflict: tasks {sorted(new_names)} connect train and eval sources")
-        if has_evaluation:
-            evaluation.update(new_names)
-        elif has_training:
-            training.update(new_names)
-        else:
-            references = sorted({reference for name in group for reference in combined[name]})
-            identity = {"seed": previous.seed, "sources": references, "task": group[0] if not references else None}
-            digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).digest()
-            draw = int.from_bytes(digest, byteorder="big") / (1 << (len(digest) * 8))
-            if draw < previous.eval_fraction:
-                evaluation.update(new_names)
-            else:
-                training.update(new_names)
-    return TaskSplit(
-        train=tuple(training), eval=tuple(evaluation), seed=previous.seed, eval_fraction=previous.eval_fraction
-    )

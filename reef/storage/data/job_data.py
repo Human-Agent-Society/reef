@@ -58,7 +58,6 @@ from pathlib import Path
 from threading import Condition
 from typing import IO, Any
 
-from reef.core.training_request import TrainingRequest
 from reef.protocol.samples import (
     FILES_DIGEST_PATTERN,
     SAMPLE_KINDS,
@@ -89,79 +88,6 @@ LINE_COUNT_KEY = "line_count"
 REPEAT_KEY = "repeat"
 #: A job data key: the lowercase hexadecimal SHA-256 of the lines of the samples.
 JOB_DATA_KEY_PATTERN = re.compile(r"[0-9a-f]{64}")
-
-
-@dataclass(frozen=True)
-class WrittenSamples:
-    """The samples of one job that its ``JobData`` does not hold, because they are already in its data directory.
-
-    Values: ``kind`` is the one kind of every sample, or None when the job has no sample. ``count`` is their
-    number, a non-negative int, and it is 0 exactly when ``kind`` is None.
-
-    Purpose: the training pipeline sets ``StoredJobData.written_samples`` when it writes a job's samples in batches, so
-    that it holds one batch and not the job (``reef.control.trainers.pipeline``). ``Jobs.job_parameters`` reads the kind
-    from it, since it cannot read the samples.
-    """
-
-    kind: SampleKind | None
-    count: int
-
-    def __post_init__(self) -> None:
-        if self.kind is not None and self.kind not in SAMPLE_KINDS:
-            raise ValueError(f"WrittenSamples.kind must be one of {SAMPLE_KINDS} or None")
-        if isinstance(self.count, bool) or not isinstance(self.count, int) or self.count < 0:
-            raise ValueError("WrittenSamples.count must be a non-negative int")
-        if (self.count == 0) != (self.kind is None):
-            raise ValueError("WrittenSamples.count is 0 exactly when its kind is None")
-
-    def to_dict(self) -> dict[str, Any]:
-        """``{kind, count}``: the value as JSON values, which ``StoredJobData.to_dict`` holds under ``written_samples``."""
-        return {"kind": self.kind, "count": self.count}
-
-
-@dataclass(frozen=True)
-class StoredJobData(JobData):
-    """Job data for a batch pipeline whose samples already live in a directory.
-
-    The job still observes the original count and kind. Holding a second
-    in-memory copy would defeat batching.
-    """
-
-    written_samples: WrittenSamples = field(kw_only=True)
-
-    def __post_init__(self) -> None:
-        super().__post_init__()
-        if not isinstance(self.written_samples, WrittenSamples):
-            raise TypeError("StoredJobData requires a WrittenSamples summary")
-        if self.samples:
-            raise ValueError("JobData holds its samples or names the written ones, not both")
-
-    @property
-    def sample_count(self) -> int:
-        return self.written_samples.count
-
-    @property
-    def sample_kind(self) -> SampleKind | None:
-        return self.written_samples.kind
-
-    def to_dict(self) -> dict[str, Any]:
-        return {**super().to_dict(), "written_samples": self.written_samples.to_dict()}
-
-    @classmethod
-    def from_dict(cls, value: Mapping[str, Any]) -> StoredJobData:
-        """Read the persisted batch summary, including selections made before a retry."""
-        try:
-            summary = value["written_samples"]
-            body = value["request"]
-            request = None if body is None else TrainingRequest.from_json(body, request_id=body["id"])
-            return cls(
-                value["data_id"],
-                tuple(sample_from_dict(item) for item in value["samples"]),
-                request=request,
-                written_samples=WrittenSamples(summary["kind"], summary["count"]),
-            )
-        except (KeyError, TypeError, AttributeError) as exc:
-            raise ValueError(f"malformed job data: {exc!r}") from exc
 
 
 @dataclass(frozen=True)
@@ -379,7 +305,7 @@ def write_job_data_rows(rows: Iterable[Sample], directory: Path) -> WrittenJobDa
 
     The function holds one row at a time, so its memory does not grow with the number of rows. It reads ``rows``
     once, and writes the lines and the key of the directory in that one pass. A caller that selects a job's samples
-    in batches gives an iterator of them and holds one batch (``reef.control.trainers.pipeline``).
+    in batches gives an iterator of them and holds one batch.
 
     The function writes a sibling temporary directory and renames it, so a reader never sees part of a directory.
     ``ValueError`` for rows of both kinds of samples, or for a task whose directory the task file store does not
@@ -421,7 +347,7 @@ class SampleBatches(ABC):
     ``read_repeats(index)`` returns the number of times that the job trains each of them, in the same order, or None
     when it trains each once. Reads of different batches can run at once, each in its own thread.
 
-    Purpose: the training pipeline makes it from the plan of a job (``reef.control.trainers.pipeline``), and
+    Purpose: control's trainer makes it from the samples of a request (``RequestBatches``), and
     ``write_job_data_batches`` reads each batch once.
     """
 

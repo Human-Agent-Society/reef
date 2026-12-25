@@ -6,7 +6,6 @@ import dataclasses
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
-from enum import Enum
 from pathlib import Path
 from typing import Any, Literal, get_args
 
@@ -23,11 +22,11 @@ class TrajectorySample:
     Values: ``trajectory`` is a mapping with an ``ATIF-v`` ``schema_version``,
     an ``agent`` object and a non-empty ``steps`` list. ``group_id`` is None or
     a string. ``source_agent_record_ids`` is a tuple of the non-empty IDs of
-    the agent records the trajectory came from. Purpose: the samples
-    stage makes the value, and the training component reads it.
+    the agent records the trajectory came from. Purpose: control
+    makes the value, and the training component reads it.
 
     The document is the single source of trajectory data. Reef-specific feedback, captured provider records and
-    the training fields live in ``extra.reef``. A sample that a samples class makes carries no tokens: the
+    the training fields live in ``extra.reef``. A sample that a round registers carries no tokens: the
     training component renders it (``reef.core.trajectory.rendering``) and writes the tokens into ``training``. A task
     rollout of a training component carries the exact tokens that its engine sampled. Full ATIF validation and
     algorithm-required fields belong to the consumer. A ``group_id`` names the comparison group of the trajectory
@@ -60,8 +59,8 @@ class TrajectorySample:
         Among its fields: ``reward`` and ``feedback``, the supplied or computed training signal;
         ``source_agent_record_id``, the primary source record; ``records``, the summary of each captured call
         (``reef.core.trajectory.atif.call_summary``); ``teacher`` and ``teacher_candidates``, the teacher requests of a
-        distillation stage (``reef.core.trajectory.rendering``); ``max_tokens``, the longest sample, in tokens, that a
-        stage lets train; and ``training``.
+        distillation job (``reef.core.trajectory.rendering``); ``max_tokens``, the longest sample, in tokens, that a
+        recipe lets train; and ``training``.
         """
         extra = self.trajectory.get("extra") or {}
         if not isinstance(extra, Mapping):
@@ -74,8 +73,7 @@ class TrajectorySample:
     @property
     def policy_sampled(self) -> bool:
         """Whether a model sampled the turns that train: False when ``extra.reef.policy_sampled`` is false, as for a
-        fixed target such as a demonstration, else True. A sample that a model did not sample never goes stale
-        (``reef.samples.staleness.lags_behind``)."""
+        fixed target such as a demonstration, else True."""
         return self.metadata.get("policy_sampled", True) is not False
 
     @property
@@ -93,8 +91,7 @@ class TrajectorySample:
     def artifact_id(self) -> str | None:
         """The artifact that produced the trajectory: ``training.artifact_id``, which a rollout of a training component
         names, else the ``artifact_id`` of the last call that the trajectory recorded (``extra.reef.records``), or
-        None when it names none, as an upload does. The staleness check of control's trainers reads it
-        (``reef.samples.staleness.lags_behind``)."""
+        None when it names none, as an upload does. A training backend records it with each row."""
         named = self.training.get("artifact_id")
         if isinstance(named, str) and named:
             return named
@@ -124,7 +121,7 @@ class TaskFiles:
 
     Values: ``partition`` is the non-empty name of the store's partition that keeps the directory, and ``digest`` the
     non-empty digest of its files. Purpose: the code that takes a task's directory from the store makes the value
-    (``reef.storage.scenario.samples``, ``reef.samples.generated_tasks``). A job data directory names a task by it, and a
+    (``reef.storage.scenario.samples``). A job data directory names a task by it, and a
     reader gives it back to the store for the directory (``reef.storage.data.job_data``).
     """
 
@@ -145,7 +142,7 @@ class TaskSample:
     the non-empty IDs of the agent records the task came from, and
     ``metadata`` a mapping. ``files`` names the directory in the task file store, or is None for a directory that
     the store does not keep; ``task_path`` is then the only place of the files, and the sample cannot go into a job
-    data directory. Purpose: the samples class makes the value,
+    data directory. Purpose: the sample store makes the value,
     and a training component that runs task jobs reads it.
 
     The path is resolved in the consuming algorithm's execution environment;
@@ -169,46 +166,9 @@ class TaskSample:
 
 
 #: One sample of job data: a trajectory that trains as it is, or a Harbor task that the training component rolls
-#: out. The samples class makes samples, ``job_samples`` and ``buffer_size`` count them, and
-#: ``JobData.samples`` holds them.
+#: out. ``JobData.samples`` holds them.
 Sample = TrajectorySample | TaskSample
 SAMPLE_KINDS: tuple[SampleKind, ...] = get_args(SampleKind)
-
-
-class SampleStatus(Enum):
-    """What the stage made of a record set. The status settles all records of the set together."""
-
-    #: The set has one or more samples. Its records wait in one record set unit until the pipeline stores them.
-    READY = "ready"
-    #: The set has no sample and cannot train. The stage ends its records.
-    SKIPPED = "skipped"
-
-
-@dataclass(frozen=True)
-class SampleResult:
-    """The samples made from one record set, and what the stage does with the set.
-
-    Values: a ``READY`` result holds one or more samples. A ``SKIPPED`` result holds no sample. The constructor
-    checks both.
-    Purpose: ``Samples.make_samples`` returns it, and ``SampleStage.form`` reads it.
-    """
-
-    status: SampleStatus
-    samples: tuple[Sample, ...] = ()
-
-    def __post_init__(self) -> None:
-        if (self.status is SampleStatus.READY) != bool(self.samples):
-            raise ValueError("a READY result holds one or more samples, and a SKIPPED result holds no sample")
-
-    @classmethod
-    def ready(cls, samples: tuple[Sample, ...]) -> SampleResult:
-        """The set trains as ``samples``."""
-        return cls(SampleStatus.READY, samples)
-
-    @classmethod
-    def skipped(cls) -> SampleResult:
-        """The set cannot train. The stage ends its records."""
-        return cls(SampleStatus.SKIPPED)
 
 
 def check_record_ids(record_ids: tuple[str, ...]) -> None:
@@ -257,4 +217,4 @@ def sample_from_dict(value: Mapping[str, Any]) -> Sample:
     raise ValueError(f"unknown job data sample kind {value['kind']!r}")
 
 
-__all__ = ["Sample", "SampleKind", "SampleResult", "SampleStatus", "TaskFiles", "TaskSample", "TrajectorySample"]
+__all__ = ["Sample", "SampleKind", "TaskFiles", "TaskSample", "TrajectorySample"]

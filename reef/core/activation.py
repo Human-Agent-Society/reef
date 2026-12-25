@@ -54,7 +54,7 @@ class ArtifactMade:
     """Training made an artifact: ``artifact_id`` is the non-empty ID by which control names it while it decides, and
     ``made`` what changed (``MadeArtifact``). Control decides before it publishes the artifact, so for a training
     step's artifact the ID names the commit (``<scenario>:commit:<number>``). ``request_id`` is the non-empty ID of
-    the training request whose job made the artifact, or None for an automatic job. ``to_json`` is the event as a JSON
+    the training request whose job made the artifact, or None for a job without one. ``to_json`` is the event as a JSON
     object with its ``kind``. Purpose: the scenario's committer gives it to ``ScenarioActivation.handle``."""
 
     kind: ClassVar[str] = "artifact_made"
@@ -82,7 +82,7 @@ class ArtifactEvaluated:
     """An evaluation of an artifact finished: ``artifact_id`` is its non-empty ID, ``evaluation`` its scores, and
     ``mean_score`` the evaluation's mean score by its request's weighting (a collection weights its benchmarks), a
     finite number, or None when no rollout has a score. ``request_id`` is the non-empty ID of the training request whose
-    job made the artifact, or None for an artifact of an automatic job or of no job. ``source_uri`` is the non-empty
+    job made the artifact, or None for an artifact of no job. ``source_uri`` is the non-empty
     URI from which the artifact was imported, or None for an artifact of no import. ``to_json`` is the event as a JSON
     object with its ``kind``. Purpose: the evaluation results give it to ``ScenarioActivation.handle``."""
 

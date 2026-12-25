@@ -74,7 +74,9 @@ def remove_during_cycle(dispatcher, monkeypatch, *, deleted):
     current = registry.require("s")
     cancelled = []
     loop = SimpleNamespace(component=SimpleNamespace(cancel=cancelled.append))
-    trainer = SimpleNamespace(trains=True, submitted_request_id=None, job_loop_required=lambda: loop)
+    trainer = SimpleNamespace(
+        trains=True, job_check_waits=False, submitted_request_id=None, job_loop_required=lambda: loop
+    )
 
     def next_commit(component):
         if deleted:

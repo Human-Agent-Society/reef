@@ -20,8 +20,8 @@ This page is generated from ``reef/deploy/server/service_contracts.py`` and ``re
      - Adds work to
    * - `control`_
      - Owns the scenarios: it accepts records and reports, opens and decides the rounds of recipe runs, answers the round routes that their scripts call, turns training requests into jobs, commits new versions, and queues work for the other services.
-     - `samples`_, `training_requests`_, `data_sync`_, `harness_sync`_, `scenario_deletes`_
-     - `serving`_, `samples`_, `training_requests`_, `jobs`_, `training_checks`_, `evaluations`_, `data`_, `recipe_rounds`_, `scenario_deletes`_
+     - `training_requests`_, `data_sync`_, `harness_sync`_, `scenario_deletes`_
+     - `serving`_, `training_requests`_, `jobs`_, `training_checks`_, `evaluations`_, `data`_, `recipe_rounds`_, `scenario_deletes`_
    * - `inference`_
      - Starts the engines for the versions that each scenario serves, answers model requests, and appends a record for each request.
      - `serving`_, `inference-owner`_
@@ -52,8 +52,8 @@ control
 Owns the scenarios: it accepts records and reports, opens and decides the rounds of recipe runs, answers the round routes that their scripts call, turns training requests into jobs, commits new versions, and queues work for the other services.
 
 - **HTTP:** The Reef API: scenarios, records and reports, training requests, artifacts, evaluations and status (HTTP API reference), and the harness routes. In one process with other services, it also answers their routes.
-- **Takes work from:** `samples`_, `training_requests`_, `data_sync`_, `harness_sync`_, `scenario_deletes`_
-- **Adds work to:** `serving`_, `samples`_, `training_requests`_, `jobs`_, `training_checks`_, `evaluations`_, `data`_, `recipe_rounds`_, `scenario_deletes`_
+- **Takes work from:** `training_requests`_, `data_sync`_, `harness_sync`_, `scenario_deletes`_
+- **Adds work to:** `serving`_, `training_requests`_, `jobs`_, `training_checks`_, `evaluations`_, `data`_, `recipe_rounds`_, `scenario_deletes`_
 - **Stores:**
 
   - scenario storage: records, commits, settings and recipe runs
@@ -269,119 +269,6 @@ Hold the inference runtime: only the inference worker that holds this item start
 
 **Result**: an empty object, ``{}``.
 
-``samples``
-~~~~~~~~~~~
-
-The record selections of each trainer, one at a time per trainer, each of which turns new records into samples; the samples of record sets that control formed; and the jobs of a trainer's task generation rounds, one at a time per trainer.
-
-- **Added by:** `control`_
-- **Run by:** `control`_
-
-``record_selection`` items
-^^^^^^^^^^^^^^^^^^^^^^^^^^
-
-Make samples of the records that one trainer has not used yet, and store them as data items of the scenario.
-
-**Payload**
-
-.. container:: config
-
-   ``scenario`` : string
-       the non-empty name of the item's scenario. It is written but not read: readers use the item's scenario, and the key stays so that the stored JSON does not change.
-   ``component`` : string
-       the non-empty name of the trainer's component.
-
-**Result**
-
-.. container:: config
-
-   ``changed`` : boolean
-       whether the selection gave the trainer something new to build a job from: a new stored sample or a new training request. It is true when ``samples_created`` is more than 0.
-   ``background`` : boolean
-       whether background work of the stages still runs, so that the samples service looks again later.
-   ``records_read`` : integer or null
-       the records that the attempt replayed, ignored records included, from 0; null when unavailable.
-   ``samples_created`` : integer or null
-       the samples that the attempt inserted, from 0; null when unavailable.
-   ``due_in_seconds`` : number or null
-       the seconds, finite and from 0, until a set that waits for time alone is due, such as a trajectory at the end of its idle time; null when no set waits for time.
-   ``record_sequences`` : list of integer or null
-       ``[first, last]``, the first and last data sequence of the scenario's own records that the attempt read, with ``1 <= first <= last``; null when it read none of them.
-
-``make_samples`` items
-^^^^^^^^^^^^^^^^^^^^^^
-
-Make the samples of record sets that control formed, with the class that the item names.
-
-**Payload**
-
-.. container:: config
-
-   ``component`` : string
-       the non-empty name of the trainer's component.
-   ``trainer`` : string
-       the trainer's key in its scenario: empty for a scenario with one trainer, else ``component``. The class reads the task stores and the samples of that trainer.
-   ``samples`` : string
-       the class that makes the samples, as ``package.module:ClassName``.
-   ``samples_config`` : object
-       the config that the class parses in ``Samples.from_config``.
-   ``report_type`` : string or null
-       the class that reads the reports, as ``package.module:ClassName``; null for none.
-   ``sets`` : list of object
-       one or more ``SetToMake`` with distinct set IDs.
-   ``source`` : string or null, optional
-       the digest of the uploaded source that holds the class; null or absent for an installed class.
-
-**Result**
-
-.. container:: config
-
-   ``sets`` : list of object
-       one ``MadeSet`` for each set of the item's ``SampleWork``, in the same order.
-
-``generate_tasks`` items
-^^^^^^^^^^^^^^^^^^^^^^^^
-
-Run one job of a trainer's task generation rounds: a generation, or a delivery of results to the generator.
-
-**Payload**
-
-.. container:: config
-
-   ``component`` : string
-       the non-empty name of the trainer's component.
-   ``trainer`` : string
-       the trainer's key in its scenario: empty for a scenario with one trainer, else ``component``. The job uses the trainer's task store.
-   ``samples`` : string
-       the class that keeps the tasks and their results, as ``package.module:ClassName``.
-   ``samples_config`` : object
-       the config that the class parses in ``Samples.from_config``.
-   ``report_type`` : string or null
-       the class that reads the reports, as ``package.module:ClassName``; null for none.
-   ``generation`` : integer or null
-       the non-negative number of the generation to run; null for a job that only sends the generator the results that it has not received.
-   ``source_record_ids`` : list of string
-       the distinct IDs of the round's source records, in the order that the generator gets them; empty for a delivery, and for a generation without sources.
-   ``generation_settings`` : object or null
-       the settings of the generation runner. Null, or no key, in an item of an older control, which the service runs with the class of ``samples``.
-
-**Result**
-
-.. container:: config
-
-   ``generation`` : integer or null
-       the generation of the item's ``TaskWork``; null for a delivery.
-   ``is_complete`` : boolean
-       whether the generation is complete in the task store; true for a delivery.
-   ``error`` : string
-       empty, or the failure: of the generation's last attempt for an incomplete generation, why a complete generation ended after its failed attempts, or a delivery to the generator that failed.
-
-Metadata keys:
-
-- ``trigger:<name>``: A number: when the trigger <name> (one of TRIGGERS) first asked for the selection, in seconds since the epoch. The sample processing pages list them, and the samples service drops a deleted scenario when the trigger delete asked.
-- ``progress``: A SelectionProgress: the counts so far of the attempt that runs. The sample processing pages show the counts of the current attempt.
-- ``background_poll_seconds``: A number: the seconds that the selection waited before it looked again at background work. The samples worker doubles it for the next look while nothing changes.
-
 ``training_requests``
 ~~~~~~~~~~~~~~~~~~~~~
 
@@ -461,9 +348,9 @@ Run one training job on the named training component, and record each checkpoint
    ``parameters`` : object
        the job's training parameters.
    ``sources`` : list of object
-       the request's selectors (kind, name and scenario when applicable) with a positive ``count`` each. Absent for automatic jobs, old jobs and requests with no samples.
+       the request's selectors (kind, name and scenario when applicable) with a positive ``count`` each. Absent for old jobs and requests with no samples.
    ``request`` : object, a ``JobRequestSummary``, or null
-       the training request that the job trains; null for a job that the training mode ``auto`` made without a request, and in a job check. Missing reads as null.
+       the training request that the job trains; null for a job that an older Reef made without a request, and in a job check. Missing reads as null.
    ``component`` : string or null
        the non-empty name of the scenario component that the job trains. Missing reads as null.
    ``previous_job_id`` : string or null
@@ -780,7 +667,7 @@ The syncs that the data service asks control for after each data write, one for 
 ``data_sync`` items
 ^^^^^^^^^^^^^^^^^^^
 
-Sync the item's scenario, when it is loaded and has the owner, with the owner's items: wake its trainers, whose record selections read the new and changed items.
+Sync the item's scenario, when it is loaded and has the owner, with the owner's items, and wake its trainers.
 
 **Payload**
 

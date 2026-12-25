@@ -33,16 +33,6 @@ from reef.core.work.evaluation import (
 )
 from reef.core.work.inference import AUTOMATIC_RETRIES, RECOVERY, SERVING_KIND, SERVING_QUEUE, STOP_SERVING_KIND
 from reef.core.work.queue import MAX_LOG_LINES, RUN_SCOPE, QueueContract, WorkItem, WorkLogLine
-from reef.core.work.samples import (
-    BACKGROUND_POLL_METADATA_KEY,
-    PROGRESS_METADATA_KEY,
-    SAMPLES_QUEUE,
-    TRIGGER_METADATA_KEYS,
-    TRIGGER_METADATA_PATTERN,
-    GeneratedTasks,
-    SelectionProgress,
-    TaskWork,
-)
 from reef.core.work.training import (
     ANSWER_READ_KEY,
     ASKED_AT_KEY,
@@ -65,14 +55,13 @@ def checked_metadata(
     updates = object_value(value, "metadata")
     control_only = {DECIDED_STOP_BYPASS_METADATA, RETRY_STOP_REASON_METADATA}
     for key, entry in updates.items():
-        dynamic_trigger = contract.name == SAMPLES_QUEUE and key in TRIGGER_METADATA_KEYS
         if (
-            key in {RUN_SCOPE, RECOVERY, AGENT_CALLS_METADATA, TRIGGER_METADATA_PATTERN}
+            key in {RUN_SCOPE, RECOVERY, AGENT_CALLS_METADATA}
             or (key in control_only and not allow_control_keys)
-            or (key not in contract.metadata and not dynamic_trigger)
+            or key not in contract.metadata
         ):
             raise ValueError(f"metadata key {key!r} is not a worker annotation of {contract.name}")
-        if dynamic_trigger or key in {ASKED_AT_KEY, BACKGROUND_POLL_METADATA_KEY}:
+        if key == ASKED_AT_KEY:
             read_number({key: entry}, key)
         elif key in {AUTOMATIC_RETRIES, SANDBOX_REQUEUE_COUNT_METADATA}:
             read_int({key: entry}, key)
@@ -88,10 +77,6 @@ def checked_metadata(
             read_text({key: entry}, key)
         elif key == STORED_CONTENT_KEY:
             read_texts({key: entry}, key)
-        elif key == PROGRESS_METADATA_KEY and contract.name == SAMPLES_QUEUE:
-            progress = SelectionProgress.from_json(object_value(entry, key))
-            if progress.attempt != item.attempt_count:
-                raise WorkLeaseLostError("selection progress belongs to another attempt")
         elif key == EXPERIMENT_METADATA_KEY and contract.name == JOBS_QUEUE and entry is not None:
             ExperimentRun.from_dict(object_value(entry, key))
         elif entry is not None:
@@ -356,17 +341,13 @@ def complete_work(
 ) -> WorkItem:
     """Finish ``item`` for ``worker`` with the result of the complete request ``body``, and return the finished item.
 
-    Raise ``ValueError`` for a result that is not in its kind's canonical format, or a generation result of another
-    generation. The enclosing transaction then rolls back the finish."""
+    Raise ``ValueError`` for a result that is not in its kind's canonical format. The enclosing transaction then rolls
+    back the finish."""
     work_kind = contract.work_kind(item.kind)
     value = object_value(body.get("result"), "result")
     result = work_kind.result.from_json(value)
     if result.to_json() != value:
         raise ValueError("result must use this operation's canonical format")
-    if isinstance(result, GeneratedTasks):
-        payload = work_kind.payload_of(item)
-        if not isinstance(payload, TaskWork) or result.generation != payload.generation:
-            raise ValueError("generation result does not match its task")
     return queue.finish(contract.name, item.id, worker, result.to_json(), claim=item)
 
 

@@ -33,7 +33,6 @@ from reef.core.messages import read_int, read_text, read_texts
 from reef.core.values import strict_json_object
 from reef.core.work.catalog import CONTRACTS
 from reef.core.work.evaluation import EVALUATIONS_QUEUE
-from reef.core.work.samples import RECORD_SELECTION_KIND, SAMPLES_QUEUE
 from reef.data.assignments import parse_claim_request, worker_operation
 from reef.data.records import record_operation
 from reef.data.serving import serving_operation
@@ -49,7 +48,7 @@ from reef.data.tasks import (
     task_list,
 )
 from reef.data.wire import RevisionConflictError, claim_for
-from reef.execution.workers import QUEUE_ROLES
+from reef.execution.workers import SERVICE_NAMES
 from reef.protocol.base import JsonValue, ReefError, canonical_json, require_text
 from reef.storage.coordination.served_models import ControlLeaseConflictError
 from reef.storage.coordination.work_queue import WorkConflictError, WorkLeaseLostError, WorkQueue, check_log_page
@@ -166,24 +165,16 @@ def with_leases(
     return result
 
 
-def with_default_operations(name: str, role: str, action: str, body: dict[str, JsonValue]) -> dict[str, JsonValue]:
+def with_default_operations(name: str, action: str, body: dict[str, JsonValue]) -> dict[str, JsonValue]:
     """``body`` with the default ``operations`` of a claim, when the claim names none.
 
-    Input: the queue ``name``, the caller's ``role``, the ``action`` and the request body. Output: for a ``claims``
-    request without ``operations`` on a queue with a fixed set of operations, a copy of ``body`` that lists those
-    operations; else ``body`` itself. On the samples queue, only control takes the record selection, and only the
-    samples service takes the other operations. It raises nothing.
+    Input: the queue ``name``, the ``action`` and the request body. Output: for a ``claims`` request without
+    ``operations`` on a queue with a fixed set of operations, a copy of ``body`` that lists those operations; else
+    ``body`` itself. It raises nothing.
     """
     if action != "claims" or "operations" in body or not RESOURCES[name].operations:
         return body
-    # A fixed family has an enumerable default. Samples and Control share a
-    # collection but can never take each other's operations.
-    operations: list[JsonValue] = [
-        operation
-        for operation in RESOURCES[name].operations
-        if name != SAMPLES_QUEUE or (operation == RECORD_SELECTION_KIND) == (role == "control")
-    ]
-    return {**body, "operations": operations}
+    return {**body, "operations": list(RESOURCES[name].operations)}
 
 
 def requeue_expired_reply(
@@ -305,7 +296,7 @@ def queue_request(
     one item; ``WorkRequestConflictError`` when ``key`` names a different request; and the errors of each operation.
     """
     original = body
-    body = with_default_operations(name, role, action, body)
+    body = with_default_operations(name, action, body)
     authorize(role, name, action, body)
     if action == "read-results" and name == EVALUATIONS_QUEUE:
         return 200, encode_response(evaluation_results(queue, item_id, query))
@@ -417,7 +408,7 @@ def register_internal_routes(
     if not isinstance(queue, SQLWorkQueue):
         raise ValueError("the REST queue requires transactional SQL storage")
     require_text(deployment, "queue deployment")
-    if not tokens or tokens.keys() - set(QUEUE_ROLES) or len(set(tokens.values())) != len(tokens):
+    if not tokens or tokens.keys() - set(SERVICE_NAMES) or len(set(tokens.values())) != len(tokens):
         raise ValueError("queue credentials must map distinct tokens to known roles")
     credentials = {
         role: hashlib.sha256(require_text(token, "queue token").encode()).digest() for role, token in tokens.items()

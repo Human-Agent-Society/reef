@@ -78,7 +78,6 @@ class SQLItemUses(ItemUses):
         after: int = 0,
         limit: int = MAX_QUERY_LIMIT,
         content: bool = True,
-        excluding_origin: str | None = None,
     ) -> tuple[ItemUse, ...]:
         check_page(owner, after, limit)
         check_owner(scenario)
@@ -110,8 +109,6 @@ class SQLItemUses(ItemUses):
             .order_by(uses.c.sequence)
             .limit(limit)
         )
-        if excluding_origin is not None:
-            statement = statement.where(~uses.c.item_id.startswith(f"{excluding_origin}/", autoescape=True))
         found, texts = self.database.read_rows(
             owner, lambda connection: connection.execute(statement).mappings().all(), content=content
         )
@@ -146,13 +143,6 @@ class SQLItemUses(ItemUses):
         )
         with self.database.transaction(read_only=True) as connection:
             return {scenario: int(sequence) for scenario, sequence in connection.execute(statement)}
-
-    def last_sequence(self, owner: str, scenario: str) -> int:
-        check_owner(owner)
-        uses = self.database.uses_table
-        statement = select(func.max(uses.c.sequence)).where(uses.c.owner == owner, uses.c.scenario == scenario)
-        with self.database.transaction(read_only=True) as connection:
-            return int(connection.execute(statement).scalar() or 0)
 
     def write_uses(
         self,

@@ -25,7 +25,6 @@ from reef.storage.scenario.record_items import (
     run_session_calls,
     run_session_trajectories,
     used_record,
-    used_records,
     used_records_named,
 )
 from reef.storage.scenario.records import AppendResult, RecordConflictError
@@ -110,23 +109,19 @@ def test_another_scenario_of_the_owner_reads_the_records_it_uses_and_stores_no_c
             session.records.append(record("r1", score=1.0, references=["i1"]))
         data.update("acme", ["math/i1", "math/r1"], {"scenarios": {"code": "train"}})
         with closing(storage.open("code")) as session:
-            cursor, records = used_records(data, "acme", "code")
-            assert [item.agent_record_id for item in records] == ["math/i1", "math/r1"]
-            assert records[1].references == ("math/i1",) and records[1].scenario == "code"
-            assert used_records(data, "acme", "code", after_sequence=cursor) == (cursor, ()), "nothing new"
-            assert used_record(data, "acme", "code", "math/r1").references == ("math/i1",)
+            used = used_record(data, "acme", "code", "math/r1")
+            assert (used.agent_record_id, used.references, used.scenario) == ("math/r1", ("math/i1",), "code")
             assert session.records.read("code", "math/r1") is None, "the scenario stores no copy"
             assert [item.item_id for item in data.query("acme", ItemFilter())] == ["math/i1", "math/r1"]
 
             # A scenario does not read its own items as records of another scenario.
-            assert used_records(data, "acme", "math")[1] == ()
             assert used_record(data, "acme", "math", "math/i1") is None
 
             # The origin keeps its record items. Another scenario can drop them, and the read stops at once.
             with pytest.raises(ValueError, match="stays in 'math'"):
                 data.update("acme", ["math/r1"], {"scenarios": {"math": None}})
             data.update("acme", ["math/i1", "math/r1"], {"scenarios": {"code": None}})
-            assert used_records(data, "acme", "code")[1] == ()
+            assert used_record(data, "acme", "code", "math/r1") is None
             assert used_record(data, "acme", "code", "math/i1") is None
 
 
@@ -339,7 +334,7 @@ def test_a_scenarios_records_and_its_trainers_never_read_its_evaluation_calls(it
     assert item_records.last_sequence("math") == item_records.read_for_audit("math", "call-1").sequence
     assert item_records.trajectory("math", "e1:0:0:1:0") == ()
     assert item_records.trajectory("math", "call-1") == ("call-1",)
-    assert used_records(data, "acme", "code")[1] == () and used_record(data, "acme", "code", call.item_id) is None
+    assert used_record(data, "acme", "code", call.item_id) is None
     assert tuple(data.uses.record_watermarks("acme")) == ("math",)
 
 

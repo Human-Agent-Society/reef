@@ -340,7 +340,7 @@ def test_composed_snapshot_links_carried_files_and_tolerates_an_empty_component(
 def test_an_evaluation_call_during_a_delete_neither_holds_it_up_nor_brings_the_scenario_back(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A delete closes the scenario's pipeline, which can wait for the evaluation rollout in flight; the rollout's
+    """A delete closes the scenario's trainer, which can wait for the evaluation rollout in flight; the rollout's
     call must not wait for the scenario the delete holds, and must not create the scenario again once the delete
     ends."""
     closing, rollout_done = threading.Event(), threading.Event()
@@ -349,15 +349,15 @@ def test_an_evaluation_call_during_a_delete_neither_holds_it_up_nor_brings_the_s
 
     async def run() -> None:
         async with TestClient(TestServer(create_app(dispatcher, inference_handler=EchoHandler()))) as client:
-            pipeline = dispatcher.lifecycle.registry.get_or_create("agent").trainer.pipeline
-            close = pipeline.close
+            trainer = dispatcher.lifecycle.registry.get_or_create("agent").trainer
+            close = trainer.close
 
             def close_after_rollout() -> None:
                 closing.set()
                 rollout_done.wait(10)
                 close()
 
-            monkeypatch.setattr(pipeline, "close", close_after_rollout)
+            monkeypatch.setattr(trainer, "close", close_after_rollout)
             deleting = asyncio.create_task(asyncio.to_thread(dispatcher.lifecycle.delete_scenario, "agent"))
             assert await asyncio.to_thread(closing.wait, 10)
             try:

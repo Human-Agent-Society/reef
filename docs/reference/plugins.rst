@@ -23,7 +23,7 @@ This page is generated from ``reef/plugins`` (``python .github/scripts/check_plu
      - 2
    * - `data_store`_
      - The data of a deployment: its items, and the files and segments beside them.
-     - 4
+     - 3
    * - `evaluation`_
      - The evaluation of an artifact: the templates of its tasks, the run of one rollout, and what a deployment reads from each trial.
      - 3
@@ -147,7 +147,7 @@ Import from ``reef.plugins.control_policies``.
 data_store
 ----------
 
-Reef keeps the items of each owner (trajectories, tasks, records and artifacts of the library) in its own ``DataStore``, in SQLite or PostgreSQL (``storage.data_store``). A plugin and a deployment's own service read and write items through it. ``TaskFileStore`` keeps the directories of tasks, ``SegmentStore`` the content that items keep outside their rows, and the ``DirectoryStore`` of a segment store the data directories of training jobs: implement them for another object store. ``DataServiceCredentials`` gives the tokens of the data service's reads.
+Reef keeps the items of each owner (trajectories, tasks, records and artifacts of the library) in its own ``DataStore``, in SQLite or PostgreSQL (``storage.data_store``). A plugin and a deployment's own service read and write items through it. ``TaskFileStore`` keeps the directories of tasks, ``SegmentStore`` the content that items keep outside their rows, and the ``DirectoryStore`` of a segment store the data directories of training jobs: implement them for another object store.
 
 Import from ``reef.plugins.data_store``.
 
@@ -159,8 +159,6 @@ Import from ``reef.plugins.data_store``.
   Abstract: ``delete_directory``, ``open_directory``, ``read_directory_uri``, ``write_directory``.
 - ``TaskFileStore``: Keeps the directory of each saved candidate, published task and imported task, addressed by the digest of its files.
   Abstract: ``archive``, ``contains``, ``from_config``, ``path``, ``write``.
-- ``DataServiceCredentials``: Where a read of the data service takes its bearer token.
-  Abstract: ``credential``, ``from_config``.
 
 **Built-in classes to build on or to select**
 
@@ -448,7 +446,7 @@ Import from ``reef.plugins.work_queue``.
 
 **Other classes and values**
 
-``DataExportRequest``, ``DeletedScenarioFollower``, ``EvaluationCall``, ``EvaluationCallSummary``, ``EvaluationRollout``, ``ItemCount``, ``JobPayload``, ``JobRequestSummary``, ``Message``, ``NewWork``, ``PostgresDataStore``, ``PrefixChanges``, ``RolloutResult``, ``SQLiteDataStore``, ``SampleWork``, ``ServiceWorker``, ``SetToMake``, ``StartupReport``, ``TrainingJob``, ``TrainingRequest``, ``WorkBacklog``, ``WorkItem``, ``WorkLogLine``, ``WorkLogs``, ``WorkMaintenance``, ``WorkQueue``.
+``DataExportRequest``, ``DeletedScenarioFollower``, ``EvaluationCall``, ``EvaluationCallSummary``, ``EvaluationRollout``, ``ItemCount``, ``JobPayload``, ``JobRequestSummary``, ``Message``, ``NewWork``, ``PostgresDataStore``, ``PrefixChanges``, ``RolloutResult``, ``SQLiteDataStore``, ``ServiceWorker``, ``StartupReport``, ``TrainingJob``, ``TrainingRequest``, ``WorkBacklog``, ``WorkItem``, ``WorkLogLine``, ``WorkLogs``, ``WorkMaintenance``, ``WorkQueue``.
 
 **Constants**
 
