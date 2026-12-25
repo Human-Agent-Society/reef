@@ -89,6 +89,8 @@ def test_a_scenario_starts_reads_and_stops_a_recipe_run(tmp_path: Path) -> None:
             assert started.status == 201, await started.text()
             first = await started.json()
             assert first["state"] == "running" and first["source"] == digest
+            assert (first["name"], first["version"]) == ("demo", "1")
+            assert first["started_at"] > 0 and first["ended_at"] is None
             # The run's config replaces the manifest's config key by key.
             assert first["config"] == {"agent": {"model": "glm6", "effort": "low"}, "lr": 1e-5}
             # One run at a time.
@@ -96,7 +98,8 @@ def test_a_scenario_starts_reads_and_stops_a_recipe_run(tmp_path: Path) -> None:
             assert busy.status == 409 and "run_conflict" in await busy.text()
 
             stopped = await client.post(f"{RUNS}/{first['run_id']}/stop", headers=AUTH)
-            assert (await stopped.json())["state"] == "stopped"
+            ended = await stopped.json()
+            assert ended["state"] == "stopped" and ended["ended_at"] >= first["started_at"]
             assert (await client.post(f"{RUNS}/{first['run_id']}/stop", headers=AUTH)).status == 409
             second = await (await client.post(RUNS, headers=AUTH, json={"source": digest})).json()
             assert second["run_id"] != first["run_id"] and second["config"] == {

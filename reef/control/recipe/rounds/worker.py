@@ -3,8 +3,8 @@
 Control's round loop (``reef.control.recipe.rounds.loop``) queues one ``recipe_round`` item for each attempt of a
 round. ``RoundTrialWorker`` takes it, unpacks the recipe directory from the deployment's recipe sources, writes the
 round's Harbor task with the files that the previous round carried, mints the round's two tokens, runs the trial, and
-answers what the scripts left (``RoundTrialResult``). The tokens are made here from the deployment's service tokens
-and never stored: control checks them the same way.
+answers what the scripts left and printed (``RoundTrialResult``). The tokens are made here from the deployment's
+service tokens and never stored, also when a script prints them: control checks them the same way.
 """
 
 from __future__ import annotations
@@ -36,11 +36,12 @@ from reef.core.work.recipe_rounds import (
     RoundWork,
 )
 from reef.execution.processes import CURRENT_PROCESS_SCOPE, ProcessScope
+from reef.execution.sandbox.round_output import HiddenValues, read_round_output
 from reef.execution.sandbox.round_trial import RoundTokens, RoundTrialError, run_round_trial
 from reef.execution.workers import QueueWorker, WorkerStoppedError
 from reef.protocol.base import JsonValue
 from reef.storage.coordination.served_models import ServingStatus
-from reef.storage.coordination.work_queue import WorkItem, WorkLeaseLostError, WorkQueue
+from reef.storage.coordination.work_queue import WorkItem, WorkLeaseLostError, WorkQueue, WorkRefusedError
 
 logger = logging.getLogger(__name__)
 
@@ -188,8 +189,10 @@ class RoundTrialWorker(QueueWorker):
         self.work_directory.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix="round-", dir=self.work_directory) as temporary:
             root = Path(temporary)
+            hidden = HiddenValues()
             try:
                 tokens = RoundTokens(self.token(scenario, work, "src"), self.token(scenario, work, "tests"))
+                hidden = HiddenValues.of_round((tokens.src, tokens.tests), {})
                 recipe = root / "recipe"
                 recipe.mkdir()
                 unpack_source(self.sources.get(work.source), recipe)
@@ -219,6 +222,7 @@ class RoundTrialWorker(QueueWorker):
                 missing = sorted(set(manifest.src.secrets) - set(secrets))
                 if missing:
                     return RoundTrialResult(f"the evaluation service has no value of the secrets {missing}")
+                hidden = HiddenValues.of_round((tokens.src, tokens.tests), secrets)
                 trial = run_round_trial(
                     task,
                     manifest,
@@ -229,12 +233,26 @@ class RoundTrialWorker(QueueWorker):
                     environment=self.environment,
                     secrets=secrets,
                 )
+                output = read_round_output(root / "jobs", hidden)
                 if trial.src_error is not None:
-                    return RoundTrialResult(f"src failed: {trial.src_error}")
-                return RoundTrialResult(None, trial.check, pack_carry(trial.carried))
+                    error = hidden.hide_in_error(f"src failed: {trial.src_error}")
+                    return RoundTrialResult(error, output=output)
+                return RoundTrialResult(None, trial.check, pack_carry(trial.carried), output)
             except (RecipeSourceError, RecipeManifestError, RoundTaskError, RoundTrialError, ValueError) as exc:
-                logger.warning("round %s of recipe run %s of %r failed: %s", work.round, work.run_id, scenario, exc)
-                return RoundTrialResult(str(exc) or type(exc).__name__)
+                error = hidden.hide_in_error(str(exc) or type(exc).__name__)
+                logger.warning("round %s of recipe run %s of %r failed: %s", work.round, work.run_id, scenario, error)
+                # A Harbor run that failed or ran too long can have left the output of its scripts.
+                return RoundTrialResult(error, output=read_round_output(root / "jobs", hidden))
+
+    def finish_item(self, item: WorkItem, result: Mapping[str, JsonValue]) -> None:
+        try:
+            super().finish_item(item, result)
+        except WorkRefusedError:
+            # A data service of an earlier release refuses a result with ``output``. The round does not need it.
+            if "output" not in result:
+                raise
+            logger.warning("the data service refused the output of round item %s; finishing without it", item.id)
+            super().finish_item(item, {name: value for name, value in result.items() if name != "output"})
 
     def serves_model(self, scenario: str) -> bool:
         """Whether control asks inference to serve a model for ``scenario``. True also while the model starts: a call

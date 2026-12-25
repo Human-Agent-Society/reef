@@ -20,8 +20,10 @@ from tests.support.trajectory_uploads import UploadComponent, dispatcher_for
 from reef.artifact.backend import DefaultStart
 from reef.cli import main as cli_main
 from reef.control.api.app import create_app
+from reef.control.recipe.rounds.store import scenario_recipe_rounds
 from reef.control.recipe.sources import DirectorySources, source_digest
 from reef.core.errors import DeployConfigError
+from reef.core.work.recipe_rounds import RoundOutput, ScriptOutput
 from reef.deploy.recipe_cli import ReefServer, pack_recipe_directory, read_config, run_recipe
 
 TOKEN = "service-token"
@@ -101,6 +103,32 @@ def test_run_uploads_the_directory_creates_the_scenario_and_starts_a_run(tmp_pat
             base = ["--url", url, "--token", TOKEN]
             await asyncio.to_thread(cli_main, ["recipe", "status", "s", *base])
             assert json.loads(capsys.readouterr().out)["runs"][0]["run_id"] == run["run_id"]
+            # The output of a round prints as text; a refusal names why there is none.
+            with dispatcher.lifecycle.access.locked("s") as current:
+                rounds = scenario_recipe_rounds(current, run["run_id"])
+                rounds.write_output(
+                    rounds.open(0, 1, None, None), RoundOutput(ScriptOutput("epoch 1\nloss 0.5", True))
+                )
+            show = ["recipe", "output", "s", run["run_id"], "0"]
+            await asyncio.to_thread(cli_main, [*show, "--attempt", "1", *base])
+            assert capsys.readouterr().out == (
+                "== src, round 0, attempt 1: the end of a longer output ==\nepoch 1\nloss 0.5\n"
+                "== tests, round 0, attempt 1: no output ==\n"
+            )
+            # On a terminal, a script's control characters show and do nothing.
+            with dispatcher.lifecycle.access.locked("s") as current:
+                rounds = scenario_recipe_rounds(current, run["run_id"])
+                printed = RoundOutput(ScriptOutput("10%\r20%\r\n\x1b[2J\x9b1m\tdone\x07\n"))
+                rounds.write_output(rounds.open(0, 2, None, None), printed)
+            await asyncio.to_thread(cli_main, [*show, *base])
+            assert "10%\r20%\r\n\x1b[2J\x9b1m\tdone\x07\n" in capsys.readouterr().out
+            with monkeypatch.context() as terminal:
+                terminal.setattr("sys.stdout.isatty", lambda: True)
+                await asyncio.to_thread(cli_main, [*show, *base])
+            assert "10%\n20%\n\\x1b[2J\\x9b1m\tdone\\x07\n" in capsys.readouterr().out
+            with pytest.raises(SystemExit):
+                await asyncio.to_thread(cli_main, [*show, "--attempt", "3", *base])
+            assert "round 0 has no attempt 3" in capsys.readouterr().err
             await asyncio.to_thread(cli_main, ["recipe", "stop", "s", run["run_id"], *base])
             assert json.loads(capsys.readouterr().out)["state"] == "stopped"
             # Without the options, the commands read the environment.
@@ -182,16 +210,22 @@ def test_a_binary_file_in_place_of_a_recipe_is_an_error(tmp_path: Path, capsys) 
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("command", ["status", "stop"])
+@pytest.mark.parametrize("command", ["status", "output", "stop"])
 def test_the_help_of_each_command_says_what_it_does_and_takes(command: str, capsys) -> None:
     with pytest.raises(SystemExit):
         cli_main(["recipe", command, "--help"])
     text = " ".join(capsys.readouterr().out.split())
-    assert {"status": "Print the runs of a scenario", "stop": "Stop a run and cancel its current round."}[
-        command
-    ] in text
+    assert {
+        "status": "Print the runs of a scenario",
+        "output": "Print the end of what src and the tests of one attempt of a round printed, as text.",
+        "stop": "Stop a run and cancel its current round.",
+    }[command] in text
     assert "scenario The scenario's name." in text
-    assert {"status": "run_id The run to print", "stop": "run_id The run to stop"}[command] in text
+    assert {
+        "status": "run_id The run to print",
+        "output": "run_id The run of the round",
+        "stop": "run_id The run to stop",
+    }[command] in text
 
 
 @pytest.mark.unit

@@ -1,9 +1,9 @@
 """What the routes of a scenario's recipe runs and of their rounds do (RFC #2370).
 
 ``check_recipe_run`` checks a run before anything changes; ``start_recipe_run``, ``read_recipe_run`` and
-``stop_recipe_run`` start, read and stop a scenario's run; ``open_round`` checks that a round token opens the current
-round, in its phase. The runs and rounds themselves are kept by
-``reef.control.recipe.rounds.store``.
+``stop_recipe_run`` start, read and stop a scenario's run; ``read_round_output`` reads what the scripts of one of its
+rounds printed; ``open_round`` checks that a round token opens the current round, in its phase. The runs and rounds
+themselves are kept by ``reef.control.recipe.rounds.store``.
 """
 
 from __future__ import annotations
@@ -15,7 +15,7 @@ from typing import Literal
 from reef.control.recipe.directory import RecipeDirectory, read_recipe_directory
 from reef.control.recipe.errors import RecipeConfigError
 from reef.control.recipe.rounds.access import current_round, require_stage
-from reef.control.recipe.rounds.models import RecipeRun, RoundRecord
+from reef.control.recipe.rounds.models import KEPT_OUTPUT_ROUNDS, RecipeRun, RoundRecord
 from reef.control.recipe.rounds.store import ScenarioRounds, scenario_recipe_rounds, scenario_recipe_runs
 from reef.control.recipe.rounds.training import train_action_progress
 from reef.control.recipe.sources import RecipeSources, check_source_digest
@@ -127,6 +127,8 @@ def start_recipe_run(access: ScenarioAccess, scenario: str, start: RecipeRunStar
             actions=manifest.permissions.actions,
             objectives=manifest.permissions.objectives,
             report_schema=start.directory.report_schema,
+            name=manifest.name,
+            version=manifest.version,
         )
 
 
@@ -134,10 +136,11 @@ def read_recipe_run(access: ScenarioAccess, queue: WorkQueue, scenario: str, run
     """The run ``run_id`` of ``scenario`` as its route answers it: the run, and in ``rounds`` its newest rounds, at
     most ``ANSWERED_ROUNDS``, in increasing order.
 
-    A round holds its record (``RoundRecord.answer``) with two more keys. ``decision`` is the round's summary with
-    the tests' metrics and reason, or None until the round is decided. ``training`` is the progress of the training
-    for whose end the next round waits (``TrainingProgress.document``), with the error of a failed job, or None when
-    the round waits for none or Reef keeps nothing of it any more. ``MissingResourceError`` for an unknown run.
+    A round holds its record (``RoundRecord.answer``) with its times and attempts (``RoundRecord.history``) and two more
+    keys. ``decision`` is the round's summary with the tests' metrics and reason, or None until the round is decided.
+    ``training`` is the progress of the training for whose end the next round waits (``TrainingProgress.document``),
+    with the error of a failed job, or None when the round waits for none or Reef keeps nothing of it any more.
+    ``MissingResourceError`` for an unknown run.
     """
     with access.locked(scenario) as current:
         run = scenario_recipe_runs(current).read(run_id)
@@ -156,12 +159,47 @@ def read_recipe_run(access: ScenarioAccess, queue: WorkQueue, scenario: str, run
             training = None if key is None else train_action_progress(current, queue, run_id, key, history)
             rounds.append(
                 record.answer()
+                | record.history()
                 | {
                     "decision": None if summary is None else summary.document(for_tests=True),
                     "training": None if training is None else training.document(),
                 }
             )
         return run.document() | {"rounds": rounds}
+
+
+def read_round_output(
+    access: ScenarioAccess, scenario: str, run_id: str, round_number: int, attempt: int | None = None
+) -> dict[str, JsonValue]:
+    """What the scripts of ``attempt`` of round ``round_number`` of the run ``run_id`` of ``scenario`` printed, as its
+    route answers it: ``round``, ``attempt``, and the output of each script (``RoundOutput.document``).
+
+    ``attempt`` None means the newest attempt whose output Reef keeps. ``MissingResourceError`` says why there is none:
+    an unknown run, round or attempt, a round that is older than the newest ``KEPT_OUTPUT_ROUNDS``, an attempt that has
+    not ended, or one that left no output."""
+    with access.locked(scenario) as current:
+        if scenario_recipe_runs(current).read(run_id) is None:
+            raise MissingResourceError(f"scenario {scenario!r} has no recipe run {run_id!r}")
+        store = scenario_recipe_rounds(current, run_id)
+        record, newest = store.read(round_number), store.current()
+        if record is None or newest is None:
+            raise MissingResourceError(f"recipe run {run_id} has no round {round_number}")
+        if attempt is not None and not 1 <= attempt <= record.attempt:
+            raise MissingResourceError(f"round {round_number} has no attempt {attempt}: it has 1 to {record.attempt}")
+        kept = store.output_attempts(round_number)
+        chosen = (kept[-1] if kept else record.attempt) if attempt is None else attempt
+        output = store.output(round_number, chosen)
+        if output is not None:
+            return {"round": round_number, "attempt": chosen, **output.document()}
+        if round_number <= newest.round - KEPT_OUTPUT_ROUNDS:
+            raise MissingResourceError(
+                f"the output of round {round_number} is gone: Reef keeps that of the newest {KEPT_OUTPUT_ROUNDS} rounds"
+            )
+        if chosen == record.attempt and record.stage != "decided":
+            raise MissingResourceError(
+                f"attempt {chosen} of round {round_number} has not ended: Reef keeps its output once it ends"
+            )
+        raise MissingResourceError(f"attempt {chosen} of round {round_number} left no output")
 
 
 def stop_recipe_run(access: ScenarioAccess, scenario: str, run_id: str) -> RecipeRun:

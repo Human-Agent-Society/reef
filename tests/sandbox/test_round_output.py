@@ -1,0 +1,143 @@
+"""What the scripts of a round printed, read from the files of its Harbor trial (RFC #2370)."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+import pytest
+
+from reef.core.http.auth import RoundCredential, round_token_for
+from reef.core.work.recipe_rounds import MAX_OUTPUT_BYTES, RoundOutput, ScriptOutput
+from reef.execution.sandbox.round_output import (
+    SRC_OUTPUT_FILE,
+    TESTS_OUTPUT_FILE,
+    TOKEN_MARK,
+    HiddenValues,
+    read_output_end,
+    read_round_output,
+)
+
+SRC, TESTS = (
+    round_token_for("service-token", RoundCredential("s", "a" * 32, 1, 2, phase, 2_000_000_000))
+    for phase in ("src", "tests")
+)
+HIDDEN = HiddenValues.of_round((SRC, TESTS), {})
+
+
+def write(jobs: Path, name: Path, data: bytes) -> Path:
+    """Write ``data`` as the output file ``name`` of the one trial of ``jobs``."""
+    path = jobs / "job" / "trial" / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+    return path
+
+
+@pytest.mark.unit
+def test_the_output_of_a_trial_without_a_result_reads_without_its_tokens(tmp_path: Path) -> None:
+    write(tmp_path, SRC_OUTPUT_FILE, f"token={SRC}\nother={TESTS}.\n".encode())
+    assert read_round_output(tmp_path, HIDDEN) == RoundOutput(
+        ScriptOutput(f"token={TOKEN_MARK}\nother={TOKEN_MARK}.\n"), None
+    )
+    write(tmp_path, TESTS_OUTPUT_FILE, b"")
+    output = read_round_output(tmp_path, HIDDEN)
+    assert output is not None and output.tests == ScriptOutput("")
+
+
+@pytest.mark.unit
+def test_no_trial_or_no_output_file_reads_as_none(tmp_path: Path) -> None:
+    assert read_round_output(tmp_path / "missing", HIDDEN) is None
+    (tmp_path / "job" / "trial").mkdir(parents=True)
+    assert read_round_output(tmp_path, HIDDEN) is None
+
+
+@pytest.mark.unit
+def test_a_long_output_keeps_its_end_and_says_that_its_start_is_missing(tmp_path: Path) -> None:
+    path = write(tmp_path, SRC_OUTPUT_FILE, b"x" * MAX_OUTPUT_BYTES)
+    assert read_output_end(path, HIDDEN) == ScriptOutput("x" * MAX_OUTPUT_BYTES, False)
+    # The file is larger than any memory; the disk holds its last bytes alone.
+    with path.open("r+b") as file:
+        file.seek(1 << 42)
+        file.write(b"y" * MAX_OUTPUT_BYTES + b"the end\n")
+    output = read_output_end(path, HIDDEN)
+    assert output is not None and output.truncated
+    assert output.text == "y" * (MAX_OUTPUT_BYTES - 8) + "the end\n"
+
+
+@pytest.mark.unit
+def test_a_cut_inside_a_character_or_a_token_leaves_no_part_of_it(tmp_path: Path) -> None:
+    path = write(tmp_path, SRC_OUTPUT_FILE, "é".encode() * MAX_OUTPUT_BYTES + b"!")
+    output = read_output_end(path, HIDDEN)
+    assert output is not None and output.text == "é" * (MAX_OUTPUT_BYTES // 2 - 1) + "!"
+
+    # A token that the cut splits shows no part, however short its rest is.
+    for rest in (1, 7, len(SRC) // 2):
+        write(tmp_path, SRC_OUTPUT_FILE, SRC.encode() + b"z" * (MAX_OUTPUT_BYTES - rest))
+        cut = read_round_output(tmp_path, HIDDEN)
+        assert cut is not None and cut.src is not None and cut.src.truncated
+        shown = (TOKEN_MARK + "z" * (MAX_OUTPUT_BYTES - rest))[-MAX_OUTPUT_BYTES:]
+        assert cut.src.text == shown
+    # A token that ends right at the cut leaves nothing.
+    write(tmp_path, SRC_OUTPUT_FILE, SRC.encode() + b"z" * MAX_OUTPUT_BYTES)
+    after = read_round_output(tmp_path, HIDDEN)
+    assert after is not None and after.src == ScriptOutput("z" * MAX_OUTPUT_BYTES, True)
+
+
+@pytest.mark.unit
+def test_an_output_that_is_not_utf_8_stays_within_the_limit(tmp_path: Path) -> None:
+    write(tmp_path, SRC_OUTPUT_FILE, b"\xff" * MAX_OUTPUT_BYTES)
+    output = read_round_output(tmp_path, HIDDEN)
+    assert output is not None and output.src is not None and output.src.truncated
+    assert set(output.src.text) == {"\ufffd"} and len(output.src.text.encode()) <= MAX_OUTPUT_BYTES
+
+
+@pytest.mark.unit
+def test_only_a_regular_file_is_an_output(tmp_path: Path) -> None:
+    secret = tmp_path / "secret"
+    secret.write_text("a file of the host")
+    trial = tmp_path / "job" / "trial"
+    for name in (SRC_OUTPUT_FILE, TESTS_OUTPUT_FILE):
+        (trial / name).parent.mkdir(parents=True)
+    (trial / SRC_OUTPUT_FILE).symlink_to(secret)
+    # A pipe without a writer would make a plain open wait.
+    os.mkfifo(trial / TESTS_OUTPUT_FILE)
+    assert read_round_output(tmp_path, HIDDEN) is None
+
+
+@pytest.mark.unit
+def test_the_values_of_secrets_are_hidden_and_a_short_one_stays() -> None:
+    key = "-----BEGIN KEY-----\nabc+/=\n-----END KEY-----\n"
+    hidden = HiddenValues.of_round(
+        (SRC, TESTS),
+        {"HF_TOKEN": "hf_0123456789", "LONGER": "hf_0123456789ab", "PEM": key, "FLAG": "true", "EMPTY": ""},
+    )
+    printed = f"{SRC} hf_0123456789 hf_0123456789ab {key.strip()} true"
+    shown = f"{TOKEN_MARK} [secret HF_TOKEN] [secret LONGER] [secret PEM] true"
+    assert hidden.hide(printed.encode()).decode() == shown
+    assert hidden.hide_in_error(printed) == shown
+    assert HiddenValues().hide(b"nothing to hide") == b"nothing to hide"
+    with pytest.raises(ValueError, match="at least 8 bytes"):
+        HiddenValues({b"true": "[secret FLAG]"})
+
+
+@pytest.mark.unit
+def test_overlapping_values_and_a_value_with_white_space_leave_no_part() -> None:
+    hidden = HiddenValues.of_round((), {"A": "abcdefgh", "B": "fghijklmnopqrstu", "SPACED": " 1234567 "})
+    printed = b"abcdefghijklmnopqrstu!"
+    assert hidden.hide(printed) == b"[secret A][secret B]!"
+    # The text begins where the first value ends, inside the second one.
+    assert hidden.hide(printed, 8) == b"[secret B]!"
+    assert hidden.hide(b"abcdefghabcdefgh") == b"[secret A][secret A]"
+    assert hidden.hide(b"key= 1234567 ;1234567;") == b"key=[secret SPACED];1234567;"
+    # A value that repeats itself overlaps itself.
+    assert HiddenValues.of_round((), {"R": "ababababab"}).hide(b"x" + b"ab" * 7 + b"y") == b"x[secret R]y"
+
+
+@pytest.mark.unit
+def test_an_error_shows_no_end_of_a_value() -> None:
+    assert HIDDEN.hide_in_error(f"src exited 1: {SRC[-40:]}") == f"src exited 1: {TOKEN_MARK}"
+    assert HIDDEN.hide_in_error("nothing to hide") == "nothing to hide"
+    # A cut inside a value that overlaps another one.
+    overlapping = HiddenValues.of_round((), {"A": "0123abcdefgh", "B": "fghijklmnopqrstu"})
+    assert overlapping.hide_in_error("exited 1: abcdefghijklmnopqrstu") == "exited 1: [secret A][secret B]"
+    assert overlapping.hide_in_error("exited 1: ijklmnopqrstu.") == "exited 1: [secret B]."

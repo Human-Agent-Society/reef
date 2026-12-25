@@ -73,7 +73,17 @@ Read the runs, or one run with its newest 20 rounds:
    * - ``stopped``
      - A person stopped the run
    * - ``failed``
-     - A round failed three times. ``reason`` says why
+     - A round failed three times. ``reason`` says why the last attempt failed, and ``attempts`` of the round why each
+       one did
+
+Read what the scripts of round 0 printed:
+
+.. code:: bash
+
+   reef recipe output demo RUN_ID 0 --url "$REEF_URL"
+
+``--attempt`` names an attempt that is not the newest one. Reef keeps the end of each output, for the newest 20 rounds
+(`reef recipe output <../reference/cli.rst#reef-recipe-output>`__).
 
 A scenario runs one recipe at a time: a second start answers 409 ``run_conflict``. To replace the recipe or its
 config, stop the run and start another one:
@@ -346,6 +356,8 @@ Then read ``reef recipe status demo`` and ``reef recipe status demo RUN_ID``:
      - Set ``reef.tokens``
    * - ``the evaluation service has no value of the secrets``
      - Set each named variable in the environment of the evaluation service, and restart it
+   * - ``src failed``, or a round with more than one entry in ``attempts``
+     - Read what the scripts printed: ``reef recipe output demo RUN_ID ROUND --attempt N``
    * - ``src failed``, with a connection error
      - The sandbox does not reach ``reef.recipe-api-url``. On Linux, Docker gives a container no
        ``host.docker.internal``

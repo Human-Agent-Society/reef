@@ -48,6 +48,10 @@ class WorkLeaseLostError(ReefError):
     """The worker no longer holds the lease of the item, so it must stop work on it."""
 
 
+class WorkRefusedError(ReefError, ValueError):
+    """The service that keeps the queue refused the content of a request, such as a message of another release."""
+
+
 class WorkLogs(ABC):
     """The log lines of the attempts of the items in one store's work queues.
 
@@ -712,6 +716,7 @@ __all__ = [
     "WorkLogs",
     "WorkMaintenance",
     "WorkQueue",
+    "WorkRefusedError",
     "check_kinds",
     "check_log_page",
     "check_page",

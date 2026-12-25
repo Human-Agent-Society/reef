@@ -3210,7 +3210,14 @@
               },
               "feedback": {}
             },
-            "carry": null
+            "carry": null,
+            "output": {
+              "src": {
+                "text": "job 1 trained M2\n",
+                "truncated": false
+              },
+              "tests": null
+            }
           }
         },
         {
@@ -3910,6 +3917,9 @@
               "type": "null"
             }
           ]
+        },
+        "output": {
+          "$ref": "#/$defs/RoundOutput"
         }
       },
       "required": [
@@ -3918,7 +3928,58 @@
         "carry"
       ],
       "additionalProperties": false,
-      "description": "What a round's Harbor trial left: an error, the decision of the tests, and the carried files.",
+      "description": "What a round's Harbor trial left: an error, the decision of the tests, the carried files, and what the scripts printed.",
+      "x-source": "reef/core/work/recipe_rounds.py"
+    },
+    "RoundOutput": {
+      "type": "object",
+      "properties": {
+        "src": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ScriptOutput"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "tests": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ScriptOutput"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "src",
+        "tests"
+      ],
+      "additionalProperties": false,
+      "description": "What the two scripts of one attempt of a round printed. A script that left no output is null.",
+      "x-source": "reef/core/work/recipe_rounds.py"
+    },
+    "ScriptOutput": {
+      "type": "object",
+      "properties": {
+        "text": {
+          "type": "string",
+          "maxLength": 65536
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "text",
+        "truncated"
+      ],
+      "additionalProperties": false,
+      "description": "The end of what one script of a round printed, at most 65,536 bytes of UTF-8.",
       "x-source": "reef/core/work/recipe_rounds.py"
     }
   },

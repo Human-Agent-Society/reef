@@ -20,6 +20,8 @@ page gives the usage, the arguments, the output and the errors of each command.
      - Starts a run of a recipe directory on a scenario of a running Reef.
    * - `reef recipe status <#reef-recipe-status>`__
      - Prints the recipe runs of a scenario, or one run.
+   * - `reef recipe output <#reef-recipe-output>`__
+     - Prints what the scripts of a round printed.
    * - `reef recipe stop <#reef-recipe-stop>`__
      - Stops a recipe run.
    * - `reef token create <#reef-token-create>`__
@@ -48,8 +50,8 @@ The ``reef recipe`` commands call a running Reef over HTTP. They take these opti
      - ``$REEF_TOKEN``
      - The service token. Reef refuses any other token.
 
-Each HTTP request has 120 seconds. On success, a command prints Reef's answer as JSON and exits with status 0. On
-failure, it prints ``[reef] ERROR:`` with the reason to standard error and exits with status 2. These errors can come
+Each HTTP request has 120 seconds. On success, a command prints Reef's answer as JSON (``reef recipe output``: as text)
+and exits with status 0. On failure, it prints ``[reef] ERROR:`` with the reason to standard error and exits with status 2. These errors can come
 from each of the commands:
 
 .. list-table::
@@ -248,7 +250,9 @@ The command does three steps:
    * - Field
      - Meaning
    * - ``run_id``
-     - The ID that ``reef recipe status`` and ``reef recipe stop`` take.
+     - The ID that ``reef recipe status``, ``reef recipe output`` and ``reef recipe stop`` take.
+   * - ``name``, ``version``
+     - Those of ``recipe.yml``. Null for a run of a release of Reef that did not keep them.
    * - ``source``
      - The SHA-256 digest of the uploaded directory.
    * - ``target``
@@ -259,6 +263,8 @@ The command does three steps:
      - ``running``, ``finished`` (a script finished the run), ``stopped`` (a person stopped it) or ``failed``.
    * - ``reason``
      - Why the run ended, or null.
+   * - ``started_at``, ``ended_at``
+     - Unix times in seconds. ``ended_at`` is null while the run runs.
    * - ``actions``, ``objectives``
      - The ``permissions`` of ``recipe.yml``: the actions that the scripts may take, and the objectives that they may
        train.
@@ -275,6 +281,8 @@ Output:
 
    {
      "run_id": "0b1028caa3914e1d9e1a2a41c23f5e39",
+     "name": "demo",
+     "version": "1",
      "source": "cd7fe426ac543e75bb6d721aa292f9013062e14ceef16cd9f49b181608f0ee02",
      "target": "weights",
      "config": {
@@ -282,6 +290,8 @@ Output:
      },
      "state": "running",
      "reason": null,
+     "started_at": 1767000000.0,
+     "ended_at": null,
      "actions": [
        "train"
      ],
@@ -344,7 +354,8 @@ ended.
 
 **Result.** Without ``RUN_ID``, an object with ``runs``, a list of runs with the fields of `reef recipe run
 <#reef-recipe-run>`__. With ``RUN_ID``, that run and ``rounds``. `Read a recipe run
-<http-api-recipe-runs.rst#read-a-recipe-run>`__ defines the fields of a round.
+<http-api-recipe-runs.rst#read-a-recipe-run>`__ defines the fields of a round. ``attempts`` of a round has the start, the
+end and the ``error`` of each attempt. `reef recipe output`_ prints what the scripts of an attempt printed.
 
 **Example.** Print one run, before its first round:
 
@@ -377,6 +388,78 @@ Output (shortened):
      - Check the scenario's name.
    * - ``(404): not_found: scenario 'demo' has no recipe run '...'``
      - List the runs with ``reef recipe status demo``.
+
+``reef recipe output``
+~~~~~~~~~~~~~~~~~~~~~~
+
+Prints what ``src`` and the tests of a round printed, as text. Use it to find why a round failed.
+
+.. code:: text
+
+   reef recipe output SCENARIO RUN_ID ROUND [--attempt N] [--url URL] [--token TOKEN]
+
+.. list-table::
+   :header-rows: 1
+   :widths: 20 20 60
+
+   * - Argument or option
+     - Default
+     - Meaning
+   * - ``SCENARIO``
+     - Required
+     - The scenario's name.
+   * - ``RUN_ID``
+     - Required
+     - The run of the round.
+   * - ``ROUND``
+     - Required
+     - The round, from 0.
+   * - ``--attempt N``
+     - The newest attempt that has an output
+     - The attempt, from 1.
+   * - ``--url URL``, ``--token TOKEN``
+     - `Common options`_
+     - The Reef server and the service token.
+
+**Result.** For each script, a line that names it, then its standard output and standard error together. Reef keeps the
+last 64 KiB of each script, and the output of the newest 20 rounds of a run. The line says when the start of a longer
+output is missing. On a terminal, a control character such as an escape prints as ``\x1b``, so a script cannot change
+your screen; a pipe or a file gets the output unchanged. Reef hides the round's tokens and the values of ``src.secrets``. `Read the output of a round
+<http-api-recipe-runs.rst#read-the-output-of-a-round>`__ has the details and the same output as JSON.
+
+**Example.** Print why the first attempt of round 0 of a recipe without tests failed:
+
+.. code:: bash
+
+   reef recipe output demo 0b1028caa3914e1d9e1a2a41c23f5e39 0 --attempt 1
+
+Output:
+
+.. code:: text
+
+   == src, round 0, attempt 1 ==
+   Traceback (most recent call last):
+     File "/solution/recipe/src/run.py", line 12, in <module>
+       rate = config["lr"]
+   KeyError: 'lr'
+   == tests, round 0, attempt 1: no output ==
+
+**Errors** (exit status 2), beside those of `Common options`_:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 55 45
+
+   * - Message
+     - What to do
+   * - ``(404): not_found: recipe run ... has no round 7``, or ``round 0 has no attempt 4``
+     - Read the rounds and their attempts with ``reef recipe status demo RUN_ID``.
+   * - ``(404): not_found: attempt 1 of round 0 has not ended: ...``
+     - Wait until the attempt ends.
+   * - ``(404): not_found: attempt 1 of round 0 left no output``
+     - Read ``error`` of the attempt with ``reef recipe status demo RUN_ID``: no script ran, or a person stopped it.
+   * - ``(404): not_found: the output of round 0 is gone: ...``
+     - Nothing: Reef keeps the output of the newest 20 rounds.
 
 ``reef recipe stop``
 ~~~~~~~~~~~~~~~~~~~~
