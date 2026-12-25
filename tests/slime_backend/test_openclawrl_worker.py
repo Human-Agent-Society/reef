@@ -243,6 +243,10 @@ def assert_expected_loss(
     off = {"grpo_pg_loss", "grpo_pg_clipfrac", "ppo_kl_sampled"} if settings.w_rl == 0 else set()
     off |= {"opd_loss"} if settings.w_opd == 0 else set()
     off |= {"entropy_loss"} if args.entropy_coef == 0 else set()
+    # The metrics that every step reports, whatever terms are on.
+    always = {"grpo_pg_loss", "grpo_pg_clipfrac", "ppo_kl_sampled", "opd_loss", "entropy_loss"}
+    assert always <= metrics.keys()
+    assert (metrics["w_rl"].item(), metrics["w_opd"].item()) == pytest.approx((settings.w_rl, settings.w_opd))
     for name in metrics.keys() & expected_metrics.keys():
         value = torch.zeros(()) if name in off else expected_metrics[name].detach()
         torch.testing.assert_close(metrics[name], value, rtol=1e-4, atol=1e-5, msg=lambda text, name=name: name + text)
