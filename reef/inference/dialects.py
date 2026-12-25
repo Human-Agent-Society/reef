@@ -14,22 +14,29 @@ the event loop.
 from __future__ import annotations
 
 import asyncio
-import contextlib
-import importlib
 import json
-import threading
 import time
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Mapping, Sequence
-from contextvars import ContextVar
 from types import ModuleType
 from typing import Any
 
 import httpx
 from reef_client.provider_protocol import SSE_DONE, SSEFrameDecoder, frame_data
 
+from reef.core.chat_requests import (
+    LATER_SYSTEM_MESSAGE as LATER_SYSTEM_MESSAGE,
+    LITELLM_LOAD_LOCK as LITELLM_LOAD_LOCK,
+    LOADED_LITELLM,
+    MESSAGES_CONVERTED,
+    NO_ROUTER,
+    RESPONSES_CONVERTED,
+    UNLIMITED_REPEATED_CHUNKS as UNLIMITED_REPEATED_CHUNKS,
+    chat_messages,
+    load_litellm,
+    strip_billing_header_blocks,
+)
 from reef.core.errors import INFERENCE_ABORT_ERROR, UpstreamStatusError, inference_aborted
-from reef.inference.anthropic import strip_billing_header_blocks
 from reef.inference.chat_streaming import sse_failure, sse_frame
 from reef.inference.contracts import InferenceHandler
 from reef.inference.types import InferenceArtifact, InferenceStream
@@ -39,20 +46,6 @@ CHAT_COMPLETIONS_PATH = "/v1/chat/completions"
 RESPONSES_PATH = "/v1/responses"
 MESSAGES_PATH = "/v1/messages"
 
-#: The request fields of the Messages API that LiteLLM converts.
-MESSAGES_CONVERTED = frozenset(
-    {
-        "max_tokens",
-        "messages",
-        "stop_sequences",
-        "system",
-        "temperature",
-        "tool_choice",
-        "tools",
-        "top_k",
-        "top_p",
-    }
-)
 #: The fields of the Messages API that ask a provider for a service, such as caching or billing, and do not change
 #: what the model reads.
 MESSAGES_SERVICE_FIELDS = frozenset({"betas", "cache_control", "context_management", "metadata", "service_tier"})
@@ -64,20 +57,6 @@ MESSAGES_BLOCKS = {
     "system": frozenset({"text"}),
 }
 
-#: The request fields of the Responses API that LiteLLM converts.
-RESPONSES_CONVERTED = frozenset(
-    {
-        "input",
-        "instructions",
-        "max_output_tokens",
-        "parallel_tool_calls",
-        "temperature",
-        "text",
-        "tool_choice",
-        "tools",
-        "top_p",
-    }
-)
 #: The fields of the Responses API that ask a provider for a service, as ``MESSAGES_SERVICE_FIELDS``.
 RESPONSES_SERVICE_FIELDS = frozenset(
     {
@@ -110,49 +89,8 @@ RESPONSES_ITEMS = frozenset(
 RESPONSES_TOOLS = frozenset({"custom", "function", "namespace"})
 RESPONSES_LOG_PROBS = "message.output_text.logprobs"
 
-#: The first line of a user message that was a system message in the middle of the conversation.
-LATER_SYSTEM_MESSAGE = "[System message, not from the user]"
-
-#: More equal stream chunks in a row than a reply can have. LiteLLM ends a stream with an error after 100 of them, but
-#: a model may repeat a token.
-UNLIMITED_REPEATED_CHUNKS = 2**62
-
-
 #: How long later text of a converted stream waits for more, in seconds (``DeltaBatch``).
 BATCH_SECONDS = 0.2
-#: In place of a LiteLLM router, which only ``context_management`` uses, a field that Reef does not pass on. Without a
-#: value, LiteLLM tries to import its proxy server for one in each Messages call, which holds the event loop for 80 ms.
-NO_ROUTER = object()
-
-
-LOADED_LITELLM: list[tuple[ModuleType, ContextVar[bool]]] = []
-LITELLM_LOAD_LOCK = threading.Lock()
-
-
-def load_litellm() -> tuple[ModuleType, ContextVar[bool]]:
-    """LiteLLM, set up to convert calls: quiet, without telemetry, and without its limit on equal stream chunks. The
-    second value is its mark of a call that it makes itself. Cached once loaded."""
-    if LOADED_LITELLM:
-        return LOADED_LITELLM[0]
-    with LITELLM_LOAD_LOCK:
-        if LOADED_LITELLM:
-            return LOADED_LITELLM[0]
-        import litellm
-        from litellm._internal_context import is_internal_call
-
-        litellm.telemetry = False
-        litellm.suppress_debug_info = True
-        # LiteLLM reads the limit at each chunk. Its environment variable works only before the first import.
-        litellm.REPEATED_STREAMING_CHUNK_LIMIT = UNLIMITED_REPEATED_CHUNKS  # type: ignore[misc]
-        # Pre-import Anthropic modules off the event loop so the first /v1/messages call does not stall.
-        for module_name in (
-            "litellm.llms.anthropic.messages.deferred_tool_emulation",
-            "litellm.llms.anthropic.messages.native.streaming_iterator",
-        ):
-            with contextlib.suppress(ImportError):
-                importlib.import_module(module_name)
-        LOADED_LITELLM.append((litellm, is_internal_call))
-        return LOADED_LITELLM[0]
 
 
 def refused(message: str) -> UpstreamStatusError:
@@ -359,31 +297,6 @@ class ConvertedCall(ModelCall):
             chunks=frames(),
             close=exchange.close,
         )
-
-
-def chat_messages(messages: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    """``messages`` of LiteLLM as every chat template takes them, without the fields that only LiteLLM reads.
-
-    Content of text parts alone becomes one string. Some templates, such as Qwen's, refuse a system message that is
-    not the first message. Codex sends two of them, its instructions and a developer message. So the system messages at
-    the start become one, and a later one becomes a user message that says where it comes from."""
-    cleaned: list[dict[str, Any]] = []
-    for message in messages:
-        kept = {key: value for key, value in message.items() if key != "thinking_blocks"}
-        content = kept.get("content")
-        if isinstance(content, list) and content and all(part.get("type") == "text" for part in content):
-            kept["content"] = "\n".join(part["text"] for part in content)
-        if kept.get("tool_calls"):
-            kept["tool_calls"] = [
-                {key: value for key, value in call.items() if key != "index"} for call in kept["tool_calls"]
-            ]
-        if kept["role"] == "system" and cleaned:
-            if len(cleaned) == 1 and cleaned[0]["role"] == "system":
-                cleaned[0]["content"] = f"{cleaned[0]['content']}\n\n{kept['content']}"
-                continue
-            kept = {"role": "user", "content": f"{LATER_SYSTEM_MESSAGE}\n{kept['content']}"}
-        cleaned.append(kept)
-    return cleaned
 
 
 # -- The backend behind LiteLLM ------------------------------------------------
