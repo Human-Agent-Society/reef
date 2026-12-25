@@ -3,7 +3,7 @@
 This is the service's composition logic — a :class:`ServiceSettings` in, a
 running aiohttp application out. It knows nothing about the deployment config
 format; ``reef.deploy`` translates YAML into these settings and
-orchestrates processes around the result. ``reef.deploy.server.startup_recipes`` builds the live objects.
+orchestrates processes around the result. ``reef.deploy.server.startup_objects`` builds the live objects.
 ``build_dispatcher`` lists the order in which a process builds its parts.
 """
 
@@ -41,7 +41,7 @@ from reef.data.client import RemoteWorkQueue
 from reef.data.record_client import RemoteRecords
 from reef.data.transport import configure_queue_transport
 from reef.data.worker import ArtifactCopy, DataExport, DataImport, DataJob, DataWorker
-from reef.deploy.server.startup_recipes import composes_components, deployment_objects, harness_components
+from reef.deploy.server.startup_objects import composes_components, deployment_objects, harness_components
 from reef.evaluation.service.endpoints import LocalCandidateEndpoints
 from reef.evaluation.service.task_templates import DockerfileTemplateBuilder, TaskTemplateBuilder
 from reef.evaluation.service.template_worker import TaskTemplateWorker

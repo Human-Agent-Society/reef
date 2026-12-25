@@ -159,7 +159,7 @@ class HarnessJobSettings:
 
         The parameters choose the method alone. The job runs with no evaluation of its own (the ``none`` policy):
         the scenario's activation rule decides whether its tree serves. A method that needs an evaluation
-        refuses the job when the component checks it (``HarnessAlgorithm.check_recipe``). Raise ``ValueError`` for a
+        refuses the job when the component checks it (``HarnessAlgorithm.check_job_settings``). Raise ``ValueError`` for a
         job that names no method, for an ``objective`` that is not a non-empty text, and for an ``evaluation`` or a
         ``harness`` key.
         """

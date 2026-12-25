@@ -284,8 +284,8 @@ class SlimeAlgorithm(WeightAlgorithm, ABC):
 
     # --- the algorithm's options ---
     settings_type: ClassVar[type | None] = None
-    """The algorithm's options: a frozen dataclass, or None for an algorithm without options. A deployment sets them
-    under ``recipe.algorithm``. Each field ``name`` is the Slime flag ``--<loss_family>-<name>`` (hyphens for
+    """The algorithm's options: a frozen dataclass, or None for an algorithm without options. A job sets them
+    in its parameter ``algorithm_options``. Each field ``name`` is the Slime flag ``--<loss_family>-<name>`` (hyphens for
     underscores): a ``bool`` field is a switch, a field of another type takes one value of its type (``int``,
     ``float`` or ``str``). The dataclass checks
     the values in ``__post_init__``. ``parse_specific_options``, ``apply_driver_options`` and ``bind`` read it, so an

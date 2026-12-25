@@ -66,7 +66,7 @@ class LocalServingFactory(RuntimeFactory):
 
     kind = "tests.support.training_deployment:LocalServingFactory"
 
-    def __call__(self, config, model_path, recipe_config, environ):
+    def __call__(self, config, model_path, environ):
         return StubInferenceRuntime(model_path=model_path)
 
 

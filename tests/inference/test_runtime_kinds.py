@@ -16,11 +16,11 @@ class ProxyFactory(RuntimeFactory):
 
     kind = "test_proxy"
 
-    def __call__(self, config, model_path, recipe_config, environ):
+    def __call__(self, config, model_path, environ):
         return StubInferenceRuntime(model_path=model_path)
 
 
-def build_proxy(config, model_path, recipe_config, environ):
+def build_proxy(config, model_path, environ):
     return StubInferenceRuntime(model_path=model_path)
 
 

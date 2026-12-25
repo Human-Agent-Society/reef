@@ -85,7 +85,7 @@ def test_the_component_holds_no_algorithm_options(created):
     )
     try:
         [(settings, _)] = created
-        # The algorithm's options travel in each job's parameters (a recipe's ``recipe.algorithm``): the
+        # The algorithm's options travel in each job's parameters (``algorithm_options``): the
         # component's arguments hold none of them.
         assert settings.arguments.count("--loss-type=policy_loss") == 1
         assert not any(argument.startswith("--sao-") for argument in settings.arguments)
@@ -107,7 +107,7 @@ def test_a_serving_factory_that_builds_no_inference_runtime_releases_the_trainin
     class WrongServingFactory(RuntimeFactory):
         kind = "none"
 
-        def __call__(self, config, model_path, recipe_config, environ):
+        def __call__(self, config, model_path, environ):
             built.append(ClosingComponent())
             return built[-1]
 

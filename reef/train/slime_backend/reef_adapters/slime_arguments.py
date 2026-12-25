@@ -136,7 +136,7 @@ def finalize_reef_slime_args(args: SlimeArguments, arguments: Sequence[str]) -> 
         args.custom_megatron_init_path = REEF_MEGATRON_INIT_PATH
 
     # Every optimizer step passes Slime's before-step hook, which sets the rate
-    # of a learning-rate schedule a recipe selected (worker_hooks).
+    # of the learning-rate schedule that a job selected (worker_hooks).
     previous_before_step = args.custom_megatron_before_train_step_hook_path
     if previous_before_step != REEF_BEFORE_TRAIN_STEP_HOOK_PATH:
         args.reef_chained_before_train_step_hook_path = previous_before_step

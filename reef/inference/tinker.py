@@ -444,7 +444,6 @@ class TinkerInferenceRuntimeFactory(RuntimeFactory):
         self,
         config: Mapping[str, Any],
         model_path: str,
-        recipe_config: Mapping[str, Any],
         environ: Mapping[str, str],
     ) -> InferenceRuntime:
         key = config_secret(config, environ, "api_key", "api_key_env")

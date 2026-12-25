@@ -101,7 +101,7 @@ def test_the_weights_deployment_names_a_class_that_reef_accepts_at_each_plug_poi
     assert serving_runtime_config(settings, backend, None)["replicas"] == 2
 
     # The activation setting of a scenario names the rule, and its config goes to from_config.
-    section = yaml.safe_load((DEPLOYMENTS / "weights.recipe.yaml").read_text(encoding="utf-8"))["activation"]
+    section = yaml.safe_load((DEPLOYMENTS / "weights.activation.yaml").read_text(encoding="utf-8"))["activation"]
     rule = build_activation_rule(activation_reference(section))
     assert isinstance(rule, ComponentRule) and rule.component == "weights"
 

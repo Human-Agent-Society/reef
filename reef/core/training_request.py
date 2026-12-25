@@ -222,7 +222,10 @@ class TrainingRequest(LearningRequest, Message):
 
     @classmethod
     def from_command(cls, body: Mapping[str, Any], *, request_id: str = "") -> tuple[Self, tuple[TrainingSource, ...]]:
-        """Parse a public or recipe command. Only persisted messages can contain resolved input IDs."""
+        """Parse the training request of a client or of a recipe round.
+
+        Only persisted messages can contain resolved input IDs.
+        """
         sets = command_sets(body)
         return cls.from_json(body, request_id=request_id), sets
 

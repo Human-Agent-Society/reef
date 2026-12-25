@@ -27,7 +27,7 @@ from reef.artifact.artifact import ArtifactNotFoundError
 from reef.control.scenario.live_objects import LiveObjects, harness_models
 from reef.core.errors import ConfigError
 from reef.core.evaluation.selection import CandidateEvaluationPlugin
-from reef.deploy.server.startup_recipes import with_harness_components
+from reef.deploy.server.startup_objects import with_harness_components
 from reef.evaluation.harness.history import History
 from reef.evaluation.harness.policy import POLICY_CLASSES
 from reef.evaluation.harness.scoring import TaskScorer

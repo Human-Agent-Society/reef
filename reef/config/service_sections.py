@@ -32,7 +32,7 @@ from reef.storage.sql.setup import postgres_url, validate_postgres_schema
 
 @dataclass(frozen=True, slots=True)
 class ServerSection:
-    """HTTP bind, authentication, routing, recipe, and scenario-limit fields of ``ServiceSettings``.
+    """HTTP bind, authentication, routing, recipe run, and scenario-limit fields of ``ServiceSettings``.
 
     Values: matches the 15 ``reef.*`` fields of ``ServiceSettings`` plus
     ``routing_deployment``. ``routing_manifest`` is None or a non-empty path.

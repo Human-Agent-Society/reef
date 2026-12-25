@@ -35,7 +35,7 @@ OPTIMIZER_UPDATES_METRIC = "_reef_optimizer_updates"
 class AppliedLearningRate:
     """The rate the before-step hook set for the current optimizer step.
 
-    ``value`` is ``None`` while no recipe-selected learning-rate schedule is
+    ``value`` is ``None`` while no job-selected learning-rate schedule is
     active. Slime logs its own scheduler's rate (``train/lr-pg_*``), which the
     schedule overrides. ``step_start_samples`` is Slime's scheduler sample count
     at the latest observation, or None before the first attempt.
@@ -173,7 +173,7 @@ def _install_metric_capture() -> None:
         metrics = finalize_critic_metrics(metrics)
         learning_rate = APPLIED_LEARNING_RATE.value
         if learning_rate is not None and step_key == "train/step":
-            # The recipe's schedule set this step's rate, not Slime's scheduler.
+            # The job's schedule set this step's rate, not Slime's scheduler.
             metrics = {
                 key: learning_rate if key.startswith("train/lr-pg_") else value for key, value in metrics.items()
             }
@@ -394,7 +394,7 @@ def route_score_centered_loss(args) -> None:
 
 
 def apply_learning_rate_schedule(args, rollout_id, step_id, model, optimizer, opt_param_scheduler) -> None:
-    """Slime's before-train-step hook: set the step's rate from the schedule the recipe selected.
+    """Slime's before-train-step hook: set the step's rate from the schedule that the job selected.
 
     ``args.reef_learning_rate_schedule_state`` is the job's schedule state (the
     schedule and the steps it completed before the job), or ``None`` to leave

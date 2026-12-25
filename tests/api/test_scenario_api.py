@@ -768,4 +768,4 @@ def test_public_request_decoders_preserve_receipts_and_item_names():
     assert scenarios.scenario_response("s", "o", {"main": "a"})["artifact_id"] == "a"
     assert "artifact_id" not in scenarios.scenario_response("s", "o", {"a": "1", "b": "2"})
     with pytest.raises(ValueError, match="reserved"):
-        request_identifier({"agent_record_id": "training:1:s:recipe:1:r"}, training=True)
+        request_identifier({"agent_record_id": "recipe:round:1:r"}, training=True)

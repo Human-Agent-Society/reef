@@ -3,7 +3,6 @@
 An operation reads and changes scenarios through the dispatcher and the stores. A route in ``reef.control.api.routes``
 reads the request, calls one operation, and writes the response.
 
-- ``recipe_snapshot`` reads committed procedures and command receipts without loading a trainer.
 - ``data`` creates, reads, queries, updates and deletes the data items of one owner, with the item helpers and
   scenario-use checks that ``data_sets`` and ``data_tasks`` share. ``data_sets`` manages stored sets and recovers
   deleted items; ``data_tasks`` creates and replaces task items and validates their directories. ``collections``

@@ -8,7 +8,7 @@ a ``distill/`` subclass with its worker module. ``tttd/`` (TTT-Discover) and ``o
 built-in algorithms, each with its worker module.
 
 A job's ``objective`` names the ``SlimeAlgorithm`` that trains the job: a built-in name (``BUILTIN_ALGORITHMS``), or
-the ``package.module:Name`` reference of a class, such as a recipe's algorithm (``resolve_objective``). The driver
+the ``package.module:Name`` reference of another class (``resolve_objective``). The driver
 and the workers import the algorithm's loss family by its built-in name or its reference
 (``reef.train.slime_backend.objectives.loss_families``). This module imports no torch, Ray or Slime, so a service validates a
 job without the GPU stack.

@@ -54,7 +54,7 @@ def test_the_route_screens_the_text_and_stores_nothing_for_a_refusal(tmp_path: P
                 assert response.status == 400 and rule in reason, reason
                 # The reason names the rule, never the text.
                 assert "sk-" not in reason and "ghp_" not in reason and "<|" not in reason and "ignore" not in reason
-            for reserved in ("recipe:0::round-1", "training:6:agents:recipe:0::round-1"):
+            for reserved in ("recipe:0::round-1", "recipe:round:r1:train"):
                 response = await _post(client, {**train_request(TEXT, jobs), "agent_record_id": reserved})
                 assert response.status == 400 and "recipe:" in await response.text()
             for isolated in (True, False):
@@ -64,9 +64,12 @@ def test_the_route_screens_the_text_and_stores_nothing_for_a_refusal(tmp_path: P
             assert scenario.pending_requests() == 0
             assert not entered.is_set()
 
-            response = await _post(client, {**train_request(TEXT, jobs), "extra": "dropped"})
+            # Only an ID that starts with ``recipe:`` is reserved.
+            named = "training:6:agents:recipe:0::round-1"
+            response = await _post(client, {**train_request(TEXT, jobs), "agent_record_id": named, "extra": "dropped"})
             assert response.status == 200, await response.text()
             answer = await response.json()
+            assert answer["agent_record_id"] == named
             assert answer["scenario"] == "agents" and answer["request_type"] == "train"
             stored = scenario.training_requests.get(answer["agent_record_id"])
             # The queued payload has one shape: a request that named nothing carries an empty ``requires``.

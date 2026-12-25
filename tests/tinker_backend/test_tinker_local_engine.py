@@ -221,7 +221,7 @@ def build(config, monkeypatch, engines):
     monkeypatch.setattr("reef.train.tinker_backend.client.TinkerSDKSampler", UnusedSampler)
     seen = {}
 
-    def serve(factory, config, model_path, recipe_config, environ):
+    def serve(factory, config, model_path, environ):
         seen.update(config)
         weights = ArtifactWeights.from_setting(config["weights"], setting="runtime.weights")
         runtime = AdapterServingRuntime(

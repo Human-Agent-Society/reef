@@ -1213,7 +1213,7 @@ def test_a_schedule_advances_by_optimizer_steps_and_continues_after_a_restart(tm
 @pytest.mark.parametrize(
     ("rank_counts", "accepted"), [((1, 1), True), ((2, 1), False), ((1, None), False), ((1,), False)]
 )
-def test_recipe_progress_requires_one_matching_update_count_per_actor_rank(tmp_path, stacks, rank_counts, accepted):
+def test_schedule_progress_requires_one_matching_update_count_per_actor_rank(tmp_path, stacks, rank_counts, accepted):
     stack = stacks(tmp_path)
     stack.group.world_size = 2
     stack.group.rank_metrics = [{} if count is None else {"_reef_optimizer_updates": count} for count in rank_counts]

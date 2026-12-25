@@ -39,9 +39,8 @@ requests`_ shows it, and `List jobs`_ shows its job.
        The artifact that the person used. It can be empty. It does not choose the start of the job: ``train_from`` does.
 
    ``agent_record_id`` : string : a new ID
-       The ID of the request, not empty. An identical retry returns the stored request while Reef keeps it. Two forms
-       are reserved for the requests of recipes: an ID that starts with ``recipe:``, and one that starts with
-       ``training:`` and contains ``:recipe:``.
+       The ID of the request, not empty. An identical retry returns the stored request while Reef keeps it. An
+       ID that starts with ``recipe:`` is reserved for the requests of recipe runs.
 
    ``sets`` : list
        What the job trains on: trajectory sets or benchmarks, not both (`Choose the data`_). Weight training requires

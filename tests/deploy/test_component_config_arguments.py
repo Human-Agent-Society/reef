@@ -45,7 +45,7 @@ class ExtensionRuntimeFactory(RuntimeFactory):
     def config_type(self):
         return ExtensionRuntimeSettings
 
-    def __call__(self, config, model_path, recipe_config, environ):
+    def __call__(self, config, model_path, environ):
         runtime = InferenceProxyRuntime(model_path=model_path, base_url="http://provider")
         runtime.parsed_config = config
         return runtime
@@ -229,7 +229,7 @@ def test_selected_runtime_help_works_without_optional_gpu_modules(tmp_path):
         "class LightRuntime(RuntimeFactory):\n"
         "    kind = 'light'\n"
         "    def config_type(self):\n        return LightSettings\n"
-        "    def __call__(self, config, model_path, recipe_config, environ):\n        raise NotImplementedError\n"
+        "    def __call__(self, config, model_path, environ):\n        raise NotImplementedError\n"
     )
     path = tmp_path / "stack.yaml"
     path.write_text("inference:\n  runtime:\n    type: light_runtime:LightRuntime\n")

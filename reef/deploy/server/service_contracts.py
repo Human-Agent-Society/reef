@@ -167,8 +167,8 @@ SERVICES: tuple[ServiceContract, ...] = (
             "answers the read routes of each scenario."
         ),
         http=(
-            "The data routes ``/reef/namespaces/{owner}/*`` (Data API), artifact files, the scenario read routes "
-            "and the recipe snapshot and command queue. Split services use the optional REST APIs under ``/internal/v1``."
+            "The data routes ``/reef/namespaces/{owner}/*`` (Data API), artifact files and the scenario "
+            "read routes. Split services use the optional REST APIs under ``/internal/v1``."
         ),
         stores=(
             "data store: items, sets and collections",
@@ -176,10 +176,7 @@ SERVICES: tuple[ServiceContract, ...] = (
             "artifact repository: reads artifact files",
         ),
         recipe="Nothing.",
-        lease=(
-            "No control lease. Queuing a recipe command does not wait for Control. "
-            "Data writes that sync a scenario wait up to 30 seconds for Control."
-        ),
+        lease="No control lease. Data writes that sync a scenario wait up to 30 seconds for Control.",
         scaling="Any number of replicas.",
     ),
     ServiceContract(

@@ -1,7 +1,7 @@
 """How a harness job evaluates its candidate: the tasks, the scorer, the runs and the publication policy.
 
 The parameters of a job choose its method alone, so ``HarnessJobSettings.of_parameters`` gives every job the policy
-``none``. ``HarnessAlgorithm.check_recipe`` reads the evaluation of a job.
+``none``. ``HarnessAlgorithm.check_job_settings`` reads the evaluation of a job.
 """
 
 from __future__ import annotations

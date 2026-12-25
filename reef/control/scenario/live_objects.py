@@ -18,11 +18,10 @@ from pathlib import Path
 from reef.artifact.backend import DefaultStart
 from reef.artifact.base_root import MODEL_INPUT
 from reef.artifact.components import ComponentChecks, ComponentSpec, ScenarioComponents
-from reef.control.recipe.errors import RecipeConfigError
 from reef.control.recipe.sources import RecipeSources
 from reef.core.closing import CloseErrors
 from reef.core.components import WEIGHTS_COMPONENT
-from reef.core.errors import ConfigError
+from reef.core.errors import DeployConfigError
 from reef.core.model_metadata import ModelMetadata
 from reef.core.snapshot import EMPTY_WEIGHTS
 from reef.harness.runs.harness_models import HarnessModels
@@ -263,13 +262,13 @@ def scenario_components(live: LiveObjects) -> ScenarioComponents:
     - ``harness``, when ``live`` holds the facts of the harness backend: what the facts declare
       (``TrainingBackendFacts.component_spec``), the adapter's files and its import layout.
 
-    A deployment with neither binds no component: its scenarios record traffic only. Raise ``RecipeConfigError``
+    A deployment with neither binds no component: its scenarios record traffic only. Raise ``DeployConfigError``
     when ``live`` holds the facts of a training backend and no runtime.
     """
     specs: dict[str, ComponentSpec] = {}
     if live.training is not None:
         if live.runtime is None:
-            raise RecipeConfigError("weight training requires an independent inference runtime")
+            raise DeployConfigError("weight training requires an independent inference runtime")
         layout = TrainingArtifactLayout(live.training)
         specs[WEIGHTS_COMPONENT] = replace(
             layout.facts.component_spec(), kind=live.runtime.served_weight_kind, layout=layout
@@ -442,17 +441,14 @@ def harness_served_model(
     """The model that ``component``'s harness in ``scenario`` calls, of ``model``, the model that the scenario names:
     a client's layer asks Reef for this model by name and dialect (``HarnessModels.served``).
 
-    ``None`` when ``component`` is not the deployment's harness component. Raise ``RecipeConfigError`` when
-    ``live`` has no harness models or no runtime.
+    ``None`` when ``component`` is not the deployment's harness component. Raise ``DeployConfigError`` when
+    ``live`` has no harness models, and ``ConfigError`` when it has no runtime (``HarnessModels.served``).
     """
     if component != harness_component_name(live):
         return None
     if live.harness_models is None:
-        raise RecipeConfigError("the deployment's harness models are not built: the deployment has no harness section")
-    try:
-        return live.harness_models.served(scenario, model)
-    except ConfigError as exc:
-        raise RecipeConfigError(str(exc)) from exc
+        raise DeployConfigError("the deployment's harness models are not built: the deployment has no harness section")
+    return live.harness_models.served(scenario, model)
 
 
 __all__ = [
