@@ -40,7 +40,7 @@ REFUSED_RECORD_ERRORS = (
 )
 
 
-@dataclass
+@dataclass(eq=False)
 class WaitingRecord:
     """One call of ``ItemScenarioStorage.append_record`` that waits for a write of its scenario.
 
@@ -144,7 +144,8 @@ class ItemScenarioStorage(ScenarioStorage, ABC):
         When a write of several fails for one of its records (``REFUSED_RECORD_ERRORS``), each of their calls appends
         its own record alone, so that only the call of the refused record fails. When the write fails otherwise, the
         call that wrote raises the error and the others append alone. A call from a thread that writes, such as one of
-        an observer, appends alone, whatever its scenario: two threads that write cannot wait for each other.
+        an observer, appends alone, whatever its scenario: two threads that write cannot wait for each other. A call
+        whose wait is interrupted, as by ``KeyboardInterrupt``, leaves the calls that wait (``leave_record_write``).
         """
         scenario = record.scenario
         mine = WaitingRecord(record)
@@ -156,7 +157,12 @@ class ItemScenarioStorage(ScenarioStorage, ABC):
         if is_nested:
             return self.append_records(scenario, [record])[0]
         if not leads:
-            mine.woken.wait()
+            try:
+                mine.woken.wait()
+            except BaseException:
+                # The wait was interrupted. The call must not stay where a write would give it the lead.
+                self.leave_record_write(scenario, mine)
+                raise
             if mine.result is not None:
                 return mine.result
             if not mine.leads:
@@ -188,6 +194,26 @@ class ItemScenarioStorage(ScenarioStorage, ABC):
         if results is None:
             return self.append_records(scenario, [record])[0]
         return results[0]
+
+    def leave_record_write(self, scenario: str, call: WaitingRecord) -> None:
+        """Take ``call``, whose wait was interrupted, out of the calls that wait for a write of ``scenario``.
+
+        A call that a write already took stays in that write: its record is stored, and nothing waits for the call.
+        A call that still waits leaves the queue. When it was told to write next, the next waiting call writes in
+        its place, or the scenario has no writer again.
+        """
+        with self.record_writes_lock:
+            waiting = self.record_writes.get(scenario)
+            if waiting is None or not any(entry is call for entry in waiting):
+                return
+            waiting.remove(call)
+            if not call.leads:
+                return
+            if waiting:
+                waiting[0].leads = True
+                waiting[0].woken.set()
+            else:
+                self.record_writes.pop(scenario)
 
     def append_records(self, scenario: str, records: Sequence[AgentRecord]) -> tuple[AppendResult, ...]:
         """Append ``records``, which are records of ``scenario``, in one write, and return the answer of the store for

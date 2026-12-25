@@ -924,3 +924,131 @@ def test_the_observers_get_the_new_records_of_a_write_that_cannot_read_its_retri
     with pytest.raises(OSError, match="cannot be read"):
         storage.append_records("math", [record("i2"), record("i1")])
     assert observer.accepted == ["i1", "i2"]
+
+
+class InterruptedWait(Event):
+    """An event whose wait raises ``KeyboardInterrupt``: at once, or with ``when_woken`` once the event is set."""
+
+    def __init__(self, *, when_woken: bool) -> None:
+        super().__init__()
+        self.when_woken = when_woken
+
+    def wait(self, timeout: float | None = None) -> bool:
+        if self.when_woken:
+            super().wait(10)
+        raise KeyboardInterrupt
+
+
+def interrupt_the_wait_of(monkeypatch: pytest.MonkeyPatch, record_id: str, *, when_woken: bool) -> None:
+    """Make the wait of the append of the record ``record_id`` end with ``KeyboardInterrupt``."""
+    waiting_record = item_storage.WaitingRecord
+
+    def waiting(item: AgentRecord) -> item_storage.WaitingRecord:
+        call = waiting_record(item)
+        if item.agent_record_id == record_id:
+            call.woken = InterruptedWait(when_woken=when_woken)
+        return call
+
+    monkeypatch.setattr(item_storage, "WaitingRecord", waiting)
+
+
+def wait_for_waiting_appends(storage, count: int) -> None:
+    deadline = time.monotonic() + 10
+    while len(storage.record_writes["math"]) != count:
+        assert time.monotonic() < deadline, "the appends did not wait for the write"
+        time.sleep(0.005)
+
+
+class Append(Thread):
+    """An append of ``item`` on a thread of its own. A daemon thread: when the append never ends, the test fails
+    and the run still ends."""
+
+    def __init__(self, storage, item: AgentRecord) -> None:
+        super().__init__(daemon=True)
+        self.storage, self.item = storage, item
+        self.outcome: AppendResult | BaseException | None = None
+        self.start()
+
+    def run(self) -> None:
+        try:
+            self.outcome = self.storage.append_record(self.item)
+        except BaseException as error:
+            self.outcome = error
+
+    def ended(self) -> AppendResult | BaseException | None:
+        """What the append returned or raised."""
+        self.join(10)
+        assert not self.is_alive(), f"the append of {self.item.agent_record_id} did not end"
+        return self.outcome
+
+
+def test_an_append_whose_wait_is_interrupted_leaves_the_appends_that_wait(
+    storage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    storage.write_settings("math", ScenarioSettings(owner="acme"))
+    held = HeldWrites(storage, monkeypatch)
+    interrupt_the_wait_of(monkeypatch, "interrupted", when_woken=False)
+    try:
+        first = Append(storage, record("i0"))
+        assert held.started.wait(10)
+        assert isinstance(Append(storage, record("interrupted")).ended(), KeyboardInterrupt)
+        wait_for_waiting_appends(storage, 0)
+        second = Append(storage, record("i2"))
+        wait_for_waiting_appends(storage, 1)
+    finally:
+        held.release.set()
+    assert first.ended() == AppendResult(first.item, True) and second.ended() == AppendResult(second.item, True)
+    assert held.sizes == [1, 1]
+    assert storage.record_writes == {}
+    with closing(storage.open("math")) as session:
+        assert session.records.read("math", "interrupted") is None and session.records.count("math") == 2
+
+
+def test_an_append_that_is_interrupted_when_it_is_told_to_write_lets_the_next_one_write(
+    storage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(item_storage, "MAX_GROUPED_RECORDS", 1)
+    storage.write_settings("math", ScenarioSettings(owner="acme"))
+    held = HeldWrites(storage, monkeypatch)
+    interrupt_the_wait_of(monkeypatch, "interrupted", when_woken=True)
+    try:
+        first = Append(storage, record("i0"))
+        assert held.started.wait(10)
+        interrupted = Append(storage, record("interrupted"))
+        wait_for_waiting_appends(storage, 1)
+        second = Append(storage, record("i2"))
+        wait_for_waiting_appends(storage, 2)
+    finally:
+        held.release.set()
+    assert first.ended() == AppendResult(first.item, True)
+    assert isinstance(interrupted.ended(), KeyboardInterrupt)
+    # The interrupted call was the next to write. The call behind it writes in its place.
+    assert second.ended() == AppendResult(second.item, True)
+    assert held.sizes == [1, 1]
+    assert storage.record_writes == {}
+    with closing(storage.open("math")) as session:
+        assert session.records.read("math", "interrupted") is None and session.records.count("math") == 2
+
+
+def test_the_record_of_an_append_that_is_interrupted_after_a_write_took_it_is_stored(
+    storage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    storage.write_settings("math", ScenarioSettings(owner="acme"))
+    held = HeldWrites(storage, monkeypatch)
+    interrupt_the_wait_of(monkeypatch, "interrupted", when_woken=True)
+    try:
+        first = Append(storage, record("i0"))
+        assert held.started.wait(10)
+        second = Append(storage, record("i1"))
+        wait_for_waiting_appends(storage, 1)
+        interrupted = Append(storage, record("interrupted"))
+        wait_for_waiting_appends(storage, 2)
+    finally:
+        held.release.set()
+    assert first.ended() == AppendResult(first.item, True) and second.ended() == AppendResult(second.item, True)
+    assert isinstance(interrupted.ended(), KeyboardInterrupt)
+    # The write of the call before it took the record, so the record is stored, and nothing waits for the call.
+    assert held.sizes == [1, 2]
+    assert storage.record_writes == {}
+    with closing(storage.open("math")) as session:
+        assert session.records.read("math", "interrupted") is not None and session.records.count("math") == 3
