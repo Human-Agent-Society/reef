@@ -240,8 +240,13 @@ class BaseCaptureProxy:
         self.server: CaptureProxyServer | None = None
 
     def close_upstream_connections(self) -> None:
-        """Close the connections to the upstream that wait for a next call. Nothing here: a proxy that keeps such
-        connections overrides it, and ``stop`` calls it."""
+        """Close the connections to the upstream that wait for a next call, and each one that comes back later, from
+        a request that was still running. Nothing here: a proxy that keeps such connections overrides it, and
+        ``stop`` calls it."""
+
+    def open_upstream_connections(self) -> None:
+        """Take a new pool in place of one that ``close_upstream_connections`` closed, which keeps nothing.
+        ``start`` calls it."""
 
     @property
     def port(self) -> int:
@@ -253,6 +258,7 @@ class BaseCaptureProxy:
         """Start the server, unless it runs. Raise ``CaptureError`` when it does not answer."""
         if self.server is not None:
             return
+        self.open_upstream_connections()
         self.server = CaptureProxyServer((self.listen_host, 0), self.handler)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         if not wait_for_proxy(self.port):
@@ -316,11 +322,13 @@ class CaptureProxy(BaseCaptureProxy):
         return self.store.drain()
 
     def close_upstream_connections(self) -> None:
-        # A closed pool keeps nothing, so a proxy that starts again gets a new one.
-        state = self.serve_state
-        if state.pool is not None:
-            state.pool.close()
-            state.pool = UpstreamPool(idle_s=state.pool.idle_s)
+        if self.serve_state.pool is not None:
+            self.serve_state.pool.close()
+
+    def open_upstream_connections(self) -> None:
+        pool = self.serve_state.pool
+        if pool is not None and pool.closed:
+            self.serve_state.pool = UpstreamPool(idle_s=pool.idle_s)
 
 
 @dataclass(frozen=True)
@@ -425,9 +433,11 @@ class SharedCaptureProxy(BaseCaptureProxy):
         super().__init__(self.build_shared_handler(), listen_host)
 
     def close_upstream_connections(self) -> None:
-        # A closed pool keeps nothing, so a proxy that starts again gets a new one.
         self.pool.close()
-        self.pool = UpstreamPool()
+
+    def open_upstream_connections(self) -> None:
+        if self.pool.closed:
+            self.pool = UpstreamPool()
 
     def build_shared_handler(self) -> type[BaseHTTPRequestHandler]:
         proxy = self

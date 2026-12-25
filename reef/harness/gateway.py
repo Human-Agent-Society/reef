@@ -136,6 +136,8 @@ class AgentGateway:
         return f"http://{self.address}:{self.port}/t/{self.token}"
 
     def start(self) -> None:
+        if self.pool.closed:
+            self.pool = UpstreamPool()
         server = ThreadingHTTPServer((self.address, 0), self.handler_class())
         server.daemon_threads = True
         threading.Thread(target=server.serve_forever, name="reef-agent-gateway", daemon=True).start()
@@ -146,9 +148,8 @@ class AgentGateway:
             self.server.shutdown()
             self.server.server_close()
             self.server = None
-        # A closed pool keeps nothing, so a gateway that starts again gets a new one.
+        # The pool stays closed, so a request that still runs leaves no connection behind; ``start`` takes a new one.
         self.pool.close()
-        self.pool = UpstreamPool()
 
     def handler_class(self) -> type[BaseHTTPRequestHandler]:
         gateway = self

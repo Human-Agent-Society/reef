@@ -100,6 +100,8 @@ def test_the_gateway_sends_its_calls_on_one_connection_and_closes_it_when_it_sto
     finally:
         gateway.stop()
     assert kept.sock is None and len(first) == 0
+    # The pool stays closed after the stop: a request that still ran then would leave no connection in it.
+    assert gateway.pool is first and first.closed
     # A gateway that starts again keeps connections again, in a new pool.
     gateway.start()
     try:
@@ -125,7 +127,15 @@ def test_the_shared_proxy_sends_the_calls_of_every_trial_on_one_connection(upstr
         kept = first.waiting[0][2]
     finally:
         proxy.stop()
-    assert kept.sock is None and len(first) == 0 and proxy.pool is not first
+    assert kept.sock is None and len(first) == 0
+    assert proxy.pool is first and first.closed  # closed until the next start, for a request that still ran
+    proxy.start()
+    try:
+        assert proxy.pool is not first
+        ask_five(f"http://127.0.0.1:{proxy.port}/t/t1/v1/chat/completions")
+        assert Upstream.connections == 2
+    finally:
+        proxy.stop()
 
 
 def test_the_proxy_of_one_rollout_closes_its_kept_connection_when_it_stops(upstream: str) -> None:
