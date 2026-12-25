@@ -41,8 +41,9 @@ The parts of a recipe
    * - `tests/ <recipe-scripts.rst#the-tests-script>`__
      - The check. The script evaluates what ``src`` proposed, on tasks that ``src`` may not read, and picks what serves
 
-A script can be in any language: it calls Reef over HTTP. In Python, ``reef_client.recipe`` makes these calls
-(`Round script API <../../reference/recipe-script-api.rst>`__).
+A script can be in any language: it calls Reef over HTTP. In Python, ``reef_client.recipe`` makes these calls.
+`How a recipe talks to Reef <recipe-protocol.rst>`__ shows the whole protocol: what a script gets, what it can call,
+and how a round ends.
 
 How a round runs
 ----------------

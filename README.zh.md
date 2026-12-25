@@ -187,7 +187,8 @@ minimal/recipe/
     run.py         the script of each round: reads reports, trains, proposes versions
 ```
 
-[recipe 目录](docs/user-guide/recipes/recipe-directory.rst)一页说明了每个文件。下文有 recipe 的目录表。
+[recipe 目录](docs/user-guide/recipes/recipe-directory.rst)一页说明了每个文件，
+[recipe 与 Reef 的交互协议](docs/user-guide/recipes/recipe-protocol.rst)一页说明了脚本能调用什么。下文有 recipe 的目录表。
 
 运行 `minimal` 需要两张 GPU，以及
 [Reef GPU 镜像](docs/getting-started/installation.rst#build-the-gpu-image-for-weight-training)，并且镜像内要能

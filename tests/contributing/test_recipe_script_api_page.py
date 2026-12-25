@@ -1,4 +1,4 @@
-"""The page of the round script API: its signatures and fields are those of ``reef_client.recipe``, and its examples
+"""The page of the recipe script API: its signatures and fields are those of ``reef_client.recipe``, and its examples
 print what the page shows."""
 
 from __future__ import annotations

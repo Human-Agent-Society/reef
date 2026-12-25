@@ -1,11 +1,12 @@
-Round script API
-================
+Recipe script API
+=================
 
 ``reef_client.recipe`` is the Python API of the scripts of a `recipe directory
 <../user-guide/recipes/recipe-directory.rst>`__. A script uses it to read records, train, evaluate and propose the
 version that serves. This page defines each method.
 
-A script in another language calls the `round routes <http-api-recipe-runs.rst#the-round-routes>`__ instead: each
+`How a recipe talks to Reef <../user-guide/recipes/recipe-protocol.rst>`__ shows the whole protocol on one page. A
+script in another language calls the `round routes <http-api-recipe-runs.rst#the-round-routes>`__ instead: each
 method below calls one of them.
 
 .. code:: python

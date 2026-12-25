@@ -140,7 +140,7 @@ Install every package of the script in the image. `Network and secrets
 The round script
 ~~~~~~~~~~~~~~~~
 
-The script uses ``Reef`` of ``reef_client.recipe`` (`Round script API <../reference/recipe-script-api.rst>`__ defines
+The script uses ``Reef`` of ``reef_client.recipe`` (`Recipe script API <../reference/recipe-script-api.rst>`__ defines
 each method). ``Reef.from_env()`` reads the round from the environment of the container. ``reef.config`` is the run's
 config, and ``reef.round.round`` the number of the round, from 0
 (`run.py <../../recipes/minimal/recipe/src/run.py>`__):
@@ -556,7 +556,7 @@ Where to go next
 
 - `The recipe format <../user-guide/recipes/recipe-directory.rst>`__: every key of ``recipe.yml``, how to keep files
   between rounds, and which hosts a script reaches.
-- `Round script API <../reference/recipe-script-api.rst>`__: each method of ``Reef``, with an example.
+- `Recipe script API <../reference/recipe-script-api.rst>`__: each method of ``Reef``, with an example.
 - `Evolve a model <../user-guide/evolve-your-model.rst>`__ and `Evolve a harness
   <../user-guide/evolve-your-harness.rst>`__: two complete recipes, SDFT and GEPA, explained step by step.
 - `Recipes <../user-guide/recipes.rst>`__: every recipe and algorithm of the cookbook, with what each one needs.

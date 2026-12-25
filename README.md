@@ -197,7 +197,8 @@ minimal/recipe/
     run.py         the script of each round: reads reports, trains, proposes versions
 ```
 
-[The recipe format](docs/user-guide/recipes/recipe-directory.rst) explains each file.
+[The recipe format](docs/user-guide/recipes/recipe-directory.rst) explains each file, and
+[How a recipe talks to Reef](docs/user-guide/recipes/recipe-protocol.rst) shows what a script can call.
 The catalog of the recipes is further down on this page.
 
 To run `minimal`, you need two GPUs and the

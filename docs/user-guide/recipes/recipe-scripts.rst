@@ -2,7 +2,7 @@ The image and the scripts
 =========================
 
 This page says how Reef starts the scripts of a recipe, and what a script finds in its container. `The recipe format
-<recipe-directory.rst>`__ shows the directory, and `Round script API <../../reference/recipe-script-api.rst>`__ defines
+<recipe-directory.rst>`__ shows the directory, and `Recipe script API <../../reference/recipe-script-api.rst>`__ defines
 each method of the Python client.
 
 The image
@@ -24,7 +24,7 @@ The src script
 
 Reef starts ``src.entry`` in the recipe directory, as a program. So its first line names its interpreter, such as
 ``#!/usr/bin/env python3``. A Python script reads the round and takes actions with ``reef_client.recipe``
-(`Round script API <../../reference/recipe-script-api.rst>`__ defines each method):
+(`Recipe script API <../../reference/recipe-script-api.rst>`__ defines each method):
 
 .. code:: python
 
