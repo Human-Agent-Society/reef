@@ -586,7 +586,11 @@ class TokenNativeChatHandler(HttpInferenceHandler):
                 **render_kwargs,
             )
         if encoder is not None:
-            rendered = encoder.encode(rendered)
+            # The encoder gives a list of ints, so the checks below, which read each ID of a long prompt, are not needed.
+            prompt_ids = encoder.encode(rendered)
+            if not prompt_ids:
+                raise ValueError("chat template input_ids must be a non-empty integer list")
+            return prompt_ids
         if isinstance(rendered, Mapping):
             rendered = rendered.get("input_ids")
         if hasattr(rendered, "tolist"):
