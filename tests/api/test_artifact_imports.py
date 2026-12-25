@@ -3,19 +3,22 @@
 from __future__ import annotations
 
 import asyncio
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
-from tests.support.artifact_versions import ImportingComponent, dispatcher, train
+from tests.support.artifact_versions import ImportingComponent, dispatcher, inference, train
 from tests.support.coordination import memory_coordination
 from tests.support.hugging_face_hub import COMMIT, MemoryHub
 from tests.support.runtime_stubs import StubFacts, live_objects
 from tests.support.serving import wait_for_serving
 
-from reef.artifact.artifact import training_starts_of
+from reef.artifact.artifact import ArtifactPublicationError, ArtifactSourceError, training_starts_of
 from reef.artifact.base_root import BASE_FILE, BaseRoot, read_base_root
 from reef.artifact.files import directory_checksum
+from reef.artifact.memory import InMemoryContents
 from reef.artifact.sources import (
     REFERENCE_FILE,
     ArtifactSourceReader,
@@ -27,9 +30,10 @@ from reef.artifact.sources import (
 from reef.control.api.app import create_app
 from reef.control.assembly import assemble_dispatcher
 from reef.control.operations.artifact_imports import ArtifactImports
+from reef.control.scenario.artifact_changes import ArtifactChanges
 from reef.control.trainers.job_loop import JobLoopState
 from reef.control.trainers.trainer import Trainer
-from reef.core.errors import CommitPendingError, ScenarioNotFoundError
+from reef.core.errors import CommitPendingError, ResourceConflictError, ScenarioNotFoundError
 from reef.core.snapshot import ItemIdentity
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.component import SnapshotStart
@@ -112,6 +116,7 @@ def test_a_training_artifact_names_its_training_starts(tmp_path) -> None:
             source=source(files),
             directory=store(tmp_path),
             item=ItemIdentity("qwen-base"),
+            item_owner="math",
         )
         value.artifacts.train_from("math", imported.artifact_id)
         train(value, 1)
@@ -258,12 +263,338 @@ def test_a_refused_import_changes_nothing(tmp_path, monkeypatch) -> None:
                 directory=store(tmp_path),
             )
         monkeypatch.setattr(Trainer, "has_pending_commit", property(lambda self: True))
+        stored_names: list[str] = []
+        store_files = InMemoryContents.store
+
+        def _store(contents: InMemoryContents, name: str, directory: Path) -> None:
+            stored_names.append(name)
+            store_files(contents, name, directory)
+
+        monkeypatch.setattr(InMemoryContents, "store", _store)
         with pytest.raises(CommitPendingError, match="cannot import an artifact"):
             value.artifacts.import_artifact(
                 "math", opened(tmp_path / "good"), None, source=source(tmp_path / "good"), directory=store(tmp_path)
             )
         assert len(scenario.store.history()) == steps
         assert value.artifacts.list_artifacts("math") == rows
+        # The import found the pending commit before it wrote to the artifact store.
+        assert stored_names == []
+        assert scenario.repository.backend.contents.by_name == {}
+    finally:
+        value.close()
+
+
+class HeldStore:
+    """Holds each store of content (``InMemoryContents.store``) after it copied the files, until ``release`` is set.
+
+    ``started`` is released once for each store that waits, and ``names`` lists the contents."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.started = threading.Semaphore(0)
+        self.release = threading.Event()
+        self.names: list[str] = []
+        store_files = InMemoryContents.store
+
+        def _store(contents: InMemoryContents, name: str, directory: Path) -> None:
+            store_files(contents, name, directory)
+            self.names.append(name)
+            self.started.release()
+            assert self.release.wait(30)
+
+        monkeypatch.setattr(InMemoryContents, "store", _store)
+
+
+@pytest.mark.unit
+def test_other_calls_of_the_scenario_do_not_wait_while_an_import_stores_its_files(tmp_path, monkeypatch) -> None:
+    value, _, _ = dispatcher(tmp_path)
+    scenario = value.lifecycle.registry.get_or_create("math")
+    files = weights(tmp_path / "files")
+    held = HeldStore(monkeypatch)
+    try:
+        with ThreadPoolExecutor(2) as pool:
+            running = pool.submit(
+                value.artifacts.import_artifact,
+                "math",
+                opened(files),
+                None,
+                source=source(files),
+                directory=store(tmp_path),
+            )
+            try:
+                assert held.started.acquire(timeout=30)
+                others = pool.submit(
+                    lambda: (
+                        value.records.accept_record(inference(1, scenario.serving_artifact_id())),
+                        scenario.artifact_status(),
+                        [row["operation"] for row in value.artifacts.list_artifacts("math")],
+                    )
+                )
+                assert others.result(timeout=10)[-1] == ["creation"]
+            finally:
+                held.release.set()
+            imported = running.result(timeout=30)
+        assert value.artifacts.list_artifacts("math")[0]["artifact_id"] == imported.artifact_id
+        # The snapshot keeps the files, and the content that the import stored is gone.
+        assert len(held.names) == 1 and scenario.repository.backend.contents.by_name == {}
+        assert directory_checksum(
+            scenario.resolve_artifact(imported.artifact_id)[1].materialize().local_path
+        ) == directory_checksum(files)
+    finally:
+        value.close()
+
+
+@pytest.mark.unit
+def test_imports_of_one_item_at_the_same_time_make_one_artifact(tmp_path, monkeypatch) -> None:
+    value, _, _ = dispatcher(tmp_path)
+    scenario = value.lifecycle.registry.get_or_create("math")
+    files = weights(tmp_path / "files")
+    item = ItemIdentity("item-1", "artifact:of-the-item")
+    held = HeldStore(monkeypatch)
+    try:
+        with ThreadPoolExecutor(2) as pool:
+            running = [
+                pool.submit(
+                    value.artifacts.import_artifact,
+                    "math",
+                    opened(files),
+                    None,
+                    source=source(files),
+                    directory=store(tmp_path),
+                    item=item,
+                    item_owner="math",
+                )
+                for _ in range(2)
+            ]
+            try:
+                assert held.started.acquire(timeout=30) and held.started.acquire(timeout=30)
+            finally:
+                held.release.set()
+            assert {call.result(timeout=30).artifact_id for call in running} == {item.artifact_id}
+        assert [record.operation for record in scenario.store.history()].count("import") == 1
+        assert scenario.repository.backend.contents.by_name == {}
+    finally:
+        value.close()
+
+
+@pytest.mark.unit
+def test_an_import_looks_up_its_item_under_the_scenarios_lock(tmp_path, monkeypatch) -> None:
+    # A reload takes the same lock, so it cannot close the records during the lookup.
+    value, _, _ = dispatcher(tmp_path)
+    value.lifecycle.registry.get_or_create("math")
+    files = weights(tmp_path / "files")
+    item = ItemIdentity("item-1", "artifact:of-the-item")
+    lists = ArtifactChanges.lists
+    was_locked: list[bool] = []
+
+    def is_locked() -> bool:
+        with value.lifecycle.registry.lock_for("math", blocking=False) as acquired:
+            return not acquired
+
+    def recorded(changes: ArtifactChanges, component: str, artifact_id: str) -> bool:
+        # The lock is reentrant, so another thread asks for it.
+        with ThreadPoolExecutor(1) as pool:
+            was_locked.append(pool.submit(is_locked).result())
+        return lists(changes, component, artifact_id)
+
+    monkeypatch.setattr(ArtifactChanges, "lists", recorded)
+    try:
+        for _ in range(2):
+            imported = value.artifacts.import_artifact(
+                "math",
+                opened(files),
+                None,
+                source=source(files),
+                directory=store(tmp_path),
+                item=item,
+                item_owner="math",
+            )
+            assert imported.artifact_id == item.artifact_id
+        assert was_locked == [True, True, True]
+    finally:
+        value.close()
+
+
+@pytest.mark.unit
+def test_an_import_whose_store_fails_raises_that_error_also_when_a_delete_cannot_be_checked(
+    tmp_path, monkeypatch
+) -> None:
+    value, _, _ = dispatcher(tmp_path)
+    value.lifecycle.registry.get_or_create("math")
+    files = weights(tmp_path / "files")
+
+    def _full(contents: InMemoryContents, name: str, directory: Path) -> None:
+        raise ArtifactPublicationError("the disk is full")
+
+    def _no_answer(scenario: str) -> bool:
+        raise ArtifactSourceError("the repository does not answer")
+
+    monkeypatch.setattr(InMemoryContents, "store", _full)
+    monkeypatch.setattr(value.lifecycle.registry.factory.backend_factory, "has_archived_registration", _no_answer)
+    try:
+        with pytest.raises(ArtifactPublicationError, match="the disk is full"):
+            value.artifacts.import_artifact(
+                "math", opened(files), None, source=source(files), directory=store(tmp_path)
+            )
+    finally:
+        value.close()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("error", [ArtifactPublicationError, OSError])
+def test_an_import_whose_store_fails_after_it_made_the_content_leaves_no_content(
+    tmp_path, monkeypatch, error: type[Exception]
+) -> None:
+    value, _, _ = dispatcher(tmp_path)
+    scenario = value.lifecycle.registry.get_or_create("math")
+    files = weights(tmp_path / "files")
+    store_files = InMemoryContents.store
+
+    def _answer_lost(contents: InMemoryContents, name: str, directory: Path) -> None:
+        store_files(contents, name, directory)
+        raise error("the answer of the push was lost")
+
+    monkeypatch.setattr(InMemoryContents, "store", _answer_lost)
+    try:
+        with pytest.raises(error, match="answer of the push was lost"):
+            value.artifacts.import_artifact(
+                "math", opened(files), None, source=source(files), directory=store(tmp_path)
+            )
+        assert scenario.repository.backend.contents.by_name == {}
+    finally:
+        value.close()
+
+
+@pytest.mark.unit
+def test_an_import_whose_cleanup_fails_on_the_file_system_returns_its_artifact(tmp_path, monkeypatch, caplog) -> None:
+    value, _, _ = dispatcher(tmp_path)
+    value.lifecycle.registry.get_or_create("math")
+    files = weights(tmp_path / "files")
+
+    def _no_marker(contents: InMemoryContents, name: str) -> None:
+        raise PermissionError("the cache directory is read-only")
+
+    monkeypatch.setattr(InMemoryContents, "discard", _no_marker)
+    try:
+        imported = value.artifacts.import_artifact(
+            "math", opened(files), None, source=source(files), directory=store(tmp_path)
+        )
+        assert value.artifacts.list_artifacts("math")[0]["artifact_id"] == imported.artifact_id
+        assert "could not discard the stored content" in caplog.text
+    finally:
+        value.close()
+
+
+@pytest.mark.unit
+def test_an_import_into_a_scenario_that_is_deleted_meanwhile_leaves_no_content(tmp_path, monkeypatch) -> None:
+    value, _, _ = dispatcher(tmp_path)
+    scenario = value.lifecycle.registry.get_or_create("math")
+    files = weights(tmp_path / "files")
+    held = HeldStore(monkeypatch)
+    try:
+        with ThreadPoolExecutor(1) as pool:
+            running = pool.submit(
+                value.artifacts.import_artifact,
+                "math",
+                opened(files),
+                None,
+                source=source(files),
+                directory=store(tmp_path),
+            )
+            try:
+                assert held.started.acquire(timeout=30)
+                value.lifecycle.delete_scenario("math")
+            finally:
+                held.release.set()
+            with pytest.raises(ScenarioNotFoundError):
+                running.result(timeout=30)
+        assert scenario.repository.backend.contents.by_name == {}
+    finally:
+        value.close()
+
+
+@pytest.mark.unit
+def test_an_import_of_an_item_stops_when_the_scenario_changes_its_owner_meanwhile(tmp_path, monkeypatch) -> None:
+    value, _, _ = dispatcher(tmp_path)
+    scenario = value.lifecycle.registry.get_or_create("math")
+    files = weights(tmp_path / "files")
+    held = HeldStore(monkeypatch)
+    try:
+        with ThreadPoolExecutor(1) as pool:
+            running = pool.submit(
+                value.artifacts.import_artifact,
+                "math",
+                opened(files),
+                None,
+                source=source(files),
+                directory=store(tmp_path),
+                item=ItemIdentity("item-1", "artifact:of-the-item"),
+                item_owner="math",
+            )
+            try:
+                assert held.started.acquire(timeout=30)
+                # The item is one of the default owner, the scenario's own name.
+                value.settings.set_scenario_owner("math", "acme")
+            finally:
+                held.release.set()
+            with pytest.raises(ResourceConflictError, match="changed its owner"):
+                running.result(timeout=30)
+        assert [row["operation"] for row in value.artifacts.list_artifacts("math")] == ["creation"]
+        assert scenario.repository.backend.contents.by_name == {}
+    finally:
+        value.close()
+
+
+@pytest.mark.unit
+def test_an_import_of_an_item_that_was_read_before_an_owner_change_stores_nothing(tmp_path, monkeypatch) -> None:
+    # The route reads the item of the owner "math" and opens its files before the import starts.
+    value, _, _ = dispatcher(tmp_path)
+    scenario = value.lifecycle.registry.get_or_create("math")
+    files = weights(tmp_path / "files")
+    value.settings.set_scenario_owner("math", "acme")
+    stored_names: list[str] = []
+    store_files = InMemoryContents.store
+
+    def _store(contents: InMemoryContents, name: str, directory: Path) -> None:
+        stored_names.append(name)
+        store_files(contents, name, directory)
+
+    monkeypatch.setattr(InMemoryContents, "store", _store)
+    try:
+        with pytest.raises(ResourceConflictError, match="changed its owner"):
+            value.artifacts.import_artifact(
+                "math",
+                opened(files),
+                None,
+                source=source(files),
+                directory=store(tmp_path),
+                item=ItemIdentity("item-1", "artifact:of-the-item"),
+                item_owner="math",
+            )
+        assert [row["operation"] for row in value.artifacts.list_artifacts("math")] == ["creation"]
+        # The owner changed before the store, so the former owner's files were not written.
+        assert stored_names == []
+        assert scenario.repository.backend.contents.by_name == {}
+        # The component lists the ID of the item, so the import reads no file, and still stops.
+        listed = value.artifacts.list_artifacts("math")[0]["artifact_id"]
+        with pytest.raises(ResourceConflictError, match="changed its owner"):
+            value.artifacts.import_artifact(
+                "math",
+                opened(files),
+                None,
+                source=source(files),
+                directory=store(tmp_path),
+                item=ItemIdentity("item-1", listed),
+                item_owner="math",
+            )
+        with pytest.raises(ValueError, match="names the owner of the item"):
+            value.artifacts.import_artifact(
+                "math",
+                opened(files),
+                None,
+                source=source(files),
+                directory=store(tmp_path),
+                item=ItemIdentity("item-1", "artifact:of-the-item"),
+            )
     finally:
         value.close()
 

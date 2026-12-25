@@ -374,11 +374,11 @@ def test_fail_stopped_skips_idle_scenarios_without_loading_and_clear_wait_marks_
     loaded_calls: list[str] = []
     real_require = dispatcher.lifecycle.registry.require
 
-    caller = threading.current_thread()
+    caller = threading.get_ident()
 
     def tracked_require(name: str):
-        # The data service's worker loads the new scenario in its own thread to copy its artifacts.
-        if threading.current_thread() is caller:
+        # The data worker of the dispatcher loads the scenario for its own item, on its own thread, at any time.
+        if threading.get_ident() == caller:
             loaded_calls.append(name)
         return real_require(name)
 

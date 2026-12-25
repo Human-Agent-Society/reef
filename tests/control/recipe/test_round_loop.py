@@ -113,7 +113,7 @@ def test_a_round_with_tests_serves_their_choice_and_the_next_round_reads_its_sum
             rounds.propose(record, candidate)
         # The trial still runs: the loop waits.
         loop.step_scenario("s")
-        assert rounds.current() == rounds.current() and activation.served == []
+        assert rounds.current().stage == "src" and activation.served == []
 
         notes = tmp_path / "notes"
         notes.write_text("round 0\n")

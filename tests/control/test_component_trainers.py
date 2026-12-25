@@ -403,7 +403,8 @@ def test_a_harness_backlog_is_kept_for_the_next_start_when_the_service_stops(
     held_cycle.release.set()
     closing.join(10)
     assert not closing.is_alive()
-    assert held_cycle.attempts == 1 and stopped[HARNESS].prepared == 0
+    # The training service can still run the job that the cycle submitted. No commit names the job, so the request waits.
+    assert held_cycle.attempts == 1 and scenario.commit_number == 0
     # The next start finds both requests and trains them, with no new request to wake the harness.
     held_cycle.blocks = False
     restarted, backends = dispatchers.open(backend_factory=factory)
@@ -411,7 +412,8 @@ def test_a_harness_backlog_is_kept_for_the_next_start_when_the_service_stops(
     restarted.lifecycle.preload_scenarios(("agent",))
     scenario = _scenario(restarted)
     assert became_true(lambda: training_components(scenario).count(HARNESS) == 2)
-    assert backends[HARNESS].prepared == 2
+    # The restart records a job that the stopped service ran already, and does not run it again.
+    assert stopped[HARNESS].prepared + backends[HARNESS].prepared == 2
 
 
 @pytest.mark.unit
@@ -666,8 +668,8 @@ def test_an_empty_weights_start_keeps_the_harness_seed(
         tree = tmp_path / component
         tree.mkdir()
         (tree / f"{component}.txt").write_text("edited")
-        selected = scenario.artifact_changes.publish_import(
-            Artifact.local(tree), component, source={"uri": tree.as_uri(), "version": ""}
+        selected = dispatcher.artifacts.publish_import(
+            scenario.name, Artifact.local(tree), component, source={"uri": tree.as_uri(), "version": ""}
         )
         scenario.artifact_changes.activate(selected.artifact_id, component)
         return selected.artifact_id

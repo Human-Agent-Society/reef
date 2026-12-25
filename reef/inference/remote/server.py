@@ -397,7 +397,7 @@ class RemoteInferenceServer:
                     if verifier is not None:
                         if not verifier.finish():
                             raise ValueError("the upstream ended without a verified native generation")
-                    elif captured is not None and not generation_stopped(bytes(captured), content_type, self.engine):
+                    elif captured is not None and not generation_stopped(bytes(captured), self.engine):
                         raise ValueError("the upstream ended without a verified native generation")
                     if connected and not client_gone:
                         # Completion was verified above; losing the client now cannot invalidate the weights.

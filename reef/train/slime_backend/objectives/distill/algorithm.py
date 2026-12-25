@@ -314,9 +314,9 @@ class DistillAlgorithm(SlimeAlgorithm):
         return settings_from_args(args).score_centering_weight
 
     def validate_specific_args(self, args: Namespace, source: str) -> None:
-        # The teacher is scored once before the step from the weights the step
-        # starts with; a second optimizer step per rollout would distil
-        # distributions the first step already moved away from.
+        # The teacher is scored once before the step; a second optimizer step
+        # per rollout would distil distributions the first step already moved
+        # away from.
         # Slime leaves the option None for its default of one step.
         if int(args.num_steps_per_rollout or 1) != 1:
             raise RuntimeError(

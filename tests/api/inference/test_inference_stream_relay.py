@@ -34,7 +34,8 @@ from reef.inference.api.row_selection import RowSelection
 from reef.inference.api.served_models import ServedModelsCache
 from reef.inference.api.service import InferenceReplica
 from reef.inference.api.startup_status import StartupStatus
-from reef.inference.api.streaming import frame_for_codex_from_payload, parse_sse_payload
+from reef.inference.api.streaming import frame_for_codex_from_payload
+from reef.inference.chat_streaming import parse_sse_payload
 from reef.inference.contracts import InferenceHandler
 from reef.inference.engine_contracts import FixedEngineClients
 from reef.inference.types import InferenceArtifact, InferenceStream
@@ -270,7 +271,7 @@ async def relay(
     rows = RowSelection(cache, StartupStatus(cache, coordination.serving_requests, engines))
     replica = InferenceReplica(rows, storage, engines)
     request = make_mocked_request("POST", "/v1/responses", headers={"x-reef-scenario": "reef-codex"})
-    await replica.relay_stream(
+    await replica.streams.relay_stream(
         request,
         request.path,
         parse_request_headers(request.headers, RequestType.INFERENCE),

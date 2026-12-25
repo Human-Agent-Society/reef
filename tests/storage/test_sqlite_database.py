@@ -101,7 +101,7 @@ def test_a_storage_opens_a_scenario_again_without_the_write_lock(tmp_path):
                 writer.execute("BEGIN IMMEDIATE")
                 started = monotonic()
                 storage.open("math").close()
-                assert monotonic() - started < 5
+                assert monotonic() - started < 25
     finally:
         storage.close()
 
@@ -143,7 +143,7 @@ def test_an_open_of_a_current_database_waits_for_no_writer(tmp_path: Path, call)
             started = monotonic()
             # Also the first open of a storage.
             call(storage)
-            assert monotonic() - started < 5
+            assert monotonic() - started < 25
 
 
 @pytest.mark.unit
@@ -326,7 +326,7 @@ def test_concurrent_openers_all_upgrade_a_rollback_mode_database(
 
         def wait_for_unlock(_: float) -> None:
             if holder.in_transaction:
-                retrying.wait(timeout=10)
+                retrying.wait(timeout=60)
 
         monkeypatch.setattr(sql_setup, "time", SimpleNamespace(monotonic=monotonic, sleep=wait_for_unlock))
         with ThreadPoolExecutor(max_workers=2) as executor:

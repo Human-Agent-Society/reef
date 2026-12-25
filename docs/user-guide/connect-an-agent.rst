@@ -231,6 +231,8 @@ You make one ``ReefClient`` with the address and the token:
      - What it does
    * - ``inference_with_record(scenario, path, body)``
      - Sends a model call, and returns the response body and the receipt
+   * - ``inference_stream(scenario, path, body)``
+     - Sends a model call as a stream, and gives its events, then the whole response and the receipt
    * - ``report(scenario, body, references=[...])``
      - Sends a report
    * - ``post``, ``get``
@@ -254,8 +256,14 @@ This is the client of ``minimal``'s example
 
 ``ask`` keeps the receipt of each call, and ``report`` sends your check's score for the run that ends with it. An
 answer with status 400 or more raises ``ReefClientError``, with its ``status``, its ``code`` or None, and its
-``message``. ``ReefClient`` reads the whole response, so use the provider's client for a stream. `Use Reef
-<use-reef.rst>`__ runs this client through the whole loop.
+``message``. `Use Reef <use-reef.rst>`__ runs this client through the whole loop.
+
+For a stream, use ``inference_stream``, from reef-client 0.20.0, in a ``with`` block. Loop over what it returns for the
+events: each is the JSON object that the route sends, as it arrives. After the loop, its ``completion`` is the response
+that the same call returns without a stream, and its ``agent_record_id`` is the receipt for the report.
+
+An event that says the stream failed raises ``ReefClientError`` in the loop. The ``with`` block closes the connection,
+also when the loop ends early.
 
 A coding agent
 --------------

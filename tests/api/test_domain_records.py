@@ -10,7 +10,6 @@ import httpx
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
-from tests.support.coordination import memory_coordination
 from tests.support.queue_transport import DEPLOYMENT, TOKENS, headers
 from tests.support.record_import import imported
 
@@ -29,6 +28,7 @@ from reef.data.routes import register_internal_routes
 from reef.deploy.server import startup
 from reef.execution.workers import ServiceWorkers
 from reef.protocol.records import AgentRecord, RequestType
+from reef.storage.sql.coordination.store import open_coordination
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 from reef.storage.sql.data.store import SQLiteDataStore
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
@@ -36,7 +36,7 @@ from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 @pytest.fixture
 def record_dispatchers(tmp_path):
-    """Separate Control and Data registries share durable scenario and record state."""
+    """Separate Control and Data registries share durable scenario and record state, and the work queues."""
     factory = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
     dispatchers = []
     try:
@@ -47,7 +47,9 @@ def record_dispatchers(tmp_path):
                 factory,
                 live=LiveObjects(data_store=data),
                 scenario_storage=storage,
-                coordination=memory_coordination(),
+                coordination=open_coordination(
+                    "sqlite", agent_record_dir=str(tmp_path / "records"), record_database_url=None
+                ),
                 components=frozenset({component}),
             ).start()
             dispatchers.append(dispatcher)

@@ -93,13 +93,13 @@ def imported_harness(dispatcher: Dispatcher, root: Path, text: str) -> str:
     tree.mkdir(parents=True)
     staged.mkdir()
     (tree / "rules.md").write_text(text)
-    with dispatcher.lifecycle.access.locked("s") as current:
-        return current.artifact_changes.import_artifact(
-            DirectorySource(tree, source_version="", link=False),
-            "harness",
-            source={"uri": tree.as_uri(), "version": ""},
-            directory=staged,
-        ).artifact_id
+    return dispatcher.artifacts.import_artifact(
+        "s",
+        DirectorySource(tree, source_version="", link=False),
+        "harness",
+        source={"uri": tree.as_uri(), "version": ""},
+        directory=staged,
+    ).artifact_id
 
 
 @pytest.mark.integration

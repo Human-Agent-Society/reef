@@ -9,9 +9,14 @@ from reef.inference.chat_streaming import (
     StreamedToolCall,
     _AnthropicEventWriter,
     _OpenAIChunkWriter,
+    _sse_event,
+    frame_ends_stream,
     sse_failure,
+    sse_frame,
+    sse_payloads,
     stream_error_frame,
 )
+from reef.inference.dialects import event_bytes
 
 
 @pytest.mark.unit
@@ -20,16 +25,12 @@ def test_an_anthropic_stream_writer_refuses_a_negative_input_count() -> None:
         _AnthropicEventWriter("message", model="model", input_tokens=-1)
 
 
-@pytest.mark.unit
-def test_a_streamed_tool_delta_refuses_an_empty_name() -> None:
-    with pytest.raises(ValueError, match="tool-call name must be a nonempty string"):
-        StreamedToolCall(0, "", "{}")
-
-
-@pytest.mark.parametrize("index,arguments", [(-1, "{}"), (0.5, "{}"), (True, "{}"), (0, {})])
-def test_a_streamed_tool_delta_requires_a_valid_position_and_string_fragment(index, arguments):
+@pytest.mark.parametrize(
+    "index,name,arguments", [(-1, None, "{}"), (0.5, None, "{}"), (True, None, "{}"), (0, None, {}), (0, "", "{}")]
+)
+def test_a_streamed_tool_delta_requires_a_valid_position_name_and_string_fragment(index, name, arguments):
     with pytest.raises(ValueError):
-        StreamedToolCall(index, None, arguments)
+        StreamedToolCall(index, name, arguments)
 
 
 @pytest.mark.unit
@@ -93,6 +94,25 @@ def test_stream_error_frame_is_detected_by_sse_failure(path: str, event_type: st
 
 
 @pytest.mark.unit
+def test_a_frame_that_json_cannot_read_ends_a_stream_only_with_an_event_of_its_own() -> None:
+    number = "1" * 5000
+    terminal = '{"type": "response.completed"}'
+    # One JSON value with an integer that Python does not convert: a line inside it is no event of its own.
+    one_value = f'data: {{"n": {number},\ndata: "a":\ndata: {terminal}\ndata: }}\n\n'.encode()
+    assert sse_payloads(one_value) == [f'{{"n": {number},\n"a":\n{terminal}\n}}']
+    assert not frame_ends_stream("/v1/responses", one_value)
+    # Several values, one on each line: each line is a payload.
+    several = f'data: {{"n": {number}}}\ndata: {terminal}\n\n'.encode()
+    assert sse_payloads(several) == [f'{{"n": {number}}}', terminal]
+    assert frame_ends_stream("/v1/responses", several)
+    # Data nested too deep to read is one payload, and no failure.
+    deep = ("data: " + "[" * 100000 + f"\ndata: {terminal}\n\n").encode()
+    assert sse_payloads(deep) == ["[" * 100000 + f"\n{terminal}"]
+    assert not frame_ends_stream("/v1/responses", deep)
+    assert sse_failure(deep) is None and sse_failure(f'data: {{"n": {number}}}\n\n'.encode()) is None
+
+
+@pytest.mark.unit
 def test_sse_relay_parses_each_frame_json_once(monkeypatch) -> None:
     import asyncio
 
@@ -128,20 +148,29 @@ def test_sse_relay_parses_each_frame_json_once(monkeypatch) -> None:
 
 
 @pytest.mark.unit
-def test_load_litellm_caches_loaded_module(monkeypatch) -> None:
-    import sys
-    from contextvars import ContextVar
-    from types import ModuleType
+@pytest.mark.parametrize(
+    ("event", "compact", "expected"),
+    [
+        (None, False, b'data: {"a": [1, "\xc3\xa9"], "b": null}\n\n'),
+        (None, True, b'data: {"a":[1,"\xc3\xa9"],"b":null}\n\n'),
+        ("delta", False, b'event: delta\ndata: {"a": [1, "\xc3\xa9"], "b": null}\n\n'),
+        ("delta", True, b'event: delta\ndata: {"a":[1,"\xc3\xa9"],"b":null}\n\n'),
+    ],
+)
+def test_sse_frame_writes_one_data_line_in_the_form_that_its_caller_asks_for(
+    event: str | None, compact: bool, expected: bytes
+) -> None:
+    assert sse_frame({"a": [1, "\u00e9"], "b": None}, event=event, compact=compact) == expected
 
-    import reef.inference.dialects as dialects_module
 
-    marker: ContextVar[bool] = ContextVar("fake_internal_call", default=False)
-    fake_litellm = ModuleType("litellm")
-    fake_context = ModuleType("litellm._internal_context")
-    fake_context.is_internal_call = marker  # type: ignore[attr-defined]
-    monkeypatch.setattr(dialects_module, "LOADED_LITELLM", [])
-    monkeypatch.setitem(sys.modules, "litellm", fake_litellm)
-    monkeypatch.setitem(sys.modules, "litellm._internal_context", fake_context)
-    first = dialects_module.load_litellm()
-    second = dialects_module.load_litellm()
-    assert first is second and first == (fake_litellm, marker)
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("writer", "expected"),
+    [
+        (_sse_event, b'event: None\ndata: {"type": null}\n\n'),
+        (event_bytes, b'event: None\ndata: {"type":null}\n\n'),
+    ],
+)
+def test_a_frame_named_by_its_type_keeps_its_event_line_when_the_type_is_null(writer, expected: bytes) -> None:
+    # Both writers format the type as text, as they did before ``sse_frame``: no frame loses its event line.
+    assert writer({"type": None}) == expected

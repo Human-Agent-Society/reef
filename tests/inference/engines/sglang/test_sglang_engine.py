@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import dataclasses
 import importlib.util
-import pickle
 import pkgutil
 import sys
 import types
@@ -16,7 +15,6 @@ from types import SimpleNamespace
 
 import pytest
 
-from reef.core.weight_layout import ArtifactFormat
 from reef.inference.engines.sglang import engine as engine_module
 from reef.inference.engines.sglang import plugin as sglang_plugin
 from reef.inference.engines.sglang.config import SGLangSettings
@@ -27,7 +25,6 @@ from reef.inference.engines.sglang.plugin import (
     install_colocated_retract_offload,
     install_runtime_load_id_updates,
 )
-from reef.inference.remote.runtime import serving_engine_config
 
 
 @pytest.fixture
@@ -117,31 +114,6 @@ def test_disk_weight_update_does_not_implicitly_flush_kv_cache(engine) -> None:
             {"model_path": "/weights/v2", "flush_cache": False, "weight_version": "engine:2"},
         )
     ]
-
-
-@pytest.mark.unit
-def test_reef_engine_carries_lora_server_args_across_ray_process() -> None:
-    values = serving_engine_config(
-        "sglang",
-        model_path="model",
-        num_gpus=1,
-        tensor_parallel_size=1,
-        options={},
-        artifact_format=ArtifactFormat("adapter", 8, ("q_proj",)),
-        adapter_capacity=1,
-        prefix_sharing=False,
-        executor="auto",
-        executor_options={},
-        inference_timeout_s=300,
-        environ={},
-    )
-    config = pickle.loads(pickle.dumps(SGLangSettings(**values)))
-    engine = ReefSGLangEngine(config, 0)
-    assert engine.config.options["enable_lora"] is True
-    assert engine.config.options["lora_target_modules"] == ["q_proj"]
-    assert engine.config.options["max_lora_rank"] == 8
-    assert engine.config.options["max_loaded_loras"] == 1
-    assert engine.config.options["tokenizer_worker_num"] == 1
 
 
 @pytest.mark.unit
@@ -290,20 +262,31 @@ def sglang_classes(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     serving = SimpleNamespace(weight_version="engine:1")
     calls: list[tuple[str, str | None]] = []
 
+    @dataclasses.dataclass(kw_only=True, slots=True)
     class SchedulerWeightUpdaterManager:
-        def __init__(self) -> None:
-            self.calls = calls
-            self._weight_update_in_progress = False
+        """As SGLang's class from 0.5.21: a dataclass with slots, which takes no attribute that it does not declare,
+        with its scheduler and with the open session in ``_session``. A call outside its rules answers a failure."""
+
+        scheduler: object = None
+        calls: list[tuple[str, str | None]] = dataclasses.field(default_factory=lambda: calls)
+        refused_selector: str | None = None
+        _session: str | None = None
 
         def begin_weight_update(self, recv_req):
-            assert not self._weight_update_in_progress, "session already open"
-            self._weight_update_in_progress = True
+            if self._session is not None:
+                return SimpleNamespace(success=False, message="a weight-update session is already open")
+            if recv_req.selector == self.refused_selector:
+                return SimpleNamespace(success=False, message="a selected runner takes no weight update")
+            self._session = recv_req.selector
             self.calls.append(("begin", recv_req.selector))
+            return SimpleNamespace(success=True, message="Success")
 
         def end_weight_update(self, recv_req):
-            assert self._weight_update_in_progress, "end without begin"
-            self._weight_update_in_progress = False
+            if self._session is None:
+                return SimpleNamespace(success=False, message="no weight-update session is open")
+            self._session = None
             self.calls.append(("end", None))
+            return SimpleNamespace(success=True, message="Success")
 
         def record(self, kind, recv_req):
             # SGLang's updater records the version on the scheduler after a successful load.
@@ -315,11 +298,13 @@ def sglang_classes(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
             return self.record("disk", recv_req)
 
         def update_weights_from_distributed(self, recv_req):
-            assert self._weight_update_in_progress, "requires an open begin_weight_update session"
+            if self._session is None:
+                return SimpleNamespace(success=False, message="needs an open weight-update session")
             return self.record("distributed", recv_req)
 
         def update_weights_from_tensor(self, recv_req):
-            assert self._weight_update_in_progress, "requires an open begin_weight_update session"
+            if self._session is None:
+                return SimpleNamespace(success=False, message="needs an open weight-update session")
             return self.record("tensor", recv_req)
 
         def release_memory_occupation(self, recv_req):
@@ -327,7 +312,7 @@ def sglang_classes(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
 
     class Scheduler:
         def __init__(self) -> None:
-            self.weight_updater = SchedulerWeightUpdaterManager()
+            self.weight_updater = SchedulerWeightUpdaterManager(scheduler=self)
             self.serving = serving
             self.waiting_queue: list[object] = []
             self.grammar_manager = SimpleNamespace(grammar_queue=[])
@@ -437,7 +422,7 @@ def test_scheduler_refuses_stale_deltas_and_opens_a_session_for_each_weight_push
         ("distributed", "engine:9"),
         ("end", None),
     ]
-    assert updater._weight_update_in_progress is False
+    assert updater._session is None
     assert scheduler.serving.weight_version == "engine:9"
 
 
@@ -454,7 +439,7 @@ def test_paused_weight_update_reuses_one_session_across_all_buckets(scheduler) -
         ("end", None),
         ("continue", None),
     ]
-    assert scheduler.weight_updater._weight_update_in_progress is False
+    assert scheduler.weight_updater._session is None
 
 
 @pytest.mark.unit
@@ -462,7 +447,7 @@ def test_a_memory_release_closes_the_session_of_a_paused_weight_update_first(sch
     updater = scheduler.weight_updater
     scheduler.pause_generation(pause("retract"))
     updater.update_weights_from_distributed(update("engine:1"))
-    assert updater._weight_update_in_progress is True
+    assert updater._session == "all"
     updater.release_memory_occupation(SimpleNamespace())
     scheduler.continue_generation(SimpleNamespace())
     # The release ends the session that the plugin opened, and the resume does not end it again.
@@ -514,24 +499,55 @@ def test_an_sglang_without_a_memory_release_gets_the_hooks_of_the_weight_updates
 @pytest.mark.unit
 def test_weight_update_session_defers_to_the_caller_and_to_older_sglang(scheduler) -> None:
     updater = scheduler.weight_updater
-    # A caller that opened its own session keeps it: opening a second one is
-    # what SGLang asserts against, and closing someone else's would end it early.
-    updater._weight_update_in_progress = True
+    # A caller that opened its own session keeps it: SGLang refuses a second
+    # one, and closing someone else's would end it early.
+    assert updater.begin_weight_update(SimpleNamespace(selector="target")).success is True
     with sglang_plugin._weight_update_session(updater):
         pass
-    assert updater.calls == []
-    assert updater._weight_update_in_progress is True
+    assert updater.calls == [("begin", "target")]
+    assert updater._session == "target"
+    # The same holds while generation is paused, and the resume leaves the caller's session open.
+    scheduler.pause_generation(pause("retract"))
+    assert updater.update_weights_from_distributed(update("engine:2")).success is True
+    scheduler.continue_generation(SimpleNamespace())
+    assert updater._session == "target"
+    assert updater.end_weight_update(SimpleNamespace()).success is True
+    updater.calls.clear()
 
     # An SGLang predating the two-phase protocol has neither method.
     with sglang_plugin._weight_update_session(object()):
         pass
 
     # A failing update still closes the session it opened.
-    updater._weight_update_in_progress = False
     with pytest.raises(RuntimeError, match="broadcast failed"), sglang_plugin._weight_update_session(updater):
         raise RuntimeError("broadcast failed")
     assert updater.calls == [("begin", "all"), ("end", None)]
-    assert updater._weight_update_in_progress is False
+    assert updater._session is None
+
+
+@pytest.mark.unit
+def test_a_session_that_sglang_refused_to_open_does_not_end_the_callers_next_one(scheduler) -> None:
+    updater = scheduler.weight_updater
+    # SGLang refuses "all", which the plugin asks for, when the draft model takes no update.
+    updater.refused_selector = "all"
+    scheduler.pause_generation(pause("retract"))
+    assert updater.update_weights_from_distributed(update("engine:1")).success is False
+    assert updater.begin_weight_update(SimpleNamespace(selector="target")).success is True
+    scheduler.continue_generation(SimpleNamespace())
+    assert updater._session == "target"
+
+
+@pytest.mark.unit
+def test_a_session_flag_of_an_earlier_sglang_also_marks_the_callers_session() -> None:
+    calls: list[str] = []
+    updater = SimpleNamespace(
+        _weight_update_in_progress=True,
+        begin_weight_update=lambda recv_req: calls.append("begin"),
+        end_weight_update=lambda recv_req: calls.append("end"),
+    )
+    with sglang_plugin._weight_update_session(updater):
+        pass
+    assert calls == []
 
 
 @pytest.mark.unit

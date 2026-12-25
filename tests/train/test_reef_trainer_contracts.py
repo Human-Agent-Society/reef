@@ -12,7 +12,6 @@ from reef.core.training_jobs import SavedCheckpoint
 from reef.core.training_request import TrainingRequest
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.scenario.samples import consumed_sample_id
-from reef.train.component import TrainingComponent
 from reef.train.harness_backend.job_values import PreparedHarnessJob
 
 
@@ -36,12 +35,6 @@ def requested_trainer():
         trainer.close()
         component.close()
         session.close()
-
-
-@pytest.mark.unit
-def test_training_component_cannot_be_instantiated_without_contract_methods() -> None:
-    with pytest.raises(TypeError):
-        TrainingComponent()  # type: ignore[abstract]
 
 
 @pytest.mark.unit

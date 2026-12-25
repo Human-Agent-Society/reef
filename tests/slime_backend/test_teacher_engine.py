@@ -79,25 +79,45 @@ def test_request_scores_exact_ids_without_generation(teacher_path):
     assert all(isinstance(value, float) for row in result["distill_teacher_topk_log_probs"] for value in row)
 
 
-@pytest.mark.parametrize("change", ["missing", "shift", "nan", "topk", "duplicate", "generated", "leading"])
-def test_malformed_scores_fail_instead_of_training_on_misaligned_rows(change):
+@pytest.mark.parametrize(
+    ("path", "value"),
+    [
+        (("completion_tokens",), 1),
+        # The leading row is the last prompt token, which SGLang does not score.
+        (("input_token_logprobs", 0, 0), -1),
+        # A row is missing, or the rows are shifted by one token.
+        (("input_token_logprobs",), [[None, 2, None], [-0.3, 3, None]]),
+        (("input_token_logprobs", 1, 1), 4),
+        (("input_token_logprobs", 1, 1), True),
+        (("input_token_logprobs", 1, 0), float("nan")),
+        (("input_token_logprobs", 1, 0), False),
+        (("input_top_logprobs", 1), [[-0.3, 3, None]]),
+        (("input_top_logprobs", 1), "ab"),
+        (("input_top_logprobs", 1, 0), (-0.3, 3, None)),
+        (("input_top_logprobs", 1, 0), [-0.3]),
+        # Two entries of the same token.
+        (("input_top_logprobs", 1, 1, 1), 3),
+        (("input_top_logprobs", 1, 0, 1), True),
+        (("input_top_logprobs", 1, 0, 1), 3.0),
+        (("input_top_logprobs", 1, 0, 1), -1),
+        (("input_top_logprobs", 1, 0, 0), False),
+        (("input_top_logprobs", 1, 0, 0), "-0.3"),
+        (("input_top_logprobs", 1, 0, 0), 1e-4),
+        (("input_top_logprobs", 1, 0, 0), float("inf")),
+        (("input_top_logprobs", 1, 0, 0), float("-inf")),
+        (("input_top_logprobs", 1, 0, 0), -(10**400)),
+        (("input_top_logprobs", 1, 1, 0), float("nan")),
+        # NaN beside an integer log-probability.
+        (("input_top_logprobs", 1), [[-2, 3, None], [float("nan"), 5, None]]),
+    ],
+)
+def test_malformed_scores_fail_instead_of_training_on_misaligned_rows(path, value):
     result = scores()
-    meta = result["meta_info"]
-    if change == "missing":
-        meta["input_token_logprobs"].pop()
-    elif change == "shift":
-        meta["input_token_logprobs"][1][1] = 4
-    elif change == "nan":
-        meta["input_token_logprobs"][1][0] = float("nan")
-    elif change == "topk":
-        meta["input_top_logprobs"][1].pop()
-    elif change == "duplicate":
-        meta["input_top_logprobs"][1][1][1] = 3
-    elif change == "generated":
-        meta["completion_tokens"] = 1
-    else:
-        meta["input_token_logprobs"][0][0] = -1
-    with pytest.raises(ValueError):
+    parent = result["meta_info"]
+    for key in path[:-1]:
+        parent = parent[key]
+    parent[path[-1]] = value
+    with pytest.raises(ValueError, match=r"^teacher "):
         parse_teacher_scores(result, [1, 2, 3, 4], 2, 2, 8)
 
 
@@ -209,67 +229,6 @@ def test_managed_teacher_has_separate_gpu_allocation_and_scoring_endpoint():
 def test_managed_teacher_rejects_identity_and_placement_overrides(flag):
     with pytest.raises(DeployConfigError):
         teacher_process(asdict(ServiceSettings(teacher_model_path="/teacher", teacher_options={flag: "value"})))
-
-
-@pytest.mark.parametrize(
-    "change",
-    [
-        "bool_log_prob",
-        "bool_token_id",
-        "bool_sampled_log_prob",
-        "bool_sampled_token_id",
-        "float_token_id",
-        "negative_token_id",
-        "inf_log_prob",
-        "neg_inf_log_prob",
-        "positive_log_prob",
-        "huge_neg_int_log_prob",
-        "string_log_prob",
-        "tuple_entry",
-        "short_entry",
-        "string_row",
-        "float_only_nan",
-        "int_and_nan",
-    ],
-)
-def test_additional_malformed_topk_entries_raise_value_error(change):
-    result = scores()
-    meta = result["meta_info"]
-    if change == "bool_log_prob":
-        meta["input_top_logprobs"][1][0][0] = False
-    elif change == "bool_token_id":
-        meta["input_top_logprobs"][1][0][1] = True
-    elif change == "bool_sampled_log_prob":
-        meta["input_token_logprobs"][1][0] = False
-    elif change == "bool_sampled_token_id":
-        meta["input_token_logprobs"][1][1] = True
-    elif change == "float_token_id":
-        meta["input_top_logprobs"][1][0][1] = 3.0
-    elif change == "negative_token_id":
-        meta["input_top_logprobs"][1][0][1] = -1
-    elif change == "inf_log_prob":
-        meta["input_top_logprobs"][1][0][0] = float("inf")
-    elif change == "neg_inf_log_prob":
-        meta["input_top_logprobs"][1][0][0] = float("-inf")
-    elif change == "positive_log_prob":
-        meta["input_top_logprobs"][1][0][0] = 1e-4
-    elif change == "huge_neg_int_log_prob":
-        meta["input_top_logprobs"][1][0][0] = -(10**400)
-    elif change == "string_log_prob":
-        meta["input_top_logprobs"][1][0][0] = "-0.3"
-    elif change == "tuple_entry":
-        meta["input_top_logprobs"][1][0] = (-0.3, 3, None)
-    elif change == "short_entry":
-        meta["input_top_logprobs"][1][0] = [-0.3]
-    elif change == "string_row":
-        meta["input_top_logprobs"][1] = "ab"
-    elif change == "float_only_nan":
-        meta["input_top_logprobs"][1][1][0] = float("nan")
-    elif change == "int_and_nan":
-        meta["input_top_logprobs"][1][0][0] = -2
-        meta["input_top_logprobs"][1][1][0] = float("nan")
-    with pytest.raises(ValueError):
-        parse_teacher_scores(result, [1, 2, 3, 4], 2, 2, 8)
 
 
 @pytest.mark.parametrize("actual", ["/wrong/model", None])

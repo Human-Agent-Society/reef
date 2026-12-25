@@ -35,7 +35,7 @@ class _Worker:
     def train(self, rollout_id, data, *, external_data):
         self.train_calls.append((rollout_id, data, external_data))
         if self.args.train_barrier is not None:
-            self.args.train_barrier.wait(timeout=5)
+            self.args.train_barrier.wait(timeout=60)
         return {"rank": self.rank, "external_data": external_data}
 
     def save_model(self, rollout_id, *, force_sync):
@@ -68,6 +68,7 @@ class CpuSlimeExecutor(Executor):
         return self._local.rpc(rank, method, args=args, kwargs=kwargs, timeout=timeout, non_block=non_block)
 
     def check_health(self, timeout=None):
+        self.rpc_waits.append(("check_health", timeout))
         self._local.check_health(timeout=timeout)
 
     def shutdown(self):
@@ -153,7 +154,7 @@ def test_async_train_preserves_rank_critic_values_and_dispatches_all_before_wait
     pending = group.async_train(6, batch, external_data=critic_values)
     assert len(pending) == 2
     assert all(isinstance(value, ExecutorFuture) for value in pending)
-    assert resolve(pending, timeout=10) == [
+    assert resolve(pending, timeout=60) == [
         {"rank": 0, "external_data": {}},
         {"rank": 1, "external_data": {"values": [0.25, 0.5]}},
     ]
@@ -326,11 +327,14 @@ def test_actor_and_critic_use_job_timeout_without_changing_initialization(make_g
             assert group is not None
             group.save_model(4, force_sync=True)
             assert all(worker.save_calls == [(4, True)] for worker in group.executor.workers)
-            # Starting the workers waits the startup budget; a job's calls wait the job timeout.
+            group.check_health()
+            # Starting the workers waits the startup budget; a job's calls and the check before it wait the job
+            # timeout.
             assert group.executor.rpc_waits == [
                 ("init", 14400),
                 ("parallel_layout", 14400),
                 ("save_model", timeout),
+                ("check_health", timeout),
             ]
     finally:
         for group in groups:

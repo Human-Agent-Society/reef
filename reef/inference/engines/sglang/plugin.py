@@ -12,24 +12,37 @@ from reef.inference.types import RuntimeLoadId
 REEF_SGLANG_PLUGIN_ENV = "SGLANG_REEF_PLUGIN"
 
 
+def session_is_open(updater: object) -> bool:
+    """Whether ``updater`` has an open weight-update session.
+
+    SGLang keeps the session in ``_session`` from 0.5.21. ``_weight_update_in_progress`` is the flag of an earlier
+    form of the protocol.
+    """
+    return getattr(updater, "_session", None) is not None or bool(
+        getattr(updater, "_weight_update_in_progress", False)
+    )
+
+
 def _open_plugin_weight_update_session(updater: Any) -> None:
-    """Open one plugin-owned weight-update session if none is open on ``updater``."""
+    """Open one plugin-owned weight-update session if none is open on ``updater``, whose scheduler is paused."""
     begin = getattr(updater, "begin_weight_update", None)
     end = getattr(updater, "end_weight_update", None)
-    if begin is None or end is None or getattr(updater, "_weight_update_in_progress", False):
+    if begin is None or end is None or session_is_open(updater):
         return
     from sglang.srt.managers.io_struct import BeginWeightUpdateReqInput
 
-    begin(BeginWeightUpdateReqInput())
-    updater._reef_weight_update_session_open = True
+    # A refused begin opens nothing. A mark for it would later end a session that the caller opens.
+    if getattr(begin(BeginWeightUpdateReqInput()), "success", True):
+        updater.scheduler._reef_weight_update_session_open = True
 
 
 def _close_plugin_weight_update_session(updater: Any) -> None:
     """Close a plugin-owned weight-update session on ``updater``, if this plugin opened one."""
-    if not getattr(updater, "_reef_weight_update_session_open", False):
+    scheduler = getattr(updater, "scheduler", None)
+    if scheduler is None or not getattr(scheduler, "_reef_weight_update_session_open", False):
         return
     end = getattr(updater, "end_weight_update", None)
-    updater._reef_weight_update_session_open = False
+    scheduler._reef_weight_update_session_open = False
     if end is not None:
         from sglang.srt.managers.io_struct import EndWeightUpdateReqInput
 
@@ -43,12 +56,11 @@ def _weight_update_session(updater: Any) -> Iterator[None]:
     SGLang's RL weight path became two-phase in sglang ``6f950d95``
     (2026-07-13, before the revision this image pins):
     ``update_weights_from_distributed`` and ``update_weights_from_tensor``
-    now assert a session that ``begin_weight_update`` opens — restoring
+    now need a session that ``begin_weight_update`` opens — restoring
     in-place-packed weights to a loadable state — and ``end_weight_update``
     finalizes (quantization finalize, plus ``post_load_weights`` when the load
     bypassed it). Slime still issues the single-call form, so without this the
-    first weight sync of any training deployment dies on that assertion and
-    takes the scheduler with it.
+    first weight sync of any training deployment fails.
 
     Both ends barrier across the TP group, so every scheduler process must
     reach the same decision. They do: each rank receives the same update
@@ -56,14 +68,20 @@ def _weight_update_session(updater: Any) -> Iterator[None]:
     opens its own session keeps it, and closes it itself. While generation is
     paused, the plugin keeps one session open across all buckets until
     ``continue_generation`` or ``release_memory_occupation``.
+
+    The plugin keeps what it knows on the scheduler (``updater.scheduler``):
+    SGLang's weight updater is a dataclass with slots, which takes no
+    attribute that it does not declare. An updater without a scheduler gets
+    one session for each mutation.
     """
     begin = getattr(updater, "begin_weight_update", None)
     end = getattr(updater, "end_weight_update", None)
-    # An SGLang without the two-phase protocol, or a session someone else owns.
+    # An SGLang without the two-phase protocol.
     if begin is None or end is None:
         yield
         return
-    if getattr(updater, "_reef_generation_paused", False):
+    # ``pause_generation`` gives the scheduler its pause mode, and ``continue_generation`` takes it away.
+    if getattr(getattr(updater, "scheduler", None), "_reef_pause_mode", None) is not None:
         _open_plugin_weight_update_session(updater)
         try:
             yield
@@ -71,7 +89,8 @@ def _weight_update_session(updater: Any) -> Iterator[None]:
             _close_plugin_weight_update_session(updater)
             raise
         return
-    if getattr(updater, "_weight_update_in_progress", False):
+    # A session that someone else owns.
+    if session_is_open(updater):
         yield
         return
     from sglang.srt.managers.io_struct import BeginWeightUpdateReqInput, EndWeightUpdateReqInput
@@ -185,9 +204,6 @@ def install_colocated_retract_offload() -> None:
     def pause_generation_with_mode(original: Callable[..., object], self: Any, recv_req: Any):
         result = original(self, recv_req)
         self._reef_pause_mode = getattr(recv_req, "mode", None)
-        weight_updater = getattr(self, "weight_updater", None)
-        if weight_updater is not None:
-            weight_updater._reef_generation_paused = True
         return result
 
     def continue_generation_with_mode(original: Callable[..., object], self: Any, recv_req: Any):
@@ -197,8 +213,6 @@ def install_colocated_retract_offload() -> None:
                 _close_plugin_weight_update_session(weight_updater)
             return original(self, recv_req)
         finally:
-            if weight_updater is not None:
-                weight_updater._reef_generation_paused = False
             self._reef_pause_mode = None
 
     def is_offload_idle_with_suspended_requests(

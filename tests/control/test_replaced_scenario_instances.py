@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 
 import pytest
 from tests.support.harness_service import harness_dispatcher
@@ -66,38 +67,32 @@ def test_a_replaced_instance_closes_only_after_the_local_cycle_ends(dispatcher, 
     assert not dispatcher.lifecycle.local_workers.instance_change_pending("s")
 
 
-@pytest.mark.parametrize("deleted", [False, True])
-def test_process_step_cancels_job_only_when_removed_scenario_was_deleted(idle_dispatcher, monkeypatch, deleted):
-    current = idle_dispatcher.lifecycle.registry.require("s")
+def remove_during_cycle(dispatcher, monkeypatch, *, deleted):
+    """Let the next cycle of scenario ``s`` submit ``job-1`` while the scenario leaves the registry: by a delete, or by
+    an unload alone. Return the loaded instance and the list that gets the ID of each cancelled job."""
+    registry = dispatcher.lifecycle.registry
+    current = registry.require("s")
     cancelled = []
-
-    class FakeJobComponent:
-        def cancel(self, job_id):
-            cancelled.append(job_id)
-
-    class FakeJobLoop:
-        component = FakeJobComponent()
-
-    class FakeResult:
-        training_job_id = "job-1"
-
-    class FakeTrainer:
-        trains = True
-        job_check_waits = False
-        submitted_request_id = None
-
-        def job_loop_required(self):
-            return FakeJobLoop()
+    loop = SimpleNamespace(component=SimpleNamespace(cancel=cancelled.append))
+    trainer = SimpleNamespace(
+        trains=True, job_check_waits=False, submitted_request_id=None, job_loop_required=lambda: loop
+    )
 
     def next_commit(component):
         if deleted:
-            idle_dispatcher.lifecycle.registry.archive_registration("s")
-        with idle_dispatcher.lifecycle.registry.lock_for("s"):
-            idle_dispatcher.lifecycle.registry.unload("s")
-        return FakeResult()
+            registry.archive_registration("s")
+        with registry.lock_for("s"):
+            registry.unload("s")
+        return SimpleNamespace(training_job_id="job-1")
 
-    monkeypatch.setattr(current, "trainer_for", lambda component: FakeTrainer())
+    monkeypatch.setattr(current, "trainer_for", lambda component: trainer)
     monkeypatch.setattr(current, "next_commit", next_commit)
+    return current, cancelled
+
+
+@pytest.mark.parametrize("deleted", [False, True])
+def test_process_step_cancels_job_only_when_removed_scenario_was_deleted(idle_dispatcher, monkeypatch, deleted):
+    current, cancelled = remove_during_cycle(idle_dispatcher, monkeypatch, deleted=deleted)
 
     assert idle_dispatcher.lifecycle.local_workers.process_step("s") is False
     current.close()
@@ -181,35 +176,8 @@ def test_close_replaced_instances_raises_saved_error_when_retry_lock_is_busy(idl
 def test_process_step_retries_pending_delete_cancel_after_transient_lookup_error(
     idle_dispatcher, monkeypatch, deleted
 ):
-    current = idle_dispatcher.lifecycle.registry.require("s")
-    cancelled = []
+    current, cancelled = remove_during_cycle(idle_dispatcher, monkeypatch, deleted=deleted)
     checks = 0
-
-    class FakeJobComponent:
-        def cancel(self, job_id):
-            cancelled.append(job_id)
-
-    class FakeJobLoop:
-        component = FakeJobComponent()
-
-    class FakeResult:
-        training_job_id = "job-1"
-
-    class FakeTrainer:
-        trains = True
-        job_check_waits = False
-        submitted_request_id = None
-
-        def job_loop_required(self):
-            return FakeJobLoop()
-
-    def next_commit(component):
-        if deleted:
-            idle_dispatcher.lifecycle.registry.archive_registration("s")
-        with idle_dispatcher.lifecycle.registry.lock_for("s"):
-            idle_dispatcher.lifecycle.registry.unload("s")
-        return FakeResult()
-
     real_was_deleted = idle_dispatcher.lifecycle.registry.was_deleted
 
     def flaky_was_deleted(scenario):
@@ -219,8 +187,6 @@ def test_process_step_retries_pending_delete_cancel_after_transient_lookup_error
             raise OSError("transient lookup failure")
         return real_was_deleted(scenario)
 
-    monkeypatch.setattr(current, "trainer_for", lambda component: FakeTrainer())
-    monkeypatch.setattr(current, "next_commit", next_commit)
     monkeypatch.setattr(idle_dispatcher.lifecycle.registry, "was_deleted", flaky_was_deleted)
 
     assert idle_dispatcher.lifecycle.local_workers.process_step("s") is False

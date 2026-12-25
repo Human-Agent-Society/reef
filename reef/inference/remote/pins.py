@@ -71,7 +71,7 @@ class StreamCompletionVerifier:
     completion, and no parsed JSON object or prior frame is stored.
 
     Purpose: ``RemoteInferenceServer.forward`` feeds each upstream SSE chunk into one verifier per pinned request
-    instead of buffering the entire stream, and ``generation_stopped`` delegates SSE bodies to it.
+    instead of buffering the entire stream. ``generation_stopped`` applies the same rules to a JSON body.
     """
 
     def __init__(self, engine: str) -> None:
@@ -111,7 +111,8 @@ class StreamCompletionVerifier:
     def finish(self) -> bool:
         """Flush pending UTF-8 bytes, reject unfinished non-whitespace events, and return the result.
 
-        Returns true iff the fed stream satisfies all completion invariants of ``generation_stopped``.
+        Returns true iff the stream proves that its generation stopped: it holds only a refusal before generation
+        (``is_refusal_object``), or it reports no error and its last event has a native finish reason.
         Repeated calls return the same result without decoding again.
         """
         if not self.finished:
@@ -195,21 +196,17 @@ class StreamCompletionVerifier:
         self.last_has_finish_reason = has_finish_reason(value, self.engine)
 
 
-def generation_stopped(body: bytes, content_type: str, engine: str) -> bool:
-    """Whether the complete ``body`` of a successful upstream response proves that its generation stopped.
+def generation_stopped(body: bytes, engine: str) -> bool:
+    """Whether the complete JSON ``body`` of a successful upstream response proves that its generation stopped.
 
-    ``body`` is the answer of the "sglang" or "vllm" ``engine`` to one admitted native generation: one JSON object,
-    or its server-sent events when ``content_type`` names an event stream. True for a refusal before generation,
-    which is a single object with an ``error`` and no generation field, and for a body without errors whose last
-    object has a native finish reason. False for every other body, a truncated or malformed one included: the
+    ``body`` is the buffered answer of the "sglang" or "vllm" ``engine`` to one admitted native generation
+    (``StreamCompletionVerifier`` reads a streamed one). True for a refusal before generation, which is an object with
+    an ``error`` and no generation field, and for an object without an error that has a native finish reason.
+    False for every other body, a truncated or malformed one included: the
     engine may then still generate. Admission and the drain before each change of weights bind the request to its
     weights; the body only shows whether the generation stopped. The receiver keeps the bytes unchanged in every
     case.
     """
-    if "text/event-stream" in content_type:
-        verifier = StreamCompletionVerifier(engine)
-        verifier.feed(body)
-        return verifier.finish()
     try:
         value = json.loads(body)
     except ValueError:

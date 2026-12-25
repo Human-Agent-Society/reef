@@ -3,8 +3,10 @@
 Reef runs each rollout with its own event loop, on a thread of an evaluation worker or a training job. Harbor and
 litellm keep one ``asyncio`` object for the whole process: Harbor a build lock for each image, litellm a queue of
 logging callbacks. Neither works for loops that run at the same time on several threads. ``use_rollout_loops`` replaces
-both with objects that every loop can use. ``ReefEvalLab`` calls it before each trial. Code that starts Harbor's trials
-without that lab, on several loops of one process, calls it first.
+both with objects that every loop can use. ``ReefEvalLab``, ``TaskRolloutRunner``'s own loops and the evaluation
+worker call it before each trial. Other code that starts Harbor's trials on several loops of one process calls it
+first. Code that owns the loop of a trial awaits ``flush_logging_callbacks`` before the loop closes, or ends the loop
+with ``end_rollout_loop``.
 """
 
 from __future__ import annotations
@@ -98,24 +100,33 @@ class ThreadLoggingWorker(LoggingWorker):
             return self.workers.get(threading.get_ident())
 
 
-def end_rollout_loop(loop: asyncio.AbstractEventLoop) -> None:
-    """End ``loop``, the loop of one rollout, on the thread that ran it.
+async def flush_logging_callbacks() -> None:
+    """Wait until the logging callbacks that the calling thread's model calls queued have ended, for up to
+    ``LOGGING_FLUSH_SECONDS``. The owner of a rollout's loop awaits it on that loop, after the rollout.
 
-    First the logging callbacks that the rollout's model calls queued on this thread's worker run, for up to
-    ``LOGGING_FLUSH_SECONDS``: the worker's task belongs to the loop, so a callback that is still queued when the loop
-    closes never runs. Then the tasks that the rollout left (an agent or an SDK can leave some) are cancelled, and the
-    loop closes.
+    The worker's task belongs to the loop. A callback that still runs when the loop closes is cancelled for good, and
+    one that is still queued waits for the next loop of the thread or the end of the process.
     """
     worker = logging_worker.GLOBAL_LOGGING_WORKER
     thread_worker = worker.thread_worker() if isinstance(worker, ThreadLoggingWorker) else None
-    if thread_worker is not None:
-        try:
-            loop.run_until_complete(asyncio.wait_for(thread_worker.flush(), LOGGING_FLUSH_SECONDS))
-        except TimeoutError:
-            logger.warning(
-                "the logging callbacks of a rollout did not end within %s seconds; the rest are dropped",
-                LOGGING_FLUSH_SECONDS,
-            )
+    if thread_worker is None:
+        return
+    try:
+        await asyncio.wait_for(thread_worker.flush(), LOGGING_FLUSH_SECONDS)
+    except TimeoutError:
+        logger.warning(
+            "the logging callbacks of a rollout did not end within %s seconds; the rest are dropped",
+            LOGGING_FLUSH_SECONDS,
+        )
+
+
+def end_rollout_loop(loop: asyncio.AbstractEventLoop) -> None:
+    """End ``loop``, the loop of one rollout, on the thread that ran it.
+
+    First the logging callbacks of the rollout's model calls end (``flush_logging_callbacks``). Then the tasks that the
+    rollout left (an agent or an SDK can leave some) are cancelled, and the loop closes.
+    """
+    loop.run_until_complete(flush_logging_callbacks())
     left = asyncio.all_tasks(loop)
     for leftover in left:
         leftover.cancel()

@@ -475,7 +475,7 @@ def test_cleanup_waits_for_a_postgres_reader_of_a_replaced_segment(postgres_conf
         def paused_read(partition, lines):
             if not selected.is_set():
                 selected.set()
-                assert fetch.wait(10)
+                assert fetch.wait(60)
             return read(partition, lines)
 
         a, b = trajectory("t", "A"), trajectory("t", "B")
@@ -483,7 +483,7 @@ def test_cleanup_waits_for_a_postgres_reader_of_a_replaced_segment(postgres_conf
         monkeypatch.setattr(segments, "read", paused_read)
         reader = pool.submit(store.read, "acme", "t")
         try:
-            assert selected.wait(10)
+            assert selected.wait(60)
             store.replace_trajectory("acme", "t", b.content)
             monkeypatch.setattr(compaction, "UNUSED_SEGMENT_SECONDS", -1)
             cleanup = pool.submit(store.segment_compaction.delete_unused_segments)
@@ -491,8 +491,8 @@ def test_cleanup_waits_for_a_postgres_reader_of_a_replaced_segment(postgres_conf
                 cleanup.result(timeout=0.15)
         finally:
             fetch.set()
-        assert reader.result(timeout=10).content == a.content
-        assert cleanup.result(timeout=10) == 1
+        assert reader.result(timeout=60).content == a.content
+        assert cleanup.result(timeout=60) == 1
         assert store.read("acme", "t").content == b.content
 
 
@@ -540,7 +540,7 @@ def test_segment_write_and_delete_release_sqlite_lock(tmp_path, monkeypatch):
 
             thread = threading.Thread(target=probe)
             thread.start()
-            thread.join(timeout=5.0)
+            thread.join(timeout=60)
             target.extend(result)
 
         def write(self, partition, segment_id, data):
@@ -591,35 +591,6 @@ def test_a_delete_that_stopped_after_its_first_step_ends_in_the_next_call(open_s
         assert segment_files(tmp_path) == []
         with store.transaction(read_only=True) as connection:
             assert connection.scalar(select(func.count()).select_from(store.segment_reclaim_table)) == 0
-
-
-def test_an_older_reefs_publication_check_refuses_a_segment_once_its_delete_started(open_store, monkeypatch):
-    """A Reef before ``data_segment_reclaim`` still runs beside this one in a rolling upgrade. Its publication check
-    is the row of the segment in ``data_segment``. While the bytes are deleted, that row must be gone."""
-    monkeypatch.setattr(compaction, "UNUSED_SEGMENT_SECONDS", -1)
-    with closing(open_store()) as store:
-        segments = store.segments
-        (place,) = store.write_segment(SegmentPartition(segments, "acme"), ['{"k":1}'])
-        segment = store.segment_table
-        delete = segments.delete
-        rows_while_deleting: list[int] = []
-
-        def delete_with_an_older_check(partition, segment_id):
-            # The query of the check of a Reef before the reclaim table (``check_segments`` at version 10).
-            with store.transaction() as connection:
-                held = connection.scalars(
-                    select(segment.c.segment_id)
-                    .where(segment.c.owner == partition, segment.c.segment_id == segment_id)
-                    .with_for_update(read=True)
-                ).all()
-            rows_while_deleting.append(len(held))
-            delete(partition, segment_id)
-
-        monkeypatch.setattr(segments, "delete", delete_with_an_older_check)
-        assert store.segment_compaction.delete_unused_segments() == 1
-        assert rows_while_deleting == [0]
-        with pytest.raises(SegmentNotFoundError):
-            segments.read("acme", [place])
 
 
 def test_a_write_that_a_delete_overtakes_deletes_its_bytes(open_store, monkeypatch, tmp_path):

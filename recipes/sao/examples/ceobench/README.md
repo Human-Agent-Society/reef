@@ -28,7 +28,8 @@ export ANTHROPIC_API_KEY="<your Anthropic key>"
 CEOBENCH_SEED=42 CEOBENCH_DAYS=500 ./run.sh
 ```
 
-`run.sh` writes a new token to `$RUN_DIR/token` and starts the stack with `docker compose up --wait`. It starts the
+`run.sh` writes a new token to `$RUN_DIR/token` on the first start and reuses it after. Only the launcher user can
+read `$RUN_DIR` and the token. `run.sh` then starts the stack with `docker compose up --wait`. It starts the
 [recipe directory](../../recipe/recipe.yml) with `reef recipe run` on the rollout's scenario, with
 [`config.json`](config.json). It then runs `run.py` in a temporary `uv` environment with `reef-eval[harbor]` and this
 harness. The rollout row goes to `work/lab`, and the trial's run directory to the trial's `agent/ceobench/`.
@@ -138,9 +139,9 @@ where the model calls go, when a week is credited, and how long the game waits f
   `harbor/environment/engine.py`.
 
   The agent reads the engine's status, dashboard, and books over its HTTP API. Every model call goes through a
-  reef-client proxy on the host's loopback: `reef_client.serve` replaces the `Authorization` header with the Reef
-  token, adds `x-reef-scenario`, forwards the request body unchanged, and keeps each exchange with its
-  `x-reef-agent-record-id` receipt. The agent's OpenAI client sees only a plain base URL.
+  reef-client proxy on the host's loopback. It accepts only `POST /v1/chat/completions` with the trial's own
+  bearer credential. The proxy replaces that credential with the Reef token, adds `x-reef-scenario`, forwards
+  the request body unchanged, and keeps each exchange with its `x-reef-agent-record-id` receipt.
 - **`report.py`** is the reward. The harness knows the engine's day at every call, so it files each turn under the
   simulated week it was played in.
 

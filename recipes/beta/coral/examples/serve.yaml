@@ -22,6 +22,8 @@ inference:
   tensor-parallel-size: 1
   timeout-s: 7200
   options:
+    # Reef and the Ray workers share this host. Keep the router registry on loopback.
+    router-host: 127.0.0.1
     router-port: 30000
     context-length: 30000
     mem-fraction-static: 0.5

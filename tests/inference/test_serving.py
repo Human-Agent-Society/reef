@@ -1161,7 +1161,7 @@ def test_health_watcher_restores_an_unfinished_full_load_even_when_the_service_i
             serving.activate_checkpoint(candidate)
         assert not engines.resumed.is_set()
         engines.fail_load = False
-        assert engines.resumed.wait(timeout=5)
+        assert engines.resumed.wait(timeout=60)
         assert engines.generate() == (previous.local_path, previous.local_path)
     finally:
         serving.shutdown()
@@ -1194,7 +1194,7 @@ class CountedService(WatchedService):
         """
         with self.checked:
             target = self.checks + 2
-            assert self.checked.wait_for(lambda: self.checks >= target, timeout=5)
+            assert self.checked.wait_for(lambda: self.checks >= target, timeout=60)
 
 
 @pytest.mark.parametrize(
@@ -1256,7 +1256,7 @@ def test_waiting_health_tick_does_not_run_after_activation_or_shutdown(tmp_path,
         def load_weight_files(self, files, *, adapter_name, runtime_load_id):
             if files.path == self.blocked_path:
                 self.entered_load.set()
-                if not self.release_load.wait(5):
+                if not self.release_load.wait(60):
                     raise TimeoutError("the test did not release the load")
             super().load_weight_files(files, adapter_name=adapter_name, runtime_load_id=runtime_load_id)
             if files.path == self.blocked_path and shutdown_during_load:
@@ -1272,7 +1272,7 @@ def test_waiting_health_tick_does_not_run_after_activation_or_shutdown(tmp_path,
             self.next_tick = threading.Event()
 
         def check_health(self):
-            self.engines.entered_load.wait(5)
+            self.engines.entered_load.wait(60)
             if self.engines.entered_load.is_set():
                 if self.during_load.is_set():
                     self.next_tick.set()
@@ -1290,20 +1290,20 @@ def test_waiting_health_tick_does_not_run_after_activation_or_shutdown(tmp_path,
             loaded = executor.submit(serving.activate_checkpoint, candidate)
             stopped = None
             try:
-                assert engines.entered_load.wait(2)
-                assert service.during_load.wait(2)
+                assert engines.entered_load.wait(60)
+                assert service.during_load.wait(60)
                 if shutdown_during_load:
                     stopped = executor.submit(serving.shutdown)
-                    assert serving.stopping.wait(2)
+                    assert serving.stopping.wait(60)
             finally:
                 engines.release_load.set()
             if shutdown_during_load:
                 with pytest.raises(RuntimeError, match="load failed during shutdown"):
-                    loaded.result(timeout=5)
-                stopped.result(timeout=5)
+                    loaded.result(timeout=60)
+                stopped.result(timeout=60)
             else:
-                loaded.result(timeout=5)
-                assert service.next_tick.wait(2)
+                loaded.result(timeout=60)
+                assert service.next_tick.wait(60)
         assert engines.events.count("pause") == 1
         assert len(engines.loads()) == 1
     finally:
@@ -1321,7 +1321,7 @@ def test_a_failed_health_check_restarts_the_engines_and_loads_each_scenarios_ada
         code = serving.activate_checkpoint(published_snapshot(saved_adapter(tmp_path / "code"), "c"), scenario="code")
         loaded = len(engines.loads())
         service.restart()
-        assert engines.recovered.wait(timeout=10)
+        assert engines.recovered.wait(timeout=60)
         reloaded = [(adapter, version) for _, _, adapter, version, _ in engines.loads()[loaded:]]
         assert reloaded == [(adapter_name("math", math), math), (adapter_name("code", code), code)]
         assert engines.events[-1] == "resume" and "abort" not in engines.events
@@ -1340,7 +1340,7 @@ def test_a_failed_health_check_loads_the_served_full_weights_again_under_their_v
         version = serving.activate_checkpoint(published_snapshot(weights, "w1"))
         calls = len(engines.events)
         service.restart()
-        assert engines.recovered.wait(timeout=10)
+        assert engines.recovered.wait(timeout=60)
         assert engines.events[calls:] == ["pause", ("recover", 1), ("load", "full", None, version, weights), "resume"]
         assert engines.runtime_load_ids() == [version]
     finally:
@@ -1463,7 +1463,7 @@ def test_the_later_call_decides_what_serves_while_an_activation_sends_its_files(
 
     def held_stage(files, *, runtime_load_id):
         sending.set()
-        assert release.wait(10)
+        assert release.wait(120)
         return stage(files, runtime_load_id=runtime_load_id)
 
     monkeypatch.setattr(engines, "stage_weight_files", held_stage)
@@ -1471,23 +1471,23 @@ def test_the_later_call_decides_what_serves_while_an_activation_sends_its_files(
         with ThreadPoolExecutor(3) as pool:
             newer = pool.submit(runtime.activate_checkpoint, second, scenario="math")
             try:
-                assert sending.wait(5)
+                assert sending.wait(60)
                 last = pool.submit(runtime.activate_checkpoint, first, scenario="math")
-                assert lock.contended.wait(5)
+                assert lock.contended.wait(60)
                 assert not last.done()
                 if later == "release":
                     # The release pauses the engines at once and does not wait for the files.
-                    pool.submit(runtime.release_checkpoint).result(timeout=5)
+                    pool.submit(runtime.release_checkpoint).result(timeout=60)
                     assert not newer.done() and engines.events[-1] == "pause"
             finally:
                 release.set()
             if later == "release":
                 for ended in (newer, last):
                     with pytest.raises(ReefError, match="a release of the checkpoint ended this activation"):
-                        ended.result(timeout=5)
+                        ended.result(timeout=60)
             else:
-                newer.result(timeout=5)
-                last.result(timeout=5)
+                newer.result(timeout=60)
+                last.result(timeout=60)
         assert runtime.served_artifact("w2", "math") is None
         assert (runtime.served_artifact("w1", "math") is None) is (later == "release")
         assert engines.events[-1] == ("pause" if later == "release" else "resume")

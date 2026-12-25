@@ -30,7 +30,8 @@ original image, or one with a binary file is refused.
 A task with a binary fixture (a reef task holds text files only), a fixture that no file or several files of the
 task directory match, two fixtures with the same name under ``fixtures/``, no ``From:`` image, no description or no
 final-state tests is refused. So is a task with an environment file that the recipe refuses in a variant,
-which starts with its seed's environment.
+which starts with its seed's environment, and a task directory that is or holds a symbolic link or another file
+that is not a regular file or a directory: the seed must not take in a file from outside the task directory.
 ``test_initial_state.py`` is not used. ``conversion.json`` in the output directory lists the converted tasks with the
 sections of ``container.def`` they leave out, and the refused tasks with the reason.
 """
@@ -174,6 +175,21 @@ def text_file(path: Path) -> str:
         raise ValueError(f"{path.name} is a binary file; a reef task holds text files only") from exc
 
 
+def check_task_tree(task_dir: Path) -> None:
+    """Raise ``ValueError`` unless ``task_dir`` is no symbolic link and holds only regular files and directories.
+
+    A symbolic link in a downloaded task would let the conversion read a file of this machine into the seed.
+    """
+    if task_dir.is_symlink():
+        raise ValueError("the task directory is a symbolic link; symbolic links are refused")
+    for directory, directories, files in task_dir.walk():
+        for name in (*directories, *files):
+            path = directory / name
+            if path.is_symlink() or not (path.is_dir() or path.is_file()):
+                relative = path.relative_to(task_dir).as_posix()
+                raise ValueError(f"{relative} is not a regular file or a directory; symbolic links are refused")
+
+
 def fixture_file(task_dir: Path, source: str) -> Path:
     """The file in ``task_dir`` that a ``%files`` source names.
 
@@ -217,6 +233,7 @@ def fixture_name(relative: Path) -> str:
 def converted_task(task_dir: Path, verifier: str) -> tuple[HarborTask, ContainerDefinition]:
     """The seed task of one extracted TMax task directory, with ``verifier`` as its ``tests/test.sh``, and its
     container definition. Raises ``ValueError`` for a task it refuses."""
+    check_task_tree(task_dir)
     for required in ("container.def", "task.json", "test_final_state.py"):
         if not (task_dir / required).is_file():
             raise ValueError(f"the task has no {required}")
@@ -285,6 +302,7 @@ def harbor_task_seed(task_dir: Path) -> HarborTask:
     solution does nothing. Its ``[agent]``, ``[verifier]`` and ``[environment]`` tables stay as the v1.1 audit
     validated them.
     """
+    check_task_tree(task_dir)
     for required in ("task.toml", "instruction.md", "environment/Dockerfile", "tests/test.sh"):
         if not (task_dir / required).is_file():
             raise ValueError(f"the task has no {required}")
@@ -355,6 +373,9 @@ def convert(
     for task_id in task_ids:
         task_dir = tasks_dir / task_id
         try:
+            # A selection file comes with the download: an id names one directory directly under ``tasks_dir``.
+            if task_id in ("", "..") or Path(task_id).name != task_id:
+                raise ValueError("a task id must name one directory directly under --tasks")
             if not task_dir.is_dir():
                 raise ValueError("no task directory has this id")
             if harbor:

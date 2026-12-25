@@ -241,7 +241,8 @@ def test_an_import_binds_one_component_on_the_active_selection_and_activates_not
 
         source = {"uri": f"hf://org/harness@{'0' * 40}", "version": "0" * 40}
         # The harness's readers read its files, so the import stores them, not the reference that the source offers.
-        imported = scenario.artifact_changes.import_artifact(
+        imported = dispatcher.artifacts.import_artifact(
+            scenario.name,
             PinnedSource(imported_dir, source_version="0" * 40, link=False),
             HARNESS,
             source=source,
@@ -260,14 +261,16 @@ def test_an_import_binds_one_component_on_the_active_selection_and_activates_not
             (imported.artifact_id, HARNESS, False)
         ]
         with pytest.raises(ValueError, match="name the component"):
-            scenario.artifact_changes.import_artifact(
+            dispatcher.artifacts.import_artifact(
+                scenario.name,
                 DirectorySource(imported_dir, source_version="", link=False),
                 None,
                 source=source,
                 directory=store(tmp_path),
             )
         with pytest.raises(ValueError, match="takes no imported snapshots"):
-            scenario.artifact_changes.import_artifact(
+            dispatcher.artifacts.import_artifact(
+                scenario.name,
                 DirectorySource(imported_dir, source_version="", link=False),
                 WEIGHTS,
                 source=source,
@@ -275,7 +278,8 @@ def test_an_import_binds_one_component_on_the_active_selection_and_activates_not
             )
         (imported_dir / "extra.txt").write_text("x", encoding="utf-8")
         with pytest.raises(ValueError, match="holds only"):
-            scenario.artifact_changes.import_artifact(
+            dispatcher.artifacts.import_artifact(
+                scenario.name,
                 DirectorySource(imported_dir, source_version="", link=False),
                 HARNESS,
                 source=source,

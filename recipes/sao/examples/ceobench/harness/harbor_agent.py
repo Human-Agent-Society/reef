@@ -9,10 +9,9 @@ is what Reef adds around that agent:
 - the task's engine session, started through the task image's
   ``/opt/ceobench-engine.py`` and read over its HTTP API (status, dashboard,
   the books);
-- a reef-client proxy on the host's loopback that stamps the scenario and
-  token on every model call and keeps each exchange with its receipt, so
-  the agent's OpenAI client sees a plain base URL and the request body is
-  the agent's own;
+- a reef-client proxy on the host's loopback that authenticates the trial's
+  OpenAI client, stamps the scenario and service token on model calls,
+  and keeps each exchange with its receipt;
 - the reward (``report.py``): every captured turn is filed under the
   simulated week it was played in, and when enough later weeks have opened
   the week's decision turns are reported with the week's credit, its change
@@ -80,6 +79,7 @@ import asyncio
 import base64
 import json
 import os
+import secrets
 import shlex
 import threading
 import time
@@ -187,6 +187,7 @@ class Session(NamedTuple):
     port: int
     total_days: int
     initial_cash: float
+    tool_user: str
 
 
 class Contract(NamedTuple):
@@ -285,6 +286,7 @@ class TaskContainer:
             port=int(answer["port"]),
             total_days=int(answer["total_days"]),
             initial_cash=float(answer["initial_cash"]),
+            tool_user=tool_user,
         )
         return self.session
 
@@ -330,8 +332,17 @@ class TaskContainer:
     def commit_weeks(self, sim_day: int) -> None:
         """Snapshot the workspace for every week reached, as the runner does at week boundaries."""
         session = self.require_session()
+        arguments = [
+            "commit",
+            "--run-dir",
+            session.run_dir,
+            "--day",
+            str(int(sim_day)),
+            "--tool-user",
+            session.tool_user,
+        ]
         self.exec(
-            f"{CHECKOUT_PYTHON} {ENGINE_SCRIPT} commit --run-dir {shlex.quote(session.run_dir)} --day {int(sim_day)}",
+            f"{CHECKOUT_PYTHON} {ENGINE_SCRIPT} {shlex.join(arguments)}",
             cwd=CHECKOUT_DIR,
             timeout_s=ENGINE_READ_TIMEOUT_S,
         )
@@ -418,11 +429,14 @@ class HarborAgent(BaseAgent):
         # container commands it issues.
         loop = asyncio.get_running_loop()
         task = TaskContainer(environment, loop)
-        proxy = self.start_proxy()
-        try:
-            outcome = await asyncio.to_thread(self.play, task, environment, loop, proxy.server_address[1])
-        finally:
-            proxy.shutdown()
+        proxy_key = secrets.token_urlsafe(32)
+        with self.start_proxy(proxy_key) as proxy:
+            try:
+                outcome = await asyncio.to_thread(
+                    self.play, task, environment, loop, proxy.server_address[1], proxy_key
+                )
+            finally:
+                proxy.shutdown()
         turns = self.capture.snapshot()
         weeks = self.records.summary(final_cash=outcome["final_cash"])
         if task.session is not None:
@@ -454,7 +468,7 @@ class HarborAgent(BaseAgent):
         context.n_input_tokens = sum(int(item.get("prompt_tokens") or 0) for item in usage)
         context.n_output_tokens = sum(int(item.get("completion_tokens") or 0) for item in usage)
 
-    def start_proxy(self) -> ThreadingHTTPServer:
+    def start_proxy(self, proxy_key: str) -> ThreadingHTTPServer:
         """A local reef-client proxy: the agent's OpenAI client talks to it, Reef gets the calls."""
         config = ServeConfig(
             upstream=self.service_url,
@@ -463,12 +477,34 @@ class HarborAgent(BaseAgent):
             override_headers={"x-reef-scenario": self.scenario, "authorization": f"Bearer {self.token}"},
         )
         self.capture = CaptureStore()
-        server = ThreadingHTTPServer((config.listen_host, config.listen_port), build_handler(config, self.capture))
+        handler = build_handler(config, self.capture)
+        expected = f"Bearer {proxy_key}".encode()
+
+        class TrialProxyHandler(handler):
+            def parse_request(self) -> bool:
+                if not super().parse_request():
+                    return False
+                # Check the original target before the shared handler normalizes or dispatches it.
+                if self.command != "POST" or self.requestline.split()[1] != "/v1/chat/completions":
+                    self.send_error(404)
+                    return False
+                auth = self.headers.get_all("Authorization", [])
+                if len(auth) != 1 or not secrets.compare_digest(auth[0].encode(), expected):
+                    self.send_error(401)
+                    return False
+                return True
+
+        server = ThreadingHTTPServer((config.listen_host, config.listen_port), TrialProxyHandler)
         threading.Thread(target=server.serve_forever, name="ceobench-proxy", daemon=True).start()
         return server
 
     def play(
-        self, task: TaskContainer, environment: BaseEnvironment, loop: asyncio.AbstractEventLoop, proxy_port: int
+        self,
+        task: TaskContainer,
+        environment: BaseEnvironment,
+        loop: asyncio.AbstractEventLoop,
+        proxy_port: int,
+        proxy_key: str,
     ) -> dict:
         """The benchmark runner's rollout, with the weeks credited as they close."""
         model = self.model_name or "reef"
@@ -502,7 +538,8 @@ class HarborAgent(BaseAgent):
         )
         client = openai.OpenAI(
             base_url=f"http://127.0.0.1:{proxy_port}/v1",
-            api_key="reef",  # the proxy replaces it with the Reef token
+            api_key=proxy_key,
+            http_client=openai.DefaultHttpxClient(trust_env=False, follow_redirects=False),
             timeout=httpx.Timeout(self.llm_timeout_s),
         )
         agent = BashAgent(

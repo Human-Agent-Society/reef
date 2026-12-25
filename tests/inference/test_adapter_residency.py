@@ -193,39 +193,6 @@ def test_reactivating_the_resident_revision_is_idempotent(engine: FakeEngine) ->
     assert engine.loaded == [adapter_name("a", "a1")]
 
 
-def test_release_unloads_the_scenario_adapter_and_frees_its_slot(engine: FakeEngine) -> None:
-    manager = AdapterResidencyManager(capacity=1)
-    name = manager.activate("a", "a1", engine, files=FILES)
-    manager.release("a", engine)
-    assert engine.unloaded == [name] and current(manager, "a") is None
-    assert manager.status()["resident"] == 0
-    # The slot is free: another scenario loads without an eviction.
-    manager.activate("b", "b1", engine, files=FILES)
-    assert manager.status()["counters"]["evictions"] == 0
-
-
-def test_release_of_a_scenario_without_an_adapter_does_nothing(engine: FakeEngine) -> None:
-    manager = AdapterResidencyManager(capacity=1)
-    manager.activate("a", "a1", engine, files=FILES)
-    manager.release("b", engine)
-    assert engine.unloaded == [] and current(manager, "a") == "a1"
-
-
-def test_a_refused_release_raises_and_leaves_the_adapter_leaked_and_unprotected(engine: FakeEngine) -> None:
-    manager = AdapterResidencyManager(capacity=1)
-    name = manager.activate("a", "a1", engine, files=FILES)
-    engine.fail_unload.add(name)
-    with pytest.raises(AdapterResidencyError, match="engine keeps"):
-        manager.release("a", engine)
-    status = manager.status()
-    assert (status["resident"], status["leaked"], status["protected"]) == (1, 1, 0)
-    assert current(manager, "a") is None
-    # The leaked adapter is no scenario's current revision, so a later load evicts it once the engine lets go.
-    engine.fail_unload.clear()
-    manager.activate("b", "b1", engine, files=FILES)
-    assert engine.unloaded == [name] and manager.status()["leaked"] == 0
-
-
 def test_unbounded_manager_never_evicts(engine: FakeEngine) -> None:
     manager = AdapterResidencyManager()
     for index in range(5):

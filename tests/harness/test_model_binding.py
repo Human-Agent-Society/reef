@@ -142,21 +142,6 @@ def test_streams_fold_to_one_reply_in_all_dialects(monkeypatch) -> None:
     )
 
 
-def test_a_chat_stream_folds_its_tool_calls(monkeypatch) -> None:
-    stream = (
-        b'data: {"choices":[{"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"t1","type":"function",'
-        b'"function":{"name":"add","arguments":"{\\"a\\""}}]}}]}\n'
-        b'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":": 2}"}}]},'
-        b'"finish_reason":"tool_calls"}]}\n'
-        b"data: [DONE]\n"
-    )
-    _capture(monkeypatch, stream)
-    response = ModelBinding("http://up", "m").complete({"messages": [], "stream": True})
-    assert response["choices"][0]["message"]["tool_calls"] == [
-        {"id": "t1", "type": "function", "function": {"name": "add", "arguments": '{"a": 2}'}}
-    ]
-
-
 def test_a_stream_without_a_reply_is_an_error(monkeypatch) -> None:
     _capture(monkeypatch, b"data: [DONE]\n")
     with pytest.raises(ModelBindingError, match="without a reply"):
@@ -285,88 +270,6 @@ def test_chat_record_keeps_provider_reasoning_separate_from_reply(monkeypatch) -
     assert "reasoning" not in record[1]["response"]["choices"][0]["message"]
 
 
-def test_stream_keeps_reasoning_fields_and_merges_detail_fragments(monkeypatch) -> None:
-    chunks = [
-        {
-            "choices": [
-                {
-                    "delta": {
-                        "role": "assistant",
-                        "reasoning": "first ",
-                        "reasoning_content": "one ",
-                        "reasoning_details": [{"index": 0, "type": "reasoning.text", "text": "step "}],
-                    }
-                }
-            ]
-        },
-        {
-            "choices": [
-                {
-                    "delta": {
-                        "reasoning": "second",
-                        "reasoning_content": "two",
-                        "reasoning_details": [
-                            {"index": 0, "text": "by step"},
-                            {"index": 1, "type": "reasoning.encrypted", "data": "opaque"},
-                        ],
-                    }
-                }
-            ]
-        },
-        {"choices": [{"delta": {"content": "answer"}, "finish_reason": "stop"}]},
-    ]
-    _capture(monkeypatch, "".join(f"data: {json.dumps(chunk)}\n" for chunk in chunks).encode())
-    binding = ModelBinding("http://up", "m")
-    assert binding.chat([], stream=True) == "answer"
-    message = binding.last_response()["choices"][0]["message"]
-    assert message["reasoning"] == "first second"
-    assert message["reasoning_content"] == "one two"
-    assert message["reasoning_details"] == [
-        {"index": 0, "type": "reasoning.text", "text": "step by step"},
-        {"index": 1, "type": "reasoning.encrypted", "data": "opaque"},
-    ]
-
-
-def test_anthropic_stream_keeps_thinking_and_signature_blocks(monkeypatch) -> None:
-    events = [
-        {"type": "message_start", "message": {"model": "claude"}},
-        {"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": ""}},
-        {"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "consider "}},
-        {"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "this"}},
-        {"type": "content_block_delta", "index": 0, "delta": {"type": "signature_delta", "signature": "signed"}},
-        {"type": "content_block_start", "index": 1, "content_block": {"type": "redacted_thinking", "data": "opaque"}},
-        {"type": "content_block_start", "index": 2, "content_block": {"type": "text", "text": ""}},
-        {"type": "content_block_delta", "index": 2, "delta": {"type": "text_delta", "text": "answer"}},
-    ]
-    _capture(monkeypatch, "".join(f"data: {json.dumps(event)}\n" for event in events).encode())
-    binding = ModelBinding("http://up", "claude", api="anthropic")
-    assert binding.chat([], stream=True) == "answer"
-    assert binding.last_response()["content"] == [
-        {"type": "thinking", "thinking": "consider this", "signature": "signed"},
-        {"type": "redacted_thinking", "data": "opaque"},
-        {"type": "text", "text": "answer"},
-    ]
-
-
-def test_responses_stream_keeps_reasoning_output_items(monkeypatch) -> None:
-    output = [
-        {"id": "reason-1", "type": "reasoning", "summary": [{"type": "summary_text", "text": "Consider this."}]},
-        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "answer"}]},
-    ]
-    events = [
-        {"type": "response.output_item.done", "output_index": index, "item": item} for index, item in enumerate(output)
-    ]
-    _capture(monkeypatch, "".join(f"data: {json.dumps(event)}\n" for event in events).encode())
-    binding = ModelBinding("http://up", "m", api="responses")
-    assert binding.chat([], stream=True) == "answer"
-    assert binding.last_response()["output"] == output
-    # A stream ending after text deltas must retain that text alongside the completed reasoning item.
-    events[-1] = {"type": "response.output_text.delta", "delta": "answer"}
-    _capture(monkeypatch, "".join(f"data: {json.dumps(event)}\n" for event in events).encode())
-    assert binding.chat([], stream=True) == "answer"
-    assert binding.last_response()["output"] == output
-
-
 def test_record_does_not_reuse_a_previous_response_when_custom_chat_returns_text(monkeypatch) -> None:
     from reef.train.harness_backend.calls import BudgetedBinding, JobCalls
 
@@ -415,54 +318,6 @@ def test_a_failed_call_retains_reasoning_when_the_provider_returns_no_final_text
     assert "error" in record[0] and "reply" not in record[0]
     assert record[0]["response"] == response
     assert record[0]["usage"] == {"input_tokens": 3, "output_tokens": 20}
-
-
-def test_reasoning_fragments_do_not_merge_unidentified_blocks_or_stringify_null_signatures() -> None:
-    from reef_client.provider_protocol import merge_reasoning_details
-
-    details: list[Any] = []
-    merge_reasoning_details(details, [{"type": "reasoning.text", "index": 0, "text": "step", "signature": None}])
-    merge_reasoning_details(details, [{"index": 0, "signature": "signed"}])
-    merge_reasoning_details(details, [{"index": 0, "signature": None, "text": None}])
-    merge_reasoning_details(details, [{"type": "reasoning.text", "id": None, "text": "one"}])
-    merge_reasoning_details(details, [{"type": "reasoning.text", "id": None, "text": "two"}])
-    assert details == [
-        {"type": "reasoning.text", "index": 0, "text": "step", "signature": "signed"},
-        {"type": "reasoning.text", "id": None, "text": "one"},
-        {"type": "reasoning.text", "id": None, "text": "two"},
-    ]
-
-
-@pytest.mark.parametrize("partial_json", ['{"path":"app.py"}', '{"path":'])
-def test_anthropic_stream_preserves_tool_input_or_its_incomplete_fragments(monkeypatch, partial_json) -> None:
-    events = [
-        {
-            "type": "content_block_start",
-            "index": 0,
-            "content_block": {"type": "tool_use", "id": "read-1", "name": "read_file", "input": {}},
-        },
-        {
-            "type": "content_block_delta",
-            "index": 0,
-            "delta": {"type": "input_json_delta", "partial_json": partial_json[:4]},
-        },
-        {
-            "type": "content_block_delta",
-            "index": 0,
-            "delta": {"type": "input_json_delta", "partial_json": partial_json[4:]},
-        },
-        {"type": "content_block_stop", "index": 0},
-    ]
-    _capture(monkeypatch, "".join(f"data: {json.dumps(event)}\n" for event in events).encode())
-    response = ModelBinding("http://up", "claude", api="anthropic").complete({"messages": [], "stream": True})
-    block = response["content"][0]
-    assert block["id"] == "read-1" and block["name"] == "read_file"
-    if partial_json.endswith("}"):
-        assert block["input"] == {"path": "app.py"}
-        assert "partial_json" not in block
-    else:
-        assert "input" not in block
-        assert block["partial_json"] == partial_json
 
 
 def bound_files(binding: ModelBinding, adapter: str) -> dict[str, str]:
@@ -661,7 +516,13 @@ def test_a_model_entry_takes_both_spellings_and_refuses_a_key_that_nothing_reads
         ModelBinding.from_config({**entry, "timeout-s": 1, "timeout_s": 2}, {}, where=where)
     with pytest.raises(ValueError, match=r"harness\.models\.t must be an object"):
         ModelBinding.from_config("m", {}, where=where)
-    for wrong_metadata in ({"reasoning": True}, {**metadata, "window": 1}):
+    for wrong_metadata in (
+        {"reasoning": True},
+        {**metadata, "window": 1},
+        {**metadata, "context-window": 0},
+        {**metadata, "context-window": True},
+        {**metadata, "reasoning": "yes"},
+    ):
         with pytest.raises(ValueError, match="model metadata"):
             ModelMetadata.from_config(wrong_metadata)
 

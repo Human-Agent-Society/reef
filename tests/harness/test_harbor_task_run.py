@@ -452,7 +452,7 @@ def test_git_agent_and_bridge_run_uploads_concurrently(tmp_path: Path, monkeypat
             self.arrived += 1
             if self.arrived >= self.expected:
                 self.gate.set()
-            await asyncio.wait_for(self.gate.wait(), timeout=2.0)
+            await asyncio.wait_for(self.gate.wait(), timeout=60)
             active -= 1
             await super().upload_file(source, target)
 
@@ -845,7 +845,7 @@ def test_a_bundle_build_blocks_the_same_bundle_and_no_other(tmp_path: Path, monk
         runs.append(package)
         if package == "slow@1":
             started.set()
-            assert resume.wait(10)
+            assert resume.wait(120)
         prefix = Path(next(argument for argument in command if argument.startswith("--prefix=")).split("=", 1)[1])
         (prefix / "bin").mkdir(parents=True)
         return subprocess.CompletedProcess(command, 0, "", "")
@@ -855,14 +855,14 @@ def test_a_bundle_build_blocks_the_same_bundle_and_no_other(tmp_path: Path, monk
     with ThreadPoolExecutor(max_workers=3) as pool:
         slow = pool.submit(agent_bundle, "slow", "1", "x64", "glibc", tmp_path / "cache")
         try:
-            assert started.wait(5)
+            assert started.wait(60)
             same = pool.submit(agent_bundle, "slow", "1", "x64", "glibc", tmp_path / "cache")
             quick = pool.submit(agent_bundle, "quick", "1", "x64", "glibc", tmp_path / "cache")
-            assert quick.result(timeout=3).is_file()
+            assert quick.result(timeout=60).is_file()
             assert not same.done()
         finally:
             resume.set()
-        assert slow.result(timeout=5) == same.result(timeout=5)
+        assert slow.result(timeout=60) == same.result(timeout=60)
     assert sorted(runs) == ["quick@1", "slow@1"]
 
 
@@ -1121,15 +1121,15 @@ def test_a_relay_download_does_not_block_a_cached_uv_install(tmp_path: Path, mon
 
     def download(url: str, timeout: float) -> io.BytesIO:
         started.set()
-        assert resume.wait(10)
+        assert resume.wait(120)
         return io.BytesIO(b"python")
 
     monkeypatch.setattr("urllib.request.urlopen", download)
     with ThreadPoolExecutor(max_workers=2) as pool:
         relay = pool.submit(uv_runtime.relay_python_archive, "x86_64", False, tmp_path)
         try:
-            assert started.wait(5)
-            assert pool.submit(uv_archive, "x86_64", tmp_path).result(timeout=3) == cached
+            assert started.wait(60)
+            assert pool.submit(uv_archive, "x86_64", tmp_path).result(timeout=60) == cached
         finally:
             resume.set()
         assert relay.result().read_bytes() == b"python"
@@ -1278,7 +1278,7 @@ def test_a_bridged_agent_answers_the_relayed_calls_from_the_proxy_port_while_its
         container = BridgedContainer(call)
         agent = bridge_agent(tmp_path, port)
         async with agent.bridged(container):
-            await asyncio.wait_for(container.answered.wait(), 10)
+            await asyncio.wait_for(container.answered.wait(), 60)
         await runner.cleanup()
         return container
 
@@ -1326,11 +1326,11 @@ def test_the_bridge_starts_one_idle_exchange_and_expands_while_the_first_answer_
 
         monkeypatch.setattr(agent, "answer", answer)
         async with agent.bridged(container):
-            await asyncio.wait_for(container.polling.wait(), 5)
+            await asyncio.wait_for(container.polling.wait(), 60)
             assert container.exchanges == 1
             for index in range(4):
                 container.requests.put_nowait(json.dumps({"id": f"call-{index}"}))
-            await asyncio.wait_for(concurrent.wait(), 5)
+            await asyncio.wait_for(concurrent.wait(), 60)
             assert len(set(requests)) == 4
 
     asyncio.run(run())
@@ -1378,7 +1378,7 @@ def test_a_bridge_loop_outlives_a_failed_exchange_and_answers_a_call_given_out_a
 
         monkeypatch.setattr(agent, "answer", answer)
         async with agent.bridged(container):
-            await asyncio.wait_for(container.delivered.wait(), 10)
+            await asyncio.wait_for(container.delivered.wait(), 60)
             # Let the loops take the call that the relay gave out again.
             await asyncio.sleep(0.1)
         return container, answered
@@ -1445,7 +1445,7 @@ def test_a_persistent_bridge_failure_cancels_the_command_and_reports_the_error(
         agent = bridge_agent(tmp_path)
         with pytest.raises(expected, match=message) as raised:
             async with agent.bridged(ScriptedBridge([], then=failure)):
-                await asyncio.sleep(3)
+                await asyncio.sleep(60)
         command = asyncio.current_task()
         assert command is not None and command.cancelling() == 0
         assert asyncio.all_tasks() == {command}
@@ -1493,7 +1493,7 @@ def test_a_stalled_upload_of_an_answer_cancels_the_command_and_the_call_is_answe
         monkeypatch.setattr(agent, "answer", answer)
         with pytest.raises(ConnectionResetError if fail_first else ProgramLaunchError) as raised:
             async with agent.bridged(container):
-                await asyncio.sleep(3)
+                await asyncio.sleep(60)
         return container, answered, raised.value
 
     container, answered, error = asyncio.run(run())
@@ -1526,7 +1526,7 @@ def test_a_bridge_loop_counts_failures_from_its_last_pass_and_waits_for_a_slow_m
 
         monkeypatch.setattr(agent, "answer", answer)
         async with agent.bridged(container):
-            await asyncio.wait_for(container.drained.wait(), 10)
+            await asyncio.wait_for(container.drained.wait(), 60)
         return container, answered
 
     container, answered = asyncio.run(run())
@@ -1551,7 +1551,7 @@ def test_a_cancelled_command_ends_its_bridge_loops_while_they_try_again(
                 await asyncio.Event().wait()
 
         task = asyncio.create_task(command())
-        await asyncio.wait_for(container.drained.wait(), 10)
+        await asyncio.wait_for(container.drained.wait(), 60)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task

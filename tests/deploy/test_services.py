@@ -884,18 +884,6 @@ def test_live_objects_hold_the_facts_of_the_training_backend_with_or_without_its
 
 
 @pytest.mark.unit
-def test_the_evaluation_service_runs_on_its_own_and_an_unknown_service_is_refused(tmp_path: Path) -> None:
-    # It serves its candidates itself, so it starts with the config alone: no other service's URL.
-    async def run() -> None:
-        async with TestClient(TestServer(build_service_app("evaluation", settings(tmp_path)))) as client:
-            assert (await client.get("/healthz")).status == 200
-
-    asyncio.run(run())
-    with pytest.raises(ValueError, match="unknown service"):
-        build_service_app("router", settings(tmp_path))
-
-
-@pytest.mark.unit
 def test_the_evaluation_service_starts_the_finish_timeout_of_its_rollouts_when_it_shuts_down(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

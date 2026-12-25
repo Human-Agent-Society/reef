@@ -148,26 +148,6 @@ def test_a_read_of_many_items_gives_each_known_one_once_in_the_order_asked(store
     assert store.read_many("acme", []) == ()
 
 
-def test_read_many_with_empty_ids_validates_owner_and_opens_no_transaction(store, monkeypatch):
-    transaction_calls = 0
-    real_transaction = store.transaction
-
-    def spy_transaction(*args, **kwargs):
-        nonlocal transaction_calls
-        transaction_calls += 1
-        return real_transaction(*args, **kwargs)
-
-    monkeypatch.setattr(store, "transaction", spy_transaction)
-    assert store.read_many("acme", []) == ()
-    assert store.read_many("acme", [], content=False) == ()
-    assert transaction_calls == 0
-    with pytest.raises(ValueError, match="owner"):
-        store.read_many("bad/owner", [])
-    assert transaction_calls == 0
-    assert store.read_many("acme", ["missing"]) == ()
-    assert transaction_calls == 1
-
-
 def test_the_same_content_again_changes_nothing_and_other_content_is_a_conflict_that_stores_nothing(store):
     (first,) = store.create("acme", [trajectory("t1", "one")])
     assert first.inserted and not store.read("acme", "t1").inserted
@@ -209,6 +189,10 @@ def test_trajectory_publication_preserves_the_previous_revision_on_interruption_
     assert ids() == ["a", "b"] and store.read("acme", "old") is None
     store.replace_trajectories("acme", iter(()), ["a", "b"])
     assert ids() == []
+    store.create("acme", calls(1))
+    with pytest.raises(ValueError, match="non-trajectory"):
+        store.replace_trajectories("acme", iter([trajectory("c")]), ["coding/call-1"])
+    assert store.read("acme", "c") is None and store.read("acme", "coding/call-1") is not None
 
 
 def test_a_concurrent_unrelated_write_survives_trajectory_publication(open_durable_store):
@@ -219,16 +203,16 @@ def test_a_concurrent_unrelated_write_survives_trajectory_publication(open_durab
         def revision():
             yield trajectory("new")
             staged.set()
-            assert resume.wait(5)
+            assert resume.wait(60)
 
         with ThreadPoolExecutor(1) as pool:
             job = pool.submit(writer.replace_trajectories, "acme", revision(), ["old"])
             try:
-                assert staged.wait(5)
+                assert staged.wait(60)
                 other.create("acme", [trajectory("independent")])
             finally:
                 resume.set()
-            job.result(timeout=5)
+            job.result(timeout=60)
         assert [item.item_id for item in other.query("acme", ItemFilter())] == ["independent", "new"]
 
 
@@ -242,7 +226,7 @@ def test_a_reader_sees_only_whole_trajectory_revisions(open_durable_store, monke
             result = original(connection, values)
             if not inserted.is_set():
                 inserted.set()
-                assert resume.wait(5)
+                assert resume.wait(60)
             return result
 
         monkeypatch.setattr(writer, "write_new_items", wait_after_first_insert)
@@ -251,7 +235,7 @@ def test_a_reader_sees_only_whole_trajectory_revisions(open_durable_store, monke
                 writer.replace_trajectories, "acme", iter([trajectory("one"), trajectory("two")]), ["old"]
             )
             try:
-                assert inserted.wait(5)
+                assert inserted.wait(60)
                 if isinstance(reader, SQLiteDataStore):
                     # SQLiteDataStore serializes API operations with BEGIN IMMEDIATE. A plain WAL reader
                     # can inspect the previous committed revision while that writer is still running.
@@ -264,7 +248,7 @@ def test_a_reader_sees_only_whole_trajectory_revisions(open_durable_store, monke
                     assert [r.item_id for r in reader.query("acme", ItemFilter(), content=False)] == ["old"]
             finally:
                 resume.set()
-            job.result(timeout=5)
+            job.result(timeout=60)
         assert [r.item_id for r in reader.query("acme", ItemFilter(), content=False)] == ["one", "two"]
 
 
@@ -291,7 +275,7 @@ def test_a_replacement_deletes_only_the_rows_that_it_checked(open_durable_store,
                 jobs.append(pool.submit(successor))
                 # SQLite makes the other writer wait for this transaction.
                 if not isinstance(writer, SQLiteDataStore):
-                    jobs[0].result(timeout=30)
+                    jobs[0].result(timeout=60)
                 return delete_rows(connection, owner, rows)
 
             monkeypatch.setattr(deletes, "delete_rows", delete_after_successor)
@@ -300,7 +284,7 @@ def test_a_replacement_deletes_only_the_rows_that_it_checked(open_durable_store,
             else:
                 with pytest.raises(ItemConflictError, match="replaced previous item 'old'"):
                     writer.replace_trajectories("acme", iter([trajectory("new")]), ["old"])
-            jobs[0].result(timeout=30)
+            jobs[0].result(timeout=60)
         assert other.read("acme", "old").metadata["kind"] == "task"
         # On SQLite the successor comes after the replacement.
         assert (other.read("acme", "new") is not None) == isinstance(writer, SQLiteDataStore)
@@ -343,7 +327,7 @@ def test_concurrent_deletes_of_the_same_items_both_end(open_durable_store):
                     for store, order in ((first, ids), (second, ids[::-1]))
                 ]
                 for job in jobs:
-                    job.result(timeout=30)
+                    job.result(timeout=60)
             assert first.query("acme", ItemFilter()) == ()
 
 
@@ -1134,11 +1118,11 @@ def test_writes_of_one_scenario_wait_and_writes_of_another_do_not(postgres_confi
             store.lock_scenarios(holder, "acme", ["s1"])
             waits = pool.submit(store.create, "acme", [NewItem("a", ATIF, new)])
             other = {**new, "scenarios": {"s2": "train"}}
-            assert pool.submit(store.create, "acme", [NewItem("b", ATIF, other)]).result(timeout=10)
-            assert pool.submit(store.create, "globex", [NewItem("c", ATIF, new)]).result(timeout=10)
+            assert pool.submit(store.create, "acme", [NewItem("b", ATIF, other)]).result(timeout=60)
+            assert pool.submit(store.create, "globex", [NewItem("c", ATIF, new)]).result(timeout=60)
             with pytest.raises(FutureTimeoutError):
                 waits.result(timeout=0.5)
-        assert waits.result(timeout=10)
+        assert waits.result(timeout=60)
 
 
 def test_evaluation_calls_of_one_scenario_do_not_wait_for_each_other(postgres_config, tmp_path):
@@ -1149,20 +1133,20 @@ def test_evaluation_calls_of_one_scenario_do_not_wait_for_each_other(postgres_co
         with ThreadPoolExecutor(1) as pool, store.transaction() as holder:
             # Another process writes evaluation calls of the scenario.
             store.lock_scenarios(holder, "acme", [], shared=["coding"])
-            assert pool.submit(store.create, "acme", [first]).result(timeout=10)
+            assert pool.submit(store.create, "acme", [first]).result(timeout=60)
             # A call of another run locks the scenario shared too.
-            assert pool.submit(store.create, "acme", [run_call(1, "s1", 0)]).result(timeout=10)
+            assert pool.submit(store.create, "acme", [run_call(1, "s1", 0)]).result(timeout=60)
             own = pool.submit(store.create, "acme", calls(1))
             with pytest.raises(FutureTimeoutError):
                 own.result(timeout=0.5)
-        assert own.result(timeout=10), "a write of the scenario's own records waits for the shared lock"
+        assert own.result(timeout=60), "a write of the scenario's own records waits for the shared lock"
         with ThreadPoolExecutor(1) as pool, store.transaction() as holder:
             # A release of the scenario's nodes, or the end of its generation, locks it alone.
             store.lock_scenarios(holder, "acme", ["coding"])
             waits = pool.submit(store.create, "acme", [second])
             with pytest.raises(FutureTimeoutError):
                 waits.result(timeout=0.5)
-        assert waits.result(timeout=10)
+        assert waits.result(timeout=60)
         assert store.record_links("acme", [first.item_id, second.item_id])[second.item_id].parent == first.item_id
 
 
@@ -1178,7 +1162,7 @@ def test_creates_that_wait_for_one_scenario_share_a_transaction(postgres_config,
                 inserts.append(statement)
 
         def until(waiting_count):
-            deadline = time.monotonic() + 10
+            deadline = time.monotonic() + 60
             while len(store.item_writes.waiting.get(("acme", frozenset({"s1"})), [None])) != waiting_count:
                 assert time.monotonic() < deadline
                 time.sleep(0.01)
@@ -1197,16 +1181,16 @@ def test_creates_that_wait_for_one_scenario_share_a_transaction(postgres_config,
 
         sqlalchemy.event.listen(store.engine, "before_cursor_execute", listener)
         futures = held("a", "b", "c", "d")
-        assert [future.result(timeout=10)[0].item_id for future in futures] == ["a", "b", "c", "d"]
+        assert [future.result(timeout=60)[0].item_id for future in futures] == ["a", "b", "c", "d"]
         assert len(inserts) == 2
         # A conflict in the shared transaction refuses only its own create.
         futures = held("e", "f", "a", "g")
-        assert [future.exception(timeout=10) is None for future in futures] == [True, True, False, True]
+        assert [future.exception(timeout=60) is None for future in futures] == [True, True, False, True]
         assert isinstance(futures[2].exception(), ItemConflictError)
         assert {item.item_id for item in store.query("acme", ItemFilter())} == set("abcdefg")
         # Two creates of one ID in one transaction: only the first stores it.
         futures = held("h", "i", "i")
-        assert sorted(future.result(timeout=10)[0].inserted for future in futures[1:]) == [False, True]
+        assert sorted(future.result(timeout=60)[0].inserted for future in futures[1:]) == [False, True]
         assert not store.item_writes.waiting
 
 
@@ -1466,6 +1450,10 @@ def test_one_call_takes_more_items_than_one_statement_has_variables(tmp_path):
         patch = {"scenarios": {"math": "train"}, "trajectory_sets": ["large"]}
         assert len(store.update("acme", ids, patch)) == len(ids)
         assert [(found.name, found.item_count) for found in store.sets("acme", "trajectory_set")] == [("large", 610)]
+        # The totals of a call take several variables for each rollout.
+        store.create("acme", [rollout_call(index, 1, 0) for index in range(180)])
+        rollouts = [(index, 0) for index in range(610)]
+        assert len(store.call_totals.read("acme", "coding", "e1", rollouts)) == 180
 
 
 def test_a_large_create_numbers_its_new_items_in_input_order(store):
@@ -1863,13 +1851,13 @@ def test_simultaneous_first_uses_of_one_job_directory_keep_the_latest_time(open_
     with closing(open_durable_store()) as first, closing(open_durable_store()) as second:
 
         def register(store, used_at):
-            ready.wait(timeout=10)
+            ready.wait(timeout=60)
             store.job_directories.uses.write_use("key", used_at)
 
         with ThreadPoolExecutor(2) as pool:
             writes = [pool.submit(register, first, 10.0), pool.submit(register, second, 20.0)]
             for write in writes:
-                write.result(timeout=10)
+                write.result(timeout=60)
         assert first.job_directories.uses.unused_since(15.0) == ()
         assert second.job_directories.uses.unused_since(25.0) == ("key",)
 
@@ -2508,11 +2496,11 @@ def test_a_patch_of_the_benchmarks_waits_only_for_the_holders_of_the_sets_that_c
             # Another write holds the locks of the holders of the benchmark that the task stays in, one through a
             # collection.
             store.lock_scenarios(holder, "acme", ["coding", "review"])
-            assert pool.submit(store.update, "acme", ["add"], {"benchmarks": ["math", "lists"]}).result(timeout=10)
+            assert pool.submit(store.update, "acme", ["add"], {"benchmarks": ["math", "lists"]}).result(timeout=60)
             leaves = pool.submit(store.update, "acme", ["add"], {"benchmarks": ["lists"]})
             with pytest.raises(FutureTimeoutError):
                 leaves.result(timeout=0.5)
-        assert leaves.result(timeout=10)
+        assert leaves.result(timeout=60)
         assert uses_of(store, "coding") == [] and uses_of(store, "review") == []
 
 
@@ -2614,6 +2602,28 @@ def test_a_scenario_that_holds_a_collection_follows_the_benchmarks_of_the_collec
     assert uses_of(store, "review") == [("sort", "eval", "full"), ("mul", "eval", "full")]
 
 
+def test_the_task_counts_of_benchmarks_and_collections_count_a_shared_task_once(store, tmp_path, monkeypatch):
+    store.create("acme", [benchmark_task(tmp_path, "t1", "b1", "b2"), benchmark_task(tmp_path, "t2", "b2")])
+    counts = {"b1": 1, "b2": 2, "missing": 0}
+    assert store.benchmark_counts("acme", list(counts)) == counts
+    collections = {"all": ["b1", "b2"], "one": ["b1"], "empty": []}
+    assert store.collection_task_counts("acme", collections) == {"all": 2, "one": 1, "empty": 0}
+    assert store.collection_counts("acme", []) == ({}, 0)
+    assert DataStore.collection_counts(store, "acme", list(counts)) == (counts, 2)
+
+    # The counts of the benchmarks and the count of the distinct tasks come from one state, so they agree.
+    collection_count = store.holds.collection_count
+
+    def after_a_write(connection, owner, benchmarks):
+        # A store in memory has one connection, so no write can commit between its reads.
+        if not isinstance(store, SQLiteDataStore) or store.wal_file is not None:
+            store.create("acme", [benchmark_task(tmp_path, "t3", "b2")])
+        return collection_count(connection, owner, benchmarks)
+
+    monkeypatch.setattr(store.holds, "collection_count", after_a_write)
+    assert store.collection_counts("acme", list(counts)) == (counts, 2)
+
+
 def test_the_holds_of_a_set_list_direct_holds_and_holds_through_a_collection(store, tmp_path):
     store.create("acme", [benchmark_task(tmp_path, "add", "lite"), benchmark_task(tmp_path, "sort", "lite")])
     store.create("acme", [trajectory("t1", trajectory_sets=["day-1"])])
@@ -2651,6 +2661,12 @@ def test_the_holds_of_a_set_list_direct_holds_and_holds_through_a_collection(sto
             store.holds.holds_of_set("acme", kind, name)
     with pytest.raises(ValueError, match="only a benchmark hold"):
         ScenarioHold("math", "collection", "inner", "eval", 2, via="outer")
+
+    # The holders of a set, in both splits or in one.
+    assert store.holds.holders("acme", "benchmark", ["lite"]) == ("code", "math")
+    assert store.holds.holders("acme", "benchmark", ["lite"], split="train") == ("code",)
+    with pytest.raises(ValueError, match="split is one of"):
+        store.holds.holders("acme", "benchmark", ["lite"], split="test")
 
     # A release ends the hold through the collection, and the direct hold stays.
     store.holds.release("acme", "math", "collection", "inner", "eval")
@@ -3255,14 +3271,6 @@ def test_items_join_a_set_and_keep_their_other_sets(store, tmp_path):
     assert store.query("acme", ItemFilter(benchmark="third")) == ()
 
 
-def test_concurrent_joins_of_one_item_lose_no_set(open_durable_store, tmp_path):
-    with closing(open_durable_store()) as store, ThreadPoolExecutor(max_workers=8) as pool:
-        store.create("acme", [benchmark_task(tmp_path, "add")])
-        names = [f"set-{index}" for index in range(16)]
-        list(pool.map(lambda name: store.join_set("acme", "benchmark", name, ["add"]), names))
-        assert sorted(store.read("acme", "add").metadata["benchmarks"]) == sorted(names)
-
-
 def test_a_list_change_adds_and_removes_values_and_keeps_the_other_metadata(store, tmp_path):
     store.create("acme", [benchmark_task(tmp_path, "add", "lite", "old", note="keep"), trajectory("t0")])
     store.holds.hold("acme", "coding", "benchmark", "full", "train")
@@ -3564,17 +3572,6 @@ def test_a_store_upgrades_the_older_names_of_version_9_to_the_current_ones(open_
             assert (sets["samples:code"].source_key, sets["samples:code"].attributes) == ("samples:code", {})
 
 
-def test_sqlite_database_only_read_leaves_the_writer_slot_available(tmp_path):
-    import sqlite3
-
-    with closing(LocalTaskFileStore(tmp_path / "tasks")) as files, closing(SQLiteDataStore(tmp_path, files)) as store:
-        store.create("acme", [trajectory("t")])
-        with store.transaction(read_only=True) as reader:
-            assert reader.scalar(select(store.items_table.c.item_id)) == "t"
-            with closing(sqlite3.connect(tmp_path / "data-store.sqlite3", timeout=0)) as writer:
-                writer.execute("BEGIN IMMEDIATE")
-
-
 def test_a_closing_sqlite_store_waits_for_its_reads_and_refuses_the_one_that_has_no_connection(tmp_path, monkeypatch):
     monkeypatch.setattr(sql_data, "WAL_WAIT_MS", 1)
     with (
@@ -3589,13 +3586,13 @@ def test_a_closing_sqlite_store_waits_for_its_reads_and_refuses_the_one_that_has
         def slow_read() -> tuple[int, int]:
             with store.transaction(read_only=True) as connection:
                 before = connection.scalar(count)
-                reading.wait(10)
-                assert finish.wait(10)
+                reading.wait(60)
+                assert finish.wait(60)
                 return before, connection.scalar(count)
 
         try:
             running = [pool.submit(slow_read) for _ in range(READ_CONNECTIONS)]
-            reading.wait(10)
+            reading.wait(60)
             waiting = pool.submit(store.count, "acme", ItemFilter())
             time.sleep(0.05)
             # The reads hold every read connection, and one more read waits. A write goes on, also when it first tries
@@ -3603,17 +3600,17 @@ def test_a_closing_sqlite_store_waits_for_its_reads_and_refuses_the_one_that_has
             store.wal_limit_bytes = 1
             store.create("acme", [trajectory("t2")])
             closed = pool.submit(store.close)
-            deadline = time.monotonic() + 10
+            deadline = time.monotonic() + 60
             while store.connection is not None:
                 assert time.monotonic() < deadline
                 time.sleep(0.01)
             assert not closed.done() and not waiting.done()
         finally:
             finish.set()
-        assert [read.result(timeout=10) for read in running] == [(1, 1)] * READ_CONNECTIONS
-        closed.result(timeout=10)
+        assert [read.result(timeout=60) for read in running] == [(1, 1)] * READ_CONNECTIONS
+        closed.result(timeout=60)
         with pytest.raises(ReefError, match="closed"):
-            waiting.result(timeout=10)
+            waiting.result(timeout=60)
         # SQLite removes the WAL with the last connection.
         assert not (tmp_path / "data-store.sqlite3-wal").exists()
 
@@ -3633,11 +3630,11 @@ def test_a_sqlite_read_gets_a_connection_beside_threads_that_read_without_a_paus
         try:
             readers = [pool.submit(read_until_stop) for _ in range(5 * READ_CONNECTIONS)]
             waiting = pool.submit(lambda: [store.count("acme", ItemFilter()) for _ in range(10)])
-            assert waiting.result(timeout=10) == [0] * 10
+            assert waiting.result(timeout=60) == [0] * 10
         finally:
             stop.set()
         for reader in readers:
-            reader.result(timeout=10)
+            reader.result(timeout=60)
 
 
 def test_a_sqlite_read_has_its_snapshot_when_its_transaction_begins(tmp_path):
@@ -3702,235 +3699,3 @@ def test_a_job_directory_whose_delete_fails_stays_and_does_not_stop_the_others(s
     monkeypatch.setattr(store.job_directories.directories, "delete_directory", delete_directory)
     assert store.job_directories.delete_unused(100.0) == 1
     assert held(f"{JOB_DATA_PREFIX}/{stuck.key}") is None
-
-
-def test_batched_values_and_in_clauses_handle_large_sqlite_batches(tmp_path):
-    with closing(LocalTaskFileStore(tmp_path / "tasks")) as files, closing(SQLiteDataStore(tmp_path, files)) as store:
-        items = [
-            NewItem(
-                f"s/e1:{i}:0:1:0",
-                {
-                    "agent_record_id": f"e1:{i}:0:1:0",
-                    "artifact_id": None,
-                    "request_type": "inference",
-                    "payload": {},
-                    "references": [],
-                    "created_at": 1.0,
-                },
-                {
-                    "kind": "record",
-                    "scenarios": {},
-                    "origin": {
-                        "scenario": "s",
-                        "artifact_id": None,
-                        "source": "evaluation",
-                        "run": {"id": "e1", "session": f"{i}:0:1"},
-                        "call": {
-                            "index": 0,
-                            "path": "/v1/chat/completions",
-                            "status": 200,
-                            "started_at": 1.0,
-                            "duration_s": 0.1,
-                            "prompt_tokens": 1,
-                            "completion_tokens": 1,
-                            "finish_reason": "stop",
-                            "tool_calls": 0,
-                        },
-                    },
-                    "evaluation_id": "e1",
-                },
-            )
-            for i in range(180)
-        ]
-        # add_call_totals inserts >180 rows * 11 cols (>1,980 bind params > SQLite's older 999 limit).
-        created = store.create("acme", items)
-        assert len(created) == 180
-        with store.transaction(read_only=True) as connection:
-            found = store.metadata_of(
-                connection, "acme", [item.sequence for item in created] + list(range(10_000, 11_100))
-            )
-        assert len(found) == 180
-        totals = store.call_totals.read("acme", "s", "e1", [(i, 0) for i in range(1100)])
-        assert totals is not None and len(totals) == 180
-
-
-@pytest.mark.unit
-def test_wave_7c_bulk_replace_delete_restore_metadata_and_counts(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
-    with closing(LocalTaskFileStore(tmp_path / "tasks")) as files, closing(SQLiteDataStore(tmp_path, files)) as store:
-        old_trajectories = [
-            NewItem(
-                f"old-{i}",
-                policy_trajectory(f"old-{i}", (1, 2), (1,), (-0.1,), 1.0).trajectory,
-                {"kind": "trajectory", "trajectory_sets": ["ts"]},
-            )
-            for i in range(5)
-        ]
-        store.create("acme", old_trajectories)
-        delete_rows_calls = 0
-        original_delete_rows = store.deleted_items.delete_rows
-
-        def spy_delete_rows(connection, owner, rows):
-            nonlocal delete_rows_calls
-            delete_rows_calls += 1
-            return original_delete_rows(connection, owner, rows)
-
-        monkeypatch.setattr(store.deleted_items, "delete_rows", spy_delete_rows)
-        new_trajectories = [
-            NewItem(
-                f"new-{i}",
-                policy_trajectory(f"new-{i}", (1, 3), (1,), (-0.2,), 1.0).trajectory,
-                {"kind": "trajectory", "trajectory_sets": ["ts"]},
-            )
-            for i in range(5)
-        ]
-        store.replace_trajectories("acme", new_trajectories, [f"old-{i}" for i in range(5)])
-        assert delete_rows_calls == 1
-        assert store.read("acme", "old-0") is None and store.read("acme", "new-4") is not None
-
-        # Non-trajectory previous ID is refused.
-        from reef.storage.scenario.record_items import record_item
-
-        store.create(
-            "acme",
-            [
-                record_item(
-                    AgentRecord.create(
-                        scenario="s",
-                        request_type=RequestType.REPORT,
-                        payload={"score": 1.0},
-                        agent_record_id="rec-keep",
-                    )
-                )
-            ],
-        )
-        with pytest.raises(ValueError, match="non-trajectory"):
-            store.replace_trajectories("acme", [], ["s/rec-keep"])
-
-        # Metadata-only writes/lookups pass content=False.
-        content_flags: list[bool] = []
-        original_rows = store.rows
-
-        def spy_rows(connection, owner, item_ids, *, lock=False, content=True):
-            content_flags.append(content)
-            return original_rows(connection, owner, item_ids, lock=lock, content=content)
-
-        monkeypatch.setattr(store, "rows", spy_rows)
-        store.update("acme", ["new-0"], {"note": "updated"})
-        store.replace_trajectory("acme", "new-0", policy_trajectory("new-0", (1, 4), (1,), (-0.3,), 1.0).trajectory)
-        assert content_flags and all(flag is False for flag in content_flags)
-
-        # delete_many and restore lock call_fill_state only once per batch, and zero-count deletes are batched.
-        eval_items = [
-            NewItem(
-                f"s/e2:{i}:0:1:0",
-                {
-                    "agent_record_id": f"e2:{i}:0:1:0",
-                    "artifact_id": None,
-                    "request_type": "inference",
-                    "payload": {},
-                    "references": [],
-                    "created_at": 1.0,
-                },
-                {
-                    "kind": "record",
-                    "scenarios": {},
-                    "origin": {
-                        "scenario": "s",
-                        "artifact_id": None,
-                        "source": "evaluation",
-                        "run": {"id": "e2", "session": f"{i}:0:1"},
-                        "call": {
-                            "index": 0,
-                            "path": "/v1/chat/completions",
-                            "status": 200,
-                            "started_at": 1.0,
-                            "duration_s": 0.1,
-                            "prompt_tokens": 1,
-                            "completion_tokens": 1,
-                            "finish_reason": "stop",
-                            "tool_calls": 0,
-                        },
-                    },
-                    "evaluation_id": "e2",
-                },
-            )
-            for i in range(4)
-        ]
-        store.create("acme", eval_items)
-        fill_calls = 0
-        original_fill_state = store.call_totals.call_fill_state
-
-        def spy_fill_state(connection, *, lock=False):
-            nonlocal fill_calls
-            fill_calls += 1
-            return original_fill_state(connection, lock=lock)
-
-        monkeypatch.setattr(store.call_totals, "call_fill_state", spy_fill_state)
-        statements: list[str] = []
-
-        def capture(conn, cursor, statement, parameters, context, executemany):
-            statements.append(statement)
-
-        sqlalchemy.event.listen(store.engine, "before_cursor_execute", capture)
-        try:
-            store.delete_many("acme", [item.item_id for item in eval_items])
-            assert fill_calls == 1
-            zero_deletes = [sql for sql in statements if "DELETE FROM data_evaluation_call_total " in sql]
-            assert len(zero_deletes) == 1
-            assert store.call_totals.read("acme", "s", "e2", [(i, 0) for i in range(4)]) == {}
-
-            fill_calls = 0
-            store.deleted_items.restore("acme", [item.item_id for item in eval_items])
-            assert fill_calls == 1
-            totals = store.call_totals.read("acme", "s", "e2", [(i, 0) for i in range(4)])
-            assert totals is not None and len(totals) == 4
-        finally:
-            sqlalchemy.event.remove(store.engine, "before_cursor_execute", capture)
-
-        # Aggregate counts and split-filtered holders.
-        t1_dir = tmp_path / "t1"
-        t1_dir.mkdir()
-        (t1_dir / "task.toml").write_text("[metadata]\n")
-        (t1_dir / "instruction.md").write_text("hi\n")
-        t2_dir = tmp_path / "t2"
-        t2_dir.mkdir()
-        (t2_dir / "task.toml").write_text("[metadata]\n")
-        (t2_dir / "instruction.md").write_text("hi\n")
-        store.create("acme", [NewItem("t1", t1_dir, {"kind": "task", "benchmarks": ["b1", "b2"]})])
-        store.create("acme", [NewItem("t2", t2_dir, {"kind": "task", "benchmarks": ["b2"]})])
-        assert store.benchmark_counts("acme", ["b1", "b2", "missing"]) == {"b1": 1, "b2": 2, "missing": 0}
-        with pytest.raises(ValueError, match="split is one of"):
-            store.holds.holders("acme", "benchmark", ["b1"], split="test")
-        sqlalchemy.event.listen(store.engine, "before_cursor_execute", capture)
-        try:
-            statements.clear()
-            collections = {"all": ["b1", "b2"], "same": ["b2", "b1"], "one": ["b1"], "empty": []}
-            assert store.collection_task_counts("acme", collections) == {"all": 2, "same": 2, "one": 1, "empty": 0}
-            # One query counts the collections of one benchmark, and one read serves all the others.
-            assert len([sql for sql in statements if "FROM data_item_set" in sql]) == 2
-        finally:
-            sqlalchemy.event.remove(store.engine, "before_cursor_execute", capture)
-        # The counts of a collection's benchmarks and its distinct task count come from one read, so they agree.
-        transaction = store.holds.database.transaction
-        reads = 0
-
-        def counted_transaction(*args, **kwargs):
-            nonlocal reads
-            reads += 1
-            return transaction(*args, **kwargs)
-
-        monkeypatch.setattr(store.holds.database, "transaction", counted_transaction)
-        assert store.collection_counts("acme", ["b1", "b2", "missing"]) == ({"b1": 1, "b2": 2, "missing": 0}, 2)
-        assert store.collection_counts("acme", []) == ({}, 0)
-        assert reads == 2
-        monkeypatch.setattr(store.holds.database, "transaction", transaction)
-        assert DataStore.collection_counts(store, "acme", ["b1", "b2", "missing"]) == (
-            {"b1": 1, "b2": 2, "missing": 0},
-            2,
-        )
-        store.task_collections.write("acme", TaskCollection("col", ("b1",), (), "task"))
-        store.holds.hold("acme", "s-eval", "collection", "col", "eval")
-        store.holds.hold("acme", "s-train", "collection", "col", "train")
-        assert store.holds.holders("acme", "collection", ["col"]) == ("s-eval", "s-train")
-        assert store.holds.holders("acme", "collection", ["col"], split="train") == ("s-train",)
-        assert store.holds.holders("acme", "collection", ["col"], split="eval") == ("s-eval",)

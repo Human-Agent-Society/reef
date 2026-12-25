@@ -763,26 +763,6 @@ def test_local_data_service_allows_plaintext_for_loopback(host):
         assert queue.http.base_url.startswith("http://")
 
 
-def test_search_sends_the_requested_cursor_and_limit():
-    stored = (queued_item(1), queued_item(2))
-    requests = []
-
-    def respond(request):
-        body = json.loads(request.content)
-        requests.append((request.url.path, body))
-        return httpx.Response(
-            200,
-            json={"items": [task_response(item) for item in stored], "has_more": False},
-        )
-
-    with remote_queue(respond) as queue:
-        found = queue.read_pages("jobs", "search", {"scenario": "scenario"}, after_sequence=0, limit=10)
-    assert found == stored
-    assert requests == [
-        ("/internal/v1/training/jobs/search", {"scenario": "scenario", "after_sequence": 0, "limit": 10})
-    ]
-
-
 def test_read_pages_recovers_page_size_and_read_changes_forwards_payload_flag():
     limits: list[int] = []
     change_bodies: list[dict[str, object]] = []

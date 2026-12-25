@@ -82,7 +82,7 @@ any-annotation|reef/inference/engines/control.py|14
 any-annotation|reef/inference/engines/process.py|4
 any-annotation|reef/inference/engines/sglang/chat.py|4
 any-annotation|reef/inference/engines/sglang/launch.py|1
-any-annotation|reef/inference/engines/sglang/plugin.py|19
+any-annotation|reef/inference/engines/sglang/plugin.py|17
 any-annotation|reef/inference/engines/sglang/process.py|2
 any-annotation|reef/inference/engines/vllm/chat.py|10
 any-annotation|reef/inference/engines/vllm/engine.py|4
@@ -207,7 +207,7 @@ broad-except|reef/harness/runners/native/graph_loop.py|1
 broad-except|reef/harness/runners/native/sandboxed.py|1
 broad-except|reef/harness/runners/native/serve.py|2
 broad-except|reef/harness/runs/model_binding.py|1
-broad-except|reef/inference/api/service.py|1
+broad-except|reef/inference/api/stream_relay.py|1
 broad-except|reef/inference/dialects.py|1
 broad-except|reef/inference/engine_groups.py|1
 broad-except|reef/inference/engines/control.py|1
@@ -250,7 +250,6 @@ class-docstring|reef/harness/adapters/hermes/render.py|1
 class-docstring|reef/harness/adapters/matchers.py|10
 class-docstring|reef/harness/adapters/opencode/render.py|1
 class-docstring|reef/harness/adapters/pi/render.py|1
-class-docstring|reef/harness/capture.py|1
 class-docstring|reef/harness/gateway.py|1
 class-docstring|reef/harness/runners/native/serve.py|2
 class-docstring|reef/protocol/records.py|1
@@ -290,7 +289,7 @@ suppression|tests/api/test_recipe_round_evaluations.py|1
 suppression|tests/artifact/test_artifact_sources.py|1
 suppression|tests/artifact/test_scenario_components.py|1
 suppression|tests/control/test_evaluation_activation_order.py|10
-suppression|tests/control/test_job_loop.py|5
+suppression|tests/control/test_job_loop.py|4
 suppression|tests/control/test_new_artifacts.py|2
 suppression|tests/control/test_pending_activation_recovery.py|1
 suppression|tests/control/test_requested_weight_jobs.py|3
@@ -302,7 +301,7 @@ suppression|tests/deploy/test_scenario_reads.py|1
 suppression|tests/deploy/test_services.py|1
 suppression|tests/evaluation/test_activation_rules.py|1
 suppression|tests/evaluation/test_artifact_endpoint.py|1
-suppression|tests/evaluation/test_artifact_endpoint_loop.py|19
+suppression|tests/evaluation/test_artifact_endpoint_loop.py|16
 suppression|tests/evaluation/test_decided_early_stop.py|1
 suppression|tests/evaluation/test_rollout_scores.py|2
 suppression|tests/evaluation/test_selection.py|1
@@ -316,8 +315,7 @@ suppression|tests/harness/test_task_rollout_runner.py|1
 suppression|tests/inference/engines/sglang/test_sglang_engine.py|4
 suppression|tests/inference/engines/vllm/test_vllm_engine.py|1
 suppression|tests/inference/test_adapter_residency.py|1
-suppression|tests/inference/test_chat_stream.py|1
-suppression|tests/inference/test_dialects.py|3
+suppression|tests/inference/test_dialects.py|1
 suppression|tests/inference/test_engine_startup.py|2
 suppression|tests/inference/test_remote_inference.py|1
 suppression|tests/observability/test_wandb_tracking.py|1
@@ -332,7 +330,6 @@ suppression|tests/slime_backend/test_dataset_source_cursor.py|7
 suppression|tests/slime_backend/test_distill_parity.py|2
 suppression|tests/slime_backend/test_inference_resources.py|1
 suppression|tests/slime_backend/test_sao_parity.py|1
-suppression|tests/slime_backend/test_sglang_arguments.py|1
 suppression|tests/slime_backend/test_single_job.py|2
 suppression|tests/slime_backend/test_slime_component.py|3
 suppression|tests/slime_backend/test_slime_driver.py|4
@@ -352,9 +349,8 @@ suppression|tests/support/stored_checkpoints.py|3
 suppression|tests/tinker_backend/test_tinker_client.py|2
 suppression|tests/tinker_backend/test_tinker_objectives.py|1
 suppression|tests/tinker_backend/test_tinker_weights.py|1
-suppression|tests/train/test_harbor_step_deadline.py|2
 suppression|tests/train/test_job_queue.py|3
-suppression|tests/train/test_reef_trainer_contracts.py|2
+suppression|tests/train/test_reef_trainer_contracts.py|1
 suppression|tutorials/semantic-router/qwen2.5/hot_update.py|1
 test-module-import|tests/api/inference/test_converted_calls.py|2
 test-module-import|tests/api/test_report_schema.py|2
@@ -362,7 +358,6 @@ uncommon-word|reef/execution/sandbox/environment.py|1
 uncommon-word|reef/harness/runners/native/__init__.py|2
 uncommon-word|reef/harness/runners/native/graph.py|2
 uncommon-word|tests/api/test_data_routes.py|1
-uncommon-word|tests/control/test_training_status.py|1
 uncommon-word|tests/harness/test_harbor_task_run.py|1
 uncommon-word|tests/harness/test_native_harness.py|2
 uncommon-word|tests/recipes/sao/test_ceobench_harness.py|1
@@ -405,7 +400,6 @@ underscore-name|recipes/tttd/examples/tttd/harness/search.py|20
 underscore-name|reef/artifact/artifact.py|6
 underscore-name|reef/artifact/backend.py|7
 underscore-name|reef/artifact/git_lfs.py|7
-underscore-name|reef/artifact/git_lfs_workspace.py|1
 underscore-name|reef/artifact/memory.py|17
 underscore-name|reef/artifact/repository.py|18
 underscore-name|reef/cli.py|2
@@ -461,7 +455,7 @@ underscore-name|reef/harness/runs/model_binding.py|2
 underscore-name|reef/harness/runs/trajectory.py|1
 underscore-name|reef/inference/api/streaming.py|1
 underscore-name|reef/inference/chat.py|22
-underscore-name|reef/inference/chat_streaming.py|21
+underscore-name|reef/inference/chat_streaming.py|20
 underscore-name|reef/inference/contracts.py|2
 underscore-name|reef/inference/engines/control.py|18
 underscore-name|reef/inference/engines/recovery.py|1
@@ -487,7 +481,7 @@ underscore-name|reef/observability/wandb.py|55
 underscore-name|reef/protocol/reports.py|8
 underscore-name|reef/routing/managed/deployment_controller_policy.py|1
 underscore-name|reef/storage/scenario/commit_history.py|23
-underscore-name|reef/storage/sql/coordination/work_queue.py|1
+underscore-name|reef/storage/sql/coordination/work_queue_claims.py|1
 underscore-name|reef/storage/sql/scenario/commits.py|11
 underscore-name|reef/storage/sql/scenario/database.py|3
 underscore-name|reef/storage/sql/scenario/postgres.py|16
@@ -524,13 +518,10 @@ underscore-name|tests/api/test_train_admission.py|1
 underscore-name|tests/api/test_training_server.py|2
 underscore-name|tests/artifact/test_snapshot_components.py|1
 underscore-name|tests/cli/test_cli_usage.py|1
-underscore-name|tests/contributing/test_antipattern_policy.py|1
 underscore-name|tests/contributing/test_dependency_boundaries.py|3
 underscore-name|tests/contributing/test_example_entrypoints.py|1
 underscore-name|tests/contributing/test_example_startup.py|1
 underscore-name|tests/contributing/test_plugin_kinds.py|4
-underscore-name|tests/contributing/test_python_design_policy.py|1
-underscore-name|tests/contributing/test_python_statement_policy.py|1
 underscore-name|tests/control/test_commit_history.py|1
 underscore-name|tests/control/test_composite_activation_admission.py|4
 underscore-name|tests/control/test_pending_activation_recovery.py|3
@@ -543,7 +534,6 @@ underscore-name|tests/deploy/test_deploy_config_validation.py|1
 underscore-name|tests/deploy/test_deployment_startup.py|1
 underscore-name|tests/deploy/test_local_inference_startup.py|1
 underscore-name|tests/deploy/test_process_executors.py|1
-underscore-name|tests/deploy/test_recipe_deployment.py|1
 underscore-name|tests/deploy/test_recipe_source_root.py|1
 underscore-name|tests/deploy/test_service_embedding.py|1
 underscore-name|tests/deploy/test_services.py|3
@@ -597,9 +587,8 @@ underscore-name|tests/slime_backend/test_opsd_worker.py|1
 underscore-name|tests/slime_backend/test_qwen35_bridge.py|8
 underscore-name|tests/slime_backend/test_rollout_recovery.py|8
 underscore-name|tests/slime_backend/test_sao_parity.py|4
-underscore-name|tests/slime_backend/test_sao_slime_component.py|7
+underscore-name|tests/slime_backend/test_sao_slime_component.py|2
 underscore-name|tests/slime_backend/test_scheduler_resume.py|1
-underscore-name|tests/slime_backend/test_sglang_arguments.py|1
 underscore-name|tests/slime_backend/test_slime_algorithm_contract.py|13
 underscore-name|tests/slime_backend/test_slime_hf_autofill.py|2
 underscore-name|tests/slime_backend/test_slime_train_group.py|2

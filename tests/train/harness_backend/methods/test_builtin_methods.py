@@ -10,28 +10,12 @@ import pytest
 
 from reef.core.plugins import PluginConfigError
 from reef.evaluation.harness.scoring import TaskScorer, VerifierRewardScorer
-from reef.train.harness_backend.contract import HarnessAlgorithm
 from reef.train.harness_backend.methods import BUILTIN_METHODS, build_method, method_reference
 from reef.train.harness_backend.methods.reefine.algorithm import ReefineMethod
 from reef.train.harness_backend.settings import HarnessJobSettings
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
 METHODS = REPO_ROOT / "reef" / "train" / "harness_backend" / "methods"
-
-
-@pytest.mark.parametrize(
-    ("name", "method_class"),
-    [
-        ("reefine", ReefineMethod),
-    ],
-)
-def test_each_built_in_name_resolves_to_its_method(name: str, method_class: type[HarnessAlgorithm]) -> None:
-    assert method_reference(name, setting="evolution.method").plugin_class is method_class
-    # The mapping form names the method and gives its config.
-    reference = method_reference({"module": name, "config": {}}, setting="evolution.method")
-    assert (reference.plugin_class, reference.config) == (method_class, {})
-    # The reference of the class is the same method.
-    assert method_reference(BUILTIN_METHODS[name], setting="evolution.method").plugin_class is method_class
 
 
 def test_a_jobs_retired_references_resolve() -> None:
@@ -45,8 +29,13 @@ def test_a_jobs_retired_references_resolve() -> None:
     assert isinstance(TaskScorer.from_setting(scorer, setting="scorer"), VerifierRewardScorer)
 
 
-def test_the_table_names_every_method_and_a_job_builds_a_method_by_its_name() -> None:
-    assert sorted(BUILTIN_METHODS) == ["reefine"]
+@pytest.mark.parametrize("name", sorted(BUILTIN_METHODS))
+def test_each_built_in_name_and_its_reference_name_one_method(name: str) -> None:
+    by_name = method_reference(name, setting="evolution.method").plugin_class
+    assert by_name is method_reference(BUILTIN_METHODS[name], setting="evolution.method").plugin_class
+
+
+def test_a_job_builds_a_method_by_its_name() -> None:
     built = build_method({"module": "reefine", "config": {"trial_timeout_s": 60}}, setting="evolution.method")
     assert type(built) is ReefineMethod and built.trial_timeout_s == 60
     # A built method passes through, as a Python caller may give one.
