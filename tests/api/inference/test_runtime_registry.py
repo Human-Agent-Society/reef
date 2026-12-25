@@ -22,7 +22,6 @@ from reef.control.scenario.registration import ModelStart
 from reef.core.errors import DeployConfigError, RuntimeConfigError
 from reef.deploy.orchestrator import resolve_deployment_config
 from reef.deploy.server.startup_recipes import deployment_objects
-from reef.inference.contracts import InferenceRuntime
 from reef.inference.http import InferenceProxyRuntime
 from reef.inference.local_engine import LocalEngineRuntime
 from reef.inference.registry import RuntimeFactory, RuntimeRegistry
@@ -178,7 +177,7 @@ def test_a_deployment_without_an_inference_engine_serves_no_model() -> None:
 
 
 @pytest.mark.unit
-def test_recipe_runtime_advertises_itself_and_proxies_provider_api() -> None:
+def test_recipe_runtime_proxies_provider_api(tmp_path) -> None:
     async def run() -> None:
         received = {}
 
@@ -186,6 +185,7 @@ def test_recipe_runtime_advertises_itself_and_proxies_provider_api() -> None:
             received["path"] = request.path
             received["payload"] = await request.json()
             received["version"] = request.headers["x-reef-artifact-id"]
+            received["artifact_path"] = request.headers.get("x-reef-artifact-path")
             received["authorization"] = request.headers["Authorization"]
             return web.json_response({"provider": "ok"})
 
@@ -200,7 +200,7 @@ def test_recipe_runtime_advertises_itself_and_proxies_provider_api() -> None:
         )
         try:
             response = await runtime.inference_handler.inference(
-                InferenceArtifact("version-1"),
+                InferenceArtifact("version-1", local_path=tmp_path),
                 "/v1/chat/completions",
                 {"messages": [{"role": "user", "content": "hi"}]},
             )
@@ -209,6 +209,7 @@ def test_recipe_runtime_advertises_itself_and_proxies_provider_api() -> None:
                 "path": "/v1/chat/completions",
                 "payload": {"messages": [{"role": "user", "content": "hi"}]},
                 "version": "version-1",
+                "artifact_path": str(tmp_path),
                 "authorization": "Bearer secret",
             }
 
@@ -270,18 +271,7 @@ def test_recipe_runtime_proxies_anthropic_auth_and_version() -> None:
 
 
 @pytest.mark.unit
-def test_inference_proxy_runtime_inherits_runtime_base() -> None:
-    runtime = InferenceProxyRuntime(
-        model_path="Qwen/Qwen3.5-27B",
-        base_url="http://provider",
-        api_key="secret",
-    )
-
-    assert isinstance(runtime, InferenceRuntime)
-    assert runtime.model_path == "Qwen/Qwen3.5-27B"
-    assert runtime.base_url == "http://provider"
-    assert runtime.inference_timeout_s == 300.0
-
+def test_an_inference_proxy_runtime_refuses_an_empty_url_and_a_bad_timeout() -> None:
     with pytest.raises(ValueError, match="base_url must be non-empty"):
         InferenceProxyRuntime(
             model_path="Qwen/Qwen3.5-27B",

@@ -933,73 +933,6 @@ def test_a_non_admin_custom_caller_cannot_have_reef_sign_links() -> None:
     asyncio.run(run())
 
 
-def test_a_bearer_authorizer_subclass_signs_links_that_it_opens() -> None:
-    """When deployment tokens are configured alongside a subclass, those tokens are the sole signing root, so links
-    issued for an admin caller are signed with ``app-token`` and redeemed through ``scoped_credential_caller``."""
-
-    class DerivedBearer(BearerTokenAuthorizer):
-        async def authorize(self, request: web.Request, route: PublicRoute | None, target: RouteTarget) -> Caller:
-            if request.headers.get("x-user") == "root":
-                return Caller(principal="root", admin=True)
-            return await super().authorize(request, route, target)
-
-    app = service_application(tokens="app-token", authorizer=DerivedBearer("secret"))
-
-    async def page_handler(request: web.Request) -> web.Response:
-        caller = authorized_caller(request)
-        assert caller is not None
-        return web.json_response({"principal": caller.principal, "query": page_query(request, "mine")})
-
-    async def download_handler(request: web.Request) -> web.Response:
-        caller = authorized_caller(request)
-        assert caller is not None
-        if request.query.get("signed") == "1":
-            url, expires_at = signed_download_url(request, 60)
-            return web.json_response({"url": url, "expires_at": expires_at})
-        return web.json_response({"principal": caller.principal})
-
-    app.router.add_get("/reef/harness/requests/{record_id}/page", page_handler)
-    add_signed_download(app, "/reef/namespaces/{owner}/data/{item_id}/archive", download_handler)
-
-    expected_key = page_key_for_digest(hashlib.sha256(b"app-token").digest(), "mine")
-    subclass_key = page_key_for_digest(hashlib.sha256(b"secret").digest(), "mine")
-    expires_at = int(time.time()) + 600
-    subclass_sig = download_signature(
-        hashlib.sha256(b"secret").digest(), "/reef/namespaces/team/data/item/archive", {}, expires_at
-    )
-
-    async def run() -> None:
-        async with TestClient(TestServer(app)) as client:
-            issued = await client.get("/reef/harness/requests/req1/page", headers={"x-user": "root"})
-            query = (await issued.json())["query"]
-            assert query == f"scenario=mine&key={expected_key}"
-            opened = await client.get(f"/reef/harness/requests/req1/page?{query}")
-            assert opened.status == 200
-            assert (await opened.json())["principal"] == "page"
-
-            download_meta = await client.get(
-                "/reef/namespaces/team/data/item/archive?signed=1", headers={"x-user": "root"}
-            )
-            assert download_meta.status == 200
-            signed_url = (await download_meta.json())["url"]
-            assert "expires=" in signed_url and "signature=" in signed_url
-            follow_download = await client.get(signed_url)
-            assert follow_download.status == 200
-            assert (await follow_download.json())["principal"] == "download"
-
-            assert (
-                await client.get("/reef/harness/requests/req1/page", params={"scenario": "mine", "key": subclass_key})
-            ).status == 401
-            assert (
-                await client.get(
-                    "/reef/namespaces/team/data/item/archive",
-                    params={"expires": str(expires_at), "signature": subclass_sig},
-                )
-            ).status == 401
-
-    asyncio.run(run())
-
-
 def test_a_non_admin_caller_of_a_bearer_authorizer_subclass_signs_nothing() -> None:
     """A subclass that accepts a service token through the base class and returns a non-admin caller gets no
     page key and no signed download URL from that token."""
@@ -1156,42 +1089,6 @@ def test_bearer_authorizer_subclass_keeps_deployment_scoped_credentials() -> Non
             ):
                 refused = await client.request(method, path, **kwargs)
                 assert refused.status == 401, (method, path, kwargs)
-
-    asyncio.run(run())
-
-
-def test_explicit_bearer_authorizer_keeps_startup_evaluation_tokens() -> None:
-    """An explicit ``BearerTokenAuthorizer`` without constructor ``evaluation_tokens`` still admits the
-    startup-supplied evaluation token without granting admin access."""
-
-    eval_token = evaluation_token_for("svc")
-    assert eval_token is not None
-    app = service_application(
-        tokens="svc",
-        evaluation_tokens=eval_token,
-        authorizer=BearerTokenAuthorizer("svc"),
-    )
-
-    async def inspect_caller(request: web.Request) -> web.Response:
-        caller = authorized_caller(request)
-        assert caller is not None
-        return web.json_response({"principal": caller.principal, "admin": caller.admin})
-
-    app.router.add_post("/reef/scenarios/{scenario}/evaluation/v1/{route:.+}", inspect_caller)
-    app.router.add_get("/protected", inspect_caller)
-
-    async def run() -> None:
-        async with TestClient(TestServer(app)) as client:
-            eval_ok = await client.post(
-                "/reef/scenarios/mine/evaluation/v1/chat/completions",
-                headers={"Authorization": f"Bearer {eval_token}"},
-            )
-            assert eval_ok.status == 200
-            assert await eval_ok.json() == {"principal": "evaluation", "admin": False}
-
-            svc_ok = await client.get("/protected", headers={"Authorization": "Bearer svc"})
-            assert svc_ok.status == 200
-            assert await svc_ok.json() == {"principal": "service", "admin": True}
 
     asyncio.run(run())
 

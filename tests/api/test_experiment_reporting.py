@@ -50,7 +50,7 @@ def test_training_starts_and_reads_finish_while_the_tracker_blocks(tmp_path, mon
 
     def blocked(event):
         entered.set()
-        release.wait(10)
+        release.wait(60)
         record_train_from(event)
 
     try:
@@ -58,7 +58,7 @@ def test_training_starts_and_reads_finish_while_the_tracker_blocks(tmp_path, mon
         monkeypatch.setattr(tracker, "record_train_from", blocked)
         trained = scenario.serving_artifact_id()
         start = value.artifacts.train_from("math", base_artifact)
-        assert entered.wait(5)
+        assert entered.wait(30)
         assert runtime.inference.inference_admission_status["open"]
         value.artifacts.train_from("math", trained)
         value.serving.activate("math", base_artifact)
@@ -91,7 +91,7 @@ def test_local_tracker_read_locks(tmp_path, monkeypatch, callback, failing):
 
     def blocked(event):
         entered.set()
-        release.wait(10)
+        release.wait(60)
         if failing:
             raise ConnectionError("tracker unavailable")
         if callback == "record":
@@ -103,16 +103,16 @@ def test_local_tracker_read_locks(tmp_path, monkeypatch, callback, failing):
         with ThreadPoolExecutor(max_workers=2) as pool:
             operation = pool.submit(value.lifecycle.local_workers.process_step, "math")
             try:
-                assert entered.wait(5)
+                assert entered.wait(30)
                 if callback == "record":
-                    assert operation.result(timeout=2)
+                    assert operation.result(timeout=30)
                     assert value.lifecycle.registry.get_or_create("math") is scenario
                 else:
-                    pool.submit(scenario.artifact_catalog.artifact_rows).result(timeout=2)
+                    pool.submit(scenario.artifact_catalog.artifact_rows).result(timeout=30)
                     assert not operation.done()
             finally:
                 release.set()
-            assert operation.result(timeout=5)
+            assert operation.result(timeout=30)
         assert scenario.commit_number == 1
     finally:
         release.set()

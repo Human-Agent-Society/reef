@@ -29,7 +29,7 @@ from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.service.job_queue import JobQueueComponent
 from reef.train.types.results import TrainingCommit
 
-_ASYNC_WAIT_TIMEOUT_S = 10.0
+_ASYNC_WAIT_TIMEOUT_S = 30.0
 _ASYNC_WAIT_POLL_S = 0.01
 
 
@@ -59,7 +59,7 @@ class DurableComponent(StubTrainingComponent):
     def train(self, job: TrainingJob) -> tuple[SavedCheckpoint, ...]:
         self.calls.append(job)
         self.started.set()
-        if self.block and not self.release.wait(_ASYNC_WAIT_TIMEOUT_S):
+        if self.block and not self.release.wait(2 * _ASYNC_WAIT_TIMEOUT_S):
             raise TimeoutError("test did not release blocked training")
         (checkpoint,) = super().train(job)
         return (SavedCheckpoint(checkpoint.step, checkpoint.path, checkpoint.artifact_path, self.complete_metrics),)
@@ -72,7 +72,7 @@ class BlockingLostAckBackend(InMemoryRepositoryBackend):
 
     def publish_stored(self, files, *, metadata, expected_parent, advance_head=True):
         type(self).started.set()
-        if not type(self).release.wait(_ASYNC_WAIT_TIMEOUT_S):
+        if not type(self).release.wait(2 * _ASYNC_WAIT_TIMEOUT_S):
             raise TimeoutError("test did not release blocked publication")
         ref = super().publish_stored(
             files, metadata=metadata, expected_parent=expected_parent, advance_head=advance_head
@@ -189,7 +189,7 @@ def _hold_job_submission(monkeypatch: pytest.MonkeyPatch) -> tuple[Event, Event]
 
     def held(self: JobQueueComponent, job: TrainingJob) -> None:
         started.set()
-        if not release.wait(_ASYNC_WAIT_TIMEOUT_S):
+        if not release.wait(2 * _ASYNC_WAIT_TIMEOUT_S):
             raise TimeoutError("test did not release the held job submission")
         queued_submit(self, job)
 

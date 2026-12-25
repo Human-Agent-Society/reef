@@ -30,7 +30,7 @@ from tests.support.artifact_evaluations import (
     imported_weights,
 )
 from tests.support.harbor_tasks import packed
-from tests.support.polling import wait_until
+from tests.support.polling import async_wait_for_value, wait_until
 from tests.support.runtime_stubs import StubTrainingComponent, live_objects, served_weights_live
 from tests.support.serving import wait_for_serving
 from tests.support.trajectory_uploads import dispatcher_for
@@ -121,12 +121,11 @@ class Round:
         assert answer.status == 200, await answer.text()
 
     async def ended(self, key: str, phase: str = "src", **query: Any) -> dict[str, Any]:
-        for _ in range(400):
-            read = await self.call("GET", f"/evaluations/{key}", phase, params=query)
-            if read["state"] not in ("queued", "running"):
-                return read
-            await asyncio.sleep(0.05)
-        raise AssertionError("the evaluation did not end")
+        async def read() -> dict[str, Any] | None:
+            answer = await self.call("GET", f"/evaluations/{key}", phase, params=query)
+            return None if answer["state"] in ("queued", "running") else answer
+
+        return await async_wait_for_value(read, message="the evaluation did not end")
 
     def finish_rollout(self, score: float | None, error: str | None = None) -> None:
         """Take the next rollout as a worker would, and finish it."""

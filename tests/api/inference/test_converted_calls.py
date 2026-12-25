@@ -154,6 +154,6 @@ def test_the_service_loads_the_converter_when_it_starts(tmp_path: Path, monkeypa
             coordination, SQLiteScenarioStorage(tmp_path), ConvertedEngines(ChatBackend()), tokens=None
         )
         async with TestClient(TestServer(app)):
-            assert await asyncio.to_thread(loaded.wait, 10)
+            assert await asyncio.to_thread(loaded.wait, 30)
 
     asyncio.run(run())

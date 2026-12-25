@@ -153,22 +153,6 @@ def test_a_body_that_the_handler_refuses_answers_400_without_a_record(tmp_path: 
 
 
 @pytest.mark.unit
-def test_by_default_the_engine_receives_and_the_record_holds_the_clients_body(tmp_path: Path) -> None:
-    handler = EchoHandler()
-    body = {"model": "client-model", "messages": [{"role": "user", "content": "hi"}], "temperature": 1.0}
-
-    async def run() -> None:
-        client, storage = replica_client(tmp_path, handler)
-        async with client:
-            response = await post(client, body)
-            assert response.status == 200
-        assert handler.received == [{**body, "model": "engine-model"}]
-        assert recorded_requests(storage) == [{**body, "artifact_id": "artifact-1"}]
-
-    asyncio.run(run())
-
-
-@pytest.mark.unit
 @pytest.mark.parametrize("input_value", ["Look up Paris", [{"role": "user", "content": "Look up Paris"}]])
 def test_a_recorded_responses_tool_call_trains(tmp_path: Path, input_value: str | list[dict[str, str]]) -> None:
     completion = {

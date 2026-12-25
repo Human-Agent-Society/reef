@@ -457,6 +457,13 @@ def test_the_check_of_a_component_judges_each_tree_of_a_commit_once_and_no_carri
         with pytest.raises(ValueError, match="validator refused the artifact"):
             commit(tree("refused", "unvetted"))
         assert current() == seed
+        # An import is checked too, and a refused one adds no artifact.
+        listed = dispatcher.artifacts.list_artifacts("agent")
+        with pytest.raises(ValueError, match="validator refused the artifact"):
+            dispatcher.artifacts.publish_import(
+                "agent", tree("imported", "unvetted"), "harness", source={"uri": "file:x", "version": ""}
+            )
+        assert dispatcher.artifacts.list_artifacts("agent") == listed
         commit(tree("first", "one"))
         first = scenario.repository.materialize(current()).component("harness").artifact_id
         commit(tree("second", "two"))

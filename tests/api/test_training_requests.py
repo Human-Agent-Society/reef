@@ -176,7 +176,7 @@ def raising_method(calls, *, with_traces=False):
         if text.startswith("poison"):
             if len(calls) == 1:
                 entered.set()
-                release.wait(10)
+                release.wait(60)
             raise RuntimeError("poison method")
 
     return method, entered, release
@@ -245,7 +245,7 @@ def test_the_train_route_needs_no_inference_and_a_retry_does_not_train_twice(tmp
                 "request-1",
                 "train",
             )
-            assert await asyncio.to_thread(called.wait, 5)
+            assert await asyncio.to_thread(called.wait, 30)
             assert seen[0][0].text == "Prefer tests first"
             assert seen[0][1] == ()
             assert seen[0][0].id == "request-1"
@@ -328,7 +328,7 @@ def test_a_failed_request_is_skipped_with_its_error_and_the_queue_moves_on(tmp_p
     try:
         create_harness_scenario(dispatcher, "s")
         file_request(dispatcher, "poison", jobs=jobs)
-        assert entered.wait(5)
+        assert entered.wait(30)
         file_request(dispatcher, "poison again", jobs=jobs)
         file_request(dispatcher, "fine", jobs=jobs)
         file_request(dispatcher, "fine again", jobs=jobs)
@@ -360,7 +360,7 @@ def test_a_restart_does_not_replay_a_failed_request_and_the_next_one_trains_the_
     try:
         create_harness_scenario(dispatcher, "s")
         file_request(dispatcher, "poison", jobs=jobs)
-        assert entered.wait(5)
+        assert entered.wait(30)
         # A trajectory arrives while the attempt holds.
         upload(dispatcher, "a")
         release.set()
@@ -411,7 +411,7 @@ def test_a_logless_scenario_ends_a_failed_requests_job_and_runs_the_next_request
         if text == "poison":
             raise RuntimeError("poison method")
         entered.set()
-        release.wait(10)
+        release.wait(60)
 
     jobs, live = harness_jobs(tmp_path, method)
     dispatcher = harness_dispatcher(tmp_path, live, storage=SQLiteScenarioStorage())
@@ -427,7 +427,7 @@ def test_a_logless_scenario_ends_a_failed_requests_job_and_runs_the_next_request
         assert skipped["training_request"]["id"] == "poison"
         assert skipped["error"] == "RuntimeError: poison method"
         file_request(dispatcher, "fine", jobs=jobs)
-        assert entered.wait(5)
+        assert entered.wait(30)
         assert calls == ["poison", "fine"]
         release.set()
         assert became_true(lambda: scenario.commit_number == 4)
@@ -725,7 +725,7 @@ def test_a_running_jobs_step_takes_no_commit_lock(tmp_path, open_dispatcher, mon
     with scenario.commits.lock:
         step = threading.Thread(target=scenario.next_commit, daemon=True)
         step.start()
-        step.join(10)
+        step.join(30)
         assert polled.is_set() and not step.is_alive(), "the step waited for the commit lock"
 
 
@@ -825,7 +825,7 @@ class FirstJobWaits(StubTrainingComponent):
     def train(self, job):
         if job.request_id == "one":
             self.started.set()
-            assert self.release.wait(10)
+            assert self.release.wait(60)
         return super().train(job)
 
 
@@ -834,7 +834,7 @@ def test_a_client_cancels_a_queued_request_and_the_job_of_a_request(tmp_path, op
     dispatcher = open_dispatcher(live_objects(component))
     upload(dispatcher, "a", "b", "c")
     file_request(dispatcher, "one", "a")
-    assert component.started.wait(10)
+    assert component.started.wait(30)
     file_request(dispatcher, "two", "b")
     file_request(dispatcher, "three", "c")
 

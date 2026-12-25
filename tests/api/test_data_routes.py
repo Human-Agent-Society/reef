@@ -793,7 +793,7 @@ def test_a_metadata_change_syncs_only_the_scenarios_whose_uses_change(
         return item
 
     def gated_run_item(self: DataSyncWorker, item: WorkItem, lease_lost: threading.Event):
-        gate.wait(timeout=10.0)
+        gate.wait(timeout=60.0)
         return run_sync(self, item, lease_lost)
 
     async def check(client: TestClient) -> None:

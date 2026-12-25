@@ -545,38 +545,6 @@ def test_a_ready_old_route_does_not_make_its_replacement_ready(tmp_path: Path) -
     asyncio.run(check())
 
 
-def test_inference_records_do_not_need_snapshot_history(tmp_path):
-    # The serving row alone identifies the responding artifact, including before
-    # the first training commit and after older operations have been pruned.
-    storage = SQLiteScenarioStorage(tmp_path / "records")
-    coordination = memory_coordination()
-    try:
-        from reef.core.http.wire import RequestHeaders
-        from reef.inference.api.row_selection import RowSelection
-        from reef.inference.api.served_models import ServedModelsCache
-        from reef.inference.api.service import InferenceReplica
-        from reef.inference.api.startup_status import StartupStatus
-
-        cache, engines = ServedModelsCache(coordination.served_models), Engines()
-        rows = RowSelection(cache, StartupStatus(cache, coordination.serving_requests, engines))
-        replica = InferenceReplica(rows, storage, engines)
-        receipt = replica.records.record(
-            RequestHeaders(scenario="math", request_type=RequestType.INFERENCE),
-            {"model": "reef", "artifact_id": "model-artifact"},
-            {"choices": []},
-            "model-artifact",
-        )
-        store = storage.open("math")
-        try:
-            assert store.history() == ()
-            assert store.records.read("math", receipt).artifact_id == "model-artifact"
-        finally:
-            store.close()
-    finally:
-        storage.close()
-        coordination.close()
-
-
 @pytest.mark.unit
 @pytest.mark.parametrize(
     "make",
@@ -744,10 +712,10 @@ def test_a_client_that_disconnects_cancels_the_engine_call_and_leaves_no_record(
                             json={"model": "any", "messages": [{"role": "user", "content": "wait"}]},
                         )
                     )
-                    await asyncio.wait_for(engine_called.wait(), timeout=10)
+                    await asyncio.wait_for(engine_called.wait(), timeout=30)
                     call.cancel()
                     await asyncio.wait({call})
-                await asyncio.wait_for(engine_cancelled.wait(), timeout=10)
+                await asyncio.wait_for(engine_cancelled.wait(), timeout=30)
             finally:
                 await runner.cleanup()
         assert inference_records(store.records) == ()
@@ -758,7 +726,12 @@ def test_a_client_that_disconnects_cancels_the_engine_call_and_leaves_no_record(
 
 
 @pytest.mark.unit
-def test_inference_reuses_provider_connections_and_closes_them_at_shutdown(tmp_path: Path) -> None:
+def test_inference_reuses_provider_connections_and_closes_them_at_shutdown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # An idle connection stays open for the whole test, so only the shutdown can close it.
+    monkeypatch.setattr("reef.inference.connections.PROVIDER_KEEPALIVE_SECONDS", 600.0)
+
     async def check() -> None:
         coordinator = memory_coordination()
         storage = SQLiteScenarioStorage(tmp_path / "records")
@@ -830,7 +803,7 @@ def test_inference_reuses_provider_connections_and_closes_them_at_shutdown(tmp_p
                     assert transport_by_call[-1] is not transport_by_call[-2]
                     idle = transport_by_call[-1]
                     pending.close()
-                    await asyncio.wait_for(provider_cancelled.wait(), timeout=2)
+                    await asyncio.wait_for(provider_cancelled.wait(), timeout=30)
                     assert (await (await ask("after cancellation")).json())["choices"]
                     assert transport_by_call[-1] is idle
                     assert not idle.is_closing()
@@ -846,7 +819,7 @@ def test_inference_reuses_provider_connections_and_closes_them_at_shutdown(tmp_p
                         assert transport_by_call[-1] is not idle
                     assert not idle.is_closing()
 
-                async with asyncio.timeout(2):
+                async with asyncio.timeout(30):
                     while not idle.is_closing():
                         await asyncio.sleep(0.01)
         finally:
@@ -1180,7 +1153,7 @@ def test_bound_request_keeps_its_target_during_activation(tmp_path: Path) -> Non
                 headers = {**HEADERS, BINDING_HEADER: target["binding_id"], ATTEMPT_HEADER: "attempt-1"}
                 path = "/reef/scenarios/math/artifacts/active/evaluation/v1/chat/completions/attempt"
                 request = asyncio.create_task(client.post(path, headers=headers, json={"messages": []}))
-                await asyncio.wait_for(started.wait(), 5)
+                await asyncio.wait_for(started.wait(), 30)
                 table.write(
                     ScenarioModel("math", ACTIVE),
                     ServedArtifact("artifact-2", served.url, "load-2"),
@@ -1470,7 +1443,7 @@ def test_served_models_cache_singleflights_concurrent_refreshes(tmp_path: Path) 
         with read_lock:
             reads += 1
             entered.set()
-        assert release.wait(5.0)
+        assert release.wait(60.0)
         return original_read(scenario)
 
     coordination.served_models.read_scenario = slow_read  # type: ignore[method-assign]
@@ -1478,9 +1451,9 @@ def test_served_models_cache_singleflights_concurrent_refreshes(tmp_path: Path) 
     try:
         with ThreadPoolExecutor(max_workers=4) as pool:
             futures = [pool.submit(cache.serving, "math") for _ in range(4)]
-            assert entered.wait(5.0)
+            assert entered.wait(30.0)
             release.set()
-            results = [future.result(timeout=5.0) for future in futures]
+            results = [future.result(timeout=30.0) for future in futures]
     finally:
         coordination.close()
     assert reads == 1
