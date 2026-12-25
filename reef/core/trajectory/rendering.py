@@ -11,7 +11,6 @@ tokenizer. The message helpers bring provider messages into the form that chat t
 
 from __future__ import annotations
 
-import json
 import logging
 from abc import ABC, abstractmethod
 from collections import Counter
@@ -21,6 +20,7 @@ from typing import Any
 
 from reef.core.trajectory.atif import atif_messages, recorded_payloads, step_finish_reason
 from reef.core.trajectory.atif_calls import ABNORMAL_FINISH_REASONS, TRUNCATED_FINISH_REASONS
+from reef.core.trajectory.payloads import arguments_value
 from reef.protocol.base import ReefError
 from reef.protocol.samples import Sample, TrajectorySample
 from reef.protocol.training.images import IMAGE_TYPES, check_training_image
@@ -90,8 +90,8 @@ def normalize_tool_call(call: Mapping[str, Any]) -> dict[str, Any]:
         arguments = function.get("arguments")
         if isinstance(arguments, str):
             try:
-                function["arguments"] = json.loads(arguments)
-            except json.JSONDecodeError:
+                function["arguments"] = arguments_value(arguments)
+            except ValueError:
                 function["arguments"] = {}
         normalized["function"] = function
     return normalized

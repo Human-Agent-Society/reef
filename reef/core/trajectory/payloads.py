@@ -184,12 +184,24 @@ def atif_tool_call(call_id: Any, name: Any, arguments: Any) -> dict[str, Any]:
     """The ATIF tool call of a provider call; a JSON-string ``arguments`` is parsed into an object."""
     if isinstance(arguments, str):
         try:
-            arguments = json.loads(arguments)
-        except json.JSONDecodeError:
+            arguments = arguments_value(arguments)
+        except ValueError:
             arguments = {"raw_arguments": arguments}
     if not isinstance(arguments, Mapping):
         arguments = {"raw_arguments": arguments}
     return {"tool_call_id": str(call_id), "function_name": str(name), "arguments": dict(arguments)}
+
+
+def arguments_value(text: str) -> Any:
+    """The JSON value of a tool call's ``arguments`` string. ``ValueError`` for text that is not JSON, that has a
+    number too long or brackets too deep for Python to read, or whose value has no UTF-8 form, such as half of an
+    escaped emoji."""
+    try:
+        value = json.loads(text)
+        arguments_json(value).encode()
+    except RecursionError as error:
+        raise ValueError("the tool arguments are nested too deep") from error
+    return value
 
 
 def arguments_json(arguments: Mapping[str, Any]) -> str:
@@ -542,6 +554,7 @@ __all__ = [
     "ANTHROPIC",
     "OPENAI_CHAT",
     "OPENAI_RESPONSES",
+    "arguments_value",
     "atif_agent",
     "atif_message",
     "message_entry",

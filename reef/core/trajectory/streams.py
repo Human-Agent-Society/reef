@@ -130,7 +130,8 @@ def has_whole_arguments(call: object) -> bool:
     arguments = function.get("arguments") if isinstance(function, Mapping) else None
     try:
         return isinstance(arguments, str) and isinstance(json.loads(arguments), dict)
-    except json.JSONDecodeError:
+    except (ValueError, RecursionError):
+        # Python also refuses a number with too many digits and brackets that are nested too deep.
         return False
 
 

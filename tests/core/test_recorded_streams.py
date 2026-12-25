@@ -185,6 +185,18 @@ def test_an_unfinished_reply_keeps_only_its_whole_tool_calls() -> None:
     assert messages["content"] == [{"type": "tool_use", "id": "c0", "name": "read", "input": {"path": "a"}}]
 
 
+@pytest.mark.parametrize("value", ["3" * 5000, "[" * 100_000], ids=["digits", "brackets"])
+def test_an_unfinished_reply_loses_a_tool_call_whose_arguments_python_cannot_read(value: str) -> None:
+    function = {"name": "f", "arguments": '{"n": ' + value}
+    delta = {
+        "content": "Let me look.",
+        "tool_calls": [{"index": 0, "id": "c0", "type": "function", "function": function}],
+    }
+    response = recorded_response(cut({"choices": [{"index": 0, "delta": delta}]}))
+    message = response["choices"][0]["message"]
+    assert message["content"] == "Let me look." and "tool_calls" not in message
+
+
 def test_a_finished_messages_stream_gives_its_tool_calls() -> None:
     tool = {"type": "tool_use", "id": "c0", "name": "read", "input": {}}
     body = sse(
