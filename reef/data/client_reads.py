@@ -15,7 +15,7 @@ from reef.core.http.data import CLAIM_FIELDS, object_value, work_item
 from reef.core.http.resources import RESOURCES, Resource, data_path
 from reef.core.messages import read_int, read_optional_number
 from reef.core.work.queue import WorkItem
-from reef.data.http_client import DataClient, RemoteQueueSizeError
+from reef.data.http_client import DataClient, RemoteQueueSizeError, RemoteQueueUnavailableError
 from reef.data.wire import check_path_identifier
 from reef.protocol.base import JsonValue, require_integer
 from reef.storage.coordination.work_queue import (
@@ -38,6 +38,10 @@ READ_PAGE_SIZE = 200
 PREFIX_FEED_LIMIT = 2000
 #: The first step of ``RemoteWorkReads.feed_tail`` past a change that it read.
 TAIL_PROBE_STEP = 1024
+#: The errors of a read of the changes or of a count after which ``RemoteWorkReads.prefix_changes`` reads the whole
+#: set instead: a change too large for any response, one that does not decode (such as one of an operation that this
+#: Reef does not know), and a route that does not answer after its retries.
+UNREAD_FEED_ERRORS = (RemoteQueueSizeError, RemoteQueueUnavailableError, ValueError)
 
 
 class RemoteWorkReads(WorkQueue):
@@ -148,12 +152,15 @@ class RemoteWorkReads(WorkQueue):
         *,
         after_sequence: int = 0,
         limit: int | None = None,
+        max_pages: int | None = None,
     ) -> tuple[WorkItem, ...]:
-        """Read ordered live pages, reducing oversized responses without advancing their cursor."""
+        """Read ordered live pages, reducing oversized responses without advancing their cursor. With ``max_pages``,
+        stop after that many pages that the server answered."""
         found: list[WorkItem] = []
         changes: OrderedDict[str, WorkItem] = OrderedDict()
         page_size = READ_PAGE_SIZE
         consecutive_ok = 0
+        pages = 0
         # A larger page size that fails doubles the number of successful pages before the next attempt to grow.
         pages_before_growth = 2
         page_size_grew = False
@@ -195,7 +202,8 @@ class RemoteWorkReads(WorkQueue):
                     changes.move_to_end(item.id)
             else:
                 found.extend(page)
-            if not has_more:
+            pages += 1
+            if not has_more or pages == max_pages:
                 break
             if not sequences:
                 raise ValueError("an empty queue page cannot have more items")
@@ -212,19 +220,32 @@ class RemoteWorkReads(WorkQueue):
         return tuple(changes.values()) if action == "changes" else tuple(found)
 
     def read_changes(
-        self, queue: str, after_sequence: int, *, limit: int = 1000, payload: bool = True
+        self,
+        queue: str,
+        after_sequence: int,
+        *,
+        limit: int = 1000,
+        payload: bool = True,
+        max_pages: int | None = None,
     ) -> tuple[WorkItem, ...]:
+        """As ``WorkQueue.read_changes``. With ``max_pages``, stop after that many pages that the server answered
+        (``read_pages``): the answer then can end before ``limit`` while the queue has more changes."""
         require_integer(limit, "limit", minimum=1)
         if not payload and self.changes_supports_payload:
             try:
                 return self.read_pages(
-                    queue, "changes", {"payload": False}, after_sequence=after_sequence, limit=limit
+                    queue,
+                    "changes",
+                    {"payload": False},
+                    after_sequence=after_sequence,
+                    limit=limit,
+                    max_pages=max_pages,
                 )
             except ValueError as exc:
                 if "payload" not in str(exc):
                     raise
                 self.changes_supports_payload = False
-        items = self.read_pages(queue, "changes", {}, after_sequence=after_sequence, limit=limit)
+        items = self.read_pages(queue, "changes", {}, after_sequence=after_sequence, limit=limit, max_pages=max_pages)
         if not payload:
             return tuple(replace(item, payload={}) for item in items)
         return items
@@ -263,30 +284,29 @@ class RemoteWorkReads(WorkQueue):
         before a later page is read. So ``sequence`` is never a sequence that a search read: it is that of a change
         that was read before the search, and the search holds every change up to it. The first read finds one near
         the newest change (``feed_tail``), then reads the whole set. A read that finds ``PREFIX_FEED_LIMIT`` changes
-        of the queue or more reads the whole set after them. A change or a count that this reader cannot read, such
-        as a change that is too large or of an unknown operation, also gives the whole set, with ``after_sequence``
-        as ``sequence`` (0 for the first read): the changes of the queue cannot make a read of the set fail."""
+        of the queue or more reads the whole set after them. A change or a count that this reader cannot read
+        (``UNREAD_FEED_ERRORS``) also gives the whole set, with ``after_sequence`` as ``sequence`` (0 for the first
+        read): the changes of the queue cannot make a read of the set fail."""
         check_prefix_changes(queue, after_sequence, scenario, kind, id_prefix)
 
         def whole_set(sequence: int) -> PrefixChanges:
             found = self.items(queue, scenario=scenario, kind=kind, id_prefix=id_prefix, payload=False)
             return PrefixChanges(len(found), found, sequence)
 
-        # A change of the queue that this reader cannot read gives the whole set: unreadable changes of other items
-        # must not make a read of the set fail.
         if after_sequence == 0:
             try:
                 tail = self.feed_tail(queue)
-            except (RemoteQueueSizeError, ValueError):
+            except UNREAD_FEED_ERRORS:
                 tail = 0
             return whole_set(tail)
         latest: dict[str, WorkItem] = {}
         sequence = after_sequence
         count: int | None = None
         try:
-            # Pages of the size of one request: each request reads new changes, so the number of requests is bounded.
+            # One page of the server for each call, so the number of pages is bounded. A page that the server made
+            # smaller for its size ends the read early: the next read goes on after it.
             for _ in range(PREFIX_FEED_LIMIT // READ_PAGE_SIZE):
-                page = self.read_changes(queue, sequence, limit=READ_PAGE_SIZE, payload=False)
+                page = self.read_changes(queue, sequence, limit=READ_PAGE_SIZE, payload=False, max_pages=1)
                 for item in page:
                     latest[item.id] = item
                 if page:
@@ -299,7 +319,7 @@ class RemoteWorkReads(WorkQueue):
                     )
                     count = sum(state_count for state_count, _, _ in counts.values())
                     break
-        except (RemoteQueueSizeError, ValueError):
+        except UNREAD_FEED_ERRORS:
             return whole_set(after_sequence)
         if count is None:
             # Too many changes: the whole set, read after them, holds each change up to the last of them.

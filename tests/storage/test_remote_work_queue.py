@@ -375,13 +375,46 @@ def test_prefix_changes_never_go_past_a_change_that_a_search_page_missed():
         assert {entry.id: entry.metadata for entry in second.items}["job-1"] == {"seen": "late"}
 
 
-def test_prefix_changes_read_the_whole_set_when_a_change_of_the_queue_cannot_be_read():
-    stored = [replace(queued_item(index), id=f"job-{index}", changed_sequence=10 + index) for index in (1, 2)]
-    refused: set[str] = set()
+def test_prefix_changes_ask_for_a_bounded_number_of_pages_when_the_same_items_keep_changing(monkeypatch):
+    """The server halves each page for its size, and two items change before each page, so the queue always has
+    more changes. The read asks for one page of the server for each call: it ends, and the next read goes on."""
+    monkeypatch.setattr(client_reads, "READ_PAGE_SIZE", 2)
+    monkeypatch.setattr(client_reads, "PREFIX_FEED_LIMIT", 6)
+    changed = [replace(queued_item(index), id=f"job-{index}", changed_sequence=10 + index) for index in (1, 2)]
+    routes: list[str] = []
 
     def respond(request):
         route = request.url.path.rsplit("/", 1)[1]
         body = json.loads(request.content)
+        routes.append(f"{route}:{body.get('limit')}")
+        assert len(routes) < 20, "the read of the changes does not end"
+        if route == "prefix-state-counts":
+            return httpx.Response(200, json={"counts": {"queued": [len(changed), "job-2", False]}})
+        if body["limit"] > 1:
+            return httpx.Response(413, content=b"response too large")
+        # The two items change again before each page, so the queue always has more changes.
+        newest = max(entry.changed_sequence for entry in changed)
+        changed[:] = [replace(entry, changed_sequence=newest + offset) for offset, entry in enumerate(changed, 1)]
+        return httpx.Response(200, json={"items": [task_response(changed[0])], "has_more": True})
+
+    asked = {"scenario": "scenario", "kind": "training_job:tinker", "id_prefix": "job-"}
+    with remote_queue(respond) as queue:
+        later = queue.prefix_changes("jobs", 11, **asked)
+    assert routes == ["changes:2", "changes:1", "prefix-state-counts:None"]
+    assert (later.count, [entry.id for entry in later.items]) == (2, ["job-1"])
+    assert later.sequence == later.items[0].changed_sequence
+
+
+def test_prefix_changes_read_the_whole_set_when_a_change_of_the_queue_cannot_be_read():
+    stored = [replace(queued_item(index), id=f"job-{index}", changed_sequence=10 + index) for index in (1, 2)]
+    refused: set[str] = set()
+    unavailable: set[str] = set()
+
+    def respond(request):
+        route = request.url.path.rsplit("/", 1)[1]
+        body = json.loads(request.content)
+        if route in unavailable:
+            return httpx.Response(503, content=b"temporarily unavailable")
         if route in refused:
             # A change of another item of the queue is larger than any response, or the count fails.
             return httpx.Response(413, content=b"response too large")
@@ -400,6 +433,10 @@ def test_prefix_changes_read_the_whole_set_when_a_change_of_the_queue_cannot_be_
             refused.add(route)
             assert queue.prefix_changes("jobs", 11, **asked) == whole
             refused.clear()
+        # A route that does not answer after its retries.
+        unavailable.add("changes")
+        assert queue.prefix_changes("jobs", 11, **asked) == whole
+        unavailable.clear()
         # The first read: no change of the queue is found, so the next read is a first read again.
         refused.add("changes")
         assert queue.prefix_changes("jobs", 0, **asked) == PrefixChanges(2, tuple(stored), 0)
