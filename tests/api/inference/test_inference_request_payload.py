@@ -184,13 +184,13 @@ def test_a_recorded_responses_tool_call_trains(tmp_path: Path, input_value: str 
 
         trajectory = make_trajectory([record]).trajectory
         conversation, trained = trained_turns(trajectory)
-        assert trained == [1, 2]
+        assert trained == [1]
         assert conversation[0] == {"role": "user", "content": "Look up Paris"}
         assert conversation[1]["reasoning_content"] == "Find the city."
-        (call,) = conversation[2]["tool_calls"]
+        (call,) = conversation[1]["tool_calls"]
         assert call["id"] == "call_1"
         assert call["function"] == {"name": "lookup", "arguments": {"city": "Paris"}}
-        assert trajectory["steps"][2]["metrics"] == {"prompt_tokens": 12, "completion_tokens": 8}
+        assert trajectory["steps"][1]["metrics"] == {"prompt_tokens": 12, "completion_tokens": 8}
 
     asyncio.run(run())
 

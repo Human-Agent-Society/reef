@@ -380,8 +380,9 @@ def test_a_trajectory_holds_once_a_reply_that_the_agent_resends_with_its_reasoni
     Trajectory.model_validate(trajectory)
 
 
-def test_a_responses_call_with_a_string_input_gives_its_output_items_as_agent_steps() -> None:
-    # The Responses API takes one user message as a string ``input``, so the payload has no message list.
+def test_a_responses_call_with_a_string_input_gives_its_output_items_as_one_agent_step() -> None:
+    # The Responses API takes one user message as a string ``input``, so the payload has no message list. The
+    # reasoning and the call are items of one reply, which the engine read and wrote as one assistant message.
     payload = {
         "model": "m",
         "instructions": "Be brief",
@@ -401,12 +402,149 @@ def test_a_responses_call_with_a_string_input_gives_its_output_items_as_agent_st
         ("system", "Be brief"),
         ("user", "List the files"),
         ("agent", ""),
-        ("agent", ""),
     ]
     assert steps[2]["reasoning_content"] == "Run ls"
-    assert steps[3]["tool_calls"] == [{"tool_call_id": "c1", "function_name": "ls", "arguments": {}}]
+    assert steps[2]["tool_calls"] == [{"tool_call_id": "c1", "function_name": "ls", "arguments": {}}]
     assert [tool["function"]["name"] for tool in trajectory["agent"]["tool_definitions"]] == ["ls"]
     Trajectory.model_validate(trajectory)
+
+
+PATCH_TEXT = '*** Begin\n+é "x"\n*** End'
+
+
+def test_the_items_of_a_responses_reply_become_one_assistant_turn_with_parallel_and_custom_calls() -> None:
+    developer = {
+        "type": "message",
+        "role": "developer",
+        "content": [{"type": "input_text", "text": "Sandbox: on."}],
+    }
+    input_items = [
+        developer,
+        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+    ]
+    response_items = [
+        {"type": "reasoning", "id": "rs_1", "summary": [{"type": "summary_text", "text": "let me think"}]},
+        {
+            "type": "message",
+            "role": "assistant",
+            "id": "m1",
+            "content": [{"type": "output_text", "text": "Hello"}],
+        },
+        {"type": "function_call", "id": "fc_a", "call_id": "call_a", "name": "shell", "arguments": '{"cmd": "ls"}'},
+        {
+            "type": "custom_tool_call",
+            "id": "ct_b",
+            "call_id": "call_b",
+            "name": "apply_patch",
+            "input": PATCH_TEXT,
+        },
+    ]
+    following = [
+        *input_items,
+        *response_items,
+        {"type": "function_call_output", "call_id": "call_a", "output": "a.py"},
+        {"type": "custom_tool_call_output", "call_id": "call_b", "output": "patched"},
+    ]
+    records = [
+        AgentRecord(
+            "r0",
+            "s",
+            RequestType.INFERENCE,
+            {
+                "model": "m",
+                "instructions": "You are Codex.",
+                "input": input_items,
+                "response": {"output": response_items},
+            },
+            0.0,
+        ),
+        AgentRecord(
+            "r1",
+            "s",
+            RequestType.INFERENCE,
+            {
+                "model": "m",
+                "instructions": "You are Codex.",
+                "input": following,
+                "response": {
+                    "output": [
+                        {
+                            "type": "message",
+                            "role": "assistant",
+                            "content": [{"type": "output_text", "text": "Done."}],
+                        }
+                    ]
+                },
+            },
+            1.0,
+        ),
+    ]
+    trajectory = make_trajectory(records).trajectory
+    steps = trajectory["steps"]
+    assert [(step["source"], step["message"]) for step in steps] == [
+        ("system", "You are Codex.\n\nSandbox: on."),
+        ("user", "hi"),
+        ("agent", "Hello"),
+        ("agent", "Done."),
+    ]
+    assert steps[2]["reasoning_content"] == "let me think"
+    assert steps[2]["tool_calls"] == [
+        {"tool_call_id": "call_a", "function_name": "shell", "arguments": {"cmd": "ls"}},
+        {"tool_call_id": "call_b", "function_name": "apply_patch", "arguments": {"content": PATCH_TEXT}},
+    ]
+    assert [result["content"] for result in steps[2]["observation"]["results"]] == ["a.py", "patched"]
+    assert not any(step.get("is_copied_context") for step in steps)
+    Trajectory.model_validate(trajectory)
+
+
+def test_a_custom_tool_call_and_its_output_render_back_exactly() -> None:
+    payload = {
+        "model": "m",
+        "input": [{"role": "user", "content": "patch a file"}],
+        "response": {
+            "output": [
+                {"type": "reasoning", "summary": [{"type": "summary_text", "text": "Use apply_patch."}]},
+                {
+                    "type": "custom_tool_call",
+                    "id": "ct_1",
+                    "call_id": "call_1",
+                    "name": "apply_patch",
+                    "input": PATCH_TEXT,
+                },
+                {"type": "custom_tool_call_output", "call_id": "call_1", "output": "patched"},
+            ]
+        },
+    }
+    call = atif_call(payload)
+    assert call is not None
+    assert canonical_json(provider_payload(call)) == canonical_json(payload)
+    steps = folded_steps([*call.entries, *call.reply])
+    assert any(step.get("reasoning_content") == "Use apply_patch." for step in steps)
+    agent = next(step for step in steps if step.get("tool_calls"))
+    assert agent["tool_calls"] == [
+        {"tool_call_id": "call_1", "function_name": "apply_patch", "arguments": {"content": PATCH_TEXT}}
+    ]
+    assert agent["observation"]["results"][0]["content"] == "patched"
+
+
+def test_a_later_system_message_in_a_responses_call_is_read_as_the_engine_read_it() -> None:
+    payload = {
+        "model": "m",
+        "input": [
+            {"role": "system", "content": [{"type": "input_text", "text": "Be brief."}]},
+            {"role": "developer", "content": [{"type": "input_text", "text": "Sandbox: on."}]},
+            {"role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+            {"role": "system", "content": [{"type": "input_text", "text": "Remember this."}]},
+        ],
+        "response": {"output": []},
+    }
+    record = AgentRecord("r0", "s", RequestType.INFERENCE, payload, 0.0)
+    steps = make_trajectory([record]).trajectory["steps"]
+    assert [(step["source"], step["message"]) for step in steps] == [
+        ("system", "Be brief.\n\nSandbox: on."),
+        ("user", "hi"),
+        ("user", "[System message, not from the user]\nRemember this."),
+    ]
 
 
 IMAGE_URL = "data:image/png;base64,AAAA"
