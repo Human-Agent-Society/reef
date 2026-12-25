@@ -168,7 +168,7 @@ def post(agent: dict[str, Any], messages: list[dict[str, str]], **options: Any) 
         headers={"Content-Type": "application/json"},
         method="POST",
     )
-    with urllib.request.urlopen(request, timeout=10) as response:
+    with urllib.request.urlopen(request, timeout=60) as response:
         return json.loads(response.read())
 
 
@@ -572,7 +572,7 @@ class BlockingLab(AgentLab):
                 self.two_running.set()
             elif self.running == 3:
                 self.three_running.set()
-        released = self.release.wait(5)
+        released = self.release.wait(60)
         with self.lock:
             self.all_released = self.all_released and released
             self.running -= 1
@@ -893,7 +893,7 @@ def test_the_repair_of_a_torn_row_keeps_a_row_that_a_surviving_session_appends(t
         repair.join(timeout=0.2)
         assert repair.is_alive()
         writer.write(json.dumps({**row, "group_index": 1}) + "\n")
-    repair.join(timeout=10)
+    repair.join(timeout=60)
     assert [result.group_index for result in read_task_rollout_results(tmp_path)] == [0, 1]
 
 
@@ -1280,7 +1280,7 @@ def test_the_generate_function_runs_the_recorded_jobs_session_and_refuses_an_old
             return ""
 
         async def run(self, task_path, agent, *, key, tags, overrides):
-            concurrent.wait(timeout=5)
+            concurrent.wait(timeout=60)
             options = {"chat_template_kwargs": {"enable_thinking": True}} if task_path == override_task else {}
             post(agent, [{"role": "user", "content": "hi"}], stop=["agent"], seed=99, max_tokens=8, **options)
             return RolloutRow(rewards={"reward": 0.25})

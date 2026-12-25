@@ -335,7 +335,3 @@ def test_skip_observation_gae_runs_without_host_sync() -> None:
     assert ret.tolist() == pytest.approx(ref_ret, abs=1e-9)
     assert empty_adv.tolist() == [0.0] * 6 and empty_ret.tolist() == [0.0] * 6
     assert zero_adv.numel() == 0 and zero_ret.numel() == 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(pytest.main([__file__]))

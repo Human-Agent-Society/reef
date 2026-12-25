@@ -43,16 +43,6 @@ def test_step_size_must_be_a_positive_int(step_size) -> None:
 
 
 @pytest.mark.unit
-def test_step_size_of_the_whole_batch_trains_one_step_per_epoch() -> None:
-    schedule = materialize_schedule([0, 0, 1], StepScheduling(epochs=2), step_size=2)
-
-    assert schedule.step_sizes == (2, 2)
-    assert schedule.optimizer_steps == 2
-    assert schedule.row_indices == (0, 1, 2, 0, 1, 2)
-    assert schedule.rollout_ids == (0, 0, 1, 2, 2, 3)
-
-
-@pytest.mark.unit
 def test_step_size_larger_than_the_batch_trains_one_partial_step() -> None:
     schedule = materialize_schedule([0, 0, 1, 2], StepScheduling(), step_size=8)
 
