@@ -125,14 +125,16 @@ This ``src`` trains on the runs with a score of 1 and proposes the result. It as
    from reef_client.recipe import Reef
 
    reef = Reef.from_env()
+   number = reef.round.round
    reports = reef.records(request_type="report")
    passed = [row["agent_record_id"] for row in reports if row["score"] == 1.0]
-   runs = reef.register_set(passed, key="runs-0")
-   reef.train(key="job-0", sets=[runs], objective="sft")
-   training = reef.wait("job-0")
-   if training.artifact_id:
+   runs = reef.register_set(passed[-1000:], key=f"runs-{number}")
+   reef.train(key=f"job-{number}", sets=[runs], objective="sft")
+   training = reef.wait(f"job-{number}")
+   if training.state == "finished" and training.artifact_id:
        reef.propose(training.artifact_id)
 
+A set takes at most 1000 records. The number of the round is in each key, so the next round trains again.
 `minimal's script <../../developer-guide/write-a-recipe.rst#the-round-script>`__ also handles a round without a passed
 run, and an attempt that runs again.
 
