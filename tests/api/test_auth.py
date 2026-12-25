@@ -1214,7 +1214,8 @@ def test_a_service_token_that_is_also_an_evaluation_token_reaches_the_custom_aut
 def test_non_utf8_credentials_answer_401_instead_of_500() -> None:
     from reef.core.http.auth import read_signed_claims, token_digest
 
-    assert token_digest("caf\udce9") != token_digest("secret")
+    with pytest.raises(UnicodeEncodeError):
+        token_digest("caf\udce9")
     assert read_signed_claims("reef-client.", b"ctx", "reef-client.YQ.\udce9", (token_digest("secret"),)) is None
 
     async def run() -> None:

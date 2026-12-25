@@ -53,7 +53,15 @@ def normalize_tokens(tokens: str | Iterable[str] | None) -> frozenset[str]:
 
 def token_digest(token: str) -> bytes:
     """The SHA-256 digest of a UTF-8 token, used for constant-time credential comparisons."""
-    return hashlib.sha256(token.encode("utf-8", "surrogateescape")).digest()
+    return hashlib.sha256(token.encode("utf-8")).digest()
+
+
+def _presented_digest(credential: str) -> bytes | None:
+    """The digest of an incoming request credential, or ``None`` when it is not valid UTF-8."""
+    try:
+        return token_digest(credential)
+    except UnicodeEncodeError:
+        return None
 
 
 #: What a page key's HMAC covers before the scenario name, so the key is good for nothing but a page link.
@@ -646,18 +654,17 @@ def scoped_credential_caller(
     so a custom authorizer can never bypass or widen a client token either.
     """
     presented = presented_credential(request)
-    if presented is not None and accepted and constant_time_match(token_digest(presented), accepted):
-        # A configured service token is no scoped credential, whatever its prefix: the authorizer judges it.
-        signed = None
-    else:
-        signed = presented
+    presented_digest = _presented_digest(presented) if presented is not None and accepted else None
+    # A configured service token is no scoped credential, whatever its prefix: the authorizer judges it.
+    signed = None if presented_digest is not None and constant_time_match(presented_digest, accepted) else presented
     if (
         signed is not None
         and accepted
         and evaluation_accepted
         and request.method == "POST"
         and EVALUATION_ROUTES.match(request.rel_url.raw_path) is not None
-        and constant_time_match(token_digest(signed), evaluation_accepted)
+        and (signed_digest := _presented_digest(signed)) is not None
+        and constant_time_match(signed_digest, evaluation_accepted)
     ):
         return Caller(principal="evaluation", admin=False)
     if signed is not None and signed.startswith(ROUND_TOKEN_PREFIX):
@@ -698,8 +705,8 @@ def request_authorized(
     """
     credential = presented_credential(request)
     if credential is not None and accepted:
-        presented = token_digest(credential)
-        if constant_time_match(presented, accepted):
+        presented = _presented_digest(credential)
+        if presented is not None and constant_time_match(presented, accepted):
             if page_key_opens(request, accepted):
                 return Caller(principal="page", admin=False)
             if download_signature_opens(request, accepted):
@@ -757,8 +764,8 @@ class BearerTokenAuthorizer(RequestAuthorizer):
             # tokens, so an authorizer with none admits no request here instead of turning authentication off.
             credential = presented_credential(request)
             if credential is not None:
-                presented = token_digest(credential)
-                if constant_time_match(presented, self.accepted):
+                presented = _presented_digest(credential)
+                if presented is not None and constant_time_match(presented, self.accepted):
                     request[TOKEN_DIGEST] = presented
                     return Caller(principal="service", admin=True)
             raise RequestStatusError("invalid service token", code="unauthenticated", status=401)
