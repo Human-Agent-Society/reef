@@ -271,7 +271,7 @@ async def relay(
     rows = RowSelection(cache, StartupStatus(cache, coordination.serving_requests, engines))
     replica = InferenceReplica(rows, storage, engines)
     request = make_mocked_request("POST", "/v1/responses", headers={"x-reef-scenario": "reef-codex"})
-    await replica.relay_stream(
+    await replica.streams.relay_stream(
         request,
         request.path,
         parse_request_headers(request.headers, RequestType.INFERENCE),

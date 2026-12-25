@@ -560,7 +560,7 @@ def test_inference_records_do_not_need_snapshot_history(tmp_path):
         cache, engines = ServedModelsCache(coordination.served_models), Engines()
         rows = RowSelection(cache, StartupStatus(cache, coordination.serving_requests, engines))
         replica = InferenceReplica(rows, storage, engines)
-        receipt = replica.record(
+        receipt = replica.records.record(
             RequestHeaders(scenario="math", request_type=RequestType.INFERENCE),
             {"model": "reef", "artifact_id": "model-artifact"},
             {"choices": []},
