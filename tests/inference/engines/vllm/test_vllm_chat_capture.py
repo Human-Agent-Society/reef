@@ -366,9 +366,10 @@ def test_an_event_that_fails_in_a_chunk_keeps_the_text_of_the_events_before_it(
 
     monkeypatch.setattr(*failing, failing_step)
 
-    async def streamed() -> tuple[bytes, BaseException | None]:
+    async def streamed(size: int) -> tuple[bytes, BaseException | None]:
         async def chunks():
-            yield b"".join(encoded)
+            for start in range(0, len(encoded), size):
+                yield b"".join(encoded[start : start + size])
 
         async def noop() -> None:
             return
@@ -388,7 +389,7 @@ def test_an_event_that_fails_in_a_chunk_keeps_the_text_of_the_events_before_it(
             return received, raised
         return received, None
 
-    received, raised = asyncio.run(streamed())
+    received, raised = asyncio.run(streamed(len(encoded)))
     assert raised is error
     texts = [
         choice["delta"]["content"]
@@ -398,6 +399,9 @@ def test_an_event_that_fails_in_a_chunk_keeps_the_text_of_the_events_before_it(
         if choice.get("delta", {}).get("content")
     ]
     assert len(texts) == 2
+    # The client gets the bytes that it gets for one event in each chunk: each frame once, in the same order.
+    steps = 0
+    assert asyncio.run(streamed(1)) == (received, error)
 
 
 @pytest.mark.unit
