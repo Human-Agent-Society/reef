@@ -202,31 +202,17 @@ class ReefSGLangEngine(InferenceEngine):
     def set_runtime_load_id(self, runtime_load_id: str) -> object:
         return self._sync_scheduler_runtime_load_id(str(runtime_load_id))
 
-    def load_lora_adapter_from_disk(self, lora_name: str, lora_path: str, pinned: bool = False) -> object:
+    def load_lora_adapter_from_disk(self, lora_name: str, lora_path: str) -> object:
         """Load a PEFT adapter directory the engine's host can read, under ``lora_name``."""
-        payload: dict[str, Any] = {"lora_name": lora_name, "lora_path": lora_path}
-        if pinned:
-            payload["pinned"] = True
-        return self._make_request("load_lora_adapter", payload)
+        return self._make_request("load_lora_adapter", {"lora_name": lora_name, "lora_path": lora_path})
 
     def unload_lora_adapter(self, lora_name: str) -> object:
         return self._make_request("unload_lora_adapter", {"lora_name": lora_name})
 
-    def update_weights_from_disk(
-        self,
-        model_path: str,
-        load_format: str | None = None,
-        runtime_load_id: str | None = None,
-        files: list[str] | None = None,
-        flush_cache: bool = False,
-    ) -> object:
-        payload: dict[str, Any] = {"model_path": model_path, "flush_cache": flush_cache}
-        if load_format is not None:
-            payload["load_format"] = load_format
+    def update_weights_from_disk(self, model_path: str, *, runtime_load_id: str | None = None) -> object:
+        payload: dict[str, Any] = {"model_path": model_path, "flush_cache": False}
         if runtime_load_id is not None:
             payload["weight_version"] = runtime_load_id
-        if files is not None:
-            payload["files"] = files
         return self._make_request("update_weights_from_disk", payload)
 
     def pause_generation(self, mode: str = "retract") -> object:

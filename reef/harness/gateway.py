@@ -37,6 +37,7 @@ from reef_client.provider_protocol import (
 )
 
 from reef_client.serve import CapturedTurn, Exchange, Relay
+from reef_client.upstream import UpstreamPool
 
 from reef.core.http.wire import parse_content_length
 from reef.harness.capture import CaptureObserver
@@ -97,7 +98,8 @@ class AgentGateway:
     (``CaptureObserver``). ``address`` is the loopback address it
     listens on and ``token`` the random path segment every route needs.
     ``server`` is the running server, ``None`` before ``start`` and after
-    ``stop``.
+    ``stop``. ``pool`` keeps the connections to the model between two
+    calls, so a call costs no handshake; ``stop`` closes the ones that wait.
     Purpose: an agent run starts one and stops it when the agent ends.
     """
 
@@ -120,6 +122,7 @@ class AgentGateway:
         self.address = host
         self.token = secrets.token_urlsafe(24)
         self.server: ThreadingHTTPServer | None = None
+        self.pool = UpstreamPool()
 
     @property
     def port(self) -> int:
@@ -133,6 +136,8 @@ class AgentGateway:
         return f"http://{self.address}:{self.port}/t/{self.token}"
 
     def start(self) -> None:
+        if self.pool.closed:
+            self.pool = UpstreamPool()
         server = ThreadingHTTPServer((self.address, 0), self.handler_class())
         server.daemon_threads = True
         threading.Thread(target=server.serve_forever, name="reef-agent-gateway", daemon=True).start()
@@ -143,6 +148,8 @@ class AgentGateway:
             self.server.shutdown()
             self.server.server_close()
             self.server = None
+        # The pool stays closed, so a request that still runs leaves no connection behind; ``start`` takes a new one.
+        self.pool.close()
 
     def handler_class(self) -> type[BaseHTTPRequestHandler]:
         gateway = self
@@ -250,7 +257,7 @@ class AgentGateway:
                 )
             answered(exchange)
 
-        exchange = Relay(client, timeout_s=timeout_s, early_sse_head=False).forward(
+        exchange = Relay(client, timeout_s=timeout_s, early_sse_head=False, pool=self.pool).forward(
             "POST",
             url,
             json.dumps(payload).encode(),

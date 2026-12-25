@@ -729,7 +729,13 @@ Wait until a training job ended.
 
 .. code:: python
 
-   reef.wait(key: str, *, timeout_s: float | None = None, poll_s: float = 5.0) -> Training
+   reef.wait(
+       key: str,
+       *,
+       timeout_s: float | None = None,
+       poll_s: float = 5.0,
+       outage_s: float = 600.0,
+   ) -> Training
 
 **Scripts:** src and tests.
 
@@ -745,6 +751,13 @@ Wait until a training job ended.
 
    ``poll_s`` : ``float`` : ``5.0``
        The seconds between two reads.
+
+   ``outage_s`` : ``float`` : ``600.0``
+       The seconds for which the wait reads on while no read is answered. Once one read was answered, the wait sits
+       out a connection that fails and an answer of 408, 429, 500, 502, 503 or 504, as while Reef restarts. A refusal
+       that names ``retryable`` goes by it and not by its status: the wait sits out one that is ``true`` and raises
+       one that is ``false``. ``0`` raises the first such failure. reef-client 0.20.0 and later have this parameter;
+       an earlier client raises the first read that fails.
 
 **Returns:** a `Training`_ that is ``finished`` or ``failed``. A failed job raises nothing, so check ``state``
 first: a failed job can have the ``artifact_id`` of an earlier checkpoint. A finished job without a checkpoint has None.
@@ -763,6 +776,9 @@ first: a failed job can have the ``artifact_id`` of an earlier checkpoint. A fin
      - When
    * - ``TimeoutError``
      - The job did not end within ``timeout_s``
+   * - ``ReefClientError``, ``OSError``, ``http.client.HTTPException``
+     - No read was answered for ``outage_s`` seconds, the first read failed, or Reef refused a read, as with 404.
+       ``OSError`` is a connection that failed, and ``http.client.HTTPException`` an answer that was cut short
 
 ``src.timeout_sec`` also ends the wait. For a long job, end the round with ``reef.resume_when(done=key)`` and read the
 job in the next round.
@@ -928,6 +944,7 @@ Wait until an evaluation ended.
        script: str | None = None,
        timeout_s: float | None = None,
        poll_s: float = 5.0,
+       outage_s: float = 600.0,
    ) -> Evaluation
 
 **Scripts:** src and tests.
@@ -948,6 +965,9 @@ Wait until an evaluation ended.
    ``poll_s`` : ``float`` : ``5.0``
        The seconds between two reads.
 
+   ``outage_s`` : ``float`` : ``600.0``
+       As for `wait`_.
+
 **Returns:** an `Evaluation`_ that is ``finished`` or ``failed``.
 
 .. code:: python
@@ -966,6 +986,8 @@ Wait until an evaluation ended.
      - When
    * - ``TimeoutError``
      - The evaluation did not end within ``timeout_s``
+   * - ``ReefClientError``, ``OSError``, ``http.client.HTTPException``
+     - As for `wait`_
 
 evaluation_rollout
 ~~~~~~~~~~~~~~~~~~

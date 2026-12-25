@@ -554,7 +554,6 @@ underscore-name|tests/deploy/test_deploy_config_validation.py|1
 underscore-name|tests/deploy/test_deployment_startup.py|1
 underscore-name|tests/deploy/test_local_inference_startup.py|1
 underscore-name|tests/deploy/test_process_executors.py|1
-underscore-name|tests/deploy/test_recipe_deployment.py|1
 underscore-name|tests/deploy/test_recipe_source_root.py|1
 underscore-name|tests/deploy/test_service_embedding.py|1
 underscore-name|tests/deploy/test_services.py|3

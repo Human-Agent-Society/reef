@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import http.client
 import importlib
 import json
 import os
@@ -10,12 +11,13 @@ import sys
 import threading
 import time
 import urllib.request
-from http.server import ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import ModuleType
 
 import pytest
 
+from reef.core.http.auth import CLIENT_TOKEN_CONTEXT, CLIENT_TOKEN_PREFIX, read_signed_claims, token_digest
 from reef.core.recipe_rounds.manifest import read_recipe_manifest
 from reef.deploy import recipe_cli
 
@@ -382,6 +384,78 @@ class TestHarness:
         with pytest.raises(RuntimeError, match="Reef refused"):
             agent._start_recipe("stream-1")
 
+    def test_shim_only_relays_authenticated_chat(self, harbor_runtime, monkeypatch):
+        from recipes.openclawrl.examples.openclawrl.harness import agent as agent_module
+
+        requests = []
+
+        class Upstream(BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers["Content-Length"]))
+                requests.append((self.path, self.headers, json.loads(body)))
+                payload = b'{"choices": []}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+        monkeypatch.setattr(agent_module, "SHIM_PORT", 0)
+        monkeypatch.setenv("REEF_TOKEN", "test-service-token")
+        monkeypatch.setenv("PATH", str(Path(sys.executable).parent), prepend=os.pathsep)
+        with ThreadingHTTPServer(("127.0.0.1", 0), Upstream) as upstream:
+            threading.Thread(target=upstream.serve_forever, daemon=True).start()
+            try:
+                agent = agent_module.HermesStreamAgent(
+                    logs_dir=Path("/tmp"),
+                    **{**AGENT_ARGUMENTS, "reef_url": f"http://127.0.0.1:{upstream.server_port}"},
+                )
+                chat = "/v1/chat/completions"
+                key = "test-position-key"
+                with agent._start_shim("stream-1", "stream-1-s2", key) as shim:
+                    connection = http.client.HTTPConnection("127.0.0.1", shim.server_port, timeout=3)
+                    body = {"model": "reef", "messages": [{"role": "user", "content": "hello"}]}
+                    headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+                    try:
+                        for method, path, auth, status in (
+                            ("GET", chat, headers, 404),
+                            ("GET", "/_captures", headers, 404),
+                            ("POST", "/_session", headers, 404),
+                            ("DELETE", "/_captures", headers, 404),
+                            ("POST", chat + "?debug=1", headers, 404),
+                            ("POST", "/" + chat, headers, 404),
+                            ("POST", chat, {}, 401),
+                            ("POST", chat, {"Authorization": "Bearer old-position-key"}, 401),
+                        ):
+                            connection.request(method, path, json.dumps(body), auth)
+                            response = connection.getresponse()
+                            assert response.status == status
+                            response.read()
+                        assert not requests
+                        headers.update({"X-Reef-Scenario": "other", "X-Reef-Tag-Session": "other"})
+                        connection.request("POST", chat, json.dumps(body), headers)
+                        response = connection.getresponse()
+                        assert response.status == 200
+                        assert json.loads(response.read()) == {"choices": []}
+                    finally:
+                        connection.close()
+                        shim.shutdown()
+                [(path, forwarded, forwarded_body)] = requests
+                assert (path, forwarded_body) == (chat, body)
+                [authorization] = forwarded.get_all("Authorization")
+                claims = read_signed_claims(
+                    CLIENT_TOKEN_PREFIX,
+                    CLIENT_TOKEN_CONTEXT,
+                    authorization.removeprefix("Bearer "),
+                    (token_digest("test-service-token"),),
+                )
+                assert claims is not None and json.loads(claims)[0] == "stream-1"
+                assert forwarded.get_all("X-Reef-Scenario") == ["stream-1"]
+                assert forwarded.get_all("X-Reef-Tag-Session") == ["stream-1-s2"]
+                assert agent._upstream_health() == (1, "")
+            finally:
+                upstream.shutdown()
+
     def test_session_loop_drives_hermes_against_the_judge(self, harbor_runtime, monkeypatch):
         import asyncio
         from types import SimpleNamespace
@@ -432,7 +506,7 @@ class TestHarness:
                 pass
 
         health = iter([(0, ""), (1, ""), (1, ""), (2, "")])
-        stamped: list[str] = []
+        stamped: list[tuple[str, str]] = []
         started: list[tuple[object, ...]] = []
 
         def run_recipe(server, scenario, directory, *, model, config):
@@ -460,7 +534,9 @@ class TestHarness:
         monkeypatch.setattr(agent_module.ReefClient, "get", get)
         monkeypatch.setattr(recipe_cli, "run_recipe", run_recipe)
         monkeypatch.setattr(agent_module.subprocess, "run", run_command)
-        monkeypatch.setattr(agent, "_start_shim", lambda _scenario, session: (stamped.append(session), FakeShim())[1])
+        monkeypatch.setattr(
+            agent, "_start_shim", lambda _scenario, session, key: (stamped.append((session, key)), FakeShim())[1]
+        )
         monkeypatch.setattr(agent, "_upstream_health", lambda: next(health))
         environment = FakeEnvironment()
         context = SimpleNamespace(metadata=None)
@@ -479,7 +555,8 @@ class TestHarness:
         assert set(config) <= set(read_recipe_manifest(recipe).config)
         # One position, one tagged conversation: the recipe correlates on
         # this rather than on whatever transcript hermes resends.
-        assert stamped == [f"{context.metadata['openclawrl']['scenario']}-s0"]
+        [(tag, key)] = stamped
+        assert tag == f"{context.metadata['openclawrl']['scenario']}-s0"
         hermes_calls = [c for c in environment.commands if "hermes chat" in c]
         assert len(hermes_calls) == 2
         # Quiet single-query chat mode, never the one-shot ``hermes -z``: that
@@ -504,6 +581,7 @@ class TestHarness:
         )
         config_writes = [c for c in environment.commands if ".hermes/config.yaml" in c]
         assert config_writes and "enabled: false" in config_writes[0]  # compression off
+        assert key and f'api_key: "{key}"' in config_writes[0]
         assert "show_reasoning: false" in config_writes[0]  # stdout is the reply alone
         assert "tirith_enabled: false" in config_writes[0]  # no scanner warning ahead of the reply
         assert "[ -f" not in config_writes[0]  # rewritten every position, never kept stale

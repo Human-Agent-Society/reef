@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import random
+from functools import partial
 from typing import Any
 
 import ray
@@ -144,15 +145,17 @@ class SGLangCluster:
             for key, value in {**self.router_defaults(), **self.config.router_options}.items()
             if key in names
         }
+        # Probe, bind and connect on the same address, including when the deployment selects loopback.
+        probe_port = partial(node_address_and_port, host=self.config.router_options.get("host"))
         start_port, metrics_start_port, attempt = 3000, 4000, 1
         while True:
-            host, probed_port = node_address_and_port(start_port=start_port)
+            host, probed_port = probe_port(start_port=start_port)
             port = probed_port if configured_port is None else configured_port
             # Metrics stay near 4000: the port above a configured router port can be another stack's router port.
-            _, probed_metrics_port = node_address_and_port(start_port=metrics_start_port)
+            _, probed_metrics_port = probe_port(start_port=metrics_start_port)
             if probed_metrics_port == port:
                 # The router has not bound its HTTP port yet, so the probe cannot see it.
-                _, metrics_port = node_address_and_port(start_port=port + 1)
+                _, metrics_port = probe_port(start_port=port + 1)
             else:
                 metrics_port = probed_metrics_port
             options.update(

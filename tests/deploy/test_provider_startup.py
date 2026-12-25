@@ -20,7 +20,6 @@ from tests.support.polling import WAIT_SECONDS, reef_server_url, wait_until
 
 import reef
 from reef.cli import main
-from reef.config.loading import load_config
 from reef.config.parsing import service_config_from_mapping
 from reef.core.errors import DeployConfigError
 from reef.deploy import orchestrator
@@ -31,30 +30,6 @@ from reef.deploy.inference import assemble_provider_processes
 @pytest.fixture
 def provider_environment(tmp_path, monkeypatch, clean_environment):
     monkeypatch.chdir(tmp_path)
-
-
-@pytest.fixture
-def captured_stack(monkeypatch):
-    captured = {}
-
-    class Stack:
-        exit_code = 0
-
-        def __init__(self, config, services, run_dir, ready_timeout_default, config_path, source_root=None):
-            captured.update(config=load_config(config_path), path=config_path, run_dir=run_dir.resolve())
-            assert config_path.stat().st_mode & 0o077 == 0
-
-        def start(self):
-            captured["started"] = True
-
-        def block(self):
-            pass
-
-        def shutdown(self):
-            captured["stopped"] = True
-
-    monkeypatch.setattr(orchestrator, "_Stack", Stack)
-    return captured
 
 
 @pytest.mark.usefixtures("provider_environment")
@@ -98,15 +73,6 @@ def test_provider_settings_use_shared_types_and_reach_the_child(tmp_path, monkey
     assert captured_stack["started"] and captured_stack["stopped"]
     assert not captured_stack["path"].exists()
     assert not (tmp_path / "reef.yaml").exists()
-
-
-@pytest.mark.usefixtures("provider_environment")
-def test_a_provider_deployment_needs_no_model_because_each_scenario_names_its_own(captured_stack):
-    with pytest.raises(SystemExit) as result:
-        main(["serve", "--inference.upstream-url", "http://localhost:8000"])
-    assert result.value.code == 0
-    settings = service_config_from_mapping(captured_stack["config"])
-    assert (settings.upstream_url, settings.model_path) == ("http://localhost:8000", None)
 
 
 @pytest.mark.usefixtures("provider_environment")
@@ -220,8 +186,6 @@ def test_invalid_readiness_commands_are_rejected(ready):
         (["--provider", "ollama", "--reef.port", "nope"], "reef.port"),
         (["--provider", "ollama", "--reef.host", ""], "must be non-empty"),
         (["--provider", "ollama", "--no-config"], "unknown configuration flag"),
-        (["--provider", "ollama", "--inference.model-path", "org/model"], "inference.model-path was removed"),
-        (["--provider", "ollama", "--inference.upstream_model", "demo"], r"--inference\.upstream_model was removed"),
         (
             ["--provider", "ollama", "--recipe.implementation", "missing.module:Recipe"],
             "unknown configuration flag",

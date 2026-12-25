@@ -30,9 +30,39 @@ docker info >/dev/null 2>&1 || { echo "run.sh: Docker is not running" >&2; exit 
 for path in "$OPD_MODEL_PATH" "$OPD_TEACHER_PATH" "$OPD_DATA/deepmath.jsonl" "$OPD_DATA/aime24.jsonl"; do
   [ -e "$path" ] || { echo "run.sh: $path not found; see README" >&2; exit 1; }
 done
-mkdir -p "$OPD_RUN_DIR"
-[ -f "$OPD_RUN_DIR/token" ] || openssl rand -hex 16 > "$OPD_RUN_DIR/token"
-export REEF_TOKEN="$(cat "$OPD_RUN_DIR/token")"
+(umask 077; mkdir -p -m 700 -- "$OPD_RUN_DIR")
+run_mode="$(stat -Lc '%a' -- "$OPD_RUN_DIR")"
+if [[ ! -O "$OPD_RUN_DIR" ]] || (( (8#$run_mode & 022) != 0 )); then
+  echo "run.sh: OPD_RUN_DIR must be owned by the launcher user and writable only by that user" >&2
+  exit 1
+fi
+
+token_file="$OPD_RUN_DIR/token"
+if [[ ! -e "$token_file" && ! -L "$token_file" ]]; then
+  # Write into a private file first, then publish it without replacing any existing token.
+  (
+    umask 077
+    tmp_token="$(mktemp -- "$OPD_RUN_DIR/.token.XXXXXXXX")"
+    trap 'rm -f -- "$tmp_token"' EXIT
+    openssl rand -hex 16 > "$tmp_token"
+    ln -T -- "$tmp_token" "$token_file"
+  )
+fi
+if [[ -L "$token_file" || ! -f "$token_file" || ! -O "$token_file" || ! -s "$token_file" ]]; then
+  echo "run.sh: $token_file must be a nonempty regular file owned by the launcher user (no symlinks)" >&2
+  exit 1
+fi
+token_mode="$(stat -c '%a' -- "$token_file")"
+if (( (8#$token_mode & 077) != 0 )); then
+  echo "run.sh: $token_file may have been exposed; stop Reef and remove the token file to rotate it" >&2
+  exit 1
+fi
+REEF_TOKEN="$(cat -- "$token_file")"
+if [[ "$REEF_TOKEN" != *[![:space:]]* ]]; then
+  echo "run.sh: $token_file contains no service token" >&2
+  exit 1
+fi
+export REEF_TOKEN
 # The example scripts import recipes.opd.examples.math.*, so the repository root must be importable.
 export PYTHONPATH="$REPO_ROOT${PYTHONPATH:+:$PYTHONPATH}"
 

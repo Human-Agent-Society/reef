@@ -52,11 +52,15 @@ recipes/opd/examples/math/run.sh
 
 `run.sh` does these steps:
 
-1. It writes a service token to `$OPD_RUN_DIR/token` when there is none, starts `reef serve` with `serve.yaml`, and
+1. It writes a private service token to `$OPD_RUN_DIR/token` when there is none, starts `reef serve` with `serve.yaml`, and
    waits for `/healthz`.
 2. It runs the recipe directory [`recipes/opd/recipe`](../../recipe) on the campaign's scenario, with the config of
    `config.json`.
 3. It runs the campaign. After each evaluation, the driver prints the metric as one JSON line.
+
+Use a launcher-owned run directory in a trusted location. Other users must not be able to write to it.
+If an earlier run left a token readable by other users, stop Reef, remove the token file, and rerun the
+launcher to generate a fresh token. Update any clients that used the old token.
 
 The output goes to `$OPD_RUN_DIR/results`:
 

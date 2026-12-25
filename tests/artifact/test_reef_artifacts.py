@@ -14,6 +14,7 @@ from reef.artifact.backend import RepositoryBackend, RepositoryBackendContext
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.artifact.repository import Repository
 from reef.artifact.sources import parse_huggingface_source
+from reef.core.snapshot import SnapshotRef
 
 
 def root_tree(directory: Path, text: str = "base") -> Artifact:
@@ -350,6 +351,65 @@ def test_artifact_stages_serving_versions_and_publishes_checkpoints(tmp_path: Pa
     assert published.parent_revision == checkpoint.revision
     assert repository.materialize(published).local_path.joinpath("model.txt").read_text() == "trained"
     assert not any(repository.local_root.iterdir())
+
+
+@pytest.mark.unit
+def test_the_backend_head_is_read_again_only_when_another_process_or_a_failure_can_have_moved_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backend = InMemoryRepositoryBackend("math", directory=tmp_path / "repository")
+    root = backend.register(root_tree(tmp_path / "root"), metadata={})
+    repository = Repository(
+        backend, root, current_artifact=root, checkpoint_artifact=root, local_dir=tmp_path / "serving"
+    )
+    reads: list[SnapshotRef] = []
+    read_head = InMemoryRepositoryBackend.current
+
+    def _current(self: InMemoryRepositoryBackend) -> SnapshotRef:
+        reads.append(read_head(self))
+        return reads[-1]
+
+    monkeypatch.setattr(InMemoryRepositoryBackend, "current", _current)
+    trained = root_tree(tmp_path / "trained", "trained")
+
+    def publish(parent: SnapshotRef, *, advance_heads: bool = True) -> SnapshotRef:
+        return repository.publish(
+            repository.stage(1, trained, parent=parent), expected_parent=parent, advance_heads=advance_heads
+        )
+
+    repository.synchronize_checkpoint()
+    assert reads == [root]
+    first = publish(root)
+    publish(first, advance_heads=False)
+    reads.clear()
+    repository.synchronize_checkpoint()
+    assert reads == []
+    repository.synchronize_checkpoint(read_head=True)
+    assert reads == [first]
+
+    def _unavailable(self: InMemoryRepositoryBackend) -> SnapshotRef:
+        raise ArtifactPublicationError("storage unavailable")
+
+    # A failed read leaves the head unknown, so the next synchronization reads it.
+    with monkeypatch.context() as patch:
+        patch.setattr(InMemoryRepositoryBackend, "current", _unavailable)
+        with pytest.raises(ArtifactPublicationError):
+            repository.synchronize_checkpoint(read_head=True)
+    reads.clear()
+    repository.synchronize_checkpoint()
+    assert reads == [first]
+    # A follower learns of a commit whose snapshot another process published beside the chain: the head moves to it.
+    second = backend.publish(trained, expected_parent=first, advance_head=False)
+    repository.follow_commit(second, activates=True, trained_artifact=True)
+    repository.synchronize_checkpoint()
+    assert read_head(backend) == second
+    # Another writer moved the head: the publication fails, and the next synchronization finds the conflict.
+    foreign = backend.publish(trained, expected_parent=second)
+    with pytest.raises(ArtifactConflictError):
+        publish(second)
+    with pytest.raises(ArtifactConflictError):
+        repository.synchronize_checkpoint()
+    assert read_head(backend) == foreign
 
 
 @pytest.mark.unit

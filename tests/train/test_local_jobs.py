@@ -225,6 +225,24 @@ def test_a_job_cancelled_while_it_waits_never_runs(tmp_path, make_component):
 
 
 @pytest.mark.unit
+def test_cancel_keeps_a_result_another_service_published_during_the_write(tmp_path, make_component, monkeypatch):
+    component = make_component(tmp_path)
+    component.submit(training_job("a"))
+    directory = component.job_directory("a")
+    sync = os.fsync
+
+    def finish_elsewhere(fd):
+        monkeypatch.setattr(os, "fsync", sync)
+        write_json(directory / RESULT_FILE, {"state": "finished", "metrics": {}})
+        sync(fd)
+
+    monkeypatch.setattr(os, "fsync", finish_elsewhere)
+    component.cancel("a")
+    assert component.status("a").state == "finished"
+    assert sorted(path.name for path in directory.iterdir()) == [JOB_FILE, RESULT_FILE]
+
+
+@pytest.mark.unit
 def test_a_component_with_concurrent_jobs_runs_its_jobs_at_the_same_time(tmp_path, make_component):
     component = make_component(tmp_path, gated=True, concurrent=True)
     component.start_jobs()

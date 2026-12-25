@@ -1,8 +1,8 @@
 """GPU workers: SDFT's two worker functions, the self-teacher's pass and the loss.
 
 ``SdftAlgorithm`` names the two functions, in ``before_train`` and ``loss``, and each Megatron worker imports them
-when it starts. Before a worker trains the samples of a job, it calls ``sdft_actor_pre_train`` once, with those
-samples. It then calls ``sdft_loss`` for each micro-batch of each optimizer step, with the logits of the training
+when it starts. At the start of each training call, a worker calls ``sdft_actor_pre_train`` once, with the samples of
+the call. It then calls ``sdft_loss`` for each micro-batch of each optimizer step, with the logits of the training
 forward pass.
 
 A sample holds two token sequences. The sample gives their requests, and the training
@@ -54,7 +54,7 @@ def outside_sdft_method(args: Namespace, settings: DistillAlgorithmSettings) -> 
 
 
 def sdft_actor_pre_train(actor: Any, rollout_data: dict[str, Any]) -> None:
-    """Before the worker trains the samples of a job: the self-teacher scores the student's reply of each sample.
+    """At the start of each training call: the self-teacher scores the student's reply of each sample.
 
     ``SdftAlgorithm.before_train`` names this function. ``rollout_data`` holds the worker's samples. The
     function adds ``distill_teacher_log_probs`` to it: for each sample, the teacher's log-probabilities over the

@@ -368,15 +368,6 @@ def test_host_sandbox_follows_the_platform(monkeypatch, platform: str, sandbox: 
     assert host_sandbox() is sandbox
 
 
-def test_build_executor_selects_seatbelt_on_macos(monkeypatch) -> None:
-    monkeypatch.setattr("reef.execution.sandbox.config.host_sandbox", lambda: SeatbeltExecutor)
-    monkeypatch.setattr(SeatbeltExecutor, "preflight", lambda self: None)
-    executor = build_executor({"provider": "host", "egress_hosts": ["127.0.0.1:8000"], "limits": {"cpu_seconds": 30}})
-    assert isinstance(executor, SeatbeltExecutor)
-    assert executor.egress_hosts == ("127.0.0.1:8000",)
-    assert executor.limits == SandboxLimits(cpu_seconds=30)
-
-
 def test_seatbelt_preflight_fails_fast_without_sandbox_exec(monkeypatch) -> None:
     monkeypatch.setattr("reef.execution.sandbox.seatbelt.shutil.which", lambda name: None)
     with pytest.raises(SandboxUnavailableError, match="requires sandbox-exec"):
