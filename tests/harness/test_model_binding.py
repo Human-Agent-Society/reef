@@ -516,7 +516,13 @@ def test_a_model_entry_takes_both_spellings_and_refuses_a_key_that_nothing_reads
         ModelBinding.from_config({**entry, "timeout-s": 1, "timeout_s": 2}, {}, where=where)
     with pytest.raises(ValueError, match=r"harness\.models\.t must be an object"):
         ModelBinding.from_config("m", {}, where=where)
-    for wrong_metadata in ({"reasoning": True}, {**metadata, "window": 1}):
+    for wrong_metadata in (
+        {"reasoning": True},
+        {**metadata, "window": 1},
+        {**metadata, "context-window": 0},
+        {**metadata, "context-window": True},
+        {**metadata, "reasoning": "yes"},
+    ):
         with pytest.raises(ValueError, match="model metadata"):
             ModelMetadata.from_config(wrong_metadata)
 
