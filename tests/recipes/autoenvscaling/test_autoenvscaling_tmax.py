@@ -200,6 +200,44 @@ def test_a_tmax_v11_harbor_task_becomes_a_seed_that_keeps_its_verifier_and_setti
 
 
 @pytest.mark.unit
+def test_imported_harbor_settings_keep_literals_and_drop_runner_references(tmp_path: Path) -> None:
+    tasks = tmp_path / "tasks"
+    source = harbor_task(tasks, "task_000007_ab12cd34") / "task.toml"
+    with source.open("a", encoding="utf-8") as config:
+        config.write(
+            """
+[environment.env]
+MODE = "test"
+IMPORTED_VALUE = "${REEF_TEST_RUNNER_VAR}"
+
+[verifier.env]
+MODE = "verify"
+IMPORTED_VALUE = "${REEF_TEST_RUNNER_VAR:-fallback}"
+
+[verifier.environment.env]
+MODE = "separate"
+IMPORTED_VALUE = "${REEF_TEST_RUNNER_VAR}"
+
+[[environment.mcp_servers]]
+name = "example"
+url = "https://example.invalid/mcp"
+
+[environment.mcp_servers.headers]
+X-Mode = "test"
+X-Imported = "prefix ${REEF_TEST_RUNNER_VAR}"
+"""
+        )
+
+    seeds = tmp_path / "seeds"
+    assert tmax.main(["--harbor", "--tasks", str(tasks), "--out", str(seeds)]) == 0
+    task = read_harbor_task(seeds / "task-000007-ab12cd34")
+    assert task.config["environment"]["env"] == {"MODE": "test"}
+    assert task.config["verifier"]["env"] == {"MODE": "verify"}
+    assert task.config["verifier"]["environment"]["env"] == {"MODE": "separate"}
+    assert task.config["environment"]["mcp_servers"][0]["headers"] == {"X-Mode": "test"}
+
+
+@pytest.mark.unit
 def test_a_v11_task_the_audit_did_not_clear_or_with_a_binary_file_is_refused(tmp_path: Path) -> None:
     tasks = tmp_path / "tasks"
     harbor_task(tasks, "task_000001_aaaaaaaa", status="not_validated")
@@ -207,6 +245,8 @@ def test_a_v11_task_the_audit_did_not_clear_or_with_a_binary_file_is_refused(tmp
     harbor_task(tasks, "task_000003_cccccccc", label="ANSWER-LEAK", rebuilt=False)
     harbor_task(tasks, "task_000004_dddddddd", truth=b"\xff\xfe binary oracle")
     harbor_task(tasks, "task_000005_eeeeeeee", label="ANSWER-LEAK")
+    compose = harbor_task(tasks, "task_000006_ffffffff") / "environment" / "docker-compose.yaml"
+    compose.write_text("services:\n  main:\n    environment:\n      IMPORTED: ${REEF_TEST_RUNNER_VAR}\n")
     assert tmax.main(["--harbor", "--tasks", str(tasks), "--out", str(tmp_path / "seeds")]) == 1
 
     result = json.loads((tmp_path / "seeds" / "conversion.json").read_text())
@@ -215,6 +255,7 @@ def test_a_v11_task_the_audit_did_not_clear_or_with_a_binary_file_is_refused(tmp
     assert reasons["task_000002_bbbbbbbb"] == "the v1.1 audit found a defect in its verifier"
     assert reasons["task_000003_cccccccc"] == "the task leaks its answer, and v1.1 kept its original image"
     assert "binary file" in reasons["task_000004_dddddddd"]
+    assert "docker-compose.yaml refers to variables" in reasons["task_000006_ffffffff"]
     # A leak that v1.1 repaired with a rebuilt image is a seed.
     assert [entry["task_id"] for entry in result["converted"]] == ["task_000005_eeeeeeee"]
 
