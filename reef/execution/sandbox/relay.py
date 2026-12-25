@@ -6,8 +6,10 @@ Uploaded into the sandbox and started as root with the standard library only
 (the Reef gateway's own, so no URL is rewritten), and on ``0.0.0.0:<tunnel>``,
 which the provider exposes at a public address. The sandbox cannot reach the Reef host,
 so Reef reaches in: it polls ``GET /next`` for the next request a process
-made and answers it with one ``POST /reply/<id>``, a stream of frames: the first carries the
-status and headers, the last one ends the answer. A request that Reef took but did not
+made and answers it with one ``POST /reply/<id>``. A ``TunnelPump`` sends a stream of
+binary frames: the first carries the status and headers, the last one ends the answer.
+The bridge of a Harbor run (``reef.harness.harbor.bridge_client``) sends JSON pieces.
+The content type tells the two apart. A request that Reef took but did not
 answer within ``REOFFER_SECONDS`` goes back to ``/next``: the exchange that took
 it can fail before Reef reads it, and Reef ignores a request that it already
 answers. The tunnel refuses a request without
@@ -41,7 +43,7 @@ POLL_SECONDS = 20.0
 ANSWER_SECONDS = 3600.0
 #: How long a request that ``/next`` gave out can go without a reply piece before ``/next`` gives it out again.
 REOFFER_SECONDS = 60.0
-#: Content type of a reply on ``POST /reply/<id>``: a stream of binary frames.
+#: Content type of a reply on ``POST /reply/<id>`` that is a stream of binary frames.
 STREAM_CONTENT_TYPE = "application/x-reef-reply-stream"
 #: Maximum payload size allowed in one binary reply frame (16 MiB).
 MAX_STREAM_FRAME_BYTES = 16 * 1024 * 1024
@@ -188,6 +190,7 @@ class Pending:
     def __init__(self) -> None:
         self.id = uuid.uuid4().hex
         self.pieces: queue.Queue[dict] = queue.Queue()
+        self.sequence = 0
 
 
 class Relay:
@@ -281,7 +284,8 @@ class Relay:
                     self.end_headers()
                     piece = first
                     while True:
-                        data = piece.get("data") or b""
+                        raw_data = piece.get("data")
+                        data = raw_data if isinstance(raw_data, bytes) else base64.b64decode(raw_data or "")
                         if data and chunked:
                             self.wfile.write(b"%x\r\n%s\r\n" % (len(data), data))
                             self.wfile.flush()
@@ -356,18 +360,13 @@ class Relay:
                     return
                 self.answer(200, json.dumps(request).encode())
 
-            def handle_reply(self, reader: ReplyReader) -> None:
+            def handle_stream_reply(self, reader: ReplyReader) -> None:
                 if not self.allowed():
                     self.close_connection = True
                     return
                 if not self.path.startswith("/reply/"):
                     self.close_connection = True
                     self.answer(404)
-                    return
-                content_type = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
-                if content_type != STREAM_CONTENT_TYPE:
-                    self.close_connection = True
-                    self.answer(415)
                     return
                 request_id = self.path[len("/reply/") :]
                 with relay.lock:
@@ -434,9 +433,50 @@ class Relay:
                     self.close_connection = True
                     self.answer(400)
                     return
-                self.handle_reply(
-                    ChunkedReplyReader(self.rfile) if is_chunked else SizedReplyReader(self.rfile, length)
-                )
+                content_type = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+                if content_type == STREAM_CONTENT_TYPE:
+                    # Reef sends a stream chunked, but a proxy can send a short one on with its length.
+                    self.handle_stream_reply(
+                        ChunkedReplyReader(self.rfile) if is_chunked else SizedReplyReader(self.rfile, length)
+                    )
+                    return
+                if is_chunked:
+                    self.close_connection = True
+                    self.answer(415)
+                    return
+                raw = self.rfile.read(length) if length else b""
+                if not self.allowed():
+                    return
+                if not self.path.startswith("/reply/"):
+                    self.answer(404)
+                    return
+                piece = json.loads(raw or b"{}")
+                sequence = piece.get("sequence")
+                if not isinstance(sequence, int) or isinstance(sequence, bool) or sequence < 0:
+                    self.answer(400)
+                    return
+                with relay.lock:
+                    request_id = self.path[len("/reply/") :]
+                    pending = relay.open.get(request_id)
+                    if pending is None:
+                        status = 410
+                    elif piece.get("error"):
+                        # An abort must arrive even if the last data piece's acknowledgements were all lost.
+                        pending.pieces.put(piece)
+                        relay.given.pop(request_id, None)
+                        relay.waiting.pop(request_id, None)
+                        status = 200
+                    elif sequence > pending.sequence:
+                        status = 409
+                    else:
+                        if sequence == pending.sequence:
+                            pending.pieces.put(piece)
+                            pending.sequence += 1
+                        # Reef answers the request, so it does not go out again.
+                        relay.given.pop(request_id, None)
+                        relay.waiting.pop(request_id, None)
+                        status = 200
+                self.answer(status)
 
             def log_message(self, format: str, *args: object) -> None:
                 pass
