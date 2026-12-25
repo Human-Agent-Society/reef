@@ -73,6 +73,14 @@ def rollout_failed(item: WorkItem) -> bool:
     return rollout_result(item).score.is_failed
 
 
+def result_failure_cause(result: RolloutResult) -> str | None:
+    """Why the finished rollout of ``result`` has no score, as ``rollout_failure_cause`` says, or None for a scored
+    one."""
+    if not result.score.is_failed:
+        return None
+    return TRIAL_EXCEPTION_CAUSES.get(result.trial_exception or "", OTHER_FAILURE_CAUSE)
+
+
 def rollout_failure_cause(item: WorkItem) -> str | None:
     """Why ``item``, a final rollout, has no score: a name of ``ROLLOUT_FAILURE_CAUSES``, or None for a scored one.
 
@@ -87,10 +95,7 @@ def rollout_failure_cause(item: WorkItem) -> str | None:
     does not ask for a rollout that a cancel or a stop ended (``rollout_cancelled``): its work did not fail.
     """
     if item.state == "finished":
-        result = rollout_result(item)
-        if not result.score.is_failed:
-            return None
-        return TRIAL_EXCEPTION_CAUSES.get(result.trial_exception or "", OTHER_FAILURE_CAUSE)
+        return result_failure_cause(rollout_result(item))
     if item.error == ROLLOUTS_LOST_ERROR:
         return OTHER_FAILURE_CAUSE
     record = item.metadata.get(FAILURE_CAUSE_METADATA)
@@ -211,10 +216,27 @@ def evaluation_progress(stored: StoredEvaluation, items: Sequence[WorkItem], now
     in both. It is empty without a collection.
     """
     request = stored.request
+    # Each item is judged once, and its result is read once: a benchmark counts the rollouts of its tasks again.
+    ended_ids: set[str] = set()
+    cancelled_ids: set[str] = set()
+    result_by_id: dict[str, RolloutResult] = {}
+    cause_by_id: dict[str, str | None] = {}
+    for item in items:
+        if not rollout_ended(item):
+            continue
+        if rollout_cancelled(item):
+            cancelled_ids.add(item.id)
+            continue
+        ended_ids.add(item.id)
+        if item.state == "finished":
+            result_by_id[item.id] = rollout_result(item)
+            cause_by_id[item.id] = result_failure_cause(result_by_id[item.id])
+        else:
+            cause_by_id[item.id] = rollout_failure_cause(item)
 
     def _counts(rollouts: Sequence[WorkItem], task_count: int) -> dict[str, JsonValue]:
-        ended = [item for item in rollouts if rollout_ended(item) and not rollout_cancelled(item)]
-        results = [rollout_result(item) for item in ended if item.state == "finished"]
+        ended = [item for item in rollouts if item.id in ended_ids]
+        results = [result_by_id[item.id] for item in ended if item.id in result_by_id]
         scores = [result.score for result in results]
         # The scored rollouts whose trial end is known: a result that an older Reef stored has no trial end.
         known = [result for result in results if not result.score.is_failed and result.truncated_calls is not None]
@@ -222,9 +244,9 @@ def evaluation_progress(stored: StoredEvaluation, items: Sequence[WorkItem], now
         scored = len(numbers)
         full = sum(score >= 1 for score in numbers)
         part = sum(0 < score < 1 for score in numbers)
-        cancelled = sum(rollout_cancelled(item) for item in rollouts)
+        cancelled = sum(item.id in cancelled_ids for item in rollouts)
         total = task_count * request.rollouts_per_task
-        causes = [outcome.cause for outcome in map(rollout_outcome, ended) if outcome.cause is not None]
+        causes = [cause for cause in (cause_by_id[item.id] for item in ended) if cause is not None]
         return {
             "score_levels": {
                 "full": full,
@@ -249,11 +271,7 @@ def evaluation_progress(stored: StoredEvaluation, items: Sequence[WorkItem], now
 
     window = min(ETA_WINDOW_SECONDS, now - stored.created_at)
     recent = sum(
-        rollout_ended(item)
-        and not rollout_cancelled(item)
-        and item.ended_at is not None
-        and item.ended_at >= now - window
-        for item in items
+        item.id in ended_ids and item.ended_at is not None and item.ended_at >= now - window for item in items
     )
     # Older requests have no task list. Their result or retained rollout positions give the plan.
     task_count = len(request.task_names)

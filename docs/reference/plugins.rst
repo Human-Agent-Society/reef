@@ -448,7 +448,7 @@ Import from ``reef.plugins.work_queue``.
 
 **Other classes and values**
 
-``DataExportRequest``, ``DeletedScenarioFollower``, ``EvaluationCall``, ``EvaluationCallSummary``, ``EvaluationRollout``, ``ItemCount``, ``JobPayload``, ``JobRequestSummary``, ``Message``, ``NewWork``, ``PostgresDataStore``, ``RolloutResult``, ``SQLiteDataStore``, ``SampleWork``, ``ServiceWorker``, ``SetToMake``, ``StartupReport``, ``TrainingJob``, ``TrainingRequest``, ``WorkBacklog``, ``WorkItem``, ``WorkLogLine``, ``WorkLogs``, ``WorkMaintenance``, ``WorkQueue``.
+``DataExportRequest``, ``DeletedScenarioFollower``, ``EvaluationCall``, ``EvaluationCallSummary``, ``EvaluationRollout``, ``ItemCount``, ``JobPayload``, ``JobRequestSummary``, ``Message``, ``NewWork``, ``PostgresDataStore``, ``PrefixChanges``, ``RolloutResult``, ``SQLiteDataStore``, ``SampleWork``, ``ServiceWorker``, ``SetToMake``, ``StartupReport``, ``TrainingJob``, ``TrainingRequest``, ``WorkBacklog``, ``WorkItem``, ``WorkLogLine``, ``WorkLogs``, ``WorkMaintenance``, ``WorkQueue``.
 
 **Constants**
 

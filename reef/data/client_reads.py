@@ -15,15 +15,17 @@ from reef.core.http.data import CLAIM_FIELDS, object_value, work_item
 from reef.core.http.resources import RESOURCES, Resource, data_path
 from reef.core.messages import read_int, read_optional_number
 from reef.core.work.queue import WorkItem
-from reef.data.http_client import DataClient, RemoteQueueSizeError
+from reef.data.http_client import DataClient, RemoteQueueSizeError, RemoteQueueUnavailableError
 from reef.data.wire import check_path_identifier
 from reef.protocol.base import JsonValue, require_integer
 from reef.storage.coordination.work_queue import (
+    PrefixChanges,
     WorkBacklog,
     WorkQueue,
     check_id_prefix,
     check_kinds,
     check_page,
+    check_prefix_changes,
     check_prefix_state_counts,
     check_states,
 )
@@ -32,6 +34,14 @@ from reef.storage.coordination.work_queue import (
 MAX_CACHED_CLAIMS = 4096
 #: Bound read requests before adapting them to the server's JSON size limit.
 READ_PAGE_SIZE = 200
+#: The most changes of a queue that ``RemoteWorkReads.prefix_changes`` reads before it reads the whole set instead.
+PREFIX_FEED_LIMIT = 2000
+#: The first step of ``RemoteWorkReads.feed_tail`` past a change that it read.
+TAIL_PROBE_STEP = 1024
+#: The errors of a read of the changes or of a count after which ``RemoteWorkReads.prefix_changes`` reads the whole
+#: set instead: a change too large for any response, one that does not decode (such as one of an operation that this
+#: Reef does not know), and a route that does not answer after its retries.
+UNREAD_FEED_ERRORS = (RemoteQueueSizeError, RemoteQueueUnavailableError, ValueError)
 
 
 class RemoteWorkReads(WorkQueue):
@@ -42,7 +52,9 @@ class RemoteWorkReads(WorkQueue):
     server reads changes without payloads. ``resource``, ``collection_path`` and ``item_path`` give the path of a
     registered queue. ``response_item`` decodes an item of a response and keeps the credential that comes with it.
     ``read_items`` and ``read_pages`` ask for at most ``READ_PAGE_SIZE`` items in a request, and halve a request that
-    the server refuses for its size.
+    the server refuses for its size. ``feed_tails`` maps a queue to the ``changed_sequence`` of a change of it that
+    ``prefix_changes`` read last, so that the next search of a set needs few reads to find a recent one
+    (``feed_tail``).
 
     Purpose: ``RemoteWorkQueue`` inherits it, and adds the claim and every change of an item.
     """
@@ -52,6 +64,7 @@ class RemoteWorkReads(WorkQueue):
     claims: OrderedDict[tuple[str, str, int, int, str], dict[str, object]]
     claims_by_attempt: dict[tuple[str, str, int, int], dict[str, dict[str, object]]]
     changes_supports_payload: bool
+    feed_tails: dict[str, int]
 
     def resource(self, queue: str) -> Resource:
         """The registered domain resource for this queue; unknown queues have no HTTP fallback."""
@@ -139,12 +152,15 @@ class RemoteWorkReads(WorkQueue):
         *,
         after_sequence: int = 0,
         limit: int | None = None,
+        max_pages: int | None = None,
     ) -> tuple[WorkItem, ...]:
-        """Read ordered live pages, reducing oversized responses without advancing their cursor."""
+        """Read ordered live pages, reducing oversized responses without advancing their cursor. With ``max_pages``,
+        stop after that many pages that the server answered."""
         found: list[WorkItem] = []
         changes: OrderedDict[str, WorkItem] = OrderedDict()
         page_size = READ_PAGE_SIZE
         consecutive_ok = 0
+        pages = 0
         # A larger page size that fails doubles the number of successful pages before the next attempt to grow.
         pages_before_growth = 2
         page_size_grew = False
@@ -186,7 +202,8 @@ class RemoteWorkReads(WorkQueue):
                     changes.move_to_end(item.id)
             else:
                 found.extend(page)
-            if not has_more:
+            pages += 1
+            if not has_more or pages == max_pages:
                 break
             if not sequences:
                 raise ValueError("an empty queue page cannot have more items")
@@ -203,19 +220,32 @@ class RemoteWorkReads(WorkQueue):
         return tuple(changes.values()) if action == "changes" else tuple(found)
 
     def read_changes(
-        self, queue: str, after_sequence: int, *, limit: int = 1000, payload: bool = True
+        self,
+        queue: str,
+        after_sequence: int,
+        *,
+        limit: int = 1000,
+        payload: bool = True,
+        max_pages: int | None = None,
     ) -> tuple[WorkItem, ...]:
+        """As ``WorkQueue.read_changes``. With ``max_pages``, stop after that many pages that the server answered
+        (``read_pages``): the answer then can end before ``limit`` while the queue has more changes."""
         require_integer(limit, "limit", minimum=1)
         if not payload and self.changes_supports_payload:
             try:
                 return self.read_pages(
-                    queue, "changes", {"payload": False}, after_sequence=after_sequence, limit=limit
+                    queue,
+                    "changes",
+                    {"payload": False},
+                    after_sequence=after_sequence,
+                    limit=limit,
+                    max_pages=max_pages,
                 )
             except ValueError as exc:
                 if "payload" not in str(exc):
                     raise
                 self.changes_supports_payload = False
-        items = self.read_pages(queue, "changes", {}, after_sequence=after_sequence, limit=limit)
+        items = self.read_pages(queue, "changes", {}, after_sequence=after_sequence, limit=limit, max_pages=max_pages)
         if not payload:
             return tuple(replace(item, payload={}) for item in items)
         return items
@@ -242,6 +272,102 @@ class RemoteWorkReads(WorkQueue):
             # Omit the field when unfiltered so older servers remain compatible.
             body["states"] = list(check_states(states))
         return self.read_pages(queue, "search", body)
+
+    def prefix_changes(
+        self, queue: str, after_sequence: int, *, scenario: str, kind: str, id_prefix: str
+    ) -> PrefixChanges:
+        """As ``WorkQueue.prefix_changes``, with the routes that the Data Service has: the changes of the queue after
+        ``after_sequence`` (``changes``), of which the answer keeps those of the set, and then the count
+        (``prefix-state-counts``).
+
+        The search of a set (``search``) reads its pages one after the other, so an item of an early page can change
+        before a later page is read. So ``sequence`` is never a sequence that a search read: it is that of a change
+        that was read before the search, and the search holds every change up to it. The first read finds one near
+        the newest change (``feed_tail``), then reads the whole set. A read that finds ``PREFIX_FEED_LIMIT`` changes
+        of the queue or more reads the whole set after them. A change or a count that this reader cannot read
+        (``UNREAD_FEED_ERRORS``) also gives the whole set, with ``after_sequence`` as ``sequence`` (0 for the first
+        read): the changes of the queue cannot make a read of the set fail."""
+        check_prefix_changes(queue, after_sequence, scenario, kind, id_prefix)
+
+        def whole_set(sequence: int) -> PrefixChanges:
+            found = self.items(queue, scenario=scenario, kind=kind, id_prefix=id_prefix, payload=False)
+            return PrefixChanges(len(found), found, sequence)
+
+        if after_sequence == 0:
+            try:
+                tail = self.feed_tail(queue)
+            except UNREAD_FEED_ERRORS:
+                tail = 0
+            return whole_set(tail)
+        latest: dict[str, WorkItem] = {}
+        sequence = after_sequence
+        count: int | None = None
+        try:
+            # One page of the server for each call, so the number of pages is bounded. A page that the server made
+            # smaller for its size ends the read early: the next read goes on after it.
+            for _ in range(PREFIX_FEED_LIMIT // READ_PAGE_SIZE):
+                page = self.read_changes(queue, sequence, limit=READ_PAGE_SIZE, payload=False, max_pages=1)
+                for item in page:
+                    latest[item.id] = item
+                if page:
+                    sequence = page[-1].changed_sequence
+                    self.feed_tails[queue] = max(self.feed_tails.get(queue, 0), sequence)
+                if len(page) < READ_PAGE_SIZE:
+                    # The count comes last, as ``PrefixChanges`` asks. The marker only fills the route's field.
+                    counts = self.prefix_state_counts(
+                        queue, scenario=scenario, kind=kind, id_prefix=id_prefix, marker="marked"
+                    )
+                    count = sum(state_count for state_count, _, _ in counts.values())
+                    break
+        except UNREAD_FEED_ERRORS:
+            return whole_set(after_sequence)
+        if count is None:
+            # Too many changes: the whole set, read after them, holds each change up to the last of them.
+            return whole_set(sequence)
+        mine = sorted(
+            (
+                item
+                for item in latest.values()
+                if item.scenario == scenario and item.kind == kind and item.id.startswith(id_prefix)
+            ),
+            key=lambda item: item.created_sequence,
+        )
+        return PrefixChanges(count, tuple(mine), sequence)
+
+    def feed_tail(self, queue: str) -> int:
+        """The ``changed_sequence`` of a change of ``queue`` that a read now finds near the newest, or 0 for a queue
+        without a change. Each read asks for the first change after a sequence, so the answer is a change that was
+        stored before the call returned. The reads start at ``feed_tails``, step forward in doubling steps from
+        ``TAIL_PROBE_STEP`` until a read finds nothing, and then halve the gap: about two reads for each doubling of
+        the distance to the newest change."""
+
+        def first_after(sequence: int) -> int | None:
+            found = self.read_changes(queue, sequence, limit=1, payload=False)
+            return found[0].changed_sequence if found else None
+
+        known = self.feed_tails.get(queue, 0)
+        step = TAIL_PROBE_STEP
+        # A read found no change after ``beyond``.
+        beyond: int | None = None
+        while beyond is None:
+            found = first_after(known + step)
+            if found is None:
+                beyond = known + step
+            else:
+                known = found
+                step *= 2
+        while known < beyond:
+            middle = (known + beyond) // 2
+            found = first_after(middle)
+            if found is None:
+                beyond = middle
+            else:
+                known = found
+                if found >= beyond:
+                    # A change came during the reads. It is recent enough.
+                    break
+        self.feed_tails[queue] = max(self.feed_tails.get(queue, 0), known)
+        return known
 
     def prefix_state_counts(
         self,

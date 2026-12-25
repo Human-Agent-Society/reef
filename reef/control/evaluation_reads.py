@@ -31,6 +31,7 @@ from reef.control.evaluation_reads_calls import EvaluationCallReads
 from reef.core.errors import InternalError, ServiceUnavailableError
 from reef.core.evaluation.calls import Caller, EvaluationCallTotals
 from reef.core.work.evaluation import (
+    EVALUATION_ROLLOUT_KIND,
     EVALUATION_ROLLOUT_KIND_CONTRACT,
     EVALUATIONS_QUEUE,
     TASK_TEMPLATE_KIND,
@@ -53,6 +54,8 @@ from reef.storage.scenario.record_items import evaluation_call_items
 
 #: The most ended evaluations whose progress one ``EndedProgress`` keeps.
 ENDED_PROGRESS_ENTRIES = 10_000
+#: The most evaluations whose rollouts ``EvaluationReads.running_rollouts`` keeps, in the order of their last read.
+RUNNING_ROLLOUTS_KEPT = 16
 
 
 @dataclass(frozen=True)
@@ -180,6 +183,50 @@ class EvaluationReads(EvaluationCallReads):
         self.ended_progress = EndedProgress()
         self.ended_summaries: OrderedDict[tuple[str, str, float], dict[str, object]] = OrderedDict()
         self.ended_summaries_lock = threading.Lock()
+        self.running_rollouts_kept: OrderedDict[tuple[str, str], tuple[int, dict[str, WorkItem]]] = OrderedDict()
+        self.running_rollouts_lock = threading.Lock()
+
+    def running_rollouts(self, evaluation_id: str, scenario: str) -> tuple[WorkItem, ...]:
+        """``rollouts(evaluation_id, scenario, payload=False)`` for an evaluation that has not ended, whose status a
+        client reads again and again while few of its rollouts change.
+
+        The reader keeps the items of the last read of each of ``RUNNING_ROLLOUTS_KEPT`` evaluations
+        (``running_rollouts_kept``: the ``after_sequence`` of its next read, and the items by ID in task and
+        repeat order). A read asks the queue only for the items that changed since (``WorkQueue.prefix_changes``).
+        When the queue then counts another number of items than the reader holds, an item was removed, and the
+        reader reads them all again (``PrefixChanges``). ``forget_rollouts`` drops what it keeps of an evaluation."""
+        key = (scenario, evaluation_id)
+        with self.running_rollouts_lock:
+            sequence, kept = self.running_rollouts_kept.get(key, (0, {}))
+        prefix = rollout_item_id(evaluation_id, 0, 0).rsplit(":", 2)[0] + ":"
+        changes = self.queue.prefix_changes(
+            EVALUATIONS_QUEUE, sequence, scenario=scenario, kind=EVALUATION_ROLLOUT_KIND, id_prefix=prefix
+        )
+        if changes.items:
+            # A new dict: another thread may read ``kept`` now.
+            items = {**kept, **{item.id: item for item in changes.items}}
+            if len(items) != len(kept):
+                items = dict(sorted(items.items(), key=lambda entry: item_position(entry[0])[1:]))
+        else:
+            items = kept
+        sequence = changes.sequence
+        if len(items) != changes.count:
+            # The whole read comes after the read of the changes, so it holds each change up to ``sequence``. A
+            # sequence that it shows is no such bound: a queue can read the set in pages, one after the other.
+            items = {item.id: item for item in self.rollouts(evaluation_id, scenario, payload=False)}
+        with self.running_rollouts_lock:
+            # A read that began later can have stored newer items already.
+            if self.running_rollouts_kept.get(key, (0, {}))[0] <= sequence:
+                self.running_rollouts_kept[key] = (sequence, items)
+                self.running_rollouts_kept.move_to_end(key)
+                while len(self.running_rollouts_kept) > RUNNING_ROLLOUTS_KEPT:
+                    self.running_rollouts_kept.popitem(last=False)
+        return tuple(items.values())
+
+    def forget_rollouts(self, evaluation_id: str, scenario: str) -> None:
+        """Drop the rollouts that ``running_rollouts`` keeps of an evaluation, such as one that ended."""
+        with self.running_rollouts_lock:
+            self.running_rollouts_kept.pop((scenario, evaluation_id), None)
 
     def templates(self, evaluation_id: str, scenario: str, *, payload: bool = True) -> dict[int, WorkItem]:
         """The template items of one evaluation (``template_work``), by task index. Only an evaluation on e2b has
@@ -235,7 +282,10 @@ class EvaluationReads(EvaluationCallReads):
                     filtered_states = ("assigned", "running")
                 elif state == "failed":
                     filtered_states = FINAL_STATES
-            items = self.rollouts(evaluation_id, scenario, payload=False, states=filtered_states)
+            if filtered_states is None and stored.finished_at is None:
+                items = self.running_rollouts(evaluation_id, scenario)
+            else:
+                items = self.rollouts(evaluation_id, scenario, payload=False, states=filtered_states)
         elif include_task_means:
             page_tasks = task_indexes[offset // per_task : (offset + limit - 1) // per_task + 1]
             item_ids = [
@@ -332,7 +382,10 @@ class EvaluationReads(EvaluationCallReads):
         stored = self.get(scenario, evaluation_id)
         if stored is None:
             return None
-        items = self.rollouts(evaluation_id, scenario, payload=False)
+        if stored.finished_at is None:
+            items = self.running_rollouts(evaluation_id, scenario)
+        else:
+            items = self.rollouts(evaluation_id, scenario, payload=False)
         return self.rollout_views(scenario, stored, items, calls=calls)
 
     def rollout_items_by_id(self, item_ids: Sequence[str]) -> tuple[WorkItem, ...]:
@@ -609,7 +662,11 @@ class EvaluationReads(EvaluationCallReads):
             elif entry is not None:
                 progress = entry.progress
             else:
-                items = self.rollouts(stored.evaluation_id, scenario, payload=False)
+                if stored.finished_at is None:
+                    items = self.running_rollouts(stored.evaluation_id, scenario)
+                else:
+                    self.forget_rollouts(stored.evaluation_id, scenario)
+                    items = self.rollouts(stored.evaluation_id, scenario, payload=False)
                 progress = self.progress(stored, items, now)
                 if stored.finished_at is not None:
                     current = self.get(scenario, stored.evaluation_id)

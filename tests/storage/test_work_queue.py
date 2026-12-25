@@ -42,7 +42,13 @@ from reef.protocol.base import ReefError
 from reef.storage.coordination.control_lease import ControlLease
 from reef.storage.coordination.served_models import ControlLeaseConflictError
 from reef.storage.coordination.work_leases import LEASE_RETRY_MAX_SECONDS, LeaseExtender
-from reef.storage.coordination.work_queue import WorkBacklog, WorkConflictError, WorkLeaseLostError, WorkQueue
+from reef.storage.coordination.work_queue import (
+    PrefixChanges,
+    WorkBacklog,
+    WorkConflictError,
+    WorkLeaseLostError,
+    WorkQueue,
+)
 from reef.storage.sql.coordination.control_lease import SQLControlLease
 from reef.storage.sql.coordination.database import (
     WORK_SEQUENCE,
@@ -175,6 +181,56 @@ def test_prefix_state_counts_rejects_invalid_arguments():
                 queue.prefix_state_counts(**{**valid, field: value})
             with pytest.raises(ValueError, match=field):
                 WorkQueue.prefix_state_counts(queue, **{**valid, field: value})
+
+
+@pytest.mark.unit
+def test_prefix_changes_count_the_requested_items_and_give_those_that_changed_since(open_coordination):
+    queue = open_coordination().queue
+    for item_id, scenario, kind in (
+        ("e:1", "s", "rollout"),
+        ("e:2", "s", "rollout"),
+        ("e:3", "s", "rollout"),
+        ("e:4", "other", "rollout"),
+        ("e:5", "s", "template"),
+        ("other:1", "s", "rollout"),
+    ):
+        queue.append(NewWork("q", item_id, scenario, kind, {"input": item_id}))
+    asked = {"scenario": "s", "kind": "rollout", "id_prefix": "e:"}
+    for read in (queue.prefix_changes, lambda *args, **kwargs: WorkQueue.prefix_changes(queue, *args, **kwargs)):
+        first = read("q", 0, **asked)
+        assert (first.count, [item.id for item in first.items]) == (3, ["e:1", "e:2", "e:3"])
+        assert all(item.payload == {} for item in first.items)
+        assert first.sequence == max(item.changed_sequence for item in first.items)
+    seen = max(item.changed_sequence for item in queue.items("q"))
+    assert queue.prefix_changes("q", seen, **asked) == PrefixChanges(3, (), seen)
+    # A change of another scenario, kind or prefix is no change of these items.
+    queue.write_metadata("q", "e:4", "note", 1)
+    queue.write_metadata("q", "other:1", "note", 1)
+    queue.write_metadata("q", "e:3", "note", 1)
+    queue.write_metadata("q", "e:1", "note", 1)
+    for read in (queue.prefix_changes, lambda *args, **kwargs: WorkQueue.prefix_changes(queue, *args, **kwargs)):
+        later = read("q", seen, **asked)
+        assert (later.count, [item.id for item in later.items]) == (3, ["e:1", "e:3"])
+        assert all(item.metadata == {"note": 1} and item.changed_sequence > seen for item in later.items)
+        assert later.sequence == max(item.changed_sequence for item in later.items)
+
+
+def test_prefix_changes_rejects_invalid_arguments():
+    valid = {"queue": "q", "after_sequence": 0, "scenario": "s", "kind": "rollout", "id_prefix": "e:"}
+    with closing(SQLiteCoordinationDatabase(None)) as database:
+        queue = SQLWorkQueue(database)
+        for field, value in (
+            ("queue", ""),
+            ("after_sequence", -1),
+            ("after_sequence", True),
+            ("scenario", None),
+            ("kind", None),
+            ("id_prefix", ""),
+        ):
+            with pytest.raises(ValueError, match=field):
+                queue.prefix_changes(**{**valid, field: value})
+            with pytest.raises(ValueError, match=field):
+                WorkQueue.prefix_changes(queue, **{**valid, field: value})
 
 
 def test_bulk_reads_preserve_id_order_and_duplicates_and_skip_missing_items(open_coordination):
