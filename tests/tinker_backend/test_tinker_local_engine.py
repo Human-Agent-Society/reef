@@ -349,10 +349,9 @@ def test_a_restart_serves_a_saved_snapshot_and_trains_from_it(tmp_path, monkeypa
         assert downloads == ["tinker://update-1/sampler"]
         _, activated = train(component, inference, objective, "math", 1, start=math.path)
         assert component.clients.client("Qwen/Qwen3-8B").calls[0].state_path == "tinker://update-1/state"
-        # One adapter slot: generation is paused, so the scenario's new adapter replaces its served one.
+        # Two adapter slots by default: the scenario's new adapter loads beside its served one without pausing.
         assert engines.loads[1:] == [
-            ("unload", adapter_name("math", served)),
-            (adapter_name("math", activated), engines.loads[2][1], activated),
+            (adapter_name("math", activated), engines.loads[1][1], activated),
         ]
     finally:
         inference.shutdown()
