@@ -6,7 +6,40 @@ harness is installed on its own into reef-eval's environment.
 
 from __future__ import annotations
 
+import ast
 import re
+
+#: The most bits of an integer power: a larger one has no value here.
+MAX_POWER_BITS = 100_000
+
+
+def _arithmetic(node: ast.AST) -> int | float:
+    """Evaluate numbers, + - * / **, P (pi) and s() (square root); ValueError for anything else."""
+    if isinstance(node, ast.Constant) and type(node.value) in (int, float):
+        return node.value
+    if isinstance(node, ast.Name) and node.id == "P":
+        return 3.141592653589793
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
+        value = _arithmetic(node.operand)
+        return -value if isinstance(node.op, ast.USub) else value
+    is_root = isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "s"
+    if is_root and len(node.args) == 1 and not node.keywords:
+        return _arithmetic(node.args[0]) ** 0.5
+    if isinstance(node, ast.BinOp):
+        left, right = _arithmetic(node.left), _arithmetic(node.right)
+        if isinstance(node.op, ast.Add):
+            return left + right
+        if isinstance(node.op, ast.Sub):
+            return left - right
+        if isinstance(node.op, ast.Mult):
+            return left * right
+        if isinstance(node.op, ast.Div):
+            return left / right
+        if isinstance(node.op, ast.Pow):
+            if isinstance(left, int) and isinstance(right, int) and left.bit_length() * abs(right) > MAX_POWER_BITS:
+                raise ValueError("a power too large to compute")
+            return left**right
+    raise ValueError("not an arithmetic expression")
 
 
 def _latex_to_float(expression: str) -> float | None:
@@ -26,7 +59,7 @@ def _latex_to_float(expression: str) -> float | None:
     for _ in range(4):
         text = re.sub(r"([\dP)])\s*([Ps(])", r"\1*\2", text)
     try:
-        value = eval(text, {"__builtins__": {}}, {"P": 3.141592653589793, "s": lambda v: v**0.5})
+        value = _arithmetic(ast.parse(text, mode="eval").body)
         return float(value)
     except Exception:
         return None
