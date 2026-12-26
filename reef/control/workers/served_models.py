@@ -219,6 +219,8 @@ class ServedModelsPublisher(IntervalWorker):
                 return None
             if current.runtime is None or not current.runtime.serves_requests or not current.serves:
                 return WITHDRAWAL
+            if current.serving_config_refusal is not None:
+                return None
             artifact_id, aliases = current.published_artifacts()
             return ServePayload(
                 ServeRequest(

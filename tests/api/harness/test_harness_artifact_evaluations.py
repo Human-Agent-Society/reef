@@ -483,7 +483,11 @@ def test_a_route_stays_while_its_version_and_its_serving_config_are_the_ones_of_
         (None, "version-2", {}, True),
         (None, "version-1", {"temperature": 0}, False),
     ):
-        current = Mock(serving_artifact_id=lambda active=active: active, served_serving_config=lambda c=config: c)
+        current = Mock(
+            serving_artifact_id=lambda active=active: active,
+            served_serving_config=lambda c=config: c,
+            serving_config_refusal=None,
+        )
         current.name = "s"
         current.components.loaded_component = loaded
         if stays:
@@ -491,6 +495,14 @@ def test_a_route_stays_while_its_version_and_its_serving_config_are_the_ones_of_
         else:
             with pytest.raises(ModelNotReadyError, match=f"does not serve its active artifact {active} yet"):
                 admission.check_model_stays(current, served, {})
+    refused = Mock(
+        serving_artifact_id=lambda: "version-2",
+        served_serving_config=dict,
+        serving_config_refusal="refused field",
+    )
+    refused.name = "s"
+    refused.components.loaded_component = "weights"
+    admission.check_model_stays(refused, served, {"temperature": 0.5})
 
 
 @pytest.mark.unit
