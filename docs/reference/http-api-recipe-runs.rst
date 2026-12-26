@@ -100,7 +100,8 @@ directory on disk (`CLI <cli.rst>`__):
 
    ``deadline`` : number
        A Unix time in seconds that is still to come. The run ends then, as ``finished``. ``budget.deadline`` of
-       ``recipe.yml`` ends the run when it is earlier. Without both, the run has no deadline.
+       ``recipe.yml`` ends the run when it is earlier. Without both, the run has no deadline. From that time on, the
+       scripts of the open round can call neither Reef nor a model.
 
    ``labels`` : object of strings : {}
        Names and values of your own, such as who started the run. Reef keeps them and answers them with the run; the

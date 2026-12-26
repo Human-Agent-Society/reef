@@ -103,13 +103,15 @@ def test_run_uploads_the_directory_creates_the_scenario_and_starts_a_run(tmp_pat
         try:
             url = str(server.make_url("")).rstrip("/")
             reef = ReefServer(url, TOKEN)
-            run = await asyncio.to_thread(run_recipe, reef, "s", directory, config={"min_score": 0.5}, deadline=4e9)
+            base = ["--url", url, "--token", TOKEN]
+            start = ["recipe", "run", "s", str(directory), "--config", '{"min_score": 0.5}']
+            await asyncio.to_thread(cli_main, [*start, "--deadline", "2096-10-02T07:06:40Z", *base])
+            run = json.loads(capsys.readouterr().out)
             digest = source_digest(pack_recipe_directory(directory))
             assert sources.contains(digest)
             assert (run["source"], run["state"], run["config"]["min_score"]) == (digest, "running", 0.5)
             assert (run["deadline"], run["labels"]) == (4e9, {})
             # The commands of the CLI read and stop it.
-            base = ["--url", url, "--token", TOKEN]
             await asyncio.to_thread(cli_main, ["recipe", "status", "s", *base])
             assert json.loads(capsys.readouterr().out)["runs"][0]["run_id"] == run["run_id"]
             # The output of a round prints as text; a refusal names why there is none.

@@ -267,9 +267,9 @@ def test_the_earlier_deadline_of_the_start_and_the_manifest_ends_a_run() -> None
     soon, late = time.time() + 60, time.time() + 600
     assert run_deadline(None, None) is None
     assert run_deadline(late, None) == late
-    assert run_deadline(None, datetime.fromtimestamp(late, UTC)) == pytest.approx(late)
+    assert run_deadline(None, datetime.fromtimestamp(late, UTC)) == pytest.approx(late, rel=0, abs=1e-3)
     assert run_deadline(soon, datetime.fromtimestamp(late, UTC)) == soon
-    assert run_deadline(late, datetime.fromtimestamp(soon, UTC)) == pytest.approx(soon)
+    assert run_deadline(late, datetime.fromtimestamp(soon, UTC)) == pytest.approx(soon, rel=0, abs=1e-3)
     for value in (time.time() - 1, float("nan"), float("inf"), False, "soon"):
         with pytest.raises(ValueError, match="still to come"):
             run_deadline(value, None)
@@ -799,6 +799,13 @@ def test_many_threads_check_a_round_in_the_store_and_open_no_session(
             return True
 
         assert all(pool.map(check, range(80)))
+        # The deadline of the run closes the round, also while the round loop has not ended the run.
+        kept = ScenarioRecipeRuns(store, RunReports(), scenario="s")
+        kept.write(replace(run, deadline=time.time() - 1))
+        with pytest.raises(RoundClosedError, match=r"the deadline of recipe run .* passed"):
+            require_open_round(storage, credential)
+        kept.write(replace(run, deadline=time.time() + 3600))
+        assert check(0)
         rounds.advance(record, "tests")
         assert not any(pool.map(check, range(80))), "no check answers from an earlier read"
 

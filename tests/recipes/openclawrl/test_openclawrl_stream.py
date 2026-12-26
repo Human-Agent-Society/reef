@@ -509,7 +509,8 @@ class TestHarness:
         stamped: list[tuple[str, str]] = []
         started: list[tuple[object, ...]] = []
 
-        def run_recipe(server, scenario, directory, *, model, config):
+        def run_recipe(server, scenario, directory, *, model, config, deadline=None):
+            assert deadline is None
             started.append((server.url, scenario, directory, model, config))
             return {"run_id": "r1", "state": "running"}
 
