@@ -722,6 +722,10 @@ Set the variables that a recipe names in ``src.secrets`` in the environment of t
 limit which hosts a script reaches; E2B and Modal do (`Network and secrets
 <recipes/recipe-scripts.rst#network-and-secrets>`__).
 
+Reef sets ``HARBOR_TELEMETRY=0`` in the environment of each ``harbor run`` unless that variable is already set, so
+Harbor sends no telemetry. To allow Harbor's telemetry, set ``HARBOR_TELEMETRY=1`` in the environment of the
+evaluation service.
+
 Secure and observe
 ------------------
 
