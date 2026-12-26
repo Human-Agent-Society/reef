@@ -1,0 +1,72 @@
+"""Files in a directory that another program, such as an agent in a container, can write at the same time.
+
+An entry there can be a link, which this host would resolve in its own file system, or a pipe, which blocks its
+reader. Each function decides on the file that it has opened, so an entry that changes in between does not get through.
+"""
+
+from __future__ import annotations
+
+import errno
+import os
+import shutil
+import stat
+from pathlib import Path
+
+#: What ``open`` answers for a missing entry, a link and a socket.
+NO_PLAIN_FILE = frozenset({errno.ENOENT, errno.ENOTDIR, errno.ELOOP, errno.ENXIO, errno.EOPNOTSUPP})
+
+
+def open_plain(path: str | Path, dir_fd: int | None = None) -> int | None:
+    """A descriptor to read the regular file ``path``, relative to the directory ``dir_fd``. None for a missing entry
+    and for any other kind of entry. Only the last part of ``path`` is checked for a link."""
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=dir_fd)
+    except OSError as exc:
+        if exc.errno in NO_PLAIN_FILE:
+            return None
+        raise
+    if stat.S_ISREG(os.fstat(descriptor).st_mode):
+        return descriptor
+    os.close(descriptor)
+    return None
+
+
+def read_plain_text(path: Path, *, errors: str = "strict") -> str | None:
+    """The UTF-8 text of the regular file ``path``, or None when it is missing or is no regular file."""
+    descriptor = open_plain(path)
+    if descriptor is None:
+        return None
+    with os.fdopen(descriptor, encoding="utf-8", errors=errors) as file:
+        return file.read()
+
+
+def write_new_text(path: Path, text: str) -> None:
+    """Write ``text`` to a new file ``path``, in place of the entry that has this name."""
+    path.unlink(missing_ok=True)
+    with path.open("x", encoding="utf-8") as file:
+        file.write(text)
+
+
+def copy_plain_tree(source: Path, target: Path) -> None:
+    """Copy the directories and the regular files below ``source`` to the new directory ``target``, with their times.
+    Leave out every other entry. A ``source`` that is missing, is a link or is no directory gives no ``target``."""
+    if source.is_symlink() or not source.is_dir():
+        return
+    directories: list[tuple[Path, os.stat_result]] = []
+    for directory, _, names, dir_fd in os.fwalk(source, follow_symlinks=False):
+        copied = target / Path(directory).relative_to(source)
+        copied.mkdir(parents=True)
+        directories.append((copied, os.fstat(dir_fd)))
+        for name in names:
+            descriptor = open_plain(name, dir_fd)
+            if descriptor is None:
+                continue
+            with os.fdopen(descriptor, "rb") as file, (copied / name).open("xb") as copy:
+                shutil.copyfileobj(file, copy)
+                times = os.fstat(file.fileno())
+            os.utime(copied / name, ns=(times.st_atime_ns, times.st_mtime_ns))
+    for copied, times in directories:
+        os.utime(copied, ns=(times.st_atime_ns, times.st_mtime_ns))
+
+
+__all__ = ["copy_plain_tree", "open_plain", "read_plain_text", "write_new_text"]
