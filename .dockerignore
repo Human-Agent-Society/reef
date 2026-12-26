@@ -22,3 +22,16 @@ local
 # Example runtime state (reef serve work dirs; may be root-owned from container runs)
 examples/*/work
 examples/*/work-*
+
+# Run state of reef serve: the resolved configuration, records and artifacts
+**/.reef
+# Credentials beside the code. The harness goldens hold empty .env files.
+**/.env
+!tests/harness/data/harness_goldens/**/.env
+# Runtime state of a recipe run
+recipes/*/work
+recipes/*/work-*
+recipes/*/examples/*/work
+recipes/*/examples/*/work-*
+recipes/beta/*/examples/work
+recipes/beta/*/examples/work-*
