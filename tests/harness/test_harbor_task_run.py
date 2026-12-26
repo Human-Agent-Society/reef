@@ -1869,3 +1869,23 @@ def test_prebaked_runtime_skips_uploads_and_unpack_when_manifest_matches(
     mismatched = PrebakedEnvironment(json.dumps({**manifest, "version": "outdated"}))
     asyncio.run(agent.install(mismatched))
     assert mismatched.uploads != {}
+
+
+def test_collect_run_files_removes_trajectories_when_session_download_fails(tmp_path: Path) -> None:
+    pi = get_adapter("pi")
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    agent = AdapterAgent(logs, **adapter_agent_kwargs(pi, pi.install, tmp_path / "files", 60.0))
+
+    class FailingDownloadEnvironment(RecordingEnvironment):
+        async def is_dir(self, path: str) -> bool:
+            return True
+
+        async def download_dir(self, source: str, destination: Path) -> None:
+            raise OSError("download failed")
+
+    environment = FailingDownloadEnvironment()
+    with pytest.raises(OSError, match="download failed"):
+        asyncio.run(agent.collect_run_files(environment))
+
+    assert any("rm -f" in command and "trajectory*.json" in command for command in environment.commands)

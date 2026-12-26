@@ -748,23 +748,38 @@ class AdapterAgent(BridgedAgent):
 
     async def collect_run_files(self, environment: BaseEnvironment) -> None:
         """Bring the agent's session files back, and remove from the container what only Reef may leave there."""
-        if self.task_on_stdin:
-            await self.exec_as_root(environment, command=f"rm -f {CONTAINER_INSTRUCTION}")
-        sessions = f"{CONTAINER_ROOT}/{self.sessions}"
-        if await environment.is_dir(sessions):
-            # The container can write the log directory, so the download goes beside it and takes its place there.
-            with tempfile.TemporaryDirectory(prefix=".reef-sessions-", dir=self.logs_dir.parent) as staging:
-                downloaded, kept = Path(staging) / SESSIONS_DIR, self.logs_dir / SESSIONS_DIR
-                await environment.download_dir(sessions, downloaded)
-                if kept.is_dir() and not kept.is_symlink():
-                    shutil.rmtree(kept)
-                else:
-                    kept.unlink(missing_ok=True)
-                if downloaded.is_dir():
-                    downloaded.rename(kept)
-        # Only Reef writes the ATIF files that the verifier reads. Harbor's upload adds files but removes none.
         planted = shlex.quote(str(self.environment_logs_dir)) + "/" + TRAJECTORY_FILES
-        await self.exec_as_root(environment, command=f"rm -f {planted}")
+        collected_error: BaseException | None = None
+        try:
+            if self.task_on_stdin:
+                await self.exec_as_root(environment, command=f"rm -f {CONTAINER_INSTRUCTION}")
+            sessions = f"{CONTAINER_ROOT}/{self.sessions}"
+            if await environment.is_dir(sessions):
+                # The container can write the log directory, so the download goes beside it and takes its place there.
+                with tempfile.TemporaryDirectory(prefix=".reef-sessions-", dir=self.logs_dir.parent) as staging:
+                    downloaded, kept = Path(staging) / SESSIONS_DIR, self.logs_dir / SESSIONS_DIR
+                    await environment.download_dir(sessions, downloaded)
+                    if kept.is_dir() and not kept.is_symlink():
+                        shutil.rmtree(kept)
+                    else:
+                        kept.unlink(missing_ok=True)
+                    if downloaded.is_dir():
+                        downloaded.rename(kept)
+        except BaseException as exc:
+            collected_error = exc
+            raise
+        finally:
+            # Only Reef writes the ATIF files that the verifier reads. Harbor's upload adds files but removes none.
+            # Attempt removal even if session collection failed or was interrupted.
+            if collected_error is None:
+                await self.exec_as_root(environment, command=f"rm -f {planted}")
+            else:
+                try:
+                    await self.exec_as_root(environment, command=f"rm -f {planted}")
+                except Exception:
+                    self.logger.warning(
+                        "planted trajectory files were not removed after collection failure", exc_info=True
+                    )
 
     @override
     async def relay_python(self, environment: BaseEnvironment) -> str:
