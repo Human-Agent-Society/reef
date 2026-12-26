@@ -1102,7 +1102,9 @@ Remove a deleted item for good
 
    **Served by:** `data <services.rst#data>`__
 
-Removes a deleted item for good, before its 30 days end. It cannot be restored.
+Removes a deleted item for good, before its 30 days end. It cannot be restored. The files of a task item go
+with it, once no live or deleted item names their digest and the store has held them for 30 days; a digest that
+another item still uses stays.
 
 **Request:** no body.
 

@@ -284,6 +284,21 @@ class SQLDataStore(DataStore, SQLDataDatabase):
         self.call_totals.fill_call_totals(CALL_TOTAL_FILL_SECONDS)
         self.segment_compaction.maintain()
 
+    def task_file_digests(self, owner: str) -> set[str]:
+        with self.transaction(read_only=True) as connection:
+            return {
+                *connection.scalars(
+                    select(self.items_table.c.digest).where(
+                        self.items_table.c.owner == owner, self.items_table.c.kind == "task"
+                    )
+                ),
+                *connection.scalars(
+                    select(self.deleted_table.c.digest).where(
+                        self.deleted_table.c.owner == owner, self.deleted_table.c.kind == "task"
+                    )
+                ),
+            }
+
     def record_links(self, owner: str, item_ids: Sequence[str]) -> dict[str, RecordLink]:
         return self.item_reads.record_links(owner, item_ids)
 

@@ -29,7 +29,7 @@ from reef.core.work.data import MAX_QUERY_LIMIT, ItemKind, check_owner
 from reef.protocol.samples import FILES_DIGEST_PATTERN, TaskFiles
 from reef.storage.data.call_totals import EvaluationCallTotalStore
 from reef.storage.data.deleted_items import DeletedItems
-from reef.storage.data.item_kinds import TaskFilesReference, task_partition
+from reef.storage.data.item_kinds import TASK_PARTITION_PREFIX, TaskFilesReference, task_partition
 from reef.storage.data.item_uses import ItemUses
 from reef.storage.data.items import ItemGroup, ItemNotFoundError, NewItem, StoredItem
 from reef.storage.data.job_directories import JobDirectories
@@ -45,6 +45,10 @@ logger = logging.getLogger(__name__)
 
 #: How long a data store keeps a deleted item before ``maintain`` purges it: 30 days.
 DELETED_ITEM_TTL_SECONDS = 30 * 24 * 3600.0
+#: How long a task file store keeps the files of a digest that no live or deleted item names before ``maintain``
+#: deletes them: 30 days, as a deleted item. A write that is still publishing its item keeps its files, and a
+#: digest that a job or an evaluation still uses is not named by an item, so the time gives it room to finish.
+TASK_FILES_TTL_SECONDS = 30 * 24 * 3600.0
 
 
 def listed_sets(
@@ -177,7 +181,8 @@ class DataStore(ABC):
     * ``task_collections`` keeps the collections of task items of each owner (``TaskCollectionStore``).
     * ``maintain()`` does the store's periodic work: it deletes the job data directories that no job used for their
       time to live (``JobDirectories.delete_unused``), purges the items deleted ``DELETED_ITEM_TTL_SECONDS`` ago or
-      earlier (``DeletedItems.purge_before``), and a subclass can do more, such as moving content into segments. It changes no
+      earlier (``DeletedItems.purge_before``), and deletes the files of a task digest that no live or deleted item
+      names and that the store has held for ``TASK_FILES_TTL_SECONDS`` (``TaskFileStore.delete``). It changes no
       item. The data service calls it every few minutes.
 
     ``job_directories`` keeps the data directory of each training job (``JobDirectories``).
@@ -506,11 +511,48 @@ class DataStore(ABC):
         return listed_sets(kind, groups, stored, limit)
 
     def maintain(self) -> None:
-        """Do the store's periodic work: delete the job data directories that no job used for the time to live, and
-        purge the items deleted ``DELETED_ITEM_TTL_SECONDS`` ago or earlier."""
+        """Do the store's periodic work: delete the job data directories that no job used for the time to live,
+        purge the items deleted ``DELETED_ITEM_TTL_SECONDS`` ago or earlier, and delete the files of a task digest
+        that no live or deleted item names and that the store has held for ``TASK_FILES_TTL_SECONDS``."""
         now = time.time()
         self.job_directories.delete_unused(now - self.job_directories.ttl_seconds)
         self.deleted_items.purge_before(now - DELETED_ITEM_TTL_SECONDS)
+        self.delete_unused_task_files(now - TASK_FILES_TTL_SECONDS)
+
+    def delete_unused_task_files(self, cutoff: float) -> int:
+        """Delete the files of each digest that no live or deleted item names and that the store has held for
+        ``cutoff`` or earlier, and return how many it deleted.
+
+        A digest that a write published before its item row, or that a job or an evaluation still uses, is not
+        named by an item, so the time gives it room to finish. A digest that a live or deleted item names stays,
+        so a restore gives its files back. A delete that fails keeps the files, and the next call tries again.
+        """
+        digests = self.task_files.digests(before=cutoff)
+        used: dict[str, set[str]] = {}
+        for partition, _digest in digests:
+            if partition in used or not partition.startswith(TASK_PARTITION_PREFIX):
+                continue
+            used[partition] = self.task_file_digests(partition.removeprefix(TASK_PARTITION_PREFIX))
+        deleted = 0
+        for partition, digest in digests:
+            if not partition.startswith(TASK_PARTITION_PREFIX) or digest in used.get(partition, ()):
+                continue
+            try:
+                self.task_files.delete(partition, digest)
+            except OSError:
+                logger.warning(
+                    "could not delete the task files %s of %r; the next cleanup tries again",
+                    digest,
+                    partition,
+                    exc_info=True,
+                )
+                continue
+            deleted += 1
+        return deleted
+
+    def task_file_digests(self, owner: str) -> set[str]:
+        """The digests of the task items of ``owner`` that a live or deleted item names. The default holds none."""
+        return set()
 
     #: The job data directories of the store.
     job_directories: JobDirectories

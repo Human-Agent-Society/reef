@@ -369,6 +369,7 @@ class LocalTaskFileStore(TaskFileStore):
             shutil.copytree(source, staging / source.name)
             sync_tree(staging)
             target.parent.mkdir(parents=True, exist_ok=True)
+            self.record_partition(partition)
             try:
                 staging.rename(target)
             except OSError:
@@ -379,6 +380,27 @@ class LocalTaskFileStore(TaskFileStore):
         finally:
             shutil.rmtree(staging, ignore_errors=True)
         return digest
+
+    def record_partition(self, partition: str) -> None:
+        """Record ``partition`` in the store's marker, so that ``partitions`` can name it after a restart."""
+        if partition in self.partitions():
+            return
+        marker = self.directory / ".partitions"
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        with marker.open("a", encoding="utf-8") as stream:
+            stream.write(f"{partition}\n")
+
+    def partitions(self) -> tuple[str, ...]:
+        """The partitions that the store has files for, in no order.
+
+        The layout hashes the name of a partition, so the store keeps the names it wrote beside the partition
+        directories, in the file ``.partitions``. A directory that no name in the file gives stays unknown: the
+        store does not guess, and the data store leaves it alone.
+        """
+        marker = self.directory / ".partitions"
+        if not marker.is_file():
+            return ()
+        return tuple(dict.fromkeys(line for line in marker.read_text(encoding="utf-8").splitlines() if line))
 
     def path(self, partition: str, digest: str) -> Path:
         target = self.partition_directory(partition) / digest
@@ -403,6 +425,25 @@ class LocalTaskFileStore(TaskFileStore):
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.move(str(source), str(destination))
         return (str(destination),)
+
+    def delete(self, partition: str, digest: str) -> None:
+        if not isinstance(digest, str) or not FILES_DIGEST_PATTERN.fullmatch(digest):
+            raise ValueError(f"{digest!r} is not a files digest")
+        shutil.rmtree(self.partition_directory(partition) / digest, ignore_errors=True)
+
+    def digests(self, *, before: float | None = None) -> tuple[tuple[str, str], ...]:
+        found = []
+        for partition in self.partitions():
+            source = self.partition_directory(partition)
+            if not source.is_dir():
+                continue
+            for entry in sorted(source.iterdir(), key=lambda entry: entry.name):
+                if not entry.is_dir() or not FILES_DIGEST_PATTERN.fullmatch(entry.name):
+                    continue
+                if before is not None and entry.stat().st_mtime >= before:
+                    continue
+                found.append((partition, entry.name))
+        return tuple(found)
 
     def close(self) -> None:
         if self.temporary is not None:
