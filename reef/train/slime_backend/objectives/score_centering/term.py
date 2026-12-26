@@ -30,7 +30,7 @@ from reef.train.slime_backend.objectives.score_centering import (
     ScoreCentering,
     settings_from_args,
 )
-from reef.train.slime_backend.vocab_parallel import gather_log_probs_at_ids
+from reef.train.slime_backend.vocab_parallel import gather_log_probs_at_ids, split_response_rows
 
 
 @dataclass(frozen=True)
@@ -126,7 +126,6 @@ def score_centering_term(
     is supplied it is reused by ``gather_log_probs_at_ids`` instead of running another full-vocabulary reduction.
     """
     from megatron.core import mpu
-    from slime.backends.megatron_utils.loss import get_responses
 
     if mpu.get_context_parallel_world_size() > 1:
         raise NotImplementedError("score centering supports context parallel = 1 only")
@@ -140,14 +139,12 @@ def score_centering_term(
     response_rows = (
         responses
         if responses is not None
-        else list(
-            get_responses(
-                logits,
-                args=args,
-                unconcat_tokens=batch["unconcat_tokens"],
-                total_lengths=batch["total_lengths"],
-                response_lengths=batch["response_lengths"],
-            )
+        else split_response_rows(
+            logits,
+            args=args,
+            unconcat_tokens=batch["unconcat_tokens"],
+            total_lengths=batch["total_lengths"],
+            response_lengths=batch["response_lengths"],
         )
     )
     row_chunks: list[torch.Tensor] = []

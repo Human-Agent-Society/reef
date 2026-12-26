@@ -745,3 +745,195 @@ def test_full_vocabulary_chunking_never_concatenates_past_chunk_size(monkeypatch
     )
     original_cat(divs_b).sum().backward()
     assert max_vocab_cat_rows <= 2
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("sample_count", [1, 2, 8, 16])
+@pytest.mark.parametrize("temperature", [1.0, 0.7])
+@pytest.mark.parametrize("extra_padding", [0, 5])
+def test_split_response_rows_matches_per_sample_slicing_and_allocates_one_logits_gradient(
+    monkeypatch: pytest.MonkeyPatch, sample_count: int, temperature: float, extra_padding: int
+) -> None:
+    import sys
+    from argparse import Namespace
+    from types import ModuleType, SimpleNamespace
+
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    from reef.train.slime_backend.objectives.base import PolicyGradientWeight
+    from reef.train.slime_backend.objectives.distill.objective import (
+        full_vocabulary_divergences_with_sampled,
+        student_response_rows,
+    )
+    from reef.train.slime_backend.objectives.score_centering import (
+        TOPK_INDICES_KEY,
+        TOPK_LOG_PROBS_KEY,
+        ScoreCentering,
+    )
+    from reef.train.slime_backend.objectives.score_centering.term import score_centering_term
+    from reef.train.slime_backend.vocab_parallel import split_response_rows
+
+    def slime_slice_responses(
+        logits: torch.Tensor,
+        *,
+        args: Namespace,
+        unconcat_tokens: list[torch.Tensor],
+        total_lengths: list[int],
+        response_lengths: list[int],
+        apply_temperature: bool = True,
+    ):
+        flat = logits.squeeze(0)
+        if apply_temperature and args.rollout_temperature != 1.0:
+            flat = flat.div(args.rollout_temperature)
+        end = 0
+        for tokens, total_length, response_length in zip(
+            unconcat_tokens, total_lengths, response_lengths, strict=False
+        ):
+            end += total_length
+            start = end - response_length
+            yield flat[start - 1 : end - 1], tokens[-response_length:]
+
+    megatron = ModuleType("megatron")
+    core = ModuleType("megatron.core")
+    core.mpu = SimpleNamespace(
+        get_context_parallel_world_size=lambda: 1,
+        get_tensor_model_parallel_group=lambda: None,
+    )
+    megatron.core = core
+    monkeypatch.setitem(sys.modules, "megatron", megatron)
+    monkeypatch.setitem(sys.modules, "megatron.core", core)
+    loss_module = ModuleType("slime.backends.megatron_utils.loss")
+    loss_module.get_responses = slime_slice_responses
+    monkeypatch.setitem(sys.modules, "slime.backends.megatron_utils.loss", loss_module)
+
+    generator = torch.Generator().manual_seed(100 + sample_count * 7 + extra_padding)
+    vocab_size = 32
+    prompt_lengths = [2 + (idx % 4) for idx in range(sample_count)]
+    response_lengths = [1 + ((idx * 3) % 5) for idx in range(sample_count)]
+    total_lengths = [p + r for p, r in zip(prompt_lengths, response_lengths, strict=True)]
+    total_rows = sum(total_lengths) + extra_padding
+    unconcat_tokens = [
+        torch.randint(0, vocab_size, (total,), generator=generator, dtype=torch.long) for total in total_lengths
+    ]
+    teacher_rows = [
+        torch.log_softmax(torch.randn(resp, vocab_size, generator=generator), dim=-1) for resp in response_lengths
+    ]
+    head_k = 4
+    batch = {
+        "unconcat_tokens": unconcat_tokens,
+        "total_lengths": total_lengths,
+        "response_lengths": response_lengths,
+        "distill_teacher_log_probs": teacher_rows,
+        "advantages": [torch.randn(resp, generator=generator) for resp in response_lengths],
+        TOPK_INDICES_KEY: [
+            torch.stack([torch.randperm(vocab_size, generator=generator)[:head_k] for _ in range(resp)])
+            for resp in response_lengths
+        ],
+        TOPK_LOG_PROBS_KEY: [
+            torch.log_softmax(torch.randn(resp, vocab_size, generator=generator), dim=-1)[:, :head_k]
+            for resp in response_lengths
+        ],
+    }
+    args = Namespace(rollout_temperature=temperature, log_probs_chunk_size=16)
+    base_logits = torch.randn(1, total_rows, vocab_size, generator=generator, dtype=torch.float32)
+
+    class CountAllocatedBytes(TorchDispatchMode):
+        def __init__(self) -> None:
+            super().__init__()
+            self.total = 0
+
+        def __torch_dispatch__(self, func, types, func_args=(), func_kwargs=None):
+            out = func(*func_args, **(func_kwargs or {}))
+            known = {arg.untyped_storage()._cdata for arg in func_args if isinstance(arg, torch.Tensor)}
+            if isinstance(out, torch.Tensor) and out.untyped_storage()._cdata not in known:
+                self.total += out.untyped_storage().nbytes()
+            return out
+
+    # 1. Exact forward/backward parity and backward allocation bound on student_response_rows + distill divergence.
+    logits_split = base_logits.clone().requires_grad_(True)
+    logits_slice = base_logits.clone().requires_grad_(True)
+    split_pairs = student_response_rows(args, batch, logits_split)
+    slice_pairs = list(
+        slime_slice_responses(
+            logits_slice,
+            args=args,
+            unconcat_tokens=unconcat_tokens,
+            total_lengths=total_lengths,
+            response_lengths=response_lengths,
+        )
+    )
+    for (rows_got, tok_got), (rows_exp, tok_exp) in zip(split_pairs, slice_pairs, strict=True):
+        assert torch.equal(rows_got, rows_exp)
+        assert torch.equal(tok_got, tok_exp)
+
+    divs_got, sampled_got = full_vocabulary_divergences_with_sampled(args, batch, split_pairs, divergence="forward")
+    divs_exp, sampled_exp = full_vocabulary_divergences_with_sampled(args, batch, slice_pairs, divergence="forward")
+    loss_got = torch.cat(divs_got).sum()
+    loss_exp = torch.cat(divs_exp).sum()
+    with CountAllocatedBytes() as alloc_split:
+        loss_got.backward()
+    with CountAllocatedBytes() as alloc_slice:
+        loss_exp.backward()
+
+    assert torch.equal(loss_got, loss_exp)
+    for lp_a, lp_b in zip(sampled_got, sampled_exp, strict=True):
+        assert torch.equal(lp_a, lp_b)
+    assert logits_split.grad is not None and logits_slice.grad is not None
+    # +0.0 vs -0.0 compares equal under torch.equal after adding 0.0.
+    assert torch.equal(logits_split.grad + 0.0, logits_slice.grad + 0.0)
+    if sample_count >= 8:
+        logits_bytes = base_logits.numel() * base_logits.element_size()
+        assert alloc_split.total < alloc_slice.total
+        assert alloc_slice.total - alloc_split.total >= (sample_count - 2) * logits_bytes
+
+    # 2. Score centering parity through split_response_rows.
+    sc_split = base_logits.clone().requires_grad_(True)
+    sc_slice = base_logits.clone().requires_grad_(True)
+    term_got, metrics_got = score_centering_term(
+        args,
+        batch,
+        sc_split,
+        lambda values: values.sum(),
+        PolicyGradientWeight("truncated", upper=1.4),
+        ScoreCentering(top_k=head_k),
+    )
+    term_exp, metrics_exp = score_centering_term(
+        args,
+        batch,
+        sc_slice,
+        lambda values: values.sum(),
+        PolicyGradientWeight("truncated", upper=1.4),
+        ScoreCentering(top_k=head_k),
+        responses=list(
+            slime_slice_responses(
+                sc_slice,
+                args=args,
+                unconcat_tokens=unconcat_tokens,
+                total_lengths=total_lengths,
+                response_lengths=response_lengths,
+            )
+        ),
+    )
+    term_got.backward()
+    term_exp.backward()
+    assert torch.equal(term_got, term_exp)
+    for key in metrics_exp:
+        assert torch.equal(metrics_got[key], metrics_exp[key])
+    assert sc_split.grad is not None and sc_slice.grad is not None
+    assert torch.equal(sc_split.grad + 0.0, sc_slice.grad + 0.0)
+
+    # 3. Float64 gradcheck on split_response_rows.
+    if sample_count == 2 and extra_padding == 0:
+        double_logits = base_logits.to(torch.float64).detach().requires_grad_(True)
+
+        def scalar_fn(inp: torch.Tensor) -> torch.Tensor:
+            pairs = split_response_rows(
+                inp,
+                args=args,
+                unconcat_tokens=unconcat_tokens,
+                total_lengths=total_lengths,
+                response_lengths=response_lengths,
+            )
+            return sum(rows.logsumexp(dim=-1).sum() for rows, _ in pairs)
+
+        assert torch.autograd.gradcheck(scalar_fn, (double_logits,))

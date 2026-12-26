@@ -446,18 +446,17 @@ def student_response_rows(
     ``NotImplementedError``: the context parallel size is above 1.
     """
     from megatron.core import mpu
-    from slime.backends.megatron_utils.loss import get_responses
+
+    from reef.train.slime_backend.vocab_parallel import split_response_rows
 
     if mpu.get_context_parallel_world_size() > 1:
         raise NotImplementedError("the distill loss supports context parallel = 1 only")
-    return list(
-        get_responses(
-            logits,
-            args=args,
-            unconcat_tokens=batch["unconcat_tokens"],
-            total_lengths=batch["total_lengths"],
-            response_lengths=batch["response_lengths"],
-        )
+    return split_response_rows(
+        logits,
+        args=args,
+        unconcat_tokens=batch["unconcat_tokens"],
+        total_lengths=batch["total_lengths"],
+        response_lengths=batch["response_lengths"],
     )
 
 

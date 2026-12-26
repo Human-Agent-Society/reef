@@ -12,6 +12,8 @@ losses, score centering and the OpenClaw-RL teacher share them.
 
 from __future__ import annotations
 
+from argparse import Namespace
+from collections.abc import Sequence
 from typing import Any
 
 import torch
@@ -175,6 +177,101 @@ def native_topk_ids(rows: torch.Tensor, k: int, tp_group: Any, tp_world: int, tp
     return merge_topk_shards(local_values, local_ids, k, tp_group, tp_world)[1]
 
 
+def split_response_rows(
+    logits: torch.Tensor,
+    *,
+    args: Namespace,
+    unconcat_tokens: Sequence[torch.Tensor],
+    total_lengths: Sequence[int],
+    response_lengths: Sequence[int],
+    apply_temperature: bool = True,
+) -> list[tuple[torch.Tensor, torch.Tensor]]:
+    """Per sample, ``(rows, tokens)`` cut from packed ``[1, T, V]`` logits in one ``torch.split``.
+
+    Taking one slice ``logits[start - 1 : end - 1]`` per sample makes autograd allocate and sum a full ``[T, V]``
+    gradient tensor for every sample in backward. Cutting all non-overlapping response spans of a context-parallel=1
+    packed micro-batch in one ``torch.split`` (and using one slice at a single sample) yields identical forward views
+    whose backward concatenates into one ``[T, V]`` gradient. Delegates to Slime's ``get_responses`` when context
+    parallelism is active or when CPU batch adapters pass 2D pre-sliced logits.
+    """
+    from megatron.core import mpu
+    from slime.backends.megatron_utils.loss import get_responses
+
+    cp_world_fn = getattr(mpu, "get_context_parallel_world_size", None)
+    cp_size = cp_world_fn() if cp_world_fn is not None else 1
+    if cp_size != 1 or logits.dim() != 3 or logits.size(0) != 1:
+        return list(
+            get_responses(
+                logits,
+                args=args,
+                unconcat_tokens=list(unconcat_tokens),
+                total_lengths=list(total_lengths),
+                response_lengths=list(response_lengths),
+                apply_temperature=apply_temperature,
+            )
+        )
+
+    samples = list(zip(unconcat_tokens, total_lengths, response_lengths, strict=False))
+    if not samples:
+        return []
+
+    logits_2d = logits.squeeze(0)
+    rollout_temperature = getattr(args, "rollout_temperature", 1.0)
+    if apply_temperature and rollout_temperature not in (None, 1.0):
+        logits_2d = logits_2d.div(rollout_temperature)
+
+    total_rows = logits_2d.size(0)
+    if len(samples) == 1:
+        tokens, total_length, response_length = samples[0]
+        row_end = total_length - 1
+        row_start = row_end - response_length
+        if 0 <= row_start <= row_end <= total_rows:
+            token_slice = tokens[-response_length:] if response_length > 0 else tokens[:0]
+            return [(logits_2d[row_start:row_end], token_slice)]
+        return list(
+            get_responses(
+                logits,
+                args=args,
+                unconcat_tokens=list(unconcat_tokens),
+                total_lengths=list(total_lengths),
+                response_lengths=list(response_lengths),
+                apply_temperature=apply_temperature,
+            )
+        )
+
+    split_sizes: list[int] = []
+    response_part_indices: list[int] = []
+    token_slices: list[torch.Tensor] = []
+    cursor = 0
+    seq_end = 0
+    for tokens, total_length, response_length in samples:
+        seq_end += total_length
+        row_end = seq_end - 1
+        row_start = row_end - response_length
+        if row_start < cursor or row_end < row_start or row_end > total_rows:
+            return list(
+                get_responses(
+                    logits,
+                    args=args,
+                    unconcat_tokens=list(unconcat_tokens),
+                    total_lengths=list(total_lengths),
+                    response_lengths=list(response_lengths),
+                    apply_temperature=apply_temperature,
+                )
+            )
+        split_sizes.append(row_start - cursor)
+        response_part_indices.append(len(split_sizes))
+        split_sizes.append(row_end - row_start)
+        token_slices.append(tokens[-response_length:] if response_length > 0 else tokens[:0])
+        cursor = row_end
+    split_sizes.append(total_rows - cursor)
+    parts = logits_2d.split(split_sizes, dim=0)
+    return [
+        (parts[part_index], token_slice)
+        for part_index, token_slice in zip(response_part_indices, token_slices, strict=True)
+    ]
+
+
 __all__ = [
     "GatherAcrossVocabShards",
     "VocabParallelGlobalLSE",
@@ -183,6 +280,7 @@ __all__ = [
     "global_log_sum_exp",
     "merge_topk_shards",
     "native_topk_ids",
+    "split_response_rows",
     "sum_across_vocab_shards",
     "vocab_parallel_global_lse",
 ]
