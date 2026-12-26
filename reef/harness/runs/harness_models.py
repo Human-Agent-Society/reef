@@ -24,8 +24,9 @@ class HarnessModels:
 
     Values: ``runtime`` is the deployment's inference runtime, the model under test, ``None`` when the deployment
     has none; ``model_name`` names its model when the runtime names none. ``adapter`` names the harness adapter, and
-    ``model_metadata`` the configured metadata by model name, which ``served`` binds only for an adapter whose model
-    templates write ``{model_metadata}`` (``writes_model_metadata``). ``named`` are the method's own models
+    ``model_metadata`` the configured metadata by model name, which ``served`` binds for an adapter whose model
+    templates write a value the metadata sets (``writes_model_metadata``): the catalog, the context window or the
+    reply budget. ``named`` are the method's own models
     (``harness.models``), none named ``served``. ``service_url`` is the base URL at which
     this Reef answers inference, ``None`` when a run calls the runtime's own endpoint; ``service_token`` is a bearer
     token that the service accepts, and ``service_component`` names the snapshot component that the harness is when
@@ -59,8 +60,7 @@ class HarnessModels:
         """
         if self.runtime is None:
             raise ConfigError(
-                "harness evolution requires an inference runtime: set inference.upstream-url "
-                "in the deployment config"
+                "harness evolution requires an inference runtime: set inference.upstream-url in the deployment config"
             )
         descriptor = get_adapter(self.adapter)
         through_reef = self.service_url is not None and scenario is not None
@@ -75,7 +75,8 @@ class HarnessModels:
         except (ValueError, ModelBindingError) as exc:
             raise ConfigError(str(exc)) from exc
         if writes_model_metadata(descriptor):
-            # Only an adapter that writes the metadata needs it; the others start without reading /models.
+            # Only an adapter whose template states the metadata, or the window and the reply budget it sets, needs it;
+            # the others start without reading /models.
             binding = binding.with_metadata(self.model_metadata.get(binding.model))
         if self.service_url is None or scenario is None:
             return binding

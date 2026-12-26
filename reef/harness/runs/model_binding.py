@@ -481,17 +481,24 @@ class ModelBinding:
         )
 
 
+#: The placeholders of a model binding template whose value comes from the model's metadata: the metadata of the
+#: bound models by name (``{model_metadata}``, the model catalog of ``codex``), and the window and the reply budget
+#: that it sets (``{context_window}``, ``{max_output_tokens}``, as ``claude`` states Claude Code's window).
+MODEL_METADATA_PLACEHOLDERS = ("{model_metadata}", "{context_window}", "{max_output_tokens}")
+
+
 def writes_model_metadata(descriptor: AdapterDescriptor) -> bool:
-    """Whether a key or a string value of a template of ``descriptor``'s model binding holds ``{model_metadata}``,
-    the metadata of the bound models by name, as the model catalog of ``codex`` does.
+    """Whether a key or a string value of a template of ``descriptor``'s model binding holds a
+    ``MODEL_METADATA_PLACEHOLDERS`` placeholder, whose value the model's metadata sets.
 
     ``HarnessModels.served`` binds the configured metadata, or reads the provider's ``/models``, only for such an
-    adapter.
+    adapter: one that writes the metadata as a catalog does, and one that states the window or the reply budget of
+    the served model, which the metadata resolves as well.
     """
 
     def holds_placeholder(value: Any) -> bool:
         if isinstance(value, str):
-            return "{model_metadata}" in value
+            return any(placeholder in value for placeholder in MODEL_METADATA_PLACEHOLDERS)
         if isinstance(value, Mapping):
             return any(holds_placeholder(key) or holds_placeholder(item) for key, item in value.items())
         if isinstance(value, list):
@@ -586,6 +593,7 @@ def _substitute(value: Any, values: Mapping[str, Any], models: Sequence[str] = (
 __all__ = [
     "DEFAULT_CONTEXT_WINDOW",
     "MODEL_APIS",
+    "MODEL_METADATA_PLACEHOLDERS",
     "ModelBinding",
     "ModelBindingError",
     "ModelBindings",
