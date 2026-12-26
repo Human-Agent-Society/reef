@@ -765,11 +765,12 @@ Each rollout has:
        One entry per attempt from ``1`` to ``attempt_count`` (empty before the rollout starts or after the queue no
        longer holds it). Each entry has ``attempt``, ``outcome`` (``running``, ``finished``, ``failed``, ``deferred``,
        ``handed_back``, ``stopped``, ``lease_expired``, ``cancelled`` or ``unknown`` for an unrecorded attempt from an
-       older Reef), ``error``, ``cause``, ``score``, ``trial_exception`` and ``ended_at``. Unless ``calls=false``, each
-       entry also includes ``calls`` and ``verifier_calls`` for that attempt.
+       older Reef), ``error``, ``cause``, ``score``, ``trial_exception``, ``started_at`` and ``ended_at``. Unless
+       ``calls=false``, each entry also includes ``calls`` and ``verifier_calls`` for that attempt.
 
-   ``started_at``, ``ended_at`` : number or null
-       Unix seconds.
+   ``started_at``, ``attempt_started_at``, ``ended_at`` : number or null
+       Unix seconds. ``started_at`` is when the first non-given-back attempt started (null while only deferred or
+       stopped attempts have run); ``attempt_started_at`` is when attempt ``attempt_count`` was taken.
 
    ``score`` : number, string or null
        Null until it ends; ``"failed"`` when the scoring failed.
@@ -830,10 +831,10 @@ Each total of calls is ``{count, failed, prompt_tokens, completion_tokens}``, or
          {"task": "sum-391", "task_index": 0, "repeat": 0, "state": "finished", "attempt_count": 1,
           "stopped_attempt_count": 0, "deferred_attempt_count": 0,
           "attempts": [{"attempt": 1, "outcome": "finished", "error": null, "cause": null, "score": 1.0,
-                        "trial_exception": null, "ended_at": 1767000350.0,
+                        "trial_exception": null, "started_at": 1767000010.0, "ended_at": 1767000350.0,
                         "calls": {"count": 14, "failed": 0, "prompt_tokens": 81240, "completion_tokens": 5312},
                         "verifier_calls": null}],
-          "started_at": 1767000010.0, "ended_at": 1767000350.0,
+          "started_at": 1767000010.0, "attempt_started_at": 1767000010.0, "ended_at": 1767000350.0,
           "score": 1.0, "outcome": "scored", "rewards": {"reward": 1.0}, "error": null, "cause": null,
           "trial_exception": null, "truncated_calls": 0,
           "latest_calls": {"count": 14, "failed": 0, "prompt_tokens": 81240, "completion_tokens": 5312},

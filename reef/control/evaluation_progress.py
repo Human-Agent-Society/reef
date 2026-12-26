@@ -203,6 +203,7 @@ def current_rollout_attempt(item: WorkItem) -> RolloutAttempt | None:
     not started or is still held by a worker."""
     if item.attempt_count < 1 or item.state in ("assigned", "running"):
         return None
+    started_at = item.attempt_started_at
     if item.state == "finished":
         result = rollout_result(item)
         if result.score.is_failed:
@@ -212,33 +213,42 @@ def current_rollout_attempt(item: WorkItem) -> RolloutAttempt | None:
                 cause=result_failure_cause(result),
                 score=result.score,
                 trial_exception=compact_attempt_error(result.trial_exception),
+                started_at=started_at,
                 ended_at=item.ended_at,
             )
         return RolloutAttempt(
             "finished",
             score=result.score,
             trial_exception=compact_attempt_error(result.trial_exception),
+            started_at=started_at,
             ended_at=item.ended_at,
         )
     if item.state == "failed" and item.error in (CANCELLED_ERROR, FAILURES_ERROR, DECIDED_ERROR):
-        return RolloutAttempt("cancelled", error=compact_attempt_error(item.error), ended_at=item.ended_at)
+        return RolloutAttempt(
+            "cancelled", error=compact_attempt_error(item.error), started_at=started_at, ended_at=item.ended_at
+        )
     if rollout_parked(item):
-        return RolloutAttempt("deferred", error=compact_attempt_error(item.error), ended_at=item.ended_at)
+        return RolloutAttempt(
+            "deferred", error=compact_attempt_error(item.error), started_at=started_at, ended_at=item.ended_at
+        )
     if item.error == LEASE_EXPIRED_ERROR:
-        return RolloutAttempt("lease_expired", error=LEASE_EXPIRED_ERROR, ended_at=item.ended_at)
+        return RolloutAttempt(
+            "lease_expired", error=LEASE_EXPIRED_ERROR, started_at=started_at, ended_at=item.ended_at
+        )
     if item.state == "failed":
         return RolloutAttempt(
             "failed",
             error=compact_attempt_error(item.error),
             cause=rollout_failure_cause(item),
+            started_at=started_at,
             ended_at=item.ended_at,
         )
     if item.error == "the worker stopped":
-        return RolloutAttempt("stopped", error=item.error)
+        return RolloutAttempt("stopped", error=item.error, started_at=started_at)
     if item.deferred_attempt_count > 0 and item.error is not None and item.error.startswith("waiting for "):
-        return RolloutAttempt("deferred", error=compact_attempt_error(item.error))
+        return RolloutAttempt("deferred", error=compact_attempt_error(item.error), started_at=started_at)
     if item.error is not None:
-        return RolloutAttempt("failed", error=compact_attempt_error(item.error))
+        return RolloutAttempt("failed", error=compact_attempt_error(item.error), started_at=started_at)
     return None
 
 

@@ -512,7 +512,9 @@ class EvaluationRolloutWorker(QueueWorker):
         detail = compact_attempt_error(reason) or CAPACITY_WAIT_ERROR
         logger.info("worker %s parks %s for %.0f s: %s", self.worker_id, item.id, delay_seconds, detail)
         attempts = recorded_attempt_metadata(
-            item, item.attempt_count, RolloutAttempt("deferred", error=detail, ended_at=now)
+            item,
+            item.attempt_count,
+            RolloutAttempt("deferred", error=detail, started_at=item.attempt_started_at, ended_at=now),
         )
         try:
             self.queue.give_back(
@@ -534,7 +536,12 @@ class EvaluationRolloutWorker(QueueWorker):
         attempts = recorded_attempt_metadata(
             item,
             item.attempt_count,
-            RolloutAttempt("stopped", error="the worker stopped", ended_at=self.queue.current_time()),
+            RolloutAttempt(
+                "stopped",
+                error="the worker stopped",
+                started_at=item.attempt_started_at,
+                ended_at=self.queue.current_time(),
+            ),
         )
         try:
             self.queue.give_back(
@@ -553,7 +560,12 @@ class EvaluationRolloutWorker(QueueWorker):
         attempts = recorded_attempt_metadata(
             item,
             item.attempt_count,
-            RolloutAttempt("handed_back", error=detail, ended_at=self.queue.current_time()),
+            RolloutAttempt(
+                "handed_back",
+                error=detail,
+                started_at=item.attempt_started_at,
+                ended_at=self.queue.current_time(),
+            ),
         )
         super().give_back_handed_back(item, reason, {**metadata, ATTEMPTS_METADATA: attempts})
 
@@ -575,7 +587,13 @@ class EvaluationRolloutWorker(QueueWorker):
         updated[ATTEMPTS_METADATA] = recorded_attempt_metadata(
             item,
             item.attempt_count,
-            RolloutAttempt("failed", error=detail, cause=cause, ended_at=self.queue.current_time()),
+            RolloutAttempt(
+                "failed",
+                error=detail,
+                cause=cause,
+                started_at=item.attempt_started_at,
+                ended_at=self.queue.current_time(),
+            ),
         )
         super().fail(item, error, retryable=retryable, metadata=updated)
 

@@ -893,14 +893,21 @@ def test_rollout_attempt_message_validates_invariants_and_round_trips() -> None:
     from reef.protocol.evaluation.scores import RolloutScore
 
     finished_attempt = RolloutAttempt(
-        "finished", score=RolloutScore(0.75), trial_exception="AgentTimeoutError", ended_at=12.5
+        "finished", score=RolloutScore(0.75), trial_exception="AgentTimeoutError", started_at=10.0, ended_at=12.5
     )
     assert RolloutAttempt.from_json(finished_attempt.to_json()) == finished_attempt
     failed_attempt_record = RolloutAttempt(
-        "failed", error="sandbox failed", cause="sandbox_start_failed", score=RolloutScore.failed(), ended_at=20.0
+        "failed",
+        error="sandbox failed",
+        cause="sandbox_start_failed",
+        score=RolloutScore.failed(),
+        started_at=15.0,
+        ended_at=20.0,
     )
     assert RolloutAttempt.from_json(failed_attempt_record.to_json()) == failed_attempt_record
-    deferred_attempt = RolloutAttempt("deferred", error="waiting for sandbox capacity: full", ended_at=30.0)
+    deferred_attempt = RolloutAttempt(
+        "deferred", error="waiting for sandbox capacity: full", started_at=28.0, ended_at=30.0
+    )
     assert RolloutAttempt.from_json(deferred_attempt.to_json()) == deferred_attempt
     # Unknown future failure causes normalize to OTHER_FAILURE_CAUSE on read.
     future_cause = RolloutAttempt.from_json({"outcome": "failed", "cause": "future_cause_name"})
@@ -914,6 +921,8 @@ def test_rollout_attempt_message_validates_invariants_and_round_trips() -> None:
         {"outcome": "deferred", "cause": "sandbox_start_failed"},
         {"outcome": "deferred", "score": 1.0},
         {"outcome": "stopped", "trial_exception": "AgentTimeoutError"},
+        {"outcome": "deferred", "started_at": "bad"},
+        {"outcome": "deferred", "started_at": True},
         {"outcome": "bogus"},
     ):
         with pytest.raises(MessageError):
@@ -953,10 +962,12 @@ def test_rollout_worker_records_attempt_outcomes_in_metadata(tmp_path: Path) -> 
     assert worker.run_once()
     parked = queue.read(EVALUATIONS_QUEUE, value.item_id())
     assert parked is not None and parked.error == CAPACITY_WAIT_ERROR
+    assert parked.started_at is None and parked.attempt_started_at is not None
     recorded = rollout_attempts(parked)
     assert list(recorded) == [1]
     assert recorded[1].outcome == "deferred"
     assert recorded[1].error == "waiting for sandbox capacity: no node has 12 vCPUs free"
+    assert recorded[1].started_at == parked.attempt_started_at and recorded[1].ended_at is not None
 
     # 2. Retryable failure records error and cause alongside attempt 1.
     queue.retry(EVALUATIONS_QUEUE, value.item_id(), keep_deferrals=True, metadata={RETRY_WAIT_METADATA: False})
@@ -997,3 +1008,4 @@ def test_rollout_worker_records_attempt_outcomes_in_metadata(tmp_path: Path) -> 
         (4, "handed_back"),
     ]
     assert recorded[4].error == "the sandbox service moved the sandboxes of the attempt"
+    assert all(rec.started_at is not None and rec.ended_at is not None for rec in recorded.values())

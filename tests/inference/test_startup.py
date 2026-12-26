@@ -643,7 +643,7 @@ def test_a_new_owner_offers_its_runtime_only_the_routes_at_its_url(startup, tmp_
     assert at_activation == [{"active": own} if adopts else {}]
     assert foreign in {stop.served for stop in routes.due_stops(float("inf"))}
     items = control.coordination.work_queue.items(SERVING_QUEUE, scenario="math", kind=SERVING_KIND)
-    assert [item.metadata for item in items].count({"recovery": True}) == 1
+    assert sum(item.metadata.get("recovery") is True for item in items) == 1
 
 
 @pytest.mark.unit
