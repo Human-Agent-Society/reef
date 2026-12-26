@@ -43,7 +43,7 @@ from typing import Any
 
 import torch
 from megatron.core import mpu
-from slime.backends.megatron_utils.loss import get_log_probs_and_entropy, get_responses
+from slime.backends.megatron_utils.loss import get_log_probs_and_entropy
 from slime.utils.ppo_utils import compute_approx_kl, compute_policy_loss
 
 from reef.train.slime_backend.objectives.distill.teacher import student_topk_with_sampled
@@ -53,7 +53,7 @@ from reef.train.slime_backend.objectives.openclawrl.distillation import (
     distillation_term,
 )
 from reef.train.slime_backend.objectives.openclawrl.vocab_parallel import gather_student_raw_logits_at_indices
-from reef.train.slime_backend.vocab_parallel import vocab_parallel_global_lse
+from reef.train.slime_backend.vocab_parallel import split_response_rows, vocab_parallel_global_lse
 
 logger = logging.getLogger(__name__)
 
@@ -226,14 +226,12 @@ def openclawrl_loss(
         new_log_probs = torch.cat(log_probs_and_entropy["log_probs"], dim=0)
     else:
         log_probs_and_entropy = {}
-        responses = list(
-            get_responses(
-                logits,
-                args=args,
-                unconcat_tokens=batch["unconcat_tokens"],
-                total_lengths=total_lengths,
-                response_lengths=response_lengths,
-            )
+        responses = split_response_rows(
+            logits,
+            args=args,
+            unconcat_tokens=batch["unconcat_tokens"],
+            total_lengths=total_lengths,
+            response_lengths=response_lengths,
         )
         if responses:
             all_rows = torch.cat([rows for rows, _ in responses], dim=0)
@@ -300,7 +298,7 @@ def openclawrl_loss(
             (
                 responses
                 if responses is not None
-                else get_responses(
+                else split_response_rows(
                     logits,
                     args=args,
                     unconcat_tokens=batch["unconcat_tokens"],
