@@ -362,6 +362,25 @@ def test_opencode_binding_gives_the_model_its_limits_from_metadata_env_or_the_de
     )
 
 
+def test_claude_binding_tells_claude_code_the_context_window() -> None:
+    """Claude Code assumes a window of its own for a model id it does not recognize, so the binding states the
+    served model's window; a run's env wins over metadata, and the default stands in for an unknown window."""
+
+    def window(binding: ModelBinding) -> object:
+        ((target, data),) = binding.config_overlays(get_adapter("claude"))
+        assert target == "primary"
+        return data["env"]["CLAUDE_CODE_MAX_CONTEXT_TOKENS"]
+
+    binding = ModelBinding("http://up", "served", api_key="k", api="anthropic")
+    assert window(binding) == DEFAULT_CONTEXT_WINDOW
+    known = replace(binding, metadata=ModelMetadata(context_window=262144, reasoning=True))
+    assert window(known) == 262144
+    configured = known.with_env_limits({"REEF_CONTEXT_WINDOW": "65536"})
+    assert window(configured) == 65536
+    files = render_tree(HarnessTree({}), get_adapter("claude"), configured.config_overlays(get_adapter("claude")))
+    assert json.loads(files["claude/settings.json"])["env"]["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] == 65536
+
+
 def test_pi_and_codex_take_the_context_window_that_a_run_sets() -> None:
     """pi gets the binding's window always. Codex's catalog gets an entry only for known metadata or an explicit
     window: a guessed window would replace Codex's own handling of a model it does not know."""
@@ -411,12 +430,45 @@ def test_a_scenarios_runs_call_the_model_that_the_scenario_names() -> None:
     assert (named.served("code", "org/coder").model, named.served("plain").model) == ("org/coder", "small")
 
 
-def test_only_an_adapter_whose_binding_writes_the_metadata_binds_it() -> None:
-    assert [name for name in BUILTIN_ADAPTERS if writes_model_metadata(get_adapter(name))] == ["codex"]
+def test_only_an_adapter_whose_binding_states_the_metadata_binds_it() -> None:
+    # Every adapter that points a harness at an endpoint states what the metadata sets - the catalog of codex, else
+    # the window and the reply budget of claude, dsh, opencode and pi - so each of them resolves it.
+    assert [name for name in BUILTIN_ADAPTERS if writes_model_metadata(get_adapter(name))] == [
+        "claude",
+        "codex",
+        "dsh",
+        "opencode",
+        "pi",
+    ]
     runtime = InferenceProxyRuntime(model_path="small", base_url="http://up")
     metadata = {"small": {"context_window": 640_000, "reasoning": True}}
-    # pi writes no metadata, so its binding neither takes the configured one nor reads the provider's /models.
-    assert deployment_models(runtime, adapter="pi", model_metadata=metadata).served().metadata is None
+    # opencode states the window, so it takes the configured metadata.
+    assert deployment_models(runtime, adapter="opencode", model_metadata=metadata).served().metadata == (
+        ModelMetadata(context_window=640_000, reasoning=True)
+    )
+    # hermes states nothing the metadata sets, so it neither takes the configured one nor reads the provider's
+    # /models.
+    assert deployment_models(runtime, adapter="hermes", model_metadata=metadata).served().metadata is None
+
+
+def test_the_deployment_gives_claude_the_configured_context_window() -> None:
+    """Claude Code guesses a window of its own for a model id it does not recognize, so the deployment's
+    configured metadata must reach the env of the settings it reads: ``HarnessModels.served``, the path a connected
+    session's layer takes, resolves it, a run's env still wins, and the default stands without metadata."""
+
+    def window(binding: ModelBinding) -> object:
+        ((target, data),) = binding.config_overlays(get_adapter("claude"))
+        assert target == "primary"
+        return data["env"]["CLAUDE_CODE_MAX_CONTEXT_TOKENS"]
+
+    runtime = InferenceProxyRuntime(model_path="small", base_url="http://up", api="anthropic")
+    metadata = {"small": {"context_window": 65_536, "reasoning": True}}
+    served = deployment_models(runtime, adapter="claude", model_metadata=metadata).served()
+    assert window(served) == 65_536
+    files = render_tree(HarnessTree({}), get_adapter("claude"), served.config_overlays(get_adapter("claude")))
+    assert json.loads(files["claude/settings.json"])["env"]["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] == 65_536
+    assert window(served.with_env_limits({"REEF_CONTEXT_WINDOW": "16384"})) == 16384
+    assert window(deployment_models(runtime, adapter="claude").served()) == DEFAULT_CONTEXT_WINDOW
 
 
 def test_unknown_api_is_refused() -> None:
