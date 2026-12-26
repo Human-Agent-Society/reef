@@ -26,6 +26,8 @@ from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass
 from typing import Any
 
+import jinja2
+
 from reef.core.errors import UpstreamStatusError
 from reef.core.prompt_encoding import PromptEncoder, prompt_encoder, shapes_only_text
 from reef.core.reasoning import PROMPT_TAIL_TOKEN_COUNT, ClosingTagWarning, is_reasoning_pre_opened, split_reasoning
@@ -579,12 +581,17 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         if encoder is not None and not shapes_only_text(tokenizer.apply_chat_template, render_kwargs):
             encoder = None
         with self.tokenizer_lock:
-            rendered = tokenizer.apply_chat_template(
-                template_messages,
-                tokenize=encoder is None,
-                add_generation_prompt=True,
-                **render_kwargs,
-            )
+            try:
+                rendered = tokenizer.apply_chat_template(
+                    template_messages,
+                    tokenize=encoder is None,
+                    add_generation_prompt=True,
+                    **render_kwargs,
+                )
+            except jinja2.TemplateError as exc:
+                # A template that refuses the messages raises, as the transformers one does: the caller's messages are
+                # the fault, so the reason of the template goes to the caller as a 400.
+                raise ValueError(f"the model's chat template refuses these messages: {exc}") from exc
         if encoder is not None:
             # The encoder gives a list of ints, so the checks below, which read each ID of a long prompt, are not needed.
             prompt_ids = encoder.encode(rendered)
