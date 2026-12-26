@@ -8,7 +8,7 @@ from collections.abc import Iterable, Mapping
 from typing import Any
 
 from aiohttp import web
-from reef_client.provider_protocol import SSE_DONE, SSEFrameDecoder, frame_data, stream_events
+from reef_client.provider_protocol import SSE_DONE, SSEFrameDecoder, frame_data
 
 from reef.core.errors import INFERENCE_ABORT_ERROR
 from reef.inference.chat_streaming import (
@@ -19,6 +19,7 @@ from reef.inference.chat_streaming import (
     payload_failure,
     sse_frame,
     sse_payloads,
+    stored_stream_events,
 )
 from reef.inference.types import InferenceStream
 
@@ -232,7 +233,7 @@ def aggregate_sse_text(body: str) -> str | None:
     Completions, Responses and Anthropic shapes); None for tool-using turns or
     when no text is recognized."""
     text = StreamedText()
-    for event in stream_events([body.encode()]):
+    for event in stored_stream_events(body.encode()):
         text.add(event)
         if text.has_tool_use:
             return None

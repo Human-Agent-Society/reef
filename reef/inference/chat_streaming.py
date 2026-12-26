@@ -6,7 +6,7 @@ import json
 import re
 import uuid
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Iterator, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -125,6 +125,25 @@ def sse_payloads(frame: bytes) -> list[str]:
     except RecursionError:
         return [data]
     return [data]
+
+
+def stored_stream_events(body: bytes) -> Iterator[dict[str, Any]]:
+    """The JSON objects that the payloads (``sse_payloads``) of one stored SSE ``body`` hold, in order, up to
+    ``[DONE]``.
+
+    A stored body is read as ``SSERelay`` and ``frame_ends_stream`` read a frame. ``stream_events`` of the client
+    reads the data of a frame line by line whenever ``json.loads`` raises, also when the data is one JSON value, so a
+    line inside such a value would be an event of its own here. A payload that is not JSON, and a value that is not an
+    object, is skipped: a faulty frame costs its own content, never the body.
+    """
+    decoder = SSEFrameDecoder()
+    for frame in (*decoder.feed(body), decoder.finish()):
+        for data in sse_payloads(frame):
+            if data == SSE_DONE:
+                return
+            payload = parse_sse_payload(data)
+            if payload is not None:
+                yield payload
 
 
 def frame_ends_stream(path: str, frame: bytes) -> bool:
@@ -683,6 +702,7 @@ __all__ = [
     "sse_frame",
     "sse_json_event_batches",
     "sse_payloads",
+    "stored_stream_events",
     "stream_error_frame",
     "without_json_whitespace",
 ]
