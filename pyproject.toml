@@ -61,6 +61,8 @@ s3 = ["boto3>=1.40.27"]
 # e2b 2.61 adds the idempotency key of a sandbox create call, which the environment sends.
 e2b = ["harbor[e2b]==0.30.0", "e2b>=2.61", "connectrpc>=0.11.1,<0.15"]
 modal = ["harbor[modal]==0.30.0", "modal>=1.7"]
+# The cloud sandbox boxd is for harness runs and the harness agent.
+boxd = ["boxd>=0.3.4"]
 # Provider-neutral experiment tracking. Non-Slime training backends can opt in
 # without installing the Slime/GPU dependency stack.
 wandb = [

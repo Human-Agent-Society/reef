@@ -560,12 +560,12 @@ def test_client_commands_do_not_load_the_service_stack() -> None:
 def test_public_service_assembly_and_local_execution_do_not_load_cloud_sandbox_providers() -> None:
     _assert_isolated_import(
         "import sys\n"
-        "providers = ('reef.execution.sandbox.e2b', 'reef.execution.sandbox.modal')\n"
+        "providers = ('reef.execution.sandbox.boxd', 'reef.execution.sandbox.e2b', 'reef.execution.sandbox.modal')\n"
         "sys.modules.update(dict.fromkeys(providers))\n"
         "from reef.deploy.server.startup import build_dispatcher\n"
         "from reef.execution.sandbox.config import REMOTE_EXECUTORS, build_executor, selects_remote_executor\n"
         "from reef.execution.sandbox.process import LocalExecutor\n"
-        "assert set(REMOTE_EXECUTORS) == {'e2b', 'modal'} and selects_remote_executor('e2b')\n"
+        "assert set(REMOTE_EXECUTORS) == {'boxd', 'e2b', 'modal'} and selects_remote_executor('e2b')\n"
         "assert isinstance(build_executor({'provider': 'none'}), LocalExecutor)\n"
     )
 
