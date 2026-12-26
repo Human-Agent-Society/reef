@@ -1250,3 +1250,74 @@ def test_read_logs_heartbeat_logs_and_idle_polls_skip_work_sequence_and_receipts
             assert snapshot() == after_claim
 
     asyncio.run(run())
+
+
+def test_evaluation_attempts_metadata_validates_across_data_service_transport(tmp_path):
+    from reef.core.evaluation.policy import PolicyModel
+    from reef.core.work.evaluation import (
+        ATTEMPTS_METADATA,
+        CAPACITY_WAIT_ERROR,
+        EVALUATION_ROLLOUT_KIND,
+        EVALUATIONS_QUEUE,
+        RETRY_WAIT_METADATA,
+        EvaluationRollout,
+        RolloutAttempt,
+        recorded_attempt_metadata,
+        rollout_attempts,
+    )
+
+    rollout = EvaluationRollout(
+        "demo", "eval-1", "art-1", "weights", 0, "task-a", 0, PolicyModel("m"), {"name": "terminus-2"}, "docker", {}
+    )
+
+    async def run():
+        async with queue_server(tmp_path / "coordination") as (server, local):
+            local.append(
+                NewWork(EVALUATIONS_QUEUE, rollout.item_id(), "demo", EVALUATION_ROLLOUT_KIND, rollout.to_json())
+            )
+            with (
+                closing(remote(server, "evaluation")) as evaluation,
+                closing(remote(server, "control")) as control,
+            ):
+                first = await asyncio.to_thread(
+                    evaluation.take, EVALUATIONS_QUEUE, "eval-1", [EVALUATION_ROLLOUT_KIND]
+                )
+                assert first is not None and first.attempt_count == 1
+                bad_attempts = {"2": RolloutAttempt("deferred", error="future attempt").to_json()}
+                with pytest.raises(ValueError):
+                    await asyncio.to_thread(
+                        evaluation.give_back,
+                        EVALUATIONS_QUEUE,
+                        first.id,
+                        "eval-1",
+                        error=CAPACITY_WAIT_ERROR,
+                        deferred=True,
+                        claim=first,
+                        final=True,
+                        metadata={RETRY_WAIT_METADATA: True, ATTEMPTS_METADATA: bad_attempts},
+                    )
+                good_attempts = recorded_attempt_metadata(
+                    first, 1, RolloutAttempt("deferred", error="waiting for sandbox capacity: full", ended_at=10.0)
+                )
+                parked = await asyncio.to_thread(
+                    evaluation.give_back,
+                    EVALUATIONS_QUEUE,
+                    first.id,
+                    "eval-1",
+                    error=CAPACITY_WAIT_ERROR,
+                    deferred=True,
+                    claim=first,
+                    final=True,
+                    metadata={RETRY_WAIT_METADATA: True, ATTEMPTS_METADATA: good_attempts},
+                )
+                assert rollout_attempts(parked)[1].error == "waiting for sandbox capacity: full"
+                retried = await asyncio.to_thread(
+                    control.retry,
+                    EVALUATIONS_QUEUE,
+                    parked.id,
+                    keep_deferrals=True,
+                    metadata={RETRY_WAIT_METADATA: False},
+                )
+                assert retried is not None and rollout_attempts(retried)[1].outcome == "deferred"
+
+    asyncio.run(run())

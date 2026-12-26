@@ -53,18 +53,24 @@ from pathlib import Path
 from typing import TypeVar
 
 from reef.core.evaluation.policy import RolloutRequest
+from reef.core.evaluation.scores import OTHER_FAILURE_CAUSE, ROLLOUT_FAILURE_CAUSES
 from reef.core.serving import ServedArtifact
 from reef.core.work.evaluation import (
+    ATTEMPTS_METADATA,
     CAPACITY_WAIT_ERROR,
     EVALUATION_ROLLOUT_KIND,
     EVALUATIONS_QUEUE,
+    FAILURE_CAUSE_METADATA,
     RETRY_WAIT_METADATA,
     SANDBOX_STOP_RECORD_METADATA,
     TASK_TEMPLATE_KIND_CONTRACT,
     EvaluationRollout,
+    RolloutAttempt,
     RolloutResult,
     candidate_work,
+    compact_attempt_error,
     preparation_id,
+    recorded_attempt_metadata,
     rollout_of,
     sandbox_requeue_count,
     sandbox_requeue_metadata,
@@ -499,24 +505,79 @@ class EvaluationRolloutWorker(QueueWorker):
         final with ``CAPACITY_WAIT_ERROR`` and ``RETRY_WAIT_METADATA`` (``WorkQueue.give_back`` with ``final``): no
         worker takes it, and it holds no place of its evaluation's ``max_concurrent_rollouts``, so a ready rollout of
         the evaluation can run meanwhile. Control queues it again once its wait ended and the limit lets it
-        (``EvaluationResults.settle``). The log keeps ``reason``. When the worker no longer holds the item, a cancel
-        or another worker has it, and nothing changes."""
+        (``EvaluationResults.settle``). The log and ``ATTEMPTS_METADATA`` keep ``reason``. When the worker no longer
+        holds the item, a cancel or another worker has it, and nothing changes."""
+        now = self.queue.current_time()
         delay_seconds = self.deferral_seconds(item)
-        logger.info("worker %s parks %s for %.0f s: %s", self.worker_id, item.id, delay_seconds, reason.strip())
+        detail = compact_attempt_error(reason) or CAPACITY_WAIT_ERROR
+        logger.info("worker %s parks %s for %.0f s: %s", self.worker_id, item.id, delay_seconds, detail)
+        attempts = recorded_attempt_metadata(
+            item, item.attempt_count, RolloutAttempt("deferred", error=detail, ended_at=now)
+        )
         try:
             self.queue.give_back(
                 EVALUATIONS_QUEUE,
                 item.id,
                 self.worker_id,
-                available_at=self.queue.current_time() + delay_seconds,
+                available_at=now + delay_seconds,
                 error=CAPACITY_WAIT_ERROR,
                 deferred=True,
                 claim=item,
                 final=True,
-                metadata={RETRY_WAIT_METADATA: True},
+                metadata={RETRY_WAIT_METADATA: True, ATTEMPTS_METADATA: attempts},
             )
         except WorkLeaseLostError:
             logger.warning("worker %s lost %s", self.worker_id, item.id)
+
+    def give_back_stopped(self, item: WorkItem) -> None:
+        """Give ``item`` back because this worker is stopping, recording the attempt in ``ATTEMPTS_METADATA``."""
+        attempts = recorded_attempt_metadata(
+            item,
+            item.attempt_count,
+            RolloutAttempt("stopped", error="the worker stopped", ended_at=self.queue.current_time()),
+        )
+        try:
+            self.queue.give_back(
+                EVALUATIONS_QUEUE,
+                item.id,
+                self.worker_id,
+                claim=item,
+                metadata={ATTEMPTS_METADATA: attempts},
+            )
+        except WorkLeaseLostError:
+            logger.warning("worker %s lost %s", self.worker_id, item.id)
+
+    def give_back_handed_back(self, item: WorkItem, reason: str, metadata: Mapping[str, JsonValue]) -> None:
+        """Give ``item`` back for a sandbox handoff, recording the attempt in ``ATTEMPTS_METADATA``."""
+        detail = compact_attempt_error(reason) or "the worker handed the attempt back"
+        attempts = recorded_attempt_metadata(
+            item,
+            item.attempt_count,
+            RolloutAttempt("handed_back", error=detail, ended_at=self.queue.current_time()),
+        )
+        super().give_back_handed_back(item, reason, {**metadata, ATTEMPTS_METADATA: attempts})
+
+    def fail(
+        self, item: WorkItem, error: str, *, retryable: bool, metadata: Mapping[str, JsonValue] | None = None
+    ) -> None:
+        """Fail ``item`` and record the attempt's failure and cause in ``ATTEMPTS_METADATA`` in the same change."""
+        detail = compact_attempt_error(error) or "the work item failed"
+        updated = dict(metadata or {})
+        cause_record = updated.get(FAILURE_CAUSE_METADATA)
+        cause = OTHER_FAILURE_CAUSE
+        if (
+            isinstance(cause_record, Mapping)
+            and cause_record.get("attempt") == item.attempt_count
+            and isinstance(cause_record.get("cause"), str)
+            and cause_record["cause"] in ROLLOUT_FAILURE_CAUSES
+        ):
+            cause = cause_record["cause"]
+        updated[ATTEMPTS_METADATA] = recorded_attempt_metadata(
+            item,
+            item.attempt_count,
+            RolloutAttempt("failed", error=detail, cause=cause, ended_at=self.queue.current_time()),
+        )
+        super().fail(item, error, retryable=retryable, metadata=updated)
 
     def served_candidate(
         self, rollout: EvaluationRollout, lease_lost: threading.Event, attempt: int

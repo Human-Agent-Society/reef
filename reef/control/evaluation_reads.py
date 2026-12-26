@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from typing import Any, cast
 
 from reef.control.evaluation_progress import (
+    current_rollout_attempt,
     evaluation_progress,
     rollout_cancelled,
     rollout_ended,
@@ -38,6 +39,7 @@ from reef.core.work.evaluation import (
     agent_calls_kept,
     item_position,
     preparation_id,
+    rollout_attempts,
     rollout_item_id,
     template_item_id,
 )
@@ -131,6 +133,74 @@ SINGLE_ROLLOUT_READS = 256
 def agent_counts(totals: RolloutCallTotals) -> dict[int, int]:
     """The number of agent calls of each attempt in ``totals``, by attempt, as ``agent_calls_kept`` reads them."""
     return {attempt: found.count for (attempt, caller), found in totals.items() if caller == "agent"}
+
+
+def rollout_attempt_views(item: WorkItem) -> list[dict[str, JsonValue]]:
+    """The per-attempt history of ``item``, ordered from attempt 1 to ``item.attempt_count``.
+
+    Each entry has ``{attempt, outcome, error, cause, score, trial_exception, ended_at}``. Recorded entries come from
+    ``ATTEMPTS_METADATA``; the latest attempt falls back to ``item``'s current state when running or not yet archived.
+    Earlier unrecorded attempts on an older item read as ``deferred`` when ``deferred_attempt_count`` accounts for all
+    of them, and ``unknown`` otherwise.
+    """
+    if item.attempt_count < 1:
+        return []
+    recorded = rollout_attempts(item)
+    current = None if item.attempt_count in recorded else current_rollout_attempt(item)
+    if item.state in ("assigned", "running"):
+        latest_outcome: str | None = "running"
+    elif item.attempt_count in recorded:
+        latest_outcome = recorded[item.attempt_count].outcome
+    elif current is not None:
+        latest_outcome = current.outcome
+    else:
+        latest_outcome = None
+    all_earlier_deferred = item.deferred_attempt_count == item.attempt_count or (
+        item.deferred_attempt_count == item.attempt_count - 1 and latest_outcome != "deferred"
+    )
+    entries: list[dict[str, JsonValue]] = []
+    for number in range(1, item.attempt_count + 1):
+        if number == item.attempt_count and item.state in ("assigned", "running"):
+            entries.append(
+                {
+                    "attempt": number,
+                    "outcome": "running",
+                    "error": None,
+                    "cause": None,
+                    "score": None,
+                    "trial_exception": None,
+                    "ended_at": None,
+                }
+            )
+            continue
+        record = recorded.get(number)
+        if record is None and number == item.attempt_count:
+            record = current
+        if record is not None:
+            entries.append(
+                {
+                    "attempt": number,
+                    "outcome": record.outcome,
+                    "error": record.error,
+                    "cause": record.cause,
+                    "score": None if record.score is None else record.score.to_json(),
+                    "trial_exception": record.trial_exception,
+                    "ended_at": record.ended_at,
+                }
+            )
+        else:
+            entries.append(
+                {
+                    "attempt": number,
+                    "outcome": "deferred" if all_earlier_deferred else "unknown",
+                    "error": None,
+                    "cause": None,
+                    "score": None,
+                    "trial_exception": None,
+                    "ended_at": None,
+                }
+            )
+    return entries
 
 
 def evaluation_summary(view: Mapping[str, object]) -> dict[str, object]:
@@ -422,6 +492,7 @@ class EvaluationReads(EvaluationCallReads):
                 "attempt_count": item.attempt_count,
                 "stopped_attempt_count": item.stopped_attempt_count,
                 "deferred_attempt_count": item.deferred_attempt_count,
+                "attempts": rollout_attempt_views(item),
                 "started_at": item.started_at,
                 "ended_at": None if waits else item.ended_at,
                 "score": None if result is None else result.score.to_json(),
@@ -454,6 +525,7 @@ class EvaluationReads(EvaluationCallReads):
                 "attempt_count": 0,
                 "stopped_attempt_count": 0,
                 "deferred_attempt_count": 0,
+                "attempts": [],
                 "started_at": None,
                 "ended_at": None,
                 "score": None,
@@ -499,6 +571,12 @@ class EvaluationReads(EvaluationCallReads):
             of_rollout = kept.get((view["task_index"], view["repeat"]), {})
             latest = of_rollout.get((view["attempt_count"], "agent"))
             view["latest_calls"] = None if latest is None else latest.to_json()
+            for attempt_view in view["attempts"]:
+                attempt_number = attempt_view["attempt"]
+                attempt_calls = of_rollout.get((attempt_number, "agent"))
+                attempt_verifier = of_rollout.get((attempt_number, "verifier"))
+                attempt_view["calls"] = None if attempt_calls is None else attempt_calls.to_json()
+                attempt_view["verifier_calls"] = None if attempt_verifier is None else attempt_verifier.to_json()
             for caller, field in fields:
                 parts = [found for (_, of_caller), found in of_rollout.items() if of_caller == caller]
                 view[field] = (
