@@ -349,10 +349,8 @@ class EvaluationAdmission:
         replaces = (
             current.components.loaded_component is not None and served.artifact_id != current.serving_artifact_id()
         )
-        config_changes = (
-            current.serving_config_refusal is None and dict(serving_config or {}) != current.served_serving_config()
-        )
-        if replaces or config_changes:
+        config_changes = dict(serving_config or {}) != current.served_serving_config()
+        if current.serving_config_refusal is None and (replaces or config_changes):
             raise self.model_not_ready(current)
 
     def model_not_ready(self, current: Scenario) -> ModelNotReadyError:

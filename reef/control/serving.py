@@ -154,6 +154,11 @@ class ScenarioServing(RoundActivation):
         active_id = min(served, key=lambda artifact_id: (-served[artifact_id], artifact_id))
         with self.registry.lock_for(scenario):
             current = self.registry.require(scenario)
+            if current.serving_config_refusal is not None:
+                raise ValueError(
+                    f"scenario {scenario!r} cannot change served artifacts: its stored serving config is refused "
+                    f"({current.serving_config_refusal})"
+                )
             name = current.artifact_snapshot(active_id, component)[0]
             for artifact_id in served:
                 current.artifact_snapshot(artifact_id, name)

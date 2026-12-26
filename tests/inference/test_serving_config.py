@@ -346,6 +346,10 @@ def test_refused_stored_serving_config_preserves_live_route_and_blocks_default_f
         with pytest.raises(ValueError, match="stored serving config is refused"):
             restarted.serving.redeploy("math")
 
+        active_artifact = scenario.serving_artifact_id()
+        with pytest.raises(ValueError, match="stored serving config is refused"):
+            restarted.serving.set_served("math", {active_artifact: 100})
+
         from reef.control.api.app import assemble_evaluations
 
         eval_settings = ArtifactEvaluationSettings(harness={"name": "claude-code"})

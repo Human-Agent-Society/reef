@@ -496,7 +496,7 @@ def test_a_route_stays_while_its_version_and_its_serving_config_are_the_ones_of_
             with pytest.raises(ModelNotReadyError, match=f"does not serve its active artifact {active} yet"):
                 admission.check_model_stays(current, served, {})
     refused = Mock(
-        serving_artifact_id=lambda: "version-1",
+        serving_artifact_id=lambda: "version-2",
         served_serving_config=dict,
         serving_config_refusal="refused field",
     )
