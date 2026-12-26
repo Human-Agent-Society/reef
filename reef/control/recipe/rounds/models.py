@@ -11,7 +11,7 @@ import hashlib
 import math
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Literal, get_args
 
 from reef.core.errors import RequestStatusError
@@ -514,7 +514,10 @@ class RecipeRun:
     ``stopped`` (a person stopped it) or ``failed``. ``reason`` explains an ended run, and is None while it runs.
     ``name`` and ``version`` are the non-empty ones of the manifest. ``started_at`` and ``ended_at`` are finite Unix
     times in seconds, and ``ended_at`` is None while the run runs. These four are None in a run of a release that did
-    not keep them.
+    not keep them. ``deadline`` is the finite Unix time at which the run ends, or None for a run without one.
+    ``ended_commit`` is the scenario's commit number, an integer from 0, when the run ended: what a later commit activates
+    is no result of the run. None while it runs, and for a run of a release that did not keep it. ``labels`` are strings by name that the caller of the start gave (``reef.core.labels.check_labels``): Reef keeps and answers
+    them, and the scripts do not see them.
     Purpose: ``ScenarioRecipeRuns`` keeps it; the run routes answer it, and the round loop runs the running one.
     """
 
@@ -531,6 +534,9 @@ class RecipeRun:
     version: str | None = None
     started_at: float | None = None
     ended_at: float | None = None
+    deadline: float | None = None
+    ended_commit: int | None = None
+    labels: dict[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if not RUN_ID_PATTERN.fullmatch(self.run_id):
@@ -545,8 +551,11 @@ class RecipeRun:
             raise RoundStoreError("a run's name and version are non-empty texts or None")
         check_time(self.started_at, "started_at")
         check_time(self.ended_at, "ended_at")
+        check_time(self.deadline, "deadline")
         if self.state == "running" and self.ended_at is not None:
             raise RoundStoreError("a run that runs has no ended_at")
+        if self.ended_commit is not None and (self.state == "running" or self.ended_commit < 0):
+            raise RoundStoreError("a run's ended_commit is an integer from 0, and only an ended run has one")
 
     def document(self) -> dict[str, JsonValue]:
         """The run as the JSON object that the store keeps and the run routes answer."""
@@ -561,6 +570,9 @@ class RecipeRun:
             "reason": self.reason,
             "started_at": self.started_at,
             "ended_at": self.ended_at,
+            "ended_commit": self.ended_commit,
+            "deadline": self.deadline,
+            "labels": dict(self.labels),
             "actions": list(self.actions),
             "objectives": list(self.objectives),
             "report_schema": None if self.report_schema is None else object_copy(self.report_schema),
@@ -576,6 +588,10 @@ class RecipeRun:
         report_schema = document.get("report_schema")
         if report_schema is not None and not isinstance(report_schema, dict):
             raise RoundStoreError("a stored run's report_schema is an object or null")
+        ended_commit = document.get("ended_commit")
+        labels = document.get("labels", {})
+        if not isinstance(labels, dict) or not all(isinstance(value, str) for value in labels.values()):
+            raise RoundStoreError("a stored run's labels are an object of strings")
         return cls(
             run_id=str(document["run_id"]),
             source=str(document["source"]),
@@ -592,6 +608,9 @@ class RecipeRun:
             version=optional_text(document.get("version")),
             started_at=optional_time(document.get("started_at")),
             ended_at=optional_time(document.get("ended_at")),
+            deadline=optional_time(document.get("deadline")),
+            ended_commit=None if ended_commit is None else require_int(ended_commit),
+            labels={name: str(value) for name, value in labels.items()},
         )
 
 

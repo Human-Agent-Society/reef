@@ -8,6 +8,8 @@ the scenario's store before a script's call to the served model or to a named mo
 
 from __future__ import annotations
 
+import time
+
 from reef.control.recipe.rounds.models import RUNS_STORE_NAME, RoundRecord
 from reef.control.recipe.rounds.store import read_newest_rounds, read_run
 from reef.core.errors import RequestStatusError
@@ -26,11 +28,14 @@ class RoundClosedError(RequestStatusError):
 def current_round(store: StateStoreReads, credential: RoundCredential) -> RoundRecord:
     """The current record of the credential's run in ``store``, the scenario's store of recipe runs.
 
-    ``RoundClosedError`` when the run does not run, or its current record has another round or attempt than the
-    credential. The caller checks the stage (``require_stage``)."""
+    ``RoundClosedError`` when the run does not run, its deadline passed, or its current record has another round or
+    attempt than the credential. The deadline counts here at once, also before the round loop ends the run. The
+    caller checks the stage (``require_stage``)."""
     run = read_run(store, credential.run_id)
     if run is None or run.state != "running":
         raise RoundClosedError(f"recipe run {credential.run_id} does not run")
+    if run.deadline is not None and time.time() > run.deadline:
+        raise RoundClosedError(f"the deadline of recipe run {credential.run_id} passed")
     record = next(iter(read_newest_rounds(store, credential.run_id, 1)), None)
     if record is None or (record.round, record.attempt) != (credential.round, credential.attempt):
         raise RoundClosedError(f"round {credential.round}, attempt {credential.attempt} is not the current round")

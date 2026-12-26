@@ -14,8 +14,6 @@ scenario retires its evaluations with its records.
 from __future__ import annotations
 
 import math
-import re
-import unicodedata
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from contextlib import AbstractContextManager
@@ -95,48 +93,6 @@ def check_evaluation_start_id(start_id: object) -> str:
     ):
         raise ValueError("start_id must be a non-empty string of at most 256 characters without NUL or surrogates")
     return start_id
-
-
-#: The most labels that a caller gives one evaluation.
-MAX_EVALUATION_LABELS = 16
-#: The name of an evaluation label. It has no ``:``, ``=`` or ``/``.
-EVALUATION_LABEL_NAME = re.compile(r"[a-z0-9][a-z0-9_.-]{0,63}")
-#: The most characters of the value of an evaluation label.
-MAX_EVALUATION_LABEL_CHARACTERS = 256
-
-
-def check_evaluation_labels(labels: object) -> dict[str, str]:
-    """Return ``labels`` as a dict if a caller can start an evaluation with them; else raise ``ValueError``.
-
-    They are a mapping of at most ``MAX_EVALUATION_LABELS`` entries. Each name is a string that
-    ``EVALUATION_LABEL_NAME`` matches in full. Each value is a string of 1 to ``MAX_EVALUATION_LABEL_CHARACTERS``
-    characters that is not only whitespace and has no control character, line or paragraph separator, or surrogate
-    (Unicode categories Cc, Zl, Zp and Cs). The check changes no name and no value.
-
-    Purpose: control checks the labels of a request with it before it stores them. A read of a stored evaluation does
-    not, so a later Reef can raise these limits while an older one still reads the evaluations.
-    """
-    if not isinstance(labels, Mapping):
-        raise ValueError("labels must be an object of strings")
-    if len(labels) > MAX_EVALUATION_LABELS:
-        raise ValueError(f"an evaluation has at most {MAX_EVALUATION_LABELS} labels")
-    for name, value in labels.items():
-        if not isinstance(name, str) or EVALUATION_LABEL_NAME.fullmatch(name) is None:
-            raise ValueError(
-                f"the label name {name!r:.80} is not 1 to 64 lowercase letters, digits, '_', '.' or '-', "
-                "with a letter or a digit first"
-            )
-        if (
-            not isinstance(value, str)
-            or not value.strip()
-            or len(value) > MAX_EVALUATION_LABEL_CHARACTERS
-            or any(unicodedata.category(character) in ("Cc", "Cs", "Zl", "Zp") for character in value)
-        ):
-            raise ValueError(
-                f"the label {name!r} needs one line of 1 to {MAX_EVALUATION_LABEL_CHARACTERS} characters, not all "
-                "spaces and without a control character such as a tab"
-            )
-    return dict(labels)
 
 
 @dataclass(frozen=True)
@@ -341,7 +297,7 @@ class EvaluationStore(ABC):
         labels: Mapping[str, str] | None = None,
     ) -> StoredEvaluation:
         """Save a new evaluation in ``state``, started by ``recipe_call`` or by a client (None), and return it.
-        ``served_artifact_id`` is as in ``StoredEvaluation``. ``labels`` are labels that ``check_evaluation_labels``
+        ``served_artifact_id`` is as in ``StoredEvaluation``. ``labels`` are labels that ``check_labels``
         returned, or None for no label; they are saved in the same transaction.
         Raise ValueError for a duplicate evaluation ID."""
 
@@ -466,7 +422,7 @@ class KeyedEvaluationStore(EvaluationStore):
         start: EvaluationStart | None = None,
     ) -> StoredEvaluation:
         """Save a new evaluation in ``state``, started by ``recipe_call`` or by a client (None), and return it.
-        ``served_artifact_id`` is as in ``StoredEvaluation``. ``labels`` are labels that ``check_evaluation_labels``
+        ``served_artifact_id`` is as in ``StoredEvaluation``. ``labels`` are labels that ``check_labels``
         returned, or None for no label; they are saved in the same transaction.
 
         With ``start``, reserve its ID and save the first work item in the same transaction.

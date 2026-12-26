@@ -17,7 +17,7 @@ import json
 import threading
 import time
 import uuid
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import replace
 from typing import get_args
 
@@ -169,10 +169,13 @@ class ScenarioRecipeRuns:
         report_schema: dict[str, JsonValue] | None = None,
         name: str | None = None,
         version: str | None = None,
+        deadline: float | None = None,
+        labels: Mapping[str, str] | None = None,
     ) -> RecipeRun:
         """Start a run of the recipe source ``source``, which trains the component ``target``, with ``config``, and
         permits ``src`` the ``actions`` and the ``objectives``. While it runs, Reef takes only reports that match
         ``report_schema``, or every report for None. ``name`` and ``version`` are those of the recipe's manifest.
+        The round loop ends the run at ``deadline``, a Unix time. ``labels`` are checked labels of the caller.
         ``RunConflictError`` while a run runs."""
         self.require_no_run()
         run = RecipeRun(
@@ -186,15 +189,20 @@ class ScenarioRecipeRuns:
             name=name,
             version=version,
             started_at=time.time(),
+            deadline=deadline,
+            labels=dict(labels or {}),
         )
         return self.write(run)
 
-    def end(self, run: RecipeRun, state: RunState, reason: str) -> RecipeRun:
-        """End ``run``, the run that runs, in ``state`` with ``reason``; ``RunConflictError`` for a run that ended."""
+    def end(self, run: RecipeRun, state: RunState, reason: str, *, commit_number: int | None = None) -> RecipeRun:
+        """End ``run``, the run that runs, in ``state`` with ``reason``; ``RunConflictError`` for a run that ended.
+        ``commit_number`` is the scenario's present one."""
         stored = self.read(run.run_id)
         if stored is None or stored.state != "running":
             raise RunConflictError(f"recipe run {run.run_id} does not run")
-        return self.write(replace(stored, state=state, reason=reason, ended_at=time.time()))
+        return self.write(
+            replace(stored, state=state, reason=reason, ended_at=time.time(), ended_commit=commit_number)
+        )
 
     def write(self, run: RecipeRun) -> RecipeRun:
         """Index ``run`` as open, store it under its ID, and return it. The index entry comes first: a stop between the
