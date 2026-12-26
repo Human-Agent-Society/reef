@@ -39,6 +39,7 @@ from reef.control.scenario.live_objects import ServedEndpoint, close_runtimes, d
 from reef.control.workers.serving import ServingWorker
 from reef.core.closing import CloseErrors, close_after_failure
 from reef.core.http.auth import RequestAuthorizer, evaluation_token_for
+from reef.core.http.cors import configure_browser_access
 from reef.core.http.web import service_application
 from reef.data.app import create_data_app
 from reef.data.transport import configure_queue_transport, data_queue_settings
@@ -169,6 +170,7 @@ class InferenceApp(ServiceApp):
                 evaluation_tokens=evaluation_token_for(settings.tokens),
                 authorizer=authorizer,
             )
+            configure_browser_access(app, settings.console_origins)
             add_inference_routes(
                 app,
                 deployment_replica(
@@ -367,6 +369,7 @@ class TrainingApp(ServiceApp):
             for worker in (*workers, *check_workers):
                 worker.start()
             app = service_application(settings.tokens, authorizer=authorizer)
+            configure_browser_access(app, settings.console_origins)
         except BaseException:
             close_after_failure(close_training)
             raise
@@ -405,6 +408,7 @@ class QueueServiceApp(ServiceApp):
             return workers_ref[0].health()
 
         app = service_application(settings.tokens, health_check=health_check, authorizer=authorizer)
+        configure_browser_access(app, settings.console_origins)
         dispatcher = build_dispatcher(settings, environ=environ, components=frozenset({self.name}))
         workers_ref.append(dispatcher.workers)
 

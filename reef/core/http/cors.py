@@ -18,11 +18,10 @@ def configure_browser_access(app: web.Application, origins: Iterable[str]) -> No
     Streamed responses prepare headers inside their handler, so CORS headers
     are attached with on_response_prepare, including for authentication errors.
     Unlisted browser origins are refused, in the JSON error body, before a handler can change state.
+    When ``origins`` is empty, every request with an Origin header is refused.
     Non-browser clients without an Origin header retain their existing behavior.
     """
     allowed = frozenset(console_origins(origins))
-    if not allowed:
-        return
 
     @web.middleware
     async def browser_access(request: web.Request, handler):
