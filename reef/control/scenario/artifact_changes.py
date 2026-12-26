@@ -353,10 +353,12 @@ class ArtifactChanges:
         component as the active selection binds it. Its parent is the chain
         tip, and it is published beside the chain, as an import is. The
         component's admission checks run on the local tree first. The
-        component's trainer then takes the snapshot as its training start (``Trainer.start_from``).
-        The ``"sync"`` record lands with ``metrics``, and inference loads the snapshot after it. The active selection
-        moves to it last; a crash before the record leaves the active selection
-        that the log names. The chain tip and the activation rule stay.
+        ``"sync"`` record lands with ``metrics`` first, then inference loads
+        the snapshot, the active selection moves to it, and the component's
+        trainer takes it as its training start (``Trainer.start_from``); a
+        crash or failed store before the record leaves both the active
+        selection and the training start unchanged. The chain tip and the
+        activation rule stay.
 
         ``expected_selection`` names every active component artifact used for the merge. Raise ``ArtifactConflictError``, and change nothing, while
         a step holds job data or a training job runs (the step was prepared
@@ -388,6 +390,7 @@ class ArtifactChanges:
             staged = self.artifacts.stage_publication(
                 next_commit_number, SavedArtifactPublication(artifact, component), checkpoint
             )
+            record: CommitRecord | None = None
             try:
                 # Published beside the chain: the chain tip and the backend head stay.
                 published_ref = self.commits.repository.publish(
@@ -401,23 +404,46 @@ class ArtifactChanges:
                 )
                 # The trainer reads its own component of the snapshot, and no other component's files.
                 published = self.commits.repository.snapshot(published_ref)
-                component_trainer.trainer.start_from(
-                    training_start(component_trainer, published, single=self.artifacts.binding.components.single)
-                )
-                record = self.append_operation_record(
-                    "sync",
-                    published_ref,
-                    component=None if self.artifacts.binding.components.single else component,
-                    components=self.artifacts.recorded_components(published, published_ref.revision),
-                    metrics=metrics,
-                )
+                start = training_start(component_trainer, published, single=self.artifacts.binding.components.single)
+                # Hold the trainer lock across record persistence and activation so reserve_job cannot interleave.
+                with component_trainer.trainer.starting_from(start):
+                    try:
+                        record = self.append_operation_record(
+                            "sync",
+                            published_ref,
+                            component=None if self.artifacts.binding.components.single else component,
+                            components=self.artifacts.recorded_components(published, published_ref.revision),
+                            metrics=metrics,
+                        )
+                    except Exception:
+                        # A lost append acknowledgment can leave the sync record on file: reconcile it before
+                        # releasing the trainer lock so history, active selection, and trainer stay aligned.
+                        reconciled = next(
+                            (
+                                row
+                                for row in self.commits.store.history()
+                                if row.commit_number == next_commit_number
+                                and row.operation == "sync"
+                                and row.snapshot == published_ref
+                            ),
+                            None,
+                        )
+                        if reconciled is None:
+                            raise
+                        record = reconciled
+                    self.commits.repository.activate(published_ref, expected=current_ref)
+                    self.commits.advance_to(record)
             except Exception:
+                if record is not None:
+                    logger.exception(
+                        "scenario %s: the change of the trainer to the training start of commit %d did not end",
+                        self.commits.name,
+                        record.commit_number,
+                    )
                 # A lost append acknowledgment can leave the record on file: its bytes must survive for the retry.
-                if not any(row.snapshot == staged.ref for row in self.commits.store.history()):
+                elif not any(row.snapshot == staged.ref for row in self.commits.store.history()):
                     self.commits.repository.discard(staged)
                 raise
-            self.commits.repository.activate(published_ref, expected=current_ref)
-            self.commits.advance_to(record)
             return ComponentArtifact(
                 component,
                 self.artifacts.snapshot_manifest(published).artifact_id(component, published_ref.revision),

@@ -7,7 +7,8 @@ harness training component. A request is consumed in a commit before the trainer
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from threading import Lock
 from typing import Any
@@ -308,6 +309,20 @@ class Trainer(TrainerJobsBase):
         with self._lock:
             if self.pending_commit is not None:
                 raise CommitPendingError("cannot set the training start while a training result waits for its commit")
+            loop_state = JobLoopState.from_dict(self._state)
+            self._state = self.job_loop_required().started_from(loop_state, start).to_dict()
+
+    @contextmanager
+    def starting_from(self, start: str) -> Iterator[None]:
+        """Hold the trainer while the caller's block stores the start record, then take ``start``.
+
+        Raise ``CommitPendingError`` before the block while a commit is in preparation. When the block raises, the
+        trainer does not change. The block must not call a method of the trainer that takes its lock.
+        """
+        with self._lock:
+            if self.pending_commit is not None:
+                raise CommitPendingError("cannot set the training start while a training result waits for its commit")
+            yield
             loop_state = JobLoopState.from_dict(self._state)
             self._state = self.job_loop_required().started_from(loop_state, start).to_dict()
 
