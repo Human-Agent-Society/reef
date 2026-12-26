@@ -98,6 +98,24 @@ def _repeated_keys(node: yaml.Node, path: str = "") -> list[str]:
     return repeated
 
 
+_SCALAR_ERROR_REASONS = {
+    "tag:yaml.org,2002:int": "invalid integer value",
+    "tag:yaml.org,2002:float": "invalid float value",
+}
+
+
+def _safe_constructor_reason(node: yaml.Node, exc: Exception) -> str:
+    """Return a constructor error reason without echoing raw scalar text."""
+    if node.tag in _SCALAR_ERROR_REASONS:
+        return _SCALAR_ERROR_REASONS[node.tag]
+    reason = str(exc)
+    if isinstance(node, yaml.ScalarNode):
+        raw = node.value.strip()
+        if raw and raw in reason:
+            return "invalid scalar value"
+    return reason
+
+
 class _MarkedSafeLoader(yaml.SafeLoader):
     """``yaml.SafeLoader`` that turns scalar construction ``ValueError``s into marked YAML errors."""
 
@@ -105,7 +123,8 @@ class _MarkedSafeLoader(yaml.SafeLoader):
         try:
             return super().construct_object(node, deep=deep)
         except (ValueError, OverflowError) as exc:
-            raise yaml.constructor.ConstructorError(None, None, str(exc), node.start_mark) from exc
+            reason = _safe_constructor_reason(node, exc)
+            raise yaml.constructor.ConstructorError(None, None, reason, node.start_mark) from exc
 
 
 def _load_yaml_document(handle: Any) -> tuple[Any, list[str]]:

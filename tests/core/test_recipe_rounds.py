@@ -263,6 +263,31 @@ def test_load_config_reports_invalid_unquoted_yaml_date_as_config_error(tmp_path
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize(
+    ("tagged_scalar", "secret", "expected_reason"),
+    [
+        ("!!float hunter2_secret", "hunter2_secret", "invalid float value"),
+        ("!!int token_secret_99", "token_secret_99", "invalid integer value"),
+    ],
+)
+def test_invalid_tagged_scalar_does_not_echo_value(tmp_path, tagged_scalar, secret, expected_reason):
+    from reef.config.loading import load_config
+    from reef.core.errors import DeployConfigError
+
+    manifest_text = MANIFEST.replace("gpu_hours: 200", f"gpu_hours: {tagged_scalar}", 1)
+    directory = recipe_directory(tmp_path / "recipe_case", manifest_text)
+    with pytest.raises(RecipeManifestError, match=re.escape(expected_reason)) as caught:
+        read_recipe_manifest(directory)
+    assert secret not in str(caught.value)
+
+    config_path = tmp_path / "stack.yaml"
+    config_path.write_text(f"reef:\n  value: {tagged_scalar}\n", encoding="utf-8")
+    with pytest.raises(DeployConfigError, match=re.escape(expected_reason)) as config_caught:
+        load_config(config_path)
+    assert secret not in str(config_caught.value)
+
+
+@pytest.mark.unit
 def test_a_round_task_is_a_harbor_task_with_a_separate_verifier(tmp_path):
     directory = recipe_directory(tmp_path)
     manifest = read_recipe_manifest(directory)
