@@ -641,6 +641,7 @@ def test_the_capture_proxy_tags_calls_live_and_drains_each_capture_with_its_tags
         proxy.tags.pop("trial")
         first = [(capture["receipt"], capture["tags"]) for capture in proxy.drain()]
         assert proxy.drain() == []
+        assert proxy.store.snapshot() == []
         call()
         second = [(capture["receipt"], capture["tags"]) for capture in proxy.drain()]
     finally:

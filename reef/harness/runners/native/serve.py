@@ -272,6 +272,7 @@ class Server(ServeState, ArtifactUpdateListener):
             self.scenario,
             self.token,
             tags={"artifact_id": artifact_id} if artifact_id else {},
+            keeps_bodies=False,
         )
         try:
             self._proxy.start()
