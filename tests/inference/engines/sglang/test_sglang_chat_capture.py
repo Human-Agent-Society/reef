@@ -1784,3 +1784,231 @@ def test_a_handler_that_does_not_split_reasoning_keeps_the_raw_tags_in_the_conte
         }
 
     asyncio.run(run())
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("detector_cls_name", ["Qwen25Detector", "HermesDetector", "MistralDetector"])
+def test_sglang_streaming_tool_parser_coalesces_deep_json_arguments_in_logarithmic_calls(
+    detector_cls_name: str,
+) -> None:
+    from reef.inference.engines.sglang.chat import SGLangStreamingToolParser
+
+    detector_type = type(detector_cls_name, (), {})
+
+    class FakeBaseJsonParser:
+        def __init__(self) -> None:
+            self.detector = detector_type()
+            if detector_cls_name == "MistralDetector":
+                self.detector.bot_token = "[TOOL_CALLS] ["
+                self.detector.eot_token = "]"
+                self.detector.tool_call_separator = ", "
+            elif detector_cls_name == "HermesDetector":
+                self.detector.bot_token = "<tool_call>"
+                self.detector.eot_token = "</tool_call>"
+                self.detector.tool_call_separator = ""
+            else:
+                self.detector.bot_token = "<tool_call>\n"
+                self.detector.eot_token = "\n</tool_call>"
+                self.detector.tool_call_separator = "\n"
+            self.detector._buffer = ""
+            self.detector.current_tool_id = -1
+            self.detector.current_tool_name_sent = False
+            self.calls_made = 0
+            self.sent_len = 0
+
+        def parse_stream_chunk(self, chunk: str) -> tuple[str, list[SimpleNamespace]]:
+            self.calls_made += 1
+            self.detector._buffer += chunk
+            buf = self.detector._buffer
+            bot = self.detector.bot_token
+            eot = self.detector.eot_token
+            if bot not in buf:
+                if not any(bot.startswith(buf[-k:]) for k in range(1, min(len(buf), len(bot)) + 1)):
+                    self.detector._buffer = ""
+                    return buf, []
+                return "", []
+            bot_pos = buf.find(bot)
+            if bot_pos > 0:
+                visible = buf[:bot_pos]
+                self.detector._buffer = buf[bot_pos:]
+                return visible, []
+            body = buf[len(bot) :]
+            if not self.detector.current_tool_name_sent:
+                if '"arguments":' not in body:
+                    return "", []
+                self.detector.current_tool_id = 0
+                self.detector.current_tool_name_sent = True
+                return "", [SimpleNamespace(tool_index=0, name="write_file", parameters="")]
+            args_start = body.find('"arguments":') + len('"arguments":')
+            args_part = body[args_start:].lstrip()
+            if eot and body.endswith(eot):
+                raw_json = body[: -len(eot)].strip()
+                try:
+                    parsed = json.loads(raw_json)
+                except json.JSONDecodeError:
+                    parsed = None
+                if isinstance(parsed, dict):
+                    full_args = json.dumps(parsed["arguments"], ensure_ascii=False)
+                    diff = full_args[self.sent_len :]
+                    self.sent_len = len(full_args)
+                    self.detector._buffer = ""
+                    self.detector.current_tool_name_sent = False
+                    self.detector.current_tool_id += 1
+                    return "", [SimpleNamespace(tool_index=0, name=None, parameters=diff)]
+            # Emit conservative prefix well inside the open arguments JSON object.
+            safe = args_part[: max(0, len(args_part) - 20)]
+            if len(safe) > self.sent_len:
+                diff = safe[self.sent_len :]
+                self.sent_len = len(safe)
+                return "", [SimpleNamespace(tool_index=0, name=None, parameters=diff)]
+            return "", []
+
+    content_body = ('line = {"nested": "}\\n</tool_call>"}\n' * 160)[:4000]
+    call_json = json.dumps(
+        {"name": "write_file", "arguments": {"path": "main.py", "content": content_body, "meta": {"ok": True}}}
+    )
+    if detector_cls_name == "MistralDetector":
+        stream_text = f"Preface {{ text\n[TOOL_CALLS] [{call_json}]"
+    elif detector_cls_name == "HermesDetector":
+        stream_text = f"Preface {{ text\n<tool_call>{call_json}</tool_call>"
+    else:
+        stream_text = f"Preface {{ text\n<tool_call>\n{call_json}\n</tool_call>"
+
+    raw = FakeBaseJsonParser()
+    wrapped_inner = FakeBaseJsonParser()
+    wrapped = SGLangStreamingToolParser(wrapped_inner)
+
+    raw_visible: list[str] = []
+    raw_args: list[str] = []
+    wrapped_visible: list[str] = []
+    wrapped_args: list[str] = []
+    wrapped_names: list[str] = []
+
+    pieces = [stream_text[offset : offset + 4] for offset in range(0, len(stream_text), 4)]
+    for piece in pieces:
+        v0, d0 = raw.parse_stream_chunk(piece)
+        if v0:
+            raw_visible.append(v0)
+        for item in d0:
+            raw_args.append(item.parameters)
+
+        v1, d1 = wrapped.parse_stream_chunk(piece)
+        if v1:
+            wrapped_visible.append(v1)
+        for call in d1:
+            if call.name:
+                wrapped_names.append(call.name)
+            wrapped_args.append(call.arguments)
+
+    assert "".join(wrapped_visible) == "".join(raw_visible) == "Preface { text\n"
+    assert wrapped_names == ["write_file"]
+    assert json.loads("".join(wrapped_args)) == json.loads("".join(raw_args))
+    # Over 1,000 four-character chunks, 1/16 geometric coalescing invokes the underlying parser < 120 times.
+    assert raw.calls_made == len(pieces) > 1000
+    assert wrapped_inner.calls_made < 120
+
+
+@pytest.mark.unit
+def test_sglang_streaming_tool_parser_leaves_non_coalesced_detectors_unbuffered() -> None:
+    from reef.inference.engines.sglang.chat import SGLangStreamingToolParser
+
+    llama_type = type("Llama32Detector", (), {})
+    seen: list[str] = []
+
+    class FakeLlamaParser:
+        def __init__(self) -> None:
+            self.detector = llama_type()
+            self.detector.bot_token = ""
+            self.detector._buffer = '{"name": "write_file", "parameters": {"content": "'
+
+        def parse_stream_chunk(self, chunk: str) -> tuple[str, list[SimpleNamespace]]:
+            seen.append(chunk)
+            self.detector._buffer += chunk
+            return "", []
+
+    parser = SGLangStreamingToolParser(FakeLlamaParser())
+    for token in ("aaaa", "bbbb", "cccc"):
+        parser.parse_stream_chunk(token)
+    assert seen == ["aaaa", "bbbb", "cccc"]
+
+
+@pytest.mark.unit
+def test_sglang_streaming_tool_parser_waits_for_name_announcement_before_coalescing() -> None:
+    from reef.inference.engines.sglang.chat import SGLangStreamingToolParser
+
+    hermes_type = type("HermesDetector", (), {})
+    chunks = [
+        'Preface<tool_call>{"name":"f","arguments":{',
+        " ",
+        " ",
+        "}}",
+        "</tool_call>",
+        '<tool_call>{"name":"g","arguments":{}}',
+        "</tool_call>",
+    ]
+
+    class ExactHermesLeadingTextParser:
+        """Exact state transition of SGLang v0.5.21 HermesDetector on leading-text + consecutive calls."""
+
+        def __init__(self) -> None:
+            self.detector = hermes_type()
+            self.detector.bot_token = "<tool_call>"
+            self.detector.eot_token = "</tool_call>"
+            self.detector._buffer = ""
+            self.detector.current_tool_name_sent = False
+            self.detector.current_tool_id = 0
+
+        def parse_stream_chunk(self, chunk: str) -> tuple[str, list[SimpleNamespace]]:
+            self.detector._buffer += chunk
+            buf = self.detector._buffer
+            if buf == "</tool_call>":
+                self.detector._buffer = ""
+                return "", []
+            start = buf.find("<tool_call>")
+            if start == -1:
+                self.detector._buffer = ""
+                return buf, []
+            if start > 0:
+                # Leading-text branch returns before announcing or consuming the buffered call.
+                visible = buf[:start]
+                self.detector._buffer = buf[start:]
+                return visible, []
+            body = buf[len("<tool_call>") :]
+            end = body.find("</tool_call>")
+            json_part = body[:end] if end != -1 else body
+            if not self.detector.current_tool_name_sent:
+                for tool_name in ("f", "g"):
+                    if f'"name":"{tool_name}"' in json_part:
+                        self.detector.current_tool_name_sent = True
+                        return "", [
+                            SimpleNamespace(tool_index=self.detector.current_tool_id, name=tool_name, parameters="")
+                        ]
+                return "", []
+            try:
+                parsed = json.loads(json_part.strip())
+            except json.JSONDecodeError:
+                return "", []
+            # Native Hermes consumes the completed JSON object and leaves any trailing tag for the next chunk.
+            self.detector._buffer = body[end + len("</tool_call>") :] if end != -1 else ""
+            self.detector.current_tool_name_sent = False
+            tool_idx = self.detector.current_tool_id
+            self.detector.current_tool_id += 1
+            return "", [
+                SimpleNamespace(
+                    tool_index=tool_idx,
+                    name=None,
+                    parameters=json.dumps(parsed["arguments"], separators=(",", ":")),
+                )
+            ]
+
+    raw = ExactHermesLeadingTextParser()
+    wrapped = SGLangStreamingToolParser(ExactHermesLeadingTextParser())
+
+    raw_events = [raw.parse_stream_chunk(piece) for piece in chunks]
+    wrapped_events = [wrapped.parse_stream_chunk(piece) for piece in chunks]
+
+    raw_visible = "".join(vis for vis, _ in raw_events)
+    wrapped_visible = "".join(vis for vis, _ in wrapped_events)
+    assert wrapped_visible == raw_visible == "Preface"
+    assert [call.name for _, calls in wrapped_events for call in calls if call.name] == ["f", "g"]
+    assert [call.arguments for _, calls in wrapped_events for call in calls if call.arguments] == ["{}", "{}"]
