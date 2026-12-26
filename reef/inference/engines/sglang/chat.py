@@ -451,7 +451,15 @@ class SGLangInferenceHandler(TokenNativeChatHandler):
             # Streaming parsers are stateful. Parse the complete sample with a
             # fresh instance for the canonical response that the record keeps.
             response = await asyncio.to_thread(self.build_stream_response, call, captured)
-            provider_response, frames = self._finish_frames(call, relay, response, chat_id, message_id, created)
+            provider_response, frames = self._finish_frames(
+                call,
+                relay,
+                response,
+                chat_id,
+                message_id,
+                created,
+                engine_finish_reason=captured.finish_reason,
+            )
             stream.record_response = provider_response
             for frame in frames:
                 yield frame
