@@ -1930,3 +1930,85 @@ def test_sglang_streaming_tool_parser_leaves_non_coalesced_detectors_unbuffered(
     for token in ("aaaa", "bbbb", "cccc"):
         parser.parse_stream_chunk(token)
     assert seen == ["aaaa", "bbbb", "cccc"]
+
+
+@pytest.mark.unit
+def test_sglang_streaming_tool_parser_waits_for_name_announcement_before_coalescing() -> None:
+    from reef.inference.engines.sglang.chat import SGLangStreamingToolParser
+
+    hermes_type = type("HermesDetector", (), {})
+    chunks = [
+        'Preface<tool_call>{"name":"f","arguments":{',
+        " ",
+        " ",
+        "}}",
+        "</tool_call>",
+        '<tool_call>{"name":"g","arguments":{}}',
+        "</tool_call>",
+    ]
+
+    class ExactHermesLeadingTextParser:
+        """Exact state transition of SGLang v0.5.21 HermesDetector on leading-text + consecutive calls."""
+
+        def __init__(self) -> None:
+            self.detector = hermes_type()
+            self.detector.bot_token = "<tool_call>"
+            self.detector.eot_token = "</tool_call>"
+            self.detector._buffer = ""
+            self.detector.current_tool_name_sent = False
+            self.detector.current_tool_id = 0
+
+        def parse_stream_chunk(self, chunk: str) -> tuple[str, list[SimpleNamespace]]:
+            self.detector._buffer += chunk
+            buf = self.detector._buffer
+            if buf == "</tool_call>":
+                self.detector._buffer = ""
+                return "", []
+            start = buf.find("<tool_call>")
+            if start == -1:
+                self.detector._buffer = ""
+                return buf, []
+            if start > 0:
+                # Leading-text branch returns before announcing or consuming the buffered call.
+                visible = buf[:start]
+                self.detector._buffer = buf[start:]
+                return visible, []
+            body = buf[len("<tool_call>") :]
+            end = body.find("</tool_call>")
+            json_part = body[:end] if end != -1 else body
+            if not self.detector.current_tool_name_sent:
+                for tool_name in ("f", "g"):
+                    if f'"name":"{tool_name}"' in json_part:
+                        self.detector.current_tool_name_sent = True
+                        return "", [
+                            SimpleNamespace(tool_index=self.detector.current_tool_id, name=tool_name, parameters="")
+                        ]
+                return "", []
+            try:
+                parsed = json.loads(json_part.strip())
+            except json.JSONDecodeError:
+                return "", []
+            # Native Hermes consumes the completed JSON object and leaves any trailing tag for the next chunk.
+            self.detector._buffer = body[end + len("</tool_call>") :] if end != -1 else ""
+            self.detector.current_tool_name_sent = False
+            tool_idx = self.detector.current_tool_id
+            self.detector.current_tool_id += 1
+            return "", [
+                SimpleNamespace(
+                    tool_index=tool_idx,
+                    name=None,
+                    parameters=json.dumps(parsed["arguments"], separators=(",", ":")),
+                )
+            ]
+
+    raw = ExactHermesLeadingTextParser()
+    wrapped = SGLangStreamingToolParser(ExactHermesLeadingTextParser())
+
+    raw_events = [raw.parse_stream_chunk(piece) for piece in chunks]
+    wrapped_events = [wrapped.parse_stream_chunk(piece) for piece in chunks]
+
+    raw_visible = "".join(vis for vis, _ in raw_events)
+    wrapped_visible = "".join(vis for vis, _ in wrapped_events)
+    assert wrapped_visible == raw_visible == "Preface"
+    assert [call.name for _, calls in wrapped_events for call in calls if call.name] == ["f", "g"]
+    assert [call.arguments for _, calls in wrapped_events for call in calls if call.arguments] == ["{}", "{}"]

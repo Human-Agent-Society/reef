@@ -252,11 +252,11 @@ class SGLangStreamingToolParser(StreamingToolParser):
     list when the index is absent.
 
     For SGLang's JSON ``BaseFormatDetector`` parsers (``Qwen25Detector``, ``HermesDetector``, ``MistralDetector``),
-    ``parse_streaming_increment`` reparses the active call from the start of ``_buffer`` on every call. While the
-    active JSON call object is at brace depth >= 2 (strictly inside nested argument values), incoming pieces cannot
-    end the call or emit visible text, so holding them until waiting text reaches 1/16 of ``len(detector._buffer)``
-    keeps total work linear in argument length while keeping call start, tool name, call end, and visible text
-    token-by-token.
+    ``parse_streaming_increment`` reparses the active call from the start of ``_buffer`` on every call. Once the
+    native detector has announced the active call's tool name (``current_tool_name_sent``) and its JSON call object
+    is at brace depth >= 2 (strictly inside nested argument values), incoming pieces cannot end the call or emit
+    visible text, so holding them until waiting text reaches 1/16 of ``len(detector._buffer)`` keeps total work
+    linear in argument length while keeping call start, tool name, call end, and visible text token-by-token.
     """
 
     def __init__(self, parser: Any) -> None:
@@ -326,7 +326,8 @@ class SGLangStreamingToolParser(StreamingToolParser):
             return self.convert_parse_output(visible, deltas)
 
         in_call = True if self.waiting else self.sync_from_detector(detector)
-        if in_call and self.brace_depth >= 2:
+        name_sent = bool(getattr(detector, "current_tool_name_sent", False))
+        if in_call and name_sent and self.brace_depth >= 2:
             next_depth, next_in_string, next_escaped, min_depth = advance_json_brace_state(
                 text, self.brace_depth, self.in_string, self.escaped
             )
