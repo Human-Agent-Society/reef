@@ -21,7 +21,7 @@ from reef.core.work.queue import (
     DEFERRED_ATTEMPTS,
     FINAL_STATES,
     HELD_STATES,
-    RUN_SCOPE,
+    TAKE_RESERVED_METADATA,
     NewWork,
     WorkItem,
     is_finite_time,
@@ -452,8 +452,10 @@ class SQLWorkQueue(SQLWorkClaims):
         requeue_at_back: bool = False,
     ) -> WorkItem:
         require_text(error, "error")
-        if metadata is not None and RUN_SCOPE in metadata:
-            raise ValueError(f"{RUN_SCOPE} is reserved for queue assignments")
+        if metadata is not None:
+            for reserved in TAKE_RESERVED_METADATA:
+                if reserved in metadata:
+                    raise ValueError(f"{reserved} is reserved for queue assignments")
         if available_at is not None and not is_finite_time(available_at):
             raise ValueError("available_at is a finite time or None")
         moment = self.database.moment(now)
@@ -491,6 +493,10 @@ class SQLWorkQueue(SQLWorkClaims):
         metadata: Mapping[str, JsonValue] | None = None,
     ) -> WorkItem:
         require_text(error, "error")
+        if metadata is not None:
+            for reserved in TAKE_RESERVED_METADATA:
+                if reserved in metadata:
+                    raise ValueError(f"{reserved} is reserved for queue assignments")
         if available_at is not None and not is_finite_time(available_at):
             raise ValueError("available_at is a finite time or None")
         moment = self.database.moment(now)
@@ -501,6 +507,10 @@ class SQLWorkQueue(SQLWorkClaims):
             written = {**item.metadata, **(metadata or {})}
             if deferred:
                 written[DEFERRED_ATTEMPTS] = item.deferred_attempt_count + 1
+            stopped_count = item.stopped_attempt_count + 1
+            # Every attempt so far was given back without completing or failing; clear started_at while waiting so
+            # deferral/stop wait time does not count as execution time.
+            reset_started = stopped_count == item.attempt_count and (not final or deferred)
             return self.write_item(
                 connection,
                 counter,
@@ -510,9 +520,10 @@ class SQLWorkQueue(SQLWorkClaims):
                 error=error,
                 worker_id=None,
                 lease_expires_at=None,
+                started_at=None if reset_started else item.started_at,
                 ended_at=moment if final else None,
                 available_at=moment if available_at is None else available_at,
-                stopped_attempt_count=item.stopped_attempt_count + 1,
+                stopped_attempt_count=stopped_count,
                 metadata_json=canonical_json(written),
             )
 
@@ -526,6 +537,10 @@ class SQLWorkQueue(SQLWorkClaims):
         keep_deferrals: bool = False,
         metadata: Mapping[str, JsonValue] | None = None,
     ) -> WorkItem | None:
+        if metadata is not None:
+            for reserved in TAKE_RESERVED_METADATA:
+                if reserved in metadata:
+                    raise ValueError(f"{reserved} is reserved for queue assignments")
         moment = self.database.moment(now)
         with self.changes(queue) as (connection, counter):
             item = self.row(connection, queue, item_id, lock=True)
@@ -555,8 +570,9 @@ class SQLWorkQueue(SQLWorkClaims):
         self, queue: str, item_id: str, error: str, metadata: Mapping[str, JsonValue]
     ) -> WorkItem | None:
         require_text(error, "error")
-        if RUN_SCOPE in metadata:
-            raise ValueError(f"{RUN_SCOPE} is reserved for queue assignments")
+        for reserved in TAKE_RESERVED_METADATA:
+            if reserved in metadata:
+                raise ValueError(f"{reserved} is reserved for queue assignments")
         moment = self.database.current_time()
         with self.database.write(WORK_SEQUENCE) as (connection, counter):
             item = self.row(connection, queue, item_id, lock=True)
@@ -636,7 +652,7 @@ class SQLWorkQueue(SQLWorkClaims):
         self, queue: str, item_id: str, name: str, value: JsonValue, *, lease: WorkItem | tuple[str, int] | None = None
     ) -> WorkItem | None:
         require_text(name, "name")
-        if name == RUN_SCOPE:
+        if name in TAKE_RESERVED_METADATA:
             raise ValueError(f"{name} is reserved for queue assignments")
         with self.database.write(WORK_SEQUENCE) as (connection, counter):
             moment = self.database.current_time()

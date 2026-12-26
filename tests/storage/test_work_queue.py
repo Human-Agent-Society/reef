@@ -29,7 +29,15 @@ from reef.core.work.inference import (
     ScenarioModel,
     ScheduledStop,
 )
-from reef.core.work.queue import DEFERRED_ATTEMPTS, OPEN_STATES, RUN_SCOPE, NewWork, WorkItem, WorkLogLine
+from reef.core.work.queue import (
+    ATTEMPT_STARTED_AT,
+    DEFERRED_ATTEMPTS,
+    OPEN_STATES,
+    RUN_SCOPE,
+    NewWork,
+    WorkItem,
+    WorkLogLine,
+)
 from reef.execution import workers
 from reef.execution.workers import (
     ItemAttemptFailedError,
@@ -372,7 +380,8 @@ def test_a_deferred_give_back_counts_apart_and_only_for_the_attempt_that_holds_t
         attempt=first.attempt_count,
     )
     assert (deferred.stopped_attempt_count, deferred.deferred_attempt_count) == (1, 1)
-    assert deferred.metadata == {DEFERRED_ATTEMPTS: 1}
+    assert deferred.started_at is None and deferred.attempt_started_at == 1.0
+    assert deferred.metadata == {DEFERRED_ATTEMPTS: 1, ATTEMPT_STARTED_AT: {"attempt": 1, "at": 1.0}}
     # A worker that stops gives the item back too; that is no refusal of capacity. An item without the key, such as
     # one that an earlier Reef gave back, has the count 0.
     queue.take("jobs", "w", ["training_job:tinker"], now=31)
@@ -436,6 +445,70 @@ def test_assignment_records_the_current_attempts_run_scope(open_coordination):
     assert unscoped.run_scope is None
     # A worker from a release without run scopes leaves the previous metadata in place on take.
     assert dataclasses.replace(unscoped, metadata=scoped.metadata).run_scope is None
+
+
+@pytest.mark.unit
+def test_give_back_clears_started_at_until_an_attempt_runs_and_attempt_started_at_tracks_each_take(open_coordination):
+    queue = open_coordination().queue
+    queue.append(job("a"), now=0)
+    # Pure deferral and worker-stop waits clear started_at so wait time does not count as run time.
+    first = queue.take("jobs", "w", ["training_job:tinker"], now=10)
+    assert (first.started_at, first.attempt_started_at) == (10.0, 10.0)
+    deferred = queue.give_back("jobs", "a", "w", now=12, available_at=50, error="waiting for capacity", deferred=True)
+    assert (deferred.state, deferred.started_at, deferred.attempt_started_at) == ("queued", None, 10.0)
+    second = queue.take("jobs", "w", ["training_job:tinker"], now=50)
+    assert (second.started_at, second.attempt_started_at) == (50.0, 50.0)
+    stopped = queue.give_back("jobs", "a", "w", now=55, available_at=100)
+    assert (stopped.state, stopped.started_at, stopped.attempt_started_at) == ("queued", None, 50.0)
+    # A final deferred give-back when every attempt was deferred also leaves started_at as None.
+    third = queue.take("jobs", "w", ["training_job:tinker"], now=100)
+    assert (third.started_at, third.attempt_started_at) == (100.0, 100.0)
+    parked = queue.give_back("jobs", "a", "w", now=102, error="waiting for capacity", deferred=True, final=True)
+    assert (parked.state, parked.started_at, parked.attempt_started_at, parked.ended_at) == (
+        "failed",
+        None,
+        100.0,
+        102.0,
+    )
+    queue.retry("jobs", "a", now=200, keep_deferrals=True)
+    # The first attempt that actually runs (and fails) anchors started_at across subsequent deferrals and retries.
+    fourth = queue.take("jobs", "w", ["training_job:tinker"], now=5000)
+    assert (fourth.started_at, fourth.attempt_started_at) == (5000.0, 5000.0)
+    failed = queue.fail("jobs", "a", "w", "transient", retryable=True, now=5005)
+    assert (failed.state, failed.started_at, failed.attempt_started_at) == ("queued", 5000.0, 5000.0)
+    fifth = queue.take("jobs", "w", ["training_job:tinker"], now=6000)
+    assert (fifth.started_at, fifth.attempt_started_at) == (5000.0, 6000.0)
+    # A deferral after a real attempt keeps the earlier started_at.
+    later_deferred = queue.give_back("jobs", "a", "w", now=6005, error="waiting for capacity", deferred=True)
+    assert (later_deferred.started_at, later_deferred.attempt_started_at) == (5000.0, 6000.0)
+    sixth = queue.take("jobs", "w", ["training_job:tinker"], now=7000)
+    assert (sixth.started_at, sixth.attempt_started_at) == (5000.0, 7000.0)
+    done = queue.finish("jobs", "a", "w", {"ok": True}, now=7008)
+    assert (done.started_at, done.attempt_started_at, done.ended_at) == (5000.0, 7000.0, 7008.0)
+
+    # Callers cannot overwrite ATTEMPT_STARTED_AT through metadata mutations.
+    with pytest.raises(ValueError, match="reserved"):
+        queue.write_metadata("jobs", "a", ATTEMPT_STARTED_AT, {"attempt": 6, "at": 1.0})
+    with pytest.raises(ValueError, match="reserved"):
+        queue.retry("jobs", "a", now=7070, metadata={ATTEMPT_STARTED_AT: {"attempt": 6, "at": 1.0}})
+    with pytest.raises(ValueError, match="reserved"):
+        ItemAttemptFailedError(RuntimeError("failed"), {ATTEMPT_STARTED_AT: {"attempt": 6, "at": 1.0}})
+    queue.retry("jobs", "a", now=7070)
+    seventh = queue.take("jobs", "w", ["training_job:tinker"], now=7080)
+    with pytest.raises(ValueError, match="reserved"):
+        queue.fail("jobs", "a", "w", "failed", retryable=True, claim=seventh, metadata={ATTEMPT_STARTED_AT: None})
+    with pytest.raises(ValueError, match="reserved"):
+        queue.give_back("jobs", "a", "w", claim=seventh, metadata={ATTEMPT_STARTED_AT: None})
+    queue.fail("jobs", "a", "w", "failed", retryable=False, claim=seventh, now=7085)
+    with pytest.raises(ValueError, match="reserved"):
+        queue.relabel_failed("jobs", "a", "stopped", {ATTEMPT_STARTED_AT: None})
+
+    # Older rows without ATTEMPT_STARTED_AT fall back to started_at on attempt 1 only.
+    legacy_first = WorkItem("jobs", "legacy-1", "s", "k", {}, attempt_count=1, started_at=42.0)
+    assert legacy_first.attempt_started_at == 42.0
+    legacy_second = WorkItem("jobs", "legacy-2", "s", "k", {}, attempt_count=2, started_at=42.0)
+    assert legacy_second.attempt_started_at is None
+    assert WorkItem("jobs", "unstarted", "s", "k", {}).attempt_started_at is None
 
 
 @pytest.mark.unit
@@ -701,7 +774,8 @@ def test_a_new_attempt_with_the_same_worker_id_fences_checkpoint_writes(open_coo
         queue.write_metadata("jobs", "a", "content", "first", lease=("worker", first.attempt_count))
     with pytest.raises(WorkLeaseLostError):
         queue.append_progress("jobs", "a", "worker", {"content": "first"}, number=0, attempt=first.attempt_count)
-    assert queue.read("jobs", "a").metadata == {}
+    assert "content" not in queue.read("jobs", "a").metadata
+    assert queue.read("jobs", "a").attempt_started_at == replacement.attempt_started_at
     assert queue.read("jobs", "a").progress == ()
 
     saved = queue.write_metadata("jobs", "a", "content", "new", lease=("worker", replacement.attempt_count))
@@ -962,7 +1036,7 @@ def test_a_retried_item_waits_for_capacity_as_a_new_item_does(monkeypatch):
         again = queue.retry("jobs", "a")
         # The retry keeps the attempt counts and the other metadata, and counts the refusals from zero.
         assert (again.attempt_count, again.stopped_attempt_count, again.deferred_attempt_count) == (3, 2, 0)
-        assert again.metadata == {"run": "r1"}
+        assert DEFERRED_ATTEMPTS not in again.metadata and again.metadata["run"] == "r1"
         assert refused.run_once()
         item = queue.read("jobs", "a")
         assert (item.state, item.error) == ("queued", "waiting for sandbox capacity")
@@ -1084,11 +1158,15 @@ def test_a_reader_sets_metadata_on_any_item_and_an_equal_value_changes_nothing(o
 
     # A final item takes metadata too; its state, result and times stay.
     noted = queue.write_metadata("jobs", "a", "experiment", {"run_id": "r"})
-    assert noted.metadata == {"experiment": {"run_id": "r"}}
+    assert noted.metadata == {"experiment": {"run_id": "r"}, ATTEMPT_STARTED_AT: {"attempt": 1, "at": 1.0}}
     assert (noted.state, noted.result, noted.ended_at) == ("finished", {"ok": True}, 2)
     assert noted.changed_sequence > done.changed_sequence
     assert queue.write_metadata("jobs", "a", "experiment", {"run_id": "r"}) == noted
-    assert queue.write_metadata("jobs", "a", "other", 1).metadata == {"experiment": {"run_id": "r"}, "other": 1}
+    assert queue.write_metadata("jobs", "a", "other", 1).metadata == {
+        "experiment": {"run_id": "r"},
+        "other": 1,
+        ATTEMPT_STARTED_AT: {"attempt": 1, "at": 1.0},
+    }
     # Retention counts from the end, not from the last metadata change.
     assert queue.maintenance.delete_final(finished_before=3) == 1
 

@@ -1593,39 +1593,60 @@ def test_rollout_views_expose_per_attempt_outcomes_across_deferrals_failures_and
             rollouts_route = f"/reef/scenarios/s/evaluations/{evaluation_id}/rollouts"
 
             # Four sandbox capacity deferrals (no LLM calls), followed by attempt 5 finishing with AgentTimeoutError.
+            base_time = queue.current_time()
             for attempt in range(1, 5):
-                taken_item = queue.take(EVALUATIONS_QUEUE, "w", [EVALUATION_ROLLOUT_KIND])
+                take_at = base_time + attempt * 100.0
+                taken_item = queue.take(EVALUATIONS_QUEUE, "w", [EVALUATION_ROLLOUT_KIND], now=take_at)
                 assert taken_item is not None and taken_item.attempt_count == attempt
                 reason = f"waiting for sandbox capacity: no node free (try {attempt})"
                 attempts = recorded_attempt_metadata(
-                    taken_item, attempt, RolloutAttempt("deferred", error=reason, ended_at=100.0 + attempt)
+                    taken_item,
+                    attempt,
+                    RolloutAttempt(
+                        "deferred", error=reason, started_at=taken_item.attempt_started_at, ended_at=take_at + 5.0
+                    ),
                 )
-                queue.give_back(
+                parked = queue.give_back(
                     EVALUATIONS_QUEUE,
                     taken_item.id,
                     "w",
-                    available_at=queue.current_time() - 1,
+                    now=take_at + 5.0,
+                    available_at=take_at + 6.0,
                     error=CAPACITY_WAIT_ERROR,
                     deferred=True,
                     claim=taken_item,
                     final=True,
                     metadata={RETRY_WAIT_METADATA: True, ATTEMPTS_METADATA: attempts},
                 )
+                assert parked.started_at is None
                 queue.retry(
-                    EVALUATIONS_QUEUE, taken_item.id, keep_deferrals=True, metadata={RETRY_WAIT_METADATA: False}
+                    EVALUATIONS_QUEUE,
+                    taken_item.id,
+                    now=take_at + 7.0,
+                    keep_deferrals=True,
+                    metadata={RETRY_WAIT_METADATA: False},
                 )
-            fifth = queue.take(EVALUATIONS_QUEUE, "w", [EVALUATION_ROLLOUT_KIND])
+            fifth_start = base_time + 5000.0
+            fifth_end = fifth_start + 20.0
+            fifth = queue.take(EVALUATIONS_QUEUE, "w", [EVALUATION_ROLLOUT_KIND], now=fifth_start)
             assert fifth is not None and fifth.attempt_count == 5
             queue.finish(
                 EVALUATIONS_QUEUE,
                 fifth.id,
                 "w",
                 RolloutResult(RolloutScore(0.0), trial_exception=AGENT_TIMEOUT_EXCEPTION, truncated_calls=0).to_json(),
+                now=fifth_end,
             )
             assert (await finished(client, evaluation_id))["state"] == "finished"
 
             [row] = (await (await client.get(rollouts_route, headers=AUTH)).json())["rollouts"]
             assert (row["attempt_count"], row["stopped_attempt_count"], row["deferred_attempt_count"]) == (5, 4, 4)
+            # Four earlier deferrals do not anchor started_at; execution time reflects attempt 5 alone.
+            assert (row["started_at"], row["attempt_started_at"], row["ended_at"]) == (
+                fifth_start,
+                fifth_start,
+                fifth_end,
+            )
             assert [
                 (
                     entry["attempt"],
@@ -1633,35 +1654,78 @@ def test_rollout_views_expose_per_attempt_outcomes_across_deferrals_failures_and
                     entry["error"],
                     entry["score"],
                     entry["trial_exception"],
+                    entry["started_at"],
+                    entry["ended_at"],
                     entry["calls"],
                 )
                 for entry in row["attempts"]
             ] == [
-                (1, "deferred", "waiting for sandbox capacity: no node free (try 1)", None, None, None),
-                (2, "deferred", "waiting for sandbox capacity: no node free (try 2)", None, None, None),
-                (3, "deferred", "waiting for sandbox capacity: no node free (try 3)", None, None, None),
-                (4, "deferred", "waiting for sandbox capacity: no node free (try 4)", None, None, None),
-                (5, "finished", None, 0.0, AGENT_TIMEOUT_EXCEPTION, None),
+                (
+                    1,
+                    "deferred",
+                    "waiting for sandbox capacity: no node free (try 1)",
+                    None,
+                    None,
+                    base_time + 100.0,
+                    base_time + 105.0,
+                    None,
+                ),
+                (
+                    2,
+                    "deferred",
+                    "waiting for sandbox capacity: no node free (try 2)",
+                    None,
+                    None,
+                    base_time + 200.0,
+                    base_time + 205.0,
+                    None,
+                ),
+                (
+                    3,
+                    "deferred",
+                    "waiting for sandbox capacity: no node free (try 3)",
+                    None,
+                    None,
+                    base_time + 300.0,
+                    base_time + 305.0,
+                    None,
+                ),
+                (
+                    4,
+                    "deferred",
+                    "waiting for sandbox capacity: no node free (try 4)",
+                    None,
+                    None,
+                    base_time + 400.0,
+                    base_time + 405.0,
+                    None,
+                ),
+                (5, "finished", None, 0.0, AGENT_TIMEOUT_EXCEPTION, fifth_start, fifth_end, None),
             ]
 
             # Retrying the timed-out rollout archives attempt 5's result before attempt 6 runs.
             retry_route = f"/reef/scenarios/s/evaluations/{evaluation_id}/retry"
             assert (await client.post(retry_route, headers=AUTH, json={"timed_out": True})).status == 202
-            sixth = queue.take(EVALUATIONS_QUEUE, "w", [EVALUATION_ROLLOUT_KIND])
+            sixth_start = base_time + 6000.0
+            sixth = queue.take(EVALUATIONS_QUEUE, "w", [EVALUATION_ROLLOUT_KIND], now=sixth_start)
             assert sixth is not None and sixth.attempt_count == 6
             [running_row] = (await (await client.get(f"{rollouts_route}?calls=false", headers=AUTH)).json())[
                 "rollouts"
             ]
-            assert [(entry["attempt"], entry["outcome"]) for entry in running_row["attempts"]] == [
-                (1, "deferred"),
-                (2, "deferred"),
-                (3, "deferred"),
-                (4, "deferred"),
-                (5, "finished"),
-                (6, "running"),
+            assert (running_row["started_at"], running_row["attempt_started_at"]) == (fifth_start, sixth_start)
+            assert [
+                (entry["attempt"], entry["outcome"], entry["started_at"]) for entry in running_row["attempts"]
+            ] == [
+                (1, "deferred", base_time + 100.0),
+                (2, "deferred", base_time + 200.0),
+                (3, "deferred", base_time + 300.0),
+                (4, "deferred", base_time + 400.0),
+                (5, "finished", fifth_start),
+                (6, "running", sixth_start),
             ]
             assert running_row["attempts"][4]["score"] == 0.0
             assert running_row["attempts"][4]["trial_exception"] == AGENT_TIMEOUT_EXCEPTION
+            assert running_row["attempts"][5]["ended_at"] is None
             assert "calls" not in running_row["attempts"][0]
 
             # Cancelling attempt 6 and resuming preserves attempt 6 as cancelled when attempt 7 finishes.
@@ -1671,26 +1735,38 @@ def test_rollout_views_expose_per_attempt_outcomes_across_deferrals_failures_and
             assert (
                 await client.post(f"/reef/scenarios/s/evaluations/{evaluation_id}/resume", headers=AUTH)
             ).status == 202
-            seventh = queue.take(EVALUATIONS_QUEUE, "w", [EVALUATION_ROLLOUT_KIND])
+            seventh_start = base_time + 7000.0
+            seventh_end = seventh_start + 15.0
+            seventh = queue.take(EVALUATIONS_QUEUE, "w", [EVALUATION_ROLLOUT_KIND], now=seventh_start)
             assert seventh is not None and seventh.attempt_count == 7
             queue.finish(
                 EVALUATIONS_QUEUE,
                 seventh.id,
                 "w",
                 RolloutResult(RolloutScore(1.0), truncated_calls=0).to_json(),
+                now=seventh_end,
             )
             assert (await finished(client, evaluation_id))["mean_score"] == 1.0
             [final_row] = (await (await client.get(f"{rollouts_route}?calls=false", headers=AUTH)).json())["rollouts"]
-            assert [(entry["attempt"], entry["outcome"], entry["score"]) for entry in final_row["attempts"]] == [
-                (1, "deferred", None),
-                (2, "deferred", None),
-                (3, "deferred", None),
-                (4, "deferred", None),
-                (5, "finished", 0.0),
-                (6, "cancelled", None),
-                (7, "finished", 1.0),
+            assert (final_row["started_at"], final_row["attempt_started_at"], final_row["ended_at"]) == (
+                fifth_start,
+                seventh_start,
+                seventh_end,
+            )
+            assert [
+                (entry["attempt"], entry["outcome"], entry["score"], entry["started_at"])
+                for entry in final_row["attempts"]
+            ] == [
+                (1, "deferred", None, base_time + 100.0),
+                (2, "deferred", None, base_time + 200.0),
+                (3, "deferred", None, base_time + 300.0),
+                (4, "deferred", None, base_time + 400.0),
+                (5, "finished", 0.0, fifth_start),
+                (6, "cancelled", None, sixth_start),
+                (7, "finished", 1.0, seventh_start),
             ]
             assert final_row["attempts"][5]["error"] == CANCELLED_ERROR
+            assert final_row["attempts"][6]["ended_at"] == seventh_end
 
     asyncio.run(run())
 
