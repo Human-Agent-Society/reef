@@ -117,7 +117,7 @@ class InferenceSection:
     inference_remote: Mapping[str, Any] = field(default_factory=dict)
     inference_serving: str | None = None
     inference_serving_config: Mapping[str, Any] = field(default_factory=dict)
-    inference_max_loaded_adapters: int = 1
+    inference_max_loaded_adapters: int = 2
     inference_prefix_sharing: bool | None = None
     upstream_url: str | None = None
     upstream_api_key: str | None = None
