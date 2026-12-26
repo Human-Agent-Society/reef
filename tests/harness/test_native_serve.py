@@ -13,6 +13,7 @@ import os
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import threading
@@ -369,7 +370,7 @@ def test_a_malformed_request_answers_an_error_and_the_socket_path_falls_back_to_
     (deep / "native").mkdir(parents=True)
     (deep / "native" / "models.json").write_text("{}")
     assert (
-        str(serve_types.socket_path(deep)).startswith("/tmp/reef-native-")
+        str(serve_types.socket_path(deep)).startswith(f"/tmp/reef-native-{os.getuid()}/")
         and serve_types.socket_path(deep).suffix == ".sock"
     )
     assert serve_types.socket_path(deep) == serve_types.socket_path(deep / "native") != serve_types.socket_path(dest)
@@ -383,6 +384,54 @@ def test_a_malformed_request_answers_an_error_and_the_socket_path_falls_back_to_
     shutil.rmtree(dest / serve_types.SOURCE_DIR)
     with pytest.raises(ServeError, match=r"no source tree under .* and Reef answered none"):
         Server(dest, scenario=SCENARIO).start()
+
+
+def _deep_tree(tmp_path: Path) -> Path:
+    """A tree whose ``native/serve.sock`` path is too long for a socket address, so the fallback is used."""
+    deep = tmp_path / ("d" * 60) / ("e" * 60)
+    (deep / "native").mkdir(parents=True)
+    (deep / "native" / "models.json").write_text("{}")
+    return deep
+
+
+def test_the_fallback_socket_lives_in_a_private_directory_of_this_user(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(serve_types, "SHORT_SOCKET_ROOT", tmp_path)
+    directory = serve_types.private_socket_directory()
+    assert directory == tmp_path / f"reef-native-{os.getuid()}"
+    assert stat.S_ISDIR(directory.lstat().st_mode)
+    assert directory.lstat().st_uid == os.getuid()
+    assert stat.S_IMODE(directory.lstat().st_mode) == 0o700
+    assert serve_types.socket_path(_deep_tree(tmp_path)).parent == directory
+
+
+def test_the_fallback_socket_refuses_a_directory_open_to_other_users(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(serve_types, "SHORT_SOCKET_ROOT", tmp_path)
+    directory = tmp_path / f"reef-native-{os.getuid()}"
+    directory.mkdir(mode=0o755)
+    with pytest.raises(ServeError, match="not a private directory"):
+        serve_types.socket_path(_deep_tree(tmp_path))
+
+
+def test_the_fallback_socket_refuses_a_symlink_in_place_of_the_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(serve_types, "SHORT_SOCKET_ROOT", tmp_path)
+    (tmp_path / f"reef-native-{os.getuid()}").symlink_to(tmp_path, target_is_directory=True)
+    with pytest.raises(ServeError, match="not a private directory"):
+        serve_types.socket_path(_deep_tree(tmp_path))
+
+
+def test_the_fallback_socket_refuses_a_file_in_place_of_the_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(serve_types, "SHORT_SOCKET_ROOT", tmp_path)
+    (tmp_path / f"reef-native-{os.getuid()}").write_text("taken")
+    with pytest.raises(ServeError, match="not a private directory"):
+        serve_types.socket_path(_deep_tree(tmp_path))
 
 
 # -- the subcommands, end to end ---------------------------------------------------------------------------
