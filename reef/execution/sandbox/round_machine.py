@@ -4,8 +4,8 @@ The round worker holds one ``RoundTrials``. ``HostTrials`` runs Harbor on the wo
 ``MachineTrials`` starts one sandbox for each round, whose image holds a Docker engine and Harbor
 (``docker/Dockerfile.recipe-round``), and does the whole trial in it:
 
-1. The round's task directory goes in, and ``dockerd`` starts. The network is open while Docker builds the round's
-   image from ``environment/``.
+1. A command checks that the image of the sandbox holds what a round needs. The round's task directory goes in, and
+   ``dockerd`` starts. The network is open while Docker builds the round's image from ``environment/``.
 2. The network closes to the hosts of ``src.egress``. From then on the sandbox needs no other host: the task names the
    built image (``MachineTrials.image``), so Harbor builds and pulls nothing.
 3. A relay starts on the address of Docker's bridge, which each container reaches, and sends the scripts' requests to
@@ -40,7 +40,7 @@ from reef.core.recipe_rounds.round_task import SRC_TOKEN_VARIABLE, TESTS_TOKEN_V
 from reef.core.work.recipe_rounds import ISOLATED_RECIPE_ROUND_KIND, RECIPE_ROUND_KIND
 from reef.execution.processes import CURRENT_PROCESS_SCOPE, ProcessScope, ProcessScopeClosedError
 from reef.execution.sandbox.harbor_cli import failure_output, harbor_command
-from reef.execution.sandbox.process import ProgramLaunchError, ProgramTimeoutError, SandboxUnavailableError
+from reef.execution.sandbox.process import ProgramLaunchError, ProgramTimeoutError
 from reef.execution.sandbox.remote import TUNNEL_PORT_BASE, RelayDestination, RemoteExecutor, RemoteSession
 from reef.execution.sandbox.round_trial import (
     RoundTokens,
@@ -62,14 +62,12 @@ ROUND_IMAGE = "reef-round"
 #: The most that one round may leave in Harbor's jobs directory: the logs of both scripts and the carried files.
 MAX_LEFT_BYTES = 256 * 1024 * 1024
 MAX_LEFT_FILES = 20_000
-#: How long Docker may take to start in the sandbox, a short step, and the check of the sandbox's image at the start of
-#: the service.
+#: How long Docker may take to start in the sandbox, and a short step.
 DOCKER_START_SECONDS = 120.0
 STEP_SECONDS = 60.0
 #: How long the files of a round may take to come back, beside ``timeout_seconds`` of ``RoundTrials.run``: Harbor can use
 #: all of that time, and its output comes back also then.
 COPY_SECONDS = 300.0
-IMAGE_CHECK_SECONDS = 120.0
 DOCKER_LOG = "/var/log/reef-dockerd.log"
 #: The start of ``dockerd``, unless the image starts it itself. ``--bip`` gives the bridge the address that the round's
 #: task names. ``--init`` starts each container with an init process: Harbor's containers run a shell first, which
@@ -95,10 +93,14 @@ ONLY_THE_RELAY = " && ".join(
     f" && iptables -I INPUT -i {bridge} -d {BRIDGE_ADDRESS} -p tcp --dport {ROUND_PORT} -j ACCEPT"
     for bridge in ("docker0", "br-+")
 )
-#: What the image of the sandbox must hold.
+#: What the image of the sandbox must hold, and the error of a round whose image does not.
 CHECK_IMAGE = (
     "command -v dockerd && command -v docker-init && command -v iptables && command -v python3"
     " && docker compose version && docker buildx version && harbor --version"
+)
+IMAGE_INCOMPLETE = (
+    "the image of sandbox.recipe-rounds needs Docker with Compose and buildx, python3 and Harbor: build it from "
+    "docker/Dockerfile.recipe-round"
 )
 #: A request target in origin form: a path with the characters of RFC 3986, then a query of visible ASCII characters.
 REQUEST_TARGET = re.compile(r"(?P<path>/(?:[A-Za-z0-9._~!$&'()*+,;=:@/-]|%[0-9A-Fa-f]{2})*)(?P<query>\?[!\"$-~]*)?")
@@ -365,6 +367,7 @@ class MachineRound(ProcessScope):
 
     def prepare(self, session: RemoteSession) -> None:
         """Do steps 1 to 3 of the module docstring. The image's build must leave the scripts their own time."""
+        run_step(session, IMAGE_INCOMPLETE, CHECK_IMAGE, {}, STEP_SECONDS)
         session.write_tree(self.round_task.directory, MACHINE_TASK)
         session.start(START_DOCKER, as_root=True)
         run_step(session, "Docker did not start", WAIT_FOR_DOCKER, {}, DOCKER_START_SECONDS)
@@ -452,24 +455,6 @@ class MachineTrials(RoundTrials):
             )
         return {}
 
-    def check_image(self) -> None:
-        """Start one sandbox and check that its image holds Docker and Harbor; raise ``SandboxUnavailableError``."""
-        # Without an owner, the check does not stop the rounds of a process that still runs.
-        executor = replace(self.executor, owner="", timeout_s=IMAGE_CHECK_SECONDS)
-        try:
-            session = executor.open()
-            try:
-                outcome = session.execute(CHECK_IMAGE, env={}, timeout=IMAGE_CHECK_SECONDS)
-            finally:
-                close(session)
-        except (ImportError, ProgramLaunchError, ProgramTimeoutError) as exc:
-            raise SandboxUnavailableError(f"the sandbox of sandbox.recipe-rounds did not start: {exc}") from exc
-        if outcome.exit_code != 0:
-            raise SandboxUnavailableError(
-                "the image of sandbox.recipe-rounds needs Docker with Compose and buildx, python3 and Harbor: build it "
-                f"from docker/Dockerfile.recipe-round ({failure_output(outcome.stdout, outcome.stderr)})"
-            )
-
     def run(
         self,
         round_task: RoundTask,
@@ -495,7 +480,7 @@ class MachineTrials(RoundTrials):
             machine.finish(jobs_path)
         except ProcessScopeClosedError as exc:
             raise RoundTrialError("the process scope is closing; the round did not start") from exc
-        except (ProgramLaunchError, ProgramTimeoutError) as exc:
+        except (ImportError, ProgramLaunchError, ProgramTimeoutError) as exc:
             raise RoundTrialError(f"the round's sandbox failed: {exc}") from exc
         return read_round_trial(jobs_path, manifest, runs_tests=round_task.runs_tests)
 

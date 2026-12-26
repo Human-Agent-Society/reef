@@ -30,12 +30,7 @@ from reef.core.recipe_rounds.round_task import RoundContext, RoundNetwork, Round
 from reef.execution.processes import CURRENT_PROCESS_SCOPE, ProcessScope
 from reef.execution.sandbox import round_machine
 from reef.execution.sandbox.config import round_executor, round_executor_class
-from reef.execution.sandbox.process import (
-    ProcessOutcome,
-    ProgramLaunchError,
-    ProgramTimeoutError,
-    SandboxUnavailableError,
-)
+from reef.execution.sandbox.process import ProcessOutcome, ProgramLaunchError, ProgramTimeoutError
 from reef.execution.sandbox.remote import deployment_owner
 from reef.execution.sandbox.round_machine import MachineTrials, RoundRoutes
 from reef.execution.sandbox.round_trial import RoundTokens, RoundTrial, RoundTrialError
@@ -99,7 +94,7 @@ def test_a_round_runs_in_one_sandbox_and_its_network_closes_before_a_script_star
     trial = run(tmp_path, machine, task, manifest)
 
     assert machine.steps == [
-        *("open", "write", "start", "docker info", "docker build"),
+        *("open", "command -v dockerd", "write", "start", "docker info", "docker build"),
         *("limit", "forward", "iptables", "harbor run", "read", "close"),
     ]
     assert trial.src_error is None and trial.check is not None and trial.check.reward == 0.5
@@ -108,7 +103,8 @@ def test_a_round_runs_in_one_sandbox_and_its_network_closes_before_a_script_star
     assert machine.hosts == ("huggingface.co",)
     assert machine.listens == (round_machine.BRIDGE_ADDRESS, round_machine.ROUND_PORT)
 
-    assert "--init" in machine.commands[0][0] and f"--bip {round_machine.BRIDGE_ADDRESS}/16" in machine.commands[0][0]
+    [docker] = [command for command, *_ in machine.commands if "exec dockerd" in command]
+    assert "--init" in docker and f"--bip {round_machine.BRIDGE_ADDRESS}/16" in docker
     # Only Harbor gets the tokens, in its environment and not in its arguments.
     for command, env, _ in machine.commands:
         assert not any(token in command for token in (TOKENS.src, TOKENS.tests))
@@ -116,7 +112,7 @@ def test_a_round_runs_in_one_sandbox_and_its_network_closes_before_a_script_star
         assert (TOKENS.src in env.values(), TOKENS.tests in env.values()) == (has_tokens, has_tokens)
     assert not any(token in text for text in machine.task.values() for token in (TOKENS.src, TOKENS.tests))
     # The image's build leaves the scripts their 150 s.
-    [build] = [timeout for command, _, timeout in machine.commands if "docker build" in command]
+    [build] = [timeout for command, _, timeout in machine.commands if "docker build --tag" in command]
     assert 800 < build <= 900
     # Harbor uses the image that the build made, and the scripts reach Reef through the relay.
     assert f'docker_image = "{round_machine.ROUND_IMAGE}"' in machine.task["task.toml"]
@@ -146,6 +142,13 @@ def failed(stderr: str) -> ProcessOutcome:
     ("step", "answer", "message", "last_steps"),
     [
         ("open", ProgramLaunchError("no quota"), "the round's sandbox failed: no quota", ["open"]),
+        ("open", ImportError("no module e2b"), "the round's sandbox failed: no module e2b", ["open"]),
+        (
+            "command -v dockerd",
+            failed("harbor: not found"),
+            r"Dockerfile\.recipe-round: exit code 2: harbor: not found",
+            ["open", "command -v dockerd"],
+        ),
         ("docker info", failed("no iptables"), "Docker did not start: exit code 2: no iptables", ["docker info"]),
         ("docker build", failed("pip failed"), "the round's image did not build: exit code 2: pip", ["docker build"]),
         ("docker build", ProgramTimeoutError("slow"), "did not build: it did not finish within", ["docker build"]),
@@ -219,7 +222,7 @@ def test_a_sandbox_that_is_not_deleted_does_not_lose_the_round(tmp_path: Path) -
 
 #: Each call of a round that can wait for the provider: the start of the sandbox, an upload, the start of a command, a
 #: command, a change of the network, and a download.
-CALLS = ("open", "write", "start", "docker build", "limit", "forward", "harbor run", "read")
+CALLS = ("open", "command -v dockerd", "write", "start", "docker build", "limit", "forward", "harbor run", "read")
 
 
 def check_nothing_is_left(tmp_path: Path, machine: Machine) -> None:
@@ -345,20 +348,6 @@ def test_the_executor_of_the_rounds_has_an_owner_of_its_own(tmp_path: Path) -> N
     )
     assert isinstance(executor, MachineExecutor) and executor.image == "x"
     assert executor.owner == deployment_owner(tmp_path / "recipe-rounds") != deployment_owner(tmp_path)
-
-
-@pytest.mark.unit
-def test_the_image_check_opens_one_sandbox_without_an_owner(tmp_path: Path) -> None:
-    machine = Machine()
-    MachineTrials(MachineExecutor(machine=machine, owner="owner"), tmp_path).check_image()
-    assert machine.steps == ["open", "command -v dockerd", "close"] and machine.owner == ""
-
-    machine = Machine(answers={"command -v dockerd": failed("harbor: not found")})
-    with pytest.raises(SandboxUnavailableError, match=r"Dockerfile\.recipe-round.*harbor: not found"):
-        MachineTrials(MachineExecutor(machine=machine), tmp_path).check_image()
-    for error in (ProgramLaunchError("bad key"), ImportError("no module e2b")):
-        with pytest.raises(SandboxUnavailableError, match=f"did not start: {error}"):
-            MachineTrials(MachineExecutor(machine=Machine(answers={"open": error})), tmp_path).check_image()
 
 
 # The routes that the relay of a round takes.
