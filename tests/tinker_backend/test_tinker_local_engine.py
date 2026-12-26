@@ -89,7 +89,11 @@ class Engines(InferenceBackend):
 
     def __init__(self):
         self.loads = []
+        self.pauses = 0
         self.versions = ["boot"]
+
+    def can_load_adapters_while_serving(self):
+        return True
 
     def load_weight_files(self, files, *, adapter_name, runtime_load_id):
         assert files.layout == "adapter"
@@ -106,7 +110,7 @@ class Engines(InferenceBackend):
         return list(self.versions)
 
     def pause(self):
-        return
+        self.pauses += 1
 
     def resume(self):
         return
@@ -350,6 +354,7 @@ def test_a_restart_serves_a_saved_snapshot_and_trains_from_it(tmp_path, monkeypa
         _, activated = train(component, inference, objective, "math", 1, start=math.path)
         assert component.clients.client("Qwen/Qwen3-8B").calls[0].state_path == "tinker://update-1/state"
         # Two adapter slots by default: the scenario's new adapter loads beside its served one without pausing.
+        assert engines.pauses == 0
         assert engines.loads[1:] == [
             (adapter_name("math", activated), engines.loads[1][1], activated),
         ]
