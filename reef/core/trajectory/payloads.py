@@ -371,11 +371,14 @@ def responses_tool_call(item: Mapping[str, Any]) -> dict[str, Any]:
         arguments: Any = {"content": raw} if raw else {}
     else:
         arguments = item.get("arguments")
+    name = str(item.get("name") or "")
+    if item.get("namespace"):
+        name = f"{item['namespace']}__{name}"
     return {
         "id": str(item.get("call_id") or item.get("id") or ""),
         "type": "function",
         "function": {
-            "name": str(item.get("name") or ""),
+            "name": name,
             "arguments": arguments if isinstance(arguments, str) else arguments_json(arguments or {}),
         },
     }
@@ -503,10 +506,14 @@ def responses_chat_messages(items: Sequence[Any]) -> list[dict[str, Any]]:
         if kind == "reasoning":
             reasoning = responses_reasoning_text(item)
             if messages and messages[-1].get("role") == "assistant":
-                if reasoning and not messages[-1].get("reasoning_content"):
-                    messages[-1] = {**messages[-1], "reasoning_content": reasoning}
+                if reasoning:
+                    existing = messages[-1].get("reasoning_content")
+                    combined = f"{existing}\n{reasoning}" if existing else reasoning
+                    messages[-1] = {**messages[-1], "reasoning_content": combined}
             else:
                 messages.append({"role": "assistant", "content": None, "reasoning_content": reasoning})
+            continue
+        if kind == "additional_tools":
             continue
         role = str(item.get("role") or "user")
         role = "system" if role == "developer" else role

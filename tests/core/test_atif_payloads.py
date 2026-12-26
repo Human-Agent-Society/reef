@@ -9,7 +9,7 @@ import pytest
 from harbor.models.trajectories import Trajectory
 from tests.support.conversations import conversation
 
-from reef.core.trajectory import atif
+from reef.core.trajectory import atif, payloads
 from reef.core.trajectory.atif import TrajectoryBuilder, make_trajectory
 from reef.core.trajectory.atif_calls import (
     atif_call,
@@ -728,3 +728,71 @@ def test_a_trajectory_checks_the_shape_of_each_message_once(monkeypatch: pytest.
     # The system message, the turns 0 to 9 and the last reply; a resent reply comes without its null field, once more.
     assert len(trajectory["steps"]) == 12
     assert len(checked) == 12 + 4
+
+
+def test_responses_tool_call_qualifies_namespaced_function_name() -> None:
+    call = payloads.responses_tool_call(
+        {"type": "function_call", "call_id": "c1", "namespace": "agents", "name": "spawn", "arguments": "{}"}
+    )
+    assert call["function"]["name"] == "agents__spawn"
+
+
+def test_responses_chat_messages_retains_subsequent_reasoning_items() -> None:
+    messages = payloads.responses_chat_messages(
+        [
+            {"type": "reasoning", "summary": [{"type": "summary_text", "text": "First"}]},
+            {"type": "reasoning", "summary": [{"type": "summary_text", "text": "Second"}]},
+            {"type": "function_call", "call_id": "c1", "name": "ping", "arguments": "{}"},
+        ]
+    )
+    assert len(messages) == 1
+    assert messages[0]["reasoning_content"] == "First\nSecond"
+    assert len(messages[0]["tool_calls"]) == 1
+
+
+def test_responses_chat_messages_skips_additional_tools_items() -> None:
+    messages = payloads.responses_chat_messages(
+        [
+            {"role": "user", "content": "hi"},
+            {"type": "additional_tools", "tools": [{"type": "function", "name": "extra", "parameters": {}}]},
+        ]
+    )
+    assert messages == [{"role": "user", "content": "hi"}]
+
+
+def test_responses_history_matches_across_assistant_and_tool_call_reply_boundary() -> None:
+    first = AgentRecord.create(
+        agent_record_id="r1",
+        scenario="math",
+        request_type=RequestType.INFERENCE,
+        payload={
+            "model": "m",
+            "input": [
+                {"role": "user", "content": "U"},
+                {"role": "assistant", "content": "Prefix"},
+            ],
+            "response": {"output": [{"type": "function_call", "call_id": "c1", "name": "ping", "arguments": "{}"}]},
+        },
+    )
+    second = AgentRecord.create(
+        agent_record_id="r2",
+        scenario="math",
+        request_type=RequestType.INFERENCE,
+        payload={
+            "model": "m",
+            "input": [
+                {"role": "user", "content": "U"},
+                {"role": "assistant", "content": "Prefix"},
+                {"type": "function_call", "call_id": "c1", "name": "ping", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "c1", "output": "pong"},
+            ],
+            "response": {"output": [{"role": "assistant", "content": "Done"}]},
+        },
+    )
+    steps = make_trajectory([first, second]).trajectory["steps"]
+    calls = [call for step in steps for call in step.get("tool_calls") or []]
+    assert len(calls) == 1
+    assert calls[0]["tool_call_id"] == "c1"
+    assert any(
+        obs.get("results", [{}])[0].get("source_call_id") == "c1" for s in steps if (obs := s.get("observation"))
+    )
