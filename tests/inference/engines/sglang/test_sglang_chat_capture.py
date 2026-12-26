@@ -731,7 +731,7 @@ def test_anthropic_facade_converts_tool_history_and_sampled_tool_use(tmp_path) -
                             },
                         }
                     ],
-                    "tool_choice": {"type": "any"},
+                    "tool_choice": {"type": "auto"},
                     "max_tokens": 1,
                 },
             )
@@ -1784,3 +1784,52 @@ def test_a_handler_that_does_not_split_reasoning_keeps_the_raw_tags_in_the_conte
         }
 
     asyncio.run(run())
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("path", "tools", "tool_choice"),
+    [
+        ("/v1/chat/completions", [{"type": "function", "function": {"name": "write_file"}}], "required"),
+        (
+            "/v1/chat/completions",
+            [{"type": "function", "function": {"name": "write_file"}}],
+            {"type": "function", "function": {"name": "write_file"}},
+        ),
+        ("/v1/messages", [{"name": "write_file", "input_schema": {"type": "object"}}], {"type": "any"}),
+        (
+            "/v1/messages",
+            [{"name": "write_file", "input_schema": {"type": "object"}}],
+            {"type": "tool", "name": "write_file"},
+        ),
+    ],
+    ids=["chat-required", "chat-named", "messages-any", "messages-tool"],
+)
+def test_sglang_refuses_a_tool_choice_that_forces_a_tool(tmp_path, path, tools, tool_choice) -> None:
+    """SGLang's generate route takes no tool choice, so a reply that must call a tool is refused, not dropped."""
+    backend = SGLangInferenceHandler(
+        "http://unused", model_path="model", tokenizer=FakeTokenizer(), tool_call_parser="p"
+    )
+
+    with pytest.raises(ValueError, match="tool_choice"):
+        asyncio.run(
+            backend.inference(
+                local_artifact(tmp_path),
+                path,
+                {"messages": [{"role": "user", "content": "Write it"}], "max_tokens": 4, "tools": tools, "tool_choice": tool_choice},
+            )
+        )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("tool_choice", [None, "auto", "none"])
+def test_sglang_refused_tool_choice_leaves_a_free_choice_to_the_model(tool_choice) -> None:
+    """A choice that leaves the model free is served: only a required call is refused."""
+    request = {
+        "messages": [{"role": "user", "content": "Write it"}],
+        "tools": [{"type": "function", "function": {"name": "write_file"}}],
+    }
+    if tool_choice is not None:
+        request["tool_choice"] = tool_choice
+
+    assert refused_tool_choice(request) is None
