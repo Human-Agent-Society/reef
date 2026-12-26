@@ -47,6 +47,11 @@ def live_artifact() -> InferenceArtifact:
     return InferenceArtifact("artifact:engine:6")
 
 
+#: An assistant tool call as a request carries it, and as the chat template takes it: with object arguments.
+TOOL_CALL = {"id": "c", "type": "function", "function": {"name": "read", "arguments": "{}"}}
+RENDERED_TOOL_CALL = {"id": "c", "type": "function", "function": {"name": "read", "arguments": {}}}
+
+
 def generate_response(*, finish_reason="stop", token_ids=None, logprobs=None):
     if token_ids is None:
         token_ids = [20, 21]
@@ -197,6 +202,93 @@ def test_vllm_facade_answers_from_engine_ids_without_retokenizing() -> None:
     captured = VLLMGenerateClient().parse(body)
     assert captured.output_ids == [20, 21]
     assert captured.rollout_log_probs == [-0.25, -0.5]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("messages", "rendered"),
+    [
+        (
+            [{"role": "user", "content": [{"type": "text", "text": "Say hi."}]}],
+            [{"role": "user", "content": "Say hi."}],
+        ),
+        (
+            [
+                {"role": "system", "content": [{"type": "text", "text": "Be brief."}]},
+                {"role": "user", "content": [{"type": "text", "text": "Go."}]},
+            ],
+            [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "Go."}],
+        ),
+        (
+            [
+                {"role": "user", "content": "Go."},
+                {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "One."}, {"type": "text", "text": "Two."}],
+                },
+                {"role": "user", "content": "On."},
+            ],
+            [
+                {"role": "user", "content": "Go."},
+                {"role": "assistant", "content": "One.\nTwo."},
+                {"role": "user", "content": "On."},
+            ],
+        ),
+        (
+            [
+                {"role": "user", "content": "Go."},
+                {"role": "assistant", "content": None, "tool_calls": [TOOL_CALL]},
+                {"role": "tool", "tool_call_id": "c", "content": [{"type": "text", "text": "42"}]},
+            ],
+            [
+                {"role": "user", "content": "Go."},
+                {"role": "assistant", "content": None, "tool_calls": [RENDERED_TOOL_CALL]},
+                {"role": "tool", "tool_call_id": "c", "content": "42"},
+            ],
+        ),
+    ],
+)
+def test_vllm_facade_renders_content_of_text_parts_as_one_string(messages, rendered) -> None:
+    """pi sends each user message as a list of text parts, which a chat template takes as one string."""
+
+    async def run(base_url, received) -> None:
+        tokenizer = FakeTokenizer()
+        backend = VLLMInferenceHandler(base_url, model_path="model", tokenizer=tokenizer)
+        response = await backend.inference(
+            live_artifact(),
+            "/v1/chat/completions",
+            {"model": "served-model", "messages": messages, "max_completion_tokens": 2},
+        )
+        assert tokenizer.rendered_messages == (rendered, {})
+        assert response["choices"][0]["message"]["content"] == "<20><21>"
+
+    asyncio.run(serve(generate_response(), run))
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "content",
+    [
+        [],
+        [{"type": "image_url", "image_url": {"url": "https://example.test/a.png"}}],
+        [{"type": "text", "text": "hi"}, {"type": "image_url"}],
+        [{"type": "text"}],
+        [{"type": "text", "text": 7}],
+    ],
+)
+def test_vllm_facade_rejects_content_that_is_not_text_alone(content: object) -> None:
+    async def run() -> None:
+        backend = VLLMInferenceHandler(
+            "http://127.0.0.1:9", model_path="model", tokenizer=FakeTokenizer()
+        )
+        with pytest.raises(ValueError, match="text-only message content"):
+            await backend.inference(
+                live_artifact(),
+                "/v1/chat/completions",
+                {"messages": [{"role": "user", "content": content}], "max_completion_tokens": 2},
+            )
+
+    asyncio.run(run())
 
 
 @pytest.mark.unit
