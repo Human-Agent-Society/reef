@@ -461,6 +461,8 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         chat_id: str,
         message_id: str,
         created: int,
+        *,
+        engine_finish_reason: str | None = None,
     ) -> tuple[dict[str, Any], list[bytes]]:
         """Reconcile the canonical response with what streamed; return the record and closing frames.
 
@@ -471,8 +473,12 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         choice = response["choices"][0]
         try:
             # A reply the engine cut inside its output may have announced a tool call its whole-text parse
-            # keeps no closed call for, so the choice's finish reason decides whether that is an error.
-            frames = relay.reconcile(choice["message"], finish_reason=choice.get("finish_reason") or "stop")
+            # keeps no closed call for, even after an earlier closed call rewrote the public finish_reason
+            # to ``tool_calls``. Prefer the engine's original finish reason when deciding whether that is an error.
+            frames = relay.reconcile(
+                choice["message"],
+                finish_reason=engine_finish_reason or choice.get("finish_reason") or "stop",
+            )
         except ValueError as exc:
             logger.warning(
                 "the stream %s (engine request %s) does not reconcile with its completed response: %s",

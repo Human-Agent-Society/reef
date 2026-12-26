@@ -548,9 +548,9 @@ class VLLMInferenceHandler(TokenNativeChatHandler):
                     return
                 decoded.append((delta, None))
 
-        def assemble_response() -> dict[str, Any]:
+        def assemble_response() -> tuple[str | None, dict[str, Any]]:
             captured = self.client.parse(capture.response())
-            return self._response_from_capture(call, captured, call.tool_parser)
+            return captured.finish_reason, self._response_from_capture(call, captured, call.tool_parser)
 
         try:
             pre_opened = await asyncio.to_thread(self.reasoning_is_pre_opened, call.prompt_ids)
@@ -594,8 +594,16 @@ class VLLMInferenceHandler(TokenNativeChatHandler):
                 for frame in relay.piece(kind, value):
                     yield frame
 
-            response = await asyncio.to_thread(assemble_response)
-            provider_response, frames = self._finish_frames(call, relay, response, chat_id, message_id, created)
+            engine_finish_reason, response = await asyncio.to_thread(assemble_response)
+            provider_response, frames = self._finish_frames(
+                call,
+                relay,
+                response,
+                chat_id,
+                message_id,
+                created,
+                engine_finish_reason=engine_finish_reason,
+            )
             stream.record_response = provider_response
             for frame in frames:
                 yield frame
