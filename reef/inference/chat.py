@@ -388,8 +388,11 @@ class TokenNativeChatHandler(HttpInferenceHandler):
             self.closing_tag_warning.check(
                 text, pre_opened=pre_opened, request_id=engine_request_id(captured.public_meta) or response_id
             )
-        # Tool parsing must not hide an engine abort from the service's abort check.
-        if parsed_tool_calls and captured.finish_reason != "abort":
+        # ``tool_calls`` replaces ``stop`` only: a tool parser also reads a call that the token limit cut short,
+        # and the client must see ``length`` for that reply instead of running half of a call. As the serving
+        # engines do (SGLang's ``serving_chat``, vLLM's ``resolve_finish_reason``), an engine abort keeps its own
+        # reason too, so tool parsing does not hide it from the service's abort check.
+        if parsed_tool_calls and captured.finish_reason == "stop":
             finish_reason = "tool_calls"
         else:
             finish_reason = captured.finish_reason
