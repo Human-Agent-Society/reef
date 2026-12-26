@@ -355,18 +355,48 @@ def anthropic_message(elements: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     return {"role": role, "content": content}
 
 
+#: The Responses item types that make a tool call, and those that give its result.
+RESPONSES_CALL_ITEMS = frozenset({"function_call", "custom_tool_call"})
+RESPONSES_RESULT_ITEMS = frozenset({"function_call_output", "custom_tool_call_output"})
+
+
+def responses_tool_call(item: Mapping[str, Any]) -> dict[str, Any]:
+    """The Chat Completions tool call of a Responses ``function_call`` or ``custom_tool_call`` item.
+
+    A custom tool call's ``input`` is the free-form text that the serving conversion gives as the ``content``
+    argument of the call (``litellm``).
+    """
+    if item.get("type") == "custom_tool_call":
+        raw = item.get("input")
+        arguments: Any = {"content": raw} if raw else {}
+    else:
+        arguments = item.get("arguments")
+    name = str(item.get("name") or "")
+    if item.get("namespace"):
+        name = f"{item['namespace']}__{name}"
+    return {
+        "id": str(item.get("call_id") or item.get("id") or ""),
+        "type": "function",
+        "function": {
+            "name": name,
+            "arguments": arguments if isinstance(arguments, str) else arguments_json(arguments or {}),
+        },
+    }
+
+
 def openai_responses_elements(item: Mapping[str, Any], *, copied: bool) -> list[dict[str, Any]]:
     kind = item.get("type")
-    if kind == "function_call":
+    if kind in RESPONSES_CALL_ITEMS:
+        call = responses_tool_call(item)
         return [
             step(
                 "agent",
                 "",
                 copied=copied,
-                tool_calls=[atif_tool_call(item.get("call_id"), item.get("name"), item.get("arguments"))],
+                tool_calls=[atif_tool_call(call["id"], call["function"]["name"], call["function"]["arguments"])],
             )
         ]
-    if kind == "function_call_output":
+    if kind in RESPONSES_RESULT_ITEMS:
         return [{"source_call_id": str(item.get("call_id")), "content": atif_message(item.get("output"))}]
     if kind == "reasoning":
         summary = item["summary"] if isinstance(item.get("summary"), list) else []
@@ -375,6 +405,126 @@ def openai_responses_elements(item: Mapping[str, Any], *, copied: bool) -> list[
     if "role" in item:
         return [step(source_of(item.get("role")), atif_message(item.get("content")), copied=copied)]
     return [step("user", "")]
+
+
+def responses_content(content: Any) -> Any:
+    """The Chat Completions content of a Responses content value.
+
+    Text parts become one string when the content has only text, as ``chat_messages`` gives the engine.
+    """
+    if isinstance(content, str) or content is None:
+        return content
+    if not isinstance(content, list):
+        return content
+    parts: list[Any] = []
+    for part in content:
+        if not isinstance(part, Mapping):
+            parts.append(part)
+            continue
+        kind = part.get("type")
+        if kind == "input_text" or kind == "output_text" or kind == "text":
+            parts.append({"type": "text", "text": str(part.get("text", ""))})
+        elif kind == "input_image" or kind == "image_url":
+            parts.append({"type": "image_url", "image_url": part.get("image_url")})
+        else:
+            parts.append(dict(part))
+    if parts and all(isinstance(part, Mapping) and part.get("type") == "text" for part in parts):
+        return "\n".join(str(part["text"]) for part in parts)
+    return parts
+
+
+def responses_reasoning_text(item: Mapping[str, Any]) -> str:
+    """The reasoning text of a Responses ``reasoning`` item, as the serving conversion replays it."""
+    content = item.get("content")
+    if isinstance(content, str) and content.strip():
+        return content
+    if isinstance(content, list):
+        text = "\n".join(
+            str(part.get("text", ""))
+            for part in content
+            if isinstance(part, Mapping) and part.get("type") not in ("encrypted_content", "redacted_thinking")
+        )
+        if text.strip():
+            return text
+    summary = item["summary"] if isinstance(item.get("summary"), list) else []
+    return "\n".join(str(part.get("text", "")) for part in summary if isinstance(part, Mapping))
+
+
+#: The first line that serving gives a system message in the middle of the conversation.
+LATER_SYSTEM_MESSAGE = "[System message, not from the user]"
+
+
+def normalize_chat_system_messages(messages: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """``messages`` with system messages as ``chat_messages`` gives them to the engine.
+
+    Consecutive system messages at the start become one, and a later system message becomes a user message that
+    says where it comes from, as some chat templates refuse a system message that is not first.
+    """
+    normalized: list[dict[str, Any]] = []
+    for message in messages:
+        if message.get("role") == "system" and normalized:
+            if len(normalized) == 1 and normalized[0].get("role") == "system":
+                normalized[0] = {
+                    **normalized[0],
+                    "content": f"{normalized[0].get('content')}\n\n{message.get('content')}",
+                }
+                continue
+            message = {"role": "user", "content": f"{LATER_SYSTEM_MESSAGE}\n{message.get('content')}"}
+        normalized.append(message)
+    return normalized
+
+
+def responses_chat_messages(items: Sequence[Any]) -> list[dict[str, Any]]:
+    """The Chat Completions messages that the serving conversion makes of Responses ``items``.
+
+    The items of one reply become one assistant message: its reasoning, its text and all its calls. A custom tool
+    call becomes a function call, and a tool output becomes a tool message for its call. The system messages at
+    the start become one, as ``chat_messages`` gives the engine. Training builds its steps from these messages, so
+    a reply trains as the one turn that the engine read and wrote.
+    """
+    messages: list[dict[str, Any]] = []
+    for item in items:
+        if not isinstance(item, Mapping):
+            continue
+        kind = item.get("type")
+        if kind in RESPONSES_CALL_ITEMS:
+            call = responses_tool_call(item)
+            if messages and messages[-1].get("role") == "assistant":
+                messages[-1].setdefault("tool_calls", []).append(call)
+            else:
+                messages.append({"role": "assistant", "content": None, "tool_calls": [call]})
+            continue
+        if kind in RESPONSES_RESULT_ITEMS:
+            messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": str(item.get("call_id")),
+                    "content": responses_content(item.get("output")),
+                }
+            )
+            continue
+        if kind == "reasoning":
+            reasoning = responses_reasoning_text(item)
+            if messages and messages[-1].get("role") == "assistant":
+                if reasoning:
+                    existing = messages[-1].get("reasoning_content")
+                    combined = f"{existing}\n{reasoning}" if existing else reasoning
+                    messages[-1] = {**messages[-1], "reasoning_content": combined}
+            else:
+                messages.append({"role": "assistant", "content": None, "reasoning_content": reasoning})
+            continue
+        if kind == "additional_tools":
+            continue
+        role = str(item.get("role") or "user")
+        role = "system" if role == "developer" else role
+        content = responses_content(item.get("content"))
+        if role == "assistant" and messages and messages[-1].get("role") == "assistant":
+            last = messages[-1]
+            if not last.get("content"):
+                messages[-1] = {**last, "content": content}
+                continue
+        messages.append({"role": role, "content": content})
+    return normalize_chat_system_messages(messages)
 
 
 def openai_responses_item(elements: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
@@ -550,4 +700,5 @@ __all__ = [
     "provider_message",
     "provider_tools",
     "reply_messages",
+    "responses_chat_messages",
 ]

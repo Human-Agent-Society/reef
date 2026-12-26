@@ -17,7 +17,13 @@ from typing import Any
 from reef.core.errors import unfinished_reason
 from reef.core.trajectory.atif_calls import folded_steps, payload_provider, response_metrics
 from reef.core.trajectory.index import atif_form, value_bytes
-from reef.core.trajectory.payloads import OPENAI_CHAT, OPENAI_RESPONSES, atif_agent, message_entry
+from reef.core.trajectory.payloads import (
+    OPENAI_CHAT,
+    OPENAI_RESPONSES,
+    atif_agent,
+    message_entry,
+    responses_chat_messages,
+)
 from reef.core.trajectory.streams import recorded_response
 from reef.protocol.base import canonical_json
 from reef.protocol.records import AgentRecord
@@ -225,15 +231,58 @@ class TrajectoryBuilder:
             self.entries = self.entries[: -self.unfinished_entries]
         provider = message_provider(record.payload)
         request, responses = exchange_messages(record.payload)
+        if provider == OPENAI_RESPONSES:
+            # Training reads the items as the converted Chat Completions call that the engine read and wrote.
+            request = responses_chat_messages(request)
+            responses = responses_chat_messages(responses)
+            provider = OPENAI_CHAT
         simple: list[bool] = []
-        for previous, was_simple, current in zip(self.history, self.simple_history, request, strict=False):
-            if not same_history_message(previous, current, provider, previous_is_simple=was_simple):
-                break
-            # A client can spell the message another way, so a message keeps its flag only with its value.
-            simple.append((was_simple and previous == current) or simple_history_message(current))
-        shared = len(simple)
         asked = len(self.history) - len(self.last_replies)
-        if shared >= asked and is_start_of_reply(request[asked:], self.last_replies, provider):
+        history_pos = 0
+        request_pos = 0
+        while history_pos < len(self.history) and request_pos < len(request):
+            previous = self.history[history_pos]
+            was_simple = self.simple_history[history_pos]
+            current = request[request_pos]
+            if same_history_message(previous, current, provider, previous_is_simple=was_simple):
+                # A client can spell the message another way, so a message keeps its flag only with its value.
+                simple.append((was_simple and previous == current) or simple_history_message(current))
+                history_pos += 1
+                request_pos += 1
+                continue
+            # When the previous request ended with an assistant message and its reply started with a tool call,
+            # separate conversion leaves two assistant messages while replaying the concatenation merges them.
+            if (
+                history_pos == asked - 1
+                and history_pos + 1 < len(self.history)
+                and previous.get("role") == "assistant"
+                and not previous.get("tool_calls")
+                and self.history[history_pos + 1].get("role") == "assistant"
+                and not self.history[history_pos + 1].get("content")
+                and self.history[history_pos + 1].get("tool_calls")
+            ):
+                merged = {
+                    **previous,
+                    "tool_calls": self.history[history_pos + 1]["tool_calls"],
+                    **(
+                        {"reasoning_content": self.history[history_pos + 1]["reasoning_content"]}
+                        if self.history[history_pos + 1].get("reasoning_content")
+                        and not previous.get("reasoning_content")
+                        else {}
+                    ),
+                }
+                if same_history_message(merged, current, provider, previous_is_simple=False):
+                    simple.append(simple_history_message(current))
+                    history_pos += 2
+                    request_pos += 1
+                    continue
+            break
+        shared = request_pos
+        if (
+            history_pos >= asked
+            and request_pos == history_pos
+            and is_start_of_reply(request[shared:], self.last_replies, provider)
+        ):
             self.entries = self.entries[: -len(self.last_replies)]
             shared = asked
         self.entries.extend(message_entry(message, provider, copied=True) for message in request[shared:])
@@ -243,7 +292,7 @@ class TrajectoryBuilder:
         response = record.payload.get("response")
         metrics = response_metrics(response) if isinstance(response, Mapping) else None
         if reason is not None:
-            # Each step of the reply names the reason, because a Responses reply has one step for each output item.
+            # Each agent step of the reply names the reason, so no part of an unfinished reply trains.
             ended = {"finish_reason": reason}
             reply = [
                 [{**step, "metrics": {"extra": ended}} if step.get("source") == "agent" else step for step in entry]
