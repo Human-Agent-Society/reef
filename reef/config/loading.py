@@ -98,9 +98,19 @@ def _repeated_keys(node: yaml.Node, path: str = "") -> list[str]:
     return repeated
 
 
+class _MarkedSafeLoader(yaml.SafeLoader):
+    """``yaml.SafeLoader`` that turns scalar construction ``ValueError``s into marked YAML errors."""
+
+    def construct_object(self, node: yaml.Node, deep: bool = False) -> Any:
+        try:
+            return super().construct_object(node, deep=deep)
+        except (ValueError, OverflowError) as exc:
+            raise yaml.constructor.ConstructorError(None, None, str(exc), node.start_mark) from exc
+
+
 def _load_yaml_document(handle: Any) -> tuple[Any, list[str]]:
     """Load one YAML document as ``yaml.safe_load`` does, also reporting repeated mapping keys."""
-    loader = yaml.SafeLoader(handle)
+    loader = _MarkedSafeLoader(handle)
     try:
         node = loader.get_single_node()
         if node is None:

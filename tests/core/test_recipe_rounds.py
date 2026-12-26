@@ -217,6 +217,52 @@ def test_tests_need_a_section_and_the_section_needs_tests(tmp_path):
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize(
+    ("deadline", "reason"),
+    [
+        ("2027-02-29T00:00:00Z", "day is out of range for month"),
+        ("2027-01-31T24:00:00Z", "hour must be in 0..23"),
+    ],
+)
+def test_unquoted_invalid_yaml_timestamp_reports_file_and_position(tmp_path, capsys, deadline, reason):
+    from reef.cli import main as cli_main
+
+    manifest_text = MANIFEST.replace("deadline: 2026-12-31T00:00:00Z", f"deadline: {deadline}", 1)
+    expected_line, line_text = next(
+        (idx, line) for idx, line in enumerate(manifest_text.splitlines(), 1) if f"deadline: {deadline}" in line
+    )
+    expected_column = line_text.index(deadline) + 1
+    directory = recipe_directory(tmp_path, manifest_text)
+
+    with pytest.raises(RecipeManifestError, match=re.escape(reason)) as caught:
+        read_recipe_manifest(directory)
+    assert f"recipe.yml is not valid YAML at line {expected_line}, column {expected_column}:" in str(caught.value)
+
+    with pytest.raises(SystemExit) as exited:
+        cli_main(["recipe", "run", "demo", str(directory), "--url", "http://127.0.0.1:9"])
+    assert exited.value.code == 2
+    err = capsys.readouterr().err
+    assert "Traceback" not in err
+    assert "[reef] ERROR:" in err
+    assert "recipe.yml" in err
+    assert f"line {expected_line}, column {expected_column}" in err
+    assert reason in err
+
+
+@pytest.mark.unit
+def test_load_config_reports_invalid_unquoted_yaml_date_as_config_error(tmp_path):
+    from reef.config.loading import load_config
+    from reef.core.errors import DeployConfigError
+
+    path = tmp_path / "stack.yaml"
+    path.write_text("reef:\n  when: 2027-02-30\n", encoding="utf-8")
+    with pytest.raises(DeployConfigError, match="day is out of range for month") as caught:
+        load_config(path)
+    assert str(path) in str(caught.value)
+    assert "line 2, column 9" in str(caught.value)
+
+
+@pytest.mark.unit
 def test_a_round_task_is_a_harbor_task_with_a_separate_verifier(tmp_path):
     directory = recipe_directory(tmp_path)
     manifest = read_recipe_manifest(directory)
