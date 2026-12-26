@@ -56,7 +56,10 @@ async def read_object(request: web.Request, *, strict: bool = False) -> dict[str
                 text="request body must be one JSON object without repeated keys or non-finite numbers"
             ) from exc
     # The body is buffered now, so this decodes it with its declared charset without reading again.
-    payload = await request.json()
+    try:
+        payload = await request.json()
+    except (LookupError, RecursionError) as exc:
+        raise web.HTTPBadRequest(text="request body must be valid JSON") from exc
     if not isinstance(payload, dict):
         raise web.HTTPBadRequest(text="request body must be an object")
     return payload
