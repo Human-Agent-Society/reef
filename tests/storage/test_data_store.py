@@ -1324,6 +1324,57 @@ def test_deleted_items_page_newest_first_by_kind(store):
             store.deleted_items.page("acme", **arguments)
 
 
+def test_maintain_deletes_the_files_of_a_purged_task(store, tmp_path, monkeypatch):
+    """A purged task's files go with it, once no live or deleted item names the digest."""
+    monkeypatch.setattr(data_module, "TASK_FILES_TTL_SECONDS", -1.0)
+    task = tmp_path / "fix-bug"
+    task.mkdir()
+    (task / "instruction.md").write_text("Fix the bug.\n")
+    (item,) = store.create("acme", [NewItem("fix-bug", task, {"kind": "task"})])
+    assert store.task_files.contains(task_partition("acme"), item.digest, "fix-bug")
+    store.delete("acme", "fix-bug")
+    # A deleted item can come back, so its files stay until the purge.
+    store.maintain()
+    assert store.task_files.contains(task_partition("acme"), item.digest, "fix-bug")
+    assert store.deleted_items.purge("acme", "fix-bug")
+    store.maintain()
+    assert not store.task_files.contains(task_partition("acme"), item.digest, "fix-bug")
+
+
+def test_maintain_keeps_the_files_of_a_digest_a_live_item_still_uses(store, tmp_path, monkeypatch):
+    """A deleted item and a live item with the same ID and files share one digest; purging the deleted one
+    keeps the files for the live item."""
+    monkeypatch.setattr(data_module, "TASK_FILES_TTL_SECONDS", -1.0)
+    task = tmp_path / "fix-bug"
+    task.mkdir()
+    (task / "instruction.md").write_text("Fix the bug.\n")
+    (first,) = store.create("acme", [NewItem("fix-bug", task, {"kind": "task"})])
+    store.delete("acme", "fix-bug")
+    (second,) = store.create("acme", [NewItem("fix-bug", task, {"kind": "task"})])
+    assert second.digest == first.digest
+    assert store.deleted_items.purge("acme", "fix-bug")
+    store.maintain()
+    assert store.task_files.contains(task_partition("acme"), second.digest, "fix-bug")
+    assert store.task_path(store.read("acme", "fix-bug")).is_dir()
+
+
+def test_maintain_deletes_the_files_of_a_replaced_task(store, tmp_path, monkeypatch):
+    """A replacement leaves the old digest unused; maintain removes it, and keeps the new one."""
+    monkeypatch.setattr(data_module, "TASK_FILES_TTL_SECONDS", -1.0)
+    first = tmp_path / "fix-bug"
+    first.mkdir()
+    (first / "instruction.md").write_text("Fix the bug.\n")
+    (item,) = store.create("acme", [NewItem("fix-bug", first, {"kind": "task"})])
+    second = tmp_path / "other" / "fix-bug"
+    second.mkdir(parents=True)
+    (second / "instruction.md").write_text("Fix the bug, properly.\n")
+    replaced = store.replace_task("acme", "fix-bug", second)
+    assert replaced.digest != item.digest
+    store.maintain()
+    assert not store.task_files.contains(task_partition("acme"), item.digest, "fix-bug")
+    assert store.task_files.contains(task_partition("acme"), replaced.digest, "fix-bug")
+
+
 def test_a_purge_ends_a_deleted_item_and_maintain_purges_the_old_ones(store, monkeypatch):
     store.create("acme", [trajectory("t1"), trajectory("t2"), trajectory("t3")])
     for item_id in ("t1", "t2", "t3"):

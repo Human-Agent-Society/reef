@@ -136,6 +136,29 @@ class TaskFileStore(Plugin, ABC):
         scenario storage calls it with the name of a scenario when it archives that scenario.
         """
 
+    def delete(self, partition: str, digest: str) -> None:
+        """Remove the files of ``digest`` from ``partition``. A missing digest is not an error.
+
+        The default removes nothing: a store whose files stay, such as a remote store, overrides it. The data store
+        calls it from ``maintain`` for a digest that no live or deleted item names any more, so a plugin that keeps
+        its files forever is safe, and one that deletes them frees the disk. Raises ``ValueError`` if ``digest``
+        does not match ``FILES_DIGEST_PATTERN``.
+        """
+
+    def digests(self, *, before: float | None = None) -> tuple[tuple[str, str], ...]:
+        """The ``(partition, digest)`` pairs that the store holds files for, in no order. The default holds none.
+
+        The data store calls it from ``maintain`` to find the files that no item names any more. A store whose
+        files stay overrides it only when it also overrides ``delete``. With ``before``, only the digests whose
+        files the store has held since before ``before`` come back, so a write that is still publishing its item
+        row keeps its files.
+        """
+        return ()
+
+    def partitions(self) -> tuple[str, ...]:
+        """The partitions that the store has written files for, in no order. The default holds none."""
+        return ()
+
     def close(self) -> None:
         """Release the resources of the store. A second call does nothing. The default holds none."""
         return

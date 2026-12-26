@@ -267,6 +267,30 @@ def test_the_local_file_store_contains_a_complete_directory_by_partition_digest_
             files.contains("data/acme", "../" + digest, "tricky-task")
 
 
+def test_the_local_file_store_names_its_partitions_again_after_a_restart(tmp_path):
+    """The store hashes the name of a partition, so it keeps the names it wrote beside the directories, and
+    ``digests`` and ``delete`` work on them in a later process."""
+    source = tmp_path / "source" / "task-a"
+    source.mkdir(parents=True)
+    (source / "instruction.md").write_text("Do the task.\n")
+    with closing(LocalTaskFileStore(tmp_path / "files")) as files:
+        digest = files.write("data/acme", source)
+        assert files.write("data/acme", source) == digest
+        assert files.digests() == (("data/acme", digest),)
+    with closing(LocalTaskFileStore(tmp_path / "files")) as reopened:
+        assert reopened.partitions() == ("data/acme",)
+        # Nothing has been held for a second or more yet.
+        assert reopened.digests(before=0.0) == ()
+        assert reopened.digests() == (("data/acme", digest),)
+        reopened.delete("data/acme", digest)
+        assert reopened.digests() == ()
+        assert not reopened.contains("data/acme", digest, "task-a")
+        # A missing digest is not an error, and a digest that is not one is refused.
+        reopened.delete("data/acme", digest)
+        with pytest.raises(ValueError, match="not a files digest"):
+            reopened.delete("data/acme", "../" + digest)
+
+
 @dataclass(frozen=True)
 class SubdirectorySettings(PluginSettings):
     subdirectory: str = config_option("", help="Subdirectory of the task files.")
