@@ -190,6 +190,14 @@ def test_a_failed_harbor_run_names_the_end_of_both_streams():
 
 
 @pytest.mark.unit
+def test_harbor_run_telemetry_is_off_unless_the_operator_names_it(monkeypatch):
+    monkeypatch.delenv("HARBOR_TELEMETRY", raising=False)
+    assert harbor_environment()["HARBOR_TELEMETRY"] == "0"
+    monkeypatch.setenv("HARBOR_TELEMETRY", "1")
+    assert harbor_environment()["HARBOR_TELEMETRY"] == "1"
+
+
+@pytest.mark.unit
 def test_an_error_of_harbors_command_line_reads_as_a_plain_traceback():
     """Harbor's command line is a Typer application, which draws an error in a box unless its environment refuses."""
     program = "import typer\ndef run():\n    raise ModuleNotFoundError('no dockerfile_parse')\ntyper.run(run)"
