@@ -58,6 +58,7 @@ tests/inference/test_inference_features.py
 tests/inference/test_inference_recovery.py
 tests/inference/test_runtime_kinds.py
 tests/inference/test_runtime_load_id.py
+tests/inference/test_tool_choice_refusal.py
 tests/inference/engines/vllm/test_vllm_chat_capture.py
 tests/observability/test_record_tracing.py
 tests/observability/test_wandb_tracking.py

@@ -364,6 +364,9 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         request = anthropic_request(payload) if anthropic else dict(payload)
         if request.get("n", 1) != 1:
             raise ValueError("token-native chat requires n=1")
+        refused_choice = refused_tool_choice(request)
+        if refused_choice is not None:
+            raise ValueError(refused_choice)
         return ChatCall(
             anthropic=anthropic,
             payload=payload,
@@ -738,6 +741,23 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         return values
 
 
+def refused_tool_choice(request: Mapping[str, Any]) -> str | None:
+    """Why a request's ``tool_choice`` cannot be served by a token-native engine, or None when it can.
+
+    The engine's own generate route takes no tool choice, so nothing holds its reply to the tool that ``tool_choice``
+    requires: a request would reach the engine as if the choice were ``auto`` and the client would get text with a
+    200. ``"auto"``, ``"none"`` and an absent choice leave the model free and are served; ``"required"``, a named
+    function and any other shape of the field are refused, with a message that names the field.
+    """
+    choice = request.get("tool_choice")
+    if choice is None or choice in ("auto", "none"):
+        return None
+    return (
+        "token-native chat serves tool_choice 'auto' or 'none' only: this engine's generate route takes no tool "
+        f"choice, so {choice!r} would be dropped. Send 'auto' and let the model choose, or omit tool_choice"
+    )
+
+
 def integer_tokens(value: Any, label: str) -> list[int]:
     """Validate a non-empty list of token ids."""
     if (
@@ -790,6 +810,7 @@ __all__ = [
     "integer_tokens",
     "normalize_finish_reason",
     "positive_max_tokens",
+    "refused_tool_choice",
     "requests_logprobs",
     "stream_ids",
 ]
