@@ -277,3 +277,86 @@ def test_an_inference_artifact_carries_a_serving_config_that_is_empty_unless_a_c
     for value in (None, ["temperature"], {1: 0.6}):
         with pytest.raises(TypeError, match="serving_config"):
             InferenceArtifact("artifact-1", serving_config=value)
+
+
+@pytest.mark.unit
+def test_refused_stored_serving_config_preserves_live_route_and_blocks_default_fallback(tmp_path) -> None:
+    """A stored serving config refused after a runtime change must never fall back to {} and overwrite serving."""
+    from reef.core.evaluation.requests import ArtifactEvaluationSettings
+    from reef.protocol.base import ReefError
+
+    backends = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
+
+    def open_db():
+        return open_coordination("sqlite", agent_record_dir=str(tmp_path / "records"), record_database_url=None)
+
+    coordination = open_db()
+    storage = SQLiteScenarioStorage(tmp_path / "records")
+    initial_runtime = ScalingRuntime()
+    initial_runtime.answers_each_artifact = True
+    live_initial = live_objects(StubTrainingComponent(tmp_path / "checkpoints"), initial_runtime)
+
+    control = assemble_dispatcher(
+        backends,
+        live=live_initial,
+        scenario_storage=storage,
+        coordination=coordination,
+        components=frozenset({"control"}),
+        local_artifact_dir=tmp_path / "control-1",
+    ).start()
+    worker = ServingWorker(
+        live_initial, backends, coordination, worker_id="inference", local_artifact_dir=tmp_path / "inference"
+    )
+    try:
+        control.lifecycle.create_scenario("math")
+        control.settings.set_serving_config("math", {"weights": {"min_replicas": 2, "temperature": 0.3}})
+        assert worker.run_once()
+        published_request = coordination.serving_requests.current_request("math")
+        assert published_request is not None
+        assert published_request.payload["serving_config"] == {"min_replicas": 2, "temperature": 0.3}
+        published_routes = coordination.served_models.read_scenario("math")
+        assert published_routes
+    finally:
+        worker.stop()
+        control.close()
+
+    # Restart control with a stricter runtime that refuses the stored serving_config fields.
+    strict_runtime = StubInferenceRuntime()
+    strict_runtime.answers_each_artifact = True
+    restarted_coordination = open_db()
+    restarted = assemble_dispatcher(
+        backends,
+        live=live_objects(StubTrainingComponent(tmp_path / "checkpoints"), strict_runtime),
+        scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
+        coordination=restarted_coordination,
+        components=frozenset({"control"}),
+        local_artifact_dir=tmp_path / "control-2",
+    ).start()
+    try:
+        scenario = restarted.artifacts.registry.require("math")
+        assert scenario.serving_config_refusal is not None
+        assert restarted.lifecycle.publisher is not None
+        assert restarted.lifecycle.publisher.desired("math") is None
+        restarted.lifecycle.publisher.publish(scenario)
+        # The existing serving request and live route stay intact; no {} request was queued.
+        current_request = restarted_coordination.serving_requests.current_request("math")
+        assert current_request is not None and current_request.id == published_request.id
+        assert restarted_coordination.served_models.read_scenario("math") == published_routes
+
+        with pytest.raises(ValueError, match="stored serving config is refused"):
+            restarted.serving.redeploy("math")
+
+        from reef.control.api.app import assemble_evaluations
+
+        eval_settings = ArtifactEvaluationSettings(harness={"name": "claude-code"})
+        with pytest.raises(ReefError, match="stored serving config is refused"):
+            assemble_evaluations(restarted).admission.checked(scenario, None, eval_settings)
+
+        # Updating to a valid config clears the refusal and publishes the new request.
+        restarted.settings.set_serving_config("math", {"weights": {"min_replicas": None, "temperature": None}})
+        assert scenario.serving_config_refusal is None
+        updated_request = restarted_coordination.serving_requests.current_request("math")
+        assert updated_request is not None and updated_request.id != published_request.id
+        assert updated_request.payload["serving_config"] == {}
+    finally:
+        restarted.close()

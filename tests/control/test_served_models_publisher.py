@@ -66,6 +66,7 @@ class Registry:
             name="math",
             runtime=runtime,
             serves=True,
+            serving_config_refusal=None,
             published_artifacts=lambda: (runtime.artifact_id, (runtime.artifact_id,)),
             artifact_selection=lambda ref=None: ArtifactSelection(
                 {"weights": runtime.artifact_id if ref is None else "older-weights"}

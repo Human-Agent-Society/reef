@@ -960,6 +960,40 @@ def test_an_idle_owner_releases_what_no_route_and_no_scheduled_stop_uses(startup
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("stoppable", [2], indirect=True)
+def test_multi_slot_serving_worker_releases_unreferenced_only_when_all_slots_are_idle(stoppable, monkeypatch):
+    control, worker, runtime = stoppable
+    control.lifecycle.create_scenario("math")
+    control.lifecycle.create_scenario("code")
+    calls = []
+    monkeypatch.setattr(runtime, "release_unreferenced_artifacts", lambda retained: calls.append(set(retained)))
+
+    # Take both items into the two slots; while either slot is running, release_unreferenced does not run.
+    assert worker.run_once()
+    assert runtime.entered.wait(30)
+    assert worker.run_once()
+    assert worker.has_running_work()
+    assert calls == []
+
+    # Release both items and wait for their threads to commit routes and finish.
+    runtime.release.set()
+    for thread in list(worker.item_threads):
+        thread.join(30)
+    assert not worker.has_running_work()
+
+    # The next idle round releases unreferenced artifacts with both committed routes retained.
+    assert not worker.run_once()
+    expected = {
+        *control.coordination.served_models.read_scenario("math").values(),
+        *control.coordination.served_models.read_scenario("code").values(),
+    }
+    assert calls == [expected]
+    # A subsequent idle round does not release again.
+    assert not worker.run_once()
+    assert len(calls) == 1
+
+
+@pytest.mark.unit
 def test_a_release_that_the_receiver_fences_stops_the_owner(startup, monkeypatch):
     control, worker, runtime = startup[:3]
     control.lifecycle.create_scenario("math")

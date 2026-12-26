@@ -96,6 +96,11 @@ class ScenarioServing(RoundActivation):
         dispatcher without serving, changes nothing."""
         with self.registry.lock_for(scenario):
             current = self.registry.require(scenario)
+            if current.serving_config_refusal is not None:
+                raise ValueError(
+                    f"scenario {scenario!r} cannot redeploy: its stored serving config is refused "
+                    f"({current.serving_config_refusal})"
+                )
             if self.publisher is not None:
                 self.publisher.publish(current, redeploy=True)
 

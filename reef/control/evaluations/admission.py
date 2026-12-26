@@ -242,6 +242,11 @@ class EvaluationAdmission:
                 f"the harness {request.harness['name']!r} calls no model, so it evaluates no artifact: leave out "
                 "artifact_id"
             )
+        if current.serving_config_refusal is not None:
+            raise ReefError(
+                f"scenario {current.name!r} cannot evaluate {artifact_id}: its stored serving config is refused "
+                f"({current.serving_config_refusal})"
+            )
         # Capture snapshot and component name under lock; resolve and materialize the component outside the lock.
         selected, snapshot = current.resolve_artifact(artifact_id, component)
         fields = current.serving_config.component(component)
@@ -344,7 +349,10 @@ class EvaluationAdmission:
         replaces = (
             current.components.loaded_component is not None and served.artifact_id != current.serving_artifact_id()
         )
-        if replaces or dict(serving_config or {}) != current.served_serving_config():
+        config_changes = (
+            current.serving_config_refusal is None and dict(serving_config or {}) != current.served_serving_config()
+        )
+        if replaces or config_changes:
             raise self.model_not_ready(current)
 
     def model_not_ready(self, current: Scenario) -> ModelNotReadyError:
