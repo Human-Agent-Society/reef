@@ -19,6 +19,7 @@ from reef.core.trajectory.atif_calls import (
     response_metrics,
 )
 from reef.core.trajectory.payloads import patch_of, patched
+from reef.core.trajectory.rendering import normalize_tool_call
 from reef.protocol.base import canonical_json
 from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.training.images import has_image_content
@@ -156,6 +157,26 @@ def test_a_payload_renders_back_exactly_from_valid_atif(payload: dict) -> None:
     assert steps[-1]["source"] == "agent" and steps[-1]["message"] == "Done"
     calling = next(step for step in steps if step.get("tool_calls"))
     assert calling["observation"]["results"][0]["content"] == ("file" if payload is CHAT else "ok")
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    ['{"n": ' + "3" * 5000, '{"n": ' + "3" * 5000 + "}", '{"n": ' + "[" * 100_000, r'{"t": "\ud83d"}'],
+    ids=["cut digits", "too many digits", "too many brackets", "half of an escaped emoji"],
+)
+def test_tool_arguments_that_cannot_be_read_or_written_stay_as_their_text(arguments: str) -> None:
+    tool_call = {"id": "c1", "type": "function", "function": {"name": "f", "arguments": arguments}}
+    message = {"role": "assistant", "content": None, "tool_calls": [tool_call]}
+    payload = {
+        "messages": [{"role": "user", "content": "hi"}],
+        "response": {"choices": [{"index": 0, "message": message, "finish_reason": "length"}]},
+    }
+    record = AgentRecord("r", "s", RequestType.INFERENCE, payload, 1.0, artifact_id="a1")
+    trajectory = make_trajectory([record]).trajectory
+    assert trajectory["steps"][-1]["tool_calls"][0]["arguments"] == {"raw_arguments": arguments}
+    canonical_json(trajectory).encode()
+    assert provider_payload(atif_call(payload)) == payload
+    assert normalize_tool_call(tool_call)["function"]["arguments"] == {}
 
 
 def test_private_fields_stay_in_extra_and_tools_take_the_function_schema() -> None:
