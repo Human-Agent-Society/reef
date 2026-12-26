@@ -12,10 +12,9 @@ from dataclasses import dataclass, replace
 from typing import Any, TypeVar
 
 from aiohttp import ClientError
-from reef_client.provider_protocol import stream_events
-
 from reef.core.errors import ServiceUnavailableError, UpstreamStatusError, inference_aborted
 from reef.core.http.wire import RequestHeaders, parse_request_headers, with_request_tags
+from reef.inference.chat_streaming import stored_stream_events
 from reef.inference.connections import ProviderConnections
 from reef.inference.http import HttpInferenceHandler
 from reef.inference.types import InferenceStream
@@ -328,7 +327,8 @@ class RoutedInference:
             body = response.get("body")
             if aborted is None:
                 is_aborted = inference_aborted(response) or (
-                    isinstance(body, str) and any(inference_aborted(event) for event in stream_events([body.encode()]))
+                    isinstance(body, str)
+                    and any(inference_aborted(event) for event in stored_stream_events(body.encode()))
                 )
             else:
                 is_aborted = inference_aborted(response) or aborted

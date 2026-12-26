@@ -10,7 +10,7 @@ from reef_client.provider_protocol import SSEFrameDecoder, frame_data
 from tests.support.json_reads import count_json_reads
 from tests.support.sse_streams import OPENAI_SSE, FakeStream
 
-from reef.core.errors import INFERENCE_ABORT_ERROR
+from reef.core.errors import INFERENCE_ABORT_ERROR, inference_aborted
 from reef.inference.api import streaming
 from reef.inference.api.streaming import (
     SSERelay,
@@ -19,7 +19,13 @@ from reef.inference.api.streaming import (
     receipt_sse_events,
     stream_record,
 )
-from reef.inference.chat_streaming import frame_ends_stream, is_terminal_sse_payload, parse_sse_payload
+from reef.inference.chat_streaming import (
+    frame_ends_stream,
+    is_terminal_sse_payload,
+    parse_sse_payload,
+    sse_payloads,
+    stored_stream_events,
+)
 
 ANTHROPIC_SSE = (
     'data: {"type":"message_start","message":{}}\n\n'
@@ -63,6 +69,35 @@ def test_aggregate_sse_text_survives_unicode_line_separators_and_multiline_data(
     assert aggregate_sse_text(with_separator) == "a\u2028b"
     multiline = 'data: {"choices":[{"index":0,\ndata: "delta":{"content":"joined"}}]}\n\n'
     assert aggregate_sse_text(multiline) == "joined"
+
+
+def _one_unreadable_json_value_frame(event: dict[str, object]) -> str:
+    """One SSE frame whose three data lines make one JSON value that ``json.loads`` refuses, holding ``event``."""
+    line = json.dumps(event)
+    return 'data: {"n": ' + "1" * 4301 + ', "inner": [\ndata: ' + line + "\ndata: ]}\n\n"
+
+
+def _one_deeply_nested_json_value_frame(event: dict[str, object]) -> str:
+    """The same, for data nested too deep for ``json.loads``."""
+    line = json.dumps(event)
+    return "data: " + "[" * 200000 + "\ndata: " + line + "\ndata: " + "]" * 200000 + "\n\n"
+
+
+@pytest.mark.parametrize(
+    "body_of",
+    [_one_unreadable_json_value_frame, _one_deeply_nested_json_value_frame],
+    ids=["unreadable integer", "deep nesting"],
+)
+def test_a_stored_body_of_one_json_value_gives_no_event_of_a_line_inside_it(body_of) -> None:
+    # A line of the data is no payload of its own, as the relay reads the frame (``sse_payloads``).
+    delta = {"type": "response.output_text.delta", "delta": "text that no engine sent"}
+    abort = {"choices": [{"index": 0, "delta": {}, "finish_reason": "abort"}]}
+    body = body_of(delta)
+    assert len(sse_payloads(body.encode())) == 1
+    assert aggregate_sse_text(body) is None
+    assert not any(inference_aborted(event) for event in stored_stream_events(body_of(abort).encode()))
+    record = stream_record(FakeStream(), body.encode("utf-8"), complete=True)
+    assert record["body"] == body and "message" not in record
 
 
 def test_stream_record_stores_the_aggregated_message_next_to_the_raw_body() -> None:
