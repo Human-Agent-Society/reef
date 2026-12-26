@@ -1716,6 +1716,12 @@ def test_a_recorded_anthropic_exchange_reads_from_its_private_training_block() -
             {"messages": [{"role": "user", "content": [{"type": "image_url"}]}]},
             "text-only message content",
         ),
+        (
+            {"messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}, {"type": "image_url"}]}]},
+            "text-only message content",
+        ),
+        ({"messages": [{"role": "user", "content": []}]}, "text-only message content"),
+        ({"messages": [{"role": "user", "content": [{"type": "text"}]}]}, "text-only message content"),
         ({"max_completion_tokens": 0}, "positive integer"),
     ],
 )
@@ -1732,6 +1738,87 @@ def test_chat_facade_rejects_requests_it_cannot_capture_exactly(tmp_path, overri
                 "/v1/chat/completions",
                 {"messages": [{"role": "user", "content": "hello"}], **overrides},
             )
+
+    asyncio.run(run())
+
+
+#: An assistant tool call as a request carries it, and as the chat template takes it: with object arguments.
+TOOL_CALL = {"id": "c", "type": "function", "function": {"name": "read", "arguments": "{}"}}
+RENDERED_TOOL_CALL = {"id": "c", "type": "function", "function": {"name": "read", "arguments": {}}}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("messages", "rendered"),
+    [
+        (
+            [{"role": "user", "content": [{"type": "text", "text": "Say hi."}]}],
+            [{"role": "user", "content": "Say hi."}],
+        ),
+        (
+            [
+                {"role": "system", "content": [{"type": "text", "text": "Be brief."}]},
+                {"role": "user", "content": "Go."},
+            ],
+            [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "Go."}],
+        ),
+        (
+            [
+                {"role": "user", "content": "Go."},
+                {"role": "assistant", "content": [{"type": "text", "text": "One."}, {"type": "text", "text": "Two."}]},
+                {"role": "user", "content": "On."},
+            ],
+            [
+                {"role": "user", "content": "Go."},
+                {"role": "assistant", "content": "One.\nTwo."},
+                {"role": "user", "content": "On."},
+            ],
+        ),
+        (
+            [
+                {"role": "user", "content": "Go."},
+                {"role": "assistant", "content": None, "tool_calls": [TOOL_CALL]},
+                {"role": "tool", "tool_call_id": "c", "content": [{"type": "text", "text": "42"}]},
+            ],
+            [
+                {"role": "user", "content": "Go."},
+                {"role": "assistant", "content": None, "tool_calls": [RENDERED_TOOL_CALL]},
+                {"role": "tool", "tool_call_id": "c", "content": "42"},
+            ],
+        ),
+    ],
+)
+def test_chat_facade_renders_content_of_text_parts_as_one_string(tmp_path, messages, rendered) -> None:
+    """pi sends each user message as a list of text parts, which a chat template takes as one string."""
+
+    async def run() -> None:
+        async def generate(request):
+            return web.json_response(
+                {
+                    "text": "Hello there.",
+                    "meta_info": {
+                        "finish_reason": {"type": "stop"},
+                        "output_token_logprobs": [[-0.25, 20], [-0.5, 21]],
+                    },
+                }
+            )
+
+        app = web.Application()
+        app.router.add_post("/generate", generate)
+        async with TestServer(app) as server:
+            tokenizer = FakeTokenizer()
+            backend = SGLangInferenceHandler(
+                str(server.make_url("")).rstrip("/"),
+                model_path="model",
+                tokenizer=tokenizer,
+            )
+            response = await backend.inference(
+                local_artifact(tmp_path),
+                "/v1/chat/completions",
+                {"model": "served-model", "messages": messages, "max_completion_tokens": 2},
+            )
+        assert tokenizer.rendered_messages == (rendered, {})
+        assert response["choices"][0]["message"]["content"] == "Hello there."
 
     asyncio.run(run())
 

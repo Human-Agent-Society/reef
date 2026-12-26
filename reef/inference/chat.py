@@ -560,13 +560,6 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         messages = payload.get("messages")
         if not isinstance(messages, list) or not messages:
             raise ValueError("chat training requests require a non-empty messages list")
-        if any(
-            not isinstance(message, Mapping)
-            or not isinstance(message.get("role"), str)
-            or (message.get("content") is not None and not isinstance(message.get("content"), str))
-            for message in messages
-        ):
-            raise ValueError("exact chat capture currently requires text-only message content")
         template_kwargs = template_kwargs_of(payload.get("chat_template_kwargs"), "chat_template_kwargs")
         template_messages = self._template_messages(messages)
         tools = self._request_tools(payload)
@@ -623,9 +616,16 @@ class TokenNativeChatHandler(HttpInferenceHandler):
 
     @staticmethod
     def _template_messages(messages: list[Any]) -> list[dict[str, Any]]:
+        """The request's messages as the chat template takes them: ``content`` of text parts as one string, and
+        tool-call arguments as objects. ``ValueError``: a message is not an object with a string role, or its
+        content holds anything but text."""
         normalized: list[dict[str, Any]] = []
         for message in messages:
+            if not isinstance(message, Mapping) or not isinstance(message.get("role"), str):
+                raise ValueError("each message must be an object with a string role")
             entry = dict(message)
+            if "content" in entry:
+                entry["content"] = text_only_content(entry["content"])
             tool_calls = entry.get("tool_calls")
             if isinstance(tool_calls, list):
                 normalized_calls = []
@@ -738,6 +738,26 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         return values
 
 
+def text_only_content(content: Any) -> str | None:
+    """``content`` of a message as one string, when it is text alone.
+
+    A string stays as it is and None stays None. A non-empty list of text parts becomes one string, with the parts
+    joined by a line break as ``chat_messages`` joins them. Anything else, such as a part that holds an image, is
+    refused because the sample could not be captured exactly."""
+    if content is None or isinstance(content, str):
+        return content
+    if (
+        isinstance(content, list)
+        and content
+        and all(
+            isinstance(part, Mapping) and part.get("type") == "text" and isinstance(part.get("text"), str)
+            for part in content
+        )
+    ):
+        return "\n".join(part["text"] for part in content)
+    raise ValueError("exact chat capture currently requires text-only message content")
+
+
 def integer_tokens(value: Any, label: str) -> list[int]:
     """Validate a non-empty list of token ids."""
     if (
@@ -792,4 +812,5 @@ __all__ = [
     "positive_max_tokens",
     "requests_logprobs",
     "stream_ids",
+    "text_only_content",
 ]
