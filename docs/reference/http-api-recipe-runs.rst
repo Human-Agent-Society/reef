@@ -302,7 +302,8 @@ Each round has:
 
    ``decision`` : object or null
        Null until the round is decided. Then ``round``, ``candidates``, ``outcome`` (``served``, ``kept`` or
-       ``failed``), ``served_artifact``, ``reason``, ``metrics`` and ``feedback``.
+       ``failed``), ``served_artifact``, ``reason``, ``metrics`` and ``feedback``. A run that ends closes its open round
+       as ``failed``, or as ``served`` when the round's choice was active already.
 
    ``training`` : object or null
        The training for whose end the next round waits, with the fields of `Read a training`_. Null when the round
