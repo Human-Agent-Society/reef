@@ -9,7 +9,7 @@ stream so clients see tokens as they are produced.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
 from typing import Any
 
 from reef.core.errors import UpstreamStatusError
@@ -188,22 +188,119 @@ def normalize_native_response(response: dict[str, Any]) -> dict[str, Any]:
     return response
 
 
+COALESCED_SGLANG_DETECTORS = frozenset({"Qwen25Detector", "HermesDetector", "MistralDetector"})
+
+
+def json_call_start_offset(detector: object, buffer: str) -> int | None:
+    """Return the index of the active JSON tool-call object ``{`` in ``detector._buffer``, or ``None``."""
+    bot_token = getattr(detector, "bot_token", "")
+    separator = getattr(detector, "tool_call_separator", "")
+    current_tool_id = getattr(detector, "current_tool_id", -1)
+    start_index = -1
+    if (
+        isinstance(current_tool_id, int)
+        and current_tool_id > 0
+        and isinstance(separator, str)
+        and separator
+        and buffer.startswith(separator)
+    ):
+        after_sep = buffer[len(separator) :].lstrip()
+        if after_sep.startswith("{"):
+            start_index = len(buffer) - len(after_sep)
+    if start_index < 0:
+        if not isinstance(bot_token, str) or not bot_token:
+            return None
+        bot_pos = buffer.find(bot_token)
+        if bot_pos < 0:
+            return None
+        after_bot = buffer[bot_pos + len(bot_token) :].lstrip()
+        if not after_bot.startswith("{"):
+            return None
+        start_index = len(buffer) - len(after_bot)
+    return start_index
+
+
+def advance_json_brace_state(
+    text: str, brace_depth: int, in_string: bool, escaped: bool
+) -> tuple[int, bool, bool, int]:
+    """Advance JSON string/brace state across ``text`` and return ``(..., min_depth_after_char)``."""
+    min_depth = brace_depth
+    for index, char in enumerate(text):
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+        elif char == '"':
+            in_string = True
+        elif char == "{":
+            brace_depth += 1
+        elif char == "}":
+            brace_depth -= 1
+        if index == 0 or brace_depth < min_depth:
+            min_depth = brace_depth
+    return brace_depth, in_string, escaped, min_depth
+
+
 class SGLangStreamingToolParser(StreamingToolParser):
     """Adapt one SGLang tool parser to the chat relay.
 
     ``parser`` is the native parser for one request. Its incremental method may be absent on buffered parsers.
     Each native delta supplies argument text and may omit its name or index. Use its position in the returned
     list when the index is absent.
+
+    For SGLang's JSON ``BaseFormatDetector`` parsers (``Qwen25Detector``, ``HermesDetector``, ``MistralDetector``),
+    ``parse_streaming_increment`` reparses the active call from the start of ``_buffer`` on every call. While the
+    active JSON call object is at brace depth >= 2 (strictly inside nested argument values), incoming pieces cannot
+    end the call or emit visible text, so holding them until waiting text reaches 1/16 of ``len(detector._buffer)``
+    keeps total work linear in argument length while keeping call start, tool name, call end, and visible text
+    token-by-token.
     """
 
     def __init__(self, parser: Any) -> None:
         self.parser = parser
+        detector = getattr(parser, "detector", None)
+        self.coalesce_detector = detector if type(detector).__name__ in COALESCED_SGLANG_DETECTORS else None
+        self.waiting: list[str] = []
+        self.waiting_len = 0
+        self.brace_depth = 0
+        self.in_string = False
+        self.escaped = False
+        self.synced_buffer_len = -1
+        self.synced_call_start = -1
 
-    def parse_stream_chunk(self, text: str) -> tuple[str, list[StreamedToolCall]]:
-        parse = getattr(self.parser, "parse_stream_chunk", None)
-        if parse is None:
-            return "", []
-        visible, deltas = parse(text)
+    def sync_from_detector(self, detector: object) -> bool:
+        buffer = getattr(detector, "_buffer", None)
+        if not isinstance(buffer, str):
+            self.synced_buffer_len = -1
+            return False
+        call_start = json_call_start_offset(detector, buffer)
+        if call_start is None:
+            self.synced_buffer_len = -1
+            self.synced_call_start = -1
+            self.brace_depth = 0
+            self.in_string = False
+            self.escaped = False
+            return False
+        if self.synced_call_start == call_start and 0 <= self.synced_buffer_len <= len(buffer):
+            tail = buffer[self.synced_buffer_len :]
+            if tail:
+                self.brace_depth, self.in_string, self.escaped, _ = advance_json_brace_state(
+                    tail, self.brace_depth, self.in_string, self.escaped
+                )
+            self.synced_buffer_len = len(buffer)
+            return True
+        self.brace_depth, self.in_string, self.escaped, _ = advance_json_brace_state(
+            buffer[call_start:], 0, False, False
+        )
+        self.synced_call_start = call_start
+        self.synced_buffer_len = len(buffer)
+        return True
+
+    @staticmethod
+    def convert_parse_output(visible: str, deltas: Iterable[object]) -> tuple[str, list[StreamedToolCall]]:
         calls = []
         for position, delta in enumerate(deltas):
             index = getattr(delta, "tool_index", None)
@@ -216,6 +313,50 @@ class SGLangStreamingToolParser(StreamingToolParser):
                 )
             )
         return visible, calls
+
+    def parse_stream_chunk(self, text: str) -> tuple[str, list[StreamedToolCall]]:
+        parse = getattr(self.parser, "parse_stream_chunk", None)
+        if parse is None:
+            return "", []
+        detector = self.coalesce_detector
+        if detector is None or not text:
+            if self.waiting and not text:
+                return "", []
+            visible, deltas = parse(text)
+            return self.convert_parse_output(visible, deltas)
+
+        in_call = True if self.waiting else self.sync_from_detector(detector)
+        if in_call and self.brace_depth >= 2:
+            next_depth, next_in_string, next_escaped, min_depth = advance_json_brace_state(
+                text, self.brace_depth, self.in_string, self.escaped
+            )
+            if min_depth >= 2:
+                self.brace_depth = next_depth
+                self.in_string = next_in_string
+                self.escaped = next_escaped
+                self.waiting.append(text)
+                self.waiting_len += len(text)
+                held = len(getattr(detector, "_buffer", ""))
+                if self.waiting_len * 16 < held:
+                    return "", []
+                payload = "".join(self.waiting)
+                self.waiting.clear()
+                self.waiting_len = 0
+                visible, deltas = parse(payload)
+                self.synced_buffer_len = len(getattr(detector, "_buffer", ""))
+                return self.convert_parse_output(visible, deltas)
+
+        if self.waiting:
+            self.waiting.append(text)
+            payload = "".join(self.waiting)
+            self.waiting.clear()
+            self.waiting_len = 0
+        else:
+            payload = text
+        self.synced_buffer_len = -1
+        visible, deltas = parse(payload)
+        self.sync_from_detector(detector)
+        return self.convert_parse_output(visible, deltas)
 
 
 class NativeStreamCapture:
