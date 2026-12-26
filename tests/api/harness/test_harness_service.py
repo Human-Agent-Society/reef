@@ -7,19 +7,22 @@ coordination store, as two processes on one host do.
 from __future__ import annotations
 
 import asyncio
+import threading
 from contextlib import closing
 from pathlib import Path
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
-from tests.support.harness_jobs import PI_SEED, harness_jobs
-from tests.support.harness_service import create_harness_scenario, harness_repository
+from tests.support.harness_jobs import PI_SEED, HarnessJobs, harness_jobs
+from tests.support.harness_service import create_harness_scenario, file_request, harness_repository
+from tests.support.polling import wait_until
 
 import reef.control.operations.harness_imports as harness_imports
 from reef.control.api.app import create_harness_app
 from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.harness_imports import HarnessSyncWorker
+from reef.control.scenario.admission import ScenarioLimits
 from reef.core.work.harness import HARNESS_SYNC_QUEUE
 from reef.execution.workers import SERVICE_NAMES
 from reef.storage.sql.coordination.store import open_coordination
@@ -31,13 +34,25 @@ MINE = {"plugin/rules.md": "Mine.\n", "plugin/skills/fix/SKILL.md": SKILL}
 INFERENCE_URL = "http://inference.example:8902"
 
 
-def open_service(tmp_path: Path, repository, components: frozenset[str]) -> Dispatcher:
-    """One process's dispatcher over the shared stores and ``repository``; each process builds its own live objects."""
-    _, live = harness_jobs(tmp_path, lambda workspace, services: None)
-    return assemble_dispatcher(
+def open_service(
+    tmp_path: Path,
+    repository,
+    components: frozenset[str],
+    *,
+    jobs_method=lambda workspace, services: None,
+    limits: ScenarioLimits | None = None,
+) -> tuple[HarnessJobs, Dispatcher]:
+    """One process's dispatcher over the shared stores and ``repository``; each process builds its own live objects.
+
+    Its jobs run the method ``jobs_method`` of a workspace, and its scenario load admission is ``limits`` when set,
+    as ``reef.max-loaded-scenarios`` sets it for the deployment.
+    """
+    jobs, live = harness_jobs(tmp_path, jobs_method)
+    return jobs, assemble_dispatcher(
         repository,
         live=live,
         scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
+        scenario_admission=limits,
         coordination=open_coordination("sqlite", agent_record_dir=str(tmp_path), record_database_url=None),
         components=components,
     ).start()
@@ -46,11 +61,11 @@ def open_service(tmp_path: Path, repository, components: frozenset[str]) -> Disp
 @pytest.mark.unit
 def test_the_harness_service_serves_the_tree_and_control_commits_its_imports(dispatcher_stack, tmp_path: Path) -> None:
     repository = harness_repository(tmp_path)
-    control = open_service(tmp_path, repository, frozenset(SERVICE_NAMES) - {"harness"})
+    _, control = open_service(tmp_path, repository, frozenset(SERVICE_NAMES) - {"harness"})
     create_harness_scenario(control, "demo")
     # The assembly of a control process without the harness service starts this worker.
     control.workers.add(HarnessSyncWorker(control.coordination.work_queue, control, worker_id="harness-sync-test"))
-    harness = dispatcher_stack.enter_context(open_service(tmp_path, repository, frozenset({"harness"})))
+    harness = dispatcher_stack.enter_context(open_service(tmp_path, repository, frozenset({"harness"}))[1])
 
     async def run() -> None:
         app = create_harness_app(harness, inference_url=INFERENCE_URL)
@@ -113,10 +128,10 @@ def test_an_import_that_control_does_not_take_answers_503_and_stays_queued(
 ) -> None:
     monkeypatch.setattr(harness_imports, "SYNC_WAIT_SECONDS", 0.2)
     repository = harness_repository(tmp_path)
-    control = open_service(tmp_path, repository, frozenset(SERVICE_NAMES) - {"harness"})
+    _, control = open_service(tmp_path, repository, frozenset(SERVICE_NAMES) - {"harness"})
     create_harness_scenario(control, "demo")
     control.close()
-    harness = dispatcher_stack.enter_context(open_service(tmp_path, repository, frozenset({"harness"})))
+    harness = dispatcher_stack.enter_context(open_service(tmp_path, repository, frozenset({"harness"}))[1])
 
     async def run() -> None:
         async with TestClient(TestServer(create_harness_app(harness))) as client:
@@ -133,8 +148,53 @@ def test_an_import_that_control_does_not_take_answers_503_and_stays_queued(
 
 
 @pytest.mark.unit
+@pytest.mark.unit
+def test_an_import_while_control_has_no_load_slot_answers_a_retryable_503(tmp_path: Path) -> None:
+    """The harness service answers 503 and retryable while control cannot load the scenario, as control's own route
+    does: ``reef.max-loaded-scenarios`` is 1, and a training job of another scenario holds the slot."""
+    running, release = threading.Event(), threading.Event()
+
+    def method(workspace, services) -> None:  # the training job of "busy": it holds the only load slot
+        running.set()
+        release.wait(60)
+
+    repository = harness_repository(tmp_path)
+    jobs, control = open_service(
+        tmp_path,
+        repository,
+        frozenset(SERVICE_NAMES) - {"harness"},
+        jobs_method=method,
+        limits=ScenarioLimits(max_loaded_scenarios=1),
+    )
+    try:
+        demo = create_harness_scenario(control, "demo")
+        base = demo.artifact_catalog.artifacts()[0]["artifact_id"]
+        wait_until(lambda: control.lifecycle.unload_if_idle("demo"), message="the demo scenario stayed loaded")
+        busy = create_harness_scenario(control, "busy")
+        file_request(busy, jobs, "r1")
+        control.lifecycle.local_workers.wake(busy)
+        assert running.wait(20)
+        # The assembly of a control process without the harness service starts this worker.
+        control.workers.add(HarnessSyncWorker(control.coordination.work_queue, control, worker_id="harness-sync"))
+        harness = open_service(tmp_path, repository, frozenset({"harness"}))[1]
+
+        async def run() -> None:
+            async with TestClient(TestServer(create_harness_app(harness))) as client:
+                body = {"files": {"plugin/rules.md": "Mine.\n"}, "base_artifact_id": base}
+                refused = await client.post("/reef/harness/import", headers=HEADERS, json=body)
+                error = (await refused.json())["error"]
+                # The import is valid: control answers that it cannot take it now, so the client can retry.
+                assert (refused.status, error["retryable"]) == (503, True)
+
+        asyncio.run(run())
+    finally:
+        release.set()
+        control.close()
+
+
+@pytest.mark.unit
 def test_the_harness_app_runs_the_harness_service_without_control(tmp_path: Path) -> None:
-    control = open_service(tmp_path, harness_repository(tmp_path), frozenset(SERVICE_NAMES))
+    _, control = open_service(tmp_path, harness_repository(tmp_path), frozenset(SERVICE_NAMES))
     try:
         with pytest.raises(ValueError, match="without control"):
             create_harness_app(control)

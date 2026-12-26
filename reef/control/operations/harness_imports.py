@@ -20,7 +20,7 @@ from collections.abc import Mapping
 from reef.artifact.artifact import ArtifactConflictError, ArtifactError, ArtifactNotFoundError
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.harness import harness_import
-from reef.core.errors import InternalError, ScenarioNotFoundError
+from reef.core.errors import InternalError, ScenarioNotFoundError, ServiceUnavailableError
 from reef.core.work.harness import (
     HARNESS_SYNC_KIND,
     HARNESS_SYNC_KIND_CONTRACT,
@@ -141,7 +141,8 @@ class HarnessSyncWorker(QueueWorker):
 
     Values: as ``QueueWorker``, on ``HARNESS_SYNC_QUEUE``; ``dispatcher`` runs control. A refused import
     finishes its item with ``{"refused": ...}``, so the harness service answers with its error; an artifact store
-    failure fails the attempt, which a later attempt retries.
+    failure, or an unavailable service that the import needs (such as a free load slot), fails the attempt, which a
+    later attempt retries.
 
     Purpose: the assembly of a process that runs control starts one.
     """
@@ -163,8 +164,9 @@ class HarnessSyncWorker(QueueWorker):
             return HarnessSyncResult(ImportRefusal("scenario_not_found", str(exc))).to_json()
         except ArtifactNotFoundError as exc:
             return HarnessSyncResult(ImportRefusal("not_found", str(exc))).to_json()
-        except (ArtifactError, InternalError):
-            # The artifact store or Reef itself failed: a retry of the same import can pass.
+        except (ArtifactError, InternalError, ServiceUnavailableError):
+            # The artifact store, a service that the import needs (such as a free load slot) or Reef itself failed:
+            # a retry of the same import can pass.
             raise
         except (ReefError, ValueError) as exc:
             # The files or the scenario refuse the import, such as a tree that the trainer cannot start from.
