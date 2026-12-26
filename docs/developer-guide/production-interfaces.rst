@@ -1182,7 +1182,7 @@ Sandbox
 
 - The evaluation service runs each rollout of an evaluation, and each round of a `recipe directory
   <../user-guide/recipes/recipe-directory.rst>`__, in one Harbor environment: Docker, E2B or Modal
-  (``sandbox.tasks``).
+  (``sandbox.tasks``). With ``sandbox.recipe-rounds``, it runs the whole Harbor run of each round in one cloud sandbox.
 - The training service runs harness jobs on a program executor: the runs with which a method tries a harness
   (``sandbox.harness-runs``), and the coding agent of a method, such as ``reefine`` (``sandbox.harness-agent``).
 
@@ -1226,6 +1226,23 @@ Sandbox
      - Yes
      - Each process of a run
      - A ``ProcessOutcome``. The provider runs the process in a bubblewrap jail (``protected_command``).
+   * - ``RemoteExecutor.limits_network``
+     - For ``sandbox.recipe-rounds``
+     - Reef reads the section: True says that the next three methods work
+     - A class attribute, False by default
+   * - ``RemoteSession.limit_network(hosts)``
+     - With ``limits_network``
+     - The image of a recipe round is built, and before a script starts
+     - Nothing. From then on, the sandbox reaches only ``hosts``, or no internet without them; a raise ends the round
+   * - ``RemoteSession.execute(command, *, env, timeout)``
+     - With ``limits_network``
+     - Each command of a recipe round, such as the image's build and Harbor
+     - A ``ProcessOutcome`` with the last 1 MiB of each output stream. The command runs as root, outside the jail, with
+       the variables of ``env``. The provider kills it after ``timeout`` seconds.
+   * - ``RemoteSession.read_stream(path)``
+     - With ``limits_network``
+     - A recipe round ended: ``read_tree`` copies Harbor's jobs directory with it
+     - The bytes of a sandbox file, piece by piece
    * - ``RemoteSession.tunnel_headers()``
      - No
      - Reef opens the tunnel
@@ -1335,6 +1352,14 @@ Each subsection names a ``provider``:
 
 - ``sandbox.harness-agent`` selects the sandbox of the coding agent in the same way. It takes ``host``, ``none``,
   ``e2b``, ``modal`` or a class reference. Unset, it is the host's sandbox, where the host has one.
+
+- ``sandbox.recipe-rounds`` gives each recipe round a cloud sandbox of its own (`Run each round in a one-time sandbox
+  <../user-guide/production.rst#run-each-round-in-a-one-time-sandbox>`__). It takes ``e2b`` or a class reference. The
+  class sets ``limits_network`` to True, and its sessions implement the three methods that this needs. Its image holds
+  Docker and Harbor (`docker/Dockerfile.recipe-round <../../docker/Dockerfile.recipe-round>`__): the section must set
+  the option that ``image_option`` names. ``from_config`` gets the options of ``provider_options`` only: the section
+  refuses ``forward_ports`` and ``env_from``. A stop of the round, or its time limit, closes the session from another
+  thread while a call still waits, so ``stop`` must work then.
 
 One evaluation process holds ``evaluation.max-sandboxes`` sandboxes at once (4 by default), in any environment.
 

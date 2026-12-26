@@ -169,12 +169,13 @@ def with_default_operations(name: str, action: str, body: dict[str, JsonValue]) 
     """``body`` with the default ``operations`` of a claim, when the claim names none.
 
     Input: the queue ``name``, the ``action`` and the request body. Output: for a ``claims`` request without
-    ``operations`` on a queue with a fixed set of operations, a copy of ``body`` that lists those operations; else
-    ``body`` itself. It raises nothing.
+    ``operations`` on a queue with a fixed set of operations, a copy of ``body`` that lists those operations, or the
+    ``default`` one of the queue's resource; else ``body`` itself. It raises nothing.
     """
     if action != "claims" or "operations" in body or not RESOURCES[name].operations:
         return body
-    return {**body, "operations": list(RESOURCES[name].operations)}
+    default = RESOURCES[name].default
+    return {**body, "operations": [default] if default else list(RESOURCES[name].operations)}
 
 
 def requeue_expired_reply(

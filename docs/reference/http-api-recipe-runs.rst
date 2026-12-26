@@ -33,8 +33,8 @@ tests decide whether a candidate serves. A scenario runs at most one recipe at a
 Control runs each run one round at a time:
 
 #. It opens the next round and queues its trial. The evaluation service runs the trial with Harbor
-   (``reef.recipe-harbor``) in the sandbox provider of the task sandboxes (``sandbox.tasks.provider``). The scripts
-   reach the round routes at ``reef.recipe-api-url``, with a token that Reef makes from ``reef.tokens``. The deployment
+   (``reef.recipe-harbor``) in the sandbox provider of the task sandboxes (``sandbox.tasks.provider``), or in a cloud
+   sandbox of the round's own (``sandbox.recipe-rounds``). The scripts reach the round routes at ``reef.recipe-api-url``, with a token that Reef makes from ``reef.tokens``. The deployment
    must set both.
 #. ``src`` runs and proposes candidates (`Propose a candidate`_). Then the tests run in a container of their own and
    write ``decision.json``.
@@ -144,8 +144,8 @@ directory on disk (`CLI <cli.rst>`__):
        ``recipe.yml``. The deployment does not have the recipe's ``target`` component, unless the target is
        ``none``.
        ``permissions.objectives`` names an objective that is no built-in of the backend that trains the target.
-       ``report`` names a JSON Schema with a keyword that Reef does not check. Fix the request, the recipe or the
-       deployment, then start again.
+       ``report`` names a JSON Schema with a keyword that Reef does not check. The recipe names ``src.secrets``, and
+       ``sandbox.recipe-rounds`` is set. Fix the request, the recipe or the deployment, then start again.
    403
        Another token than the service token.
    404
@@ -589,7 +589,8 @@ takes the URL with ``/v1``, and an Anthropic client takes it as it is:
 - The token opens no recorded call, no route that names an artifact or a component, and no other scenario (401). An
   expired token gets 401. A token of a round that ended, or of a run that stopped, gets 403 ``round_closed``.
 - The URL has the address of ``reef.recipe-api-url``. When the model routes have another address, set
-  ``reef.served-url`` to one that the round's sandbox reaches.
+  ``reef.served-url`` to one that the round's sandbox reaches. With ``sandbox.recipe-rounds``, the evaluation service
+  must reach it, not the sandbox.
 
 Call a model outside Reef
 ~~~~~~~~~~~~~~~~~~~~~~~~~

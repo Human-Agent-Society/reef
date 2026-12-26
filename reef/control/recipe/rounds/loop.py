@@ -2,7 +2,7 @@
 
 For each loaded scenario with a running recipe run, one step of the loop does the next thing that the run needs:
 
-- No round is open, or the current round is decided: open the next round and queue its trial (``recipe_round``),
+- No round is open, or the current round is decided: open the next round and queue its trial (``RoundWork``),
   with the history of the decided rounds and the files that the last one carried. A decided round whose script
   finished the run ends it as ``finished`` instead; one whose script set a resume condition (``RoundResume``) waits
   until it holds.
@@ -45,8 +45,9 @@ from reef.control.scenario.registry import ScenarioRegistry
 from reef.control.scenario.scenario import Scenario
 from reef.core.recipe_rounds.manifest import RecipeManifest, RecipeManifestError, read_recipe_manifest
 from reef.core.recipe_rounds.round_values import RoundSummary
-from reef.core.work.evaluation import RECIPE_ROUND_KIND_CONTRACT
+from reef.core.work.evaluation import RECIPE_ROUNDS_CONTRACT, round_result_of
 from reef.core.work.recipe_rounds import (
+    ISOLATED_RECIPE_ROUND_KIND,
     RECIPE_ROUND_KIND,
     RECIPE_ROUNDS_QUEUE,
     RoundTrialResult,
@@ -108,7 +109,8 @@ class RoundLoop(IntervalWorker):
     """The loop of a control process that runs the recipe runs of the loaded scenarios (module docstring).
 
     Values: ``registry`` holds the loaded scenarios; ``queue`` holds the round trials; ``sources`` holds the recipe
-    directories, or is None in a deployment that keeps none; ``activation`` serves the candidates. One step of every
+    directories, or is None in a deployment that keeps none; ``activation`` serves the candidates. With ``isolated``,
+    only a worker that gives each round a sandbox of its own takes the trials that the loop queues. One step of every
     loaded scenario runs each ``step_seconds``, a positive number, and at once after a decision and when the watcher
     of the shared store sees a trial that ran to its end (``wake``). ``manifests`` keeps the manifest of each recipe
     source that a step read, by digest: the bytes of a digest never change. ``ended`` is set by the first
@@ -127,6 +129,7 @@ class RoundLoop(IntervalWorker):
         sources: RecipeSources | None,
         activation: RoundActivation,
         *,
+        isolated: bool = False,
         step_seconds: float = STEP_SECONDS,
     ) -> None:
         super().__init__(
@@ -138,6 +141,7 @@ class RoundLoop(IntervalWorker):
         self.queue = queue
         self.sources = sources
         self.activation = activation
+        self.round_kind = ISOLATED_RECIPE_ROUND_KIND if isolated else RECIPE_ROUND_KIND
         #: The manifest of each recipe source that the loop read, by its digest: a source never changes.
         self.manifests: dict[str, RecipeManifest] = {}
         self.manifests_lock = threading.Lock()
@@ -256,7 +260,7 @@ class RoundLoop(IntervalWorker):
             return
         if not item.final:
             return
-        result = RECIPE_ROUND_KIND_CONTRACT.result_of(item)
+        result = round_result_of(item)
         if result is not None and result.output is not None:
             # First of all, so that no later step that stops leaves the attempt without its output.
             rounds.write_output(record, result.output)
@@ -301,7 +305,7 @@ class RoundLoop(IntervalWorker):
             return
         reason = run.reason or f"the run {run.state}"
         item = self.queue.cancel(RECIPE_ROUNDS_QUEUE, round_item_id(run.run_id, record.round, record.attempt), reason)
-        result = None if item is None else RECIPE_ROUND_KIND_CONTRACT.result_of(item)
+        result = None if item is None else round_result_of(item)
         if result is not None and result.output is not None:
             rounds.write_output(record, result.output)
         rounds.write_summary(RoundSummary(record.round, "failed", record.candidates, reason=reason))
@@ -361,9 +365,8 @@ class RoundLoop(IntervalWorker):
             expires_at=int(time.time() + lifetime),
         )
         item_id = round_item_id(run.run_id, record.round, record.attempt)
-        self.queue.append(
-            RECIPE_ROUND_KIND_CONTRACT.new_work(RECIPE_ROUNDS_QUEUE, item_id, current.name, RECIPE_ROUND_KIND, work)
-        )
+        kind = RECIPE_ROUNDS_CONTRACT.work_kind(self.round_kind)
+        self.queue.append(kind.new_work(RECIPE_ROUNDS_QUEUE, item_id, current.name, self.round_kind, work))
 
     def retry(
         self,

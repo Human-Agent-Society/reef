@@ -1062,7 +1062,7 @@ def test_documented_smoke_runs_the_tttd_recipe_directory_over_http(tmp_path, mon
     dispatcher = dispatcher_for(tmp_path, live=live)
     served = Served(create_app(dispatcher, tokens=TOKEN))
     url = f"http://127.0.0.1:{served.port}"
-    run_rounds(dispatcher, url, tmp_path / "rounds", monkeypatch)
+    run_rounds(dispatcher, url, tmp_path / "rounds")
     script = Path(__file__).resolve().parents[2] / "tutorials" / "tinker" / "smoke.py"
     monkeypatch.setenv("REEF_TOKEN", TOKEN)
     monkeypatch.setattr(sys, "argv", [str(script), "--url", url, "--timeout", "60"])

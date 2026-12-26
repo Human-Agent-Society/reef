@@ -42,7 +42,13 @@ from reef.core.work.inference import (
     ServeArtifactRequest,
 )
 from reef.core.work.queue import NewWork, QueueContract, WorkItem, WorkKind
-from reef.core.work.recipe_rounds import RECIPE_ROUND_KIND, RECIPE_ROUNDS_QUEUE, RoundTrialResult, RoundWork
+from reef.core.work.recipe_rounds import (
+    ISOLATED_RECIPE_ROUND_KIND,
+    RECIPE_ROUND_KIND,
+    RECIPE_ROUNDS_QUEUE,
+    RoundTrialResult,
+    RoundWork,
+)
 from reef.protocol.base import JsonValue, MessageError, require_text
 from reef.protocol.evaluation.scores import RolloutScore
 from reef.protocol.samples import FILES_DIGEST_PATTERN
@@ -710,11 +716,32 @@ RECIPE_ROUND_KIND_CONTRACT = WorkKind(
     RoundTrialResult,
     EmptyMessage,
 )
+#: A ``recipe_round_isolated`` item, with the ID, the payload and the result of a ``recipe_round`` item.
+ISOLATED_RECIPE_ROUND_KIND_CONTRACT = WorkKind(
+    ISOLATED_RECIPE_ROUND_KIND,
+    "Run one attempt of one round, as recipe_round, in a cloud sandbox of its own: only a worker with "
+    "sandbox.recipe-rounds takes it.",
+    RoundWork,
+    RoundTrialResult,
+    EmptyMessage,
+)
 #: The queue of the round trials.
 RECIPE_ROUNDS_CONTRACT = QueueContract(
     RECIPE_ROUNDS_QUEUE,
     "The rounds of the scenarios' recipe runs, which control's round loop queues and the evaluation service runs.",
     ("control",),
     ("evaluation",),
-    (RECIPE_ROUND_KIND_CONTRACT,),
+    (RECIPE_ROUND_KIND_CONTRACT, ISOLATED_RECIPE_ROUND_KIND_CONTRACT),
 )
+
+
+def round_work_of(item: WorkItem) -> RoundWork:
+    """The payload of ``item``, a round trial of either kind; ``MessageError`` for another item."""
+    work: RoundWork = RECIPE_ROUNDS_CONTRACT.work_kind(item.kind).payload_of(item)
+    return work
+
+
+def round_result_of(item: WorkItem) -> RoundTrialResult | None:
+    """The result of ``item``, a round trial of either kind, or None without one; ``MessageError`` for another item."""
+    result: RoundTrialResult | None = RECIPE_ROUNDS_CONTRACT.work_kind(item.kind).result_of(item)
+    return result

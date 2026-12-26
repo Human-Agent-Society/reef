@@ -762,6 +762,49 @@ Run one attempt of one round of a recipe run as a Harbor trial: src, then the te
    ``output`` : object
        the end of what each script printed (``RoundOutput``), at most ``MAX_OUTPUT_BYTES`` bytes for each script, also of a failed round. Left out when Harbor stored none.
 
+``recipe_round_isolated`` items
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Run one attempt of one round, as recipe_round, in a cloud sandbox of its own: only a worker with sandbox.recipe-rounds takes it.
+
+**Payload**
+
+.. container:: config
+
+   ``run_id`` : string
+       the ID of the recipe run, 32 lowercase hexadecimal digits.
+   ``round`` : integer
+       the round, from 0.
+   ``attempt`` : integer
+       the attempt of the round, from 1.
+   ``source`` : string
+       the SHA-256 of the recipe source that holds the recipe directory, as 64 lowercase hexadecimal digits.
+   ``config`` : object
+       the recipe's config with the run's config merged in.
+   ``start_artifact`` : string or null
+       the training start when the attempt opens: the artifact that a training without ``train_from`` continues, also when it does not serve; null while the runtime has none.
+   ``serving_artifact`` : string or null
+       the active artifact when the attempt opens, also while its runtime is stopped; null while the scenario has none.
+   ``history`` : list of object
+       a summary of each earlier decided round, in increasing order of ``round`` (``RoundSummary``, with its metrics and reason).
+   ``carry`` : string or null
+       the base64 of the gzip tar of the files that the previous round carried, at most ``MAX_CARRY_CHARACTERS`` characters; null when it carried none.
+   ``expires_at`` : integer
+       the Unix time in whole seconds after which the round's tokens open nothing.
+
+**Result**
+
+.. container:: config
+
+   ``error`` : string or null
+       why the round failed: ``src`` exited with an error, or Harbor ran no trial; null when ``src`` ran to its end.
+   ``check`` : object or null
+       the decision of the tests (``RoundCheckResult``), or null for a recipe without tests or a failed round.
+   ``carry`` : string or null
+       the base64 of the gzip tar of the files that the round carries to the next, at most ``MAX_CARRY_CHARACTERS`` characters; null when it carries none.
+   ``output`` : object
+       the end of what each script printed (``RoundOutput``), at most ``MAX_OUTPUT_BYTES`` bytes for each script, also of a failed round. Left out when Harbor stored none.
+
 ``scenario_deletes``
 ~~~~~~~~~~~~~~~~~~~~
 

@@ -211,8 +211,8 @@ def submit_task(
     resource = RESOURCES[name]
     operation = (
         read_text(body, resource.selector)
-        if resource.prefix or len(resource.operations) > 1
-        else next(iter(resource.operations))
+        if resource.prefix or (len(resource.operations) > 1 and (resource.selector in body or not resource.default))
+        else resource.default or next(iter(resource.operations))
     )
     kind = resource.kind(operation)
     scope = "owner" if kind in OWNER_SCOPED_KINDS else "scenario"

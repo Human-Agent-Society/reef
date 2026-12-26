@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
 
@@ -60,10 +61,11 @@ def deployment(tmp_path: Path) -> ServiceSettings:
     )
 
 
-def directory_source(manifest: bytes = MANIFEST) -> bytes:
-    """A recipe directory with ``manifest`` as ``recipe.yml``, as the tar.gz of a recipe source."""
+def directory_source(manifest: bytes = MANIFEST, files: Mapping[str, bytes] | None = None) -> bytes:
+    """A recipe directory with ``manifest`` as ``recipe.yml`` and also ``files``, as the tar.gz of a recipe source."""
+    dockerfile, script = b"FROM python:3.12-slim\n", b"#!/bin/bash\n"
     return tar_gz(
-        {"recipe.yml": manifest, "environment/Dockerfile": b"FROM python:3.12-slim\n", "src/run.sh": b"#!/bin/bash\n"}
+        {"recipe.yml": manifest, "environment/Dockerfile": dockerfile, "src/run.sh": script, **(files or {})}
     )
 
 
@@ -283,6 +285,49 @@ def test_a_deployment_that_cannot_run_a_round_refuses_the_start_of_a_run(
             assert (refused.status, error["code"], error["retryable"]) == (501, "not_implemented", False)
             assert f"set {setting}" in error["message"]
             assert (await (await client.get(RUNS, headers=AUTH)).json())["runs"] == []
+
+    asyncio.run(run())
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("sandbox", [None, {"provider": "e2b", "e2b_template": "reef-recipe-round"}])
+@pytest.mark.parametrize(
+    ("source", "reason"),
+    [
+        (
+            directory_source(MANIFEST.replace(b"timeout_sec: 600", b"timeout_sec: 600, secrets: [HF_TOKEN]")),
+            "src.secrets names ['HF_TOKEN']",
+        ),
+        (
+            directory_source(files={"environment/docker-compose.yaml": b"services: {}\n"}),
+            "remove environment/docker-compose.yaml",
+        ),
+    ],
+    ids=["secrets", "compose"],
+)
+def test_a_recipe_that_a_sandbox_of_its_own_cannot_run_does_not_start(
+    tmp_path: Path, sandbox: dict[str, str] | None, source: bytes, reason: str
+) -> None:
+    """Control reads the setting alone: only the evaluation service needs the provider's credentials."""
+    settings = replace(deployment(tmp_path), recipe_round_sandbox=sandbox)
+    app = assembly.build_app(settings, environ={}, components=frozenset({"control", "data"}))
+    # Control queues the rounds of such a deployment for the workers that have these sandboxes.
+    kind = "recipe_round" if sandbox is None else "recipe_round_isolated"
+    assert app[REQUEST_HANDLING_KEY].dispatcher.lifecycle.round_loop.round_kind == kind
+    start = {"source": source_digest(source)}
+
+    async def run() -> None:
+        async with TestClient(TestServer(app)) as client:
+            assert (await client.post("/reef/scenarios", headers=AUTH, json={"name": "a"})).status == 201
+            await client.put(f"/reef/recipe-sources/{start['source']}", headers=AUTH, data=source)
+            answer = await client.post(RUNS, headers=AUTH, json=start)
+            text = await answer.text()
+            runs = (await (await client.get(RUNS, headers=AUTH)).json())["runs"]
+            if sandbox is None:
+                assert answer.status == 201 and len(runs) == 1, text
+            else:
+                assert answer.status == 400 and runs == [], text
+                assert "sandbox.recipe-rounds" in text and reason in text
 
     asyncio.run(run())
 

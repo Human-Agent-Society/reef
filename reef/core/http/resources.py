@@ -32,7 +32,7 @@ from reef.core.work.inference import (
     SERVING_QUEUE,
     STOP_SERVING_KIND,
 )
-from reef.core.work.recipe_rounds import RECIPE_ROUND_KIND, RECIPE_ROUNDS_QUEUE
+from reef.core.work.recipe_rounds import ISOLATED_RECIPE_ROUND_KIND, RECIPE_ROUND_KIND, RECIPE_ROUNDS_QUEUE
 from reef.core.work.scenario import DELETE_KIND, DELETES_QUEUE
 from reef.core.work.training import CHECK_PREFIX, CHECKS_QUEUE, JOB_PREFIX, JOBS_QUEUE
 from reef.core.work.training_requests import REQUEST_KIND_PREFIX, TRAINING_REQUESTS_QUEUE
@@ -47,6 +47,8 @@ class Resource:
     resource type in a mixed response. ``input_field`` holds its typed input in a read or claim.
     ``operations`` maps public operation names to stored kinds. For an open family, ``prefix``
     instead precedes each nonempty operation name and ``selector`` names the field that selects it.
+    ``default`` is the operation of a submission or a claim that names none, or ``""``: a collection that gets a
+    second operation keeps the requests of its first one as they were, so services of two releases work together.
     """
 
     path: str
@@ -55,6 +57,7 @@ class Resource:
     operations: Mapping[str, str]
     prefix: str = ""
     selector: str = "operation"
+    default: str = ""
 
     @property
     def filter_field(self) -> str:
@@ -105,7 +108,7 @@ class Resource:
         if body.get(scope, scenario) != scenario:
             raise ValueError(f"message and resource {scope} disagree")
         body[scope] = scenario
-        if self.prefix or len(self.operations) > 1:
+        if self.prefix or (len(self.operations) > 1 and operation != self.default):
             if body.get(self.selector, operation) != operation:
                 raise ValueError(f"message and resource {self.selector} disagree")
             body[self.selector] = operation
@@ -148,7 +151,13 @@ RESOURCES = {
     ),
     DATA_SYNC_QUEUE: Resource("/data/syncs", "sync_id", "sync", {"sync": DATA_SYNC_KIND}),
     HARNESS_SYNC_QUEUE: Resource("/harness/imports", "import_id", "harness", {"import": HARNESS_SYNC_KIND}),
-    RECIPE_ROUNDS_QUEUE: Resource("/recipes/rounds", "round_id", "round", {"run": RECIPE_ROUND_KIND}),
+    RECIPE_ROUNDS_QUEUE: Resource(
+        "/recipes/rounds",
+        "round_id",
+        "round",
+        {"run": RECIPE_ROUND_KIND, "run_isolated": ISOLATED_RECIPE_ROUND_KIND},
+        default="run",
+    ),
     DELETES_QUEUE: Resource("/scenarios/deletions", "deletion_id", "deletion", {"delete": DELETE_KIND}),
 }
 

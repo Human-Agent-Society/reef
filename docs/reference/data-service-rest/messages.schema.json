@@ -203,6 +203,12 @@
           "payload": "RoundWork",
           "result": "RoundTrialResult",
           "progress": "EmptyMessage"
+        },
+        {
+          "kind": "recipe_round_isolated",
+          "payload": "RoundWork",
+          "result": "RoundTrialResult",
+          "progress": "EmptyMessage"
         }
       ]
     },
@@ -2348,6 +2354,26 @@
           "x-message-type": "RoundWork"
         },
         {
+          "title": "recipe_round_isolated",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "enum": [
+                "recipe_round_isolated"
+              ]
+            },
+            "payload": {
+              "$ref": "#/$defs/RoundWork"
+            }
+          },
+          "required": [
+            "kind",
+            "payload"
+          ],
+          "x-queue": "recipe_rounds",
+          "x-message-type": "RoundWork"
+        },
+        {
           "title": "scenario_delete",
           "type": "object",
           "properties": {
@@ -2553,6 +2579,39 @@
         },
         {
           "kind": "recipe_round",
+          "payload": {
+            "run_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "round": 1,
+            "attempt": 1,
+            "source": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "config": {
+              "lr": 1e-05
+            },
+            "start_artifact": "M0",
+            "serving_artifact": "M0",
+            "history": [
+              {
+                "round": 0,
+                "outcome": "kept",
+                "candidates": [
+                  "M1"
+                ],
+                "served_artifact": null,
+                "feedback": {
+                  "hint": "lower the learning rate"
+                },
+                "metrics": {
+                  "score": 0.4
+                },
+                "reason": "not better on the held-out tasks"
+              }
+            ],
+            "carry": null,
+            "expires_at": 2000000000
+          }
+        },
+        {
+          "kind": "recipe_round_isolated",
           "payload": {
             "run_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "round": 1,
@@ -3060,6 +3119,26 @@
           "x-message-type": "RoundTrialResult"
         },
         {
+          "title": "recipe_round_isolated",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "enum": [
+                "recipe_round_isolated"
+              ]
+            },
+            "result": {
+              "$ref": "#/$defs/RoundTrialResult"
+            }
+          },
+          "required": [
+            "kind",
+            "result"
+          ],
+          "x-queue": "recipe_rounds",
+          "x-message-type": "RoundTrialResult"
+        },
+        {
           "title": "scenario_delete",
           "type": "object",
           "properties": {
@@ -3198,6 +3277,30 @@
         },
         {
           "kind": "recipe_round",
+          "result": {
+            "error": null,
+            "check": {
+              "activate": "M2",
+              "reason": "better on the held-out tasks",
+              "error": null,
+              "reward": 0.7,
+              "metrics": {
+                "score": 0.7
+              },
+              "feedback": {}
+            },
+            "carry": null,
+            "output": {
+              "src": {
+                "text": "job 1 trained M2\n",
+                "truncated": false
+              },
+              "tests": null
+            }
+          }
+        },
+        {
+          "kind": "recipe_round_isolated",
           "result": {
             "error": null,
             "check": {
@@ -3561,6 +3664,26 @@
             "kind": {
               "enum": [
                 "recipe_round"
+              ]
+            },
+            "progress": {
+              "$ref": "#/$defs/EmptyMessage"
+            }
+          },
+          "required": [
+            "kind",
+            "progress"
+          ],
+          "x-queue": "recipe_rounds",
+          "x-message-type": "EmptyMessage"
+        },
+        {
+          "title": "recipe_round_isolated",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "enum": [
+                "recipe_round_isolated"
               ]
             },
             "progress": {

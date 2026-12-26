@@ -18,6 +18,7 @@ from reef.config.settings import ServiceSettings, service_config_arguments
 from reef.core.config import ConfigArgument, interpolate_config, parse_config_values
 from reef.core.http.origins import console_origins
 from reef.core.model_metadata import ModelMetadata
+from reef.execution.sandbox.config import round_executor_class
 from reef.harness.runs.model_binding import ModelBinding
 from reef.inference.named_models import check_named_models
 from reef.observability.tracing import TracingSettings
@@ -120,8 +121,8 @@ def service_config_from_mapping(config: Mapping[str, Any]) -> ServiceSettings:
 
 
 def check_component_sections(settings: ServiceSettings) -> None:
-    """Read the ``observability`` sections, ``inference.models``, and the models, the agent and the multimodal gateway
-    of the ``harness`` section, as the services read them when they build their components. Raise ``ValueError`` for a
+    """Read the ``observability`` sections, ``inference.models``, ``sandbox.recipe-rounds``, and the models, the agent
+    and the multimodal gateway of the ``harness`` section, as the services read them when they build their components. Raise ``ValueError`` for a
     section that its reader refuses.
 
     Only a start of the whole deployment calls it, so that a wrong key stops ``reef serve`` before any process starts.
@@ -131,6 +132,8 @@ def check_component_sections(settings: ServiceSettings) -> None:
     WandbSettings.from_mapping(settings.wandb_config)
     TracingSettings.from_mapping(settings.tracing_config)
     check_named_models(settings.inference_models)
+    if settings.recipe_round_sandbox is not None:
+        round_executor_class(settings.recipe_round_sandbox)
     if settings.harness_settings is None:
         return
     harness = HarnessDeploymentSettings.from_config(settings.harness_settings, setting="harness")

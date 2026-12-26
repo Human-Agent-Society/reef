@@ -109,6 +109,7 @@ def check_recipe_run(live: LiveObjects, scenario: str, body: object) -> RecipeRu
             body.get("config", {}),
             sources,
             component_objectives(live),
+            isolated=live.rounds_isolated,
         )
     except RecipeConfigError as exc:
         raise ValueError(f"scenario {scenario!r} refused the recipe: {exc}") from exc

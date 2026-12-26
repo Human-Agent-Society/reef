@@ -112,7 +112,8 @@ The other services take work from their queues, so you can run several copies of
    * - evaluation
      - ``evaluation.max-sandboxes`` sandboxes for each process
      - The sandbox provider's credentials. For the rounds of recipes, also Harbor, the directory of
-       ``reef.recipe-sources`` and the secrets that the recipes name
+       ``reef.recipe-sources`` and the secrets that the recipes name. With ``sandbox.recipe-rounds``, no Harbor and no
+       secrets of recipes
    * - data, harness
      - Any number
      - The state
@@ -721,6 +722,77 @@ With Docker on the same host as Reef, the URL depends on the system:
 Set the variables that a recipe names in ``src.secrets`` in the environment of the evaluation service. Docker does not
 limit which hosts a script reaches; E2B and Modal do (`Network and secrets
 <recipes/recipe-scripts.rst#network-and-secrets>`__).
+
+Run each round in a one-time sandbox
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+With ``sandbox.recipe-rounds``, each round gets a cloud sandbox of its own, and Reef deletes it after the round. Harbor
+and Docker run in the sandbox: they build the image of the recipe and run ``src`` and the tests there. The evaluation
+host then needs no Docker for the rounds.
+
+#. Install ``reef-infra[e2b]`` on the host of the evaluation service, and set ``E2B_API_KEY`` in its environment.
+#. Build the template of the sandboxes from `docker/Dockerfile.recipe-round <../../docker/Dockerfile.recipe-round>`__.
+   It holds Docker and the Harbor version that Reef pins. Run this at the root of a Reef checkout of your version:
+
+   .. code:: python
+
+      from e2b import Template
+
+      template = Template().from_dockerfile("docker/Dockerfile.recipe-round")
+      Template.build(template, alias="reef-recipe-round", cpu_count=4, memory_mb=4096)
+
+   The template sets the size of each sandbox. It needs at least the ``environment.cpus`` and ``environment.memory_mb``
+   of your largest recipe. After an upgrade of Reef that changes the Dockerfile, build the template again.
+#. Name the template in the deployment file, and restart Reef:
+
+   .. code:: yaml
+
+      sandbox:
+        recipe-rounds:
+          provider: e2b
+          e2b_template: reef-recipe-round
+
+At its start, the evaluation service opens one sandbox to check the template. It does not start when the check fails.
+
+Control and the evaluation service read the setting, so give both the same file. Control then queues each round for a
+worker that has the setting, and no other worker takes it:
+
+- Before you set it, update every process to a Reef version that knows it. Also stop the runs of recipes that such a
+  round cannot run, for example one that names ``src.secrets``: their next round would fail with the reason. The other
+  runs go on.
+- After you remove it, a round that is already in the queue waits for a worker that has it. Stop its run, and start the
+  run again.
+
+.. list-table::
+   :header-rows: 1
+
+   * - Subject
+     - What happens
+   * - What goes in
+     - The recipe directory, the files of ``carry``, the round's ``round.json``, and the two tokens of the round
+   * - Calls to Reef
+     - The evaluation service carries them. It takes only the round routes and the model routes of the round's
+       scenario. So ``reef.recipe-api-url`` and ``reef.served-url`` can be addresses that only the evaluation service
+       reaches, such as ``http://127.0.0.1:8900``. The scripts reach no other port of the sandbox
+   * - Network, during the build
+     - Open, so that the ``Dockerfile`` can install packages. No script runs yet, and no token is in the sandbox
+   * - Network, during the scripts
+     - The hosts of ``src.egress``; without them, no internet. ``src`` and the tests share the sandbox, so the tests
+       reach these hosts too. E2B finds a host name on the ports 80 and 443 only: for another port, name an IPv4 address
+       or range
+   * - What comes back
+     - Harbor's result, the output of the scripts and the files of ``carry``: at most 256 MiB and 20,000 files
+   * - ``src.secrets``
+     - Refused: a run of a recipe that names a secret does not start. Name a model outside Reef in
+       ``inference.models``
+
+Each round starts Docker and builds the image of the recipe again, without the layers of an earlier round. This must
+fit in 15 minutes, beside the timeouts of the two scripts. The whole round, with the files that come back, ends at most
+5 minutes after that time; the deletion of the sandbox can take 30 seconds more. Install large packages in a base image,
+and name it in the ``FROM`` line of ``environment/Dockerfile``.
+
+A process deletes the sandboxes that an earlier process of the same host and the same ``storage.artifact-work-dir``
+left. So give each evaluation process its own directory. The provider's timeout ends every other sandbox.
 
 Secure and observe
 ------------------

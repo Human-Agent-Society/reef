@@ -1,6 +1,6 @@
 """The evaluation service's worker of recipe rounds: it runs each round of a recipe run as a Harbor trial (RFC #2370).
 
-Control's round loop (``reef.control.recipe.rounds.loop``) queues one ``recipe_round`` item for each attempt of a
+Control's round loop (``reef.control.recipe.rounds.loop``) queues one item for each attempt of a
 round. ``RoundTrialWorker`` takes it, unpacks the recipe directory from the deployment's recipe sources, writes the
 round's Harbor task with the files that the previous round carried, mints the round's two tokens, runs the trial, and
 answers what the scripts left and printed (``RoundTrialResult``). The tokens are made here from the deployment's
@@ -12,7 +12,6 @@ from __future__ import annotations
 import base64
 import io
 import logging
-import os
 import tarfile
 import tempfile
 import threading
@@ -26,18 +25,13 @@ from reef.core.http.auth import RoundCredential, RoundPhase, round_token_for
 from reef.core.http.public import EVALUATION, NAMED_MODELS, ROUND
 from reef.core.recipe_rounds.manifest import RecipeManifest, RecipeManifestError, read_recipe_manifest
 from reef.core.recipe_rounds.round_task import RoundContext, RoundNetwork, RoundTaskError, write_round_task
-from reef.core.work.evaluation import RECIPE_ROUND_KIND_CONTRACT
+from reef.core.work.evaluation import round_work_of
 from reef.core.work.inference import SERVE_KIND_CONTRACT
-from reef.core.work.recipe_rounds import (
-    MAX_CARRY_CHARACTERS,
-    RECIPE_ROUND_KIND,
-    RECIPE_ROUNDS_QUEUE,
-    RoundTrialResult,
-    RoundWork,
-)
+from reef.core.work.recipe_rounds import MAX_CARRY_CHARACTERS, RECIPE_ROUNDS_QUEUE, RoundTrialResult, RoundWork
 from reef.execution.processes import CURRENT_PROCESS_SCOPE, ProcessScope
+from reef.execution.sandbox.round_machine import RoundTrials
 from reef.execution.sandbox.round_output import HiddenValues, read_round_output
-from reef.execution.sandbox.round_trial import RoundTokens, RoundTrialError, run_round_trial
+from reef.execution.sandbox.round_trial import RoundTokens, RoundTrialError
 from reef.execution.workers import QueueWorker, WorkerStoppedError
 from reef.protocol.base import JsonValue
 from reef.storage.coordination.served_models import ServingStatus
@@ -45,8 +39,9 @@ from reef.storage.coordination.work_queue import WorkItem, WorkLeaseLostError, W
 
 logger = logging.getLogger(__name__)
 
-#: The seconds that a round's Harbor run may take beyond the timeouts of its two scripts: the images and the
-#: sandboxes start, and Harbor collects the carried files.
+#: The seconds that a round's Harbor run may take beyond the timeouts of its two scripts: the sandboxes start, the
+#: images build, and Harbor collects the carried files. The round's tokens last longer than this beyond the timeouts
+#: (``TOKEN_GRACE_SECONDS`` of ``reef.control.recipe.rounds.loop``).
 TRIAL_OVERHEAD_SECONDS = 900.0
 #: How often the watcher of a running round looks whether its lease or its worker stopped.
 STOP_CHECK_SECONDS = 1.0
@@ -106,20 +101,19 @@ def named_models_url(served_url: str, scenario: str) -> str:
 
 
 class RoundTrialWorker(QueueWorker):
-    """The worker of the ``recipe_round`` items of one evaluation process.
+    """The worker of the round trials of one evaluation process.
 
     Values: as ``QueueWorker``, on ``RECIPE_ROUNDS_QUEUE``. ``sources`` holds the recipe directories, or is None in a
     deployment that keeps none. ``tokens`` are the deployment's service tokens, which key the round tokens.
     ``recipe_api_url`` is where the scripts reach control, or None. ``served_url`` is where ``src`` reaches the model
     routes, or None when they have the address of ``recipe_api_url``. ``serving`` says whether a scenario serves a
-    model (``serves_model``). ``harbor`` is the Harbor program and
-    ``environment`` the Harbor environment of each trial; a ``docker`` environment leaves the network public, since
-    Docker cannot enforce Harbor's allowlist. ``work_directory`` holds a directory for each round while it runs.
-    ``environ`` gives the value of each secret that a recipe names.
+    model (``serves_model``). ``trials`` runs the Harbor trial of each round, on this host or in a sandbox of its
+    own, and names the kinds of the items that the worker takes. ``work_directory`` holds a directory for each round
+    while it runs.
 
     Each item ends with a ``RoundTrialResult``. A round that cannot run (no sources, no API URL, tokens that expire
-    before the trial could end, a missing secret, a refused recipe or a failed Harbor run) ends with its ``error``, and control decides whether to try again; a lost
-    lease or a stop of the worker stops the trial first.
+    before the trial could end, a missing or refused secret, a refused recipe or a failed Harbor run) ends with its
+    ``error``, and control decides whether to try again; a lost lease or a stop of the worker stops the trial first.
 
     Purpose: the evaluation service's assembly starts one when the deployment keeps recipe sources.
     """
@@ -133,28 +127,22 @@ class RoundTrialWorker(QueueWorker):
         recipe_api_url: str | None,
         served_url: str | None,
         serving: ServingStatus,
-        harbor: str,
-        environment: str,
+        trials: RoundTrials,
         work_directory: Path,
         worker_id: str,
-        environ: Mapping[str, str] | None = None,
         poll_seconds: float = 1.0,
     ) -> None:
-        super().__init__(
-            queue, RECIPE_ROUNDS_QUEUE, [RECIPE_ROUND_KIND], worker_id=worker_id, poll_seconds=poll_seconds
-        )
+        super().__init__(queue, RECIPE_ROUNDS_QUEUE, trials.kinds, worker_id=worker_id, poll_seconds=poll_seconds)
         self.sources = sources
         self.tokens = tuple(tokens)
         self.recipe_api_url = recipe_api_url
         self.served_url = served_url
         self.serving = serving
-        self.harbor = harbor
-        self.environment = environment
+        self.trials = trials
         self.work_directory = work_directory
-        self.environ = dict(os.environ if environ is None else environ)
 
     def run_item(self, item: WorkItem, lease_lost: threading.Event) -> Mapping[str, JsonValue]:
-        work = RECIPE_ROUND_KIND_CONTRACT.payload_of(item)
+        work = round_work_of(item)
         scope = ProcessScope()
         done = threading.Event()
 
@@ -205,33 +193,30 @@ class RoundTrialWorker(QueueWorker):
                     )
                 carried = unpack_carry(work.carry, manifest.carry, root / "carried")
                 served_url = self.served_url or self.recipe_api_url
+                reef = RoundNetwork(
+                    round_routes_url(self.recipe_api_url, scenario),
+                    named_models_url(served_url, scenario),
+                    served_model_url(served_url, scenario) if self.serves_model(scenario) else None,
+                )
                 task = write_round_task(
                     recipe,
                     manifest,
                     self.context(manifest, work),
-                    RoundNetwork(
-                        round_routes_url(self.recipe_api_url, scenario),
-                        named_models_url(served_url, scenario),
-                        served_model_url(served_url, scenario) if self.serves_model(scenario) else None,
-                        restricted=self.environment != "docker",
-                    ),
+                    self.trials.script_network(reef),
                     root / "task",
                     carried,
+                    image=self.trials.image,
                 )
-                secrets = {name: self.environ[name] for name in manifest.src.secrets if name in self.environ}
-                missing = sorted(set(manifest.src.secrets) - set(secrets))
-                if missing:
-                    return RoundTrialResult(f"the evaluation service has no value of the secrets {missing}")
+                secrets = self.trials.secrets(manifest)
                 hidden = HiddenValues.of_round((tokens.src, tokens.tests), secrets)
-                trial = run_round_trial(
+                trial = self.trials.run(
                     task,
                     manifest,
                     tokens,
                     root / "jobs",
-                    harbor=self.harbor,
-                    timeout_seconds=self.timeout_seconds(manifest),
-                    environment=self.environment,
+                    reef=reef,
                     secrets=secrets,
+                    timeout_seconds=self.timeout_seconds(manifest),
                 )
                 output = read_round_output(root / "jobs", hidden)
                 if trial.src_error is not None:

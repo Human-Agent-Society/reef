@@ -1,6 +1,7 @@
 """The messages of the round trials of recipe runs, which control queues and the evaluation service runs (RFC #2370).
 
-Control's round loop queues one ``recipe_round`` item for each attempt of each round of a recipe run. The evaluation
+Control's round loop queues one item for each attempt of each round of a recipe run: ``recipe_round``, or
+``recipe_round_isolated`` in a deployment that gives each round a sandbox of its own. The evaluation
 service writes the round's Harbor task, runs it, and answers with what the scripts left: an error, the decision of
 the tests, the files that the next round carries, and the end of what each script printed. The item ID is
 ``<run_id>:<round>:<attempt>``. The queue's contract is ``reef.core.work.evaluation.RECIPE_ROUNDS_CONTRACT``, with the
@@ -29,9 +30,11 @@ from reef.core.messages import (
 from reef.core.recipe_rounds.round_values import RoundCheckResult, RoundSummary, RoundValueError
 from reef.protocol.base import JsonValue, MessageError, object_copy
 
-#: The queue of the round trials, and the kind of its items.
+#: The queue of the round trials, and the kinds of its items.
 RECIPE_ROUNDS_QUEUE = "recipe_rounds"
 RECIPE_ROUND_KIND = "recipe_round"
+#: A round that only a worker with a sandbox of its own for each round (``sandbox.recipe-rounds``) takes.
+ISOLATED_RECIPE_ROUND_KIND = "recipe_round_isolated"
 #: The most characters of the base64 text of the files that one round carries to the next.
 MAX_CARRY_CHARACTERS = 1 << 20
 #: The most UTF-8 bytes that Reef keeps of the text that one script of one attempt printed: its end. The JSON of both
@@ -63,7 +66,7 @@ def read_carry(value: Mapping[str, JsonValue], key: str) -> str | None:
 
 @dataclass(frozen=True)
 class RoundWork(Message):
-    """The payload of a ``recipe_round`` item: one attempt of one round of a recipe run of the item's scenario.
+    """The payload of an item of the queue: one attempt of one round of a recipe run of the item's scenario.
 
     JSON keys:
 
@@ -219,7 +222,7 @@ class RoundOutput:
 
 @dataclass(frozen=True)
 class RoundTrialResult(Message):
-    """The result of a ``recipe_round`` item: what the round's Harbor trial left.
+    """The result of an item of the queue: what the round's Harbor trial left.
 
     JSON keys:
 
@@ -280,6 +283,7 @@ class RoundTrialResult(Message):
 
 
 __all__ = [
+    "ISOLATED_RECIPE_ROUND_KIND",
     "MAX_CARRY_CHARACTERS",
     "MAX_OUTPUT_BYTES",
     "RECIPE_ROUNDS_QUEUE",
