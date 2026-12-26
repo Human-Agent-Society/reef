@@ -25,11 +25,13 @@ from reef.core.messages import read_bool, read_int, read_number, read_optional_t
 from reef.core.work.catalog import CONTRACTS
 from reef.core.work.evaluation import (
     AGENT_CALLS_METADATA,
+    ATTEMPTS_METADATA,
     DECIDED_STOP_BYPASS_METADATA,
     RETRY_STOP_METADATA,
     RETRY_STOP_REASON_METADATA,
     RETRY_WAIT_METADATA,
     SANDBOX_REQUEUE_COUNT_METADATA,
+    parse_rollout_attempts,
 )
 from reef.core.work.inference import AUTOMATIC_RETRIES, RECOVERY, SERVING_KIND, SERVING_QUEUE, STOP_SERVING_KIND
 from reef.core.work.queue import MAX_LOG_LINES, RUN_SCOPE, QueueContract, WorkItem, WorkLogLine
@@ -77,6 +79,8 @@ def checked_metadata(
             read_text({key: entry}, key)
         elif key == STORED_CONTENT_KEY:
             read_texts({key: entry}, key)
+        elif key == ATTEMPTS_METADATA:
+            parse_rollout_attempts(entry, max_attempt=item.attempt_count)
         elif key == EXPERIMENT_METADATA_KEY and contract.name == JOBS_QUEUE and entry is not None:
             ExperimentRun.from_dict(object_value(entry, key))
         elif entry is not None:

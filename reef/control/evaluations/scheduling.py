@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 
 from reef.control.evaluation_progress import (
+    archived_attempt_metadata,
     planned_rollout,
     rollout_cancelled,
     rollout_parked,
@@ -96,7 +97,7 @@ def queue_waiting_rollouts(
             EVALUATIONS_QUEUE,
             item.id,
             keep_deferrals=rollout_parked(item),
-            metadata={RETRY_WAIT_METADATA: False},
+            metadata={RETRY_WAIT_METADATA: False, **archived_attempt_metadata(item)},
         )
     # A ready rollout that the limit holds back leaves no place, so the next settle queues it first. A
     # rollout whose template builds again keeps no place, so the ready tasks' rollouts can start.
@@ -155,4 +156,4 @@ def apply_admission(
             queue.write_metadata(EVALUATIONS_QUEUE, item.id, DEFERRED_ATTEMPTS, 0)
         queue.write_metadata(EVALUATIONS_QUEUE, item.id, RETRY_WAIT_METADATA, True)
     for item in admission.runnable:
-        queue.retry(EVALUATIONS_QUEUE, item.id)
+        queue.retry(EVALUATIONS_QUEUE, item.id, metadata=archived_attempt_metadata(item) or None)

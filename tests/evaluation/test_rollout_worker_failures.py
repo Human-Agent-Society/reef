@@ -878,3 +878,122 @@ def test_a_rollout_that_requires_prepared_templates_runs_no_trial_without_them(t
     assert failed.error == f"the templates of task 'add' were not prepared: {reason}"
     assert not (tmp_path / "trials").exists()
     assert preparer.events == [], "an attempt that cannot run opens no preparation"
+
+
+@pytest.mark.unit
+def test_rollout_attempt_message_validates_invariants_and_round_trips() -> None:
+    from reef.core.evaluation.scores import OTHER_FAILURE_CAUSE
+    from reef.core.work.evaluation import (
+        MAX_ATTEMPT_ERROR_LENGTH,
+        RolloutAttempt,
+        compact_attempt_error,
+        parse_rollout_attempts,
+    )
+    from reef.protocol.base import MessageError
+    from reef.protocol.evaluation.scores import RolloutScore
+
+    finished_attempt = RolloutAttempt(
+        "finished", score=RolloutScore(0.75), trial_exception="AgentTimeoutError", ended_at=12.5
+    )
+    assert RolloutAttempt.from_json(finished_attempt.to_json()) == finished_attempt
+    failed_attempt_record = RolloutAttempt(
+        "failed", error="sandbox failed", cause="sandbox_start_failed", score=RolloutScore.failed(), ended_at=20.0
+    )
+    assert RolloutAttempt.from_json(failed_attempt_record.to_json()) == failed_attempt_record
+    deferred_attempt = RolloutAttempt("deferred", error="waiting for sandbox capacity: full", ended_at=30.0)
+    assert RolloutAttempt.from_json(deferred_attempt.to_json()) == deferred_attempt
+    # Unknown future failure causes normalize to OTHER_FAILURE_CAUSE on read.
+    future_cause = RolloutAttempt.from_json({"outcome": "failed", "cause": "future_cause_name"})
+    assert future_cause.cause == OTHER_FAILURE_CAUSE
+
+    for bad in (
+        {"outcome": "finished"},
+        {"outcome": "finished", "score": 1.0, "error": "unexpected"},
+        {"outcome": "finished", "score": "failed"},
+        {"outcome": "failed", "score": 0.5},
+        {"outcome": "deferred", "cause": "sandbox_start_failed"},
+        {"outcome": "deferred", "score": 1.0},
+        {"outcome": "stopped", "trial_exception": "AgentTimeoutError"},
+        {"outcome": "bogus"},
+    ):
+        with pytest.raises(MessageError):
+            RolloutAttempt.from_json(bad)
+
+    assert compact_attempt_error("  \n ") is None
+    long_error = compact_attempt_error("x" * (MAX_ATTEMPT_ERROR_LENGTH + 50))
+    assert long_error is not None and len(long_error) == MAX_ATTEMPT_ERROR_LENGTH and long_error.endswith("...")
+
+    parsed = parse_rollout_attempts({"1": deferred_attempt.to_json(), "2": finished_attempt.to_json()}, max_attempt=2)
+    assert parsed == {1: deferred_attempt, 2: finished_attempt}
+    with pytest.raises(ValueError, match="existing attempt"):
+        parse_rollout_attempts({"3": deferred_attempt.to_json()}, max_attempt=2)
+    with pytest.raises(ValueError, match="canonical decimal"):
+        parse_rollout_attempts({"01": deferred_attempt.to_json()}, max_attempt=2)
+
+
+@pytest.mark.unit
+def test_rollout_worker_records_attempt_outcomes_in_metadata(tmp_path: Path) -> None:
+    from tests.support.rollout_worker import SandboxErrorLab
+
+    from reef.core.work.evaluation import (
+        ATTEMPTS_METADATA,
+        CAPACITY_WAIT_ERROR,
+        RETRY_WAIT_METADATA,
+        rollout_attempts,
+        sandbox_requeue_metadata,
+    )
+
+    queue = memory_coordination().work_queue
+    value = rollout()
+    queue.append(NewWork(EVALUATIONS_QUEUE, value.item_id(), "s", EVALUATION_ROLLOUT_KIND, value.to_json()))
+
+    # 1. Capacity deferral keeps the detailed capacity reason in ATTEMPTS_METADATA while item.error stays CAPACITY_WAIT_ERROR.
+    capacity_lab = SandboxErrorLab(tmp_path / "t1", "SandboxCapacityError", "no node has 12 vCPUs free")
+    worker = ServedWorker(queue, OpenEndpoints(tmp_path / "tasks"), worker_id="w1", lab=capacity_lab)
+    assert worker.run_once()
+    parked = queue.read(EVALUATIONS_QUEUE, value.item_id())
+    assert parked is not None and parked.error == CAPACITY_WAIT_ERROR
+    recorded = rollout_attempts(parked)
+    assert list(recorded) == [1]
+    assert recorded[1].outcome == "deferred"
+    assert recorded[1].error == "waiting for sandbox capacity: no node has 12 vCPUs free"
+
+    # 2. Retryable failure records error and cause alongside attempt 1.
+    queue.retry(EVALUATIONS_QUEUE, value.item_id(), keep_deferrals=True, metadata={RETRY_WAIT_METADATA: False})
+    timeout_lab = SandboxErrorLab(tmp_path / "t2", "EnvironmentStartTimeoutError", "container start timed out")
+    worker2 = ServedWorker(queue, OpenEndpoints(tmp_path / "tasks"), worker_id="w2", lab=timeout_lab)
+    assert worker2.run_once()
+    failed = queue.read(EVALUATIONS_QUEUE, value.item_id())
+    assert failed is not None
+    recorded = rollout_attempts(failed)
+    assert list(recorded) == [1, 2]
+    assert (recorded[2].outcome, recorded[2].cause) == ("failed", "sandbox_start_failed")
+    assert "container start timed out" in (recorded[2].error or "")
+
+    # 3. Worker stop records stopped outcome.
+    held = queue.take(EVALUATIONS_QUEUE, "w3", [EVALUATION_ROLLOUT_KIND])
+    assert held is not None and held.attempt_count == 3
+    worker3 = ServedWorker(queue, OpenEndpoints(tmp_path / "tasks"), worker_id="w3")
+    worker3.give_back_stopped(held)
+    stopped = queue.read(EVALUATIONS_QUEUE, value.item_id())
+    assert stopped is not None
+    recorded = rollout_attempts(stopped)
+    assert (recorded[3].outcome, recorded[3].error) == ("stopped", "the worker stopped")
+
+    # 4. Sandbox handoff records handed_back outcome with the handoff reason.
+    held4 = queue.take(EVALUATIONS_QUEUE, "w4", [EVALUATION_ROLLOUT_KIND])
+    assert held4 is not None and held4.attempt_count == 4
+    worker4 = ServedWorker(queue, OpenEndpoints(tmp_path / "tasks"), worker_id="w4")
+    worker4.give_back_handed_back(
+        held4, "the sandbox service moved the sandboxes of the attempt", sandbox_requeue_metadata(held4)
+    )
+    handed = queue.read(EVALUATIONS_QUEUE, value.item_id())
+    assert handed is not None and ATTEMPTS_METADATA in handed.metadata
+    recorded = rollout_attempts(handed)
+    assert [(num, rec.outcome) for num, rec in recorded.items()] == [
+        (1, "deferred"),
+        (2, "failed"),
+        (3, "stopped"),
+        (4, "handed_back"),
+    ]
+    assert recorded[4].error == "the sandbox service moved the sandboxes of the attempt"
