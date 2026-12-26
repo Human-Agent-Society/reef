@@ -218,7 +218,33 @@ def test_a_valid_streamed_call_after_a_broken_one_survives_reconciliation() -> N
     assert relay.reconcile(message) == []
     tool_calls = message["tool_calls"]
     assert isinstance(tool_calls, list)
-    assert tool_calls[0]["id"] != "unset"
+    assert tool_calls[0]["id"] == relay._tools.ids[1]
+
+
+@pytest.mark.unit
+def test_multiple_unstreamed_calls_after_a_broken_one_get_distinct_indices() -> None:
+    broken = '{"path": "a.py", "content": "print(s.replace(\'"\', \'&quot;\'))"}'
+    relay = _openai_relay(_FixedToolParser([StreamedToolCall(0, "write_file", broken)]))
+    assert relay.piece("text", "<tool_call>")
+    message: dict[str, object] = {
+        "content": None,
+        "tool_calls": [
+            {"id": "call_1", "type": "function", "function": {"name": "bash", "arguments": '{"command": "ls"}'}},
+            {"id": "call_2", "type": "function", "function": {"name": "read", "arguments": '{"path": "a.py"}'}},
+        ],
+    }
+    frames = relay.reconcile(message)
+    indices = []
+    for frame in frames:
+        text = frame.decode()
+        if not text.startswith("data: {"):
+            continue
+        payload = json.loads(text[len("data: ") :])
+        tool_calls = payload["choices"][0]["delta"].get("tool_calls")
+        if tool_calls:
+            indices.append(tool_calls[0]["index"])
+    assert len(set(indices)) == 2
+    assert 0 not in indices
 
 
 @pytest.mark.unit

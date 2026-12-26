@@ -628,6 +628,7 @@ class ChatStreamRelay:
             if len(final) > len(emitted):
                 output.extend(write(final[len(emitted) :]))
         next_streamed_index = max(streamed_indices, default=-1) + 1
+        reserved = set(self._tools.ids)
         for index, call in enumerate(tool_calls):
             function = call["function"]
             name = function["name"]
@@ -642,7 +643,11 @@ class ChatStreamRelay:
                 if missing:
                     output.extend(self.writer.tool_call(matched_index, call["id"], name, missing, announced=False))
                 continue
-            target = index if index not in self._tools.ids else next_streamed_index
+            target = index if index not in reserved else next_streamed_index
+            while target in reserved:
+                next_streamed_index += 1
+                target = next_streamed_index
+            reserved.add(target)
             if target == next_streamed_index:
                 next_streamed_index += 1
             missing = remaining_tool_arguments("", arguments, allow_raw_prefix=self.writer.accepts_raw_arguments)
