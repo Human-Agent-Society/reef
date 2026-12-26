@@ -74,6 +74,33 @@ def test_the_relay_accepts_only_the_whitespace_that_a_tool_parser_strips_before_
 
 @pytest.mark.unit
 @pytest.mark.parametrize(
+    ("finish_reason", "accepted"),
+    [("length", True), ("abort", True), ("stop", False), ("tool_calls", False)],
+)
+def test_a_streamed_call_a_cut_reply_never_closed_is_kept_only_when_the_engine_was_cut(
+    finish_reason: str, accepted: bool
+) -> None:
+    # SGLang's parser names a call while it streams, and the parse of a reply the token limit cut inside the
+    # arguments has no closed call: that difference is normal for a cut reply and an error for any other.
+
+    class CutCallParser:
+        """A streaming tool parser that names one call and never closes it."""
+
+        @staticmethod
+        def parse_stream_chunk(text: str) -> tuple[str, list[StreamedToolCall]]:
+            return "", [StreamedToolCall(0, "write_file", '{"path": "a')]
+
+    relay = ChatStreamRelay(_OpenAIChunkWriter("chat", model="model", created=0, include_usage=False), CutCallParser())
+    assert relay.piece("text", "<tool_call>")
+    if accepted:
+        assert relay.reconcile({"content": "", "tool_calls": []}, finish_reason=finish_reason) == []
+        return
+    with pytest.raises(ValueError, match="missing from the completed response"):
+        relay.reconcile({"content": "", "tool_calls": []}, finish_reason=finish_reason)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
     ("path", "event_type", "error_type"),
     [
         ("/v1/messages", "error", "api_error"),

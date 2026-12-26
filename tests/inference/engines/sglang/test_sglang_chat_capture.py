@@ -1677,6 +1677,87 @@ def test_streamed_tool_turns_agree_with_the_buffered_result(
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/messages"])
+def test_a_stream_cut_inside_a_tool_call_ends_at_the_token_limit(tmp_path, path) -> None:
+    # SGLang's parser names a call as soon as it has read the name; a reply the token limit cut inside the
+    # arguments has no closed call in the parse of the whole text. The stream ends as the buffered reply does.
+    cut_call = '<tool_call>{"name":"write_file","arguments":{"path":"out'
+
+    class CutToolParser:
+        """A call the stream announces, which the whole cut reply does not close."""
+
+        @staticmethod
+        def has_tool_call(text):
+            return "<tool_call>" in text
+
+        @staticmethod
+        def parse_stream_chunk(text):
+            return "", [SimpleNamespace(name="write_file", parameters='{"path":"out', tool_index=0)]
+
+        @staticmethod
+        def parse_non_stream(text):
+            return text.partition("<tool_call>")[0], []
+
+    async def run() -> tuple[object, dict[str, object], bytes]:
+        async def generate(request):
+            event = {
+                "text": cut_call,
+                "output_ids": [20],
+                "meta_info": {
+                    "finish_reason": {"type": "length"},
+                    "completion_tokens": 1,
+                    "output_token_logprobs": [[-0.5, 20]],
+                },
+            }
+            if not (await request.json())["stream"]:
+                return web.json_response(event)
+            response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+            await response.prepare(request)
+            await response.write(f"data: {json.dumps(event)}\n\n".encode())
+            await response.write(b"data: [DONE]\n\n")
+            return response
+
+        app = web.Application()
+        app.router.add_post("/generate", generate)
+        async with TestServer(app) as server:
+            backend = SGLangInferenceHandler(
+                str(server.make_url("")).rstrip("/"),
+                model_path="model",
+                tokenizer=FakeTokenizer(),
+                tool_call_parser="qwen25",
+                client=RecordingClient(CutToolParser),
+            )
+            artifact = local_artifact(tmp_path)
+            schema = {"type": "object", "properties": {"path": {"type": "string"}}}
+            tool = {"name": "write_file", "input_schema": schema}
+            if path != "/v1/messages":
+                tool = {"type": "function", "function": {"name": "write_file", "parameters": schema}}
+            payload = {
+                "model": "served-model",
+                "messages": [{"role": "user", "content": "write it"}],
+                "tools": [tool],
+                "max_tokens": 1,
+            }
+            buffered = await backend.inference(artifact, path, payload)
+            stream = await backend.inference_stream(artifact, path, {**payload, "stream": True})
+            body = b"".join([chunk async for chunk in stream.chunks])
+            return buffered, stream_record(stream, body, complete=True), body
+
+    buffered, recorded, body = asyncio.run(run())
+    events = [json.loads(line[6:]) for line in body.splitlines() if line.startswith(b"data: {")]
+    if path == "/v1/messages":
+        assert buffered["stop_reason"] == recorded["stop_reason"] == "max_tokens"
+        assert [event for event in events if event["type"] == "message_delta"][-1]["delta"][
+            "stop_reason"
+        ] == "max_tokens"
+        assert events[-1]["type"] == "message_stop"
+        return
+    assert buffered["choices"][0]["finish_reason"] == recorded["choices"][0]["finish_reason"] == "length"
+    assert events[-1]["choices"][0]["finish_reason"] == "length"
+    assert body.endswith(b"data: [DONE]\n\n")
+
+
+@pytest.mark.unit
 def test_tool_argument_json_comparison_ignores_layout_without_coercing_types() -> None:
     assert (
         remaining_tool_arguments('{"path":"out.txt","enabled":true}', '{ "enabled": true, "path": "out.txt" }') == ""

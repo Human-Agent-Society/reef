@@ -468,8 +468,11 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         then raised: the stream ends without its terminal event."""
         response["id"] = chat_id
         response["created"] = created
+        choice = response["choices"][0]
         try:
-            frames = relay.reconcile(response["choices"][0]["message"])
+            # A reply the engine cut inside its output may have announced a tool call its whole-text parse
+            # keeps no closed call for, so the choice's finish reason decides whether that is an error.
+            frames = relay.reconcile(choice["message"], finish_reason=choice.get("finish_reason") or "stop")
         except ValueError as exc:
             logger.warning(
                 "the stream %s (engine request %s) does not reconcile with its completed response: %s",
