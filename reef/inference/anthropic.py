@@ -334,23 +334,53 @@ def anthropic_response(original_request: Mapping[str, Any], response: Mapping[st
         )
         if value is not None
     }
+    stop_sequence = matched_stop_sequence(original_request, choice)
     return {
         "id": f"msg_{uuid.uuid4().hex}",
         "type": "message",
         "role": "assistant",
         "model": str(original_request.get("model", response.get("model", ""))),
         "content": content,
-        "stop_reason": anthropic_stop_reason(choice.get("finish_reason")),
-        "stop_sequence": None,
+        "stop_reason": anthropic_stop_reason(choice.get("finish_reason"), stop_sequence=stop_sequence),
+        "stop_sequence": stop_sequence,
         "usage": usage_of(response) or {"input_tokens": 0, "output_tokens": 0},
         **aborted,
         **tokens,
     }
 
 
-def anthropic_stop_reason(value: Any) -> str:
+def matched_stop_sequence(original_request: Mapping[str, Any], choice: Mapping[str, Any]) -> str | None:
+    """Return the requested stop sequence that ended ``choice``, or None.
+
+    Reads SGLang's ``meta_info.finish_reason.matched`` and vLLM's ``meta_info.stop_reason`` only when ``choice``
+    stopped normally (``finish_reason == "stop"``), and keeps the match only when it is one of
+    ``original_request["stop_sequences"]``.
+    """
+    if choice.get("finish_reason") != "stop":
+        return None
+    stop_sequences = original_request.get("stop_sequences")
+    if not isinstance(stop_sequences, Sequence) or isinstance(stop_sequences, (str, bytes)):
+        return None
+    meta = choice.get("meta_info")
+    if not isinstance(meta, Mapping):
+        return None
+    engine_finish = meta.get("finish_reason")
+    if isinstance(engine_finish, Mapping):
+        matched: object = engine_finish.get("matched") if engine_finish.get("type") == "stop" else None
+    elif engine_finish in (None, "stop"):
+        matched = meta.get("stop_reason")
+    else:
+        return None
+    if isinstance(matched, str) and matched and matched in stop_sequences:
+        return matched
+    return None
+
+
+def anthropic_stop_reason(value: object, *, stop_sequence: str | None = None) -> str:
     if value == "tool_calls":
         return "tool_use"
     if value == "length":
         return "max_tokens"
+    if value == "stop" and stop_sequence is not None:
+        return "stop_sequence"
     return "end_turn"

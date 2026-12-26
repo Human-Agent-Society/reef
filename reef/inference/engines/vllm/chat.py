@@ -159,6 +159,7 @@ class VLLMGenerateClient(NativeGenerateClient):
             for key, value in (
                 ("request_id", response.get("request_id")),
                 ("finish_reason", choice.get("finish_reason")),
+                ("stop_reason", choice.get("stop_reason")),
                 ("usage", response.get("usage")),
             )
             if value is not None
@@ -333,6 +334,7 @@ class VLLMStreamCapture:
     Values: ``output_ids`` holds every sampled token ID received so far, in arrival order. ``logprob_entries``
     holds one validated log-probability mapping per token ID in ``output_ids``. ``finish_reason`` is None until a
     terminal choice event supplies a non-None finish reason; once set, no further choice event is accepted.
+    ``stop_reason`` holds the terminal choice's ``stop_reason``, or None.
     ``request_id`` holds the latest non-None top-level ``request_id`` seen, or None. ``usage`` holds the latest
     non-None top-level ``usage`` seen, or None. ``seen`` is true after at least one choice event arrives.
 
@@ -349,6 +351,7 @@ class VLLMStreamCapture:
         self.output_ids: list[int] = []
         self.logprob_entries: list[dict[str, Any]] = []
         self.finish_reason: Any = None
+        self.stop_reason: object = None
         self.request_id: Any = None
         self.usage: Any = None
         self.seen = False
@@ -415,6 +418,7 @@ class VLLMStreamCapture:
         self.logprob_entries.extend(copied_entries)
         if finish is not None:
             self.finish_reason = finish
+            self.stop_reason = choice.get("stop_reason")
         return new_ids, new_logprobs
 
     def response(self) -> dict[str, Any]:
@@ -423,16 +427,15 @@ class VLLMStreamCapture:
             raise ValueError("vLLM stream completed without a generation event")
         if self.finish_reason is None:
             raise ValueError("vLLM stream ended without a finish reason")
-        result: dict[str, Any] = {
-            "choices": [
-                {
-                    "index": 0,
-                    "token_ids": list(self.output_ids),
-                    "logprobs": {"content": list(self.logprob_entries)},
-                    "finish_reason": self.finish_reason,
-                }
-            ]
+        choice: dict[str, Any] = {
+            "index": 0,
+            "token_ids": list(self.output_ids),
+            "logprobs": {"content": list(self.logprob_entries)},
+            "finish_reason": self.finish_reason,
         }
+        if self.stop_reason is not None:
+            choice["stop_reason"] = self.stop_reason
+        result: dict[str, Any] = {"choices": [choice]}
         if self.request_id is not None:
             result["request_id"] = self.request_id
         if self.usage is not None:
