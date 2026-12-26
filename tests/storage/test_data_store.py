@@ -399,6 +399,43 @@ def test_metadata_says_what_an_item_is_and_which_scenarios_use_it(store):
         store.create("a/b", [trajectory("y")])
 
 
+@pytest.mark.parametrize("number", [float("nan"), float("inf"), float("-inf")])
+def test_non_finite_content_or_metadata_is_refused(store, number):
+    with pytest.raises(ValueError, match="finite numbers"):
+        store.create(
+            "acme",
+            [NewItem("t", {**ATIF, "extra": {"reef": {"reward": number}}}, {"kind": "trajectory"})],
+        )
+    with pytest.raises(ValueError, match="finite numbers"):
+        store.create("acme", [NewItem("t", ATIF, {"kind": "trajectory", "score": number})])
+    bad_record = record_content("r1")
+    bad_record["payload"] = {"score": number}
+    with pytest.raises(ValueError, match="finite numbers"):
+        store.create("acme", [NewItem("coding/r1", bad_record, {"kind": "record", "origin": ORIGIN})])
+    store.create("acme", [trajectory("plain")])
+    with pytest.raises(ValueError, match="finite numbers"):
+        store.update("acme", ["plain"], {"score": number})
+    assert store.read("acme", "plain").metadata == {"kind": "trajectory", "owner": "acme", "scenarios": {}}
+    assert [item.item_id for item in store.query("acme", ItemFilter())] == ["plain"]
+
+
+def test_nul_in_metadata_and_ids_is_refused_and_a_nul_read_is_missing(store):
+    with pytest.raises(ValueError, match="NUL"):
+        store.create("acme", [NewItem("t\0", ATIF, {"kind": "trajectory"})])
+    with pytest.raises(ValueError, match="NUL"):
+        store.create("acme", [trajectory("t", note="a\0b")])
+    with pytest.raises(ValueError, match="NUL"):
+        store.create("acme", [trajectory("t", **{"note\0": "x"})])
+    (plain,) = store.create("acme", [trajectory("plain")])
+    with pytest.raises(ValueError, match="NUL"):
+        store.update("acme", ["plain"], {"note": "a\0b"})
+    with pytest.raises(ValueError, match="NUL"):
+        store.create("owner\0", [trajectory("t")])
+    assert store.read("acme", "a\0b") is None
+    assert [item.item_id for item in store.read_many("acme", ["plain", "a\0b"])] == [plain.item_id]
+    assert [item.item_id for item in store.query("acme", ItemFilter())] == ["plain"]
+
+
 @pytest.mark.parametrize("kind", ["harness", "harness_plugin"])
 @pytest.mark.parametrize("adapter", [None, "pi"])
 def test_harness_items_store_the_current_kind_and_its_digest(store, kind, adapter):

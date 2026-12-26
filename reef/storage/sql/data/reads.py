@@ -60,7 +60,8 @@ class ItemReads:
 
     def read_many(self, owner: str, item_ids: Sequence[str], *, content: bool = True) -> tuple[StoredItem, ...]:
         check_owner(owner)
-        unique_ids = list(dict.fromkeys(item_ids))
+        # A stored item ID has no NUL, so an ID with one names no item and must not reach the database.
+        unique_ids = [item_id for item_id in dict.fromkeys(item_ids) if "\0" not in item_id]
         if not unique_ids:
             return ()
 
