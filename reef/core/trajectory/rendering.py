@@ -46,10 +46,39 @@ def flatten_content(content: Any) -> str:
     return str(content) if content is not None else ""
 
 
+def merge_leading_system(messages: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """The messages with their consecutive leading system messages folded into the first one.
+
+    A client may send both a system and a developer message, and a chat template reads the developer message as
+    system. Some templates, such as Qwen's, refuse a system message that is not the first one, so the leading ones
+    become one, their texts joined by a blank line. Only a message whose content is None or a string folds, so a
+    template's own content parts stay as they are; the first message keeps its other fields.
+
+    Purpose: ``normalize_messages_for_template`` applies this to training's messages, and the serving handler
+    (``reef.inference.chat``) to a request's, so a served prompt and the prompt its sample trains on agree.
+    """
+    merged: list[dict[str, Any]] = []
+    for message in messages:
+        entry = dict(message)
+        first = merged[0] if len(merged) == 1 else None
+        if (
+            first is not None
+            and first.get("role") == "system"
+            and entry.get("role") == "system"
+            and isinstance(first.get("content"), str | None)
+            and isinstance(entry.get("content"), str | None)
+        ):
+            first["content"] = f"{first.get('content') or ''}\n\n{entry.get('content') or ''}"
+            continue
+        merged.append(entry)
+    return merged
+
+
 def normalize_messages_for_template(
     messages: Sequence[Mapping[str, Any]], *, keep_images: bool = False
 ) -> list[dict[str, Any]]:
-    """Messages as a chat template expects them: text content, chat roles, tool arguments as objects.
+    """Messages as a chat template expects them: text content, chat roles, tool arguments as objects, one leading
+    system message (``merge_leading_system``).
 
     With ``keep_images``, the content of a message with an image stays a list of its text and ``image_url`` parts.
     ``ValueError``: a message holds an image without ``keep_images``, so its text alone would train; or, with it, an
@@ -78,7 +107,7 @@ def normalize_messages_for_template(
         if entry.get("tool_calls"):
             entry["tool_calls"] = [normalize_tool_call(call) for call in entry["tool_calls"]]
         normalized.append(entry)
-    return normalized
+    return merge_leading_system(normalized)
 
 
 def normalize_tool_call(call: Mapping[str, Any]) -> dict[str, Any]:
@@ -563,6 +592,7 @@ __all__ = [
     "TeacherRequest",
     "TokenizerChatTemplate",
     "flatten_content",
+    "merge_leading_system",
     "needs_rendering",
     "normalize_messages_for_template",
     "normalize_tool_call",

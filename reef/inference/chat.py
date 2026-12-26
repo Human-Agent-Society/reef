@@ -29,6 +29,7 @@ from typing import Any
 from reef.core.errors import UpstreamStatusError
 from reef.core.prompt_encoding import PromptEncoder, prompt_encoder, shapes_only_text
 from reef.core.reasoning import PROMPT_TAIL_TOKEN_COUNT, ClosingTagWarning, is_reasoning_pre_opened, split_reasoning
+from reef.core.trajectory.rendering import merge_leading_system
 from reef.inference.anthropic import anthropic_request, anthropic_response
 from reef.inference.chat_streaming import ChatStreamRelay, _AnthropicEventWriter, _OpenAIChunkWriter, _StreamWriter
 from reef.inference.http import HttpInferenceHandler, UpstreamRequestHeaders
@@ -646,20 +647,9 @@ class TokenNativeChatHandler(HttpInferenceHandler):
                     normalized_call["function"] = function
                     normalized_calls.append(normalized_call)
                 entry["tool_calls"] = normalized_calls
-            if (
-                entry.get("role") == "system"
-                and len(normalized) == 1
-                and normalized[0].get("role") == "system"
-                and (normalized[0].get("content") is None or isinstance(normalized[0].get("content"), str))
-                and (entry.get("content") is None or isinstance(entry.get("content"), str))
-            ):
-                # Some templates, such as Qwen's, refuse a system message that is not the first one. A client may
-                # send both a system and a developer message, so the leading ones become one.
-                first = normalized[0]
-                first["content"] = f"{first.get('content') or ''}\n\n{entry.get('content') or ''}"
-                continue
             normalized.append(entry)
-        return normalized
+        # The same fold that training's normalizer applies, so a served prompt and its sample's prompt agree.
+        return merge_leading_system(normalized)
 
     def reasoning_is_pre_opened(self, prompt_ids: list[int]) -> bool:
         """Whether the reply to the rendered prompt ``prompt_ids`` starts in reasoning.

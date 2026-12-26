@@ -18,6 +18,7 @@ from reef.artifact.artifact import Artifact
 from reef.core.errors import UpstreamStatusError, inference_aborted
 from reef.core.serving import ServedArtifact
 from reef.core.trajectory.atif import exchange_messages
+from reef.core.trajectory.rendering import normalize_messages_for_template
 from reef.core.work.inference import ACTIVE, ScenarioModel
 from reef.harness.capture import call_answered
 from reef.inference.api.streaming import stream_record
@@ -370,16 +371,18 @@ def test_developer_message_reaches_the_template_as_a_system_message(tmp_path) ->
 
 @pytest.mark.unit
 def test_leading_system_and_developer_messages_become_one() -> None:
-    assert SGLangInferenceHandler._template_messages(
-        [
-            {"role": "system", "content": "Be brief."},
-            {"role": "developer", "content": "Answer in French."},
-            {"role": "user", "content": "hello"},
-        ]
-    ) == [
+    messages = [
+        {"role": "system", "content": "Be brief."},
+        {"role": "developer", "content": "Answer in French."},
+        {"role": "user", "content": "hello"},
+    ]
+    served = SGLangInferenceHandler._template_messages(messages)
+    assert served == [
         {"role": "system", "content": "Be brief.\n\nAnswer in French."},
         {"role": "user", "content": "hello"},
     ]
+    # Training renders the same request with the shared normalizer, so its prompt matches the served one.
+    assert normalize_messages_for_template(messages) == served
 
 
 @pytest.mark.unit
