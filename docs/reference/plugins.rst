@@ -438,7 +438,7 @@ Import from ``reef.plugins.work_queue``.
 
 **Built-in classes to build on or to select**
 
-``DataWorker``, ``EvaluationRolloutWorker``, ``TaskTemplateWorker``.
+``DataWorker``, ``EvaluationRolloutWorker``, ``RoundTrialWorker``, ``TaskTemplateWorker``.
 
 **Functions**
 

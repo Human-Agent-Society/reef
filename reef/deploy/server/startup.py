@@ -18,6 +18,7 @@ from collections.abc import AsyncIterator, Mapping
 from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
+from typing import TypeVar
 
 from aiohttp import web
 
@@ -58,6 +59,7 @@ from reef.routing.adapter import RoutingAdapter
 from reef.routing.lifecycle import LifecycleSettings
 from reef.routing.preview import PreviewSettings
 from reef.storage.coordination.store import Coordination, instance_id
+from reef.storage.coordination.work_queue import WorkQueue
 from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.data.segments import LocalDirectoryStore, LocalSegmentStore, SegmentStore
 from reef.storage.data.store import DataStore
@@ -75,6 +77,8 @@ from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage, sqlite_recip
 GIT_LFS_ARTIFACT_BACKEND = "reef.artifact.git_lfs:GitLFSArtifactBackend"
 #: The template items that one evaluation process builds at a time (``TaskTemplateWorker``).
 TEMPLATE_BUILD_SLOTS = 16
+
+RoundWorker = TypeVar("RoundWorker", bound=RoundTrialWorker)
 
 
 def require_non_empty(value: str | None, setting: str) -> str:
@@ -305,6 +309,35 @@ def round_trials(settings: ServiceSettings, environ: Mapping[str, str], work_dir
     return MachineTrials(executor, work_directory)
 
 
+def build_round_worker(
+    worker_class: type[RoundWorker],
+    queue: WorkQueue,
+    dispatcher: Dispatcher,
+    settings: ServiceSettings,
+    environ: Mapping[str, str],
+) -> RoundWorker:
+    """Build the worker that runs the rounds of the recipe runs, as an evaluation service needs it.
+
+    ``worker_class`` is ``RoundTrialWorker`` or a subclass of it with the same constructor. The worker takes its items
+    from ``queue``: the work queue of ``dispatcher``, or a deployment's wrapper around it. The recipe sources, the
+    address of the recipe API and the serving requests come from ``dispatcher``, and the trials from ``settings``
+    (``round_trials``, whose errors this raises). ``environ`` holds the recipes' secrets. The caller adds the worker
+    to ``dispatcher.workers``. An evaluation service without this worker leaves each round in the queue.
+    """
+    directory = Path(settings.artifact_work_dir) / "recipe-rounds"
+    return worker_class(
+        queue,
+        sources=dispatcher.live.recipe_sources,
+        tokens=settings.tokens,
+        recipe_api_url=dispatcher.live.recipe_api_url,
+        served_url=settings.served_url,
+        serving=dispatcher.coordination.serving_requests,
+        trials=round_trials(settings, environ, directory),
+        work_directory=directory,
+        worker_id=instance_id("recipe-rounds"),
+    )
+
+
 def data_jobs(dispatcher: Dispatcher, sources: ArtifactSources, writers: ArchiveWriters) -> tuple[DataJob, ...]:
     """Bind the deployment's store, scenario access and archive handlers before workers start."""
     return (
@@ -455,7 +488,7 @@ def add_server_workers(
 
     - With ``evaluation``: an ``EvaluationRolloutWorker``, which serves each rollout's candidate itself from the
       scenario's repository, a ``TaskTemplateWorker`` with ``TEMPLATE_BUILD_SLOTS`` slots of its own, and a
-      ``RoundTrialWorker``, which runs the rounds of the recipe runs (``round_trials``).
+      ``RoundTrialWorker``, which runs the rounds of the recipe runs (``build_round_worker``).
     - With ``control`` but not ``harness``, in a deployment that evolves a harness: a ``HarnessSyncWorker``, which
       commits the imports that the harness service sends.
     - With ``data`` and a data store: a ``DataWorker``.
@@ -502,19 +535,8 @@ def add_server_workers(
                 slots=TEMPLATE_BUILD_SLOTS,
             )
         )
-        round_directory = Path(settings.artifact_work_dir) / "recipe-rounds"
         dispatcher.workers.add(
-            RoundTrialWorker(
-                dispatcher.coordination.work_queue,
-                sources=live.recipe_sources,
-                tokens=settings.tokens,
-                recipe_api_url=live.recipe_api_url,
-                served_url=settings.served_url,
-                serving=dispatcher.coordination.serving_requests,
-                trials=round_trials(settings, environ, round_directory),
-                work_directory=round_directory,
-                worker_id=instance_id("recipe-rounds"),
-            )
+            build_round_worker(RoundTrialWorker, dispatcher.coordination.work_queue, dispatcher, settings, environ)
         )
     if dispatcher.services.runs_control and not dispatcher.services.runs_harness and harness_adapter(live) is not None:
         # The harness service runs in another process: it sends each import here to commit.

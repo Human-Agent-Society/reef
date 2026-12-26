@@ -170,6 +170,9 @@ class RoundTrialWorker(QueueWorker):
 
     def run_round(self, scenario: str, work: RoundWork) -> RoundTrialResult:
         """Run the round of ``work`` of ``scenario``, and answer what it left."""
+        logger.info(
+            "round %s of recipe run %s of %r starts, attempt %s", work.round, work.run_id, scenario, work.attempt
+        )
         if self.sources is None:
             return RoundTrialResult("this deployment keeps no recipe sources: set reef.recipe-sources")
         if self.recipe_api_url is None:
