@@ -38,6 +38,8 @@ from reef.harness.harbor.agent import (
     NPM_AGENT_PATH,
     PREBAKED_MANIFEST_FILE,
     RELAY_PYTHON_CHECK,
+    SESSIONS_DIR,
+    TRAJECTORY_FILES,
     AdapterAgent,
     TreeAgent,
     can_run_in_task_container,
@@ -46,6 +48,7 @@ from reef.harness.harbor.agent import (
 )
 from reef.harness.harbor.agent_bundle import AgentBundleError, agent_bundle, git_agent_bundle
 from reef.harness.harbor.deps import DEP_DIR, DEP_PATH, PRIVATE_DEP_DIR, dependency_binary, install_deps
+from reef.harness.harbor.rollouts import COMMAND_FILE
 from reef.harness.harbor.node_runtime import (
     NODE_BUILDS,
     NODE_VERSION,
@@ -1099,6 +1102,118 @@ def test_the_host_uv_and_wheel_platform_match_the_host_and_container(
         python_pip_platform("x86_64", musl=False, glibc=(2, 12))
     with pytest.raises(UvRuntimeError, match="riscv64"):
         python_pip_platform("riscv64", musl=True)
+
+
+class TimedOutContainer(RecordingEnvironment):
+    """A task container whose agent command never returns, so Harbor cancels the run at its time limit.
+
+    The agent's own ``trajectory.json`` waits in the container's log directory, and its session files wait
+    under ``CONTAINER_ROOT``. The download of the sessions lands in the staging directory that the agent
+    names, and the container's log directory is a link to the host's log directory, as with Docker.
+    """
+
+    def __init__(self, logs_dir: Path) -> None:
+        super().__init__()
+        self.logs_dir = logs_dir
+        self.downloads: list[tuple[str, Path]] = []
+
+    async def exec(self, command, user=None, env=None, cwd=None, timeout_sec=None):
+        if "mkdir -p" in command or "chmod -R" in command or "rm -f" in command:
+            self.commands.append(command)
+            self.events.append(command)
+            return SimpleNamespace(return_code=0, stdout="", stderr="")
+        if command.startswith("for manager in ") or command == PLATFORM_COMMAND or command == "uname -m":
+            return await super().exec(command, user=user, env=env, cwd=cwd, timeout_sec=timeout_sec)
+        # The agent's command: wait until Harbor cancels the run.
+        self.commands.append(command)
+        self.events.append(command)
+        await asyncio.Event().wait()
+        return None
+
+    async def is_dir(self, path) -> bool:
+        return path == f"{CONTAINER_ROOT}/{get_adapter('pi').trajectory_path}"
+
+    async def download_dir(self, source, target) -> None:
+        self.downloads.append((source, Path(target)))
+        Path(target).mkdir(parents=True, exist_ok=True)
+        (Path(target) / "session.jsonl").write_text('{"type": "message"}\n', encoding="utf-8")
+
+
+def test_a_run_cancelled_at_the_time_limit_still_collects_its_files_and_removes_the_agent_trajectory(
+    tmp_path: Path,
+) -> None:
+    pi = get_adapter("pi")
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    (logs / "trajectory.json").write_text('{"steps": []}', encoding="utf-8")
+    environment = TimedOutContainer(logs)
+    agent = AdapterAgent(logs, **adapter_agent_kwargs(pi, pi.install, tmp_path / "files", 60.0))
+
+    async def run() -> None:
+        task = asyncio.create_task(agent.run("Play.", environment, AgentContext()))
+        await asyncio.sleep(0.05)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(run())
+    # The sessions came back even though the command never returned, and the agent's own trajectory file was
+    # removed from the container's log directory, so Harbor's upload cannot bring it back.
+    assert [source for source, _ in environment.downloads] == [f"{CONTAINER_ROOT}/{pi.trajectory_path}"]
+    assert (logs / SESSIONS_DIR / "session.jsonl").is_file()
+    assert any(f"rm -f /logs/agent/{TRAJECTORY_FILES}" in command for command in environment.commands)
+    assert not (logs / COMMAND_FILE).exists()
+
+
+def test_a_run_cancelled_at_the_time_limit_keeps_the_cancellation_when_the_collection_fails(
+    tmp_path: Path,
+) -> None:
+    pi = get_adapter("pi")
+    logs = tmp_path / "logs"
+    logs.mkdir()
+
+    class FailingContainer(TimedOutContainer):
+        async def is_dir(self, path) -> bool:
+            raise RuntimeError("the sandbox stopped answering")
+
+    agent = AdapterAgent(logs, **adapter_agent_kwargs(pi, pi.install, tmp_path / "files", 60.0))
+    failing = FailingContainer(logs)
+
+    async def run() -> None:
+        task = asyncio.create_task(agent.run("Play.", failing, AgentContext()))
+        await asyncio.sleep(0.05)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(run())
+
+
+def test_a_run_cancelled_at_the_time_limit_does_not_follow_a_link_left_for_the_sessions(
+    tmp_path: Path,
+) -> None:
+    pi = get_adapter("pi")
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (logs / SESSIONS_DIR).symlink_to(outside, target_is_directory=True)
+    environment = TimedOutContainer(logs)
+    agent = AdapterAgent(logs, **adapter_agent_kwargs(pi, pi.install, tmp_path / "files", 60.0))
+
+    async def run() -> None:
+        task = asyncio.create_task(agent.run("Play.", environment, AgentContext()))
+        await asyncio.sleep(0.05)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(run())
+    # The download went beside the log directory and took the link's place, so the container's sessions did
+    # not land in the directory that the link named.
+    assert not (outside / "session.jsonl").exists()
+    assert (logs / SESSIONS_DIR / "session.jsonl").is_file()
+    assert not (logs / SESSIONS_DIR).is_symlink()
 
 
 def test_the_agent_writes_the_atif_of_its_sessions_for_the_verifier_and_drops_a_planted_one(tmp_path: Path) -> None:
