@@ -428,8 +428,9 @@ class WorkQueue(ABC):
         an item back with the defaults. With ``deferred``, the work found no capacity, and the same change also adds
         one to ``metadata[DEFERRED_ATTEMPTS]`` (``WorkItem.deferred_attempt_count``). With ``final``, the item becomes
         ``failed`` and ended now in place of ``queued``, and keeps ``available_at``: no worker takes it until its
-        producer queues it again (``retry``). When every attempt so far has been given back and the item waits again
-        (``not final`` or ``deferred``), ``started_at`` is cleared to None so wait time is not counted as run time.
+        producer queues it again (``retry``). When every attempt so far has been given back
+        (``stopped_attempt_count == attempt_count``), ``started_at`` is cleared to None so wait time is not counted
+        as run time.
         ``metadata`` sets those keys in the same change and cannot contain ``TAKE_RESERVED_METADATA``. Raise
         ``WorkLeaseLostError`` unless ``worker_id`` holds the item and, if specified, ``attempt`` equals its attempt
         count."""

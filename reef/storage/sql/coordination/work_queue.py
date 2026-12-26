@@ -508,9 +508,9 @@ class SQLWorkQueue(SQLWorkClaims):
             if deferred:
                 written[DEFERRED_ATTEMPTS] = item.deferred_attempt_count + 1
             stopped_count = item.stopped_attempt_count + 1
-            # Every attempt so far was given back without completing or failing; clear started_at while waiting so
-            # deferral/stop wait time does not count as execution time.
-            reset_started = stopped_count == item.attempt_count and (not final or deferred)
+            # Every attempt so far was given back without completing or failing; clear started_at so deferral/stop
+            # wait time does not count as execution time.
+            reset_started = stopped_count == item.attempt_count
             return self.write_item(
                 connection,
                 counter,
