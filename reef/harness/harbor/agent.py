@@ -26,6 +26,7 @@ import logging
 import re
 import secrets
 import shlex
+import shutil
 import tempfile
 import urllib.parse
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
@@ -95,6 +96,8 @@ TRAJECTORY_FILES = "trajectory*.json"
 #: there, which can take minutes, and Harbor's default of 360 s counts that time too. Harbor gives its own Hermes agent
 #: the same 1200 s.
 AGENT_SETUP_TIMEOUT_SECONDS = 1200.0
+#: The longest that a run whose command failed or reached the task's time limit still collects the agent's files.
+FAILED_RUN_COLLECT_SECONDS = 120.0
 #: The install kinds an agent can have in a task's container.
 CONTAINER_INSTALL_KINDS = frozenset({"npm", "uv", "git"})
 #: Where Reef puts uv in a task's container, under the agent user's own home.
@@ -723,21 +726,60 @@ class AdapterAgent(BridgedAgent):
                 find_agent += f" && {DEP_PATH}"
         assignments = " ".join(shlex.quote(f"{name}={value}") for name, value in env.items())
         command = f'{find_agent} && env {assignments} "$agent" {arguments} <{stdin}'
-        async with self.bridged(environment):
-            result = await environment.exec(command=command, timeout_sec=int(self.timeout_s))
-        if self.task_on_stdin:
-            await self.exec_as_root(environment, command=f"rm -f {CONTAINER_INSTRUCTION}")
+        try:
+            async with self.bridged(environment):
+                result = await environment.exec(command=command, timeout_sec=int(self.timeout_s))
+        except BaseException as ended:
+            # Harbor cancels the run at the task's time limit, so the lines after the command do not run. Collect
+            # the run's files anyway, so the verifier still reads only Reef's ATIF files.
+            try:
+                async with asyncio.timeout(FAILED_RUN_COLLECT_SECONDS):
+                    await self.collect_run_files(environment)
+            except Exception:
+                self.logger.warning("the files of the ended agent run were not collected", exc_info=True)
+                raise ended from None  # Harbor tells a time limit from a failure by this error.
+            raise
         (self.logs_dir / COMMAND_FILE).write_text(
             json.dumps({"exit_code": result.return_code, "stdout": result.stdout or "", "stderr": result.stderr or ""})
             + "\n",
             encoding="utf-8",
         )
-        sessions = f"{CONTAINER_ROOT}/{self.sessions}"
-        if await environment.is_dir(sessions):
-            await environment.download_dir(sessions, self.logs_dir / SESSIONS_DIR)
-        # Only Reef writes the ATIF files that the verifier reads. Harbor's upload adds files but removes none.
+        await self.collect_run_files(environment)
+
+    async def collect_run_files(self, environment: BaseEnvironment) -> None:
+        """Bring the agent's session files back, and remove from the container what only Reef may leave there."""
         planted = shlex.quote(str(self.environment_logs_dir)) + "/" + TRAJECTORY_FILES
-        await self.exec_as_root(environment, command=f"rm -f {planted}")
+        collected_error: BaseException | None = None
+        try:
+            if self.task_on_stdin:
+                await self.exec_as_root(environment, command=f"rm -f {CONTAINER_INSTRUCTION}")
+            sessions = f"{CONTAINER_ROOT}/{self.sessions}"
+            if await environment.is_dir(sessions):
+                # The container can write the log directory, so the download goes beside it and takes its place there.
+                with tempfile.TemporaryDirectory(prefix=".reef-sessions-", dir=self.logs_dir.parent) as staging:
+                    downloaded, kept = Path(staging) / SESSIONS_DIR, self.logs_dir / SESSIONS_DIR
+                    await environment.download_dir(sessions, downloaded)
+                    if kept.is_dir() and not kept.is_symlink():
+                        shutil.rmtree(kept)
+                    else:
+                        kept.unlink(missing_ok=True)
+                    if downloaded.is_dir():
+                        downloaded.rename(kept)
+        except BaseException as exc:
+            collected_error = exc
+            raise
+        finally:
+            # Only Reef writes the ATIF files that the verifier reads. Harbor's upload adds files but removes none.
+            # Attempt removal even if session collection failed or was interrupted.
+            if collected_error is None:
+                await self.exec_as_root(environment, command=f"rm -f {planted}")
+            else:
+                try:
+                    await self.exec_as_root(environment, command=f"rm -f {planted}")
+                except Exception:
+                    self.logger.warning(
+                        "planted trajectory files were not removed after collection failure", exc_info=True
+                    )
 
     @override
     async def relay_python(self, environment: BaseEnvironment) -> str:
