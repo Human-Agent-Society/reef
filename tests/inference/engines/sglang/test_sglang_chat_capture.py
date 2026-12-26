@@ -512,6 +512,102 @@ def test_chat_facade_parses_tool_calls(tmp_path) -> None:
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/messages"])
+@pytest.mark.parametrize(("engine_reason", "expected"), [("stop", "tool_calls"), ("length", "length")])
+def test_a_tool_call_cut_by_the_token_limit_keeps_its_length_finish_reason(
+    tmp_path, path, engine_reason, expected
+) -> None:
+    """A parser that reads a call the token limit cut short must not report the reply as whole.
+
+    A tool parser (SGLang's ``qwen3_coder``, for one) reads a call that is not closed, so a reply the token limit
+    ends inside an argument comes with a call and the engine's ``length``. The client must hear ``length`` (and
+    ``max_tokens`` from the Anthropic endpoint), not ``tool_calls`` (``tool_use``), so that no client runs half of
+    a call and the cut turn does not train.
+    """
+    call_text = '<tool_call>{"name":"write_file","arguments":{"content":"keep()"}}</tool_call>'
+    arguments = '{"content":"keep()"}'
+
+    class FakeToolParser:
+        @staticmethod
+        def has_tool_call(text):
+            return "<tool_call>" in text
+
+        @staticmethod
+        def parse_stream_chunk(text):
+            if text != call_text:
+                return text, []
+            return "", [SimpleNamespace(name="write_file", parameters=arguments, tool_index=0)]
+
+        @staticmethod
+        def parse_non_stream(text):
+            return text.partition("<tool_call>")[0], [
+                SimpleNamespace(name="write_file", parameters=arguments, tool_index=0)
+            ]
+
+    async def run() -> None:
+        async def generate(request):
+            meta = {"finish_reason": {"type": engine_reason}, "completion_tokens": 1}
+            event = {"text": call_text, "output_ids": [20], "meta_info": meta}
+            if not (await request.json())["stream"]:
+                return web.json_response(event)
+            return web.Response(
+                text=f"data: {json.dumps(event)}\n\ndata: [DONE]\n\n", content_type="text/event-stream"
+            )
+
+        app = web.Application()
+        app.router.add_post("/generate", generate)
+        server = TestServer(app)
+        await server.start_server()
+        try:
+            backend = SGLangInferenceHandler(
+                str(server.make_url("")).rstrip("/"),
+                model_path="model",
+                tokenizer=FakeTokenizer(),
+                tool_call_parser="qwen25",
+                client=RecordingClient(FakeToolParser),
+            )
+            artifact = local_artifact(tmp_path)
+            schema = {"type": "object", "properties": {"content": {"type": "string"}}}
+            tool = (
+                {"name": "write_file", "input_schema": schema}
+                if path == "/v1/messages"
+                else {"type": "function", "function": {"name": "write_file", "parameters": schema}}
+            )
+            payload = {
+                "model": "served-model",
+                "messages": [{"role": "user", "content": "write it"}],
+                "tools": [tool],
+                "max_tokens": 2,
+            }
+            buffered = await backend.inference(artifact, path, payload)
+            stream = await backend.inference_stream(artifact, path, {**payload, "stream": True})
+            body = b"".join([chunk async for chunk in stream.chunks])
+            recorded = stream_record(stream, body, complete=True)
+        finally:
+            await server.close()
+
+        if path == "/v1/messages":
+            expected_stop = {"tool_calls": "tool_use", "length": "max_tokens"}[expected]
+            assert buffered["stop_reason"] == recorded["stop_reason"] == expected_stop
+            assert buffered["content"][-1]["type"] == "tool_use"
+            assert recorded["content"][-1]["type"] == "tool_use"
+        else:
+            assert buffered["choices"][0]["finish_reason"] == expected
+            assert recorded["choices"][0]["finish_reason"] == expected
+            assert buffered["choices"][0]["message"]["tool_calls"]
+            closing = [
+                choice["finish_reason"]
+                for line in body.splitlines()
+                if line.startswith(b"data: {")
+                for choice in json.loads(line[6:]).get("choices", [])
+                if choice.get("finish_reason") is not None
+            ]
+            assert closing[-1] == expected
+
+    asyncio.run(run())
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize("asks_for_tokens", [False, True])
 def test_anthropic_facade_normalizes_messages_and_returns_no_training_block(tmp_path, asks_for_tokens) -> None:
     """Reef's extension of Anthropic Messages: ``logprobs`` and ``return_token_ids`` add the sampled tokens' log
