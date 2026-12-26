@@ -22,9 +22,24 @@ from reef.storage.data.training_job import TrainingJob
 from reef.storage.durable_files import write_json
 from reef.train import local_jobs
 from reef.train.component import JobFailedWithMetricsError, ScenarioRoot
-from reef.train.local_jobs import CHECKPOINTS_FILE, JOB_FILE, RESULT_FILE, LocalJobComponent
+from reef.train.local_jobs import CHECKPOINTS_FILE, JOB_FILE, RESULT_FILE, RETRY_SECONDS, LocalJobComponent
 
 WAIT_SECONDS = 60.0
+
+
+def result_write_fails_once(monkeypatch, component: LocalJobComponent, job_id: str) -> None:
+    """The first write of ``job_id``'s result raises ``ENOSPC``; later writes of any file go through."""
+    directory = component.job_directory(job_id)
+    original = local_jobs.write_json
+    refused: list[Path] = []
+
+    def write(path: Path, value: Any) -> None:
+        if path == directory / RESULT_FILE and not refused:
+            refused.append(path)
+            raise OSError(28, "No space left on device")
+        original(path, value)
+
+    monkeypatch.setattr(local_jobs, "write_json", write)
 
 
 class GatedFacts(LocalFacts):
@@ -111,6 +126,79 @@ def make_component() -> Iterator[Callable[..., GatedComponent]]:
 
 
 @pytest.mark.unit
+def test_a_failed_result_write_runs_the_job_again_and_then_the_next(tmp_path, make_component, monkeypatch):
+    component = make_component(tmp_path, checkpoint_count=2)
+    component.start_jobs()
+    result_write_fails_once(monkeypatch, component, "a")
+    component.submit(training_job("a"))
+    component.submit(training_job("b"))
+
+    # The write failed; the job thread lives on and takes the job again after its retry delay.
+    wait_ended(component, "a")
+    wait_ended(component, "b")
+
+    status = component.status("a")
+    assert (status.state, status.error) == ("finished", None)
+    assert [checkpoint.step for checkpoint in status.checkpoints] == [1, 2]
+    assert component.resumed_from["a"] == 2, "the retry must continue from the checkpoints, not start over"
+    assert component.runs == ["a", "a", "b"]
+    assert component.status("b").state == "finished"
+
+
+@pytest.mark.unit
+def test_a_failed_result_write_keeps_the_job_running_until_the_retry(tmp_path, make_component, monkeypatch):
+    component = make_component(tmp_path, gated=True, checkpoint_count=3)
+    component.start_jobs()
+    result_write_fails_once(monkeypatch, component, "a")
+    component.submit(training_job("a"))
+    assert component.started.wait(WAIT_SECONDS)
+    # The gate holds the run before its first checkpoint: the job is running and has no result yet.
+    assert component.status("a").state == "running"
+    assert not (component.job_directory("a") / RESULT_FILE).exists()
+
+    # Let the run end in its failed result write; the job then runs again after its retry delay,
+    # resuming from its saved checkpoints, and finishes without a restart.
+    component.gate.set()
+    wait_ended(component, "a")
+    assert component.runs == ["a", "a"]
+    assert component.status("a").state == "finished"
+
+
+@pytest.mark.unit
+def test_a_failed_result_write_waits_the_retry_seconds_before_it_runs_again(tmp_path, make_component, monkeypatch):
+    component = make_component(tmp_path, gated=True)
+    component.start_jobs()
+    result_write_fails_once(monkeypatch, component, "a")
+    component.submit(training_job("a"))
+    assert component.started.wait(WAIT_SECONDS)
+    component.gate.set()
+    # The run ends in its failed result write. The job is now waiting for its retry delay: not run again,
+    # and still no result.
+    wait_until(
+        lambda: component.runs == ["a"] and not (component.job_directory("a") / RESULT_FILE).exists(),
+        timeout_seconds=WAIT_SECONDS,
+    )
+    component.gate.set()
+    wait_ended(component, "a")
+    assert component.runs == ["a", "a"]
+    assert component.status("a").state == "finished"
+
+
+@pytest.mark.unit
+def test_a_failed_result_write_of_a_concurrent_component_runs_that_job_again(tmp_path, make_component, monkeypatch):
+    component = make_component(tmp_path, gated=True, concurrent=True)
+    component.start_jobs()
+    result_write_fails_once(monkeypatch, component, "a")
+    component.submit(training_job("a"))
+
+    assert component.started.wait(WAIT_SECONDS)
+    component.gate.set()
+    wait_ended(component, "a")
+    assert component.runs == ["a", "a"]
+    assert component.status("a").state == "finished"
+
+
+@pytest.mark.unit
 def test_submitted_job_is_durable_runs_and_finishes_with_checkpoints(tmp_path, make_component):
     component = make_component(tmp_path, checkpoint_count=2, gated=True)
     component.start_jobs()
@@ -129,6 +217,74 @@ def test_submitted_job_is_durable_runs_and_finishes_with_checkpoints(tmp_path, m
     assert status.checkpoints[1].path == str(component.job_directory("a") / "step-2")
     assert status.checkpoints[0].metrics == {"loss": 1.0}
     assert status.metrics == {"steps": 2}
+
+
+@pytest.mark.unit
+def test_a_result_write_error_does_not_end_the_job_thread(tmp_path, make_component, monkeypatch):
+    """#3302: one failed write of a result leaves the job running; the thread runs it again and then the other jobs."""
+    component = make_component(tmp_path)
+    result_write_fails_once(monkeypatch, component, "a")
+    component.start_jobs()
+    component.submit(training_job("a"))
+    component.submit(training_job("b"))
+
+    wait_ended(component, "a")
+    wait_ended(component, "b")
+
+    assert component.runs == ["a", "a", "b"]
+    assert component.status("a").state == "finished"
+    assert component.status("b").state == "finished"
+
+
+@pytest.mark.unit
+def test_a_result_write_error_keeps_the_job_at_the_front_of_the_queue(tmp_path, make_component, monkeypatch):
+    """While the disk stays full, the job runs again after the retry delay and the other jobs wait behind it."""
+    component = make_component(tmp_path, gated=True)
+    blocked = threading.Event()
+    blocked.set()
+
+    def refuse_result(path, value):
+        if path.name == RESULT_FILE and blocked.is_set():
+            raise OSError("no space left on device")
+        write_json(path, value)
+
+    monkeypatch.setattr(local_jobs, "write_json", refuse_result)
+    component.start_jobs()
+    component.submit(training_job("a"))
+    component.submit(training_job("b"))
+    assert component.started.wait(WAIT_SECONDS)
+    component.gate.set()
+
+    # The first run ends in the failed write; the retried run then holds the gate before its first checkpoint.
+    # The retry keeps the job at the front of the queue while it waits for its delay, ahead of the later jobs.
+    wait_until(lambda: component.runs == ["a", "a"], timeout_seconds=RETRY_SECONDS + WAIT_SECONDS)
+    assert list(component.queue) == ["a", "b"]
+    assert component.status("a").state == "running"
+
+    blocked.clear()
+    component.gate.set()
+    wait_ended(component, "a")
+    wait_ended(component, "b")
+    assert (component.status("a").state, component.status("b").state) == ("finished", "finished")
+
+
+@pytest.mark.unit
+def test_a_result_write_error_does_not_resubmit_a_closed_component(tmp_path, make_component, monkeypatch):
+    component = make_component(tmp_path, checkpoint_count=2, gated=True)
+    result_write_fails_once(monkeypatch, component, "a")
+    component.start_jobs()
+    component.submit(training_job("a"))
+    assert component.started.wait(WAIT_SECONDS)
+    directory = component.job_directory("a")
+
+    closer = threading.Thread(target=component.close)
+    closer.start()
+    wait_until(lambda: component.stopping(directory), timeout_seconds=WAIT_SECONDS)
+    component.gate.set()
+    closer.join(WAIT_SECONDS)
+
+    assert not closer.is_alive()
+    assert component.job_thread is None or not component.job_thread.is_alive()
 
 
 @pytest.mark.unit
@@ -310,6 +466,49 @@ def test_cancelled_running_job_stops_and_keeps_the_cancelled_result(tmp_path, ma
     assert (status.state, status.error, status.metrics) == ("failed", "cancelled", {})
     # The save after the cancel is dropped: the checkpoint list stays as the cancel's result found it.
     assert status.checkpoints == ()
+
+
+@pytest.mark.unit
+def test_a_failed_result_write_keeps_the_thread_and_runs_the_job_again(tmp_path, make_component, monkeypatch):
+    """One failed write of ``result.json``, for example on a full disk, does not end the job thread: the job runs
+    again from its checkpoints, and the other jobs run too."""
+    component = make_component(tmp_path, checkpoint_count=1)
+    result_write_fails_once(monkeypatch, component, "a")
+    component.start_jobs()
+    component.submit(training_job("a"))
+    component.submit(training_job("b"))
+    wait_ended(component, "a")
+    wait_ended(component, "b")
+
+    assert component.status("a").state == "finished"
+    assert component.status("b").state == "finished"
+    assert component.runs == ["a", "a", "b"]
+
+
+@pytest.mark.unit
+def test_a_failed_result_write_leaves_the_job_running_for_a_restart(tmp_path, make_component, monkeypatch):
+    """The retry leaves the job without a result while the write fails, so another service or a restart can take it."""
+    component = make_component(tmp_path, checkpoint_count=1)
+
+    def refuse_result(path, value):
+        if path.name == RESULT_FILE:
+            raise OSError("no space left on device")
+        write_json(path, value)
+
+    monkeypatch.setattr(local_jobs, "write_json", refuse_result)
+    component.start_jobs()
+    component.submit(training_job("a"))
+    # The job thread survived the failed write and waits for the retry, with the job still unfinished.
+    wait_until(lambda: component.runs == ["a"] and list(component.queue) == ["a"], timeout_seconds=WAIT_SECONDS)
+    assert component.status("a").state == "running"
+    assert component.job_thread.is_alive()
+    assert not (component.job_directory("a") / RESULT_FILE).exists()
+
+    # The disk has space again; the retry finishes the job without a restart.
+    monkeypatch.setattr(local_jobs, "write_json", write_json)
+    wait_ended(component, "a")
+
+    assert component.status("a").state == "finished"
 
 
 @pytest.mark.unit

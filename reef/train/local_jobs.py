@@ -31,6 +31,9 @@ from reef.train.component import JobFailedWithMetricsError, TrainingBackendFacts
 
 logger = logging.getLogger(__name__)
 
+#: How long the job thread waits before it runs a job again whose result could not be written.
+RETRY_SECONDS = 5.0
+
 #: The submitted job, which a restarted component resumes from.
 JOB_FILE = "job.json"
 #: The job's end: its state, metrics and error. A job without it has not ended.
@@ -278,7 +281,7 @@ class LocalJobComponent(TrainingComponent):
                 job_id = self.queue.popleft()
                 if self.facts.concurrent_jobs:
                     thread = threading.Thread(
-                        target=self.run_job,
+                        target=self.run_job_with_retry,
                         args=(job_id,),
                         name=f"reef-{self.facts.name}-job-{job_id[:8]}",
                         daemon=True,
@@ -286,7 +289,39 @@ class LocalJobComponent(TrainingComponent):
                     self.concurrent_threads = [*(live for live in self.concurrent_threads if live.is_alive()), thread]
                     thread.start()
                     continue
+            try:
+                self.run_job(job_id)
+            except Exception as exc:
+                self.retry_job(job_id, exc)
+
+    def retry_job(self, job_id: str, exc: Exception, *, wait_first: bool = False) -> None:
+        """Put a job whose result could not be written back in the queue, after a short delay.
+
+        The job runs again from its checkpoints once the error clears, and the other jobs wait no longer than this
+        retry. The thread lives on, so the worker keeps its lease and the queue never stalls.
+        """
+        logger.error(
+            "%s could not write the result of training job %s; it runs again", self.facts.name, job_id, exc_info=exc
+        )
+        with self.jobs_lock:
+            if self.closed:
+                return
+            if wait_first:
+                self.jobs_lock.wait(RETRY_SECONDS)
+                if not self.closed:
+                    self.queue.appendleft(job_id)
+                    self.jobs_lock.notify_all()
+            else:
+                self.queue.appendleft(job_id)
+                self.jobs_lock.notify_all()
+                self.jobs_lock.wait(RETRY_SECONDS)
+
+    def run_job_with_retry(self, job_id: str) -> None:
+        """Run a job of a component with ``concurrent_jobs``; a failed result write runs it again after a delay."""
+        try:
             self.run_job(job_id)
+        except Exception as exc:
+            self.retry_job(job_id, exc, wait_first=True)
 
     def run_job(self, job_id: str) -> None:
         """Run the job ``job_id`` to its end and write its result; a job that a cancel ended never starts."""
