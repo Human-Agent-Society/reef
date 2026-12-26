@@ -167,3 +167,89 @@ def test_sse_frame_writes_one_data_line_in_the_form_that_its_caller_asks_for(
 def test_a_frame_named_by_its_type_keeps_its_event_line_when_the_type_is_null(writer, expected: bytes) -> None:
     # Both writers format the type as text, as they did before ``sse_frame``: no frame loses its event line.
     assert writer({"type": None}) == expected
+
+
+class _FixedToolParser:
+    """Supply a fixed list of streamed tool calls for one chunk."""
+
+    def __init__(self, calls: list[StreamedToolCall]) -> None:
+        self.calls = calls
+
+    def parse_stream_chunk(self, text: str) -> tuple[str, list[StreamedToolCall]]:
+        calls, self.calls = self.calls, []
+        return "", calls
+
+
+def _openai_relay(parser: _FixedToolParser) -> ChatStreamRelay:
+    return ChatStreamRelay(
+        _OpenAIChunkWriter("chat", model="model", created=0, include_usage=False),
+        parser,
+    )
+
+
+@pytest.mark.unit
+def test_a_streamed_tool_call_with_invalid_json_may_be_missing_from_the_completed_response() -> None:
+    # SGLang's complete parser skips a call that json.loads refuses, while its stream parser already sent it.
+    broken = '{"path": "a.py", "content": "print(s.replace(\'"\', \'&quot;\'))"}'
+    relay = _openai_relay(_FixedToolParser([StreamedToolCall(0, "write_file", broken)]))
+    assert relay.piece("text", "<tool_call>")
+    message: dict[str, object] = {"content": None}
+    assert relay.reconcile(message) == []
+    assert "tool_calls" not in message
+
+
+@pytest.mark.unit
+def test_a_valid_streamed_call_after_a_broken_one_survives_reconciliation() -> None:
+    broken = '{"path": "a.py", "content": "print(s.replace(\'"\', \'&quot;\'))"}'
+    complete = '{"command": "python a.py"}'
+    relay = _openai_relay(
+        _FixedToolParser(
+            [
+                StreamedToolCall(0, "write_file", broken),
+                StreamedToolCall(1, "bash", complete),
+            ]
+        )
+    )
+    assert relay.piece("text", "<tool_call>")
+    message: dict[str, object] = {
+        "content": None,
+        "tool_calls": [{"id": "unset", "type": "function", "function": {"name": "bash", "arguments": complete}}],
+    }
+    assert relay.reconcile(message) == []
+    tool_calls = message["tool_calls"]
+    assert isinstance(tool_calls, list)
+    assert tool_calls[0]["id"] == relay._tools.ids[1]
+
+
+@pytest.mark.unit
+def test_multiple_unstreamed_calls_after_a_broken_one_get_distinct_indices() -> None:
+    broken = '{"path": "a.py", "content": "print(s.replace(\'"\', \'&quot;\'))"}'
+    relay = _openai_relay(_FixedToolParser([StreamedToolCall(0, "write_file", broken)]))
+    assert relay.piece("text", "<tool_call>")
+    message: dict[str, object] = {
+        "content": None,
+        "tool_calls": [
+            {"id": "call_1", "type": "function", "function": {"name": "bash", "arguments": '{"command": "ls"}'}},
+            {"id": "call_2", "type": "function", "function": {"name": "read", "arguments": '{"path": "a.py"}'}},
+        ],
+    }
+    frames = relay.reconcile(message)
+    indices = []
+    for frame in frames:
+        text = frame.decode()
+        if not text.startswith("data: {"):
+            continue
+        payload = json.loads(text[len("data: ") :])
+        tool_calls = payload["choices"][0]["delta"].get("tool_calls")
+        if tool_calls:
+            indices.append(tool_calls[0]["index"])
+    assert len(set(indices)) == 2
+    assert 0 not in indices
+
+
+@pytest.mark.unit
+def test_a_streamed_call_with_valid_json_still_must_appear_in_the_completed_response() -> None:
+    relay = _openai_relay(_FixedToolParser([StreamedToolCall(0, "bash", '{"command": "true"}')]))
+    assert relay.piece("text", "<tool_call>")
+    with pytest.raises(ValueError, match="missing from the completed response"):
+        relay.reconcile({"content": None})

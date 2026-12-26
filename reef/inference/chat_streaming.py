@@ -522,9 +522,11 @@ class ChatStreamRelay:
 
     ``reconcile`` takes the completed assistant message. It emits missing suffixes and assigns the streamed IDs
     to matching completed calls. It raises ``ValueError`` if any emitted field and its completed value disagree
-    or the protocol cannot append to an earlier block. When the completed message has tool calls, its text may
-    lack the leading and trailing whitespace of the streamed text: a tool parser can strip the text before a call.
-    The caller sends a terminal event only on success.
+    or the protocol cannot append to an earlier block. A streamed tool call with arguments that are not a JSON
+    object may be absent from the completed parse, which skips invalid JSON: it stays in the client stream and out
+    of the completed response. When the completed message has tool calls, its text may lack the leading and
+    trailing whitespace of the streamed text: a tool parser can strip the text before a call. The caller sends a
+    terminal event only on success.
     """
 
     def __init__(self, writer: _StreamWriter, stream_tool_parser: StreamingToolParser | None) -> None:
@@ -577,11 +579,37 @@ class ChatStreamRelay:
         """Send what the canonical parse of the full sample holds beyond what streamed.
 
         The message's tool calls are also given the ids the stream already
-        announced, so the recorded response and the streamed one agree.
+        announced, so the recorded response and the streamed one agree. A
+        streamed call whose arguments are not a complete JSON object may be
+        absent from the completed parse, which skips invalid JSON: the client
+        already received it and it stays out of the completed response.
         """
         tool_calls = message.get("tool_calls") or []
-        if any(index >= len(tool_calls) for index in self._tools.ids):
-            raise ValueError("a streamed tool call is missing from the completed response")
+        streamed_indices = sorted(self._tools.ids)
+        matched: dict[int, int] = {}
+        used: set[int] = set()
+        for index, call in enumerate(tool_calls):
+            name = call["function"]["name"]
+            candidates = [
+                streamed_index
+                for streamed_index in streamed_indices
+                if streamed_index not in used and self._tools.names[streamed_index] == name
+            ]
+            if not candidates:
+                continue
+            streamed_index = next(
+                (
+                    candidate
+                    for candidate in candidates
+                    if _is_json_object("".join(self._tools.arguments.get(candidate, ())))
+                ),
+                candidates[0],
+            )
+            matched[index] = streamed_index
+            used.add(streamed_index)
+        for streamed_index in streamed_indices:
+            if streamed_index not in used and _is_json_object("".join(self._tools.arguments.get(streamed_index, ()))):
+                raise ValueError("a streamed tool call is missing from the completed response")
         output: list[bytes] = []
         for name, field, fragments, write in (
             ("reasoning", "reasoning_content", self.reasoning_fragments, self.writer.thinking),
@@ -599,24 +627,43 @@ class ChatStreamRelay:
                 raise ValueError(f"streamed {name} differs from the completed response")
             if len(final) > len(emitted):
                 output.extend(write(final[len(emitted) :]))
+        next_streamed_index = max(streamed_indices, default=-1) + 1
+        reserved = set(self._tools.ids)
         for index, call in enumerate(tool_calls):
             function = call["function"]
             name = function["name"]
-            announced = index in self._tools.ids
-            if announced:
-                if self._tools.names[index] != name:
-                    raise ValueError("the streamed tool-call name differs from the completed response")
-                call["id"] = self._tools.ids[index]
+            matched_index = matched.get(index)
             arguments = argument_text(function["arguments"])
-            emitted = "".join(self._tools.arguments.get(index, ()))
-            missing = remaining_tool_arguments(emitted, arguments, allow_raw_prefix=self.writer.accepts_raw_arguments)
-            if missing or not announced:
-                output.extend(self.writer.tool_call(index, call["id"], name, missing, announced=not announced))
+            if matched_index is not None:
+                call["id"] = self._tools.ids[matched_index]
+                emitted = "".join(self._tools.arguments.get(matched_index, ()))
+                missing = remaining_tool_arguments(
+                    emitted, arguments, allow_raw_prefix=self.writer.accepts_raw_arguments
+                )
+                if missing:
+                    output.extend(self.writer.tool_call(matched_index, call["id"], name, missing, announced=False))
+                continue
+            target = index if index not in reserved else next_streamed_index
+            while target in reserved:
+                next_streamed_index += 1
+                target = next_streamed_index
+            reserved.add(target)
+            if target == next_streamed_index:
+                next_streamed_index += 1
+            missing = remaining_tool_arguments("", arguments, allow_raw_prefix=self.writer.accepts_raw_arguments)
+            output.extend(self.writer.tool_call(target, call["id"], name, missing, announced=True))
         return output
 
 
 def argument_text(arguments: Any) -> str:
     return arguments if isinstance(arguments, str) else json.dumps(arguments, ensure_ascii=False)
+
+
+def _is_json_object(value: str) -> bool:
+    try:
+        return isinstance(json.loads(value), Mapping)
+    except JSON_READ_ERRORS:
+        return False
 
 
 def without_json_whitespace(value: str) -> str:
