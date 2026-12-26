@@ -752,7 +752,9 @@ host then needs no Docker for the rounds.
           provider: e2b
           e2b_template: reef-recipe-round
 
-At its start, the evaluation service opens one sandbox to check the template. It does not start when the check fails.
+Each round first checks its sandbox. When the provider does not answer, or the template lacks Docker or Harbor, the
+round fails and the run shows the reason. The evaluation service and its other work go on. So run a small recipe after
+you change the template.
 
 Control and the evaluation service read the setting, so give both the same file. Control then queues each round for a
 worker that has the setting, and no other worker takes it:

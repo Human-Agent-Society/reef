@@ -295,16 +295,14 @@ def with_service_connections(
 def round_trials(settings: ServiceSettings, environ: Mapping[str, str], work_directory: Path) -> RoundTrials:
     """How the evaluation service runs the Harbor trial of each round, whose files are below ``work_directory``.
 
-    With ``sandbox.recipe-rounds``, each round gets a cloud sandbox of its own. One sandbox starts now to check the
-    image, so a deployment that cannot run a round does not start: raise ``ReefError`` then. Without the setting,
-    Harbor runs on this host in ``sandbox.tasks.provider``.
+    With ``sandbox.recipe-rounds``, each round gets a cloud sandbox of its own. No sandbox starts here: a provider
+    that does not answer fails the rounds, not the evaluations of this service. Without the setting, Harbor runs on
+    this host in ``sandbox.tasks.provider``.
     """
     if settings.recipe_round_sandbox is None:
         return HostTrials(settings.recipe_harbor, settings.task_sandbox_provider, environ)
     executor = round_executor(settings.recipe_round_sandbox, environ, owner_anchor=work_directory)
-    trials = MachineTrials(executor, work_directory)
-    trials.check_image()
-    return trials
+    return MachineTrials(executor, work_directory)
 
 
 def data_jobs(dispatcher: Dispatcher, sources: ArtifactSources, writers: ArchiveWriters) -> tuple[DataJob, ...]:
