@@ -626,6 +626,7 @@ class RolloutAttempt(Message):
     - ``score`` is a ``RolloutScore`` or None: a scored ``RolloutScore`` exactly when ``outcome`` is ``finished``,
       ``RolloutScore.failed()`` or None when ``outcome`` is ``failed``, and None for every other outcome.
     - ``trial_exception`` is a non-empty string or None; it is None unless ``outcome`` is ``finished`` or ``failed``.
+    - ``started_at`` is a finite Unix timestamp in seconds or None.
     - ``ended_at`` is a finite Unix timestamp in seconds or None.
 
     JSON keys:
@@ -637,6 +638,7 @@ class RolloutAttempt(Message):
     - ``score`` (number or string): finite score for a finished attempt, or ``"failed"`` for a trial that finished
       with a failed score; omitted when null.
     - ``trial_exception`` (string): Harbor exception class name when the trial ended with one; omitted when null.
+    - ``started_at`` (number): finite Unix timestamp in seconds when the attempt was taken; omitted when null.
     - ``ended_at`` (number): finite Unix timestamp in seconds when the attempt ended; omitted when null.
 
     Purpose: the evaluation worker writes it in ``ATTEMPTS_METADATA`` on failure, deferral, stop or hand-back; control
@@ -650,6 +652,7 @@ class RolloutAttempt(Message):
     score: RolloutScore | None = None
     trial_exception: str | None = None
     ended_at: float | None = None
+    started_at: float | None = None
 
     def __post_init__(self) -> None:
         if self.outcome not in ROLLOUT_ATTEMPT_OUTCOMES:
@@ -678,6 +681,8 @@ class RolloutAttempt(Message):
             require_text(self.trial_exception, "trial_exception")
             if self.outcome not in ("finished", "failed"):
                 raise ValueError(f"a {self.outcome} attempt has no trial_exception")
+        if self.started_at is not None and not is_finite_time(self.started_at):
+            raise ValueError("started_at is a finite time or None")
         if self.ended_at is not None and not is_finite_time(self.ended_at):
             raise ValueError("ended_at is a finite time or None")
 
@@ -691,6 +696,8 @@ class RolloutAttempt(Message):
             value["score"] = self.score.to_json()
         if self.trial_exception is not None:
             value["trial_exception"] = self.trial_exception
+        if self.started_at is not None:
+            value["started_at"] = self.started_at
         if self.ended_at is not None:
             value["ended_at"] = self.ended_at
         return value
@@ -715,9 +722,18 @@ class RolloutAttempt(Message):
             except ValueError as refused:
                 raise MessageError(f"score: {refused}", key="score") from refused
         trial_exception = read_optional_text(value, "trial_exception")
+        started_at = read_optional_number(value, "started_at")
         ended_at = read_optional_number(value, "ended_at")
         try:
-            return cls(cast(RolloutAttemptOutcome, outcome), error, cause, score, trial_exception, ended_at)
+            return cls(
+                cast(RolloutAttemptOutcome, outcome),
+                error,
+                cause,
+                score,
+                trial_exception,
+                ended_at,
+                started_at,
+            )
         except (TypeError, ValueError) as refused:
             raise MessageError(str(refused)) from refused
 
@@ -797,9 +813,9 @@ EVALUATIONS_CONTRACT = QueueContract(
         "it captured; the evaluation worker writes it before the attempt ends, and readers of the kept calls "
         "check them against it (agent_calls_kept).",
         ATTEMPTS_METADATA: "an object of each ended attempt, as a decimal string from 1, to its RolloutAttempt JSON "
-        "object ({outcome, error, cause, score, trial_exception, ended_at}); the evaluation worker writes it when "
-        "an attempt fails or is given back, control archives a final attempt before retrying or resuming it, and "
-        "evaluation reads expose per-attempt outcomes.",
+        "object ({outcome, error, cause, score, trial_exception, started_at, ended_at}); the evaluation worker writes "
+        "it when an attempt fails or is given back, control archives a final attempt before retrying or resuming it, "
+        "and evaluation reads expose per-attempt outcomes.",
         SANDBOX_REQUEUE_COUNT_METADATA: "number of times the worker requeued this rollout at the sandbox "
         "provider's request without consuming a retry. Defaults to 0.",
         SANDBOX_STOP_RECORD_METADATA: "provider record used to stop the attempt's sandboxes and confirm "

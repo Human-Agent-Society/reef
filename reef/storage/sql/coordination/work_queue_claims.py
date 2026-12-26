@@ -8,7 +8,7 @@ from functools import cached_property
 
 from sqlalchemy import ColumnElement, Select, bindparam, case, func, select, union_all
 
-from reef.core.work.queue import HELD_STATES, OPEN_STATES, RUN_SCOPE, WorkItem
+from reef.core.work.queue import ATTEMPT_STARTED_AT, HELD_STATES, OPEN_STATES, RUN_SCOPE, WorkItem
 from reef.protocol.base import canonical_json, require_text
 from reef.storage.coordination.work_queue import FairGroup, WorkBacklog, check_kinds
 from reef.storage.sql.coordination.database import WORK_SEQUENCE
@@ -184,11 +184,15 @@ class SQLWorkClaims(SQLWorkQueueBase):
             if found is None:
                 return None
             chosen = item_from_row(found)
+            next_attempt = chosen.attempt_count + 1
             metadata = dict(chosen.metadata)
+            metadata[ATTEMPT_STARTED_AT] = {"attempt": next_attempt, "at": moment}
             if run_scope is not None:
-                metadata[RUN_SCOPE] = {"attempt": chosen.attempt_count + 1, "scope": run_scope}
+                metadata[RUN_SCOPE] = {"attempt": next_attempt, "scope": run_scope}
             else:
                 metadata.pop(RUN_SCOPE, None)
+            prior_ran = chosen.attempt_count > chosen.stopped_attempt_count
+            started_at = chosen.started_at if (chosen.started_at is not None and prior_ran) else moment
             return self.write_item(
                 connection,
                 counter,
@@ -197,9 +201,9 @@ class SQLWorkClaims(SQLWorkQueueBase):
                 state="assigned",
                 worker_id=worker_id,
                 lease_expires_at=moment + self.lease_seconds,
-                attempt_count=chosen.attempt_count + 1,
+                attempt_count=next_attempt,
                 metadata_json=canonical_json(metadata),
-                started_at=moment if chosen.started_at is None else chosen.started_at,
+                started_at=started_at,
                 error=None,
             )
 

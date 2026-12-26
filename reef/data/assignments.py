@@ -34,7 +34,7 @@ from reef.core.work.evaluation import (
     parse_rollout_attempts,
 )
 from reef.core.work.inference import AUTOMATIC_RETRIES, RECOVERY, SERVING_KIND, SERVING_QUEUE, STOP_SERVING_KIND
-from reef.core.work.queue import MAX_LOG_LINES, RUN_SCOPE, QueueContract, WorkItem, WorkLogLine
+from reef.core.work.queue import MAX_LOG_LINES, TAKE_RESERVED_METADATA, QueueContract, WorkItem, WorkLogLine
 from reef.core.work.training import (
     ANSWER_READ_KEY,
     ASKED_AT_KEY,
@@ -58,7 +58,8 @@ def checked_metadata(
     control_only = {DECIDED_STOP_BYPASS_METADATA, RETRY_STOP_REASON_METADATA}
     for key, entry in updates.items():
         if (
-            key in {RUN_SCOPE, RECOVERY, AGENT_CALLS_METADATA}
+            key in TAKE_RESERVED_METADATA
+            or key in {RECOVERY, AGENT_CALLS_METADATA}
             or (key in control_only and not allow_control_keys)
             or key not in contract.metadata
         ):

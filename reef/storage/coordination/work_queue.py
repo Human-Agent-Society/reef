@@ -328,8 +328,10 @@ class WorkQueue(ABC):
         or ``"id_prefix"`` (the substring before the first ``":"`` of ``item_id``), prefers the group with the fewest
         ``assigned`` or ``running`` items in ``queue``, breaking ties by lowest queue order. The item becomes
         ``assigned``, with ``worker_id``, ``lease_expires_at = now + lease_seconds``, and one more attempt. Its
-        ``started_at`` becomes ``now`` when it has none, so it stays the time of the first take. A nonempty run_scope
-        identifies the worker's local runs in this assignment (WorkItem.run_scope).
+        ``started_at`` becomes ``now`` when it has none or when every earlier attempt was given back
+        (``attempt_count == stopped_attempt_count``), so pure deferral or stop waits do not count as execution time.
+        ``ATTEMPT_STARTED_AT`` always records ``now`` for the taken attempt (``WorkItem.attempt_started_at``). A
+        nonempty run_scope identifies the worker's local runs in this assignment (WorkItem.run_scope).
         """
 
     @abstractmethod
@@ -400,8 +402,9 @@ class WorkQueue(ABC):
         and ``requeue_at_back=True`` moves the item to the back of the queue order without changing
         ``created_sequence``. ``metadata``
         sets those keys in the same change, in either state, so no other end of the attempt sets them. The queue
-        reserves RUN_SCOPE for take: a ``metadata`` with it raises ValueError. Raise ``WorkLeaseLostError`` unless
-        ``worker_id`` holds the item and, if specified, ``attempt`` equals its attempt count."""
+        reserves ``TAKE_RESERVED_METADATA`` for take: a ``metadata`` with one raises ValueError. Raise
+        ``WorkLeaseLostError`` unless ``worker_id`` holds the item and, if specified, ``attempt`` equals its attempt
+        count."""
 
     @abstractmethod
     def give_back(
@@ -425,7 +428,9 @@ class WorkQueue(ABC):
         an item back with the defaults. With ``deferred``, the work found no capacity, and the same change also adds
         one to ``metadata[DEFERRED_ATTEMPTS]`` (``WorkItem.deferred_attempt_count``). With ``final``, the item becomes
         ``failed`` and ended now in place of ``queued``, and keeps ``available_at``: no worker takes it until its
-        producer queues it again (``retry``). ``metadata`` sets those keys in the same change. Raise
+        producer queues it again (``retry``). When every attempt so far has been given back and the item waits again
+        (``not final`` or ``deferred``), ``started_at`` is cleared to None so wait time is not counted as run time.
+        ``metadata`` sets those keys in the same change and cannot contain ``TAKE_RESERVED_METADATA``. Raise
         ``WorkLeaseLostError`` unless ``worker_id`` holds the item and, if specified, ``attempt`` equals its attempt
         count."""
 
@@ -450,8 +455,8 @@ class WorkQueue(ABC):
         """Give a ``failed`` item ``error``, a non-empty text, and set the keys of ``metadata`` in its metadata, in one
         change, for the producer that added it: the producer learns later what ended the item. The state, payload,
         progress, result, attempt counts and times do not change. Return the item, or None when it does not exist;
-        an item that is not ``failed`` does not change. The queue reserves RUN_SCOPE for take: a ``metadata`` with it
-        raises ValueError."""
+        an item that is not ``failed`` does not change. The queue reserves ``TAKE_RESERVED_METADATA`` for take: a
+        ``metadata`` with one raises ValueError."""
 
     @abstractmethod
     def retry(
@@ -469,7 +474,7 @@ class WorkQueue(ABC):
         ``metadata[DEFERRED_ATTEMPTS]``: the retry can wait for capacity as often as a new item
         (``WorkItem.deferred_attempt_count`` is 0 again). With ``keep_deferrals``, it keeps that key too, in the same
         change: a producer that queues again an item that waited for capacity keeps its waits growing. ``metadata``
-        sets those keys in the same change. It loses its result and its ``ended_at``, keeps the error
+        sets those keys in the same change and cannot contain ``TAKE_RESERVED_METADATA``. It loses its result and its ``ended_at``, keeps the error
         of a failed item as its last error, and is available at ``now``. A worker can take it whatever its ``attempt_count`` is, so the item gets at least one more attempt;
         a retryable failure of that attempt queues it again only while ``has_attempts_left``. Return the item, or
         None when it does not exist; an item that is not final does not change.
@@ -490,7 +495,7 @@ class WorkQueue(ABC):
         ``value``, nothing changes; otherwise the change gets the next change sequence. ``name`` is a non-empty
         string.
 
-        The queue reserves RUN_SCOPE for take. Setting it here raises ValueError.
+        The queue reserves ``TAKE_RESERVED_METADATA`` for take. Setting one here raises ValueError.
         """
 
     @abstractmethod

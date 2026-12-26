@@ -138,10 +138,10 @@ def agent_counts(totals: RolloutCallTotals) -> dict[int, int]:
 def rollout_attempt_views(item: WorkItem) -> list[dict[str, JsonValue]]:
     """The per-attempt history of ``item``, ordered from attempt 1 to ``item.attempt_count``.
 
-    Each entry has ``{attempt, outcome, error, cause, score, trial_exception, ended_at}``. Recorded entries come from
-    ``ATTEMPTS_METADATA``; the latest attempt falls back to ``item``'s current state when running or not yet archived.
-    Earlier unrecorded attempts on an older item read as ``deferred`` when ``deferred_attempt_count`` accounts for all
-    of them, and ``unknown`` otherwise.
+    Each entry has ``{attempt, outcome, error, cause, score, trial_exception, started_at, ended_at}``. Recorded entries
+    come from ``ATTEMPTS_METADATA``; the latest attempt falls back to ``item``'s current state when running or not yet
+    archived. Earlier unrecorded attempts on an older item read as ``deferred`` when ``deferred_attempt_count``
+    accounts for all of them, and ``unknown`` otherwise.
     """
     if item.attempt_count < 1:
         return []
@@ -169,6 +169,7 @@ def rollout_attempt_views(item: WorkItem) -> list[dict[str, JsonValue]]:
                     "cause": None,
                     "score": None,
                     "trial_exception": None,
+                    "started_at": item.attempt_started_at,
                     "ended_at": None,
                 }
             )
@@ -177,6 +178,9 @@ def rollout_attempt_views(item: WorkItem) -> list[dict[str, JsonValue]]:
         if record is None and number == item.attempt_count:
             record = current
         if record is not None:
+            attempt_started = record.started_at
+            if attempt_started is None and number == item.attempt_count:
+                attempt_started = item.attempt_started_at
             entries.append(
                 {
                     "attempt": number,
@@ -185,6 +189,7 @@ def rollout_attempt_views(item: WorkItem) -> list[dict[str, JsonValue]]:
                     "cause": record.cause,
                     "score": None if record.score is None else record.score.to_json(),
                     "trial_exception": record.trial_exception,
+                    "started_at": attempt_started,
                     "ended_at": record.ended_at,
                 }
             )
@@ -197,6 +202,7 @@ def rollout_attempt_views(item: WorkItem) -> list[dict[str, JsonValue]]:
                     "cause": None,
                     "score": None,
                     "trial_exception": None,
+                    "started_at": None,
                     "ended_at": None,
                 }
             )
@@ -494,6 +500,7 @@ class EvaluationReads(EvaluationCallReads):
                 "deferred_attempt_count": item.deferred_attempt_count,
                 "attempts": rollout_attempt_views(item),
                 "started_at": item.started_at,
+                "attempt_started_at": item.attempt_started_at,
                 "ended_at": None if waits else item.ended_at,
                 "score": None if result is None else result.score.to_json(),
                 "outcome": None if outcome is None else outcome.state,
@@ -527,6 +534,7 @@ class EvaluationReads(EvaluationCallReads):
                 "deferred_attempt_count": 0,
                 "attempts": [],
                 "started_at": None,
+                "attempt_started_at": None,
                 "ended_at": None,
                 "score": None,
                 "outcome": None,

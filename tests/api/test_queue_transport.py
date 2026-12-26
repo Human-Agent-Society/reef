@@ -1283,6 +1283,20 @@ def test_evaluation_attempts_metadata_validates_across_data_service_transport(tm
                     evaluation.take, EVALUATIONS_QUEUE, "eval-1", [EVALUATION_ROLLOUT_KIND]
                 )
                 assert first is not None and first.attempt_count == 1
+                assert first.started_at is not None and first.attempt_started_at == first.started_at
+                from reef.core.work.queue import ATTEMPT_STARTED_AT
+
+                with pytest.raises(ValueError):
+                    await asyncio.to_thread(
+                        evaluation.give_back,
+                        EVALUATIONS_QUEUE,
+                        first.id,
+                        "eval-1",
+                        error=CAPACITY_WAIT_ERROR,
+                        deferred=True,
+                        claim=first,
+                        metadata={ATTEMPT_STARTED_AT: {"attempt": 1, "at": 1.0}},
+                    )
                 bad_attempts = {"2": RolloutAttempt("deferred", error="future attempt").to_json()}
                 with pytest.raises(ValueError):
                     await asyncio.to_thread(
@@ -1297,7 +1311,14 @@ def test_evaluation_attempts_metadata_validates_across_data_service_transport(tm
                         metadata={RETRY_WAIT_METADATA: True, ATTEMPTS_METADATA: bad_attempts},
                     )
                 good_attempts = recorded_attempt_metadata(
-                    first, 1, RolloutAttempt("deferred", error="waiting for sandbox capacity: full", ended_at=10.0)
+                    first,
+                    1,
+                    RolloutAttempt(
+                        "deferred",
+                        error="waiting for sandbox capacity: full",
+                        started_at=first.attempt_started_at,
+                        ended_at=10.0,
+                    ),
                 )
                 parked = await asyncio.to_thread(
                     evaluation.give_back,
@@ -1310,7 +1331,9 @@ def test_evaluation_attempts_metadata_validates_across_data_service_transport(tm
                     final=True,
                     metadata={RETRY_WAIT_METADATA: True, ATTEMPTS_METADATA: good_attempts},
                 )
+                assert parked.started_at is None
                 assert rollout_attempts(parked)[1].error == "waiting for sandbox capacity: full"
+                assert rollout_attempts(parked)[1].started_at == first.attempt_started_at
                 retried = await asyncio.to_thread(
                     control.retry,
                     EVALUATIONS_QUEUE,
