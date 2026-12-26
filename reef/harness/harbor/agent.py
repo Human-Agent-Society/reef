@@ -26,6 +26,7 @@ import logging
 import re
 import secrets
 import shlex
+import shutil
 import tempfile
 import urllib.parse
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
@@ -39,6 +40,7 @@ from harbor.environments.base import BaseEnvironment
 from harbor.models.agent.context import AgentContext
 from harbor.models.task.config import MCPServerConfig
 
+from reef.core.plain_files import write_new_text
 from reef.execution.sandbox import relay as sandbox_relay
 from reef.execution.sandbox.process import ProgramLaunchError
 from reef.execution.sandbox.remote import HOP_BY_HOP, loopback_url
@@ -75,7 +77,7 @@ from reef.harness.harbor.uv_runtime import (
 )
 from reef.harness.runs.model_binding import ModelBinding
 from reef.harness.runs.run import write_rendered
-from reef.harness.runs.trajectory import reader_for
+from reef.harness.runs.trajectory import reader_for, session_copy
 from reef.harness.tree.render import render_tree
 from reef.harness.tree.tree import HarnessTree
 
@@ -95,6 +97,8 @@ TRAJECTORY_FILES = "trajectory*.json"
 #: there, which can take minutes, and Harbor's default of 360 s counts that time too. Harbor gives its own Hermes agent
 #: the same 1200 s.
 AGENT_SETUP_TIMEOUT_SECONDS = 1200.0
+#: The longest that a run whose command failed or reached the task's time limit still collects the agent's files.
+FAILED_RUN_COLLECT_SECONDS = 120.0
 #: The install kinds an agent can have in a task's container.
 CONTAINER_INSTALL_KINDS = frozenset({"npm", "uv", "git"})
 #: Where Reef puts uv in a task's container, under the agent user's own home.
@@ -723,18 +727,38 @@ class AdapterAgent(BridgedAgent):
                 find_agent += f" && {DEP_PATH}"
         assignments = " ".join(shlex.quote(f"{name}={value}") for name, value in env.items())
         command = f'{find_agent} && env {assignments} "$agent" {arguments} <{stdin}'
-        async with self.bridged(environment):
-            result = await environment.exec(command=command, timeout_sec=int(self.timeout_s))
+        try:
+            async with self.bridged(environment):
+                result = await environment.exec(command=command, timeout_sec=int(self.timeout_s))
+        except BaseException as ended:
+            # Harbor cancels the run at the task's time limit and still lets the verifier score it.
+            try:
+                async with asyncio.timeout(FAILED_RUN_COLLECT_SECONDS):
+                    await self.collect_run_files(environment)
+            except Exception:
+                self.logger.warning("the files of the ended agent run were not collected", exc_info=True)
+                raise ended from None  # Harbor tells a time limit from a failure by this error.
+            raise
+        ran = {"exit_code": result.return_code, "stdout": result.stdout or "", "stderr": result.stderr or ""}
+        write_new_text(self.logs_dir / COMMAND_FILE, json.dumps(ran) + "\n")
+        await self.collect_run_files(environment)
+
+    async def collect_run_files(self, environment: BaseEnvironment) -> None:
+        """Bring the agent's session files back, and remove from the container what only Reef may leave there."""
         if self.task_on_stdin:
             await self.exec_as_root(environment, command=f"rm -f {CONTAINER_INSTRUCTION}")
-        (self.logs_dir / COMMAND_FILE).write_text(
-            json.dumps({"exit_code": result.return_code, "stdout": result.stdout or "", "stderr": result.stderr or ""})
-            + "\n",
-            encoding="utf-8",
-        )
         sessions = f"{CONTAINER_ROOT}/{self.sessions}"
         if await environment.is_dir(sessions):
-            await environment.download_dir(sessions, self.logs_dir / SESSIONS_DIR)
+            # The container can write the log directory, so the download goes beside it and takes its place there.
+            with tempfile.TemporaryDirectory(prefix=".reef-sessions-", dir=self.logs_dir.parent) as staging:
+                downloaded, kept = Path(staging) / SESSIONS_DIR, self.logs_dir / SESSIONS_DIR
+                await environment.download_dir(sessions, downloaded)
+                if kept.is_dir() and not kept.is_symlink():
+                    shutil.rmtree(kept)
+                else:
+                    kept.unlink(missing_ok=True)
+                if downloaded.is_dir():
+                    downloaded.rename(kept)
         # Only Reef writes the ATIF files that the verifier reads. Harbor's upload adds files but removes none.
         planted = shlex.quote(str(self.environment_logs_dir)) + "/" + TRAJECTORY_FILES
         await self.exec_as_root(environment, command=f"rm -f {planted}")
@@ -777,7 +801,8 @@ class AdapterAgent(BridgedAgent):
         for planted in self.logs_dir.glob(TRAJECTORY_FILES):
             planted.unlink()
         try:
-            documents = self.reader.to_atif(self.logs_dir / SESSIONS_DIR)
+            with session_copy(self.logs_dir / SESSIONS_DIR) as sessions:
+                documents = self.reader.to_atif(sessions)
         except Exception:
             self.logger.warning("the agent's sessions do not convert to ATIF", exc_info=True)
             return
@@ -785,7 +810,7 @@ class AdapterAgent(BridgedAgent):
         for index, document in enumerate(documents):
             if index + 1 < len(names):
                 document = {**document, "continued_trajectory_ref": names[index + 1]}
-            (self.logs_dir / names[index]).write_text(json.dumps(document, ensure_ascii=False), encoding="utf-8")
+            write_new_text(self.logs_dir / names[index], json.dumps(document, ensure_ascii=False))
 
 
 class TreeAgent(AdapterAgent):

@@ -15,6 +15,7 @@ from pathlib import Path, PurePosixPath
 from harbor.models.trial.result import TrialResult
 from pydantic import ValidationError
 
+from reef.core.plain_files import read_plain_text
 from reef.core.recipe_rounds.manifest import RecipeManifest
 from reef.core.recipe_rounds.round_result import read_round_check
 from reef.core.recipe_rounds.round_task import SRC_TOKEN_VARIABLE, TESTS_TOKEN_VARIABLE, RoundTask
@@ -153,8 +154,7 @@ def read_round_trial(jobs_path: Path, manifest: RecipeManifest, *, runs_tests: b
     # A script that exits with an error leaves its exit code. Harbor also raises for it, with a message that names only
     # the code, so the last output line comes first: it is the script's own error.
     src_error = None
-    exit_code_path = trial_directory / "agent" / "exit-code.txt"
-    exit_code = exit_code_path.read_text(encoding="utf-8").strip() if exit_code_path.is_file() else "0"
+    exit_code = (read_plain_text(trial_directory / "agent" / "exit-code.txt") or "0").strip()
     if exit_code not in ("", "0"):
         output = read_output_end(trial_directory / SRC_OUTPUT_FILE, HiddenValues())
         lines = [] if output is None else [line.strip() for line in output.text.splitlines() if line.strip()]
