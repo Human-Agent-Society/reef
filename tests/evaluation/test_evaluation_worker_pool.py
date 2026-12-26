@@ -97,6 +97,24 @@ def test_pool_failure_is_not_restarted_or_replayed():
         pool.close()
 
 
+def test_pool_can_run_until_it_closes_or_loses_a_worker():
+    """``can_run`` is False exactly when the pool can no longer run: it closed, or its executor failed."""
+    pool = make_pool("mp")
+    assert pool.can_run(), "an unused pool still starts its executor"
+    try:
+        pool.run([("one", 0)], None)
+        assert pool.can_run()
+        with pytest.raises(ExecutorFailedError):
+            pool.run([("crash", 0)], None)
+        assert not pool.can_run(), "a pool that lost a worker never runs again"
+    finally:
+        pool.close()
+    assert not pool.can_run(), "a closed pool never runs again"
+    unused = make_pool("mp")
+    unused.close()
+    assert not unused.can_run() and unused.executor is None
+
+
 def test_unused_pool_close_does_not_launch_workers():
     pool = make_pool("mp")
     pool.close()

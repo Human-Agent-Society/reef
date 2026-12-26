@@ -353,6 +353,18 @@ class EvaluationWorkerPool:
                 raise
             return BatchRuns(len(pending), finished, first_error)
 
+    def can_run(self) -> bool:
+        """Whether the pool can still run work: it is not closed, and its executor has no failure.
+
+        The pool never restarts a failed worker, so its owner replaces it: ``HarnessTrainingComponent.backend_for``
+        builds a new backend, with a new pool, for the next job.
+        """
+        with self.lock:
+            if self.closed:
+                return False
+            executor = self.executor
+            return executor is None or executor.failure is None
+
     def close(self) -> None:
         with self.lock:
             if self.closed:
