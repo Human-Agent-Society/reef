@@ -7,6 +7,8 @@ import json
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from dataclasses import replace
+from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 
 import pytest
@@ -17,6 +19,7 @@ from tests.support.records import inference, report
 from tests.support.trajectory_uploads import dispatcher_for
 
 from reef.control.operations import recipe_actions
+from reef.control.operations.recipe_rounds import run_deadline
 from reef.control.recipe.rounds.access import RoundClosedError, require_open_round
 from reef.control.recipe.rounds.loop import MAX_ATTEMPTS, RoundActivation, RoundChoiceError, RoundLoop
 from reef.control.recipe.rounds.models import (
@@ -237,6 +240,42 @@ def test_a_round_keeps_the_times_the_error_and_the_output_of_each_attempt(tmp_pa
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize("kept", [True, False], ids=["deadline-of-the-run", "run-of-a-release-without-deadlines"])
+def test_a_run_ends_at_its_deadline_and_its_open_round_closes(tmp_path: Path, monkeypatch, kept: bool) -> None:
+    manifest = SRC_ONLY if kept else SRC_ONLY + b"budget: {deadline: 2100-01-01T00:00:00Z}\n"
+    dispatcher, loop, _, run = open_loop(tmp_path, manifest)
+    limit = time.time() + 3600 if kept else datetime(2100, 1, 1, tzinfo=UTC).timestamp()
+    try:
+        runs = scenario_recipe_runs(dispatcher.lifecycle.registry.require("s"))
+        with dispatcher.lifecycle.registry.lock_for("s"):
+            runs.write(replace(run, deadline=limit if kept else None))
+        loop.step_scenario("s")
+        assert runs.read(run.run_id).state == "running" and rounds_of(dispatcher, run).current().stage == "src"
+        monkeypatch.setattr("reef.control.recipe.rounds.loop.time.time", lambda: limit + 1)
+        loop.step_scenario("s")
+        ended = runs.read(run.run_id)
+        assert (ended.state, ended.reason) == ("finished", "the run's deadline passed")
+        loop.step_scenario("s")
+        record = rounds_of(dispatcher, run).current()
+        assert record.stage == "decided" and record.attempts[-1].error == "the run's deadline passed"
+    finally:
+        dispatcher.close()
+
+
+@pytest.mark.unit
+def test_the_earlier_deadline_of_the_start_and_the_manifest_ends_a_run() -> None:
+    soon, late = time.time() + 60, time.time() + 600
+    assert run_deadline(None, None) is None
+    assert run_deadline(late, None) == late
+    assert run_deadline(None, datetime.fromtimestamp(late, UTC)) == pytest.approx(late)
+    assert run_deadline(soon, datetime.fromtimestamp(late, UTC)) == soon
+    assert run_deadline(late, datetime.fromtimestamp(soon, UTC)) == pytest.approx(soon)
+    for value in (time.time() - 1, float("nan"), float("inf"), False, "soon"):
+        with pytest.raises(ValueError, match="still to come"):
+            run_deadline(value, None)
+
+
+@pytest.mark.integration
 def test_the_attempt_that_ends_a_run_keeps_its_own_error(tmp_path: Path) -> None:
     dispatcher, loop, _, run = open_loop(tmp_path, SRC_ONLY)
     try:
@@ -298,11 +337,13 @@ def test_a_round_of_a_release_that_kept_no_attempts_loads_and_goes_on(tmp_path: 
 
 @pytest.mark.unit
 def test_a_stored_run_or_round_without_the_new_keys_loads_and_a_wrong_value_is_refused() -> None:
-    run = RecipeRun("a" * 32, "0" * 64, "weights", {}, name="demo", version="1", started_at=1.5)
+    kept = {"name": "demo", "version": "1", "started_at": 1.5, "deadline": 9.5, "labels": {"started_by": "u"}}
+    run = RecipeRun("a" * 32, "0" * 64, "weights", {}, **kept)
     assert RecipeRun.from_document(run.document()) == run
     old = {key: value for key, value in run.document().items() if key not in ("name", "version")}
-    del old["started_at"], old["ended_at"]
+    del old["started_at"], old["ended_at"], old["deadline"], old["labels"]
     loaded = RecipeRun.from_document(old)
+    assert (loaded.deadline, loaded.labels) == (None, {})
     assert (loaded.name, loaded.version, loaded.started_at, loaded.ended_at) == (None, None, None, None)
     record = RoundRecord(0, 2, "decided", None, None, attempts=(RoundAttempt(1), RoundAttempt(2, 1.0, 2.0)))
     assert RoundRecord.from_document(record.document()) == record

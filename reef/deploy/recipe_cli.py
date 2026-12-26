@@ -26,6 +26,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Sequence
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -181,9 +182,10 @@ def run_recipe(
     *,
     model: str | None = None,
     config: dict[str, Any] | None = None,
+    deadline: float | None = None,
 ) -> dict[str, Any]:
     """Start a run of the recipe directory ``directory`` on ``scenario`` of ``server`` (module docstring), and return
-    the run as Reef answers it."""
+    the run as Reef answers it. The run ends at ``deadline``, a Unix time, at the latest."""
     read_recipe_directory_manifest(directory)
     data = pack_recipe_directory(directory)
     digest = hashlib.sha256(data).hexdigest()
@@ -191,6 +193,8 @@ def run_recipe(
     recipe_run: dict[str, Any] = {"source": digest}
     if config:
         recipe_run["config"] = config
+    if deadline is not None:
+        recipe_run["deadline"] = deadline
     creation: dict[str, Any] = {"name": scenario, "recipe_run": recipe_run}
     if model is not None:
         creation["model"] = model
@@ -229,6 +233,17 @@ def read_config(value: str) -> dict[str, Any]:
     return config
 
 
+def read_deadline(value: str) -> float:
+    """The Unix time of ``value``, an ISO 8601 time with a time zone; ``DeployConfigError`` for anything else."""
+    try:
+        deadline = datetime.fromisoformat(value)
+    except ValueError as exc:
+        raise DeployConfigError(f"--deadline is an ISO 8601 time with a time zone: {exc}") from exc
+    if deadline.utcoffset() is None:
+        raise DeployConfigError("--deadline is an ISO 8601 time with a time zone, such as 2027-01-31T00:00:00Z")
+    return deadline.timestamp()
+
+
 def quote(value: str) -> str:
     """``value`` as one path segment."""
     return urllib.parse.quote(value, safe="")
@@ -263,6 +278,11 @@ def main(argv: Sequence[str]) -> None:
         "--config",
         default=None,
         help="A JSON object merged into the config of recipe.yml, or @PATH of a JSON file that holds one.",
+    )
+    running.add_argument(
+        "--deadline",
+        default=None,
+        help="An ISO 8601 time with a time zone. The run ends then, or at the deadline of recipe.yml if that is earlier.",
     )
     status = commands.add_parser(
         "status",
@@ -302,7 +322,10 @@ def main(argv: Sequence[str]) -> None:
     runs = f"/reef/scenarios/{quote(arguments.scenario)}/recipe-runs"
     if arguments.command == "run":
         config = None if arguments.config is None else read_config(arguments.config)
-        answer = run_recipe(server, arguments.scenario, arguments.directory, model=arguments.model, config=config)
+        deadline = None if arguments.deadline is None else read_deadline(arguments.deadline)
+        answer = run_recipe(
+            server, arguments.scenario, arguments.directory, model=arguments.model, config=config, deadline=deadline
+        )
     elif arguments.command == "status":
         answer = server.call("GET", runs if arguments.run_id is None else f"{runs}/{quote(arguments.run_id)}")
     elif arguments.command == "output":
@@ -321,6 +344,7 @@ __all__ = [
     "main",
     "pack_recipe_directory",
     "read_config",
+    "read_deadline",
     "read_recipe_directory_manifest",
     "run_recipe",
 ]

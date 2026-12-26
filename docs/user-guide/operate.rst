@@ -69,7 +69,7 @@ Read the runs, or one run with its newest 20 rounds:
    * - ``running``
      - The rounds go on. They also go on after a restart of control
    * - ``finished``
-     - A script of the recipe finished the run, or the deadline of its budget passed. ``reason`` says which
+     - A script of the recipe finished the run, or its deadline passed. ``reason`` says which
    * - ``stopped``
      - A person stopped the run
    * - ``failed``

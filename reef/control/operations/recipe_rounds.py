@@ -8,14 +8,17 @@ themselves are kept by ``reef.control.recipe.rounds.store``.
 
 from __future__ import annotations
 
+import math
+import time
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Literal
 
 from reef.control.recipe.directory import RecipeDirectory, read_recipe_directory
 from reef.control.recipe.errors import RecipeConfigError
 from reef.control.recipe.rounds.access import current_round, require_stage
-from reef.control.recipe.rounds.models import KEPT_OUTPUT_ROUNDS, RecipeRun, RoundRecord
+from reef.control.recipe.rounds.models import KEPT_OUTPUT_ROUNDS, NEVER, RecipeRun, RoundRecord
 from reef.control.recipe.rounds.store import ScenarioRounds, scenario_recipe_rounds, scenario_recipe_runs
 from reef.control.recipe.rounds.training import train_action_progress
 from reef.control.recipe.sources import RecipeSources, check_source_digest
@@ -24,6 +27,7 @@ from reef.control.scenario.live_objects import LiveObjects, component_objectives
 from reef.control.scenario.scenario import Scenario
 from reef.core.errors import MissingResourceError, RequestStatusError
 from reef.core.http.auth import RoundCredential
+from reef.core.labels import check_labels
 from reef.protocol.base import JsonValue
 from reef.storage.coordination.work_queue import WorkQueue
 
@@ -36,7 +40,8 @@ class RecipeRunStart:
     """A recipe run that passed every check and has not started.
 
     Values: ``source`` is the digest of a recipe source that the deployment keeps, and ``directory`` its checked
-    recipe directory, with the run's config merged in (``read_recipe_directory``).
+    recipe directory, with the run's config merged in (``read_recipe_directory``). ``deadline`` is the finite Unix time
+    at which the run ends, or None for a run without one. ``labels`` are checked labels (``check_labels``).
 
     Purpose: ``check_recipe_run`` makes it before anything changes, and ``start_recipe_run`` starts it. Construction
     checks the types and the form of the digest; ``check_recipe_run`` checks both against the deployment.
@@ -44,11 +49,16 @@ class RecipeRunStart:
 
     source: str
     directory: RecipeDirectory
+    deadline: float | None = None
+    labels: Mapping[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         check_source_digest(self.source)
         if not isinstance(self.directory, RecipeDirectory):
             raise TypeError("a recipe run start's directory is a RecipeDirectory")
+        if self.deadline is not None and not math.isfinite(self.deadline):
+            raise ValueError("a recipe run start's deadline is a finite Unix time")
+        object.__setattr__(self, "labels", check_labels(self.labels))
 
 
 class RoundPermissionError(RequestStatusError):
@@ -90,18 +100,32 @@ def run_sources(live: LiveObjects) -> RecipeSources:
     return live.recipe_sources
 
 
+def run_deadline(value: object, limit: datetime | None) -> float | None:
+    """The Unix time at which a run ends: the earlier one of ``value``, the ``deadline`` of its start request, and
+    ``limit``, the deadline of its manifest's budget. None for neither. ``ValueError`` unless ``value`` is None or a
+    Unix time that is still to come."""
+    limits = [] if limit is None else [limit.timestamp()]
+    if value is not None:
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not time.time() < value < NEVER:
+            raise ValueError("deadline of a recipe run is a Unix time in seconds that is still to come")
+        limits.append(float(value))
+    return min(limits, default=None)
+
+
 def check_recipe_run(live: LiveObjects, scenario: str, body: object) -> RecipeRunStart:
     """Read and check the recipe run that ``body`` asks for on ``scenario``, which need not exist, and start nothing.
 
     ``body`` is an object with ``source``, the digest of a recipe source, and optionally ``config``, an object merged
-    into the manifest's ``config`` (``read_recipe_directory``). Raise ``ValueError`` for a refused one, and
+    into the manifest's ``config`` (``read_recipe_directory``), ``deadline`` (``run_deadline``) and ``labels``
+    (``check_labels``). Raise ``ValueError`` for a refused one, and
     ``NotImplementedError`` for a deployment without a setting that each run needs (``run_sources``).
     """
     if not isinstance(body, Mapping):
-        raise ValueError("a recipe run is an object with source and config")
-    unknown = sorted(set(body) - {"source", "config"})
+        raise ValueError("a recipe run is an object with source, config, deadline and labels")
+    unknown = sorted(set(body) - {"source", "config", "deadline", "labels"})
     if unknown:
-        raise ValueError(f"a recipe run takes source and config, not {unknown}")
+        raise ValueError(f"a recipe run takes source, config, deadline and labels, not {unknown}")
+    labels = check_labels(body.get("labels", {}))
     sources = run_sources(live)
     try:
         directory = read_recipe_directory(
@@ -113,7 +137,8 @@ def check_recipe_run(live: LiveObjects, scenario: str, body: object) -> RecipeRu
         )
     except RecipeConfigError as exc:
         raise ValueError(f"scenario {scenario!r} refused the recipe: {exc}") from exc
-    return RecipeRunStart(str(body["source"]), directory)
+    deadline = run_deadline(body.get("deadline"), directory.manifest.budget.deadline)
+    return RecipeRunStart(str(body["source"]), directory, deadline, labels)
 
 
 def start_recipe_run(access: ScenarioAccess, scenario: str, start: RecipeRunStart) -> RecipeRun:
@@ -130,6 +155,8 @@ def start_recipe_run(access: ScenarioAccess, scenario: str, start: RecipeRunStar
             report_schema=start.directory.report_schema,
             name=manifest.name,
             version=manifest.version,
+            deadline=start.deadline,
+            labels=start.labels,
         )
 
 

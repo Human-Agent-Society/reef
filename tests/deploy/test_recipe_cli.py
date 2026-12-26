@@ -24,7 +24,7 @@ from reef.control.recipe.rounds.store import scenario_recipe_rounds
 from reef.control.recipe.sources import DirectorySources, source_digest
 from reef.core.errors import DeployConfigError
 from reef.core.work.recipe_rounds import RoundOutput, ScriptOutput
-from reef.deploy.recipe_cli import ReefServer, pack_recipe_directory, read_config, run_recipe
+from reef.deploy.recipe_cli import ReefServer, pack_recipe_directory, read_config, read_deadline, run_recipe
 
 TOKEN = "service-token"
 MANIFEST = """\
@@ -78,6 +78,14 @@ def test_a_config_is_a_json_object_or_a_file_of_one(tmp_path: Path) -> None:
             read_config(bad)
 
 
+@pytest.mark.unit
+def test_a_deadline_is_a_time_with_a_time_zone() -> None:
+    assert read_deadline("2027-01-31T01:00:00+01:00") == read_deadline("2027-01-31T00:00:00Z") == 1801353600.0
+    for bad in ("2027-01-31T00:00:00", "tomorrow", ""):
+        with pytest.raises(DeployConfigError, match="--deadline is an ISO 8601 time with a time zone"):
+            read_deadline(bad)
+
+
 @pytest.mark.integration
 def test_run_uploads_the_directory_creates_the_scenario_and_starts_a_run(tmp_path: Path, capsys, monkeypatch) -> None:
     directory = recipe_directory(tmp_path)
@@ -95,10 +103,11 @@ def test_run_uploads_the_directory_creates_the_scenario_and_starts_a_run(tmp_pat
         try:
             url = str(server.make_url("")).rstrip("/")
             reef = ReefServer(url, TOKEN)
-            run = await asyncio.to_thread(run_recipe, reef, "s", directory, config={"min_score": 0.5})
+            run = await asyncio.to_thread(run_recipe, reef, "s", directory, config={"min_score": 0.5}, deadline=4e9)
             digest = source_digest(pack_recipe_directory(directory))
             assert sources.contains(digest)
             assert (run["source"], run["state"], run["config"]["min_score"]) == (digest, "running", 0.5)
+            assert (run["deadline"], run["labels"]) == (4e9, {})
             # The commands of the CLI read and stop it.
             base = ["--url", url, "--token", TOKEN]
             await asyncio.to_thread(cli_main, ["recipe", "status", "s", *base])

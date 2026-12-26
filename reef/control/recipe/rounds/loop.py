@@ -27,7 +27,6 @@ import tempfile
 import threading
 import time
 from abc import ABC, abstractmethod
-from datetime import UTC, datetime
 from pathlib import Path
 
 from reef.control.recipe.rounds.models import RecipeRun, RoundRecord, RoundResume
@@ -237,10 +236,12 @@ class RoundLoop(IntervalWorker):
         if isinstance(manifest, str):
             runs.end(run, "failed", manifest)
             return
-        deadline = manifest.budget.deadline
-        if deadline is not None and datetime.now(UTC) > deadline:
+        # A run of a release that kept no deadline has only the one of its manifest.
+        limit = manifest.budget.deadline
+        deadline = run.deadline if run.deadline is not None or limit is None else limit.timestamp()
+        if deadline is not None and time.time() > deadline:
             # The run ends first; the next step closes its open round (``close``).
-            runs.end(run, "finished", "the budget's deadline passed")
+            runs.end(run, "finished", "the run's deadline passed")
             return
         rounds = scenario_recipe_rounds(current, run.run_id)
         record = rounds.current()

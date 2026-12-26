@@ -61,7 +61,7 @@ rule <http-api-scenarios.rst#activation-rules>`__ does not apply to it.
 artifact. The round then runs again as its next attempt, up to three attempts. After the third, the run fails.
 `Read a recipe run`_ gives the error of each attempt, and `Read the output of a round`_ what its scripts printed.
 
-**When a run ends.** A script finishes it, a person stops it, a round fails three times, or the deadline of its budget
+**When a run ends.** A script finishes it, a person stops it, a round fails three times, or its deadline
 passes. A restart of control does not end a run. A scenario stays loaded while a run runs or a round of an ended
 run is not closed. When the service holds its limit of loaded scenarios (``reef.max-loaded-scenarios``), the
 scenario loads again as soon as a load slot frees.
@@ -98,6 +98,15 @@ directory on disk (`CLI <cli.rst>`__):
        name keeps its value. Each top-level key must be a key of that ``config``. The keys of a nested object, such as
        ``job_parameters``, are not checked.
 
+   ``deadline`` : number
+       A Unix time in seconds that is still to come. The run ends then, as ``finished``. ``budget.deadline`` of
+       ``recipe.yml`` ends the run when it is earlier. Without both, the run has no deadline.
+
+   ``labels`` : object of strings : {}
+       Names and values of your own, such as who started the run. Reef keeps them and answers them with the run; the
+       scripts do not see them. At most 16. A name has 1 to 64 lowercase letters, digits, ``_``, ``.`` or ``-``, with a
+       letter or a digit first. A value is one line of 1 to 256 characters.
+
 **Response:** 201 with the run:
 
 .. container:: config
@@ -127,6 +136,13 @@ directory on disk (`CLI <cli.rst>`__):
        Unix times in seconds. ``ended_at`` is null while the run runs. Both are null for a run of a release of Reef that
        did not keep them.
 
+   ``deadline`` : number or null
+       The Unix time in seconds at which the run ends at the latest; null for a run without a deadline, and for a run
+       of a release of Reef that did not keep it.
+
+   ``labels`` : object of strings
+       The labels of the request.
+
    ``actions``, ``objectives`` : list
        What ``permissions`` of ``recipe.yml`` allows the scripts.
 
@@ -140,7 +156,7 @@ directory on disk (`CLI <cli.rst>`__):
 .. container:: errors
 
    400
-       An unknown key of the request or of ``config``, a source that control does not keep, or an invalid
+       An unknown key of the request or of ``config``, a deadline that is not still to come, an invalid label, a source that control does not keep, or an invalid
        ``recipe.yml``. The deployment does not have the recipe's ``target`` component, unless the target is
        ``none``.
        ``permissions.objectives`` names an objective that is no built-in of the backend that trains the target.
@@ -171,7 +187,7 @@ directory on disk (`CLI <cli.rst>`__):
       {"run_id": "0b5c7a5a3c4c4c0f9f6f2f1f4a7d9e21", "name": "demo", "version": "1",
        "source": "7d865e959b2466918c9863afca942d0fb89d7c9ac0c99bafc3749504ded97730",
        "target": "weights", "config": {"lr": 0.00002, "batch": 16}, "state": "running", "reason": null,
-       "started_at": 1767000000.0, "ended_at": null,
+       "started_at": 1767000000.0, "ended_at": null, "deadline": null, "labels": {},
        "actions": ["register_set", "train"], "objectives": ["sft"], "report_schema": null}
 
 List the recipe runs
@@ -211,7 +227,7 @@ Lists every run of the scenario. ``reef recipe status SCENARIO`` prints it.
       {"runs": [{"run_id": "0b5c7a5a3c4c4c0f9f6f2f1f4a7d9e21", "name": "demo", "version": "1",
                  "source": "7d865e959b2466918c9863afca942d0fb89d7c9ac0c99bafc3749504ded97730",
                  "target": "weights", "config": {"lr": 0.00002, "batch": 16}, "state": "running", "reason": null,
-                 "started_at": 1767000000.0, "ended_at": null,
+                 "started_at": 1767000000.0, "ended_at": null, "deadline": null, "labels": {},
                  "actions": ["register_set", "train"], "objectives": ["sft"], "report_schema": null}]}
 
 Read a recipe run
@@ -237,7 +253,7 @@ is one of:
        The run goes on.
 
    ``finished`` : state
-       A script finished the run, or the deadline of its budget passed.
+       A script finished the run, or its deadline passed.
 
    ``stopped`` : state
        A person stopped the run.
@@ -318,7 +334,7 @@ Each round has:
       {"run_id": "0b5c7a5a3c4c4c0f9f6f2f1f4a7d9e21", "name": "demo", "version": "1",
        "source": "7d865e959b2466918c9863afca942d0fb89d7c9ac0c99bafc3749504ded97730",
        "target": "weights", "config": {"lr": 0.00002, "batch": 16}, "state": "running", "reason": null,
-       "started_at": 1767000000.0, "ended_at": null,
+       "started_at": 1767000000.0, "ended_at": null, "deadline": null, "labels": {},
        "actions": ["register_set", "train"], "objectives": ["sft"], "report_schema": null,
        "rounds": [
          {"round": 0, "attempt": 2, "stage": "decided", "start_artifact": "artifact-1",

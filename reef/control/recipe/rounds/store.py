@@ -17,7 +17,7 @@ import json
 import threading
 import time
 import uuid
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import replace
 from typing import get_args
 
@@ -169,10 +169,13 @@ class ScenarioRecipeRuns:
         report_schema: dict[str, JsonValue] | None = None,
         name: str | None = None,
         version: str | None = None,
+        deadline: float | None = None,
+        labels: Mapping[str, str] | None = None,
     ) -> RecipeRun:
         """Start a run of the recipe source ``source``, which trains the component ``target``, with ``config``, and
         permits ``src`` the ``actions`` and the ``objectives``. While it runs, Reef takes only reports that match
         ``report_schema``, or every report for None. ``name`` and ``version`` are those of the recipe's manifest.
+        The round loop ends the run at ``deadline``, a Unix time. ``labels`` are checked labels of the caller.
         ``RunConflictError`` while a run runs."""
         self.require_no_run()
         run = RecipeRun(
@@ -186,6 +189,8 @@ class ScenarioRecipeRuns:
             name=name,
             version=version,
             started_at=time.time(),
+            deadline=deadline,
+            labels=dict(labels or {}),
         )
         return self.write(run)
 

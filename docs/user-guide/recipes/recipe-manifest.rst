@@ -127,7 +127,8 @@ Reef refuses a key that this page does not list, and a file that the manifest na
    * - ``budget.deadline``
      - String
      - No deadline
-     - An ISO 8601 time with a time zone. The run ends then
+     - An ISO 8601 time with a time zone. The run ends then. ``reef recipe run --deadline`` sets an earlier one for
+       one run
    * - ``report``
      - String
      - Every report passes
