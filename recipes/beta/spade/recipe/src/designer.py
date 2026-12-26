@@ -142,6 +142,9 @@ def task_files(reply: str) -> dict[str, str]:
     for label, required in (("environment", "Dockerfile"), ("tests", "test.sh"), ("solution", "solve.sh")):
         if not files.get(f"{label}/{required}", "").strip():
             raise ReplyRefusedError(f"the reply's {label} must hold a non-empty {required}")
+    if any(path.casefold() in ("environment/docker-compose.yaml", "tests/docker-compose.yaml") for path in files):
+        # Harbor gives it to Docker Compose on the machine that runs the trial, where it can mount any directory of it.
+        raise ReplyRefusedError("the reply must not hold a docker-compose.yaml; a task is one container")
     if HINT_FILE in files:
         raise ReplyRefusedError("the reply's solution must not name hint.txt; the hint has its own key")
     if hint is not None:
