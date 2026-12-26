@@ -6,6 +6,7 @@ binary scores rules that hold the marker higher.
 
 from __future__ import annotations
 
+import os
 from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
@@ -28,8 +29,12 @@ from tests.support.trajectories import recorded_trajectory
 from reef.artifact.files import DirectoryFiles
 from reef.core.plugins import PluginConfigError
 from reef.core.training_jobs import JobStatus
+from reef.evaluation.harness.scoring import TaskScorer
 from reef.evaluation.harness.settings import EvaluationSettings
+from reef.execution.executor.base import Executor
+from reef.execution.executor.config import ExecutorSettings
 from reef.harness.adapters.descriptor import AdapterDescriptor
+from reef.harness.runs.run import TaskResult
 from reef.harness.tree.tree import HarnessTree, TreePatch
 from reef.protocol.samples import TaskSample
 from reef.protocol.training.job_data import JobData
@@ -271,3 +276,80 @@ def test_the_component_reports_the_running_jobs_progress_and_the_ended_jobs_reco
     assert not scenario_dir.exists() and component.job_records("one") is None
     (archived,) = (scenario_dir.parent / "archived").iterdir()
     assert archived.name == scenario_dir.name
+
+
+class KillsOneWorkerScorer(TaskScorer):
+    """Scores every run, but the first one kills its worker process, as the OOM killer does.
+
+    ``alive`` names the file the first worker writes before it exits, so that a fresh worker of a new pool scores
+    its runs.
+    """
+
+    def __init__(self, alive: Path) -> None:
+        self.alive = alive
+
+    def score(self, task: str, result: TaskResult) -> float:
+        try:
+            os.close(os.open(self.alive, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+        except FileExistsError:
+            return 1.0
+        os._exit(9)
+
+
+@pytest.mark.unit
+def test_a_job_after_a_dead_run_worker_runs_on_new_workers(tmp_path: Path) -> None:
+    """A run worker that died retires the pool that lost it; the next job of the scenario builds a new one."""
+    scorer = KillsOneWorkerScorer(tmp_path / "first-worker-was-here")
+    _, live = harness_jobs(
+        tmp_path,
+        lambda workspace, services: MARKER,
+        score=scorer,
+        worker_executor=ExecutorSettings("mp", workers=2),
+    )
+    component = live.harness_component
+    assert isinstance(component, HarnessTrainingComponent)
+    component.start_jobs()
+    try:
+        start = seed_start(component, tmp_path)
+        component.submit(job(component, "one", start=start))
+        first = ended(component, "one")
+        assert first.state == "failed" and "ExecutorFailedError" in (first.error or "")
+        # The pool that lost its worker is kept no longer: the next job gets a pool of its own.
+        component.submit(job(component, "two", start=start))
+        second = ended(component, "two")
+        assert second.state == "finished", second.error
+        component.submit(job(component, "three", start=start))
+        assert ended(component, "three").state == "finished"
+    finally:
+        component.close()
+
+
+@pytest.mark.unit
+def test_a_job_after_a_run_pool_that_failed_to_start_runs_on_new_workers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An executor that failed to start retires the pool that met it; the next job gets new workers."""
+    created: list[Any] = []
+    create = Executor.create
+
+    def create_once(config: Any) -> Any:
+        created.append(config)
+        if len(created) == 1:
+            raise ConnectionError("the run executor did not start")
+        return create(config)
+
+    monkeypatch.setattr(Executor, "create", staticmethod(create_once))
+    component = component_of(tmp_path, lambda workspace, services: MARKER)
+    component.start_jobs()
+    try:
+        start = seed_start(component, tmp_path)
+        component.submit(job(component, "one", start=start))
+        first = ended(component, "one")
+        assert first.state == "failed" and "ConnectionError" in (first.error or "")
+        component.submit(job(component, "two", start=start))
+        second = ended(component, "two")
+        assert second.state == "finished", second.error
+        # Each pool started an executor of its own: the pool that could not start is not kept.
+        assert len(created) == 2
+    finally:
+        component.close()

@@ -208,6 +208,14 @@ class HarnessTaskEvaluator(HarnessCandidateEvaluator, RolloutRunner[ScoredRun]):
     def close(self) -> None:
         self.worker_pool.close()
 
+    def can_run(self) -> bool:
+        """Whether this evaluator can still run: its worker pool can (``EvaluationWorkerPool.can_run``).
+
+        A pool that a run worker or a start failure retired never restarts itself, so the caller replaces the
+        evaluator, and the backend that owns it, for the next job.
+        """
+        return self.worker_pool.can_run()
+
     def context(self) -> EvaluationContext:
         """The evaluation context of the current models."""
         return EvaluationContext(
