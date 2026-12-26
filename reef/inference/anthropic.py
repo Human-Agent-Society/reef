@@ -6,11 +6,15 @@ and usage. They do not render prompts or manage inference and stream state.
 
 import json
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from typing import Any
 
 from reef_client.provider_protocol import usage_of
 
+from reef.core.chat_requests import (
+    BILLING_HEADER as BILLING_HEADER,
+    strip_billing_header_blocks as strip_billing_header_blocks,
+)
 from reef.inference.types import EngineAnswerError
 
 #: Provider fields forwarded unchanged to native engines.
@@ -18,23 +22,6 @@ NATIVE_REQUEST_KEYS = ("lora_path", "rid", "sglang_sampling_params", "vllm_sampl
 #: Reef's extension of Anthropic Messages: the request fields that ask for the sampled tokens' log probabilities and
 #: token IDs, as Chat Completions names them. A buffered response then carries them at its top level.
 TOKEN_REQUEST_KEYS = ("logprobs", "return_token_ids")
-#: Claude Code starts its system prompt with a block of this prefix. Its value changes with each request, so it would
-#: end the shared prefix of a conversation's turns, and with it the engine's prefix cache.
-BILLING_HEADER = "x-anthropic-billing-header:"
-
-
-def strip_billing_header_blocks[BlockT](blocks: Sequence[BlockT]) -> list[BlockT]:
-    """Return ``blocks`` without mapping entries whose ``text`` starts with ``BILLING_HEADER``.
-
-    Input: ``blocks`` is any sequence of block values; it is not mutated. Output: a new list containing the kept
-    elements in their original order. Matching checks ``str(block.get("text")).startswith(BILLING_HEADER)`` with exact
-    case and no whitespace trimming.
-    """
-    return [
-        block
-        for block in blocks
-        if not (isinstance(block, Mapping) and str(block.get("text")).startswith(BILLING_HEADER))
-    ]
 
 
 def anthropic_request(payload: Mapping[str, Any]) -> dict[str, Any]:

@@ -14,10 +14,11 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any
 
+from reef.core.chat_requests import convert_call_to_chat
 from reef.core.errors import unfinished_reason
 from reef.core.trajectory.atif_calls import folded_steps, payload_provider, response_metrics
 from reef.core.trajectory.index import atif_form, value_bytes
-from reef.core.trajectory.payloads import OPENAI_CHAT, OPENAI_RESPONSES, atif_agent, message_entry
+from reef.core.trajectory.payloads import ANTHROPIC, OPENAI_CHAT, OPENAI_RESPONSES, atif_agent, message_entry
 from reef.core.trajectory.streams import recorded_response
 from reef.protocol.base import canonical_json
 from reef.protocol.records import AgentRecord
@@ -204,6 +205,9 @@ class TrajectoryBuilder:
     last: AgentRecord | None = None
     unfinished_entries: int = 0
     last_replies: list[Mapping[str, Any]] = field(default_factory=list)
+    last_tools: Any = None
+    last_tools_provider: str = OPENAI_CHAT
+    has_last_tools: bool = False
 
     def add(self, record: AgentRecord) -> None:
         """Add the messages of ``record`` that the last record did not have, and its responses. The last agent step
@@ -223,8 +227,38 @@ class TrajectoryBuilder:
             record = replace(record, payload={**record.payload, "response": recorded_response(stored)})
         if self.unfinished_entries:
             self.entries = self.entries[: -self.unfinished_entries]
+        response = record.payload.get("response")
+        metrics = response_metrics(response) if isinstance(response, Mapping) else None
         provider = message_provider(record.payload)
         request, responses = exchange_messages(record.payload)
+        training = response.get("training", {}) if isinstance(response, Mapping) else {}
+        has_training_override = isinstance(training, Mapping) and (
+            "request_messages" in training or "response_message" in training
+        )
+        converted_tools: Any = None
+        if provider in (ANTHROPIC, OPENAI_RESPONSES) and not has_training_override and request:
+            reply_items = [m for m in responses if has_output(m)] if reason is not None else responses
+            converted_req, converted_reply, converted_tools = convert_call_to_chat(
+                provider, record.payload, reply_items=reply_items
+            )
+            request, responses = [*converted_req], [*converted_reply]
+            provider = OPENAI_CHAT
+            if converted_tools is not None:
+                self.last_tools = converted_tools
+                self.last_tools_provider = OPENAI_CHAT
+                self.has_last_tools = True
+            elif "tools" in record.payload:
+                self.last_tools = record.payload["tools"]
+                self.last_tools_provider = message_provider(record.payload)
+                self.has_last_tools = True
+            else:
+                self.has_last_tools = False
+        elif "tools" in record.payload:
+            self.last_tools = record.payload["tools"]
+            self.last_tools_provider = message_provider(record.payload)
+            self.has_last_tools = True
+        else:
+            self.has_last_tools = False
         simple: list[bool] = []
         for previous, was_simple, current in zip(self.history, self.simple_history, request, strict=False):
             if not same_history_message(previous, current, provider, previous_is_simple=was_simple):
@@ -240,8 +274,6 @@ class TrajectoryBuilder:
         if reason is not None:
             responses = [message for message in responses if has_output(message)]
         reply = [message_entry(message, provider, copied=False) for message in responses]
-        response = record.payload.get("response")
-        metrics = response_metrics(response) if isinstance(response, Mapping) else None
         if reason is not None:
             # Each step of the reply names the reason, because a Responses reply has one step for each output item.
             ended = {"finish_reason": reason}
@@ -284,8 +316,8 @@ class TrajectoryBuilder:
         model = last.payload.get("model")
         if isinstance(model, str):
             agent["model_name"] = model
-        if "tools" in last.payload:
-            agent.update(atif_agent(last.payload["tools"], message_provider(last.payload)))
+        if self.has_last_tools:
+            agent.update(atif_agent(self.last_tools, self.last_tools_provider))
         reef: dict[str, Any] = {"source_agent_record_id": primary, "reward": reward, "feedback": feedback}
         if self.include_records:
             reef["records"] = list(self.kept)
