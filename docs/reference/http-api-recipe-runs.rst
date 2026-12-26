@@ -137,6 +137,10 @@ directory on disk (`CLI <cli.rst>`__):
        Unix times in seconds. ``ended_at`` is null while the run runs. Both are null for a run of a release of Reef that
        did not keep them.
 
+   ``ended_commit`` : integer or null
+       The commit number of the scenario when the run ended. Null while the run runs, and for a run of a release of Reef
+       that did not keep it.
+
    ``deadline`` : number or null
        The Unix time in seconds at which the run ends at the latest; null for a run without a deadline, and for a run
        of a release of Reef that did not keep it.
@@ -188,7 +192,7 @@ directory on disk (`CLI <cli.rst>`__):
       {"run_id": "0b5c7a5a3c4c4c0f9f6f2f1f4a7d9e21", "name": "demo", "version": "1",
        "source": "7d865e959b2466918c9863afca942d0fb89d7c9ac0c99bafc3749504ded97730",
        "target": "weights", "config": {"lr": 0.00002, "batch": 16}, "state": "running", "reason": null,
-       "started_at": 1767000000.0, "ended_at": null, "deadline": null, "labels": {},
+       "started_at": 1767000000.0, "ended_at": null, "ended_commit": null, "deadline": null, "labels": {},
        "actions": ["register_set", "train"], "objectives": ["sft"], "report_schema": null}
 
 List the recipe runs
@@ -228,7 +232,7 @@ Lists every run of the scenario. ``reef recipe status SCENARIO`` prints it.
       {"runs": [{"run_id": "0b5c7a5a3c4c4c0f9f6f2f1f4a7d9e21", "name": "demo", "version": "1",
                  "source": "7d865e959b2466918c9863afca942d0fb89d7c9ac0c99bafc3749504ded97730",
                  "target": "weights", "config": {"lr": 0.00002, "batch": 16}, "state": "running", "reason": null,
-                 "started_at": 1767000000.0, "ended_at": null, "deadline": null, "labels": {},
+                 "started_at": 1767000000.0, "ended_at": null, "ended_commit": null, "deadline": null, "labels": {},
                  "actions": ["register_set", "train"], "objectives": ["sft"], "report_schema": null}]}
 
 Read a recipe run
@@ -336,7 +340,7 @@ Each round has:
       {"run_id": "0b5c7a5a3c4c4c0f9f6f2f1f4a7d9e21", "name": "demo", "version": "1",
        "source": "7d865e959b2466918c9863afca942d0fb89d7c9ac0c99bafc3749504ded97730",
        "target": "weights", "config": {"lr": 0.00002, "batch": 16}, "state": "running", "reason": null,
-       "started_at": 1767000000.0, "ended_at": null, "deadline": null, "labels": {},
+       "started_at": 1767000000.0, "ended_at": null, "ended_commit": null, "deadline": null, "labels": {},
        "actions": ["register_set", "train"], "objectives": ["sft"], "report_schema": null,
        "rounds": [
          {"round": 0, "attempt": 2, "stage": "decided", "start_artifact": "artifact-1",
@@ -477,6 +481,7 @@ round. A training or an evaluation that the run started goes on: it belongs to t
        "source": "7d865e959b2466918c9863afca942d0fb89d7c9ac0c99bafc3749504ded97730",
        "target": "weights", "config": {"lr": 0.00002, "batch": 16}, "state": "stopped",
        "reason": "a person stopped the run", "started_at": 1767000000.0, "ended_at": 1767003600.0,
+       "ended_commit": 12, "deadline": null, "labels": {},
        "actions": ["register_set", "train"], "objectives": ["sft"],
        "report_schema": null}
 

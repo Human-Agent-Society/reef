@@ -27,6 +27,7 @@ import tempfile
 import threading
 import time
 from abc import ABC, abstractmethod
+from dataclasses import replace
 from pathlib import Path
 
 from reef.control.recipe.rounds.models import RecipeRun, RoundRecord, RoundResume
@@ -234,20 +235,22 @@ class RoundLoop(IntervalWorker):
         runs: ScenarioRecipeRuns,
     ) -> None:
         if isinstance(manifest, str):
-            runs.end(run, "failed", manifest)
+            runs.end(run, "failed", manifest, commit_number=current.commit_number)
             return
-        # A run of a release that kept no deadline has only the one of its manifest.
         limit = manifest.budget.deadline
-        deadline = run.deadline if run.deadline is not None or limit is None else limit.timestamp()
-        if deadline is not None and time.time() > deadline:
+        if run.deadline is None and limit is not None:
+            # A run of a release that kept no deadline: keep it now, so that the round's tokens end with it too
+            # (``current_round``).
+            run = runs.write(replace(run, deadline=limit.timestamp()))
+        if run.deadline is not None and time.time() > run.deadline:
             # The run ends first; the next step closes its open round (``close``).
-            runs.end(run, "finished", "the run's deadline passed")
+            runs.end(run, "finished", "the run's deadline passed", commit_number=current.commit_number)
             return
         rounds = scenario_recipe_rounds(current, run.run_id)
         record = rounds.current()
         if record is not None and record.stage == "decided":
             if record.finish_reason is not None:
-                runs.end(run, "finished", record.finish_reason)
+                runs.end(run, "finished", record.finish_reason, commit_number=current.commit_number)
                 return
             if record.resume is not None and not self.resumes(current, rounds, record.resume):
                 return
@@ -324,14 +327,15 @@ class RoundLoop(IntervalWorker):
         self, current: Scenario, run: RecipeRun, record: RoundRecord, result: RoundTrialResult, reason: str
     ) -> RoundSummary | None:
         """The summary of the open ``record`` of ``run``, which ended for ``reason``, when the choice of its trial's
-        ``result`` went live before. None when no decision began, its attempt failed, or the choice never served."""
+        ``result`` went live before the run ended. None when no decision began, its attempt failed, or the choice did
+        not serve by then: a person can activate it after the run."""
         failed = result.error is not None or any(
             entry.error is not None for entry in record.attempts if entry.attempt == record.attempt
         )
         if failed or record.activation_commit is None:
             return None
         choice, _ = round_choice(record, result)
-        if choice is None or not current.was_active(choice, run.target, record.activation_commit):
+        if choice is None or not current.was_active(choice, run.target, record.activation_commit, run.ended_commit):
             return None
         check = result.check
         return RoundSummary(
@@ -424,7 +428,12 @@ class RoundLoop(IntervalWorker):
             self.open(current, run, manifest, rounds, record.round, record.attempt + 1, error)
             return
         rounds.end_attempt(record, error)
-        ended = runs.end(run, "failed", f"round {record.round} failed {MAX_ATTEMPTS} times: {error}")
+        ended = runs.end(
+            run,
+            "failed",
+            f"round {record.round} failed {MAX_ATTEMPTS} times: {error}",
+            commit_number=current.commit_number,
+        )
         self.close(current, ended, runs=runs)
 
     def decide(

@@ -239,4 +239,4 @@ def stop_recipe_run(access: ScenarioAccess, scenario: str, run_id: str) -> Recip
         run = runs.read(run_id)
         if run is None:
             raise MissingResourceError(f"scenario {scenario!r} has no recipe run {run_id!r}")
-        return runs.end(run, "stopped", "a person stopped the run")
+        return runs.end(run, "stopped", "a person stopped the run", commit_number=current.commit_number)

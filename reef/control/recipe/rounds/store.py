@@ -194,12 +194,15 @@ class ScenarioRecipeRuns:
         )
         return self.write(run)
 
-    def end(self, run: RecipeRun, state: RunState, reason: str) -> RecipeRun:
-        """End ``run``, the run that runs, in ``state`` with ``reason``; ``RunConflictError`` for a run that ended."""
+    def end(self, run: RecipeRun, state: RunState, reason: str, *, commit_number: int | None = None) -> RecipeRun:
+        """End ``run``, the run that runs, in ``state`` with ``reason``; ``RunConflictError`` for a run that ended.
+        ``commit_number`` is the scenario's present one."""
         stored = self.read(run.run_id)
         if stored is None or stored.state != "running":
             raise RunConflictError(f"recipe run {run.run_id} does not run")
-        return self.write(replace(stored, state=state, reason=reason, ended_at=time.time()))
+        return self.write(
+            replace(stored, state=state, reason=reason, ended_at=time.time(), ended_commit=commit_number)
+        )
 
     def write(self, run: RecipeRun) -> RecipeRun:
         """Index ``run`` as open, store it under its ID, and return it. The index entry comes first: a stop between the

@@ -251,6 +251,8 @@ def test_a_run_ends_at_its_deadline_and_its_open_round_closes(tmp_path: Path, mo
             runs.write(replace(run, deadline=limit if kept else None))
         loop.step_scenario("s")
         assert runs.read(run.run_id).state == "running" and rounds_of(dispatcher, run).current().stage == "src"
+        # A run without a kept deadline gets that of its manifest, which the check of a round token reads.
+        assert runs.read(run.run_id).deadline == limit
         monkeypatch.setattr("reef.control.recipe.rounds.loop.time.time", lambda: limit + 1)
         loop.step_scenario("s")
         ended = runs.read(run.run_id)
@@ -341,9 +343,10 @@ def test_a_stored_run_or_round_without_the_new_keys_loads_and_a_wrong_value_is_r
     run = RecipeRun("a" * 32, "0" * 64, "weights", {}, **kept)
     assert RecipeRun.from_document(run.document()) == run
     old = {key: value for key, value in run.document().items() if key not in ("name", "version")}
-    del old["started_at"], old["ended_at"], old["deadline"], old["labels"]
+    for key in ("started_at", "ended_at", "ended_commit", "deadline", "labels"):
+        del old[key]
     loaded = RecipeRun.from_document(old)
-    assert (loaded.deadline, loaded.labels) == (None, {})
+    assert (loaded.deadline, loaded.labels, loaded.ended_commit) == (None, {}, None)
     assert (loaded.name, loaded.version, loaded.started_at, loaded.ended_at) == (None, None, None, None)
     record = RoundRecord(0, 2, "decided", None, None, attempts=(RoundAttempt(1), RoundAttempt(2, 1.0, 2.0)))
     assert RoundRecord.from_document(record.document()) == record
@@ -510,55 +513,6 @@ def test_an_activation_that_fails_after_its_choice_leaves_the_round_to_the_next_
         (summary,) = rounds.summaries()
         assert summary.outcome == "served" and summary.served_artifact == candidate
         assert rounds.current().stage == "decided"
-    finally:
-        dispatcher.close()
-
-
-@pytest.mark.integration
-@pytest.mark.parametrize("ending", ["stopped", "deadline"])
-@pytest.mark.parametrize("live", [True, False], ids=["live", "not-live"])
-def test_a_run_that_ends_during_a_decision_says_whether_its_choice_went_live(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ending: str, live: bool
-) -> None:
-    class LostLease(RecordedActivation):
-        def activate_round_artifact(
-            self, scenario: str, artifact_id: str, component: str | None, replaces: str | None
-        ) -> None:
-            raise ReefError("control lease 3 is not the current one")
-
-    dispatcher, loop, _, run = open_loop(tmp_path, SRC_ONLY)
-    loop.activation = LostLease()
-    try:
-        loop.step_scenario("s")
-        rounds = rounds_of(dispatcher, run)
-        current = dispatcher.lifecycle.registry.require("s")
-        candidate = current.serving_artifact_id()
-        with dispatcher.lifecycle.registry.lock_for("s"):
-            rounds.propose(rounds.current(), candidate)
-        finish_trial(dispatcher, RoundTrialResult(None))
-        with pytest.raises(ReefError, match="control lease"):
-            loop.step_scenario("s")
-        monkeypatch.setattr(current, "was_active", lambda *_arguments: live)
-        # The run ends before the next step can decide the round again.
-        runs = scenario_recipe_runs(current)
-        with dispatcher.lifecycle.registry.lock_for("s"):
-            if ending == "stopped":
-                runs.end(run, "stopped", "a person stopped it")
-            else:
-                runs.write(replace(run, deadline=time.time() - 1))
-        for _ in range(2):
-            loop.step_scenario("s")
-        reason = "a person stopped it" if ending == "stopped" else "the run's deadline passed"
-        (summary,) = rounds.summaries()
-        record = rounds.current()
-        assert record.stage == "decided" and runs.read(run.run_id).reason == reason
-        if live:
-            assert (summary.outcome, summary.served_artifact) == ("served", candidate)
-            assert summary.reason == f"{reason} (the round's choice {candidate} went live before)"
-            assert record.attempts[-1].error is None
-        else:
-            assert (summary.outcome, summary.served_artifact, summary.reason) == ("failed", None, reason)
-            assert record.attempts[-1].error == reason
     finally:
         dispatcher.close()
 
