@@ -11,6 +11,7 @@ import hashlib
 import json
 import logging
 import math
+import os
 import re
 import sys
 import time
@@ -47,6 +48,7 @@ WandbMode = Literal["online", "offline", "disabled"]
 _SECRET_KEY_PARTS = ("api_key", "apikey", "credential", "password", "secret", "token")
 _UNSAFE_TRAINING_FIELDS = frozenset({"slime_flags", "wandb"})
 _METRIC_NAMESPACE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]*$")
+_INIT_RETRY_BACKOFF_SECONDS = 300.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -249,7 +251,7 @@ class WandbExperimentTracker(ExperimentTracker):
         self._client = client
         self._runs: dict[str, Any] = {}
         self._scenario_loggers: dict[str, _WandbScenarioLogger] = {}
-        self._failed_run_ids: set[str] = set()
+        self._retry_after: dict[str, float] = {}
         self._run_locks: weakref.WeakValueDictionary[str, ManagedLock] = weakref.WeakValueDictionary()
         # Per scenario, held while a run of it is picked, logged to, finished or rotated: a namespace write never
         # reopens a run that a rotation finished, and the logger of one scenario never waits on another's.
@@ -476,6 +478,7 @@ class WandbExperimentTracker(ExperimentTracker):
             with self._run_lock(run_id), self._lock:
                 run = self._runs.pop(run_id, None)
                 self._run_configs.pop(run_id, None)
+                self._retry_after.pop(run_id, None)
                 self.run_components.pop(run_id, None)
                 self.step_keys.pop(run_id, None)
             # Drain after removing run_id from _runs (no new uploads can start) and before run.finish().
@@ -571,6 +574,7 @@ class WandbExperimentTracker(ExperimentTracker):
             runs, self._runs = tuple(self._runs.values()), {}
             self._scenario_loggers = {}
             self._run_configs = {}
+            self._retry_after = {}
             self.run_components = {}
             self.step_keys = {}
         self.wait_for_uploads()
@@ -652,12 +656,14 @@ class WandbExperimentTracker(ExperimentTracker):
 
     def _initialize_run(self, run_id: str, context: TrainingExperimentContext) -> Any | None:
         with self._lock:
-            if run_id in self._failed_run_ids:
+            retry_at = self._retry_after.get(run_id)
+            if retry_at is not None and time.monotonic() < retry_at:
                 return None
             existing = self._runs.get(run_id)
             if existing is not None:
                 return existing
             initial_config = self.config_values(run_id, context)
+        run: Any | None = None
         try:
             client = self._load_client()
             directory = None
@@ -688,10 +694,18 @@ class WandbExperimentTracker(ExperimentTracker):
             with self._lock:
                 self._runs[run_id] = run
                 self._run_configs[run_id] = initial_config
+                self._retry_after.pop(run_id, None)
             return run
         except Exception as exc:
+            if run is not None:
+                try:
+                    run.finish()
+                except Exception:
+                    release_failed_run_id(run_id)
+            else:
+                release_failed_run_id(run_id)
             with self._lock:
-                self._failed_run_ids.add(run_id)
+                self._retry_after[run_id] = time.monotonic() + _INIT_RETRY_BACKOFF_SECONDS
             logger.warning("W&B initialization failed (%s); training will continue", type(exc).__name__)
             return None
 
@@ -818,6 +832,33 @@ def checkpoint_artifact_name(event: TrainingExperimentEvent) -> str:
     an event without a job."""
     identity = event.training_job_id or f"{event.context.scenario}-commit-{event.context.commit_number}"
     return f"reef-checkpoint-{_artifact_name(identity)}"
+
+
+def release_failed_run_id(run_id: str) -> None:
+    """Release ``run_id`` from an already-running W&B service after a failed ``wandb.init``.
+
+    When ``wandb.init(id=run_id, ...)`` fails after registering the run ID with the W&B service process, the
+    service keeps ``run_id`` marked in use so later retries with the same ID fail with ``run ID ... is in use``.
+    Sending ``inform_finish(run_id)`` over the existing service connection releases it without importing
+    :mod:`wandb` or starting a new service process.
+    """
+    wandb_setup = sys.modules.get("wandb.sdk.wandb_setup")
+    if wandb_setup is None:
+        return
+    singleton = getattr(wandb_setup, "_singleton", None)
+    if singleton is not None and getattr(singleton, "_pid", os.getpid()) != os.getpid():
+        singleton = None
+    if singleton is None:
+        setup_cls = getattr(wandb_setup, "_WandbSetup", None)
+        singleton = getattr(setup_cls, "_instance", None)
+    connection = getattr(singleton, "_connection", None)
+    inform_finish = getattr(connection, "inform_finish", None)
+    if not callable(inform_finish):
+        return
+    try:
+        inform_finish(run_id)
+    except Exception:
+        logger.debug("W&B failed run ID release skipped for %s", run_id, exc_info=True)
 
 
 def release_console_writes() -> None:
