@@ -652,3 +652,57 @@ def test_compute_log_prob_reuses_precomputed_actor_log_probs_and_clears_after_st
     with pytest.raises(RuntimeError, match="boom"):
         actor.train_actor(0, {})
     assert actor.precomputed_actor_log_probs is None
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("with_ref", "with_teacher"), [(True, False), (False, True), (True, True)])
+@pytest.mark.parametrize("offload", [False, True])
+def test_first_worker_hook_sees_the_actor_after_auxiliary_loads(monkeypatch, with_ref, with_teacher, offload):
+    module = _load_train_actor(monkeypatch)
+    worker = object.__new__(module.ReefMegatronTrainRayActor)
+    parts = FakeActor()
+    worker.model, worker.weights_backuper = parts.model, parts.weights_backuper
+    worker.opt_param_scheduler = parts.opt_param_scheduler
+    seen = []
+
+    def switch(tag):
+        if offload:
+            pytest.fail("the worker is asleep")
+        parts._switch_model(tag)
+
+    worker._switch_model = switch
+
+    def initialize(self, args, role, with_ref, with_opd_teacher):
+        self.args = args
+        parts.model["w"].fill_(11)
+        parts.weights_backuper.backup("actor")
+        for load, tag, value in ((with_ref, "ref", 10), (with_opd_teacher, "teacher", 9)):
+            if load:
+                parts.model["w"].fill_(value)
+                parts.weights_backuper.backup(tag)
+        # Slime restores the actor before it sleeps. Access to sleeping weights would fail.
+        if args.offload_train:
+            parts._switch_model("actor")
+        return 1
+
+    def observe(actor):
+        seen.append(float(actor.model["w"][0]))
+
+    monkeypatch.setattr(module.ReefMegatronTrainRayActor.__mro__[1], "init", initialize, raising=False)
+    monkeypatch.setattr(module, "_loss_family_hook", lambda args, name: observe)
+    args = SlimeArguments(
+        offload_train=offload,
+        disable_grad_buffers_cpu_backup=False,
+        disable_param_buffers_cpu_backup=False,
+        train_env_vars={},
+        finetune=True,
+        no_load_optim=True,
+        loss_family="opsd",
+    )
+    worker.init(args, "actor", with_ref=with_ref, with_opd_teacher=with_teacher)
+    if not offload:
+        anchor = opsd_worker.StartingWeights("anchor")
+        anchor.switch_in(parts)
+        anchor.switch_out(parts)
+        assert float(parts.model["w"][0]) == 11
+    assert seen == [11]

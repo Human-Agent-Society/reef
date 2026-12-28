@@ -2315,6 +2315,37 @@ def test_the_component_stamps_a_dotted_family_reference_for_the_workers() -> Non
 
 
 @pytest.mark.unit
+def test_bridge_keeps_the_actor_when_slime_recognizes_its_hf_weights(tmp_path: Path) -> None:
+    actor = tmp_path / "actor"
+    actor.mkdir()
+    (actor / "config.json").write_text('{"model_type": "qwen3"}')
+    reference = str(tmp_path / "reference")
+    args = SimpleNamespace(
+        megatron_to_hf_mode="bridge", load=str(actor), ref_load=reference, hf_checkpoint=str(actor), start_rollout_id=0
+    )
+    startup.use_megatron_bridge_first_start_load(args)
+    assert (args.load, args.ref_load, args.start_rollout_id) == (str(actor), reference, 0)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("mode", ["bridge", "raw"])
+def test_reject_a_reference_substituted_for_an_explicit_actor_before_workers_start(tmp_path, build_calls, mode):
+    job, directory = first_job(tmp_path)
+    actor = tmp_path / "actor"
+    actor.mkdir()
+    (actor / "config.json").write_text('{"model_type": "unsupported"}')
+    args = build_calls["args"]
+    args.megatron_to_hf_mode = mode
+    args.hf_checkpoint = str(actor)
+    args.load = args.ref_load = str(tmp_path / "reference")
+    with pytest.raises(ValueError, match="explicit actor"):
+        start_slime_runner(
+            settings(f"--load={actor}", f"--hf-checkpoint={actor}", f"--ref-load={args.ref_load}"), job, directory
+        )
+    assert "start" not in build_calls["events"]
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("resumable", "ref_load", "expected_load", "expected_rollout_id"),
     [
