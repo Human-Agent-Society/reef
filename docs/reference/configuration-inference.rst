@@ -81,7 +81,7 @@ the section.
        adapter load beside the served one, without a pause of generation.
    * - ``inference.prefix-sharing``
      - boolean
-     - ``false``
+     - ``true``
      - Shares the prefix cache among requests on the same snapshot. ``false`` turns the prefix cache off.
    * - ``inference.handler-config``
      - object
