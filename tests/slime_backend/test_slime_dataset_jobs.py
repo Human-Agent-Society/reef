@@ -639,6 +639,7 @@ def test_fresh_dataset_workers_continue_the_same_prompt_groups_across_epochs(
             for item in stack.component.saved(directory):
                 native = SlimeStart.read(Path(item.path)).rollout_id
                 progress = root.schedule_progress(native)
+                assert native == item.step - 1
                 saved.append((item.step, progress["scheduler_samples"]))
             assert metrics["trained_steps"] == stop
             return records, saved, progress

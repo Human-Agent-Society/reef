@@ -379,6 +379,8 @@ class SlimeJobRunner(SlimeJobs):
             if done < step_count
         ]
         if runs:
+            if self.loaded_rollout_id is None and done and self.critic_only_steps and start.next_rollout_id is None:
+                raise ValueError("resume_step with critic warm-up requires the saved rollout position")
             if type(algorithm).build_rollout_data is SlimeAlgorithm.build_rollout_data:
                 # The policy builder preserves the rows and their token lengths.
                 projection = {
@@ -396,6 +398,9 @@ class SlimeJobRunner(SlimeJobs):
                         0,
                         step_offset=first,
                     )
+            # Warm-up counts rollouts. Neither input batches nor successful updates determine their number.
+            if self.loaded_rollout_id is None and start.next_rollout_id is not None:
+                self.next_rollout_id = start.next_rollout_id
         metrics: dict[str, Any] = {**prepared.metrics, **rollout_metrics}
         self.job_trained_steps = done
         try:
@@ -681,6 +686,8 @@ class SlimeJobRunner(SlimeJobs):
             return started["step"]
         held = SlimeStart.read(Path(saved[-1].path if saved else job.start))
         self.check_held_weights(held.rollout_id, job.start)
+        if held.next_rollout_id is not None:
+            self.next_rollout_id = held.next_rollout_id
         return recorded
 
     def run_slime_loop(

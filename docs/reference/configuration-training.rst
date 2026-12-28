@@ -178,7 +178,10 @@ dynamic filtering, oversampling or a custom rollout function.
 The input step alone cannot restore the learning rate. For a standalone runner, keep the result of
 ``SaveRoot.schedule_progress(rollout_id)`` beside the matching weights. On a fresh worker, call
 ``SaveRoot.write_base_start(schedule_progress=progress)`` before submitting the job. The record carries the
-actor's scheduler sample count and any recipe schedule with its confirmed updates. It can contain zero samples.
+actor's scheduler sample count, any recipe schedule with its confirmed updates, and the next rollout ID.
+An actor can have zero samples after several critic-only rollouts. SAO uses the rollout ID to continue critic
+warm-up. For a positive offset during a run with critic warm-up, supply this record and the matching critic
+weights. Keep the original save interval. One trajectory rollout can span several input batches.
 Set ``--hf-checkpoint`` and ``--load`` to the exported actor. You can set ``--ref-load`` to a separate reference.
 If Slime selects a different checkpoint, the job refuses the startup schedule.
 A fresh start from weights resets Adam and random generator state. Use a full checkpoint to keep optimizer state.

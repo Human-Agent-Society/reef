@@ -166,6 +166,7 @@ def test_weights_only_progress_round_trips_separately_from_weights(tmp_path, sam
     start = SlimeStart.read(path)
     assert start.rollout_id is None
     assert start.scheduler_samples == samples
+    assert start.next_rollout_id == 8
     assert start.schedule_state == state
     assert not fresh.megatron_root.exists()
 
@@ -177,3 +178,13 @@ def test_weights_only_progress_round_trips_separately_from_weights(tmp_path, sam
         storage.complete("job", 7, reward=None, schedule_state=state.advanced(1).to_dict())
     SlimeStart(7, None, {}, state).write(source.rollout_start(7))
     assert source.schedule_progress(7) == progress
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("invalid", [None, True, 0, -1, 1.5, "1"])
+def test_reject_invalid_next_rollout_id_before_writing_a_start(tmp_path, invalid):
+    save = SaveRoot(tmp_path, tmp_path / "megatron")
+    progress = {"scheduler_samples": 0, "schedule_state": None, "next_rollout_id": invalid}
+    with pytest.raises(ValueError, match="next rollout ID"):
+        save.write_base_start(schedule_progress=progress)
+    assert not save.base_start.exists()
