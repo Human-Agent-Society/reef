@@ -273,6 +273,9 @@ def test_a_dataset_checkpoint_keeps_its_reward_after_an_interrupted_save(tmp_pat
             stack.component.run(job, directory)
     stack.component.close()
 
+    # The real driver checks capacity before it loads the job's last rollout.
+    plan = stack.storage.validate_capacity()
+    assert not plan["blocked"], plan["reasons"]
     # A new driver loads the checkpoint that the first driver's workers saved, and records it with its reward.
     restarted = Stack(
         tmp_path,

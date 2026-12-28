@@ -685,3 +685,47 @@ def test_staging_scheduler_progress_leaves_a_failed_native_save_retryable(tmp_pa
         assert storage.check_rollout_owner("job", 1)
         assert checkpoint_storage.saved_progress(root, 1)[0] == retry_samples
     assert not storage.validate_capacity()["blocked"]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("failure", ["tracker", "critic count", "lost acknowledgment"])
+def test_recovery_checks_the_save_receipt_before_admitting_another_rollout(tmp_path, monkeypatch, failure):
+    from reef.train.slime_backend.reef_adapters.megatron.scheduler_resume import save_scheduler_progress
+
+    storage = _storage(tmp_path, critic=True)
+    complete = storage.complete
+
+    def interrupt(*args, **kwargs):
+        if failure == "lost acknowledgment":
+            complete(*args, **kwargs)
+        raise OSError("interrupted publication")
+
+    with storage.admit(rollout_id=1):
+        hf, actor, critic = storage.required_assets(1)
+        _write_bytes(hf, 10)
+        for path, samples in ((actor, 0), (critic, 17)):
+            save_scheduler_progress(path.parent, 1, samples)
+            _write_bytes(path, 10)
+            (path.parent / checkpoint_storage.MEGATRON_TRACKER).write_text("1")
+        monkeypatch.setattr(storage, "complete", interrupt)
+        with pytest.raises(OSError, match="interrupted publication"):
+            storage.record_saved("job", 1, reward=0.75, schedule_state=None)
+
+    restarted = _storage(tmp_path, critic=True)
+    if failure == "tracker":
+        tracker = actor.parent / checkpoint_storage.MEGATRON_TRACKER
+        tracker.write_text("2")
+        with pytest.raises(CheckpointStorageError, match="tracker"):
+            restarted.validate_capacity()
+        tracker.write_text("1")
+    if failure == "critic count":
+        save_scheduler_progress(critic.parent, 1, 18)
+        with pytest.raises(CheckpointStorageError, match="receipt"):
+            restarted.validate_capacity()
+        save_scheduler_progress(critic.parent, 1, 17)
+    assert not restarted.validate_capacity()["blocked"]
+    assert restarted.check_rollout_owner("job", 1)
+    assert checkpoint_storage.saved_progress(actor.parent, 1)[0] == 0
+    count, record = checkpoint_storage.saved_progress(critic.parent, 1)
+    assert count == 17 and record["reward"] == 0.75
+    assert not restarted.validate_capacity()["blocked"]

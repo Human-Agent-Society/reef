@@ -2588,6 +2588,8 @@ def test_recover_confirmed_updates_when_the_native_save_precedes_its_record(tmp_
     stack.component.close()
 
     restarted = stacks(tmp_path, start_rollout_id=1)
+    plan = restarted.storage.validate_capacity()
+    assert not plan["blocked"], plan["reasons"]
     metrics = restarted.component.run(job, directory)
     assert metrics["resumed"] == 1
     assert restarted.group.train_calls == []

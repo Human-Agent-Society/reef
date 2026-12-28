@@ -592,7 +592,7 @@ class SlimeJobRunner(SlimeJobs):
             # The critic's weights and optimizer persist beside the actor's, so the value head survives a restart.
             # No Hugging Face export: the critic never serves.
             self.critic_group.save_model(rollout.rollout_id, force_sync=True)
-        self.storage.complete(
+        self.storage.record_saved(
             job.job_id,
             rollout.rollout_id,
             reward=reward,

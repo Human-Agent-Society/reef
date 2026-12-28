@@ -261,6 +261,7 @@ class CheckpointStorage:
         self.meta_root = self.root / ".reef-retention"
         self.records_root = self.root / RECORDS_DIRECTORY
         self.estimate_path = self.meta_root / "estimate.json"
+        self.receipt_path = self.meta_root / "saved.json"
         self.lock_path = self.meta_root / "storage.lock"
         self._measure = measure or _allocated_bytes
         self._source_measure = (
@@ -333,6 +334,59 @@ class CheckpointStorage:
             raise CheckpointStorageError(f"checkpoint record has the wrong owner or rollout: {path}")
         return True
 
+    def checked_assets(self, rollout_id: int) -> tuple[Path, ...]:
+        """Require the export, actor and any critic due at this save."""
+        assets = self.required_assets(rollout_id)
+        for path in assets:
+            if path.is_symlink() or not path.is_dir():
+                raise CheckpointStorageError(f"checkpoint asset is missing or unsafe: {path}")
+        return assets
+
+    def saved_assets(self, rollout_id: int) -> dict[str, int | None]:
+        """Identify the synchronized export and native saves, including each role's sample count."""
+        export, *iterations = self.checked_assets(rollout_id)
+        assets: dict[str, int | None] = {str(export.relative_to(self.root)): None}
+        for iteration in iterations:
+            root = iteration.parent
+            if (root / MEGATRON_TRACKER).is_symlink() or latest_megatron_iteration(root) != rollout_id:
+                raise CheckpointStorageError(f"tracker does not confirm rollout {rollout_id} in {root}")
+            assets[str(iteration.relative_to(self.root))] = saved_progress(root, rollout_id)[0]
+        return assets
+
+    def record_saved(
+        self, job_id: str, rollout_id: int, *, reward: float | None, schedule_state: Mapping[str, Any] | None
+    ) -> None:
+        """Record the workers' successful synchronous saves while admission holds the storage lock."""
+        receipt = {
+            "job_id": job_id,
+            "rollout_id": rollout_id,
+            "has_optimizer_state": self._saves_optimizer,
+            "assets": self.saved_assets(rollout_id),
+            "reward": _finite_or_none(reward),
+            "schedule_state": schedule_state,
+        }
+        write_json(self.receipt_path, receipt)
+        self.finish_saved(receipt)
+
+    def finish_saved(self, receipt: Mapping[str, Any]) -> None:
+        """Finish catalog publication before capacity checks classify the saved pair as unowned."""
+        rollout_id, job_id = receipt["rollout_id"], receipt["job_id"]
+        if (
+            type(rollout_id) is not int
+            or rollout_id < 0
+            or not isinstance(job_id, str)
+            or not re.fullmatch(r"[A-Za-z0-9_-]+", job_id)
+        ):
+            raise CheckpointStorageError("invalid save receipt identity")
+        if receipt["has_optimizer_state"] is not self._saves_optimizer or receipt["assets"] != self.saved_assets(
+            rollout_id
+        ):
+            raise CheckpointStorageError("checkpoint assets disagree with the save receipt")
+        if not self.check_rollout_owner(job_id, rollout_id):
+            self.complete(job_id, rollout_id, reward=receipt["reward"], schedule_state=receipt["schedule_state"])
+        self.receipt_path.unlink()
+        fsync_dir(self.meta_root)
+
     def complete(
         self,
         job_id: str,
@@ -341,15 +395,10 @@ class CheckpointStorage:
         reward: float | None,
         schedule_state: Mapping[str, Any] | None = None,
     ) -> None:
-        # The critic asset is required at completion time on the rollouts the
-        # critic's cadence saves it — the component saves it before completing —
-        # so a failed critic save cannot be recorded as a durable checkpoint.
-        for path in self.required_assets(rollout_id):
-            if path.is_symlink() or not path.is_dir():
-                raise CheckpointStorageError(f"checkpoint asset is missing or unsafe: {path}")
+        assets = self.checked_assets(rollout_id)
         # The first asset is the HF export. Each native checkpoint owns its own scheduler.
         samples = {}
-        for iteration in self.required_assets(rollout_id)[1:]:
+        for iteration in assets[1:]:
             count, record = saved_progress(iteration.parent, rollout_id)
             if "scheduler_samples" in record and (
                 record.get("job_id") != job_id
@@ -364,7 +413,7 @@ class CheckpointStorage:
                     fsync_dir(iteration)
                     fsync_dir(pending.parent)
                 samples[iteration.parent.name] = count
-        pair_bytes = sum(self._measure(path) for path in self.required_assets(rollout_id))
+        pair_bytes = sum(self._measure(path) for path in assets)
         previous = (read_json(self.estimate_path) or {}).get("bytes", 0)
         previous = previous if isinstance(previous, int) else 0
         write_json(self.estimate_path, {"bytes": max(previous, pair_bytes)})
@@ -450,6 +499,10 @@ class CheckpointStorage:
         self._finish_delete(record)
 
     def _reconcile(self) -> Inventory:
+        if self.receipt_path.is_symlink():
+            raise CheckpointStorageError("unsafe checkpoint save receipt")
+        if (receipt := read_json(self.receipt_path)) is not None:
+            self.finish_saved(receipt)
         records, errors = self._records(allow_deleting=True)
         if errors:
             return records, errors
