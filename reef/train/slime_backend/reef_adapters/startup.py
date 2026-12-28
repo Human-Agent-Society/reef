@@ -17,6 +17,7 @@ import copy
 import io
 import logging
 import os
+import re
 import sys
 import threading
 from collections.abc import Mapping, Sequence
@@ -230,6 +231,22 @@ def use_megatron_bridge_first_start_load(args: SlimeArguments) -> None:
         return
     args.load = first_start_load
     args.start_rollout_id = 0
+
+
+def set_startup_schedule(args: SlimeArguments, samples: int | None) -> None:
+    """Apply external progress only to the HF actor. Slime reads a native checkpoint first if both exist."""
+    if samples is not None:
+        actor = Path(args.load) if args.load else None
+        if (
+            actor is None
+            or not args.hf_checkpoint
+            or actor.resolve() != Path(args.hf_checkpoint).resolve()
+            or not (actor / "config.json").is_file()
+            or (actor / MEGATRON_TRACKER).is_file()
+            or re.fullmatch(r"iter_\d{7}", actor.name)
+        ):
+            raise ValueError("the startup schedule requires the actor weights from --hf-checkpoint")
+    args.reef_startup_scheduler_samples = samples
 
 
 def check_start_checkpoint(args: SlimeArguments, rollout_id: int | None, load_optimizer_state: bool | None) -> bool:

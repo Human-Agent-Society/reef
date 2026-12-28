@@ -30,6 +30,7 @@ class CheckpointStorageError(InternalError, RuntimeError):
 
 #: The file Megatron keeps beside its checkpoints, naming the newest iteration.
 MEGATRON_TRACKER = "latest_checkpointed_iteration.txt"
+SCHEDULER_SAMPLES = "reef_scheduler_samples.txt"
 #: Where the storage keeps a record of each saved rollout, under its checkpoint root.
 RECORDS_DIRECTORY = Path(".reef-retention", "records")
 
@@ -120,6 +121,39 @@ def latest_megatron_iteration(megatron_root: Path) -> int | None:
 def megatron_iteration_path(megatron_root: Path, rollout_id: int) -> Path:
     """The Megatron checkpoint of the saved rollout ``rollout_id`` in ``megatron_root``."""
     return megatron_root / f"iter_{rollout_id:07d}"
+
+
+def saved_progress(root: Path, rollout_id: int) -> tuple[int | None, dict[str, Any]]:
+    """Read the native count, including before the driver can record a completed save.
+
+    Once published, verify the count against the record. The actor and critic can skip different updates.
+    A legacy record without a count cannot establish exact progress for an external start.
+    """
+    directory = megatron_iteration_path(root, rollout_id)
+    path = directory / SCHEDULER_SAMPLES
+    record_path = checkpoint_record_path(root.parent, rollout_id)
+    if directory.is_symlink() or path.is_symlink() or record_path.is_symlink():
+        raise ValueError(f"unsafe scheduler sample count: {path}")
+    try:
+        value = path.read_bytes()
+    except FileNotFoundError:
+        count = None
+    else:
+        if not re.fullmatch(rb"[0-9]+\n?", value):
+            raise ValueError(f"invalid scheduler sample count: {path}")
+        count = int(value)
+    record = read_json(record_path) or {}
+    if "scheduler_samples" in record:
+        counts = record["scheduler_samples"]
+        if (
+            record.get("status") != "COMPLETE"
+            or record.get("rollout_id") != rollout_id
+            or not isinstance(counts, dict)
+            or type(counts.get(root.name)) is not int
+            or counts[root.name] != count
+        ):
+            raise ValueError(f"scheduler sample count disagrees with the published checkpoint: {path}")
+    return count, record
 
 
 def checkpoint_has_optimizer_state(megatron_root: Path, rollout_id: int) -> bool | None:
@@ -281,13 +315,32 @@ class CheckpointStorage:
             raise CheckpointStorageError(f"checkpoint record has the wrong owner or rollout: {path}")
         return True
 
-    def complete(self, job_id: str, rollout_id: int, *, reward: float | None) -> None:
+    def complete(
+        self,
+        job_id: str,
+        rollout_id: int,
+        *,
+        reward: float | None,
+        schedule_state: Mapping[str, Any] | None = None,
+    ) -> None:
         # The critic asset is required at completion time on the rollouts the
         # critic's cadence saves it — the component saves it before completing —
         # so a failed critic save cannot be recorded as a durable checkpoint.
         for path in self.required_assets(rollout_id):
             if path.is_symlink() or not path.is_dir():
                 raise CheckpointStorageError(f"checkpoint asset is missing or unsafe: {path}")
+        # The first asset is the HF export. Each native checkpoint owns its own scheduler.
+        samples = {}
+        for iteration in self.required_assets(rollout_id)[1:]:
+            count, record = saved_progress(iteration.parent, rollout_id)
+            if "scheduler_samples" in record and (
+                record.get("job_id") != job_id
+                or "schedule_state" not in record
+                or record["schedule_state"] != schedule_state
+            ):
+                raise ValueError("the job or recipe schedule differs from the published checkpoint")
+            if count is not None:
+                samples[iteration.parent.name] = count
         pair_bytes = sum(self._measure(path) for path in self.required_assets(rollout_id))
         previous = (read_json(self.estimate_path) or {}).get("bytes", 0)
         previous = previous if isinstance(previous, int) else 0
@@ -303,6 +356,7 @@ class CheckpointStorage:
                 "reward": _finite_or_none(reward),
                 # The next job's workers load the optimizer state only from a checkpoint that holds it.
                 "has_optimizer_state": self._saves_optimizer,
+                **({"scheduler_samples": samples, "schedule_state": schedule_state} if samples else {}),
             },
         )
 

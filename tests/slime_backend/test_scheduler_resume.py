@@ -64,3 +64,27 @@ def test_the_schedule_is_left_alone_when_there_is_nothing_to_restore(
 
     assert restore_scheduler_progress(resume_args(**overrides), start_rollout_id, scheduler) == 0
     assert scheduler.num_steps == loaded_steps
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("samples", [0, 49])
+def test_resume_uses_confirmed_samples_including_partial_batches(tmp_path, samples):
+    iteration = tmp_path / "iter_0000003"
+    iteration.mkdir()
+    (iteration / "reef_scheduler_samples.txt").write_text(f"{samples}\n")
+    args = resume_args(load=str(tmp_path), ckpt_step=3, rollout_batch_size=16)
+    scheduler = _CosineScheduler(2e-6, 2e-7, 160)
+    assert restore_scheduler_progress(args, 4, scheduler) == samples
+    assert scheduler.num_steps == samples
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("value", [b"", b"-1", b"3.5", b"1\n2", b" 4", b"\xff"])
+def test_malformed_counts_do_not_select_the_legacy_estimate(tmp_path, value):
+    iteration = tmp_path / "iter_0000003"
+    iteration.mkdir()
+    (iteration / "reef_scheduler_samples.txt").write_bytes(value)
+    scheduler = _CosineScheduler(2e-6, 2e-7, 128)
+    with pytest.raises(ValueError, match="invalid scheduler"):
+        restore_scheduler_progress(resume_args(load=str(tmp_path)), 4, scheduler)
+    assert scheduler.num_steps == 0

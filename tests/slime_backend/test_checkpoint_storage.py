@@ -615,3 +615,42 @@ def test_preflight_refuses_a_storage_that_cannot_hold_the_next_checkpoint(tmp_pa
     args = slime_args(tmp_path, save_hf=storage.hf_template, save=str(storage.megatron_root))
     with pytest.raises(RuntimeError, match=r"checkpoint storage preflight blocked Slime's start: .*operator-copy"):
         prepare_checkpoint_storage(args, RetentionSettings())
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("corruption", ["missing", "other count", "other critic"])
+def test_a_published_schedule_cannot_fall_back_to_a_rollout_estimate(tmp_path, corruption):
+    from types import SimpleNamespace
+
+    from reef.train.slime_backend.reef_adapters.megatron.scheduler_resume import restore_scheduler_progress
+
+    storage = _storage(tmp_path, critic=True, saves_optimizer=False)
+    hf, actor, critic = storage.required_assets(3)
+    for path in (hf, actor, critic):
+        _write_bytes(path, 10)
+    # The actor skipped an update. The critic trained a partial final batch.
+    (actor / "reef_scheduler_samples.txt").write_text("0\n")
+    (critic / "reef_scheduler_samples.txt").write_text("49\n")
+    storage.complete("job", 3, reward=None)
+    for path, count in [(actor, 0), (critic, 49)]:
+        args = SlimeArguments(
+            load=str(path.parent), no_load_optim=True, finetune=False, ckpt_step=3, rollout_batch_size=16
+        )
+        increments = []
+        scheduler = SimpleNamespace(num_steps=0, step=lambda increment, log=increments: log.append(increment))
+        assert restore_scheduler_progress(args, 4, scheduler) == count
+        assert increments == ([count] if count else [])
+
+    path = critic if corruption == "other critic" else actor
+    record = path / "reef_scheduler_samples.txt"
+    if corruption == "missing":
+        record.unlink()
+    else:
+        record.write_text("0\n" if path == critic else "49\n")
+    args.load = str(path.parent)
+    increments.clear()
+    with pytest.raises(ValueError, match="scheduler"):
+        restore_scheduler_progress(args, 4, scheduler)
+    assert not increments
+    with pytest.raises(ValueError, match="scheduler"):
+        storage.complete("job", 3, reward=None)

@@ -65,12 +65,17 @@ class SlimeStart:
     objective: str | None
     algorithm_state: Mapping[str, Any]
     schedule_state: LearningRateScheduleState | None
+    scheduler_samples: int | None = None
 
     def __post_init__(self) -> None:
         if self.rollout_id is not None and (
             isinstance(self.rollout_id, bool) or not isinstance(self.rollout_id, int) or self.rollout_id < 0
         ):
             raise ValueError("SlimeStart.rollout_id must be a non-negative int or None")
+        if self.scheduler_samples is not None and (
+            self.rollout_id is not None or type(self.scheduler_samples) is not int or self.scheduler_samples < 0
+        ):
+            raise ValueError("only startup weights can carry a nonnegative scheduler sample count")
         check_objective_state(self.objective, self.algorithm_state, "SlimeStart")
         check_schedule_state(self.schedule_state, "SlimeStart.schedule_state")
 
@@ -81,6 +86,7 @@ class SlimeStart:
                 "rollout_id": self.rollout_id,
                 "objective": self.objective,
                 "algorithm_state": dict(self.algorithm_state),
+                **({} if self.scheduler_samples is None else {"scheduler_samples": self.scheduler_samples}),
                 "schedule_state": None if self.schedule_state is None else self.schedule_state.to_dict(),
             },
         )
@@ -97,6 +103,7 @@ class SlimeStart:
             value["objective"],
             value["algorithm_state"],
             None if schedule is None else LearningRateScheduleState.from_dict(schedule),
+            value.get("scheduler_samples"),
         )
 
     def state_for(self, objective: str) -> Mapping[str, Any]:

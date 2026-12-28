@@ -41,13 +41,14 @@ from reef.train.slime_backend.jobs import (
 )
 from reef.train.slime_backend.objectives.base import SlimeAlgorithm
 from reef.train.slime_backend.objectives.loss_families import loss_family_reference, resolve_loss_family
+from reef.train.slime_backend.objectives.native import SLIME_SYNC_ROLLOUT_PATH
 from reef.train.slime_backend.objectives.score_centering import ScoreCentering, settings_from_args
 from reef.train.slime_backend.parameters import SlimeJobParameters
 from reef.train.slime_backend.preparation import prepare_slime_job, slime_payload_steps, to_slime_rollout_data
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 from reef.train.slime_backend.reef_adapters.batches import WORKER_SWITCH_KEY, TrainingBatchProcessor
 from reef.train.slime_backend.reef_adapters.preflight import prepare_checkpoint_storage
-from reef.train.slime_backend.reef_adapters.startup import job_runtime_env, load_start_checkpoint
+from reef.train.slime_backend.reef_adapters.startup import job_runtime_env, load_start_checkpoint, set_startup_schedule
 from reef.train.slime_backend.reef_adapters.train_groups import (
     DEFAULT_TRAIN_TIMEOUT_S,
     SlimeTrainGroup,
@@ -311,7 +312,9 @@ class SlimeJobRunner(SlimeJobs):
     def run(self, job: TrainingJob, directory: Path) -> Mapping[str, Any]:
         parameters = self.job_parameters(job.parameters, is_submitted=True)
         if parameters.dataset is not None:
-            return self.run_dataset(job, directory, parameters.dataset, parameters.save_interval)
+            return self.run_dataset(
+                job, directory, parameters.dataset, parameters.save_interval, parameters.resume_step
+            )
         if parameters.harbor is not None:
             return self.run_task_job(job, directory, parameters.harbor, parameters.save_interval)
         start = SlimeStart.read(Path(job.start))
@@ -347,6 +350,8 @@ class SlimeJobRunner(SlimeJobs):
         next_state = dict(prepared.next_algorithm_state)
         payload = prepared.payload
         if payload is None:
+            if parameters.resume_step:
+                raise ValueError("resume_step exceeds the empty training plan")
             # The objective skipped the job's data: the job saves no checkpoint.
             return {**prepared.metrics, **rollout_metrics, "trained_steps": 0}
         algorithm = self.algorithm
@@ -358,12 +363,21 @@ class SlimeJobRunner(SlimeJobs):
             schedule_state = resolve_learning_rate_schedule_state(
                 start.schedule_state, parameters.learning_rate_schedule
             )
+            if parameters.resume_step and schedule_state != start.schedule_state:
+                raise ValueError("resume_step requires the original recipe schedule progress")
         if schedule_state is not None and self.args.decoupled_lr is not None:
             raise RuntimeError("a job's learning_rate_schedule cannot drive --decoupled-lr parameter groups")
         step_count = len(payload["external_step_sizes"])
         interval = parameters.save_interval or step_count
-        done = saved[-1].step if saved else 0
-        runs = [(first, min(first + interval, step_count)) for first in range(done, step_count, interval)]
+        done = saved[-1].step if saved else parameters.resume_step
+        if done > step_count:
+            raise ValueError(f"resume_step {done} exceeds the plan of {step_count} batches")
+        # Keep the original checkpoint boundaries even when the cursor falls inside an interval.
+        runs = [
+            (max(first, done), min(first + interval, step_count))
+            for first in range(done - done % interval, step_count, interval)
+            if done < step_count
+        ]
         if runs:
             if type(algorithm).build_rollout_data is SlimeAlgorithm.build_rollout_data:
                 # The policy builder preserves the rows and their token lengths.
@@ -405,9 +419,14 @@ class SlimeJobRunner(SlimeJobs):
                     owned = self.storage.check_rollout_owner(job.job_id, rollout.rollout_id)
                     # The workers hold the trained rollout, also when the recording of its checkpoint fails.
                     self.job_trained_steps = last
-                    schedule_state = self.recovered_schedule(rollout, owned)
+                    schedule_state = self.recovered_schedule(rollout, owned, started)
                     rewards = to_slime_rollout_data(dict(steps), algorithm)["rewards"]
-                    self.storage.complete(job.job_id, rollout.rollout_id, reward=math.fsum(rewards) / len(rewards))
+                    self.storage.complete(
+                        job.job_id,
+                        rollout.rollout_id,
+                        reward=math.fsum(rewards) / len(rewards),
+                        schedule_state=None if schedule_state is None else schedule_state.to_dict(),
+                    )
                     self.record_rollout(directory, rollout, schedule_state, {})
                     metrics.update(rollout_id=rollout.rollout_id, resumed=1)
                 else:
@@ -428,20 +447,31 @@ class SlimeJobRunner(SlimeJobs):
         metrics["trained_steps"] = self.job_trained_steps
         return metrics
 
-    def recovered_schedule(self, rollout: SlimeRound, owned: bool) -> LearningRateScheduleState | None:
-        """Read a confirmed start for this rollout, or use the planned count if no start was written."""
+    def recovered_schedule(
+        self, rollout: SlimeRound, owned: bool, started: Mapping[str, Any]
+    ) -> LearningRateScheduleState | None:
+        """Use the confirmed schedule from the start or the intent recorded before the native save."""
         start_dir = self.starts_root / f"rollout_{rollout.rollout_id}"
         path = start_dir / START_STATE
         if self.starts_root.is_symlink() or start_dir.is_symlink() or path.is_symlink():
             raise RuntimeError(f"checkpoint start is unsafe: {path}")
-        if not path.exists():
+        confirmed = None
+        if "schedule_state" in started:
+            confirmed = LearningRateScheduleState.from_dict(started["schedule_state"])
+        if path.exists():
+            if not owned or not path.is_file():
+                raise RuntimeError(f"checkpoint start has no matching storage record: {path}")
+            start = SlimeStart.read(start_dir)
+            if (start.rollout_id, start.objective) != (rollout.rollout_id, rollout.objective):
+                raise RuntimeError(f"checkpoint start has the wrong rollout or objective: {path}")
+            recovered = start.schedule_state
+            if confirmed is not None and confirmed != recovered:
+                raise RuntimeError(f"checkpoint start disagrees with the confirmed schedule: {path}")
+        elif confirmed is not None:
+            recovered = confirmed
+        else:
+            # Legacy drivers did not persist the rank consensus before saving.
             return rollout.next_schedule
-        if not owned or not path.is_file():
-            raise RuntimeError(f"checkpoint start has no matching storage record: {path}")
-        start = SlimeStart.read(start_dir)
-        if (start.rollout_id, start.objective) != (rollout.rollout_id, rollout.objective):
-            raise RuntimeError(f"checkpoint start has the wrong rollout or objective: {path}")
-        recovered = start.schedule_state
         if rollout.schedule_state is None:
             if recovered is None:
                 return None
@@ -530,6 +560,16 @@ class SlimeJobRunner(SlimeJobs):
                     if completed_steps:
                         rates = rollout.schedule_state.learning_rates(completed_steps)
                         metrics.update(learning_rate_metrics(rates, saved_schedule))
+            if saved_schedule is not None:
+                # A restart can see Megatron's tracker before it sees the start or the retention record.
+                write_json(
+                    directory / ROLLOUT_FILE,
+                    {
+                        "rollout_id": rollout.rollout_id,
+                        "step": rollout.step,
+                        "schedule_state": saved_schedule.to_dict(),
+                    },
+                )
             rewards = rollout_data["rewards"]
             self.save_rollout(job, directory, rollout, saved_schedule, metrics, math.fsum(rewards) / len(rewards))
         return saved_schedule
@@ -552,16 +592,33 @@ class SlimeJobRunner(SlimeJobs):
             # The critic's weights and optimizer persist beside the actor's, so the value head survives a restart.
             # No Hugging Face export: the critic never serves.
             self.critic_group.save_model(rollout.rollout_id, force_sync=True)
-        self.storage.complete(job.job_id, rollout.rollout_id, reward=reward)
+        self.storage.complete(
+            job.job_id,
+            rollout.rollout_id,
+            reward=reward,
+            schedule_state=None if schedule_state is None else schedule_state.to_dict(),
+        )
         self.record_rollout(directory, rollout, schedule_state, metrics)
 
     def run_dataset(
-        self, job: TrainingJob, directory: Path, settings: DatasetSettings, save_interval: int | None
+        self,
+        job: TrainingJob,
+        directory: Path,
+        settings: DatasetSettings,
+        save_interval: int | None,
+        resume_step: int = 0,
     ) -> Mapping[str, Any]:
         """Train a dataset job with Slime's own loop: ``epochs`` passes over the dataset, in rollouts that Slime generates."""
         if self.rollout_group is None:
             raise RuntimeError("a dataset job rolls out on Slime's serving session, which this runner lacks")
-        done = self.resume_slime_loop(job, directory)
+        if resume_step and (
+            self.args.rollout_function_path != SLIME_SYNC_ROLLOUT_PATH
+            or self.args.partial_rollout
+            or self.args.dynamic_sampling_filter_path
+            or self.args.over_sampling_batch_size not in (None, self.args.rollout_batch_size)
+        ):
+            raise ValueError("resume_step requires a fixed number of prompts per rollout")
+        done = self.resume_slime_loop(job, directory) or resume_step
         write_json(
             self.root / DATASET_FILE,
             {"job_id": job.job_id, "path": str(settings.path), "skip_rollouts": done, "token": uuid.uuid4().hex},
@@ -569,6 +626,8 @@ class SlimeJobRunner(SlimeJobs):
         total = self.rollout_group.rollouts_per_epoch() * settings.epochs
         if total == 0:
             raise ValueError(f"the dataset {settings.path} holds fewer prompts than one rollout batch")
+        if done > total:
+            raise ValueError(f"resume_step {done} exceeds the plan of {total} rollouts")
         return {"dataset_rollouts": total, **self.run_slime_loop(job, directory, done, total, save_interval)}
 
     def run_task_job(
@@ -658,8 +717,8 @@ class SlimeJobRunner(SlimeJobs):
             raise RuntimeError("Slime's own loop rolls out on the serving session, which this runner lacks")
         interval = save_interval or total
         metrics: dict[str, Any] = {}
-        if done:
-            previous_metrics = self.saved(directory)[-1].metrics
+        if done and (saved := self.saved(directory)):
+            previous_metrics = saved[-1].metrics
             if "rollout/raw_reward" in previous_metrics:
                 metrics["rollout/raw_reward"] = previous_metrics["rollout/raw_reward"]
         results_offset = 0
@@ -817,9 +876,10 @@ class SlimeWorkers:
         family = objective_loss_family(parameters.objective)
         args, loss_family_config, retention = job_slime_arguments(settings, family, parameters)
         storage = prepare_checkpoint_storage(args, retention)
-        load_start_checkpoint(
-            args, continued_rollout_id(job, directory, storage.megatron_root), parameters.load_optimizer_state
-        )
+        selected = continued_rollout_id(job, directory, storage.megatron_root)
+        load_start_checkpoint(args, selected, parameters.load_optimizer_state)
+        if selected is None:
+            set_startup_schedule(args, SlimeStart.read(Path(job.start)).scheduler_samples)
         with_engines = serving and bool(args.rollout_num_gpus)
         runtime_env = job_runtime_env()
         if with_engines:

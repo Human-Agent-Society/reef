@@ -14,10 +14,12 @@ when it runs.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
 from reef.storage.data.training_job import TrainingJob
+from reef.train.learning_rate import LearningRateScheduleState
 from reef.train.local_jobs import LocalJobComponent
 from reef.train.slime_backend.arguments import NO_ROLLOUT_ENGINES, OptionValue, slime_arguments
 from reef.train.slime_backend.checkpoints import SlimeStart
@@ -27,6 +29,7 @@ from reef.train.slime_backend.reef_adapters.training_job.storage import (
     MEGATRON_TRACKER,
     checkpoint_record_path,
     megatron_iteration_path,
+    saved_progress,
 )
 from reef.train.slime_backend.settings import SlimeSettings
 
@@ -94,9 +97,36 @@ class SaveRoot:
         """The backend's record of the saved rollout ``rollout_id``."""
         return checkpoint_record_path(self.root, rollout_id)
 
-    def write_base_start(self) -> Path:
-        """Write the start of the startup weights, which a first job continues, and return it."""
-        SlimeStart(None, None, {}, None).write(self.base_start)
+    def schedule_progress(self, rollout_id: int) -> dict[str, object]:
+        """Return the exact counters to keep beside a weights-only export. Reject a missing native count."""
+        start = SlimeStart.read(self.rollout_start(rollout_id))
+        if start.rollout_id != rollout_id:
+            raise ValueError("the start names a different rollout")
+        samples, record = saved_progress(self.megatron_root, rollout_id)
+        if samples is None or "scheduler_samples" not in record:
+            raise ValueError("the checkpoint has no published scheduler sample count")
+        schedule = None if start.schedule_state is None else start.schedule_state.to_dict()
+        if "schedule_state" not in record or record["schedule_state"] != schedule:
+            raise ValueError("the recipe schedule disagrees with the published checkpoint")
+        return {"scheduler_samples": samples, "schedule_state": schedule}
+
+    def write_base_start(self, *, schedule_progress: Mapping[str, object] | None = None) -> Path:
+        """Start from weights. With progress from the same export, continue its schedules on fresh workers."""
+        samples = None
+        schedule = None
+        if schedule_progress is not None:
+            if set(schedule_progress) != {"scheduler_samples", "schedule_state"}:
+                raise ValueError("invalid schedule progress fields")
+            count = schedule_progress["scheduler_samples"]
+            if type(count) is not int or count < 0:
+                raise ValueError("invalid scheduler sample count")
+            samples = count
+            state = schedule_progress["schedule_state"]
+            if state is not None:
+                if not isinstance(state, Mapping) or set(state) != {"schedule", "completed_steps"}:
+                    raise ValueError("invalid recipe schedule state")
+                schedule = LearningRateScheduleState.from_dict(state)
+        SlimeStart(None, None, {}, schedule, samples).write(self.base_start)
         return self.base_start
 
 
