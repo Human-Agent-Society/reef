@@ -118,9 +118,10 @@ class SaveRoot:
         if schedule_progress is not None:
             if set(schedule_progress) != {"scheduler_samples", "schedule_state", "next_rollout_id"}:
                 raise ValueError("invalid schedule progress fields")
-            next_rollout_id = schedule_progress["next_rollout_id"]
-            if type(next_rollout_id) is not int or next_rollout_id < 1:
+            position = schedule_progress["next_rollout_id"]
+            if type(position) is not int or position < 1:
                 raise ValueError("invalid next rollout ID")
+            next_rollout_id = position
             count = schedule_progress["scheduler_samples"]
             if type(count) is not int or count < 0:
                 raise ValueError("invalid scheduler sample count")
