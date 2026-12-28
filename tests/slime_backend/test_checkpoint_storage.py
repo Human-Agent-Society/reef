@@ -654,3 +654,34 @@ def test_a_published_schedule_cannot_fall_back_to_a_rollout_estimate(tmp_path, c
     assert not increments
     with pytest.raises(ValueError, match="scheduler"):
         storage.complete("job", 3, reward=None)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("retry_samples", [None, 0])
+def test_staging_scheduler_progress_leaves_a_failed_native_save_retryable(tmp_path, retry_samples):
+    from reef.train.slime_backend.reef_adapters.megatron.scheduler_resume import save_scheduler_progress
+
+    storage = _completed_storage(tmp_path, [None], saves_optimizer=False)
+    root = storage.megatron_root
+    with storage.admit(rollout_id=1):
+        save_scheduler_progress(root, 1, 16)
+        # The writer stops before Megatron creates its iteration directory.
+    with storage.admit(rollout_id=1) as plan:
+        assert not plan["blocked"]
+        # Some writers, including stateless Adam, do not stage a scheduler count.
+        if retry_samples is not None:
+            save_scheduler_progress(root, 1, retry_samples)
+        hf, iteration = storage.pair_paths(1)
+        _write_bytes(hf, 10)
+        _write_bytes(iteration, 10)
+        if retry_samples is not None:
+            with pytest.raises(ValueError, match="tracker"):
+                storage.complete("job", 1, reward=None)
+            assert not storage.check_rollout_owner("job", 1)
+        (root / checkpoint_storage.MEGATRON_TRACKER).write_text("1")
+        # A fresh worker can load the native save before the driver records its completion.
+        assert checkpoint_storage.saved_progress(root, 1) == (retry_samples, {})
+        storage.complete("job", 1, reward=None)
+        assert storage.check_rollout_owner("job", 1)
+        assert checkpoint_storage.saved_progress(root, 1)[0] == retry_samples
+    assert not storage.validate_capacity()["blocked"]

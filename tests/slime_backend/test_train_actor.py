@@ -666,10 +666,12 @@ def test_save_persists_scheduler_samples_before_native_publication(
     tmp_path, monkeypatch, rank, stateless, save_optim, expected
 ):
     module = _load_train_actor(monkeypatch)
-    path = tmp_path / "iter_0000007" / "reef_scheduler_samples.txt"
+    from reef.train.slime_backend.reef_adapters.training_job.storage import saved_progress
+
+    root = tmp_path / "megatron"
     actor = object.__new__(module.ReefMegatronTrainRayActor)
     actor.args = Namespace(
-        save=str(tmp_path),
+        save=str(root),
         no_save_optim=not save_optim,
         debug_rollout_only=False,
         rank=rank,
@@ -679,7 +681,11 @@ def test_save_persists_scheduler_samples_before_native_publication(
 
     def publish(self, rollout_id, force_sync):
         assert rollout_id == 7 and force_sync
-        assert (path.read_text() if path.exists() else None) == ("49\n" if expected else None)
+        iteration = root / "iter_0000007"
+        iteration.mkdir(parents=True)
+        (iteration / "weights.distcp").write_bytes(b"weights")
+        (root / "latest_checkpointed_iteration.txt").write_text("7")
+        assert saved_progress(root, 7)[0] == (49 if expected else None)
         raise OSError("interrupted native save")
 
     monkeypatch.setattr(module.ReefMegatronTrainRayActor.__mro__[1], "save_model", publish, raising=False)

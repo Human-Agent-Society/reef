@@ -620,8 +620,8 @@ def test_fresh_dataset_workers_continue_the_same_prompt_groups_across_epochs(
                 return result
 
             def checkpoint(rollout_id, force_sync):
-                save(rollout_id, force_sync)
                 save_scheduler_progress(root.megatron_root, rollout_id, samples)
+                save(rollout_id, force_sync)
 
             monkeypatch.setattr(stack.group, "async_train", update)
             monkeypatch.setattr(stack.group, "save_model", checkpoint)

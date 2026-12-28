@@ -123,6 +123,21 @@ def megatron_iteration_path(megatron_root: Path, rollout_id: int) -> Path:
     return megatron_root / f"iter_{rollout_id:07d}"
 
 
+def pending_scheduler_path(root: Path, rollout_id: int) -> Path:
+    """Keep rank zero's count outside Megatron's save target until the native save completes."""
+    return root.parent / RECORDS_DIRECTORY.parent / f"{root.name}-{rollout_id}.samples"
+
+
+def read_scheduler_count(path: Path) -> int | None:
+    try:
+        value = path.read_bytes()
+    except FileNotFoundError:
+        return None
+    if not re.fullmatch(rb"[0-9]+\n?", value):
+        raise ValueError(f"invalid scheduler sample count: {path}")
+    return int(value)
+
+
 def saved_progress(root: Path, rollout_id: int) -> tuple[int | None, dict[str, Any]]:
     """Read the native count, including before the driver can record a completed save.
 
@@ -132,17 +147,16 @@ def saved_progress(root: Path, rollout_id: int) -> tuple[int | None, dict[str, A
     directory = megatron_iteration_path(root, rollout_id)
     path = directory / SCHEDULER_SAMPLES
     record_path = checkpoint_record_path(root.parent, rollout_id)
-    if directory.is_symlink() or path.is_symlink() or record_path.is_symlink():
+    pending = pending_scheduler_path(root, rollout_id)
+    if any(item.is_symlink() for item in (directory, path, record_path, pending.parent, pending)):
         raise ValueError(f"unsafe scheduler sample count: {path}")
-    try:
-        value = path.read_bytes()
-    except FileNotFoundError:
-        count = None
-    else:
-        if not re.fullmatch(rb"[0-9]+\n?", value):
-            raise ValueError(f"invalid scheduler sample count: {path}")
-        count = int(value)
     record = read_json(record_path) or {}
+    # Read the staged file first. If the driver already moved it, read its final location.
+    count = None if record else read_scheduler_count(pending)
+    if count is None:
+        count = read_scheduler_count(path)
+    elif not directory.is_dir() or latest_megatron_iteration(root) != rollout_id:
+        raise ValueError("Megatron's tracker has not confirmed the staged scheduler sample count")
     if "scheduler_samples" in record:
         counts = record["scheduler_samples"]
         if (
@@ -295,6 +309,10 @@ class CheckpointStorage:
                     self._delete(catalog.pop(int(candidate)))
                 inventory = list(catalog.values()), errors
                 plan = self._plan(active, inventory)
+            if not plan["blocked"]:
+                # A previous attempt may have staged a count without starting a native save.
+                for iteration in self.required_assets(rollout_id)[1:]:
+                    pending_scheduler_path(iteration.parent, rollout_id).unlink(missing_ok=True)
             yield plan
 
     def check_rollout_owner(self, job_id: str, rollout_id: int) -> bool:
@@ -340,6 +358,11 @@ class CheckpointStorage:
             ):
                 raise ValueError("the job or recipe schedule differs from the published checkpoint")
             if count is not None:
+                pending = pending_scheduler_path(iteration.parent, rollout_id)
+                if not record and pending.exists():
+                    os.replace(pending, iteration / SCHEDULER_SAMPLES)
+                    fsync_dir(iteration)
+                    fsync_dir(pending.parent)
                 samples[iteration.parent.name] = count
         pair_bytes = sum(self._measure(path) for path in self.required_assets(rollout_id))
         previous = (read_json(self.estimate_path) or {}).get("bytes", 0)

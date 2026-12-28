@@ -6,22 +6,16 @@ from pathlib import Path
 from typing import Any
 
 from reef.storage.durable_files import mkdir_durable, write_text
-from reef.train.slime_backend.reef_adapters.training_job.storage import (
-    SCHEDULER_SAMPLES,
-    megatron_iteration_path,
-    saved_progress,
-)
+from reef.train.slime_backend.reef_adapters.training_job.storage import pending_scheduler_path, saved_progress
 
 
 def save_scheduler_progress(root: Path, rollout_id: int, count: int) -> None:
     """Write before rank zero enters Megatron's save and publishes its iteration tracker."""
     if type(count) is not int or count < 0:
         raise ValueError("invalid scheduler sample count")
-    directory = megatron_iteration_path(root, rollout_id)
-    if directory.is_symlink():
-        raise ValueError(f"unsafe scheduler checkpoint directory: {directory}")
-    mkdir_durable(directory)
-    write_text(directory / SCHEDULER_SAMPLES, f"{count}\n")
+    pending = pending_scheduler_path(root, rollout_id)
+    mkdir_durable(pending.parent)
+    write_text(pending, f"{count}\n")
 
 
 def scheduler_samples_to_restore(args: Any, start_rollout_id: int, scheduler: Any) -> int:

@@ -147,6 +147,9 @@ def test_weights_only_progress_round_trips_separately_from_weights(tmp_path, sam
     with pytest.raises(ValueError, match="sample count"):
         source.schedule_progress(7)
     save_scheduler_progress(source.megatron_root, 7, samples)
+    source.megatron_checkpoint(7).mkdir(parents=True)
+    (source.megatron_checkpoint(7) / "weights.distcp").write_bytes(b"weights")
+    source.megatron_tracker.write_text("7")
     # A native iteration can exist before the driver records a complete recovery pair.
     with pytest.raises(ValueError, match="published"):
         source.schedule_progress(7)

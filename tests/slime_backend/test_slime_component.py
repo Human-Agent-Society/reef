@@ -2729,8 +2729,8 @@ def test_fresh_trajectory_workers_replay_inputs_and_confirmed_schedule(tmp_path,
             return train(*args, **kwargs)
 
         def checkpoint(rollout_id, force_sync):
-            save(rollout_id, force_sync)
             save_scheduler_progress(root.megatron_root, rollout_id, samples)
+            save(rollout_id, force_sync)
 
         monkeypatch.setattr(stack.group, "async_train", train_step)
         monkeypatch.setattr(stack.group, "save_model", checkpoint)
