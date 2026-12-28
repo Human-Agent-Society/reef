@@ -688,8 +688,19 @@ def test_staging_scheduler_progress_leaves_a_failed_native_save_retryable(tmp_pa
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("failure", ["tracker", "critic count", "lost acknowledgment"])
-def test_recovery_checks_the_save_receipt_before_admitting_another_rollout(tmp_path, monkeypatch, failure):
+@pytest.mark.parametrize(
+    ("failure", "actor_samples", "critic_samples"),
+    [
+        ("tracker", 0, 17),
+        ("critic count", 0, 17),
+        ("lost acknowledgment", 0, 17),
+        ("lost acknowledgment", None, 17),
+        ("lost acknowledgment", 0, None),
+    ],
+)
+def test_recovery_checks_the_save_receipt_before_admitting_another_rollout(
+    tmp_path, monkeypatch, failure, actor_samples, critic_samples
+):
     from reef.train.slime_backend.reef_adapters.megatron.scheduler_resume import save_scheduler_progress
 
     storage = _storage(tmp_path, critic=True)
@@ -703,8 +714,9 @@ def test_recovery_checks_the_save_receipt_before_admitting_another_rollout(tmp_p
     with storage.admit(rollout_id=1):
         hf, actor, critic = storage.required_assets(1)
         _write_bytes(hf, 10)
-        for path, samples in ((actor, 0), (critic, 17)):
-            save_scheduler_progress(path.parent, 1, samples)
+        for path, samples in ((actor, actor_samples), (critic, critic_samples)):
+            if samples is not None:
+                save_scheduler_progress(path.parent, 1, samples)
             _write_bytes(path, 10)
             (path.parent / checkpoint_storage.MEGATRON_TRACKER).write_text("1")
         monkeypatch.setattr(storage, "complete", interrupt)
@@ -725,7 +737,14 @@ def test_recovery_checks_the_save_receipt_before_admitting_another_rollout(tmp_p
         save_scheduler_progress(critic.parent, 1, 17)
     assert not restarted.validate_capacity()["blocked"]
     assert restarted.check_rollout_owner("job", 1)
-    assert checkpoint_storage.saved_progress(actor.parent, 1)[0] == 0
+    assert checkpoint_storage.saved_progress(actor.parent, 1)[0] == actor_samples
     count, record = checkpoint_storage.saved_progress(critic.parent, 1)
-    assert count == 17 and record["reward"] == 0.75
+    assert count == critic_samples and record["reward"] == 0.75
     assert not restarted.validate_capacity()["blocked"]
+
+    # A role that published no count cannot acquire one after the receipt was cleared.
+    if actor_samples is None or critic_samples is None:
+        missing = actor if actor_samples is None else critic
+        (missing / "reef_scheduler_samples.txt").write_text("0\n")
+        with pytest.raises(ValueError, match="scheduler"):
+            checkpoint_storage.saved_progress(missing.parent, 1)

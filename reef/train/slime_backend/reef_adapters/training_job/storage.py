@@ -163,8 +163,9 @@ def saved_progress(root: Path, rollout_id: int) -> tuple[int | None, dict[str, A
             record.get("status") != "COMPLETE"
             or record.get("rollout_id") != rollout_id
             or not isinstance(counts, dict)
-            or type(counts.get(root.name)) is not int
-            or counts[root.name] != count
+            # Stateless Adam can own just one role. Its count must be absent from both places.
+            or (root.name in counts and type(counts[root.name]) is not int)
+            or counts.get(root.name) != count
         ):
             raise ValueError(f"scheduler sample count disagrees with the published checkpoint: {path}")
     return count, record
