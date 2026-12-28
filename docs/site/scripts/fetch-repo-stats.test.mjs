@@ -28,7 +28,16 @@ function fixture(context) {
       } else if (path.endsWith("/contributors")) {
         data = [user];
       } else if (path.endsWith("/commits")) {
-        data = [{ commit: { committer: { date: mergedAt } } }];
+        const fullPages = Number(process.env.STATS_COMMIT_PAGES ?? "");
+        if (!Number.isInteger(fullPages) || fullPages < 1) {
+          data = [{ commit: { committer: { date: mergedAt } } }];
+        } else {
+          const page = Number(new URL(url).searchParams.get("page") ?? "1");
+          const day = new Date(new URL(url).searchParams.get("since")).toISOString().slice(0, 10);
+          data = page <= fullPages
+            ? Array.from({ length: 100 }, () => ({ commit: { committer: { date: day } } }))
+            : [];
+        }
       } else if (path.startsWith("/search/")) {
         data = { total_count: process.env.STATS_FAILURE ? 352 : 351, items: [pull] };
       } else {
@@ -40,10 +49,10 @@ function fixture(context) {
   return {
     target: join(directory, "lib/repo-stats.generated.json"),
     cache: join(directory, ".next/cache/repo-stats.json"),
-    run(failure = "", lifecycle = "prebuild") {
+    run(failure = "", lifecycle = "prebuild", extraEnv = {}) {
       return spawnSync(process.execPath, ["--import", pathToFileURL(hook).href, script], {
         encoding: "utf8",
-        env: { ...process.env, GITHUB_TOKEN: "test-token", STATS_FAILURE: failure, npm_lifecycle_event: lifecycle },
+        env: { ...process.env, GITHUB_TOKEN: "test-token", STATS_FAILURE: failure, npm_lifecycle_event: lifecycle, ...extraEnv },
       });
     },
   };
@@ -97,4 +106,12 @@ test("development can start offline, but its partial snapshot cannot pass a prod
   assert.equal(existsSync(site.cache), false);
   assert.notEqual(site.run("all").status, 0);
   assert.equal(readFileSync(site.target, "utf8"), previous);
+});
+
+test("the commit walk keeps counting past four full pages of commits", (context) => {
+  const site = fixture(context);
+  const result = site.run("", "prebuild", { STATS_COMMIT_PAGES: "6" });
+  assert.equal(result.status, 0, result.stderr);
+  const stats = JSON.parse(readFileSync(site.target, "utf8"));
+  assert.equal(stats.commitsByDay.reduce((sum, day) => sum + day.count, 0), 600);
 });
