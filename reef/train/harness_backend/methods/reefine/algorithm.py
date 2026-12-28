@@ -11,9 +11,9 @@ harness, or learn one skill from the job's traces.
 3. Leave the changed tree in ``harness/`` and say what the job did in plain text: why nothing changed, the
    design with its How to use paragraph, and the review.
 
-The other services give the job its input and decide on its result. The samples service makes each trace from
-one report, control puts the request and the traces into the job, and the publication policy decides whether
-the tree is kept (the recipe names the classes).
+The other services give the job its input and decide on its result. Each trace is one trajectory of the request,
+control puts the request and the traces into the job, and the job's publication policy decides
+whether the tree is kept.
 """
 
 from __future__ import annotations
@@ -36,14 +36,14 @@ class ReefineMethod(HarnessAlgorithm):
     """Reefine's job: a request answered with a change, or one skill learned from the job's failing traces.
 
     Values: ``trial_timeout_s`` > 0 bounds each trial of the coding agent. It
-    is the one key of the method's config (``evolution.method.config``).
+    is the one key of the method's config (``parameters.algorithm_options`` of a training request).
     The method runs the deployment's coding agent (``runs_agent``) on a
     request job on pi, and answers every request with the served model's
     text when the deployment configures no agent (``runs_without_agent``).
     The agent's trials reach the deployment's multimodal gateway
     (``Services.multimodal``).
-    Purpose: a recipe names it as ``evolution.method: reefine``, as the
-    Reefine example's recipe does. The backend calls ``run`` once per job.
+    Purpose: a training request names it as its objective, ``reefine``, as the
+    Reefine recipe's requests do. The backend calls ``run`` once per job.
     """
 
     runs_agent = True
@@ -58,7 +58,7 @@ class ReefineMethod(HarnessAlgorithm):
     def from_config(cls, config: Mapping[str, Any]) -> Self:
         if "multimodal" in config:
             raise PluginConfigError(
-                "evolution.method.config.multimodal is a setting of the deployment, not of the recipe: remove it, and "
+                "algorithm_options.multimodal is a setting of the deployment, not of the job: remove it, and "
                 "set harness.multimodal in the deployment file"
             )
         unknown = sorted(str(key) for key in config if key != "trial_timeout_s")
@@ -71,15 +71,15 @@ class ReefineMethod(HarnessAlgorithm):
 
     def run(self, job: HarnessJob) -> None:
         workspace, services = job.workspace, job.services
-        # Step 1: read the job. The head tree, one trace for each report of the job (samples: ReportSamples),
-        # the person's request when the job has one (control: TraceJobData), and the adapter of the tree.
+        # Step 1: read the job. The head tree, one trace for each trajectory of the job,
+        # the person's request when the job has one, and the adapter of the tree.
         head = workspace.tree()
         traces = workspace.traces()
         request = workspace.request()
         adapter = str(workspace.host()["adapter"])
         if request is None:
-            # Step 2, a job without a request (training_mode auto): the served model writes one skill from the
-            # job's traces. The method reads each trace as a failure: no stage labels a report by its score.
+            # Step 2, a job without a request: the served model writes one skill from the
+            # job's traces. The method reads each trace as a failure: nothing labels one by its score.
             layout = get_adapter(adapter).layout
             patch = None if not traces else learn_from_failures(head, traces, services.models, layout)
             if patch is None:
@@ -131,8 +131,7 @@ def job_summary(notes: Mapping[str, Any]) -> str:
         parts.append("\n".join(lines))
     elif notes.get("review_failure"):
         parts.append(
-            f"Review: did not run, so nothing checked that the change delivers the request: "
-            f"{notes['review_failure']}"
+            f"Review: did not run, so nothing checked that the change delivers the request: {notes['review_failure']}"
         )
     return "\n\n".join(parts)
 

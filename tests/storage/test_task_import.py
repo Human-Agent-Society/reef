@@ -8,8 +8,8 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from tests.support.harbor_tasks import task_for
 from tests.support.samples import sample_store
-from tests.support.task_service_stubs import task_for
 from tests.support.task_split import write_split_manifest
 
 from reef.core.tasks.harbor import write_harbor_task
@@ -58,7 +58,9 @@ def imported(storage: SQLiteScenarioStorage) -> list[tuple[str, str]]:
     """Prepare the scenario, as control does when it loads it, and list its imported tasks."""
     storage.prepare_scenario("math")
     with closing(storage.open("math")) as session:
-        return [(task.sample_id, task.split) for task in sample_store(storage, "math", session).imported_tasks()]
+        return [
+            (task.sample_id, task.split) for task in sample_store(storage, "math", session).listed_imported_tasks()
+        ]
 
 
 def test_each_load_imports_the_manifest_as_items_that_the_scenario_uses(tmp_path: Path) -> None:
@@ -76,7 +78,7 @@ def test_each_load_imports_the_manifest_as_items_that_the_scenario_uses(tmp_path
             ("c-task", {"math": "eval"}),
         ]
         with closing(storage.open("math")) as session:
-            (evaluated,) = sample_store(storage, "math", session).imported_tasks(split="eval")
+            (evaluated,) = sample_store(storage, "math", session).read(["c-task"])
             assert isinstance(evaluated.sample, TaskSample)
             assert (evaluated.sample.task_path / "environment" / "image.png").read_bytes() == IMAGE
 

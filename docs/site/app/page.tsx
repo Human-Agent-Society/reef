@@ -142,7 +142,7 @@ export default function Home() {
             </div>
           </div>
           <pre className="terminal"><code>{`export REEF_TOKEN="$(openssl rand -hex 16)"
-reef serve -c recipes/basic/local-sglang.yaml
+reef serve -c recipes/basic/examples/arithmetic/serve-sglang.yaml
 
 curl http://localhost:8900/healthz`}</code></pre>
           <div className="recipe-strip" aria-label="Bundled recipes">

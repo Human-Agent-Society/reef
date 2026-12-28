@@ -13,6 +13,7 @@ from types import SimpleNamespace
 import psutil
 import pytest
 
+from reef.inference.engines import process as shared_process
 from reef.inference.engines.vllm import engine as engine_module
 from reef.inference.engines.vllm import process as process_module
 from reef.inference.engines.vllm.config import VLLMSettings
@@ -51,12 +52,14 @@ class FakeHTTP:
 
 
 @pytest.fixture
-def engine(monkeypatch):
+def engine():
     http = FakeHTTP()
-    monkeypatch.setattr(engine_module.requests, "get", http.get)
-    monkeypatch.setattr(engine_module.requests, "post", http.post)
     config = VLLMSettings("model", 2, 2, 8, options={"max-model-len": 4096, "enable_lora": True})
     engine = ReefVLLMEngine(config, rank=0, gpu_ids=(6, 7))
+    closed = []
+    http.close = lambda: closed.append(True)
+    http.closed = closed
+    engine.http_session = http  # type: ignore[assignment]
     engine.server_host, engine.server_port = "10.0.0.5", 18900
     return engine, http
 
@@ -211,3 +214,31 @@ def test_init_launches_the_server_and_waits_for_its_health_route(monkeypatch):
     assert launched[0][0] == "model" and launched[0][2]["CUDA_VISIBLE_DEVICES"] == "0"
     assert waited == [("http://10.0.0.5:18900", process, 7, "/health"), ("10.0.0.5", 18900, 4321)]
     assert engine.process is process
+
+
+def test_shutdown_closes_the_http_session(engine):
+    engine, http = engine
+    engine.shutdown()
+    assert http.closed == [True]
+
+
+def test_wait_ready_polls_through_one_session_and_closes_it(monkeypatch):
+    polls, closed = [], []
+
+    class Session:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            closed.append(self)
+
+        def get(self, url, **kwargs):
+            assert not closed
+            polls.append((self, url))
+            return SimpleNamespace(status_code=503 if len(polls) == 1 else 200)
+
+    monkeypatch.setattr(shared_process.requests, "Session", Session)
+    monkeypatch.setattr(shared_process.time, "sleep", lambda _: None)
+    shared_process.wait_ready("http://10.0.0.5:18901", SimpleNamespace(is_alive=lambda: True), 10)
+    assert len(closed) == 1
+    assert polls == [(closed[0], "http://10.0.0.5:18901/health_generate")] * 2

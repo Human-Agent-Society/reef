@@ -7,6 +7,7 @@ import codecs
 import json
 import re
 from collections.abc import Mapping
+from contextlib import suppress
 from typing import Any
 
 from aiohttp import web
@@ -70,7 +71,7 @@ class StreamCompletionVerifier:
     completion, and no parsed JSON object or prior frame is stored.
 
     Purpose: ``RemoteInferenceServer.forward`` feeds each upstream SSE chunk into one verifier per pinned request
-    instead of buffering the entire stream, and ``generation_stopped`` delegates SSE bodies to it.
+    instead of buffering the entire stream. ``generation_stopped`` applies the same rules to a JSON body.
     """
 
     def __init__(self, engine: str) -> None:
@@ -110,7 +111,8 @@ class StreamCompletionVerifier:
     def finish(self) -> bool:
         """Flush pending UTF-8 bytes, reject unfinished non-whitespace events, and return the result.
 
-        Returns true iff the fed stream satisfies all completion invariants of ``generation_stopped``.
+        Returns true iff the stream proves that its generation stopped: it holds only a refusal before generation
+        (``is_refusal_object``), or it reports no error and its last event has a native finish reason.
         Repeated calls return the same result without decoding again.
         """
         if not self.finished:
@@ -194,21 +196,17 @@ class StreamCompletionVerifier:
         self.last_has_finish_reason = has_finish_reason(value, self.engine)
 
 
-def generation_stopped(body: bytes, content_type: str, engine: str) -> bool:
-    """Whether the complete ``body`` of a successful upstream response proves that its generation stopped.
+def generation_stopped(body: bytes, engine: str) -> bool:
+    """Whether the complete JSON ``body`` of a successful upstream response proves that its generation stopped.
 
-    ``body`` is the answer of the "sglang" or "vllm" ``engine`` to one admitted native generation: one JSON object,
-    or its server-sent events when ``content_type`` names an event stream. True for a refusal before generation,
-    which is a single object with an ``error`` and no generation field, and for a body without errors whose last
-    object has a native finish reason. False for every other body, a truncated or malformed one included: the
+    ``body`` is the buffered answer of the "sglang" or "vllm" ``engine`` to one admitted native generation
+    (``StreamCompletionVerifier`` reads a streamed one). True for a refusal before generation, which is an object with
+    an ``error`` and no generation field, and for an object without an error that has a native finish reason.
+    False for every other body, a truncated or malformed one included: the
     engine may then still generate. Admission and the drain before each change of weights bind the request to its
     weights; the body only shows whether the generation stopped. The receiver keeps the bytes unchanged in every
     case.
     """
-    if "text/event-stream" in content_type:
-        verifier = StreamCompletionVerifier(engine)
-        verifier.feed(body)
-        return verifier.finish()
     try:
         value = json.loads(body)
     except ValueError:
@@ -228,7 +226,9 @@ class RequestPins:
     Values: ``enabled`` is true for engines that serve published weights, whose owner always requests pinning.
     It is false before startup and for training rollouts or endpoint-only use, which claim no artifact binding.
     ``layout`` is "full" or "adapter" and ``drain_timeout_s`` is a positive, finite drain bound in seconds. A
-    pinned startup checks and sets both; they keep their defaults otherwise. The drain bound also limits waiting
+    pinned startup checks and sets both; they keep their defaults otherwise. ``changes_adapters_while_serving`` is
+    set by the same startup: true when the engine loads and unloads one adapter without an effect on the requests of
+    the others, so that neither needs a pause. The drain bound also limits waiting
     for the control lock when an owner sequence is supplied. ``full_load_id`` is None or an acknowledged
     full-weight load ID; ``adapters`` is the set of acknowledged immutable adapter names.
     ``base_load_id`` is None or, on an adapter stack, the load ID that the owner gave the base model before any load
@@ -237,7 +237,9 @@ class RequestPins:
     ``loaded`` records whether any load succeeded since reset, even when every adapter was later removed.
     ``uncertain`` latches an ambiguous operation until engine retirement and recovery. Admission requires
     ``accepting`` and not ``uncertain``; a concurrent quarantine can invalidate a resume's admission flag.
-    ``active`` holds this event loop's forwarding tasks; ``idle`` is set exactly when it is empty.
+    ``active`` maps each forwarding task of this event loop to the served-model name that its request selected;
+    ``idle`` is set exactly when it is empty. ``released`` is set each time a task leaves ``active``, for
+    ``drain_adapter`` and ``finish_others``, which clear it.
 
     Purpose: each ``EngineGroup`` of a ``RemoteInferenceServer`` owns one, for the group's engines. The server's
     control routes record the configuration and each binding that the group's engines acknowledged, and its
@@ -252,15 +254,17 @@ class RequestPins:
         self.enabled = False
         self.layout: WeightLayout = "full"
         self.drain_timeout_s = 300.0
+        self.changes_adapters_while_serving = False
         self.accepting = False
         self.uncertain = False
         self.full_load_id: str | None = None
         self.adapters: set[str] = set()
         self.base_load_id: str | None = None
         self.loaded = False
-        self.active: set[asyncio.Task[Any]] = set()
+        self.active: dict[asyncio.Task[Any], str] = {}
         self.idle = asyncio.Event()
         self.idle.set()
+        self.released = asyncio.Event()
 
     def reset(self) -> None:
         """Forget bindings after confirmed engine retirement; admission stays closed."""
@@ -317,23 +321,21 @@ class RequestPins:
         task = asyncio.current_task()
         if task is None:
             raise RuntimeError("request admission needs an asyncio task")
-        self.active.add(task)
+        self.active[task] = name
         self.idle.clear()
         return task
 
     def release(self, task: asyncio.Task[Any]) -> None:
         """Release a relay after completion or quarantine, never as proof that a detached engine stopped."""
-        if task not in self.active:
+        if self.active.pop(task, None) is None:
             return
-        self.active.discard(task)
+        self.released.set()
         if not self.active:
             self.idle.set()
 
     def transfer(self, old: asyncio.Task[Any], new: asyncio.Task[Any]) -> asyncio.Task[Any]:
         """Move an active pin from ``old`` to ``new`` so explicit interrupts cancel ``new`` directly."""
-        self.active.discard(old)
-        self.active.add(new)
-        self.idle.clear()
+        self.active[new] = self.active.pop(old)
         return new
 
     async def interrupt(self) -> None:
@@ -357,3 +359,43 @@ class RequestPins:
             self.quarantine()
             await self.interrupt()
             raise web.HTTPServiceUnavailable(text="inference drain timed out; engine recovery is required") from exc
+
+    async def drain_adapter(self, name: str) -> None:
+        """Stop admitting the adapter ``name`` and wait for its requests; other names stay admitted.
+
+        A request that outlasts the drain bound quarantines the engines, as in ``drain``, but keeps running until
+        recovery: the caller first lets the other requests end (``finish_others``). A wait that ends in another way,
+        such as a cancelled one, admits the name again when it was admitted before.
+        """
+        admitted = name in self.adapters
+        self.adapters.discard(name)
+
+        async def _released() -> None:
+            while name in self.active.values():
+                self.released.clear()
+                await self.released.wait()
+
+        try:
+            await asyncio.wait_for(_released(), self.drain_timeout_s)
+        except TimeoutError as exc:
+            self.quarantine()
+            raise web.HTTPServiceUnavailable(text="adapter drain timed out; engine recovery is required") from exc
+        except BaseException:
+            if admitted and not self.uncertain:
+                self.adapters.add(name)
+            raise
+
+    async def finish_others(self, name: str | None) -> None:
+        """Wait at most the drain bound until only requests of the adapter ``name`` run, or none when it is None.
+
+        A failed load or unload calls this after ``quarantine`` closed admission and before it reports the failure,
+        because the recovery that follows cancels every request. Requests that outlast the bound keep running.
+        """
+
+        async def _finished() -> None:
+            while any(active_name != name for active_name in self.active.values()):
+                self.released.clear()
+                await self.released.wait()
+
+        with suppress(TimeoutError):
+            await asyncio.wait_for(_finished(), self.drain_timeout_s)

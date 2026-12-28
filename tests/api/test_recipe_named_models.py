@@ -4,6 +4,7 @@ provider of each API: what a script reads for an answer, and for each kind of re
 from __future__ import annotations
 
 import importlib.util
+import itertools
 import json
 import sys
 import threading
@@ -169,12 +170,9 @@ def test_a_recipe_reads_the_answer_of_a_provider_of_each_api(ask: Callable[[str]
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("status", [400, 401, 425, 429, 500])
-def test_a_recipe_names_the_reason_of_a_refusal_without_the_key(
-    ask: Callable[[str], str], provider: Provider, status: int
-) -> None:
-    provider.status = status
-    for api in ANSWERS:
+def test_a_recipe_names_the_reason_of_a_refusal_without_the_key(ask: Callable[[str], str], provider: Provider) -> None:
+    for status, api in itertools.product((400, 401, 425, 429, 500), ANSWERS):
+        provider.status = status
         # Each script has classes of its own: SystemExit is no Exception.
         with pytest.raises((Exception, SystemExit)) as refused:
             ask(api)

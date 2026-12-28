@@ -13,8 +13,6 @@
   owns scenario preparation and commit/record observers.
 - ``observer`` defines the ``CommitObserver`` and ``RecordObserver`` contracts notified when scenario storages
   accept commits and records.
-- ``data_service`` reads a scenario's task stores and lists its samples through the data service's routes, for
-  recipe code in control (``DataServiceReads``).
 - ``task_import`` defines ``TaskImport``, which imports Harbor tasks. Opening a session does not import tasks;
   Control calls ``prepare_scenario`` separately to set a missing owner and invoke ``TaskImport``, which does not
   prepare record items.

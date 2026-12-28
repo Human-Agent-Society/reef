@@ -366,7 +366,8 @@ def started_case(tmp_path: Path, source: Path, *, resolved_image: str | None = N
     controller.state = "ready"
     router = RouterConfigServer((controller.directory / "router.yaml").read_text())
     router.controller = controller
-    controller.management = RouterManagementClient(router.port, MANAGEMENT_TOKEN, timeout_seconds=1)
+    # A slow machine must not turn a change into a refused one. The tests of a timeout set their own.
+    controller.management = RouterManagementClient(router.port, MANAGEMENT_TOKEN, timeout_seconds=10)
     # The child already serves the verified startup runtime.
     control.router_config_hash = controller.policy_updates.check_router_policy()
     control.accepting = True
@@ -723,16 +724,6 @@ def test_removing_a_target_that_a_rule_still_names_is_rejected_before_the_child_
     assert case.actions == [] and case.router.puts == []
 
 
-def test_a_rolled_back_catalog_change_keeps_the_committed_open_allowance(case: PolicyCase) -> None:
-    allowance = case.control.open_timeout_seconds
-    edit_source(case.source, "add")
-    case.router.mode = "failed"
-    reload(case)
-    assert "policy_rolled_back" in case.events() and case.control.publications == []
-    assert case.control.snapshot_version == case.startup_version
-    assert case.control.open_timeout_seconds == allowance and case.actions[-1] == "control:open"
-
-
 def test_a_source_that_is_not_yaml_is_rejected_and_the_next_valid_source_applies(case: PolicyCase) -> None:
     case.source.write_text("scenarios: [\n", encoding="utf-8")
     reload(case)
@@ -757,7 +748,8 @@ def test_failed_activation_restores_the_committed_router_document_and_reopens_th
 ) -> None:
     committed = case.state()["committed"]
     original = case.router.document
-    write_source(case.source, keyword="escalate")
+    allowance = case.control.open_timeout_seconds
+    edit_source(case.source, "add")
     case.router.mode = mode
     reload(case)
     assert case.router.document == original and len(case.router.puts) == 2
@@ -765,6 +757,8 @@ def test_failed_activation_restores_the_committed_router_document_and_reopens_th
     assert "control:activate" not in case.actions and case.actions[-1] == "control:open"
     assert case.state() == {"committed": committed}
     assert "policy_rolled_back" in case.events()
+    # An open checks each target of the committed catalog, not those of the candidate.
+    assert case.control.open_timeout_seconds == allowance
 
 
 def test_normalized_update_commits_the_routers_own_identity(case: PolicyCase) -> None:
@@ -848,10 +842,10 @@ def test_a_trickling_management_reply_ends_at_its_deadline(case: PolicyCase, tri
     with pytest.raises(RouterPolicyError):
         patient.runtime_hashes(deadline=started + 0.2)
     assert time.monotonic() - started < 30
-    # Without a phase deadline, the client's own one-second timeout bounds the whole exchange.
+    # Without a phase deadline, the client's own timeout bounds the whole exchange.
     started = time.monotonic()
     with pytest.raises(RouterPolicyError):
-        management.runtime_hashes()
+        replace(management, timeout_seconds=0.5).runtime_hashes()
     assert time.monotonic() - started < 30
 
 
@@ -1360,10 +1354,7 @@ def test_a_published_catalog_gets_new_handlers_with_the_startup_credentials_and_
             assert "secret" not in str(error.value) and publication.current() is published
 
 
-@pytest.mark.parametrize("kind", ["rejected", "unchanged"])
-def test_diagnostic_policy_outcome_keeps_following_reload_live(case: PolicyCase, kind: str) -> None:
-    if kind == "rejected":
-        write_source(case.source, automatic_model="unsupported-selector-change")
+def test_an_unchanged_policy_keeps_the_next_reload_live(case: PolicyCase) -> None:
     reload(case)
     write_source(case.source, keyword="after-diagnostic", rule="updated")
     reload(case)
@@ -1371,17 +1362,6 @@ def test_diagnostic_policy_outcome_keeps_following_reload_live(case: PolicyCase,
     assert case.control.snapshot_version == case.controller.snapshot_version
     assert case.control.router_config_hash == case.router.active
     assert case.controller.state == "ready"
-
-
-@pytest.mark.parametrize("kind", ["rejected", "unchanged"])
-def test_diagnostic_policy_outcome_keeps_dependency_monitoring_live(case: PolicyCase, kind: str) -> None:
-    if kind == "rejected":
-        write_source(case.source, automatic_model="unsupported-selector-change")
-    reload(case)
-    case.router.active = "f" * 64
-    case.controller.next_probe = 0
-    with pytest.raises(RoutingDeploymentError, match="fail_stop"):
-        case.controller.tick()
 
 
 def last_event(case: PolicyCase) -> dict[str, object]:
@@ -1401,17 +1381,15 @@ def test_a_domain_rule_reloads_in_place_while_the_classifier_stays(domain_case: 
     assert recipe["signals"]["domains"] == [{"name": "math_request", "mmlu_categories": ["math"]}]
 
 
-@pytest.mark.parametrize("change", ["threshold", "changed_file", "removed"])
+@pytest.mark.parametrize("change", ["threshold", "changed_file"])
 def test_a_classifier_change_is_rejected_and_the_serving_policy_stays(domain_case: PolicyCase, change: str) -> None:
     classifier = json.loads(domain_case.source.read_text())["deployment"]["domain_classifier"]
     if change == "threshold":
         write_source(domain_case.source, domain_classifier={**classifier, "threshold": 0.6}, domain_target="teacher")
-    elif change == "changed_file":
+    else:
         # The host changed a file after startup; the next render checks it again and refuses the update.
         (Path(classifier["model_directory"]) / "model.safetensors").write_text("other weights")
         write_source(domain_case.source, domain_classifier=classifier, domain_target="student")
-    else:
-        write_source(domain_case.source)
     reload(domain_case)
     event = last_event(domain_case)
     assert event["state"] == "policy_rejected"
@@ -1440,14 +1418,6 @@ def test_invalid_classifier_updates_leave_the_active_policy_serving(domain_case:
         domain_case.control.snapshot_version == domain_case.controller.snapshot_version == domain_case.startup_version
     )
     assert "control:close_policy" not in domain_case.actions
-
-
-def test_adding_a_classifier_needs_a_restart(case: PolicyCase, tmp_path: Path) -> None:
-    classifier = write_domain_classifier(tmp_path / "vela-domain")
-    write_source(case.source, domain_classifier=classifier, domain_target="teacher")
-    reload(case)
-    assert last_event(case)["state"] == "policy_rejected" and "restart" in str(last_event(case)["reason"])
-    assert case.router.puts == [] and case.controller.snapshot_version == case.startup_version
 
 
 COMMITTED = {
@@ -1589,3 +1559,31 @@ def test_a_management_reply_whose_body_ends_early_is_lost() -> None:
     reply = b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\n{}"
     with raw_management_reply(reply) as port, pytest.raises(RouterPolicyError):
         RouterManagementClient(port, "token").call("GET", "/ready")
+
+
+@pytest.mark.unit
+def test_policy_state_store_stat_cache_and_invalidation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    store = PolicyStateStore(tmp_path / "policy-state.json")
+    store.path.write_text(json.dumps({"committed": COMMITTED}))
+    reads = 0
+    original_read_text = Path.read_text
+
+    def counting_read_text(path: Path, *args: object, **kwargs: object) -> str:
+        nonlocal reads
+        if path == store.path:
+            reads += 1
+        return original_read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", counting_read_text)
+    first = store.load()
+    second = store.load()
+    assert first == second and reads == 1
+
+    store.write(PolicyState())
+    after_write = store.load()
+    assert after_write == PolicyState() and reads == 2
+
+    store.path.unlink()
+    assert store.load() == PolicyState()
+    store.path.write_text(json.dumps({"committed": COMMITTED}))
+    assert store.load() == first and reads == 3

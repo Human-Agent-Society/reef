@@ -78,16 +78,20 @@ EMPTY_DIAGNOSTICS = {
 MAX_JSON_DEPTH = 256
 ROUTER_ERROR_CODE = re.compile(r"[A-Z][A-Z0-9_]{0,63}")
 READ_CHUNK_BYTES = 64 * 1024
+#: The most readiness previews at once, so that a readiness check leaves router capacity to live requests.
+READINESS_CONCURRENCY_LIMIT = 8
 
 
 @dataclass(frozen=True)
 class PreviewSettings:
-    """The router's loopback management listener, its selection-only token, and its preview timeout.
+    """The router's loopback management listener, its selection-only token, its preview timeout and capacity.
 
     Values: ``base_url`` is exactly ``http://127.0.0.1:<port>`` with a port of at least 1 and no
     credentials, path, query or fragment. ``token`` is a non-empty string of printable ASCII other than
     space (code points 33 to 126). ``request_timeout_seconds`` is an int from 1 to 300 and must equal the
-    router's ``global.services.api.routing_preview.request_timeout_seconds``.
+    router's ``global.services.api.routing_preview.request_timeout_seconds``. ``max_concurrency`` is an int
+    from 1 to 4096 and must not exceed the router's ``global.services.api.routing_preview.max_concurrency``,
+    which refuses more concurrent previews with 429.
     Purpose: service assembly makes it from the managed child's settings; ``RoutingPreviewClient`` reads it.
     ``preview_url`` is ``base_url + PREVIEW_PATH``. ``http_timeout_seconds`` is
     ``request_timeout_seconds + RESPONSE_WRITE_ALLOWANCE_SECONDS``: how long the client waits for one reply.
@@ -96,6 +100,7 @@ class PreviewSettings:
     base_url: str
     token: str = field(repr=False)
     request_timeout_seconds: int = 10
+    max_concurrency: int = 1
 
     def __post_init__(self) -> None:
         parts = urlsplit(self.base_url)
@@ -119,6 +124,8 @@ class PreviewSettings:
             raise ValueError("routing preview token must be nonempty printable ASCII without spaces")
         if type(self.request_timeout_seconds) is not int or not 1 <= self.request_timeout_seconds <= 300:
             raise ValueError("routing preview request timeout must be a whole number of seconds from 1 to 300")
+        if type(self.max_concurrency) is not int or not 1 <= self.max_concurrency <= 4096:
+            raise ValueError("routing preview concurrency must be a whole number from 1 to 4096")
 
     @property
     def preview_url(self) -> str:
@@ -342,7 +349,8 @@ class RoutingPreviewClient(TargetSelector):
     Operations: as ``TargetSelector`` defines them. ``select`` also raises ``RoutingRequestError`` (status
     503, ``routing_unpublished``) while ``routing`` has no verified router runtime, and sends exactly one
     preview otherwise. A cancelled ``select`` closes its connection. ``check_ready`` sends one preview per
-    Scenario.
+    Scenario, at most ``readiness_concurrency()`` at once: ``settings.max_concurrency``, and never more than
+    ``READINESS_CONCURRENCY_LIMIT``.
     """
 
     def __init__(self, settings: PreviewSettings) -> None:
@@ -350,6 +358,9 @@ class RoutingPreviewClient(TargetSelector):
             raise ValueError("a routing preview client needs preview settings")
         self.settings = settings
         self.session: ClientSession | None = None
+
+    def readiness_concurrency(self) -> int:
+        return min(self.settings.max_concurrency, READINESS_CONCURRENCY_LIMIT)
 
     async def start(self) -> None:
         if self.session is not None:

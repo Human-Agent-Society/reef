@@ -45,15 +45,21 @@ def test_only_final_boxed_integer_is_scored(response, expected) -> None:
     assert boxed_answer(response) == expected
 
 
-def test_run_script_serves_reef_on_the_port_that_it_calls(tmp_path) -> None:
+@pytest.mark.parametrize("start", ["new", "resume", "exposed_token", "linked_token", "shared_directory"])
+def test_run_script_checks_the_service_token_before_starting_the_recipe(tmp_path, start) -> None:
     programs = tmp_path / "programs"
     programs.mkdir()
     calls = tmp_path / "calls"
+    # A list of runs that is longer than a pipe holds.
+    runs = tmp_path / "runs"
+    runs.write_text(json.dumps([{"state": "running" if start == "resume" else "stopped"}, {"reason": "x" * 300_000}]))
     # Stand-ins for the programs that the script starts. Each one writes its arguments, and the service stays up.
     stand_ins = {
         "docker": "",
         "curl": 'echo "curl $*" >> "$CALLS"\n',
-        "python": 'echo "python $*" >> "$CALLS"\n[ "$*" = "${*#-m reef serve}" ] || exec sleep 60\n',
+        "python": 'echo "python $*" >> "$CALLS"\ncase "$*" in\n'
+        '"-m reef serve"*) exec sleep 60 ;;\n"-m reef recipe status"*) cat "$RUNS" ;;\n'
+        'run.py" "*) printf "%s" "$REEF_TOKEN" > "$CALLS.token" ;;\nesac\n',
     }
     for name, body in stand_ins.items():
         (programs / name).write_text(f"#!/bin/sh\n{body}")
@@ -66,29 +72,69 @@ def test_run_script_serves_reef_on_the_port_that_it_calls(tmp_path) -> None:
     environ |= {
         "PATH": f"{programs}:{os.environ['PATH']}",
         "CALLS": str(calls),
+        "RUNS": str(runs),
         "OPD_MODEL_PATH": str(data),
         "OPD_TEACHER_PATH": str(data),
         "OPD_DATA": str(data),
         "OPD_RUN_DIR": str(tmp_path / "run"),
         "REEF_PORT": "18900",
     }
+    run_dir = tmp_path / "run"
+    token = run_dir / "token"
+    if start != "new":
+        run_dir.mkdir(mode=0o755)
+        if start == "linked_token":
+            target = tmp_path / "other-token"
+            target.write_text("other-token\n")
+            target.chmod(0o600)
+            token.symlink_to(target)
+        elif start == "shared_directory":
+            run_dir.chmod(0o777)
+        else:
+            token.write_text("existing-token\n")
+            token.chmod(0o644 if start == "exposed_token" else 0o600)
     script = EXAMPLE_CONFIG.with_name("run.sh")
-    ran = subprocess.run(["bash", str(script)], env=environ, capture_output=True, text=True, timeout=50)
+    ran = subprocess.run(["bash", str(script)], env=environ, capture_output=True, text=True, timeout=50, umask=0)
+    if start in {"exposed_token", "linked_token", "shared_directory"}:
+        assert ran.returncode != 0
+        assert {
+            "exposed_token": "may have been exposed",
+            "linked_token": "no symlinks",
+            "shared_directory": "writable only by that user",
+        }[start] in ran.stderr
+        assert "reef serve" not in calls.read_text()
+        return
     assert ran.returncode == 0, ran.stderr
+    assert token.stat().st_mode & 0o777 == 0o600
+    if start == "new":
+        assert run_dir.stat().st_mode & 0o777 == 0o700
+    else:
+        assert token.read_text() == "existing-token\n"
+    assert calls.with_suffix(".token").read_text() == token.read_text().strip()
+    assert token.read_text().strip()
     lines = calls.read_text().splitlines()
     [serve] = [line for line in lines if "reef serve" in line]
     assert serve.endswith("--reef.port 18900"), "serve.yaml names another port"
+    assert len([line for line in lines if "reef recipe run" in line]) == (0 if start == "resume" else 1)
     addresses = [word for line in lines for word in line.split() if word.startswith("http://")]
     assert addresses
     assert all(address.startswith("http://127.0.0.1:18900") for address in addresses)
 
 
 def test_driver_rejects_batch_mismatch_before_creating_output(tmp_path) -> None:
-    config = tmp_path / "serve.yaml"
-    config.write_text("training:\n  config:\n    global_batch_size: 32\n")
+    config, recipe_config = tmp_path / "serve.yaml", tmp_path / "config.json"
+    config.write_text("inference:\n  options:\n    context-length: 16\n")
+    recipe_config.write_text(json.dumps({"job_samples": 32}))
     output = tmp_path / "results"
-    args = Namespace(config=config, steps=1, prompts_per_step=512, samples_per_prompt=4, output=output)
-    with pytest.raises(ValueError, match="must equal the global batch size"):
+    args = Namespace(
+        config=config,
+        recipe_config=recipe_config,
+        steps=1,
+        prompts_per_step=512,
+        samples_per_prompt=4,
+        output=output,
+    )
+    with pytest.raises(ValueError, match="must equal job_samples"):
         Campaign(args)
     assert not output.exists()
 
@@ -212,16 +258,16 @@ class CampaignService:
 
 @pytest.fixture
 def campaign_args(tmp_path):
-    config = tmp_path / "serve.yaml"
-    config.write_text(
-        "training:\n  config:\n    global_batch_size: 2\ninference:\n  options:\n    context-length: 16\n"
-    )
+    config, recipe_config = tmp_path / "serve.yaml", tmp_path / "config.json"
+    config.write_text("inference:\n  options:\n    context-length: 16\n")
+    recipe_config.write_text(json.dumps({"job_samples": 2}))
     train_data = tmp_path / "train.jsonl"
     train_data.write_text("\n".join(json.dumps({"id": f"t{i}", "prompt": "Training problem"}) for i in range(2)))
     eval_data = tmp_path / "eval.jsonl"
     eval_data.write_text(json.dumps({"id": "e0", "prompt": "Held-out problem", "answer": "42"}) + "\n")
     return Namespace(
         config=config,
+        recipe_config=recipe_config,
         url="http://test",
         scenario="test",
         model="qwen35",
@@ -244,8 +290,8 @@ def campaign_args(tmp_path):
 
 
 def test_the_shipped_stack_takes_run_sh_batches_of_64_prompts_by_four_samples(campaign_args) -> None:
-    # run.sh drives 64 prompts by four samples per update; the global batch size must hold all of them.
-    campaign_args.config = EXAMPLE_CONFIG
+    # run.sh drives 64 prompts by four samples per update; a job of the recipe must hold all of them.
+    campaign_args.config, campaign_args.recipe_config = EXAMPLE_CONFIG, EXAMPLE_CONFIG.with_name("config.json")
     campaign_args.prompts_per_step, campaign_args.samples_per_prompt = 64, 4
     Campaign(campaign_args)
     assert (campaign_args.output / "config.json").is_file()

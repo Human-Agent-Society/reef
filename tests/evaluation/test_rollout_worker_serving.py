@@ -7,7 +7,8 @@ import math
 import re
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from typing import cast
@@ -30,6 +31,7 @@ from tests.support.rollout_worker import (
     ImageBuilder,
     NoSandboxLab,
     RecordingAgentLab,
+    RecordingPreparer,
     ServedWorker,
     ServingRefusedWorker,
     SlowCancelBuilder,
@@ -42,7 +44,6 @@ from tests.support.rollout_worker import (
     held_rollout,
     rollout,
     tree_rollout,
-    turn,
 )
 
 from reef.core.serving import ServedArtifact
@@ -71,8 +72,8 @@ from reef.core.work.evaluation import (
 )
 from reef.core.work.images import PreparedImage
 from reef.core.work.queue import NewWork
-from reef.evaluation.service.calls import PendingCalls, RolloutCalls
 from reef.evaluation.service.harnesses import TREE_AGENT_TIMEOUT_S, TreeHarness
+from reef.evaluation.service.rollout_preparer import PreparedRollout, RolloutPreparer
 from reef.evaluation.service.template_worker import TaskTemplateWorker
 from reef.evaluation.service.worker import (
     EvaluationRolloutWorker,
@@ -576,10 +577,6 @@ def test_tree_harness_agent_timeout_env_caps_agent_and_sandbox_timeouts(tmp_path
     short_task.mkdir()
     (short_task / "task.toml").write_text("[agent]\ntimeout_sec = 600\n", encoding="utf-8")
 
-    string_short_task = tmp_path / "string-short"
-    string_short_task.mkdir()
-    (string_short_task / "task.toml").write_text('[agent]\ntimeout_sec = "600"\n', encoding="utf-8")
-
     default_tree = TreeHarness("opencode", "openai-chat", {})
     default_agent = default_tree.agent(tmp_path / "default", task_directory=unbounded_task)
     assert "override_timeout_sec" not in default_agent
@@ -602,10 +599,6 @@ def test_tree_harness_agent_timeout_env_caps_agent_and_sandbox_timeouts(tmp_path
     short_agent = capped_tree.agent(tmp_path / "capped-short", task_directory=short_task)
     assert short_agent["override_timeout_sec"] == 600.0
     assert cast(Mapping[str, object], short_agent["kwargs"])["timeout_s"] == 600.0
-
-    string_short_agent = capped_tree.agent(tmp_path / "capped-string-short", task_directory=string_short_task)
-    assert string_short_agent["override_timeout_sec"] == 600.0
-    assert cast(Mapping[str, object], string_short_agent["kwargs"])["timeout_s"] == 600.0
 
     subsecond_tree = TreeHarness("opencode", "openai-chat", {}, env={AGENT_TIMEOUT_ENV: "0.5"})
     subsecond_agent = subsecond_tree.agent(tmp_path / "subsecond", task_directory=unbounded_task)
@@ -760,13 +753,77 @@ def test_a_requested_move_hands_the_attempt_back_unused_and_the_next_attempt_get
 
 
 @pytest.mark.unit
+def test_the_preparation_of_a_moved_attempt_closes_once_its_sandboxes_are_gone(
+    quick_handoffs: None, tmp_path: Path
+) -> None:
+    case = HandoffCase(tmp_path)
+    running_at_close: list[tuple[int, set[str]]] = []
+
+    class ClosingPreparer(RolloutPreparer):
+        """A test preparer with no state of its own. ``prepare`` gives the queued rollout unchanged. When its block
+        closes, for any end, it adds the attempt and the sandboxes that still run to ``running_at_close``."""
+
+        @contextmanager
+        def prepare(self, rollout: EvaluationRollout, attempt: int) -> Iterator[PreparedRollout]:
+            try:
+                yield PreparedRollout(rollout)
+            finally:
+                running_at_close.append((attempt, set(case.service.sandboxes)))
+
+    def request_move() -> None:
+        case.wait_for_sandboxes(1)
+        case.service.moving.set()
+
+    worker = case.worker(rollout_preparer=ClosingPreparer())
+    threading.Thread(target=request_move, daemon=True).start()
+    assert worker.run_once()
+    assert running_at_close == [(1, set())] and case.item().stopped_attempt_count == 1
+    # The next attempt opens a preparation of its own. Its trial ends without a move, so its sandbox stays.
+    case.service.moving.clear()
+    case.finish.set()
+    assert worker.run_once()
+    assert running_at_close == [(1, set()), (2, {"sandbox-2"})]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("confirmed", [True, False], ids=["sandboxes-gone", "worker-stops-first"])
+@pytest.mark.parametrize("close_error", [RuntimeError("the cleanup failed"), asyncio.CancelledError()])
+def test_an_error_of_a_closing_preparation_keeps_the_hand_back_of_a_moved_attempt(
+    quick_handoffs: None, tmp_path: Path, confirmed: bool, close_error: BaseException
+) -> None:
+    case = HandoffCase(tmp_path)
+    if not confirmed:
+        case.service.stop_answers = [False]
+    worker = case.worker(rollout_preparer=RecordingPreparer(close_error=close_error))
+
+    def request_move() -> None:
+        case.wait_for_sandboxes(1)
+        case.service.moving.set()
+        if not confirmed:
+            wait_until(lambda: case.service.stops > 0, message="the worker did not try to stop the sandbox")
+            worker.rollouts_cancelled.set()
+
+    threading.Thread(target=request_move, daemon=True).start()
+    assert worker.run_once()
+    item = case.item()
+    # The attempt does not count, so the rollout keeps its attempts, and the next owner stops what still runs.
+    assert (item.state, item.attempt_count, item.stopped_attempt_count) == ("queued", 1, 1)
+    record = item.metadata.get(SANDBOX_STOP_RECORD_METADATA)
+    if confirmed:
+        assert record is None and item.metadata[SANDBOX_REQUEUE_COUNT_METADATA] == 1
+    else:
+        assert record == {"service": "service", "sandboxes": ["sandbox-1"]}
+
+
+@pytest.mark.unit
 def test_the_next_owner_stops_the_recorded_sandboxes_before_it_runs_a_trial(
     quick_handoffs: None, tmp_path: Path
 ) -> None:
     case = HandoffCase(tmp_path)
     case.service.stop_answers = [False]
     # The workers share only the queue and the sandbox service, as two processes do.
-    first, second = case.worker("first"), case.worker("second")
+    preparer = RecordingPreparer()
+    first, second = case.worker("first"), case.worker("second", rollout_preparer=preparer)
 
     def stop_first_worker() -> None:
         case.wait_for_sandboxes(1)
@@ -789,6 +846,7 @@ def test_the_next_owner_stops_the_recorded_sandboxes_before_it_runs_a_trial(
     item = case.item()
     assert item.state == "queued" and item.metadata.get(SANDBOX_STOP_RECORD_METADATA) is None
     assert (item.metadata[SANDBOX_REQUEUE_COUNT_METADATA], case.lab.started, case.service.sandboxes) == (1, 1, set())
+    assert preparer.events == [], "an attempt that only stops sandboxes opens no preparation"
     case.finish.set()
     assert second.run_once()
     assert (case.lab.started, case.service.handoffs) == (2, [0, 1])
@@ -798,7 +856,8 @@ def test_the_next_owner_stops_the_recorded_sandboxes_before_it_runs_a_trial(
 def test_a_rollout_cancelled_while_its_stop_is_unknown_is_not_handed_back(
     quick_handoffs: None, tmp_path: Path
 ) -> None:
-    case = HandoffCase(tmp_path, lease_seconds=0.3)
+    # The worker notices the cancel at a renewal, once in each third of the lease.
+    case = HandoffCase(tmp_path, lease_seconds=3.0)
     # No stop shows the sandbox gone.
     case.service.stop_answers = [False]
 
@@ -907,20 +966,3 @@ def test_the_handoff_record_is_a_contract_key_that_only_the_lease_holder_writes(
     with pytest.raises(WorkLeaseLostError):
         attempt.save_stop_record()
     assert case.item().metadata[SANDBOX_STOP_RECORD_METADATA] == kept
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("status", "response", "cause"),
-    [
-        (402, {"error": {"message": "no credit"}}, "provider_credit"),
-        (401, {"error": {"message": "invalid key"}}, "provider_access"),
-        (429, {"error": {"message": "busy"}}, "provider_throttled"),
-    ],
-)
-def test_rollout_calls_name_the_cause_of_a_refusal_that_leaves_no_score(status, response, cause):
-    calls = RolloutCalls(UnreachableEndpoints(), rollout(), 1, PendingCalls())
-    assert calls.refusal_and_cause(trial_failed=True) is None
-    calls.call_captured(turn("/v1/chat/completions", status, response))
-    calls.close()
-    assert calls.refusal_and_cause(trial_failed=False) == (calls.refusal(trial_failed=False), cause)

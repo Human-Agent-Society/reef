@@ -2,7 +2,7 @@
 
 Who implements what:
 
-- Recipes and the dispatcher *use* ``InferenceRuntime``.
+- Control and the inference service *use* ``InferenceRuntime``.
 - An inference integration *implements* ``InferenceHandler`` for requests.
 - Wire identities, errors, admission, and stream/artifact values live in ``reef.inference.types``.
 - Native engine and client contracts live in ``reef.inference.engine_contracts``.
@@ -71,6 +71,14 @@ class InferenceHandler(Plugin, ABC):
     def use_connections(self, connections: ProviderConnections) -> None:
         """Send the later HTTP calls of this handler through ``connections``, the inference service's shared session
         (``ProviderConnections``). The default does nothing: a handler that sends no HTTP calls of its own ignores it.
+
+        A handler that gives its calls to an ``HttpInferenceHandler`` needs no override. That handler uses the
+        service's session when it got no connections itself, until the call ends and its stream is read
+        (``ProviderConnections.while_call_runs``). This holds on the service's event loop only. To use other
+        connections, open them and give them to the inner handler with its ``use_connections``: they come first.
+        The calls of the inner handler count against the limit of the service's pool (``inference.connection-limit``).
+        A handler that keeps a stream open while it waits for a second call holds two connections, so with a limit it
+        reads or closes the first stream before it waits.
         """
 
     def address_model(self, payload: Mapping[str, Any], model_name: str) -> dict[str, Any]:
@@ -371,8 +379,8 @@ class InferenceRuntime(ABC):
         also of a stop that is not due yet. A value of ``retained`` uses what the runtime holds at its URL under
         its model name, whatever its artifact ID is (as ``ServedModels.is_referenced``). So the call releases only
         what a serving work loaded and did not publish, because the work failed or stopped, and what waits for its
-        scheduled stop stays. Only the inference worker that owns the runtime calls it, between two serving works,
-        while none runs. A runtime with more than one serving slot (``serving_slots``) gets no call. A release that
+        scheduled stop stays. Only the inference worker that owns the runtime calls it, while no serving work runs:
+        after each work with one slot, and whenever all slots are idle with more than one slot. A release that
         fails raises, and the next call tries it again. The call adds no way to serve an artifact that is not
         deployed (``serves_any_artifact``).
         """

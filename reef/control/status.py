@@ -76,16 +76,15 @@ class TrainingStatus:
         stepping_trainer = current.trainer
         job_data_ready = stepping_trainer.job_data_ready()
         # The stepping trainer's status is read once and reported again in its component block.
-        stepping_pipeline_status = stepping_trainer.pipeline_status()
-        pipeline = dict(stepping_pipeline_status)
-        if "manual" in stepping_trainer.pipeline.facts.training_modes:
+        stepping_status = stepping_trainer.record_loss_status()
+        pipeline = dict(stepping_status)
+        if stepping_trainer.trains:
             pipeline["pending_requests"] = current.pending_requests()
         block: dict[str, Any] = {
             **current.commits.commit_status,
             # The artifact that answers the scenario's requests now: the one that served_models names.
             "served_artifact_id": current.served_artifact_id(),
             "job_data_ready": job_data_ready,
-            "training_mode": stepping_trainer.pipeline.context.training_mode,
             "pipeline": pipeline,
             "inference_admission": runtime.inference_admission_status if runtime is not None else None,
             # Each component's active artifact and training start, by artifact_id.
@@ -102,20 +101,16 @@ class TrainingStatus:
         if len(current.trainers) > 1:
             # Each component's trainer commits on its own; report each one beside the scenario-wide commit number.
             components: dict[str, Any] = {}
-            latest = {
-                record.component: record
-                for record in current.snapshot_queries.records()
-                if record.operation == "training"
-            }
+            records = current.snapshot_queries.records()
             for component_trainer in current.trainers:
-                last = latest.get(component_trainer.component)
+                own = current.commit_artifacts.own_records(records, component_trainer.component)
+                last = own[-1] if own else None
                 components[str(component_trainer.component)] = {
                     "job_data_ready": component_trainer.trainer.job_data_ready(),
-                    "training_mode": component_trainer.trainer.pipeline.context.training_mode,
                     "pipeline": dict(
-                        stepping_pipeline_status
+                        stepping_status
                         if component_trainer.trainer is stepping_trainer
-                        else component_trainer.trainer.pipeline_status()
+                        else component_trainer.trainer.record_loss_status()
                     ),
                     "last_training_commit": (
                         None

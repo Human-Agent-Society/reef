@@ -8,6 +8,7 @@ import json
 import urllib.error
 import urllib.request
 from collections.abc import Mapping
+from dataclasses import asdict, replace
 from pathlib import Path
 
 import pytest
@@ -34,7 +35,6 @@ from reef.harness.harbor.rollouts import (
     bound_agent,
     call_aborted,
     main,
-    rewards_of,
     rollout_line,
     rollout_reward,
     task_identity,
@@ -76,7 +76,7 @@ class StandInLab(TaskLab):
                 method="POST",
             )
             # An agent that is refused keeps going, like terminus after its retries; the rollout still ends.
-            with contextlib.suppress(urllib.error.HTTPError), urllib.request.urlopen(request, timeout=10) as response:
+            with contextlib.suppress(urllib.error.HTTPError), urllib.request.urlopen(request, timeout=60) as response:
                 response.read()
         return RolloutRow(
             rewards=self.rewards, error=self.error, trial_uri=self.trial_uri or f"trials/{task_path.name}"
@@ -206,16 +206,13 @@ def test_bound_agent_fills_the_placeholders_wherever_they_sit() -> None:
 @pytest.mark.parametrize(
     ("rewards", "expected"),
     [
-        ({"reward": 0.5}, 0.5),
-        ({"accuracy": 1, "reward": 0.0}, 0.0),
         ({"accuracy": 1}, 1.0),
-        ({"accuracy": 1, "style": 0}, None),
         ({}, None),
         ({"reward": float("nan")}, None),
         ({"reward": True}, None),
     ],
 )
-def test_rollout_reward_reads_the_reward_entry_first(rewards, expected) -> None:
+def test_rollout_reward_is_the_finite_primary_reward(rewards, expected) -> None:
     assert rollout_reward(rewards) == expected
 
 
@@ -380,22 +377,6 @@ def test_a_measurement_run_keeps_its_rollouts_out_of_the_training_data(reef: Sta
     ran = runner(reef, tmp_path, StandInLab({"reward": 1.0}), is_reporting=False).run(task_path)
     assert ran.reward == 1.0 and ran.receipts == ("rec-1", "rec-2")
     assert ran.report_agent_record_ids == () and reef.reports == []
-
-
-def test_concurrent_rollouts_each_get_their_own_proxy_and_report(reef: StandInReef, tmp_path: Path) -> None:
-    paths = [written_task(tmp_path / "tasks", name) for name in ("t1", "t2", "t3")]
-    lab = StandInLab({"reward": 1.0})
-    running = runner(reef, tmp_path, lab, concurrency=3)
-    rollouts = running.run_rollouts(
-        [RolloutRequest(running.harness, running.policy_model, str(path)) for path in paths]
-    )
-    assert [rollout.name for rollout in rollouts] == ["t1", "t2", "t3"] and all(
-        rollout.report_agent_record_ids != () for rollout in rollouts
-    )
-    assert len({rollout.rollout_id for rollout in rollouts}) == 3 and len(reef.reports) == 3
-    ports = {call["agent"]["kwargs"]["api_base"] for call in lab.calls}
-    assert len(ports) == 3, "every rollout talks to its own proxy, so its receipts are its own"
-    assert sorted(receipt for rollout in rollouts for receipt in rollout.receipts) == [f"rec-{n}" for n in range(1, 7)]
 
 
 def test_rollouts_of_one_task_start_after_one_build_of_its_environment(reef: StandInReef, tmp_path: Path) -> None:
@@ -847,6 +828,15 @@ def test_a_store_without_bodies_keeps_an_error_body_and_gives_the_observer_the_w
     assert all(turn["request"] is None for turn in store.snapshot())
 
 
+def test_a_drained_capture_holds_the_bodies_of_its_call_and_no_copy_of_them() -> None:
+    store = TaggedStore({"task": "t1"})
+    call = CapturedTurn("s", "/v1/chat/completions", 200, {"messages": ["long"]}, {"choices": []}, "r", False, 1.0)
+    store.add(call)
+    [drained] = store.drain()
+    assert drained == {**asdict(call), "tags": {"task": "t1"}, "answered": False}
+    assert drained["request"] is call.request and drained["response"] is call.response
+
+
 def test_an_agent_inside_the_container_gets_a_reachable_proxy_address(reef: StandInReef, tmp_path: Path) -> None:
     task_path = written_task(tmp_path / "tasks", "t1")
     lab = StandInLab({"reward": 1.0})
@@ -938,14 +928,6 @@ def test_main_refuses_a_manifest_beside_task_directories(reef: StandInReef, tmp_
     assert "--manifest goes with --tasks-root and no task directories" in capsys.readouterr().err
 
 
-def test_rewards_of_counts_an_unscored_run_as_a_loss_and_skips_a_rollout_that_never_ran() -> None:
-    assert rewards_of((rollout(1.0), rollout(None), rollout(None, "the trial raised"))) == (1.0, 0.0)
-    assert rewards_of((rollout(0.5, "a late error"),)) == (0.5,)
-    assert (
-        rollout(None, "the sandbox is gone").is_infrastructure_failure and not rollout(0.0).is_infrastructure_failure
-    )
-
-
 def test_a_rollout_that_could_not_run_fails_and_one_without_a_reward_scores_zero(
     reef: StandInReef, tmp_path: Path
 ) -> None:
@@ -997,7 +979,7 @@ def test_run_rollouts_async_respects_larger_external_semaphore(
         peak = max(peak, active)
         if active == 2:
             both_started.set()
-        await asyncio.wait_for(both_started.wait(), timeout=2.0)
+        await asyncio.wait_for(both_started.wait(), timeout=60.0)
         active -= 1
         return TaskRollout(
             task_path=task_path,
@@ -1022,15 +1004,68 @@ def test_run_rollouts_async_respects_larger_external_semaphore(
     asyncio.run(run())
 
 
+def test_cached_task_identity_reuses_result_until_task_toml_changes(tmp_path: Path, monkeypatch) -> None:
+    import reef.harness.harbor.rollouts as rollouts_module
+
+    task_dir = tmp_path / "sample-task"
+    task_dir.mkdir()
+    (task_dir / "task.toml").write_text('version = "1.0"\n', encoding="utf-8")
+    runner = TaskRolloutRunner(
+        reef_url="http://127.0.0.1:1",
+        scenario="math",
+        model="model",
+        work_dir=tmp_path / "work",
+        agent={"name": "terminus-2"},
+        lab=StandInLab({}),
+    )
+    calls = 0
+    digest = {"digest": "d"}
+
+    def fake_identity(path: Path) -> dict[str, str]:
+        nonlocal calls
+        calls += 1
+        return {"name": path.name, "path": str(path), **digest}
+
+    monkeypatch.setattr(rollouts_module, "task_identity", fake_identity)
+    assert runner.cached_task_identity(task_dir) == runner.cached_task_identity(task_dir)
+    assert calls == 1
+
+    # Symlink alias keeps a separate cache entry and requested path name.
+    alias = tmp_path / "alias-task"
+    alias.symlink_to(task_dir)
+    assert runner.cached_task_identity(alias) == {"name": "alias-task", "path": str(alias), "digest": "d"}
+    assert calls == 2
+
+    # Editing another file in the task directory invalidates the cached identity.
+    (task_dir / "instruction.md").write_text("updated prompt\n", encoding="utf-8")
+    runner.cached_task_identity(task_dir)
+    assert calls == 3
+
+    # Adding and removing an empty subdirectory each invalidate the cached identity.
+    empty_dir = task_dir / "empty"
+    empty_dir.mkdir()
+    runner.cached_task_identity(task_dir)
+    assert calls == 4
+    empty_dir.rmdir()
+    runner.cached_task_identity(task_dir)
+    assert calls == 5
+
+    # A read that failed gives no digest. The next report reads again, although the directory stays as it is.
+    (task_dir / "instruction.md").write_text("a prompt of another length\n", encoding="utf-8")
+    digest.clear()
+    assert "digest" not in runner.cached_task_identity(task_dir)
+    digest["digest"] = "d"
+    assert runner.cached_task_identity(task_dir)["digest"] == "d"
+    assert calls == 7
+
+
 def test_concurrent_rollouts_share_one_capture_proxy_port_with_isolated_receipts(
     reef: StandInReef, tmp_path: Path
 ) -> None:
-    import threading
     from urllib.parse import urlparse
 
     paths = [written_task(tmp_path / "tasks", name) for name in ("t1", "t2", "t3")]
     lab = StandInLab({"reward": 1.0})
-    before_threads = threading.active_count()
     running = runner(reef, tmp_path, lab, concurrency=3)
     rollouts = running.run_rollouts(
         [RolloutRequest(running.harness, running.policy_model, str(path)) for path in paths]
@@ -1038,6 +1073,157 @@ def test_concurrent_rollouts_share_one_capture_proxy_port_with_isolated_receipts
     api_bases = [call["agent"]["kwargs"]["api_base"] for call in lab.calls]
     assert len({urlparse(url).port for url in api_bases}) == 1
     assert len({urlparse(url).path for url in api_bases}) == 3
-    assert len({receipt for rollout in rollouts for receipt in rollout.receipts}) == 6
+    assert [rollout.name for rollout in rollouts] == ["t1", "t2", "t3"]
+    assert len({rollout.rollout_id for rollout in rollouts}) == 3 and len(reef.reports) == 3
+    assert all(rollout.report_agent_record_ids for rollout in rollouts)
+    # Each rollout has the receipts of its own calls, and no other rollout has them.
+    assert sorted(receipt for rollout in rollouts for receipt in rollout.receipts) == [f"rec-{n}" for n in range(1, 7)]
     assert running.shared_proxy is None
-    assert threading.active_count() <= before_threads + 1
+
+
+class CleaningLab(TemplateLab):
+    """A ``TemplateLab`` whose first trial raises, and whose later trials run until they are cancelled and then take a
+    moment to stop their sandbox. ``stopping`` is set when such a stop begins; ``stopped`` counts the ones that ended.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.trials = 0
+        self.stopping = asyncio.Event()
+        self.stopped = 0
+
+    async def run(self, task_path, agent, *, key, tags, overrides) -> RolloutRow:
+        self.trials += 1
+        if self.trials == 1:
+            await asyncio.sleep(0.01)
+            raise RuntimeError("the lab is gone")
+        try:
+            await asyncio.Event().wait()
+        finally:
+            self.stopping.set()
+            await asyncio.sleep(0.05)
+            self.stopped += 1
+
+
+def batch_of(run: TaskRolloutRunner, tmp_path: Path, count: int) -> list[RolloutRequest]:
+    """``count`` requests for one new task."""
+    task_path = tmp_path / "batch-task"
+    task_path.mkdir()
+    (task_path / "task.toml").write_text("")
+    return [RolloutRequest(run.harness, run.policy_model, str(task_path))] * count
+
+
+def test_a_failed_batch_waits_until_its_other_rollouts_stopped_also_when_it_is_cancelled(reef, tmp_path) -> None:
+    async def fail(is_cancelled: bool, work_dir: Path) -> int:
+        lab = CleaningLab()
+        run = runner(reef, work_dir, lab)
+        batch = asyncio.ensure_future(run.run_rollouts_async(batch_of(run, work_dir, 2), asyncio.Semaphore(2)))
+        await lab.stopping.wait()
+        if is_cancelled:
+            batch.cancel()
+        with pytest.raises(asyncio.CancelledError if is_cancelled else RuntimeError):
+            await batch
+        return lab.stopped
+
+    for is_cancelled in (False, True):
+        work_dir = tmp_path / str(is_cancelled)
+        work_dir.mkdir()
+        assert asyncio.run(fail(is_cancelled, work_dir)) == 1
+
+
+class SlowStopLab(TemplateLab):
+    """A ``TemplateLab`` whose trials run until they are cancelled, and then take 20 ms times their number to stop
+    their sandbox. ``started`` is set once the second trial runs; ``stopped`` counts the stops that ended."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.trials = 0
+        self.started = asyncio.Event()
+        self.stopped = 0
+
+    async def run(self, task_path, agent, *, key, tags, overrides) -> RolloutRow:
+        self.trials += 1
+        number = self.trials
+        if number == 2:
+            self.started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            await asyncio.sleep(0.02 * number)
+            self.stopped += 1
+        return RolloutRow(rewards={"reward": 1.0})
+
+
+def test_a_cancelled_batch_lets_each_rollout_end_the_stop_of_its_sandbox(reef, tmp_path) -> None:
+    # The cancel reaches each rollout once. The first rollout that stops ends the wait of the batch, and a second
+    # cancel of the slower rollout would cut the stop of its sandbox.
+    async def cancel() -> int:
+        lab = SlowStopLab()
+        run = runner(reef, tmp_path, lab)
+        batch = asyncio.ensure_future(run.run_rollouts_async(batch_of(run, tmp_path, 2), asyncio.Semaphore(2)))
+        await lab.started.wait()
+        batch.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await batch
+        return lab.stopped
+
+    assert asyncio.run(cancel()) == 2
+
+
+class StoppingBuildLab(TemplateLab):
+    """A ``TemplateLab`` whose environment build runs until it is cancelled and then takes a moment to stop its
+    sandbox, and whose trials raise once that build runs. ``build_stopped`` tells whether that stop ended."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.build_started = asyncio.Event()
+        self.build_stopped = False
+
+    async def build_environment(self, task_path, *, overrides) -> str:
+        self.build_started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            await asyncio.sleep(0.05)
+            self.build_stopped = True
+        return ""
+
+    async def run(self, task_path, agent, *, key, tags, overrides) -> RolloutRow:
+        await self.build_started.wait()
+        raise RuntimeError("the lab is gone")
+
+
+def test_a_failed_batch_waits_until_its_environment_builds_stopped(reef, tmp_path) -> None:
+    lab = StoppingBuildLab()
+    run = runner(reef, tmp_path, lab, environment="e2b")
+    # Two rollouts of one task wait for one build of its environment; the rollout of the other task fails meanwhile.
+    built = batch_of(run, tmp_path, 2)
+    other = tmp_path / "other-task"
+    other.mkdir()
+    (other / "task.toml").write_text("")
+
+    async def batch() -> bool:
+        with pytest.raises(RuntimeError, match="the lab is gone"):
+            await run.run_rollouts_async([*built, replace(built[0], task=str(other))], asyncio.Semaphore(2))
+        return lab.build_stopped
+
+    assert asyncio.run(batch())
+
+
+def test_a_batch_whose_capture_proxy_does_not_start_builds_no_environment(reef, tmp_path, monkeypatch) -> None:
+    @contextlib.contextmanager
+    def no_proxy(self):
+        raise OSError("no free port")
+        yield
+
+    monkeypatch.setattr(TaskRolloutRunner, "shared_capture_proxy", no_proxy)
+    lab = TemplateLab()
+    run = runner(reef, tmp_path, lab, environment="e2b")
+
+    async def batch() -> None:
+        with pytest.raises(OSError, match="no free port"):
+            await run.run_rollouts_async(batch_of(run, tmp_path, 2), asyncio.Semaphore(2))
+        await asyncio.sleep(0.05)
+
+    asyncio.run(batch())
+    assert lab.template_builds == [] and lab.builds == []

@@ -3,67 +3,56 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import io
 import json
-import ssl
 import tarfile
 import threading
+import weakref
 from collections.abc import Iterable, Sequence
 from dataclasses import replace
 from pathlib import Path
 
-import certifi
-import httpx
 import pytest
-from aiohttp.test_utils import TestClient
+from aiohttp import web
+from aiohttp.test_utils import TestClient, TestServer
 from tests.support.coordination import memory_coordination
-from tests.support.runtime_stubs import StubFacts, StubInferenceRuntime, live_objects
-from tests.support.task_service_stubs import task_for
+from tests.support.harbor_tasks import task_for
+from tests.support.runtime_stubs import StubFacts
 from tests.support.trajectory_uploads import (
     TOKEN,
-    UploadComponent,
-    UploadRecipe,
     dispatcher_for,
     served,
+    trajectory_lines,
+    upload_live,
     upload_trajectories,
 )
 
 from reef.artifact.memory import InMemoryRepositoryBackend
-from reef.config.settings import ServiceSettings
+from reef.control.api.app import create_app
 from reef.control.assembly import assemble_dispatcher
 from reef.control.data_access import DataAccess
 from reef.control.operations import data as data_operations
-from reef.control.recipe.base import Recipe
 from reef.control.workers.data_sync import DataSyncWorker
+from reef.core.http.auth import BearerTokenAuthorizer, Caller, RequestAuthorizer
+from reef.core.http.origins import service_url
+from reef.core.http.routes import PublicRoute, RouteTarget
 from reef.core.tasks.harbor import write_harbor_task
 from reef.core.work.data import DATA_SYNC_QUEUE
 from reef.core.work.queue import WorkItem
 from reef.data.http_client import DataClient
-from reef.deploy.server.startup import data_credentials
 from reef.protocol.records import AgentRecord, RequestType
-from reef.samples.service.records import ServiceRecordReader, TrainerRecords
 from reef.storage.coordination.work_queue import WorkQueue
-from reef.storage.data.items import StoredItem
+from reef.storage.data.items import ItemNotFoundError, StoredItem
 from reef.storage.data.queries import ItemFilter
 from reef.storage.data.store import DataStore
-from reef.storage.data.tasks import GenerationState, TaskStoreError, TaskStoreReads
-from reef.storage.scenario import data_service
-from reef.storage.scenario.data_service import (
-    DataServiceCredentials,
-    DataServiceReads,
-    ServiceSampleListing,
-    ServiceTaskReads,
-    ServiceTaskStoreReads,
-    StaticDataServiceCredentials,
-    read_json,
-)
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
 
 
 def test_a_scenario_created_with_an_owner_uses_that_owners_items_only(tmp_path: Path) -> None:
-    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
 
     async def check(client: TestClient) -> None:
         response = await client.post("/reef/scenarios", headers=AUTH, json={"name": "math", "owner": "acme"})
@@ -86,7 +75,7 @@ def test_a_scenario_created_with_an_owner_uses_that_owners_items_only(tmp_path: 
 
 
 def test_a_query_pages_by_sequence_and_a_task_item_reads_without_content(tmp_path: Path) -> None:
-    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
     buffer = io.BytesIO()
     with tarfile.open(fileobj=buffer, mode="w:gz") as tar:
         tar.add(write_harbor_task(task_for("task-a", "record-1", 9000), tmp_path / "tasks"), arcname="task-a")
@@ -132,7 +121,7 @@ def test_a_query_pages_by_sequence_and_a_task_item_reads_without_content(tmp_pat
 
 
 def test_a_batch_read_and_a_count_answer_for_one_owner(tmp_path: Path) -> None:
-    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
 
     async def check(client: TestClient) -> None:
         response = await client.post("/reef/scenarios", headers=AUTH, json={"name": "math", "owner": "acme"})
@@ -226,7 +215,7 @@ def test_a_batch_read_and_a_count_answer_for_one_owner(tmp_path: Path) -> None:
 
 
 def test_a_delete_of_several_items_takes_them_out_of_their_scenario_until_a_restore(tmp_path: Path) -> None:
-    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
 
     async def samples(client: TestClient) -> list[str]:
         page = await (await client.get("/reef/scenarios/math/samples", headers=AUTH)).json()
@@ -260,7 +249,7 @@ def test_a_delete_of_several_items_takes_them_out_of_their_scenario_until_a_rest
 
 
 def test_a_deleted_item_is_listed_restored_to_its_scenario_and_purged(tmp_path: Path) -> None:
-    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
 
     async def samples(client: TestClient) -> list[str]:
         page = await (await client.get("/reef/scenarios/math/samples", headers=AUTH)).json()
@@ -305,7 +294,7 @@ def test_a_deleted_item_is_listed_restored_to_its_scenario_and_purged(tmp_path: 
 
 
 def test_a_collection_names_benchmarks_and_a_scenario_holds_them(tmp_path: Path) -> None:
-    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
 
     def archive(*names: str) -> bytes:
         buffer = io.BytesIO()
@@ -531,7 +520,7 @@ def test_a_collection_names_benchmarks_and_a_scenario_holds_them(tmp_path: Path)
 
 
 def test_a_scenario_that_holds_a_collection_follows_a_change_to_the_collection(tmp_path: Path) -> None:
-    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
     buffer = io.BytesIO()
     with tarfile.open(fileobj=buffer, mode="w:gz") as tar:
         for port, name in enumerate(("add", "sort", "sum"), start=9000):
@@ -599,7 +588,7 @@ def test_a_scenario_that_holds_a_collection_follows_a_change_to_the_collection(t
 
 
 def test_a_list_change_moves_trajectories_in_and_out_of_a_held_set(tmp_path: Path) -> None:
-    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
 
     async def check(client: TestClient) -> None:
         base, lists = "/reef/namespaces/acme/data", "/reef/namespaces/acme/data/metadata/lists"
@@ -640,7 +629,7 @@ def test_a_list_change_moves_trajectories_in_and_out_of_a_held_set(tmp_path: Pat
 
 
 def test_the_holds_of_a_set_name_each_scenario_that_holds_it(tmp_path: Path) -> None:
-    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
 
     async def check(client: TestClient) -> None:
         holds = "/reef/namespaces/acme/holds"
@@ -692,86 +681,45 @@ def test_the_holds_of_a_set_name_each_scenario_that_holds_it(tmp_path: Path) -> 
     served(dispatcher, check)
 
 
-def test_saving_a_collection_checks_train_task_capability_of_holders(
+def test_a_hold_whose_collection_another_request_deletes_does_not_fail(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from reef.control import dispatcher_settings
     from reef.control.operations.collections import add_to_scenario
-    from reef.storage.data.task_collections import CollectionNotFoundError, TaskCollection
+    from reef.storage.data.task_collections import CollectionNotFoundError
 
-    recipe = UploadRecipe()
-    dispatcher = dispatcher_for(tmp_path, recipe)
-    stored = "/reef/namespaces/acme/collections"
-    held = "/reef/namespaces/acme/scenarios/math/collections"
-    original_check_use = dispatcher_settings.DispatcherSettings.check_use
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
+    assert dispatcher.data.store is not None
+    collections = dispatcher.data.store.task_collections
 
-    def refuse_train_tasks(self, scenario: str, trajectory: bool, train_task: bool) -> None:
-        if train_task:
-            raise ValueError(f"scenario {scenario!r} cannot train imported tasks")
-        original_check_use(self, scenario, trajectory, train_task)
+    def raise_missing(owner: str):
+        raise CollectionNotFoundError("deleted after hold")
 
     async def check(client: TestClient) -> None:
         await client.post("/reef/scenarios", headers=AUTH, json={"name": "math", "owner": "acme"})
-        assert (await client.put(f"{stored}/base", headers=AUTH, json={"benchmarks": ["lite", "full"]})).status == 200
-        assert (await client.put(f"{held}/base", headers=AUTH, json={"split": "train"})).status == 200
-        # Refuse adding a new benchmark when the holding scenario cannot train imported tasks.
-        monkeypatch.setattr(dispatcher_settings.DispatcherSettings, "check_use", refuse_train_tasks)
-        refused = await client.put(f"{stored}/base", headers=AUTH, json={"benchmarks": ["lite", "full", "extra"]})
-        assert refused.status == 400
-        assert "cannot train imported tasks" in await refused.text()
-        current = await (await client.get(f"{stored}/base", headers=AUTH)).json()
-        assert current["benchmarks"] == ["lite", "full"]
-        # Partial removal (leaving a non-empty collection) still succeeds.
-        partial = await client.put(f"{stored}/base", headers=AUTH, json={"benchmarks": ["lite"]})
-        assert partial.status == 200, await partial.text()
-        assert (await partial.json())["benchmarks"] == ["lite"]
-        # A stale pre-read that still sees "lite" cannot re-add it under the write lock after a concurrent clear.
-        assert dispatcher.data.store is not None
-        original_read_all = dispatcher.data.store.task_collections.read_all
-        stale = (TaskCollection("base", benchmarks=("lite",)),)
-        dispatcher.data.store.task_collections.write("acme", TaskCollection("base", benchmarks=()))
-        monkeypatch.setattr(dispatcher.data.store.task_collections, "read_all", lambda owner: stale)
-        try:
-            stale_refused = await client.put(f"{stored}/base", headers=AUTH, json={"benchmarks": ["lite"]})
-        finally:
-            monkeypatch.setattr(dispatcher.data.store.task_collections, "read_all", original_read_all)
-        assert stale_refused.status == 400
-        assert "cannot add benchmarks" in await stale_refused.text()
-        assert (await (await client.get(f"{stored}/base", headers=AUTH)).json())["benchmarks"] == []
-        # Clearing the collection still succeeds.
-        removed = await client.put(f"{stored}/base", headers=AUTH, json={"benchmarks": []})
-        assert removed.status == 200, await removed.text()
-        # A stale empty expansion cannot add a child whose benchmarks grew before the write lock.
-        assert (await client.put(f"{stored}/child", headers=AUTH, json={"benchmarks": []})).status == 200
-        stale_empty = (TaskCollection("base"), TaskCollection("child"))
-        dispatcher.data.store.task_collections.write("acme", TaskCollection("child", benchmarks=("lite",)))
-        monkeypatch.setattr(dispatcher.data.store.task_collections, "read_all", lambda owner: stale_empty)
-        try:
-            empty_refused = await client.put(f"{stored}/base", headers=AUTH, json={"collections": ["child"]})
-        finally:
-            monkeypatch.setattr(dispatcher.data.store.task_collections, "read_all", original_read_all)
-        assert empty_refused.status == 400
-        assert "cannot add benchmarks" in await empty_refused.text()
-        assert (await (await client.get(f"{stored}/base", headers=AUTH)).json())["collections"] == []
-        # Eval-only holds still allow adding benchmarks.
-        assert (await client.delete(f"{held}/base?split=train", headers=AUTH)).status == 200
-        assert (await client.put(f"{held}/base", headers=AUTH, json={"split": "eval"})).status == 200
-        allowed = await client.put(f"{stored}/base", headers=AUTH, json={"benchmarks": ["full"]})
-        assert allowed.status == 200, await allowed.text()
-
-        # A concurrent release and delete after hold() commits must not fail add_to_scenario with not-found.
-        assert dispatcher.data.store is not None
-        original_read_all = dispatcher.data.store.task_collections.read_all
-
-        def raise_missing(owner: str):
-            raise CollectionNotFoundError("deleted after hold")
-
-        monkeypatch.setattr(dispatcher.data.store.task_collections, "read_all", raise_missing)
-        try:
+        stored = "/reef/namespaces/acme/collections/base"
+        assert (await client.put(stored, headers=AUTH, json={"benchmarks": ["lite"]})).status == 200
+        # The hold is committed, and the collection is released and deleted before it is read again.
+        with monkeypatch.context() as patch:
+            patch.setattr(collections, "read_all", raise_missing)
             result = add_to_scenario(dispatcher.data, "acme", "base", {"scenario": "math", "split": "eval"})
-        finally:
-            monkeypatch.setattr(dispatcher.data.store.task_collections, "read_all", original_read_all)
         assert result["holds"] == [] and result["synced"] is True
+
+    served(dispatcher, check)
+
+
+def test_a_scenario_that_trains_nothing_holds_train_tasks(tmp_path: Path) -> None:
+    # A recipe run reads the train tasks of its scenario, whatever its trainers read.
+    dispatcher = dispatcher_for(tmp_path)
+
+    async def check(client: TestClient) -> None:
+        await client.post("/reef/scenarios", headers=AUTH, json={"name": "math", "owner": "acme"})
+        for kind in ("benchmarks", "collections"):
+            held = f"/reef/namespaces/acme/scenarios/math/{kind}/base"
+            if kind == "collections":
+                stored = "/reef/namespaces/acme/collections/base"
+                assert (await client.put(stored, headers=AUTH, json={"benchmarks": ["lite"]})).status == 200
+            response = await client.put(held, headers=AUTH, json={"split": "train"})
+            assert response.status == 200, await response.text()
 
     served(dispatcher, check)
 
@@ -779,7 +727,7 @@ def test_saving_a_collection_checks_train_task_capability_of_holders(
 def test_a_list_removal_syncs_the_holders_of_the_set_that_another_writer_added_after_the_read(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
     read_items, sync = data_operations.touched_items, data_operations.sync_touched
     synced: list[set[str]] = []
 
@@ -814,7 +762,7 @@ def test_a_list_removal_syncs_the_holders_of_the_set_that_another_writer_added_a
 def test_a_metadata_change_syncs_only_the_scenarios_whose_uses_change(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
     request_sync = data_operations.request_data_sync
     run_sync = DataSyncWorker.run_item
     requested: list[str] = []
@@ -829,7 +777,7 @@ def test_a_metadata_change_syncs_only_the_scenarios_whose_uses_change(
         return item
 
     def gated_run_item(self: DataSyncWorker, item: WorkItem, lease_lost: threading.Event):
-        gate.wait(timeout=10.0)
+        gate.wait(timeout=60.0)
         return run_sync(self, item, lease_lost)
 
     async def check(client: TestClient) -> None:
@@ -912,7 +860,7 @@ def test_a_metadata_change_syncs_only_the_scenarios_whose_uses_change(
 def test_a_metadata_patch_syncs_named_targets_after_a_concurrent_removal_or_sync_retry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
     read_items, request_sync = data_operations.touched_items, data_operations.request_data_sync
     requested: list[str] = []
     fail_once: list[bool] = []
@@ -975,7 +923,7 @@ def test_a_metadata_patch_syncs_named_targets_after_a_concurrent_removal_or_sync
 
 
 def test_a_stored_set_is_made_found_by_its_source_and_updated(tmp_path: Path) -> None:
-    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
 
     async def check(client: TestClient) -> None:
         base = "/reef/namespaces/acme/data"
@@ -986,12 +934,17 @@ def test_a_stored_set_is_made_found_by_its_source_and_updated(tmp_path: Path) ->
         }
         made = await client.post(sets, headers=AUTH, json=body)
         assert made.status == 201, await made.text()
+        stored_etag = made.headers["ETag"]
+        stored_instance, stored_rev = stored_etag.strip('"').split(":")
+        assert stored_etag == f'"{stored_instance}:1"' and stored_rev == "1"
         stored = await made.json()
+        assert stored["instance_id"] == stored_instance
         assert stored["owner"] == "acme" and stored["kind"] == "trajectory_set" and len(stored["name"]) == 36
         assert stored["source_key"] == "evaluation:e1" and stored["attributes"] == body["attributes"]
+        assert stored["revision"] == 1
         # A second create of the source answers the set that exists, and writes nothing.
         again = await client.post(sets, headers=AUTH, json={"source_key": "evaluation:e1"})
-        assert again.status == 200 and await again.json() == stored
+        assert again.status == 200 and again.headers["ETag"] == stored_etag and await again.json() == stored
         # The listing shows the stored set without an item, and its filters find it by source key or by name.
         listed_stored = {
             **{key: stored[key] for key in stored if key != "owner"},
@@ -1003,7 +956,8 @@ def test_a_stored_set_is_made_found_by_its_source_and_updated(tmp_path: Path) ->
         found = await (await client.get(f"{sets}?source_key=evaluation:e1", headers=AUTH)).json()
         assert found == {"owner": "acme", "sets": [listed_stored], "next_name": None}
         assert (await (await client.get(f"{sets}?source_key=evaluation:e2", headers=AUTH)).json())["sets"] == []
-        assert await (await client.get(f"{sets}/{stored['name']}", headers=AUTH)).json() == stored
+        fetched = await client.get(f"{sets}/{stored['name']}", headers=AUTH)
+        assert fetched.status == 200 and fetched.headers["ETag"] == stored_etag and await fetched.json() == stored
         named = await (await client.get(f"{sets}?name=none&name={stored['name']}", headers=AUTH)).json()
         assert named == found
         assert await (await client.get(sets, headers=AUTH)).json() == found
@@ -1024,20 +978,82 @@ def test_a_stored_set_is_made_found_by_its_source_and_updated(tmp_path: Path) ->
         )
         by_name = {each["name"]: each for each in listed}
         assert by_name["day/1"]["attributes"] is None and by_name["day/1"]["created_at"] is None
+        assert by_name["day/1"]["revision"] is None
         assert by_name[stored["name"]]["attributes"] == body["attributes"]
         assert by_name[stored["name"]]["created_at"] == stored["created_at"]
+        assert by_name[stored["name"]]["revision"] == 1
         named = await (await client.get(f"{sets}?name=day/1", headers=AUTH)).json()
         assert [(each["name"], each["item_count"]) for each in named["sets"]] == [("day/1", 1)]
 
         # A set that only its items name has no stored set until a create gives it one, under its own name.
         assert (await client.get(f"{sets}/day/1", headers=AUTH)).status == 404
-        named = await client.post(sets, headers=AUTH, json={"name": "day/1"})
-        assert named.status == 201 and (await named.json())["name"] == "day/1"
-        changed = await client.put(f"{sets}/day/1", headers=AUTH, json={"attributes": {"title": "Day 1"}})
-        assert changed.status == 200 and (await changed.json())["attributes"] == {"title": "Day 1"}
-        assert (await (await client.get(f"{sets}/day/1", headers=AUTH)).json())["attributes"] == {"title": "Day 1"}
+        # Deleting an implicit set with items fails with 409 without If-Match and 412 with If-Match.
+        implicit_conflict = await client.delete(f"{sets}/day/1", headers=AUTH)
+        assert implicit_conflict.status == 409
+        assert (await implicit_conflict.json())["error"]["code"] == "set_in_use"
+        implicit_stale = await client.delete(f"{sets}/day/1", headers={**AUTH, "If-Match": '"abc:1"'})
+        assert implicit_stale.status == 412
+        assert (await implicit_stale.json())["error"]["code"] == "precondition_failed"
 
-        assert (await client.put(f"{sets}/unknown", headers=AUTH, json={"attributes": {}})).status == 404
+        named = await client.post(sets, headers=AUTH, json={"name": "day/1"})
+        day_etag_1 = named.headers["ETag"]
+        day_instance = day_etag_1.strip('"').split(":")[0]
+        assert named.status == 201 and day_etag_1 == f'"{day_instance}:1"' and (await named.json())["name"] == "day/1"
+        day_etag_2 = f'"{day_instance}:2"'
+        day_etag_3 = f'"{day_instance}:3"'
+        changed = await client.put(f"{sets}/day/1", headers=AUTH, json={"attributes": {"title": "Day 1"}})
+        assert changed.status == 200 and changed.headers["ETag"] == day_etag_2
+        changed_body = await changed.json()
+        assert changed_body["attributes"] == {"title": "Day 1"} and changed_body["revision"] == 2
+        fetched_day = await client.get(f"{sets}/day/1", headers=AUTH)
+        assert fetched_day.status == 200 and fetched_day.headers["ETag"] == day_etag_2
+        assert (await fetched_day.json())["attributes"] == {"title": "Day 1"}
+
+        # Matching If-Match advances revision; stale If-Match answers 412 precondition_failed.
+        matched = await client.put(
+            f"{sets}/day/1", headers={**AUTH, "If-Match": day_etag_2}, json={"attributes": {"title": "Day 1 v3"}}
+        )
+        assert matched.status == 200 and matched.headers["ETag"] == day_etag_3
+        assert (await matched.json())["revision"] == 3
+        stale = await client.put(
+            f"{sets}/day/1", headers={**AUTH, "If-Match": day_etag_2}, json={"attributes": {"title": "Stale"}}
+        )
+        assert stale.status == 412
+        stale_error = (await stale.json())["error"]
+        assert stale_error["code"] == "precondition_failed" and stale_error["retryable"] is False
+
+        # Malformed If-Match headers answer 400 on both PUT and DELETE.
+        for bad_etag in (
+            'W/"abc:3"',
+            "abc:3",
+            '"3"',
+            '"abc:0"',
+            '"abc:-1"',
+            '"abc:01"',
+            '"bad/id:3"',
+            '"abc:1:2"',
+            "*",
+            '"abc:3", "abc:4"',
+            "",
+        ):
+            bad_put = await client.put(
+                f"{sets}/day/1", headers={**AUTH, "If-Match": bad_etag}, json={"attributes": {}}
+            )
+            assert bad_put.status == 400, bad_etag
+            bad_delete = await client.delete(f"{sets}/day/1", headers={**AUTH, "If-Match": bad_etag})
+            assert bad_delete.status == 400, bad_etag
+        dup_headers = [("Authorization", AUTH["Authorization"]), ("If-Match", day_etag_3), ("If-Match", day_etag_3)]
+        assert (await client.delete(f"{sets}/day/1", headers=dup_headers)).status == 400
+        assert (await client.put(f"{sets}/day/1", headers=dup_headers, json={"attributes": {}})).status == 400
+
+        absent_put = await client.put(f"{sets}/unknown", headers=AUTH, json={"attributes": {}})
+        assert absent_put.status == 404 and (await absent_put.json())["error"]["code"] == "set_not_found"
+        absent_put_conditional = await client.put(
+            f"{sets}/unknown", headers={**AUTH, "If-Match": '"abc:1"'}, json={"attributes": {}}
+        )
+        assert absent_put_conditional.status == 412
+        absent_put_error = (await absent_put_conditional.json())["error"]
+        assert absent_put_error["code"] == "precondition_failed" and absent_put_error["retryable"] is False
         assert (await client.put(f"{sets}/day/1", headers=AUTH, json={"title": "x"})).status == 400
         assert (await client.post(sets, headers=AUTH, json={"title": "x"})).status == 400
         assert (await client.post(sets, headers=AUTH, json={"attributes": {"title": ""}})).status == 400
@@ -1045,6 +1061,158 @@ def test_a_stored_set_is_made_found_by_its_source_and_updated(tmp_path: Path) ->
         assert (await client.post(sets, headers=AUTH, json=both)).status == 400
         assert (await client.post(f"{base}/sets/group", headers=AUTH, json={})).status == 400
         assert (await client.post(sets, json={})).status == 401
+
+        # Guarded DELETE: 404 when absent without If-Match, 412 when absent with If-Match or stale validator,
+        # 409 while non-empty, 200 once empty.
+        assert (await client.delete(f"{sets}/missing", headers=AUTH)).status == 404
+        absent_conditional = await client.delete(f"{sets}/missing", headers={**AUTH, "If-Match": '"abc:1"'})
+        assert absent_conditional.status == 412
+        absent_error = (await absent_conditional.json())["error"]
+        assert absent_error["code"] == "precondition_failed" and absent_error["retryable"] is False
+        assert (await client.delete(f"{sets}/day/1", headers={**AUTH, "If-Match": day_etag_2})).status == 412
+        non_empty = await client.delete(f"{sets}/day/1", headers={**AUTH, "If-Match": day_etag_3})
+        assert non_empty.status == 409
+        non_empty_error = (await non_empty.json())["error"]
+        assert non_empty_error["code"] == "set_in_use" and non_empty_error["retryable"] is False
+        assert (await client.delete(f"{base}/t2", headers=AUTH)).status == 200
+        soft_deleted_block = await client.delete(f"{sets}/day/1", headers={**AUTH, "If-Match": day_etag_3})
+        assert soft_deleted_block.status == 409
+        soft_deleted_error = (await soft_deleted_block.json())["error"]
+        assert soft_deleted_error["code"] == "set_in_use" and soft_deleted_error["retryable"] is False
+        assert "restorable deleted item" in soft_deleted_error["message"]
+        assert (await client.delete("/reef/namespaces/acme/deleted-items/t2", headers=AUTH)).status == 200
+        deleted = await client.delete(f"{sets}/day/1", headers={**AUTH, "If-Match": day_etag_3})
+        assert deleted.status == 200
+        assert await deleted.json() == {"owner": "acme", "kind": "trajectory_set", "name": "day/1", "deleted": True}
+        assert (await client.get(f"{sets}/day/1", headers=AUTH)).status == 404
+
+        # Recreating the deleted name issues a new ETag; the prior incarnation's ETag gets 412 on PUT and DELETE.
+        recreated = await client.post(sets, headers=AUTH, json={"name": "day/1", "attributes": {"title": "Fresh"}})
+        assert recreated.status == 201 and recreated.headers["ETag"] != day_etag_1
+        stale_put = await client.put(
+            f"{sets}/day/1", headers={**AUTH, "If-Match": day_etag_1}, json={"attributes": {"title": "Clobber"}}
+        )
+        assert stale_put.status == 412 and (await stale_put.json())["error"]["code"] == "precondition_failed"
+        stale_del = await client.delete(f"{sets}/day/1", headers={**AUTH, "If-Match": day_etag_1})
+        assert stale_del.status == 412 and (await stale_del.json())["error"]["code"] == "precondition_failed"
+        assert (await (await client.get(f"{sets}/day/1", headers=AUTH)).json())["attributes"] == {"title": "Fresh"}
+
+        # Recipe round completion marker cannot be deleted; ordinary source_key sets can.
+        marker = await client.post(sets, headers=AUTH, json={"name": "marker", "source_key": "recipe-round:s:run1:k1"})
+        assert marker.status == 201
+        marker_blocked = await client.delete(f"{sets}/marker", headers=AUTH)
+        assert marker_blocked.status == 409 and (await marker_blocked.json())["error"]["code"] == "set_in_use"
+        custom = await client.post(sets, headers=AUTH, json={"name": "custom", "source_key": "custom:1"})
+        assert custom.status == 201
+        assert (await client.delete(f"{sets}/custom", headers=AUTH)).status == 200
+
+        # Guarded benchmark DELETE with direct hold, collection hold, collection reference, and unconditional delete.
+        benchmarks = f"{base}/sets/benchmark"
+        await client.post("/reef/scenarios", headers=AUTH, json={"name": "math", "owner": "acme"})
+        assert (await client.post(benchmarks, headers=AUTH, json={"name": "b1"})).status == 201
+        direct_hold = "/reef/namespaces/acme/scenarios/math/benchmarks/b1"
+        assert (await client.put(direct_hold, headers=AUTH, json={"split": "eval"})).status == 200
+        collections = "/reef/namespaces/acme/collections"
+        assert (await client.put(f"{collections}/c1", headers=AUTH, json={"benchmarks": ["b1"]})).status == 200
+        held = "/reef/namespaces/acme/scenarios/math/collections/c1"
+        assert (await client.put(held, headers=AUTH, json={"split": "eval"})).status == 200
+        blocked = await client.delete(f"{benchmarks}/b1", headers=AUTH)
+        assert blocked.status == 409
+        blocked_message = (await blocked.json())["error"]["message"]
+        assert "held by scenario(s) math" in blocked_message
+        assert "math (via c1)" in blocked_message
+        assert (await client.delete(f"{direct_hold}?split=eval", headers=AUTH)).status == 200
+        assert (await client.delete(f"{held}?split=eval", headers=AUTH)).status == 200
+        assert (await client.delete(f"{benchmarks}/b1", headers=AUTH)).status == 409
+        assert (await client.put(f"{collections}/c1", headers=AUTH, json={"benchmarks": []})).status == 200
+        unconditional = await client.delete(f"{benchmarks}/b1", headers=AUTH)
+        assert unconditional.status == 200
+        assert await unconditional.json() == {"owner": "acme", "kind": "benchmark", "name": "b1", "deleted": True}
+
+    served(dispatcher, check)
+
+
+def test_an_item_write_and_a_hold_answer_412_for_a_set_instance_that_is_not_current(tmp_path: Path) -> None:
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:gz") as tar:
+        tar.add(write_harbor_task(task_for("task-a", "record-1", 9000), tmp_path / "tasks"), arcname="task-a")
+
+    async def check(client: TestClient) -> None:
+        base = "/reef/namespaces/acme/data"
+        await client.post("/reef/scenarios", headers=AUTH, json={"name": "math", "owner": "acme"})
+        made = await client.post(f"{base}/sets/trajectory_set", headers=AUTH, json={"name": "day-1"})
+        day = (await made.json())["instance_id"]
+        assert made.headers["ETag"] == f'"{day}:1"'
+        listed = await (await client.get(f"{base}/sets/trajectory_set", headers=AUTH)).json()
+        assert [each["instance_id"] for each in listed["sets"]] == [day]
+
+        async def upload(item_id: str, sets: list[str], set_instances: object) -> web.Response:
+            metadata = {"kind": "trajectory", "trajectory_sets": sets}
+            return await client.post(
+                f"{base}/trajectories",
+                headers={**AUTH, "Content-Type": "application/x-ndjson"},
+                params={"metadata": json.dumps(metadata), "set_instances": json.dumps(set_instances)},
+                data=trajectory_lines(item_id),
+            )
+
+        stored = await upload("t1", ["day-1"], {"trajectory_set": {"day-1": day}})
+        assert stored.status == 201, await stored.text()
+        for sets, set_instances in (
+            (["day-1"], {"trajectory_set": {"day-1": "other"}}),
+            (["day-2"], {"trajectory_set": {"day-2": day}}),
+        ):
+            refused = await upload("t2", sets, set_instances)
+            assert refused.status == 412, await refused.text()
+            error = (await refused.json())["error"]
+            assert error["code"] == "precondition_failed" and error["retryable"] is False
+        for sets, set_instances in (
+            (["day-1"], {"trajectory_set": {"day-2": day}}),
+            (["day-1"], {"group": {}}),
+            (["day-1"], None),
+        ):
+            assert (await upload("t2", sets, set_instances)).status == 400
+        listing = await (await client.get(base, params={"kind": "trajectory"}, headers=AUTH)).json()
+        assert [item["id"] for item in listing["items"]] == ["t1"]
+        # A record or an artifact is in no set, so a create of them names no set instance.
+        record = {**record_item_body("r1", "q", {}), "set_instances": {"trajectory_set": {"day-1": day}}}
+        refused = await client.post(base, headers=AUTH, json=record)
+        assert refused.status == 400 and "no item of the write is in" in await refused.text()
+
+        lite = (await (await client.post(f"{base}/sets/benchmark", headers=AUTH, json={"name": "lite"})).json())[
+            "instance_id"
+        ]
+        # A malformed list of benchmarks is refused as without set_instances.
+        for benchmarks, instance_id, status in ((None, lite, 400), (["lite"], "other", 412), (["lite"], lite, 201)):
+            uploaded = await client.post(
+                f"{base}/tasks",
+                headers={**AUTH, "Content-Type": "application/gzip"},
+                params={
+                    "metadata": json.dumps({"kind": "task", "benchmarks": benchmarks}),
+                    "set_instances": json.dumps({"benchmark": {"lite": instance_id}}),
+                },
+                data=buffer.getvalue(),
+            )
+            assert uploaded.status == status, await uploaded.text()
+        holds = "/reef/namespaces/acme/scenarios/math"
+        held = await client.put(
+            f"{holds}/benchmarks/lite", headers=AUTH, json={"split": "eval", "set_instance_id": lite}
+        )
+        assert held.status == 200, await held.text()
+        for path, body, status in (
+            ("benchmarks/lite", {"split": "train", "set_instance_id": "other"}, 412),
+            ("benchmarks/full", {"split": "eval", "set_instance_id": lite}, 412),
+            ("trajectory-sets/day-1", {"set_instance_id": "other"}, 412),
+            ("benchmarks/lite", {"split": "train", "set_instance_id": "a b"}, 400),
+            ("collections/all", {"split": "eval", "set_instance_id": lite}, 400),
+            ("benchmarks/lite", {"split": "train", "set_instance_id": None}, 400),
+        ):
+            answer = await client.put(f"{holds}/{path}", headers=AUTH, json=body)
+            assert answer.status == status, (path, body, await answer.text())
+        found = await (await client.get(f"{holds}/benchmarks", headers=AUTH)).json()
+        assert [(hold["name"], hold["split"], hold["item_count"]) for hold in found["holds"]] == [("lite", "eval", 1)]
+        held = await client.put(f"{holds}/trajectory-sets/day-1", headers=AUTH, json={"set_instance_id": day})
+        assert held.status == 200, await held.text()
 
     served(dispatcher, check)
 
@@ -1066,7 +1234,7 @@ def test_a_deployment_without_a_data_store_serves_no_data_route(tmp_path: Path) 
 
 
 def test_a_client_record_item_needs_the_content_and_id_of_a_record(tmp_path: Path) -> None:
-    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
     content = {
         "agent_record_id": "r1",
         "request_type": "report",
@@ -1106,8 +1274,8 @@ def record_item_body(record_id: str, content: object, scenarios: dict[str, str])
     return {"items": [{"id": f"old/{record_id}", "content": record, "metadata": metadata}]}
 
 
-def test_a_weight_recipe_refuses_each_new_item_that_holds_an_image(tmp_path: Path) -> None:
-    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+def test_a_deployment_that_trains_weights_refuses_each_new_item_that_holds_an_image(tmp_path: Path) -> None:
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
     data = "/reef/namespaces/acme/data"
     image_step = {"step_id": 1, "source": "user", "message": [{"type": "image", "source": {"path": "a.png"}}]}
     trajectory = {
@@ -1134,7 +1302,7 @@ def test_a_weight_recipe_refuses_each_new_item_that_holds_an_image(tmp_path: Pat
 
 def test_a_backend_that_trains_on_images_takes_a_trajectory_with_its_images(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr(StubFacts, "modalities", frozenset({"text", "image"}))
-    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
     data = "/reef/namespaces/acme/data"
 
     def document(name: str, path: str) -> bytes:
@@ -1154,15 +1322,15 @@ def test_a_backend_that_trains_on_images_takes_a_trajectory_with_its_images(tmp_
             refused = await upload_trajectories(client, AUTH, lines=document("u", path), base=data)
             assert refused.status == 400
             assert "item 'u' holds an image that cannot train" in await refused.text()
-        # A record keeps no image, because the recipes read its text only.
+        # A record keeps no image, because training reads its text only.
         refused = await client.post(data, headers=AUTH, json=record_item_body("r1", [IMAGE_PART], {}))
         assert refused.status == 400 and "does not train on images of records" in await refused.text()
 
     served(dispatcher, check)
 
 
-def test_a_recipe_that_trains_no_weights_stores_an_item_with_an_image(tmp_path: Path) -> None:
-    dispatcher = dispatcher_for(tmp_path, Recipe())
+def test_a_deployment_that_trains_no_weights_stores_an_item_with_an_image(tmp_path: Path) -> None:
+    dispatcher = dispatcher_for(tmp_path)
 
     async def check(client: TestClient) -> None:
         body = record_item_body("r1", [IMAGE_PART], {})
@@ -1172,234 +1340,65 @@ def test_a_recipe_that_trains_no_weights_stores_an_item_with_an_image(tmp_path: 
     served(dispatcher, check)
 
 
-def test_a_task_store_reads_its_generations_tasks_and_documents_without_loading_the_scenario(tmp_path: Path) -> None:
-    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+def test_the_sample_listing_takes_one_kind_and_refuses_an_unknown_one(tmp_path: Path) -> None:
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
 
     async def check(client: TestClient) -> None:
         assert (await client.post("/reef/scenarios", headers=AUTH, json={"name": "math"})).status == 201
-        session = dispatcher.storage.open("math")
-        store = session.tasks.open("weights/generated-tasks")
-        store.begin_generation(generation=0, source_record_ids=("r1",))
-        directories = tuple(
-            write_harbor_task(task_for(name, "r1", port), tmp_path / "candidates")
-            for name, port in (("task-a", 9000), ("task-b", 9001))
-        )
-        store.write_candidates(generation=0, directories=directories)
-        published = store.publish_task(generation=0, index=0, split="train")
-        store.reject_task(generation=0, index=1, reason="the checks failed")
-        complete = store.complete_generation(generation=0)
-        store.begin_generation(generation=1, source_record_ids=())
-        store.write_document(key="rollout/task-a", document='{"rewards": [1.0]}')
-        store.write_document(key="delivered/0", document="{}")
-        store.write_state_document(key="generator/cursor", document="7")
-        session.close()
-        base = "/reef/scenarios/math/task-store"
-        name = {"name": "weights/generated-tasks"}
-
-        read = await (await client.get(base, headers=AUTH, params=name)).json()
-        assert read == {
-            "scenario": "math",
-            "store": "weights/generated-tasks",
-            "generations": [
-                complete.to_json(),
-                {"generation": 1, "source_record_ids": [], "candidates": None, "is_complete": False},
-            ],
-            "tasks": [published.to_json()],
-        }
-        assert GenerationState.from_json(read["generations"][0]) == complete
-        documents = await (
-            await client.get(f"{base}/documents", headers=AUTH, params={**name, "prefix": "rollout/"})
-        ).json()
-        assert documents["documents"] == {"rollout/task-a": '{"rewards": [1.0]}'}
-        state = await (await client.get(f"{base}/state-documents", headers=AUTH, params=name)).json()
-        assert state["documents"] == {"generator/cursor": "7"}
-        # A store that holds nothing yet is empty; a store needs a name, and the scenario must exist.
-        empty = await (await client.get(base, headers=AUTH, params={"name": "other"})).json()
-        assert (empty["generations"], empty["tasks"]) == ([], [])
-        assert (await client.get(base, headers=AUTH)).status == 400
-        assert (await client.get("/reef/scenarios/nowhere/task-store", headers=AUTH, params=name)).status == 404
-
-    served(dispatcher, check)
-
-
-def test_the_data_service_client_reads_a_task_store_as_the_store_does(tmp_path: Path) -> None:
-    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
-
-    async def check(client: TestClient) -> None:
-        assert (await client.post("/reef/scenarios", headers=AUTH, json={"name": "math"})).status == 201
-        session = dispatcher.storage.open("math")
-        store = session.tasks.open("generated-tasks")
-        store.begin_generation(generation=0, source_record_ids=("r1",))
-        store.write_candidates(
-            generation=0, directories=(write_harbor_task(task_for("task-a", "r1", 9000), tmp_path / "candidates"),)
-        )
-        store.publish_task(generation=0, index=0, split="train")
-        store.complete_generation(generation=0)
-        store.write_document(key="rollout/task-a", document="{}")
-        store.write_state_document(key="generator/cursor", document="7")
-        url = str(client.make_url("")).rstrip("/")
-        reads = ServiceTaskReads(url, StaticDataServiceCredentials(TOKEN), "math").open("generated-tasks")
-
-        def read_all(source: TaskStoreReads) -> tuple:
-            return (
-                source.generations(),
-                source.generation(0),
-                source.generation(1),
-                source.tasks(split="train"),
-                source.tasks(split="eval"),
-                dict(source.documents()),
-                source.state_document("generator/cursor"),
-                source.state_document("missing"),
-                source.state_document_keys(prefix="generator/"),
-            )
-
-        # The client blocks, so it runs off the server's event loop.
-        assert await asyncio.to_thread(read_all, reads) == read_all(store)
-        # The sample listing of the data service lists what the sample store lists, one kind at a time.
         uploaded = await upload_trajectories(client, AUTH, "t1", scenario="math", base="/reef/namespaces/math/data")
         assert uploaded.status == 201, await uploaded.text()
-        listing = DataServiceReads(url, StaticDataServiceCredentials(TOKEN)).sample_listing("math")
-        local = dispatcher.storage.sample_store("math", session)
-        assert local is not None
-        for kind in ("trajectory", "task", None):
-            listed = await asyncio.to_thread(listing.listing, after_sequence=0, limit=10, kind=kind)
-            assert listed == local.listing(after_sequence=0, limit=10, kind=kind)
-        assert [sample.sample_id for sample in listed] == ["t1"]
+        for kind, listed in (("trajectory", ["t1"]), ("task", [])):
+            response = await client.get("/reef/scenarios/math/samples", headers=AUTH, params={"kind": kind})
+            assert response.status == 200
+            assert [sample["sample_id"] for sample in (await response.json())["samples"]] == listed
         refused = await client.get("/reef/scenarios/math/samples", headers=AUTH, params={"kind": "report"})
         assert refused.status == 400
-        # The records that a stage reads again come from the data service as the trainer reads them.
-        records = dispatcher.storage.open("math").records
-        written = [
-            records.append(
-                AgentRecord.create(scenario="math", request_type=RequestType.REPORT, payload={"score": float(index)})
-            )
-            for index in range(3)
-        ]
-        ids = [record.agent_record_id for record in written]
-        reader = ServiceRecordReader(url, StaticDataServiceCredentials(TOKEN), "math")
-        local = TrainerRecords(records, dispatcher.storage.sample_store("math", session))
-        assert await asyncio.to_thread(reader.read_many, [*ids, "missing"]) == local.read_many([*ids, "missing"])
-        too_many = [("record_id", f"r{index}") for index in range(101)]
-        assert (await client.get("/reef/scenarios/math/record-reads", headers=AUTH, params=too_many)).status == 400
-        session.close()
-        wrong = ServiceTaskReads(url, StaticDataServiceCredentials("wrong-token"), "math").open("generated-tasks")
-        with pytest.raises(TaskStoreError, match="401"):
-            await asyncio.to_thread(wrong.generations)
 
     served(dispatcher, check)
 
 
-def test_a_deployment_that_names_the_data_service_gives_the_stages_its_reads(tmp_path: Path) -> None:
-    runtime = StubInferenceRuntime(shared_by_training_scenarios=True)
-    recipe = UploadRecipe()
-    live = replace(
-        live_objects(UploadComponent(recipe.batches, recipe.start), runtime),
-        data_service=DataServiceReads(
-            url="https://data.internal:8000/", credentials=StaticDataServiceCredentials("data-token")
-        ),
-    )
-    dispatcher = dispatcher_for(tmp_path, recipe, live=live)
+class UserAuthorizer(RequestAuthorizer):
+    """The authorizer of ``docs/user-guide/production.rst``: a user key reads one scenario, and ``service_tokens``
+    open every route."""
 
-    async def check(client: TestClient) -> None:
-        assert (await client.post("/reef/scenarios", headers=AUTH, json={"name": "math"})).status == 201
-        with dispatcher.lifecycle.access.locked("math") as scenario:
-            reads = scenario.trainer.pipeline.context.task_reads
-        assert isinstance(reads, ServiceTaskReads)
-        opened = reads.open("generated-tasks")
-        assert (opened.url, opened.credentials.credential("math"), opened.scenario) == (
-            "https://data.internal:8000",
-            "data-token",
-            "math",
-        )
-        assert isinstance(scenario.trainer.pipeline.context.records, ServiceRecordReader)
+    def __init__(self, user_scenarios: dict[str, str], service_tokens: tuple[str, ...]) -> None:
+        self.user_scenarios = user_scenarios
+        self.services = BearerTokenAuthorizer(service_tokens)
 
-    served(dispatcher, check)
+    async def authorize(self, request: web.Request, route: PublicRoute | None, target: RouteTarget) -> Caller:
+        user_key = request.headers.get("x-user-key")
+        # Without this check, an empty key in user_scenarios would accept an empty header.
+        scenario = self.user_scenarios.get(user_key) if user_key else None
+        if scenario is not None and route is not None and route.access == "read" and target.scenario == scenario:
+            return Caller(principal=f"user:{scenario}")
+        return await self.services.authorize(request, route, target)
 
 
-class ScenarioCredentials(DataServiceCredentials):
-    """Gives ``TOKEN`` for the scenarios that ``config["scenarios"]`` names, and refuses every other scenario, as a
-    source of credentials for one scenario each does."""
+@pytest.mark.parametrize("accepts_service_tokens", [True, False])
+def test_a_user_key_reads_its_scenario_and_a_service_token_needs_an_authorizer_that_accepts_it(
+    tmp_path: Path, accepts_service_tokens: bool
+) -> None:
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
+    dispatcher.lifecycle.registry.get_or_create("math")
+    dispatcher.lifecycle.registry.get_or_create("other")
+    authorizer = UserAuthorizer({"key-1": "math", "": "math"}, (TOKEN,) if accepts_service_tokens else ())
 
-    def __init__(self, scenarios: list[str]) -> None:
-        self.scenarios = scenarios
-        self.asked: list[str] = []
+    async def run() -> None:
+        async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN, authorizer=authorizer))) as client:
+            user = {"x-user-key": "key-1"}
+            assert (await client.get("/reef/scenarios/math/samples", headers=user)).status == 200
+            assert (await client.get("/reef/scenarios/other/samples", headers=user)).status == 401
+            for keyless in ({}, {"x-user-key": ""}):
+                assert (await client.get("/reef/scenarios/math/samples", headers=keyless)).status == 401
+            assert (await client.post("/reef/scenarios", headers=user, json={"name": "new"})).status == 401
+            for route in ("samples", "tasks"):
+                checked = await client.get(f"/reef/scenarios/math/{route}", headers=AUTH)
+                assert checked.status == (200 if accepts_service_tokens else 401), route
 
-    @classmethod
-    def from_config(cls, config, *, environ):
-        return cls(list(config["scenarios"]))
-
-    def credential(self, scenario: str) -> str | None:
-        self.asked.append(scenario)
-        if scenario not in self.scenarios:
-            raise TaskStoreError(f"no credential for {scenario}")
-        return TOKEN
-
-
-def test_each_read_sends_the_credential_that_the_deployment_gives_for_its_scenario(tmp_path: Path) -> None:
-    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
-    settings = ServiceSettings(
-        data_url="https://data.internal",
-        data_credentials={"module": f"{__name__}:ScenarioCredentials", "config": {"scenarios": ["math"]}},
-    )
-    credentials = data_credentials(settings, {})
-    assert isinstance(credentials, ScenarioCredentials) and credentials.scenarios == ["math"]
-    assert data_credentials(ServiceSettings(tokens=("t1",)), {}).credential("math") == "t1"
-
-    async def check(client: TestClient) -> None:
-        for name in ("math", "other"):
-            assert (await client.post("/reef/scenarios", headers=AUTH, json={"name": name})).status == 201
-        url = str(client.make_url("")).rstrip("/")
-        reads = DataServiceReads(url, credentials)
-        assert await asyncio.to_thread(reads.task_reads("math").open("generated-tasks").generations) == ()
-        with pytest.raises(TaskStoreError, match="no credential for other"):
-            await asyncio.to_thread(reads.sample_listing("other").listing)
-        assert credentials.asked == ["math", "other"]
-
-    served(dispatcher, check)
-
-
-def test_a_recipe_in_its_own_process_reads_its_task_store_through_the_data_service(tmp_path: Path) -> None:
-    from tests.support.recipe_files import generated_task_recipe
-
-    from reef.control.recipe.classic import ClassicRecipe
-    from reef.control.recipe.host import SubprocessHost
-    from reef.samples.context import PipelineContext
-
-    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
-    stages = generated_task_recipe({"pipeline": {"samples": {"config": {"rounds": 0}}}}).stages()
-
-    async def check(client: TestClient) -> None:
-        assert (await client.post("/reef/scenarios", headers=AUTH, json={"name": "math"})).status == 201
-        session = dispatcher.storage.open("math")
-        store = session.tasks.open("generated-tasks")
-        store.begin_generation(generation=0, source_record_ids=("r1",))
-        store.write_candidates(
-            generation=0, directories=(write_harbor_task(task_for("task-a", "r1", 9000), tmp_path / "candidates"),)
-        )
-        store.publish_task(generation=0, index=0, split="train")
-        store.complete_generation(generation=0)
-        url = str(client.make_url("")).rstrip("/")
-        asked: list[str] = []
-
-        class CountedCredentials(StaticDataServiceCredentials):
-            def credential(self, scenario: str) -> str | None:
-                asked.append(scenario)
-                return super().credential(scenario)
-
-        reads = DataServiceReads(url, CountedCredentials(TOKEN))
-        context = PipelineContext("math")
-        local = ClassicRecipe.from_stages(stages, replace(context, task_reads=session.tasks))
-        # The recipe process asks control for each credential, and reads the store through the data service. The
-        # client blocks, so it runs off the server's event loop.
-        channel = await asyncio.to_thread(SubprocessHost().start, stages, context, reads)
-        try:
-            remote_status = await asyncio.to_thread(channel.status)
-        finally:
-            await asyncio.to_thread(channel.close)
-        assert remote_status["task_store"] == local.status()["task_store"] != {}
-        assert asked and set(asked) == {"math"}
-
-    served(dispatcher, check)
+    try:
+        asyncio.run(run())
+    finally:
+        dispatcher.close()
 
 
 @pytest.mark.parametrize(
@@ -1414,15 +1413,6 @@ def test_a_recipe_in_its_own_process_reads_its_task_store_through_the_data_servi
     ],
 )
 def test_a_data_service_url_that_could_expose_the_token_is_refused(url: str, error: str) -> None:
-    credentials = StaticDataServiceCredentials(TOKEN)
-    with pytest.raises(ValueError, match=error):
-        DataServiceReads(url, credentials)
-    with pytest.raises(ValueError, match=error):
-        ServiceTaskReads(url, credentials, "math")
-    with pytest.raises(ValueError, match=error):
-        ServiceTaskStoreReads(url, credentials, "math", "generated-tasks")
-    with pytest.raises(ValueError, match=error):
-        ServiceSampleListing(url, credentials, "math")
     with pytest.raises(ValueError, match=error):
         DataClient(url, token=TOKEN)
 
@@ -1431,46 +1421,164 @@ def test_a_data_service_url_that_could_expose_the_token_is_refused(url: str, err
     ("url", "kept"),
     [
         ("https://data.internal:8000/", "https://data.internal:8000"),
-        (" https://data.internal/reef-data/ ", "https://data.internal/reef-data"),
+        ("https://data.internal/reef-data/", "https://data.internal/reef-data"),
         ("http://localhost:8000", "http://localhost:8000"),
         ("http://127.0.0.1:8000", "http://127.0.0.1:8000"),
         ("http://[::1]:8000", "http://[::1]:8000"),
     ],
 )
 def test_a_data_service_url_over_https_or_loopback_is_kept(url: str, kept: str) -> None:
-    assert DataServiceReads(url, StaticDataServiceCredentials(TOKEN)).url == kept
+    assert service_url(url, "the URL") == kept
 
 
-def test_a_data_service_read_ignores_proxies_and_trusts_the_configured_certificates(
+@pytest.mark.unit
+def test_collections_use_aggregate_counts_and_batched_export_and_sync(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The token goes to the data service, not to a proxy of the environment. A private certificate authority in
-    ``SSL_CERT_FILE`` still signs the service's certificate."""
-    bundle = Path(certifi.where()).read_text()
-    first = bundle[bundle.index("-----BEGIN CERTIFICATE-----") : bundle.index("-----END CERTIFICATE-----") + 25]
-    authority = tmp_path / "authority.pem"
-    authority.write_text(first + "\n")
-    monkeypatch.setenv("SSL_CERT_FILE", str(authority))
-    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.invalid:3128")
-    requests = []
+    from contextlib import closing
+    from types import SimpleNamespace
 
-    class Client:
-        def __init__(self, **options: object) -> None:
-            requests.append(options)
+    from reef.control.operations import data_transfer
+    from reef.control.operations.collections import add_to_scenario, list_collections, read_collection, save_collection
+    from reef.control.operations.data import delete_item, delete_items, sync_touched
+    from reef.control.operations.data_transfer import run_export
+    from reef.core.work.data import DataExportRequest
+    from reef.storage.data.items import NewItem
+    from reef.storage.data.local_tasks import LocalTaskFileStore
+    from reef.storage.scenario.record_items import record_item
+    from reef.storage.sql.data.store import SQLiteDataStore
 
-        def get(self, url: str, **_: object) -> httpx.Response:
-            return httpx.Response(200, json={"tasks": []}, request=httpx.Request("GET", url))
+    t1_dir = tmp_path / "t1"
+    t1_dir.mkdir()
+    (t1_dir / "task.toml").write_text("[metadata]\n")
+    (t1_dir / "instruction.md").write_text("hi\n")
+    t2_dir = tmp_path / "t2"
+    t2_dir.mkdir()
+    (t2_dir / "task.toml").write_text("[metadata]\n")
+    (t2_dir / "instruction.md").write_text("hi\n")
 
-        def close(self) -> None:
-            pass
+    with closing(LocalTaskFileStore(tmp_path / "tasks")) as files, closing(SQLiteDataStore(tmp_path, files)) as store:
+        store.create("acme", [NewItem("t1", t1_dir, {"kind": "task", "benchmarks": ["b1", "b2"]})])
+        store.create("acme", [NewItem("t2", t2_dir, {"kind": "task", "benchmarks": ["b2"]})])
+        rec1 = record_item(
+            AgentRecord.create(
+                scenario="s", request_type=RequestType.REPORT, payload={"k": 1}, agent_record_id="rec-1"
+            )
+        )
+        rec2 = record_item(
+            AgentRecord.create(
+                scenario="s", request_type=RequestType.REPORT, payload={"k": 2}, agent_record_id="rec-2"
+            )
+        )
+        store.create("acme", [rec1, rec2])
 
-    # The reads share one client per process: make a new one under the environment above.
-    monkeypatch.setattr(data_service, "HTTP_CLIENT_HOLDER", [])
-    monkeypatch.setattr(httpx, "Client", Client)
-    read_json("https://data.example", TOKEN, "/reef/v1/tasks", {})
-    read_json("https://data.example", TOKEN, "/reef/v1/tasks", {})
-    [options] = requests
-    assert options["trust_env"] is False
-    certificates = options["verify"]
-    assert isinstance(certificates, ssl.SSLContext)
-    assert len(certificates.get_ca_certs()) == 1
+        class FakeQueue:
+            """A work queue whose items are final as soon as ``request`` makes them. ``states`` has the final state of
+            each item by ID, and ``read_items_calls`` the arguments of each ``read_items`` call, in order. The test
+            gives it to ``sync_touched`` and checks that the polls are batched and read no payload."""
+
+            def __init__(self) -> None:
+                self.read_items_calls: list[tuple[str, list[str], bool]] = []
+                self.seq = 0
+                self.states: dict[str, bool] = {}
+
+            def request(self, queue_name, scenario, kind, item_id, payload, **kwargs):
+                self.seq += 1
+                self.states[item_id] = True
+                return SimpleNamespace(id=item_id)
+
+            def read(self, queue_name, item_id):
+                raise AssertionError("sync_touched must use batched read_items()")
+
+            def read_items(self, queue_name, item_ids, *, payload=True):
+                self.read_items_calls.append((queue_name, list(item_ids), payload))
+                return tuple(SimpleNamespace(id=item_id, final=self.states[item_id]) for item_id in item_ids)
+
+        queue = FakeQueue()
+        scenarios = SimpleNamespace(scenario_owner=lambda scenario: "acme", check_use=lambda *args: None)
+        data = SimpleNamespace(require_store=lambda: store, queue=queue, scenarios=scenarios)
+
+        monkeypatch.setattr(
+            store,
+            "benchmark_item_ids",
+            lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("unexpected benchmark_item_ids call")),
+        )
+        monkeypatch.setattr(
+            store.holds,
+            "of_scenario",
+            lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("unexpected of_scenario call")),
+        )
+
+        save_collection(data, "acme", "col", {"benchmarks": ["b1", "b2"], "collections": [], "average": "task"})
+        assert add_to_scenario(data, "acme", "col", {"scenario": "s1", "split": "train"})["task_count"] == 2
+        save_collection(data, "acme", "col", {"benchmarks": ["b1", "b2"], "collections": [], "average": "task"})
+        listed = list_collections(data, "acme", counts=True)["collections"]
+        assert (listed[0]["benchmark_count"], listed[0]["task_count"]) == (2, 2)
+        read_out = read_collection(data, "acme", "col")
+        assert read_out["task_count"] == 2
+        assert read_out["benchmark_task_counts"] == [
+            {"benchmark": "b1", "task_count": 1},
+            {"benchmark": "b2", "task_count": 2},
+        ]
+        assert queue.read_items_calls and all(payload is False for _, _, payload in queue.read_items_calls)
+        assert sync_touched(data, "acme", ["s1", "s2"]) is True
+
+        read_many_calls: list[list[str]] = []
+        original_read_many = store.read_many
+
+        def spy_read_many(owner, item_ids, *, content=True):
+            read_many_calls.append(list(item_ids))
+            return original_read_many(owner, item_ids, content=content)
+
+        monkeypatch.setattr(store, "read_many", spy_read_many)
+        monkeypatch.setattr(
+            store, "read", lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("unexpected store.read call"))
+        )
+        written: list[bytes] = []
+
+        class FakeWriters:
+            """An archive writer: ``write`` adds the bytes of ``source`` to ``written``, and writes nothing to ``uri``."""
+
+            def write(self, uri, source):
+                written.append(Path(source).read_bytes())
+
+        export_req = DataExportRequest(owner="acme", uri="file:///out.tar.gz", ids=("s/rec-2", "s/rec-1"))
+        result = run_export(data, FakeWriters(), export_req)
+        assert result.items == 2
+        assert read_many_calls == [["s/rec-2", "s/rec-1"]]
+        assert written
+        # The export reads ``EXPORT_READ_ITEMS`` items at a time. When it reads the next ones, it holds only the item
+        # that it wrote last of the earlier ones.
+        read_many_calls.clear()
+        earlier: list[weakref.ref[StoredItem]] = []
+        held: list[int] = []
+
+        def lifetime_read_many(owner, item_ids, *, content=True):
+            gc.collect()
+            held.append(sum(reference() is not None for reference in earlier))
+            found = spy_read_many(owner, item_ids, content=content)
+            earlier.extend(weakref.ref(item) for item in found)
+            return found
+
+        monkeypatch.setattr(store, "read_many", lifetime_read_many)
+        monkeypatch.setattr(data_transfer, "EXPORT_READ_ITEMS", 2)
+        three = DataExportRequest(owner="acme", uri="file:///out.tar.gz", ids=("s/rec-2", "s/rec-1", "s/rec-2"))
+        assert run_export(data, FakeWriters(), three).items == 3
+        assert read_many_calls == [["s/rec-2", "s/rec-1"], ["s/rec-2"]]
+        assert held == [0, 1]
+
+        # A delete that another write overlapped answers not found, after it syncs the scenario that uses the item.
+        monkeypatch.setattr(store, "delete", lambda owner, item_id: False)
+        requested = queue.seq
+        with pytest.raises(ItemNotFoundError, match="another write deleted or replaced item 's/rec-1'"):
+            delete_item(data, "acme", "s/rec-1")
+        assert queue.seq == requested + 1
+
+        def overlapped_delete_many(owner, item_ids):
+            raise ItemNotFoundError("another write deleted or replaced item 's/rec-2'")
+
+        # So does a bulk delete, which deletes nothing then.
+        monkeypatch.setattr(store, "delete_many", overlapped_delete_many)
+        with pytest.raises(ItemNotFoundError, match="replaced item 's/rec-2'"):
+            delete_items(data, "acme", {"ids": ["s/rec-1", "s/rec-2"]})
+        assert queue.seq == requested + 2

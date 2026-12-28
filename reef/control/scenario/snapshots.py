@@ -12,8 +12,10 @@ from typing import Any
 
 from reef.artifact.artifact import ArtifactError
 from reef.artifact.repository import Repository
+from reef.control.trainers.trainer_types import record_component
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.snapshot import RootSource, SnapshotRef
+from reef.core.trainer_stores import TrainerStores
 from reef.core.work.inference import ServedBesideArtifact
 from reef.storage.scenario.commits import CommitRecord, active_record
 from reef.storage.scenario.store import ScenarioStore
@@ -31,7 +33,10 @@ class ScenarioSnapshots:
         publication_lock: RLock,
         root_source: RootSource,
         root_artifacts: ArtifactSelection,
+        stores: TrainerStores | None = None,
     ) -> None:
+        #: Which component owns the training commits and starts that name none; None in a scenario of one component.
+        self.stores = stores
         self._name = name
         self._repository = repository
         self._store = store
@@ -144,8 +149,6 @@ class ScenarioSnapshots:
                     operation=record.operation,
                     active=record.checkpoint and record.snapshot.revision == active_id,
                     activated=record.snapshot.revision in activated,
-                    high_water_sequence=record.high_water_sequence,
-                    high_water_offset=record.high_water_offset,
                     metrics=record.metrics,
                     isolated=record.isolated,
                     component=record.component,
@@ -258,6 +261,9 @@ class ScenarioSnapshots:
                 record.snapshot.revision, components, commit_number, manifests=manifests
             )
             changed = components if record.component is None else (record.component,)
+            if self.stores is not None and record.operation in ("training", "train_from"):
+                owner = record_component(record, self.stores)
+                changed = components if owner is None else (owner,)
             if record.made_artifact:
                 for name in changed:
                     artifact_id = bound.get(name)
@@ -481,10 +487,8 @@ class ScenarioSnapshots:
             "activated": activated,
             "served": served,
         }
-        if row["operation"] == "training":
-            listed["record_progress"] = dict(row["record_progress"])
-            if row.get("isolated") and row.get("component") in (None, component):
-                listed["isolated"] = True
+        if row["operation"] == "training" and row.get("isolated") and row.get("component") in (None, component):
+            listed["isolated"] = True
         if row["operation"] == "import":
             # An import's metrics hold where its content was read from, and the parent that ``artifact_parents`` gives.
             listed["source"] = row["metrics"]["source"]
@@ -558,8 +562,6 @@ class ScenarioSnapshots:
         operation: str,
         active: bool,
         activated: bool,
-        high_water_sequence: int = 0,
-        high_water_offset: int = 0,
         metrics: Mapping[str, Any] | None = None,
         isolated: bool = False,
         component: str | None = None,
@@ -574,10 +576,6 @@ class ScenarioSnapshots:
             "operation": operation,
             "active": active,
             "activated": activated,
-            "record_progress": {
-                "high_water_sequence": high_water_sequence,
-                "high_water_offset": high_water_offset,
-            },
         }
         if metrics is not None:
             row["metrics"] = dict(metrics)

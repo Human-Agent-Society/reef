@@ -8,7 +8,6 @@ and the three recipe examples.
 
 from __future__ import annotations
 
-import json
 import re
 from pathlib import Path
 
@@ -20,7 +19,6 @@ from reef.cli import main as cli_main
 from reef.config.parsing import service_config_from_mapping
 from reef.core.recipe_rounds.manifest import read_recipe_manifest
 from reef.deploy import orchestrator
-from reef.deploy.recipe_cli import read_recipe_directory_manifest
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 MINIMAL = REPO_ROOT / "recipes" / "minimal"
@@ -36,15 +34,15 @@ GUIDES = (
     REPO_ROOT / "docs" / "user-guide" / "evolve-your-model.rst",
     REPO_ROOT / "docs" / "user-guide" / "evolve-your-harness.rst",
 )
-# The files whose lines the YAML blocks of the guides show: the deployment files, the recipe files and the manifests
-# of the recipe directories.
+# The files whose lines the YAML blocks of the guides show: the deployment files and the manifests of the
+# recipe directories.
 DEPLOYMENT_FILES = (
     EXAMPLE,
     SLIME_EXAMPLE,
     RECIPE / "recipe.yml",
     REPO_ROOT / "recipes" / "sdft" / "examples" / "quickstart" / "serve.yaml",
     REPO_ROOT / "recipes" / "sdft" / "recipe" / "recipe.yml",
-    REPO_ROOT / "recipes" / "gepa" / "examples" / "aime" / "rounds" / "serve.yaml",
+    REPO_ROOT / "recipes" / "gepa" / "examples" / "aime" / "serve.yaml",
     REPO_ROOT / "recipes" / "gepa" / "recipe" / "recipe.yml",
 )
 ENVIRONMENT = {"REEF_TOKEN": "test-token", "TINKER_API_KEY": "test-key", "REEF_MINIMAL_STATE_DIR": "/tmp/reef-minimal"}
@@ -58,7 +56,7 @@ def environment(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.mark.unit
 def test_each_code_block_of_the_guides_is_code_of_the_repository() -> None:
-    """A Python block is a run of lines of a module, a YAML block a run of lines of a deployment or recipe file, and
+    """A Python block is a run of lines of a module, a YAML block a run of lines of a deployment file or manifest, and
     a Dockerfile block a run of lines of the recipe's Dockerfile."""
     modules = [
         path
@@ -91,32 +89,9 @@ def test_the_clients_call_only_what_the_pinned_reef_client_has() -> None:
 
 
 @pytest.mark.unit
-def test_the_recipe_directory_reads_as_reef_reads_it() -> None:
-    """``reef recipe run`` accepts the directory, and its manifest trains ``sft`` on four runs that scored 1."""
-    read_recipe_directory_manifest(RECIPE)
-    manifest = read_recipe_manifest(RECIPE)
-    assert (manifest.name, manifest.target, str(manifest.src.entry), manifest.tests) == (
-        "minimal",
-        "weights",
-        "src/run.py",
-        None,
-    )
-    assert manifest.permissions.actions == {"register_set", "train"}
-    assert manifest.permissions.objectives == ("sft",)
-    assert manifest.config == {"min_score": 1.0, "job_samples": 4, "job_parameters": {}}
-    # The client sends runs until one job's worth has passed.
-    assert f"RUNS_OF_A_JOB = {manifest.config['job_samples']}" in CLIENT.read_text(encoding="utf-8")
-
-
-@pytest.mark.unit
-def test_the_slime_run_config_makes_one_job_one_optimizer_step() -> None:
-    """``--config`` of the Slime example replaces ``job_parameters`` only, and one job of ``job_samples`` runs is one
-    batch of ``global-batch-size``."""
-    run_config = json.loads((EXAMPLES / "slime" / "config.json").read_text(encoding="utf-8"))
-    assert set(run_config) == {"job_parameters"}
-    options = run_config["job_parameters"]["options"]
+def test_the_client_sends_runs_until_one_job_s_worth_has_passed() -> None:
     job_samples = read_recipe_manifest(RECIPE).config["job_samples"]
-    assert options["global-batch-size"] == options["rollout-batch-size"] == job_samples
+    assert f"RUNS_OF_A_JOB = {job_samples}" in CLIENT.read_text(encoding="utf-8")
 
 
 @pytest.mark.unit

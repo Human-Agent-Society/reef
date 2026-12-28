@@ -137,10 +137,8 @@ The client prints a line for each step, with the artifact that serves and the lo
 also prints the model's answer to one question before the first step and after the last one. ``SDFT_STEPS`` sets the
 number of steps.
 
-The values below come from a run on two H100 GPUs with the recipe file of the same built-in classes, before the
-recipe became a recipe directory. A round makes the same samples and the same job as that recipe file
-(`Test it without a GPU`_). The losses of the five steps were 1.22, 0.32, 0.13, 0.12 and 0.19. The answers before and
-after:
+The values below were measured on two H100 GPUs, in an earlier run that trained the same samples with the same jobs. The
+losses of the five steps were 1.22, 0.32, 0.13, 0.12 and 0.19. The answers before and after:
 
 .. code:: text
 
@@ -175,7 +173,8 @@ When a step fails
      - Run ``reef recipe status sdft-quickstart RUN_ID``. ``training.error`` of the newest rounds says why a job
        failed, and ``decision`` why a round failed. After a failed job, the next round goes on with later reports.
    * - The run's ``state`` is ``failed``
-     - A round failed three times. The run's ``reason`` has the error. Correct the cause, then start the run again.
+     - A round failed three times. The run's ``reason`` has the error, and ``reef recipe output sdft-quickstart RUN_ID
+       ROUND`` prints what the scripts printed. Correct the cause, then start the run again.
 
 How a round runs
 ----------------
@@ -514,9 +513,16 @@ each optimizer step (`sdft/worker.py <../../reef/train/slime_backend/objectives/
 
    # 2. The divergence between the teacher's distribution and the student's over the whole vocabulary, at each
    #    token. The ``divergence`` setting names it: ``forward``, SDFT's default, is KL(teacher || student).
-   divergences = full_vocabulary_divergences(
-       args, batch, student_rows, divergence=settings.divergence, jsd_beta=settings.jsd_beta
-   )
+   #    The sampled tokens' log-probs are read in the same pass only when step 4 uses them.
+   sampled_log_probs: list[torch.Tensor] | None = None
+   if settings.importance_sampling_cap > 0:
+       divergences, sampled_log_probs = full_vocabulary_divergences_with_sampled(
+           args, batch, student_rows, divergence=settings.divergence, jsd_beta=settings.jsd_beta
+       )
+   else:
+       divergences = full_vocabulary_divergences(
+           args, batch, student_rows, divergence=settings.divergence, jsd_beta=settings.jsd_beta
+       )
 
    # 3. The first ``skip_response_tokens`` tokens of each reply are left out of the loss.
    loss_masks, sum_of_sample_mean = leave_out_first_response_tokens(
@@ -535,6 +541,7 @@ each optimizer step (`sdft/worker.py <../../reef/train/slime_backend/objectives/
        sum_of_sample_mean,
        cap=settings.importance_sampling_cap,
        level=settings.importance_sampling_level,
+       student_log_probs=sampled_log_probs,
    )
 
    # 5. The loss: for each sample, its weight times the mean of the divergence over its tokens; then the sum
@@ -591,14 +598,14 @@ Test it without a GPU
 ---------------------
 
 The tests run the classes in memory, with no model. One reports four answers, has a round register them through the
-round API, and checks the student's calls and the teacher's requests against those of the recipe file of the same
-built-in classes. It also checks the job: the ``sdft`` objective, the options of ``config.json`` and four samples
-(`test_sdft_quickstart.py <../../tests/recipes/sdft/test_sdft_quickstart.py>`__). Another runs the loss on small
-tensors on a CPU (`test_sdft_worker.py <../../tests/slime_backend/test_sdft_worker.py>`__):
+round API, and checks the student's calls and the teacher's requests. It also checks the job: the ``sdft`` objective,
+the options of ``config.json`` and four samples (`test_sdft_quickstart.py
+<../../tests/recipes/sdft/test_sdft_quickstart.py>`__). Another runs the loss on small tensors on a CPU
+(`test_sdft_worker.py <../../tests/slime_backend/test_sdft_worker.py>`__):
 
 .. code:: bash
 
-   python -m pytest tests/recipes/sdft tests/slime_backend/test_sdft_pipeline.py \
+   python -m pytest tests/recipes/sdft tests/slime_backend/test_sdft_algorithm.py \
      tests/slime_backend/test_sdft_worker.py -q
 
 Use your own model
@@ -620,13 +627,14 @@ Start from the quickstart's ``serve.yaml`` and ``config.json``. Keep their GPU l
   `train-from <operate.rst#train-from-an-artifact>`__; a checkpoint of another scenario does not start a job. See
   `Slime training options <../reference/configuration-training.rst>`__.
 
-For another weight recipe, `choose it <recipes.rst>`__ and start from the deployment file and the config, or the recipe
-file, of its example.
+For another weight recipe, `choose it <recipes.rst>`__ and start from the deployment file and the config of its example.
 
 To train a LoRA adapter instead of full weights, start from the
 `TTT-Discover example <../../recipes/tttd/examples/tttd/README.md>`__. Reef's SGLang integration serves adapters; its
-vLLM integration serves full weights only. Each adapter load pauses generation, and
-``inference.max-loaded-adapters`` (default 1) sets how many stay loaded. An imported adapter must hold
+vLLM integration serves full weights only. ``inference.max-loaded-adapters`` (default 1) sets how many adapters
+stay loaded. Set it to the number of scenarios plus one, so that a new adapter loads while the engines generate.
+Without a free slot, each load first waits for the running requests, and the engines refuse new ones until it ends.
+An imported adapter must hold
 its weights and ``adapter/adapter_config.json`` in ``adapter/``, with a rank and target modules within the training
 settings (`artifact imports <../reference/http-api-artifacts.rst#post-reef-scenarios-scenario-artifacts>`__). Poll
 ``inference/status`` until the new artifact is ``ready``.

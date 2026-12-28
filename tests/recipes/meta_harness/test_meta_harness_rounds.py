@@ -3,8 +3,7 @@ whose evaluations run on a rollout worker, with a pi harness, a proposer whose r
 follow from the harness alone.
 
 The first test runs a search, in which no run fails, and compares every prompt, score and decision with
-``data/built_in_search.json``. That file holds the same search as Reef's built-in harness method ``meta_harness`` ran it,
-before Reef removed the method (its last version on ``main`` is that of commit 2ab93a632). The other tests cover a run
+``data/expected_search.json``. The other tests cover a run
 that fails, for which the recipe has a rule of its own, and what only a round has: an attempt that runs again, an
 evaluation that fails or goes away, a proposer that does not answer, and a tree that does not serve.
 """
@@ -36,7 +35,7 @@ from typing import Any
 from urllib.parse import urlencode
 
 import pytest
-from tests.support.harness_jobs import IdleMethod, harness_recipe
+from tests.support.harness_jobs import IdleMethod, harness_jobs
 from tests.support.harness_service import harness_dispatcher
 from tests.support.polling import wait_until
 from tests.support.recipe_sources import tar_gz
@@ -49,9 +48,8 @@ from reef.control.api.app import assemble_evaluations, create_app
 from reef.control.evaluations.admission import ModelNotReadyError
 from reef.control.operations import recipe_evaluations
 from reef.control.operations.recipe_actions import ActionConflictError
-from reef.control.recipe.base import Recipe
 from reef.control.recipe.rounds.loop import RoundLoop
-from reef.control.recipe.rounds.models import RoundRecord
+from reef.control.recipe.rounds.models import RecipeRun, RoundRecord
 from reef.control.recipe.rounds.store import scenario_recipe_rounds, scenario_recipe_runs
 from reef.control.recipe.rounds.worker import RoundTrialWorker, round_routes_url
 from reef.control.recipe.sources import DirectorySources, source_digest
@@ -62,7 +60,6 @@ from reef.core.recipe_rounds.manifest import read_recipe_manifest
 from reef.core.work.evaluation import RECIPE_ROUND_KIND_CONTRACT
 from reef.core.work.inference import ScenarioModel
 from reef.core.work.recipe_rounds import RECIPE_ROUND_KIND, RECIPE_ROUNDS_QUEUE, RoundTrialResult
-from reef.evaluation.activation import activation_reference
 from reef.evaluation.service.endpoints import LocalCandidateEndpoints
 from reef.evaluation.service.worker import EvaluationRolloutWorker
 from reef.harness.adapters import get_adapter
@@ -71,11 +68,11 @@ from reef.harness.tree.tree import HarnessTree
 from reef.inference.http import InferenceProxyRuntime
 
 RECIPE = Path(__file__).resolve().parents[3] / "recipes" / "meta_harness" / "recipe"
-#: One search of the built-in method on ``test_the_rounds_run_the_search_of_the_built_in_method``'s replies, by mode. For
-#: each step: what the method noted of the reply, and whether the tree was selected; and the search state of the prompt,
+#: The search on ``test_the_rounds_run_the_expected_search``'s replies, by mode. For
+#: each step: what the search noted of the reply, and whether the tree was selected; and the search state of the prompt,
 #: without what a run left, the facts of the pi adapter, and the files of a tree, whose ID is their checksum. Also the
 #: digest of the text in front of each search state, and the checksum of the tree that served last.
-BUILT_IN_SEARCH = Path(__file__).with_name("data") / "built_in_search.json"
+EXPECTED_SEARCH = Path(__file__).with_name("data") / "expected_search.json"
 TOKEN = "service-token"
 PRIVATE_KEY = "-----BEGIN PRIVATE " + f"KEY-----\n{'b' * 64}\nbb==\n-----END PRIVATE KEY-----"
 TASKS = ("Sort the file.", "Count the lines.")
@@ -235,18 +232,14 @@ class MetaHarnessRounds:
         seed: HarnessTree = SEED,
         split: str = "train",
         instructions: tuple[str, ...] = TASKS,
-        review: bool = False,
         **config: Any,
     ) -> None:
         tmp_path.mkdir()
         self.tmp_path, self.endpoint, self.lab = tmp_path, endpoint, SearchLab(tmp_path / "trials")
-        reference = {"module": "always", "config": {"review_kinds": ["extension"]}}
-        _, live = harness_recipe(tmp_path, IdleMethod())
+        _, live = harness_jobs(tmp_path, IdleMethod())
         url = f"http://127.0.0.1:{endpoint.server_port}"
         self.dispatcher = harness_dispatcher(
-            tmp_path,
-            Recipe(activation=activation_reference(reference) if review else None),
-            replace(live, runtime=InferenceProxyRuntime(model_path="qwen", base_url=url)),
+            tmp_path, replace(live, runtime=InferenceProxyRuntime(model_path="qwen", base_url=url))
         )
         self.queue = self.dispatcher.coordination.work_queue
         self.dispatcher.lifecycle.round_loop.stop()
@@ -278,14 +271,15 @@ class MetaHarnessRounds:
         sources = DirectorySources(tmp_path / "sources")
         sources.put(source_digest(data), data)
         self.loop = RoundLoop(self.registry, self.queue, sources, self.dispatcher.serving)
-        given = {
-            "benchmark": "tasks",
-            "iterations": 0,
-            "model": "proposer",
-        }
+        self.source = source_digest(data)
+        self.run = self.start(**config)
+
+    def start(self, **config: Any) -> RecipeRun:
+        """Start a run of the recipe. A scenario has one run at a time."""
+        given = {"benchmark": "tasks", "iterations": 0, "model": "proposer"}
         with self.dispatcher.lifecycle.access.locked("s"):
-            self.run = scenario_recipe_runs(self.current).start(
-                source_digest(data),
+            return scenario_recipe_runs(self.current).start(
+                self.source,
                 "harness",
                 {**self.manifest.config, **given, **config},
                 actions=self.manifest.permissions.actions,
@@ -486,7 +480,7 @@ def search_state(prompt: str) -> dict[str, Any]:
 
 @pytest.mark.integration
 @pytest.mark.parametrize("mode", ["full_history", "incumbent_only"])
-def test_the_rounds_run_the_search_of_the_built_in_method(rounds, endpoint: Endpoint, mode) -> None:
+def test_the_rounds_run_the_expected_search(rounds, endpoint: Endpoint, mode) -> None:
     low, code = tree(1, **{"config/primary.json": "{}\n"}), tree(3, **EXTENSION)
     replies = [
         proposal_reply(SEED, tree(1), hypothesis="a step helps"),
@@ -505,7 +499,7 @@ def test_the_rounds_run_the_search_of_the_built_in_method(rounds, endpoint: Endp
         proposal_reply(tree(4), HarnessTree({})),
     ]
     settings = {"mode": mode, "components": ("rules", "skill", "extension"), "max_runs": 5, "max_files": 2}
-    expected = json.loads(BUILT_IN_SEARCH.read_text())[mode]
+    expected = json.loads(EXPECTED_SEARCH.read_text())[mode]
 
     run = rounds(
         **{**settings, "components": list(settings["components"])},
@@ -519,7 +513,7 @@ def test_the_rounds_run_the_search_of_the_built_in_method(rounds, endpoint: Endp
     states = endpoint.states()
     for state in states:
         assert {name: state.pop(name) for name in facts} == facts
-        # The built-in method showed the files that a run left.
+        # What the run left. The expected states do not hold it.
         assert all(shown.pop("record") for shown in state["runs"])
         for member in state["population"]:
             assert HarnessTree(member.pop("files")).checksum() == member["candidate_id"]
@@ -543,15 +537,6 @@ def test_the_rounds_run_the_search_of_the_built_in_method(rounds, endpoint: Endp
     assert len(run.lab.runs) == len(members) * 4
     # The key of each call is the token of its round.
     assert all(str(key).startswith("Bearer reef-round.") for key in endpoint.keys)
-
-
-def test_the_prompts_are_those_of_the_built_in_method() -> None:
-    digests = {
-        "system_prompt.md": "85709e55523847d76fd27a3de861237846b9a2f438ab154c77d7bd217ff97003",
-        "proposal_prompt.md": "6a5bbee36f6cebdb6169b870d95a895cabcff5de2668f66e5c0b0908be6c5a10",
-    }
-    for name, digest in digests.items():
-        assert hashlib.sha256((RECIPE / "src" / name).read_bytes()).hexdigest() == digest
 
 
 #: Ends the script after its ``CRASH_AFTER``th write, as a lost sandbox does. ``CRASH_AFTER`` counts from 1.
@@ -903,26 +888,6 @@ def test_a_harness_without_scores_ends_the_run(rounds) -> None:
 
 
 @pytest.mark.integration
-def test_a_tree_that_waits_for_a_person_does_not_serve_and_the_search_goes_on(rounds, endpoint: Endpoint) -> None:
-    run = rounds(review=True)
-    better = tree(1, **EXTENSION)
-    run.passed(proposal_reply(SEED, better))
-    record = run.passed(proposal_reply(better, tree(2, **EXTENSION)))
-    assert record.candidates == () and "waits for a person's review" in run.output.stdout
-    assert run.serving() == SEED
-    assert [each["outcome"] for each in endpoint.states()[1]["population"]] == ["served", "selected"]
-    # A person serves the tree of the search: the next proposal is compared with it, and serves.
-    run.dispatcher.serving.activate("s", run.state("member-1")["artifact"], "harness")
-    run.passed(proposal_reply(better, tree(3, **EXTENSION)))
-    state = endpoint.states()[2]
-    assert state["served_candidate_id"] == better.checksum() == state["population"][1]["candidate_id"]
-    run.passed()
-    assert run.serving() == tree(3, **EXTENSION)
-    # Each tree ran once, also the one that a person activated.
-    assert len(run.lab.runs) == 4 * len(TASKS) == len(run.members()) * len(TASKS)
-
-
-@pytest.mark.integration
 def test_a_harness_that_a_person_serves_is_shown_only_while_it_serves(rounds, endpoint: Endpoint) -> None:
     run = rounds()
     run.passed(proposal_reply(SEED, tree(1)))
@@ -1067,32 +1032,37 @@ def test_long_replies_and_long_tasks_stay_within_the_state(rounds, endpoint: End
     assert "characters left out" in text["t1"] and text["t2"] == TASKS[1]
 
 
-@pytest.mark.integration
-@pytest.mark.parametrize(
-    ("options", "replies", "reason"),
-    [
-        ({"benchmark": ""}, [], "set benchmark to a benchmark"),
-        ({"benchmark": "missing"}, [], "does not use the benchmark 'missing'"),
-        ({"split": "eval"}, [], "must use each task of 'tasks' for training alone"),
-        ({"rollouts_per_task": 65}, [], "rollouts_per_task must be at most 64"),
-        ({"components": ["program"]}, [], "components names program, not a part of the pi harness"),
-        ({"mode": "greedy"}, [], "mode must be one of full_history, incumbent_only"),
-        ({"max_files": 0}, [], "max_files must be at least 1"),
-        ({"iterations": "many"}, [], "a limit of the config is no number"),
-        ({"model_timeout_s": 3001}, [], "at most 3000"),
-        ({"model": ""}, [], "must not propose its own improvements"),
-        ({"model": "active"}, [], "must not propose its own improvements"),
-        ({}, [400], "refused the prompt with HTTP 400: the test says so. When the prompt is too long"),
-        ({}, [401], "answered HTTP 401: the test says so"),
-        ({}, [404], "answered HTTP 404: the test says so. Check the entry of the model in inference.models"),
-    ],
+#: A config or an answer of the proposer that the search cannot run with, and the reason that ends the run.
+REFUSED_RUNS: tuple[tuple[dict[str, Any], tuple[int, ...], str], ...] = (
+    ({"benchmark": ""}, (), "set benchmark to a benchmark"),
+    ({"benchmark": "missing"}, (), "does not use the benchmark 'missing'"),
+    ({"rollouts_per_task": 65}, (), "rollouts_per_task must be at most 64"),
+    ({"components": ["program"]}, (), "components names program, not a part of the pi harness"),
+    ({"mode": "greedy"}, (), "mode must be one of full_history, incumbent_only"),
+    ({"max_files": 0}, (), "max_files must be at least 1"),
+    ({"iterations": "many"}, (), "a limit of the config is no number"),
+    ({"model_timeout_s": 3001}, (), "at most 3000"),
+    ({"model": ""}, (), "must not propose its own improvements"),
+    ({"model": "active"}, (), "must not propose its own improvements"),
+    ({}, (400,), "refused the prompt with HTTP 400: the test says so. When the prompt is too long"),
+    ({}, (401,), "answered HTTP 401: the test says so"),
+    ({}, (404,), "answered HTTP 404: the test says so. Check the entry of the model in inference.models"),
 )
-def test_a_deployment_that_cannot_run_the_search_ends_the_run_with_the_reason(
-    rounds, endpoint: Endpoint, options, replies, reason
-) -> None:
-    run = rounds(**options)
-    assert reason in run.finished(*replies)
-    assert run.lab.runs == [] and len(endpoint.requests) == len(replies)
+
+
+@pytest.mark.integration
+def test_a_deployment_that_cannot_run_the_search_ends_the_run_with_the_reason(rounds, endpoint: Endpoint) -> None:
+    held_out = rounds(split="eval")
+    assert "must use each task of 'tasks' for training alone" in held_out.finished()
+    # A scenario has one run at a time, and a new run starts with an empty state.
+    run = rounds(**REFUSED_RUNS[0][0])
+    assert REFUSED_RUNS[0][2] in run.finished()
+    for config, replies, reason in REFUSED_RUNS[1:]:
+        run.run = run.start(**config)
+        asked = len(endpoint.requests)
+        assert reason in run.finished(*replies), config
+        assert len(endpoint.requests) - asked == len(replies), config
+    assert held_out.lab.runs == run.lab.runs == []
 
 
 @pytest.mark.integration

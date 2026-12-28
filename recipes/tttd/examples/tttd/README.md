@@ -9,8 +9,9 @@ paper fidelity and the reproduction results.
   with Qwen3-8B, thinking on, then one LoRA update.
 - **You need:** four GPUs (two train, two serve) with the [Reef GPU
   image](../../../../docs/getting-started/installation.rst#build-the-gpu-image-for-weight-training),
-  started with the [command for recipe rounds](../../../../docs/getting-started/installation.rst#run-recipe-rounds-from-the-image), Docker, and at
-  least 256 GiB of host memory. Or a Tinker account instead of the GPUs.
+  started with the
+  [command for recipe rounds](../../../../docs/getting-started/installation.rst#run-recipe-rounds-from-the-image),
+  Docker, and at least 256 GiB of host memory. Or a Tinker account instead of the GPUs.
 
 ## Setup (once)
 
@@ -64,9 +65,9 @@ with, so change `config.json` before the first start, or [start again](#restart-
 harness stops before its first model call when the two numbers differ.
 
 The step grid has one source: `groups_per_step` and `rollouts_per_group` in `config.json`.
-`harness/config.py` reads them, so the harness sends exactly the coordinates that the recipe waits for. Under `job_parameters.options` of the same file, Slime's
-`rollout-batch-size` must equal the groups, `n-samples-per-prompt` the rollouts per group, and `global-batch-size`
-their product. The harness stops before its first model call when `global-batch-size` is another number, and when the
+`harness/config.py` reads them, so the harness sends exactly the coordinates that the recipe waits for.
+Under `job_parameters.options` of the same file, Slime's `rollout-batch-size` must equal the groups,
+`n-samples-per-prompt` the rollouts per group, and `global-batch-size` their product. The harness stops before its first model call when `global-batch-size` is another number, and when the
 recipe does not accept the grid.
 
 A one-step plumbing smoke sets the grid to 2 x 3, and `enable_thinking: false` in the stack's `training.config`, so
@@ -133,8 +134,7 @@ archive committed only after Reef's durable training transaction advances the sc
 - A missing or mismatched step fails: PUCT does not restart silently against a later model checkpoint.
 - Reef's scenario step is the check. When a correctly restored step serves another artifact (for example, after an
   operator activated one), the controller records that artifact.
-- The controller refuses a state file of an older format. Start a fresh scenario. A state directory of an earlier
-  version of this example, which mounted a recipe file, does not go on either.
+- The controller refuses a state file of another format. Start a fresh scenario then.
 
 **Start with fresh state.** `run.sh` always uses `work/<task>/`, also when you set `TTTD_STATE_DIR`. To start a problem
 again from the base model, stop `run.sh` and move its directory aside:

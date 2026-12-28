@@ -1,7 +1,7 @@
 """What the reflection model reads about one run of a minibatch. Replace this file in a copy of the recipe directory.
 
 GEPA learns from the feedback alone why a run scored what it did, and the score is weak feedback. A benchmark that can
-say why an answer is wrong should say so here. ``examples/aime/rounds/feedback.py`` does, from the task's own files.
+say why an answer is wrong should say so here. ``examples/aime/feedback.py`` does, from the task's own files.
 """
 
 from example import Example

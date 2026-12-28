@@ -10,7 +10,8 @@ student's reactions.
   the student's taste.
 - **You need:** a single Linux GPU host with seven free GPUs, the
   [Reef GPU image](../../../../docs/getting-started/installation.rst#build-the-gpu-image-for-weight-training),
-  started with the [command for recipe rounds](../../../../docs/getting-started/installation.rst#run-recipe-rounds-from-the-image)
+  started with the
+  [command for recipe rounds](../../../../docs/getting-started/installation.rst#run-recipe-rounds-from-the-image)
   on it, Docker, and `uv` (for `uvx`, which
   runs reef-eval).
 - **Time:** the stack starts in about six minutes on B200s; then the 72 sessions run in order.
@@ -83,13 +84,9 @@ These settings come from the environment:
 
 ### Switch streams, or restart
 
-An earlier version of this example ran Reef in Compose. `docker compose down` does not stop that container now, so
-remove it once: `docker rm -f reef-openclawrl`.
-
 A Slime deployment trains one scenario for its lifetime. A different stream name, or a fresh run directory, on a
 stack that has trained already fails with "training is already bound to scenario ...". Before you switch streams or
-start a variant, stop Reef. Use a new run directory for a stream of an earlier version of this example, whose
-scenario mounted a recipe file: the harness refuses to go on with a scenario on which no recipe runs.
+start a variant, stop Reef. The harness refuses to go on with a scenario on which no recipe runs.
 
 A stopped stack restarts from `$RUN_DIR`:
 
@@ -100,8 +97,7 @@ A stopped stack restarts from `$RUN_DIR`:
 - The recipe's run goes on.
 
 The harness runs every container command, hermes included, as your user, so a stopped run leaves nothing owned by
-root in `$RUN_DIR/lab/streams/<stream>/state`. A state directory that an earlier harness wrote can need a one-time
-chown to your user.
+root in `$RUN_DIR/lab/streams/<stream>/state`.
 
 ### Read a run
 

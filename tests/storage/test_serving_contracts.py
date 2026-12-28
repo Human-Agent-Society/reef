@@ -6,11 +6,9 @@ from dataclasses import replace
 
 import pytest
 
-from reef.core import serving as runtime
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.messages import EmptyMessage
 from reef.core.serving import ServedArtifact
-from reef.core.work import inference
 from reef.core.work.inference import (
     INFERENCE_OWNER_CONTRACT,
     INFERENCE_OWNER_QUEUE,
@@ -35,7 +33,6 @@ from reef.core.work.inference import (
 from reef.core.work.queue import WorkItem
 from reef.execution.workers import SERVICE_NAMES
 from reef.protocol.base import MessageError
-from reef.storage.coordination import served_models
 
 SERVED = ServedArtifact("artifact-1", "http://engine:8000", "math-v1")
 SELECTION = ArtifactSelection({"weights": "artifact-1", "records": "records-1"})
@@ -152,14 +149,3 @@ def test_the_contracts_name_each_kind_and_real_services() -> None:
     assert owner.payload is EmptyMessage and owner.result is EmptyMessage
     for contract in (SERVING_CONTRACT, INFERENCE_OWNER_CONTRACT):
         assert set(contract.producers) | set(contract.consumers) <= set(SERVICE_NAMES)
-
-
-@pytest.mark.unit
-def test_serving_and_owner_imports_share_the_protocol_objects() -> None:
-    assert ArtifactSelection is inference.ArtifactSelection
-    assert ScheduledStop is inference.ScheduledStop
-    assert ServedArtifact is runtime.ServedArtifact
-    assert ServedBesideArtifact is inference.ServedBesideArtifact
-    for name in ("SERVING_CONTRACT", "INFERENCE_OWNER_CONTRACT", "ServePayload", "StartupReport", "WITHDRAWAL"):
-        assert name not in served_models.__all__
-    assert inference.INFERENCE_OWNER_CONTRACT.work_kind("inference-owner").payload is EmptyMessage

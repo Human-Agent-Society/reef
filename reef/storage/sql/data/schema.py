@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import logging
 import time
+import uuid
 from typing import Any
 
 from sqlalchemy import (
@@ -161,7 +162,8 @@ def data_tables(
     ``data_scenario``, ``data_record_loss``, ``data_collection``, ``data_scenario_hold``, ``data_item_set``,
     ``data_deleted_item``, ``data_evaluation_call_total``, ``data_evaluation_call_total_fill``, ``data_set`` and
     ``data_segment_reclaim`` in ``metadata``. ``data_set`` has one row for each stored set of an owner (``StoredSet``): its kind and name, its
-    source key or null, its attributes as JSON, and the time of its create. An owner has at most one set of a kind
+    source key or null, its attributes as JSON, the time of its create, its revision starting at 1, and its
+    incarnation ``instance_id``. An owner has at most one set of a kind
     with a given source key.
     ``data_evaluation_call_total`` has one row for each attempt and ``Caller`` of an evaluation rollout with a counted
     call: the key ``CALL_TOTAL_KEY``, where ``scenario`` is the origin of the calls, and the ``EvaluationCallTotals``
@@ -333,9 +335,9 @@ def data_tables(
         PrimaryKeyConstraint("owner", "kind", "name", "sequence"),
         Index("data_item_set_by_item", "owner", "item_id"),
     )
-    # A stored set (``StoredSet``, RFC #2047). A unique index allows many rows without a source key. The table has
-    # no step and no version of its own: ``upgrade_schema`` makes it in a database of this version that lacks it, and
-    # an earlier Reef reads the other tables as before, so a deployment can mix the two.
+    # A stored set (``StoredSet``, RFC #2047). A unique index allows many rows without a source key. ``revision``
+    # starts at 1 and increases by 1 on each accepted update (RFC #2676). ``instance_id`` distinguishes incarnations
+    # across delete and recreate.
     stored_sets = Table(
         "data_set",
         metadata,
@@ -345,6 +347,8 @@ def data_tables(
         Column("source_key", Text),
         Column("attributes_json", Text, nullable=False),
         Column("created_at", Float, nullable=False),
+        Column("revision", Integer, nullable=False, server_default="1"),
+        Column("instance_id", String, nullable=False, server_default="1"),
         PrimaryKeyConstraint("owner", "kind", "name"),
         UniqueConstraint("owner", "kind", "source_key", name="data_set_by_source_key"),
     )
@@ -463,7 +467,7 @@ class ItemSets(SchemaStep):
 
     The ``set_id`` of a trajectory's metadata, when it is a non-empty string, becomes ``trajectory_sets``, a list of
     that one name, and leaves the metadata. A trajectory sample that a scenario's stage made from its records
-    (``origin`` with a ``component``) joins the set ``samples:<scenario>`` (``record_samples_key``).
+    (``origin`` with a ``component``) joins the set ``samples:<scenario>``.
     ``data_item_set`` then gets one row for each set of each task and trajectory: the names of its ``benchmarks`` or
     ``trajectory_sets``. The step reads the items a page at a time, and parses only the metadata whose text has one
     of these keys.
@@ -662,8 +666,7 @@ class CurrentNames(SchemaStep):
       content gives it. An artifact's content is always in ``content_json``, never in a segment.
     * The trajectory set ``samples:<scenario>`` of an owner, which has items in ``data_item_set`` or deleted
       trajectories in ``data_deleted_item`` that a restore puts in it, and is the set of the samples that the
-      stages of the scenario made before RFC #2047, gets that name as its source key, as ``record_samples_set``
-      reads it. When the owner has a stored set of this source key, nothing changes. Else a stored set of this
+      stages of the scenario made before RFC #2047, gets that name as its source key. When the owner has a stored set of this source key, nothing changes. Else a stored set of this
       name without a source key gets the key. Else a new stored set of this name and key gets the attributes
       ``{source: {kind: "record_samples", scenario}}``, unless these attributes are longer than
       ``MAX_SET_ATTRIBUTES_BYTES``: then no stored set is made. A stored set of this name with another source key
@@ -790,7 +793,7 @@ class CurrentNames(SchemaStep):
                 continue
             attributes = {"source": {"kind": "record_samples", "scenario": key[len(prefix) :]}}
             if named is None and len(canonical_json(attributes).encode("utf-8")) > MAX_SET_ATTRIBUTES_BYTES:
-                # No stored set can have these attributes; ``record_samples_set`` refuses this scenario too.
+                # No stored set can have these attributes.
                 continue
             if named is None:
                 connection.execute(
@@ -823,6 +826,49 @@ class CollectionHolds(SchemaStep):
         return None
 
 
+class StoredSetRevisions(SchemaStep):
+    """Version 11 to 12 of the data tables (RFC #2676): ``data_set`` gets ``revision`` and ``instance_id``.
+
+    ``revision`` is a positive integer that starts at 1 and increases by 1 on each accepted update. ``instance_id``
+    identifies one row incarnation so a recreated set with the same name never matches a prior validator.
+
+    The step idempotently adds ``revision INTEGER NOT NULL DEFAULT 1`` and ``instance_id TEXT NOT NULL DEFAULT '1'``
+    when either column is absent. It then assigns each row whose ``instance_id`` is ``'1'`` or empty a distinct UUID
+    hex string. Existing rows created by newer code already carry UUID hex IDs and stay unchanged. The version
+    changes so that an earlier Reef refuses the tables."""
+
+    def apply(self, connection: Connection, schema: str | None) -> None:
+        columns = {column["name"] for column in inspect(connection).get_columns("data_set", schema)}
+        stored_sets = Table(
+            "data_set",
+            MetaData(schema=schema),
+            Column("owner", Text),
+            Column("kind", String(16)),
+            Column("name", Text),
+            Column("instance_id", String),
+        )
+        name = connection.dialect.identifier_preparer.format_table(stored_sets)
+        if "revision" not in columns:
+            connection.exec_driver_sql(f"ALTER TABLE {name} ADD COLUMN revision INTEGER NOT NULL DEFAULT 1")
+        if "instance_id" not in columns:
+            connection.exec_driver_sql(f"ALTER TABLE {name} ADD COLUMN instance_id TEXT NOT NULL DEFAULT '1'")
+        rows = connection.execute(
+            select(stored_sets.c.owner, stored_sets.c.kind, stored_sets.c.name).where(
+                or_(stored_sets.c.instance_id == "1", stored_sets.c.instance_id == "")
+            )
+        ).all()
+        for row in rows:
+            connection.execute(
+                update(stored_sets)
+                .where(
+                    stored_sets.c.owner == row.owner,
+                    stored_sets.c.kind == row.kind,
+                    stored_sets.c.name == row.name,
+                )
+                .values(instance_id=uuid.uuid4().hex)
+            )
+
+
 #: The steps of the data tables, in the order of their versions: step ``n`` upgrades version ``n``.
 DATA_SCHEMA_STEPS: tuple[SchemaStep, ...] = (
     UsesWithHeldSets(),
@@ -835,6 +881,7 @@ DATA_SCHEMA_STEPS: tuple[SchemaStep, ...] = (
     DropTaskDigestMoves(),
     CurrentNames(),
     CollectionHolds(),
+    StoredSetRevisions(),
 )
 
 

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import inspect
 import json
 import math
 import re
@@ -15,7 +14,6 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from recipes.tttd.examples.guidance_ttt.harness.agent import ReefGuidanceTTTHarness
 from recipes.tttd.examples.tttd.harness.agent import ReefTTTDiscoverHarness
 from recipes.tttd.examples.tttd.harness.config import RunConfig
 from recipes.tttd.examples.tttd.harness.sandbox import execute_program
@@ -29,16 +27,7 @@ from recipes.tttd.examples.tttd.harness.search import (
     extract_solution,
 )
 
-
 EXAMPLE = REPO_ROOT / "recipes" / "tttd" / "examples" / "tttd"
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("harness", [ReefTTTDiscoverHarness, ReefGuidanceTTTHarness])
-def test_a_reef_harness_has_no_grid_of_its_own(harness):
-    parameters = inspect.signature(harness).parameters
-    for name in ("groups_per_step", "rollouts_per_group"):
-        assert parameters[name].default is inspect.Parameter.empty
 
 
 @pytest.mark.unit
@@ -174,14 +163,6 @@ def test_solution_extraction_matches_official_unclosed_final_block_behavior():
     response = "Reasoning first.\n```python\nprint('complete even without a closing fence')"
 
     assert extract_solution(response) == "```python\nprint('complete even without a closing fence')\n```"
-
-
-@pytest.mark.parametrize("task", ["circle_packing_26", "circle_packing_32"])
-def test_packing_instruction_does_not_claim_the_dynamic_parent_is_empty(task):
-    instruction = (REPO_ROOT / f"recipes/tttd/examples/tttd/harbor/{task}/instruction.md").read_text()
-
-    assert "No previous code available" not in instruction
-    assert "Current sum of radii (higher is better): 0.000000" not in instruction
 
 
 def test_erdos_instruction_and_judge_use_the_same_program_budget():

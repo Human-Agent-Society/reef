@@ -136,6 +136,27 @@ def test_preflight_rejects_unlisted_headers_and_methods():
     asyncio.run(run())
 
 
+def test_preflight_allows_conditional_delete_with_if_match():
+    async def run():
+        client, calls = make_client()
+        async with client:
+            preflight = await client.options(
+                "/reef/namespaces/acme/data/sets/benchmark/daily",
+                headers={
+                    "Origin": ORIGIN,
+                    "Access-Control-Request-Method": "DELETE",
+                    "Access-Control-Request-Headers": "authorization, if-match",
+                },
+            )
+            assert preflight.status == 204
+            allowed = {name.strip().lower() for name in preflight.headers["Access-Control-Allow-Headers"].split(",")}
+            assert {"authorization", "if-match"} <= allowed
+            assert "DELETE" in preflight.headers["Access-Control-Allow-Methods"]
+            assert calls == []
+
+    asyncio.run(run())
+
+
 def test_streaming_responses_and_errors_have_cors_headers():
     async def run():
         client, _ = make_client()
@@ -144,7 +165,7 @@ def test_streaming_responses_and_errors_have_cors_headers():
             assert response.status == 200
             assert response.headers["Access-Control-Allow-Origin"] == ORIGIN
             exposed = response.headers["Access-Control-Expose-Headers"].lower().split(",")
-            assert {"x-reef-agent-record-id", "x-reef-artifact-id"} <= {name.strip() for name in exposed}
+            assert {"etag", "x-reef-agent-record-id", "x-reef-artifact-id"} <= {name.strip() for name in exposed}
             assert "Origin" in response.headers.getall("Vary")
             assert await response.text() == "data: hello\n\n"
             response = await client.get("/missing", headers={"Origin": ORIGIN, "Authorization": "Bearer local-secret"})

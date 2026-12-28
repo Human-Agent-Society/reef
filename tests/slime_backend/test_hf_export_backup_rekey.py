@@ -233,3 +233,86 @@ def test_a_slime_enumeration_that_no_longer_matches_the_model_fails(
     with pytest.raises(RuntimeError) as error:
         rekey_backup_to_vp_stages(slime_args(), model, backup)
     assert expected in str(error.value)
+
+
+@pytest.mark.unit
+def test_iterator_caches_rekey_table_and_name_resolver_across_exports(
+    slime_modules: types.ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from reef.train.slime_backend.reef_adapters.megatron.hf_export import MegatronToHfWeightIterator
+
+    enumeration_calls = 0
+    lookup_calls = 0
+    original_enum = slime_modules.named_params_and_buffers
+
+    def counted_enum(args: types.SimpleNamespace, chunks: list[torch.nn.Module]):
+        nonlocal enumeration_calls
+        enumeration_calls += 1
+        return original_enum(args, chunks)
+
+    monkeypatch.setattr(slime_modules, "named_params_and_buffers", counted_enum)
+    processors = types.ModuleType("slime.backends.megatron_utils.megatron_to_hf.processors")
+    processors.quantize_params = lambda *, converted_named_params, **_: converted_named_params
+    padding = types.ModuleType("slime.backends.megatron_utils.megatron_to_hf.processors.padding_remover")
+    padding.remove_padding = lambda _name, value, _vocab_size: value
+    megatron_utils = types.ModuleType("megatron.core.utils")
+    megatron_utils.unwrap_model = lambda chunks: chunks
+    megatron_core = types.ModuleType("megatron.core")
+    megatron_core.utils = megatron_utils
+    for name, module in {
+        "megatron": types.ModuleType("megatron"),
+        "megatron.core": megatron_core,
+        "megatron.core.utils": megatron_utils,
+        "slime.backends.megatron_utils.megatron_to_hf": types.ModuleType(
+            "slime.backends.megatron_utils.megatron_to_hf"
+        ),
+        "slime.backends.megatron_utils.megatron_to_hf.processors": processors,
+        "slime.backends.megatron_utils.megatron_to_hf.processors.padding_remover": padding,
+    }.items():
+        monkeypatch.setitem(sys.modules, name, module)
+
+    class Registry:
+        def hf_to_megatron_lookup(self, name: str):
+            nonlocal lookup_calls
+            lookup_calls += 1
+            return types.SimpleNamespace(megatron_param=f"megatron.{name}")
+
+    class ModelBridge:
+        def __init__(self) -> None:
+            self.registry = Registry()
+
+        def materialize_adapter_weights(self, tasks):
+            return list(tasks)
+
+        def mapping_registry(self):
+            return self.registry
+
+    class Bridge:
+        def __init__(self) -> None:
+            self._model_bridge = ModelBridge()
+
+        def get_conversion_tasks(self, _model):
+            return []
+
+        def export_hf_weights(self, _model, *, cpu, conversion_tasks, merge_adapter_weights):
+            return [("decoder.final_layernorm.weight", torch.zeros(1))]
+
+    model = model_chunks()
+    model[0].config = types.SimpleNamespace(share_embeddings_and_output_weights=False)
+    iterator = MegatronToHfWeightIterator.__new__(MegatronToHfWeightIterator)
+    iterator.args = types.SimpleNamespace(
+        layer_offsets=LAYER_OFFSETS, expert_offset=EXPERT_OFFSET, vocab_size=4, update_weight_buffer_size=1024
+    )
+    iterator.model = model
+    iterator.quantization_config = None
+    iterator._bridge = Bridge()
+    iterator._rekey_table = None
+    iterator._megatron_names = None
+
+    backup = actor_backup(model)
+    first = list(iterator.get_hf_weight_chunks(backup))
+    second = list(iterator.get_hf_weight_chunks(backup))
+
+    assert len(first) == 1 and len(second) == 1
+    assert enumeration_calls == 1
+    assert lookup_calls == 1

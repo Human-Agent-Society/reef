@@ -25,6 +25,9 @@ def test_the_schema_of_a_kind_says_what_the_component_takes() -> None:
     for fraction, valid in ((0.25, True), (None, True), (0, False), (1, False), ("half", False)):
         rollout = {**ROLLOUT, "max_failed_fraction": fraction}
         assert task.is_valid({"objective": "sft", "rollout": rollout}) == valid, fraction
+    for seconds, valid in ((5.0, True), (None, True), (0, False)):
+        rollout = {**ROLLOUT, "step_deadline_seconds": seconds}
+        assert task.is_valid({"objective": "sft", "rollout": rollout}) == valid, seconds
     assert not trajectory.is_valid({"batch_size": 2}), "a job needs its objective"
     assert trajectory.is_valid({"objective": "sft", "algorithm_options": {}})
     assert not trajectory.is_valid({"objective": "sft", "algorithm_options": {"beta": 1}}), "Tinker takes no options"

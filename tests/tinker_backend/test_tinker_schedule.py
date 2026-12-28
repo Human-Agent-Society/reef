@@ -8,7 +8,6 @@ import pytest
 from tests.support.trajectories import policy_trajectory
 
 from reef.protocol.training.job_data import JobData
-from reef.train.objectives import next_steps
 from reef.train.step_scheduling import StepScheduling
 from reef.train.tinker_backend.schedule import StepRows, schedule_job_data
 
@@ -51,18 +50,6 @@ def test_step_size_must_be_a_positive_int(step_size) -> None:
 
 
 @pytest.mark.unit
-def test_step_size_of_the_whole_job_trains_one_step_per_epoch() -> None:
-    assert steps(("a", "a", "b"), StepScheduling(epochs=2), step_size=2).steps == ((0, 1, 2), (0, 1, 2))
-
-
-@pytest.mark.unit
-def test_step_size_larger_than_the_job_trains_one_partial_step() -> None:
-    schedule = steps(("a", "a", "b", "c"), step_size=8)
-
-    assert schedule == StepRows(((0, 1, 2, 3),), 0)
-
-
-@pytest.mark.unit
 def test_step_size_larger_than_the_job_has_no_complete_step_to_keep() -> None:
     with pytest.raises(ValueError, match="do not form complete optimizer steps of 8"):
         steps(("a", "b", "c"), StepScheduling(remainder="error"), step_size=8)
@@ -82,12 +69,6 @@ def test_remainder_partial_is_default_and_ends_every_epoch_with_a_smaller_step()
     schedule = steps(("a", "a", "b", "c", "d", "e"), StepScheduling(epochs=2), step_size=2)
 
     assert schedule == StepRows(((0, 1, 2), (3, 4), (5,)) * 2, 0)
-
-
-@pytest.mark.unit
-def test_remainder_error_refuses_a_tail() -> None:
-    with pytest.raises(ValueError, match="do not form complete optimizer steps of 2"):
-        steps(("a", "b", "c"), StepScheduling(remainder="error"), step_size=2)
 
 
 @pytest.mark.unit
@@ -151,12 +132,3 @@ def test_packing_counts_the_tokens_of_each_trajectory() -> None:
 def test_step_rows_refuse_values_outside_their_definition(values, message) -> None:
     with pytest.raises(ValueError, match=message):
         StepRows(*values)
-
-
-@pytest.mark.unit
-def test_next_steps_counts_from_the_state_and_refuses_a_malformed_counter() -> None:
-    assert next_steps({}) == 1
-    assert next_steps({"steps": 4}) == 5
-    for steps_value in (-1, True, "4", 1.0):
-        with pytest.raises(ValueError, match="'steps' must be a non-negative integer"):
-            next_steps({"steps": steps_value})

@@ -4,7 +4,8 @@ The services of a deployment hand work to each other through these tables:
 
 - ``served_model`` and ``scheduled_stop`` hold ``served_models`` (``reef.storage.coordination.served_models``);
 - ``control_lease`` holds the control lease (``reef.storage.coordination.control_lease``);
-- ``work_item`` holds the work queues (``reef.storage.coordination.work_queue``);
+- ``work_item`` holds the work queues (``reef.storage.coordination.work_queue``). In PostgreSQL the view
+  ``reef_queue_backlog_v1`` counts their open items (``backlog_view_query``);
 - ``coordination_sequence`` holds the two change counters of ``reef.storage.sql.coordination.database``.
 """
 
@@ -13,7 +14,28 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import sqlalchemy
-from sqlalchemy import BigInteger, Column, Float, Index, Integer, MetaData, PrimaryKeyConstraint, String, Table, Text
+from sqlalchemy import (
+    BigInteger,
+    Column,
+    ColumnElement,
+    Float,
+    Index,
+    Integer,
+    MetaData,
+    PrimaryKeyConstraint,
+    SelectBase,
+    String,
+    Table,
+    Text,
+    and_,
+    case,
+    exists,
+    extract,
+    func,
+    literal_column,
+    not_,
+    select,
+)
 
 
 @dataclass(frozen=True)
@@ -50,6 +72,57 @@ ADDED_INDEXES = frozenset(
         "work_item_by_queue_created",
     }
 )
+
+
+#: The PostgreSQL view of the open items of each queue. An autoscaler outside Reef reads it, so any other definition needs
+#: a new view name: a database that has the view keeps it.
+BACKLOG_VIEW = "reef_queue_backlog_v1"
+
+
+def ready_item(item: Table, moment: ColumnElement[float]) -> ColumnElement[bool]:
+    """Whether a row of ``item``, the ``work_item`` table, waits for no more than a worker at ``moment``.
+
+    True exactly when the item is queued, is available at ``moment``, and has no earlier open item of its serial key.
+    """
+    earlier = item.alias("earlier")
+    blocked = exists(
+        select(earlier.c.item_id).where(
+            earlier.c.queue == item.c.queue,
+            earlier.c.serial_key == item.c.serial_key,
+            earlier.c.serial_key.is_not(None),
+            earlier.c.created_sequence < item.c.created_sequence,
+            # Literal predicate lets SQLite and PostgreSQL match the partial index at prepare time.
+            literal_column("earlier.state IN ('queued', 'assigned', 'running')"),
+        )
+    )
+    return and_(
+        item.c.state == "queued",
+        item.c.available_at <= moment,
+        not_(and_(item.c.serial_key.is_not(None), blocked)),
+    )
+
+
+def backlog_view_query(item: Table) -> SelectBase:
+    """The query of ``BACKLOG_VIEW``: one row for each queue of ``item`` that has an open item.
+
+    The columns are ``queue`` and the fields of ``WorkBacklog`` for all scenarios and kinds of the queue, at the time
+    of the statement on the database's clock.
+    """
+    moment = sqlalchemy.cast(extract("epoch", func.statement_timestamp()), Float)
+    look = (
+        select(item.c.queue, item.c.state, item.c.available_at, ready_item(item, moment).label("ready"))
+        .where(item.c.state.in_(("queued", "assigned", "running")))
+        .subquery("look")
+    )
+    ready = func.count(case((look.c.ready, 1)))
+    held = func.count(case((look.c.state.in_(("assigned", "running")), 1)))
+    return select(
+        look.c.queue,
+        ready.label("ready"),
+        (func.count() - ready - held).label("waiting"),
+        held.label("held"),
+        (moment - func.min(case((look.c.ready, look.c.available_at)))).label("oldest_ready_age_seconds"),
+    ).group_by(look.c.queue)
 
 
 def coordination_tables(metadata: MetaData, *, sqlite: bool) -> CoordinationTables:

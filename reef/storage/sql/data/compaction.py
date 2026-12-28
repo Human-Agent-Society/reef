@@ -72,7 +72,7 @@ class SegmentCompaction:
                 rows: list[dict[str, object]] = []
                 lines: list[str] = []
                 total = 0
-                with self.database.transaction() as connection:
+                with self.database.transaction(read_only=True) as connection:
                     if (connection.scalar(select(func.sum(size)).where(condition)) or 0) < PACK_BYTES:
                         break
                     # The query selects all the waiting content of the owner, which can fill many segments. The
@@ -134,7 +134,7 @@ class SegmentCompaction:
         of at least ``PACK_BYTES``, oldest first, while at least ``PACK_BYTES`` of it is there; return the number of
         rows moved. A read of many items then sends fewer requests to the segment store.
 
-        A reader keeps its snapshot and its segment lines until the read transaction ends. The caller holds ``pack_lock(owner)``.
+        The old segments stay until ``delete_unused_segments``. The caller holds ``pack_lock(owner)``.
         """
         partition = self.database.partition(owner)
         if partition is None:
@@ -147,7 +147,8 @@ class SegmentCompaction:
         while True:
             rows: list[RowMapping] = []
             total = 0
-            with self.database.transaction(read_only=True, segment_access="read") as connection:
+            # Not ``read_only``: no reclaim may delete a segment that this transaction reads.
+            with self.database.transaction(segment_access="read") as connection:
                 waiting = select(func.sum(items.c.segment_length)).select_from(source).where(condition)
                 if (connection.scalar(waiting) or 0) < PACK_BYTES:
                     break
@@ -202,7 +203,7 @@ class SegmentCompaction:
         if self.database.segments is None:
             return
         owners: set[str] = set()
-        with self.database.transaction() as connection:
+        with self.database.transaction(read_only=True) as connection:
             for table, size, waiting in self.waiting_content():
                 owners.update(
                     connection.scalars(
@@ -214,7 +215,7 @@ class SegmentCompaction:
                 )
         items, segment = self.database.items_table, self.database.segment_table
         joined, small = self.small_segment_items()
-        with self.database.transaction() as connection:
+        with self.database.transaction(read_only=True) as connection:
             scattered = set(
                 connection.scalars(
                     select(items.c.owner)

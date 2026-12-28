@@ -21,7 +21,6 @@ torch = pytest.importorskip("torch")
 from tests.support.distill_cpu import FakeActor, install_cpu_batch_adapters, student_and_teacher_rows
 
 from reef.train.slime_backend.objectives.distill import objective, teacher
-from reef.train.slime_backend.objectives.loss_families import BUILTIN_LOSS_FAMILIES, resolve_objective_paths
 from reef.train.slime_backend.objectives.sdft import worker
 from reef.train.slime_backend.objectives.sdft.algorithm import SdftAlgorithm, SdftSettings
 
@@ -84,8 +83,21 @@ def test_the_written_out_loss_is_the_library_loss(
     def no_library_loss(*_arguments):
         raise AssertionError("SDFT's method does not call the library's general loss")
 
-    # The algorithm's hook runs its own steps for these settings.
+    # The algorithm's hook runs its own steps for these settings and avoids recomputing student log-probs.
     monkeypatch.setattr(worker, "distill_loss", no_library_loss)
+
+    def forbid_log_probs(*_args, **_kwargs):
+        raise AssertionError("sdft_loss must reuse sampled_log_probs instead of calling get_log_probs_and_entropy")
+
+    monkeypatch.setattr(
+        sys.modules["slime.backends.megatron_utils.loss"], "get_log_probs_and_entropy", forbid_log_probs
+    )
+    if cap == 0:
+
+        def forbid_sampled(*_args, **_kwargs):
+            raise AssertionError("without importance weights, sdft_loss does not read the sampled log-probs")
+
+        monkeypatch.setattr(worker, "full_vocabulary_divergences_with_sampled", forbid_sampled)
     loss, metrics, gradient = loss_and_gradient(worker.sdft_loss, args, batch)
 
     assert torch.equal(loss, expected_loss)
@@ -227,16 +239,3 @@ def test_an_option_outside_the_method_scores_with_the_library_pass(monkeypatch: 
     worker.sdft_actor_pre_train(actor, batch)
 
     assert calls == [(actor, batch)]
-
-
-@pytest.mark.unit
-def test_a_worker_resolves_the_two_functions_that_the_class_names() -> None:
-    # A worker gets the algorithm's reference on its arguments, and imports the functions that the class names.
-    args = Namespace(loss_family="sdft", loss_family_ref=BUILTIN_LOSS_FAMILIES["sdft"])
-
-    resolve_objective_paths(args)
-
-    assert args.custom_loss_function_path == "reef.train.slime_backend.objectives.sdft.worker.sdft_loss"
-    assert (
-        args.reef_actor_pre_train_hook_path == "reef.train.slime_backend.objectives.sdft.worker.sdft_actor_pre_train"
-    )

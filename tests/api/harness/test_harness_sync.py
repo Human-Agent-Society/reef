@@ -20,10 +20,10 @@ import pytest
 from aiohttp import web
 from reef_client import ReefClient
 from reef_client.harness import SYNC_LOG, HarnessInstall, HarnessSyncError, commands_root, connect
-from tests.api.harness.harness_channel import HEADERS, PATCHES, channel_dispatcher, evaluated_step
+from tests.api.harness.harness_channel import HEADERS, JOBS, PATCHES, channel_dispatcher, evaluated_step
 from tests.api.harness.harness_channel import served as served_client
 from tests.support.harness_jobs import PI_SEED
-from tests.support.harness_service import EchoInference
+from tests.support.harness_service import EchoInference, train_request
 from tests.support.serving import wait_for_serving
 
 from reef.control.api.app import create_app
@@ -216,8 +216,7 @@ def test_a_person_connects_and_each_run_syncs_with_reef_client(tmp_path, monkeyp
         other.parent.mkdir()
         other.write_text(SKILL.replace("name: fix", "name: other"))
         client = ReefClient(url)
-        _, headers = client.post("/v1/chat/completions", "delivery", {"messages": [{"role": "user", "content": "hi"}]})
-        client.report("delivery", {"score": 0.0}, references=[headers["x-reef-agent-record-id"]])
+        client.post("/reef/train", "delivery", train_request("improve the rules", JOBS))
         # Wait for both the new artifact (commit 2) and the step to settle (commit 3 clears pending/running state).
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:

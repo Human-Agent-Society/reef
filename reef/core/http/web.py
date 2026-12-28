@@ -8,7 +8,12 @@ from collections.abc import Callable, Iterable
 from aiohttp import web
 from aiohttp.typedefs import Handler
 
-from reef.core.http.auth import add_signed_download, create_authentication_middleware
+from reef.core.http.auth import (
+    REGISTERED_ROUTES,
+    RequestAuthorizer,
+    add_signed_download,
+    create_authentication_middleware,
+)
 from reef.core.http.errors import log_refusal, translate_errors
 from reef.core.http.public import ROUTES
 
@@ -23,26 +28,38 @@ def add_public_route(
 ) -> web.AbstractRoute:
     """Bind one declared operation and return its route. A GET also answers HEAD unless the service disables it. A
     route that a download signature opens (``signed_download`` in its credentials) is added as a signed download
-    (``add_signed_download``), which answers HEAD too."""
-    route = ROUTES[operation]
-    if "signed_download" in route.credentials:
-        return add_signed_download(app, route.path, handler)
-    if route.method == "GET" and head:
-        return app.router.add_get(route.path, handler)
-    return app.router.add_route(route.method, route.path, handler)
+    (``add_signed_download``), which also answers HEAD unless ``head`` is False."""
+    public_route = ROUTES[operation]
+    if "signed_download" in public_route.credentials:
+        registered = add_signed_download(app, public_route.path, handler, head=head)
+    elif public_route.method == "GET" and head:
+        registered = app.router.add_get(public_route.path, handler)
+    else:
+        registered = app.router.add_route(public_route.method, public_route.path, handler)
+    if registered.resource is not None:
+        methods = app.setdefault(REGISTERED_ROUTES, {}).setdefault(registered.resource, {})
+        methods[public_route.method] = public_route
+        if public_route.method == "GET" and head:
+            methods["HEAD"] = public_route
+    return registered
 
 
 def service_application(
-    tokens: str | Iterable[str] | None,
+    tokens: str | Iterable[str] | None = None,
     *,
     evaluation_tokens: str | Iterable[str] | None = None,
     health_check: Callable[[], dict[str, object]] | None = None,
+    authorizer: RequestAuthorizer | None = None,
 ) -> web.Application:
-    """An app behind the service ``tokens`` (and ``evaluation_tokens`` on the evaluation routes) that reads bodies of
-    up to ``MAX_REQUEST_BYTES``, translates Reef's errors to HTTP statuses, logs the request ID of each refusal, and answers ``/healthz``, which needs no
-    token. When ``health_check`` returns ``{"ok": False, ...}``, ``/healthz`` answers HTTP 503."""
+    """An app behind ``authorizer``, or behind the service ``tokens`` (and ``evaluation_tokens`` on the evaluation
+    routes) when ``authorizer`` is None. It reads bodies of up to ``MAX_REQUEST_BYTES``, translates Reef's errors to
+    HTTP statuses, logs the request ID of each refusal, and answers ``/healthz``, which needs no credential. When
+    ``health_check`` returns ``{"ok": False, ...}``, ``/healthz`` answers HTTP 503."""
     app = web.Application(
-        middlewares=[create_authentication_middleware(tokens, evaluation_tokens=evaluation_tokens), translate_errors],
+        middlewares=[
+            create_authentication_middleware(tokens, evaluation_tokens=evaluation_tokens, authorizer=authorizer),
+            translate_errors,
+        ],
         client_max_size=MAX_REQUEST_BYTES,
     )
     app.on_response_prepare.append(log_refusal)

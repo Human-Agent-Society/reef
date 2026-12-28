@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 from collections.abc import Collection, Mapping
+from dataclasses import replace
 from functools import cached_property
 
-from sqlalchemy import Select, and_, bindparam, delete, exists, not_, select
+from sqlalchemy import Select, and_, bindparam, delete, exists, not_, select, update
 
 from reef.core.work.inference import SERVING_KIND, SERVING_QUEUE
 from reef.core.work.queue import FINAL_STATES, HELD_STATES, WorkItem
-from reef.storage.coordination.work_queue import LEASE_EXPIRED_ERROR, WorkMaintenance, clock
+from reef.storage.coordination.work_queue import LEASE_EXPIRED_ERROR, WorkMaintenance
 from reef.storage.sql.coordination.database import WORK_SEQUENCE
 from reef.storage.sql.coordination.work_queue_rows import SQLWorkPart, SQLWorkQueueBase, item_from_row, queue_operation
 from reef.storage.sql.tables import batches
@@ -42,43 +43,74 @@ class SQLWorkMaintenance(WorkMaintenance, SQLWorkPart):
 
     def has_expired(self, *, now: float | None = None) -> bool:
         """Whether at least one held work item's lease has expired, checked without acquiring ``WORK_SEQUENCE``."""
+        moment = self.database.moment(now)
         with self.database.read() as connection:
-            return connection.execute(self.any_expired, {"look_moment": clock(now)}).first() is not None
+            return connection.execute(self.any_expired, {"look_moment": moment}).first() is not None
 
     @queue_operation
     def requeue_expired(self, *, now: float | None = None, limit: int | None = None) -> tuple[WorkItem, ...]:
         """Recover expired leases, optionally bounding the transaction for a REST response."""
         if limit is not None and limit < 1:
             raise ValueError("the recovery limit must be positive")
-        moment = clock(now)
+        moment = self.database.moment(now)
         # As in ``take``: no write lock when no lease expired.
         with self.database.read() as connection:
             if connection.execute(self.any_expired, {"look_moment": moment}).first() is None:
                 return ()
-        query = select(self.table).where(
-            self.table.c.state.in_(sorted(HELD_STATES)), self.table.c.lease_expires_at < moment
-        )
-        if limit is not None:
-            query = query.order_by(self.table.c.lease_expires_at, self.table.c.created_sequence).limit(limit)
-        if self.database.locks_rows:
-            query = query.with_for_update(skip_locked=True)
         with self.database.write(WORK_SEQUENCE) as (connection, counter):
-            expired = [item_from_row(row) for row in connection.execute(query).mappings().all()]
+            # The estimate of the time can have changed while this call waited for the counter.
+            moment = self.database.moment(now)
+            query = select(self.table).where(
+                self.table.c.state.in_(sorted(HELD_STATES)), self.table.c.lease_expires_at < moment
+            )
+            if limit is not None:
+                query = query.order_by(self.table.c.lease_expires_at, self.table.c.created_sequence).limit(limit)
+            if self.database.locks_rows:
+                query = query.with_for_update(skip_locked=True)
+            requeue_item = (
+                update(self.table)
+                .where(
+                    self.table.c.queue == bindparam("expired_queue"),
+                    self.table.c.item_id == bindparam("expired_item_id"),
+                )
+                .values(
+                    changed_sequence=bindparam("requeue_sequence"),
+                    changed_at=moment,
+                    state=bindparam("next_state"),
+                    error=LEASE_EXPIRED_ERROR,
+                    worker_id=None,
+                    lease_expires_at=None,
+                    ended_at=bindparam("end_time"),
+                )
+            )
             changed = []
-            for item in expired:
+            for row in connection.execute(query).mappings().all():
+                item = item_from_row(row)
                 again = self.work_queue.has_attempts_left(item)
                 changed.append(
-                    self.work_queue.write_item(
-                        connection,
-                        counter,
+                    replace(
                         item,
-                        moment,
+                        changed_sequence=counter.next(),
                         state="queued" if again else "failed",
                         error=LEASE_EXPIRED_ERROR,
                         worker_id=None,
                         lease_expires_at=None,
                         ended_at=None if again else moment,
                     )
+                )
+            if changed:
+                connection.execute(
+                    requeue_item,
+                    [
+                        {
+                            "expired_queue": item.queue,
+                            "expired_item_id": item.id,
+                            "requeue_sequence": item.changed_sequence,
+                            "next_state": item.state,
+                            "end_time": item.ended_at,
+                        }
+                        for item in changed
+                    ],
                 )
             return tuple(changed)
 
@@ -99,51 +131,42 @@ class SQLWorkMaintenance(WorkMaintenance, SQLWorkPart):
                 )
             ),
         )
-        candidates = select(self.table.c.queue, self.table.c.item_id).where(
-            self.table.c.state.in_(sorted(FINAL_STATES)), self.table.c.ended_at < finished_before, not_(latest_serving)
+        deletable = (
+            self.table.c.state.in_(sorted(FINAL_STATES)),
+            self.table.c.ended_at < finished_before,
+            not_(latest_serving),
         )
+        # As in ``take``: no write lock when there is nothing to delete.
+        with self.database.read() as connection:
+            candidates = connection.execute(select(self.table.c.queue, self.table.c.item_id).where(*deletable)).all()
+        keep_sets = {queue: set(item_ids) for queue, item_ids in (keep or {}).items()}
+        to_delete: dict[str, list[str]] = {}
+        for queue_name, item_id in candidates:
+            if item_id not in keep_sets.get(queue_name, ()):
+                to_delete.setdefault(queue_name, []).append(item_id)
+        if not to_delete:
+            return 0
         log = self.database.tables.work_log
-        orphan_lines = delete(log).where(
-            not_(
-                exists(
-                    select(self.table.c.item_id).where(
-                        self.table.c.queue == log.c.queue, self.table.c.item_id == log.c.item_id
-                    )
-                )
-            )
-        )
-        keep_sets = {queue: set(item_ids) for queue, item_ids in (keep or {}).items() if item_ids}
+        deleted = 0
+        # One transaction for all the items: a resume of an evaluation runs its missing rollouts, so it must find all
+        # of them or none.
         with self.database.write(WORK_SEQUENCE) as (connection, _counter):
-            if not keep_sets:
-                deleted = int(
-                    connection.execute(
-                        delete(self.table).where(
-                            self.table.c.state.in_(sorted(FINAL_STATES)),
-                            self.table.c.ended_at < finished_before,
-                            not_(latest_serving),
+            for queue_name, item_ids in to_delete.items():
+                for batch in batches(item_ids):
+                    # Check the conditions again: a producer can have queued an item again since the read.
+                    deleted_ids = (
+                        connection.execute(
+                            delete(self.table)
+                            .where(self.table.c.queue == queue_name, self.table.c.item_id.in_(batch), *deletable)
+                            .returning(self.table.c.item_id)
                         )
-                    ).rowcount
-                    or 0
-                )
-            else:
-                to_delete: dict[str, list[str]] = {}
-                for queue_name, item_id in connection.execute(candidates).all():
-                    if item_id not in keep_sets.get(queue_name, ()):
-                        to_delete.setdefault(queue_name, []).append(item_id)
-                deleted = 0
-                for queue_name, ids in to_delete.items():
-                    for batch in batches(ids):
-                        deleted += int(
-                            connection.execute(
-                                delete(self.table).where(
-                                    self.table.c.queue == queue_name,
-                                    self.table.c.item_id.in_(batch),
-                                )
-                            ).rowcount
-                            or 0
-                        )
-            connection.execute(orphan_lines)
-            return deleted
+                        .scalars()
+                        .all()
+                    )
+                    # The items go first: ``SQLWorkLogs.append`` locks its item, so no line comes after this delete.
+                    connection.execute(delete(log).where(log.c.queue == queue_name, log.c.item_id.in_(deleted_ids)))
+                    deleted += len(deleted_ids)
+        return deleted
 
 
 __all__ = ["SQLWorkMaintenance"]

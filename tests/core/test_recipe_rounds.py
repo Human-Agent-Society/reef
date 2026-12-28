@@ -26,6 +26,7 @@ from reef.core.recipe_rounds.round_task import (
     RoundTaskError,
     write_round_task,
 )
+from reef.core.work.recipe_rounds import MAX_OUTPUT_BYTES, RoundOutput, RoundTrialResult, ScriptOutput
 from reef.protocol.reports import ReportValidationError
 
 MANIFEST = """\
@@ -189,6 +190,7 @@ def test_a_manifest_reads_every_section(tmp_path):
     [
         (("schema: reef.recipe/1", "schema: reef.recipe/2"), "schema is 'reef.recipe/1'"),
         (("target: weights", "target: weights\nplan: []"), "unknown keys ['plan']"),
+        (("target: weights", "target: none"), "a recipe with target none only reads"),
         (('version: "0.4.0"', "version: 1"), "version"),
         (("entry: src/run.sh", "entry: tests/test.sh"), "src.entry is a file below src/"),
         (("egress: [prm.internal]", "egress: [prm.internal:30000]"), "src.egress"),
@@ -369,3 +371,27 @@ def test_a_round_task_for_a_local_environment_leaves_the_network_public(tmp_path
     assert "REEF_MODELS_URL" not in task.config.verifier.env
     # A scenario that serves no model gives src no address.
     assert "REEF_MODEL_GATEWAY_URL" not in task.config.solution.env
+
+
+@pytest.mark.unit
+def test_a_round_result_with_and_without_output_reads_back_as_it_was() -> None:
+    output = RoundOutput(ScriptOutput("printed\n", True), None)
+    result = RoundTrialResult("src failed", output=output)
+    assert RoundTrialResult.from_json(result.to_json()) == result
+    # The form of a release that keeps no output is the form of a result without one.
+    without = RoundTrialResult("src failed").to_json()
+    assert set(without) == {"error", "check", "carry"} and RoundTrialResult.from_json(without).output is None
+
+
+@pytest.mark.unit
+def test_the_output_of_a_script_keeps_the_end_that_fits() -> None:
+    text = "é" * MAX_OUTPUT_BYTES + "!"
+    output = ScriptOutput.end_of(text)
+    assert output.truncated and text.endswith(output.text) and len(output.text.encode()) == MAX_OUTPUT_BYTES - 1
+    # The result stays below the 1 MiB of a stored value, also when JSON escapes each byte.
+    control = ScriptOutput("\0" * MAX_OUTPUT_BYTES)
+    assert len(json.dumps(RoundOutput(control, control).document())) < 1 << 20
+    # A release with a higher limit can have written more.
+    assert ScriptOutput.from_document({"text": text, "truncated": False}) == output
+    with pytest.raises(ValueError, match="at most"):
+        ScriptOutput(text)

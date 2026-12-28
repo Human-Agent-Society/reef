@@ -31,6 +31,10 @@ class Route:
         if any(("{" in part or "}" in part) and part != "{}" for part in literal.split("/")) or "{}" in self.path:
             raise ValueError(f"invalid path parameter in {self.path}")
 
+    def canonical(self) -> str:
+        """The path with each parameter as ``{name}``: the canonical path of the route in an aiohttp router."""
+        return PARAMETER.sub(lambda match: "{" + match[1] + "}", self.path)
+
     def paths(self) -> tuple[str, ...]:
         """Expand literal alternatives and remove server matchers for the HTTP reference."""
         paths = [self.path]
@@ -79,8 +83,11 @@ RouteAccess = Literal["public", "use", "read", "manage"]
 #: evaluation token (``reef.core.http.auth.evaluation_token_for``). ``round_token`` is a round token of a script of the
 #: route's scenario, and ``src_round_token`` is one of its ``src`` script alone (``round_token_for``). ``page_key`` is
 #: the page key of the request's scenario in the query (``page_key_for_digest``). ``signed_download`` is a download
-#: signature in the query (``signed_download_url``).
-ScopedCredential = Literal["evaluation_token", "round_token", "src_round_token", "page_key", "signed_download"]
+#: signature in the query (``signed_download_url``). ``client_token`` is the token of a client of the request's scenario
+#: (``client_token_for``).
+ScopedCredential = Literal[
+    "evaluation_token", "round_token", "src_round_token", "page_key", "signed_download", "client_token"
+]
 
 #: The prefix of the routes of a namespace: their ``{owner}`` parameter names the owner of the data.
 NAMESPACE_PREFIX = "/reef/namespaces/{owner}"
@@ -116,7 +123,8 @@ class PublicRoute(Route):
       route alone, and ``evaluation_token`` and ``src_round_token`` a ``POST`` route alone. ``evaluation_token``,
       ``round_token`` and ``src_round_token`` open a route whose path has a ``{scenario}`` parameter: the
       credential is good for that scenario alone. ``page_key`` opens a route that reads its scenario from the
-      header.
+      header. ``client_token`` opens a route that names its scenario in the path or in the header: the token is good
+      for that scenario alone.
     - ``scenario_header`` is True when the route reads its scenario from the ``x-reef-scenario`` header. Such a route
       has no ``{scenario}`` parameter and is not a namespace route, and it is not ``public``.
 
@@ -143,6 +151,7 @@ class PublicRoute(Route):
             ({"evaluation_token", "src_round_token"}, self.method == "POST", "a POST route"),
             ({"evaluation_token", "round_token", "src_round_token"}, "scenario" in names, "a {scenario} route"),
             ({"page_key"}, self.scenario_header, "a route that reads the scenario header"),
+            ({"client_token"}, "scenario" in names or self.scenario_header, "a route that names its scenario"),
         )
         for credentials, holds, route_kind in checks:
             if self.credentials & credentials and not holds:

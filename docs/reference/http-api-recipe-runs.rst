@@ -17,7 +17,7 @@ The two groups of routes:
    * - Recipe runs
      - The service token
      - `Start <#start-a-recipe-run>`__, `list <#list-the-recipe-runs>`__, `read <#read-a-recipe-run>`__ and
-       `stop <#stop-a-recipe-run>`__ a run
+       `stop <#stop-a-recipe-run>`__ a run, and `read the output of a round <#read-the-output-of-a-round>`__
    * - `Round routes <#the-round-routes>`__
      - The round token of a script
      - Read the round, keep state, read records, register data, train, import, evaluate, propose, and end the round
@@ -33,8 +33,8 @@ tests decide whether a candidate serves. A scenario runs at most one recipe at a
 Control runs each run one round at a time:
 
 #. It opens the next round and queues its trial. The evaluation service runs the trial with Harbor
-   (``reef.recipe-harbor``) in the sandbox provider of the task sandboxes (``sandbox.tasks.provider``). The scripts
-   reach the round routes at ``reef.recipe-api-url``, with a token that Reef makes from ``reef.tokens``. The deployment
+   (``reef.recipe-harbor``) in the sandbox provider of the task sandboxes (``sandbox.tasks.provider``), or in a cloud
+   sandbox of the round's own (``sandbox.recipe-rounds``). The scripts reach the round routes at ``reef.recipe-api-url``, with a token that Reef makes from ``reef.tokens``. The deployment
    must set both.
 #. ``src`` runs and proposes candidates (`Propose a candidate`_). Then the tests run in a container of their own and
    write ``decision.json``.
@@ -48,22 +48,20 @@ The tests also see its metrics and reason. The next round also gets the files th
 ``recipe.yml``). They travel as a gzip tar of at most 768 KiB (1 MiB as base64 text). The states of the two scripts
 stay for the whole run. A new run starts from empty states.
 
-**When the active artifact stays.** In two cases the round ends as ``kept``, its reason says why, and the next round
-starts from the active artifact:
-
-- Another artifact became active during the attempt, for example because a person activated it. When the
-  person went back to the first artifact before the decision, the choice serves. A choice that is active already
-  counts as served.
-- The choice waits for a person's review (`Propose a candidate`_).
+**When the active artifact stays.** Another artifact can become active during the attempt, for example because a person
+activated it. The round then ends as ``kept``, its reason says why, and the next round starts from the active artifact.
+When the person went back to the first artifact before the decision, the choice serves. A choice that is active already
+counts as served.
 
 **How a trained or imported artifact serves.** An artifact that a round trained (`Train`_) or imported (`Import an
-artifact`_) serves only when a round is decided for it, or when a person activates it. The scenario's activation rule
-does not apply to it.
+artifact`_) serves only when a round is decided for it, or when a person activates it. The scenario's `activation
+rule <http-api-scenarios.rst#activation-rules>`__ does not apply to it.
 
 **When a round fails.** ``src`` exits with an error, Harbor runs no trial, or the scenario cannot serve the chosen
 artifact. The round then runs again as its next attempt, up to three attempts. After the third, the run fails.
+`Read a recipe run`_ gives the error of each attempt, and `Read the output of a round`_ what its scripts printed.
 
-**When a run ends.** A script finishes it, a person stops it, a round fails three times, or the deadline of its budget
+**When a run ends.** A script finishes it, a person stops it, a round fails three times, or its deadline
 passes. A restart of control does not end a run. A scenario stays loaded while a run runs or a round of an ended
 run is not closed. When the service holds its limit of loaded scenarios (``reef.max-loaded-scenarios``), the
 scenario loads again as soon as a load slot frees.
@@ -100,12 +98,25 @@ directory on disk (`CLI <cli.rst>`__):
        name keeps its value. Each top-level key must be a key of that ``config``. The keys of a nested object, such as
        ``job_parameters``, are not checked.
 
+   ``deadline`` : number
+       A Unix time in seconds that is still to come. The run ends then, as ``finished``. ``budget.deadline`` of
+       ``recipe.yml`` ends the run when it is earlier. Without both, the run has no deadline. From that time on, the
+       scripts of the open round can call neither Reef nor a model.
+
+   ``labels`` : object of strings : {}
+       Names and values of your own, such as who started the run. Reef keeps them and answers them with the run; the
+       scripts do not see them. At most 16. A name has 1 to 64 lowercase letters, digits, ``_``, ``.`` or ``-``, with a
+       letter or a digit first. A value is one line of 1 to 256 characters.
+
 **Response:** 201 with the run:
 
 .. container:: config
 
    ``run_id`` : string
        The ID of the run, 32 hex digits.
+
+   ``name``, ``version`` : string or null
+       Those of ``recipe.yml``. Null for a run of a release of Reef that did not keep them.
 
    ``source`` : string
        The recipe source of the request.
@@ -122,12 +133,27 @@ directory on disk (`CLI <cli.rst>`__):
    ``reason`` : string or null
        Why the run ended; null while it runs.
 
+   ``started_at``, ``ended_at`` : number or null
+       Unix times in seconds. ``ended_at`` is null while the run runs. Both are null for a run of a release of Reef that
+       did not keep them.
+
+   ``ended_commit`` : integer or null
+       The commit number of the scenario when the run ended. Null while the run runs, and for a run of a release of Reef
+       that did not keep it.
+
+   ``deadline`` : number or null
+       The Unix time in seconds at which the run ends at the latest; null for a run without a deadline, and for a run
+       of a release of Reef that did not keep it.
+
+   ``labels`` : object of strings
+       The labels of the request.
+
    ``actions``, ``objectives`` : list
        What ``permissions`` of ``recipe.yml`` allows the scripts.
 
    ``report_schema`` : object or null
        The JSON Schema that Reef checks client reports against while the run runs (`report of recipe.yml
-       <../user-guide/recipes/recipe-directory.rst#the-reports-that-a-recipe-takes>`__); null when the recipe takes
+       <../user-guide/recipes/recipe-manifest.rst#the-reports-that-a-recipe-takes>`__); null when the recipe takes
        every report.
 
 **Errors:**
@@ -135,11 +161,12 @@ directory on disk (`CLI <cli.rst>`__):
 .. container:: errors
 
    400
-       An unknown key of the request or of ``config``, a source that control does not keep, or an invalid
-       ``recipe.yml``. The deployment does not have the recipe's ``target`` component.
+       An unknown key of the request or of ``config``, a deadline that is not still to come, an invalid label, a source that control does not keep, or an invalid
+       ``recipe.yml``. The deployment does not have the recipe's ``target`` component, unless the target is
+       ``none``.
        ``permissions.objectives`` names an objective that is no built-in of the backend that trains the target.
-       ``report`` names a JSON Schema with a keyword that Reef does not check. Fix the request, the recipe or the
-       deployment, then start again.
+       ``report`` names a JSON Schema with a keyword that Reef does not check. The recipe names ``src.secrets``, and
+       ``sandbox.recipe-rounds`` is set. Fix the request, the recipe or the deployment, then start again.
    403
        Another token than the service token.
    404
@@ -147,8 +174,8 @@ directory on disk (`CLI <cli.rst>`__):
    409
        ``run_conflict``: the scenario runs a recipe. Stop that run first.
    501
-       The deployment sets no ``reef.recipe-api-url``, or neither ``reef.recipe-sources`` nor
-       ``reef.recipe-host.config.sources``. The message names the setting to add.
+       The deployment sets no ``reef.recipe-api-url`` or no ``reef.recipe-sources``. The message names the setting to
+       add.
 
 **Example:**
 
@@ -162,9 +189,10 @@ directory on disk (`CLI <cli.rst>`__):
 
    .. code:: json
 
-      {"run_id": "0b5c7a5a3c4c4c0f9f6f2f1f4a7d9e21",
+      {"run_id": "0b5c7a5a3c4c4c0f9f6f2f1f4a7d9e21", "name": "demo", "version": "1",
        "source": "7d865e959b2466918c9863afca942d0fb89d7c9ac0c99bafc3749504ded97730",
        "target": "weights", "config": {"lr": 0.00002, "batch": 16}, "state": "running", "reason": null,
+       "started_at": 1767000000.0, "ended_at": null, "ended_commit": null, "deadline": null, "labels": {},
        "actions": ["register_set", "train"], "objectives": ["sft"], "report_schema": null}
 
 List the recipe runs
@@ -201,9 +229,10 @@ Lists every run of the scenario. ``reef recipe status SCENARIO`` prints it.
 
    .. code:: json
 
-      {"runs": [{"run_id": "0b5c7a5a3c4c4c0f9f6f2f1f4a7d9e21",
+      {"runs": [{"run_id": "0b5c7a5a3c4c4c0f9f6f2f1f4a7d9e21", "name": "demo", "version": "1",
                  "source": "7d865e959b2466918c9863afca942d0fb89d7c9ac0c99bafc3749504ded97730",
                  "target": "weights", "config": {"lr": 0.00002, "batch": 16}, "state": "running", "reason": null,
+                 "started_at": 1767000000.0, "ended_at": null, "ended_commit": null, "deadline": null, "labels": {},
                  "actions": ["register_set", "train"], "objectives": ["sft"], "report_schema": null}]}
 
 Read a recipe run
@@ -229,7 +258,7 @@ is one of:
        The run goes on.
 
    ``finished`` : state
-       A script finished the run, or the deadline of its budget passed.
+       A script finished the run, or its deadline passed.
 
    ``stopped`` : state
        A person stopped the run.
@@ -262,9 +291,23 @@ Each round has:
    ``finish_reason`` : string or null
        The reason with which a script finished the run.
 
+   ``started_at`` : number or null
+       The Unix time in seconds when the newest attempt opened.
+
+   ``decided_at`` : number or null
+       The Unix time in seconds when control decided the round; null before.
+
+   ``attempts`` : list or null
+       Each attempt of the round, from the first: ``attempt``, ``started_at``, ``ended_at`` and ``error``. ``ended_at``
+       is null while the attempt runs. ``error`` says why the attempt failed or was cancelled, in at most 2000
+       characters, and is null for another one. So read here why an earlier attempt failed after a later one succeeded.
+
+       ``started_at``, ``decided_at`` and ``attempts`` are null for a round of a release of Reef that did not keep them.
+
    ``decision`` : object or null
        Null until the round is decided. Then ``round``, ``candidates``, ``outcome`` (``served``, ``kept`` or
-       ``failed``), ``served_artifact``, ``reason``, ``metrics`` and ``feedback``.
+       ``failed``), ``served_artifact``, ``reason``, ``metrics`` and ``feedback``. A run that ends closes its open round
+       as ``failed``, or as ``served`` when the round's choice was active already.
 
    ``training`` : object or null
        The training for whose end the next round waits, with the fields of `Read a training`_. Null when the round
@@ -294,17 +337,103 @@ Each round has:
 
    .. code:: json
 
-      {"run_id": "0b5c7a5a3c4c4c0f9f6f2f1f4a7d9e21",
+      {"run_id": "0b5c7a5a3c4c4c0f9f6f2f1f4a7d9e21", "name": "demo", "version": "1",
        "source": "7d865e959b2466918c9863afca942d0fb89d7c9ac0c99bafc3749504ded97730",
        "target": "weights", "config": {"lr": 0.00002, "batch": 16}, "state": "running", "reason": null,
+       "started_at": 1767000000.0, "ended_at": null, "ended_commit": null, "deadline": null, "labels": {},
        "actions": ["register_set", "train"], "objectives": ["sft"], "report_schema": null,
        "rounds": [
-         {"round": 0, "attempt": 1, "stage": "decided", "start_artifact": "artifact-1",
+         {"round": 0, "attempt": 2, "stage": "decided", "start_artifact": "artifact-1",
           "serving_artifact": "artifact-1", "candidates": ["artifact-2"], "resume": null, "finish_reason": null,
-          "activation_commit": 4,
+          "activation_commit": 4, "started_at": 1767000900.5, "decided_at": 1767001800.0,
+          "attempts": [
+            {"attempt": 1, "started_at": 1767000000.5, "ended_at": 1767000900.0,
+             "error": "src failed: src exited 1: KeyError: 'lr'"},
+            {"attempt": 2, "started_at": 1767000900.5, "ended_at": 1767001800.0, "error": null}],
           "decision": {"round": 0, "outcome": "served", "candidates": ["artifact-2"], "served_artifact": "artifact-2",
                        "feedback": {}, "metrics": {}, "reason": "the round has no tests: it chooses its last candidate"},
           "training": null}]}
+
+Read the output of a round
+--------------------------
+
+.. container:: endpoint
+
+   ``GET /reef/scenarios/{scenario}/recipe-runs/{run_id}/rounds/{round}/output``
+
+   **Served by:** `control <services.rst#control>`__
+
+Reads what ``src`` and the tests printed in one attempt of a round, also in one that failed. Use it to find why a round
+failed when the ``error`` of its attempt does not say enough. ``reef recipe output SCENARIO RUN_ID ROUND`` prints it as
+text. A script of a round cannot read it.
+
+**Request:** the service token; no body. ``{round}`` is the round, from 0. Query parameters:
+
+.. container:: config
+
+   ``attempt`` : integer : the newest attempt that has an output
+       The attempt, from 1.
+
+**Response:** 200, with ``Cache-Control: no-store``:
+
+.. container:: config
+
+   ``round``, ``attempt`` : integer
+       The round and the attempt that the output is from.
+
+   ``src``, ``tests`` : object or null
+       What the script printed. Null when it did not run, or left no output. The tests can run after ``src`` failed. An
+       object has:
+
+       - ``text``: the standard output and the standard error, together in the order of the writes. It can hold
+         control characters. A byte that is not UTF-8 becomes U+FFFD.
+       - ``truncated``: whether the start of the output is missing.
+
+What Reef keeps:
+
+- **The end of each output.** Reef keeps the last 64 KiB of each script (65,536 bytes of UTF-8).
+- **The newest 20 rounds of the run**, with the output of each of their attempts. This is at most about 8 MiB for one
+  run. The records of older rounds stay without their output.
+- **An attempt that ended.** The output of an attempt that runs is not here yet. An attempt that control cancelled has
+  none.
+
+The output is a part of the scenario's data: it goes where the runs go when you `archive the scenario
+<http-api-scenarios.rst#archive-a-scenario>`__. Until the retention of finished work ends
+(``storage.work-retention-s``), the queue keeps it too, with the result of the attempt.
+
+What Reef hides, in each output and in the ``error`` of an attempt, before it stores them:
+
+- **The tokens of the round** become ``[round token]``.
+- **The value of a secret**, a variable of ``src.secrets``, becomes ``[secret NAME]`` with the variable's name.
+- **A value shorter than 8 bytes stays**, such as ``1`` or ``true``: it is a part of much other text.
+- **A value in another form stays**, such as its Base64 or a part of it. So a script must not print a secret.
+
+**Errors:**
+
+.. container:: errors
+
+   400
+       A round or an attempt that is not an integer, or a round below 0.
+   401
+       No service token, such as a round token.
+   404
+       An unknown scenario, run, round or attempt. Or there is no output, and the message says why: the round is older
+       than the newest 20 (``the output of round 3 is gone``), the attempt has not ended, or it left no output.
+
+**Example:**
+
+.. container:: example
+
+   .. code:: bash
+
+      curl -sS "http://127.0.0.1:8900/reef/scenarios/demo/recipe-runs/0b5c7a5a3c4c4c0f9f6f2f1f4a7d9e21/rounds/0/output?attempt=1" \
+        -H "Authorization: Bearer $REEF_TOKEN"
+
+   .. code:: json
+
+      {"round": 0, "attempt": 1,
+       "src": {"text": "Traceback (most recent call last):\n  ...\nKeyError: 'lr'\n", "truncated": false},
+       "tests": null}
 
 Stop a recipe run
 -----------------
@@ -348,10 +477,12 @@ round. A training or an evaluation that the run started goes on: it belongs to t
 
    .. code:: json
 
-      {"run_id": "0b5c7a5a3c4c4c0f9f6f2f1f4a7d9e21",
+      {"run_id": "0b5c7a5a3c4c4c0f9f6f2f1f4a7d9e21", "name": "demo", "version": "1",
        "source": "7d865e959b2466918c9863afca942d0fb89d7c9ac0c99bafc3749504ded97730",
        "target": "weights", "config": {"lr": 0.00002, "batch": 16}, "state": "stopped",
-       "reason": "a person stopped the run", "actions": ["register_set", "train"], "objectives": ["sft"],
+       "reason": "a person stopped the run", "started_at": 1767000000.0, "ended_at": 1767003600.0,
+       "ended_commit": 12, "deadline": null, "labels": {},
+       "actions": ["register_set", "train"], "objectives": ["sft"],
        "report_schema": null}
 
 The round routes
@@ -481,7 +612,8 @@ takes the URL with ``/v1``, and an Anthropic client takes it as it is:
 - The token opens no recorded call, no route that names an artifact or a component, and no other scenario (401). An
   expired token gets 401. A token of a round that ended, or of a run that stopped, gets 403 ``round_closed``.
 - The URL has the address of ``reef.recipe-api-url``. When the model routes have another address, set
-  ``reef.served-url`` to one that the round's sandbox reaches.
+  ``reef.served-url`` to one that the round's sandbox reaches. With ``sandbox.recipe-rounds``, the evaluation service
+  must reach it, not the sandbox.
 
 Call a model outside Reef
 ~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -753,7 +885,7 @@ proposes. A repeated proposal changes nothing. Python: `propose <recipe-script-a
 .. container:: errors
 
    400
-       An artifact of another component, a 65th candidate, or a harness change that waits for a person's review.
+       An artifact of another component, or a 65th candidate.
    404
        An artifact that the scenario does not list.
 
@@ -771,17 +903,6 @@ proposes. A repeated proposal changes nothing. Python: `propose <recipe-script-a
 
       {"round": 0, "attempt": 1, "stage": "src", "start_artifact": "artifact-1", "serving_artifact": "artifact-1",
        "candidates": ["artifact-2"], "resume": null, "finish_reason": null}
-
-**Changes that wait for a review.** A round cannot ask a person for a review yet. So Reef refuses a harness artifact
-that adds, changes or removes a file of these parts, and the message names them:
-
-- a part with ``review: true`` (`Read the files of an artifact`_);
-- a part that ``review_kinds`` of the scenario's ``always`` activation rule names.
-
-Reef compares the artifact with the active harness artifact, or with an empty harness when none is active. How the
-artifact was made, by an import or by a training, does not matter. Reef compares again when it decides the round, since
-another artifact can be active by then. If the chosen artifact then changes such a part, it does not serve, and the
-round's reason names the parts.
 
 List the scenario's records
 ---------------------------
@@ -1147,7 +1268,6 @@ is ``register_tasks``. Python: `register_tasks <recipe-script-api.rst#register-t
    400
        An unknown key or value, both or none of ``archive`` and ``tasks``, a task that Harbor cannot load, or an archive
        with a link or a path outside a task directory. A task that the scenario already uses in the other split.
-       A ``train`` split when the scenario mounts a recipe file that trains on no imported tasks.
    404
        A task in ``tasks`` that ``src`` does not reach.
    409
@@ -1285,7 +1405,8 @@ Train
 
    **Served by:** `control <services.rst#control>`__
 
-Files a training request of the scenario and returns at once. The job runs while the round goes on. Only ``src`` trains.
+Files a training request of the scenario and returns at once. The job trains the component that the recipe's ``target``
+names, and runs while the round goes on. Only ``src`` trains.
 The action is ``train``. Python: `train <recipe-script-api.rst#train>`__.
 
 **Request:** JSON body:
@@ -1298,20 +1419,22 @@ The action is ``train``. Python: `train <recipe-script-api.rst#train>`__.
    ``sets`` : list
        The data, as in ``POST /reef/train`` (`Training <http-api-training.rst#post-reef-train>`__): ``[{"name":
        "<set>"}]`` for trajectory sets, or ``[{"benchmark": "<name>"}]`` for the scenario's train tasks of a benchmark.
-       Weight training requires it.
+       Weight training requires it. Leave the key out when the text is the job's input, as for the harness method
+       ``reefine``; an empty list is refused.
 
-   ``objective`` : string : the recipe's
+   ``objective`` : string : required
        A built-in objective of the training backend, such as ``sft``. It must be in ``permissions.objectives``. Reef
-       stores it as ``parameters.objective``.
+       stores it as ``parameters.objective``, and you can give it there instead.
 
    ``parameters`` : object : {}
-       The other job parameters, as in ``POST /reef/train``.
+       The other job parameters, as in ``POST /reef/train``. ``harness`` is refused.
 
    ``train_from`` : string : the training start
        The artifact that the job starts from.
 
    ``text`` : string : the run and the key
-       What the training is for.
+       What the training is for. For the harness method ``reefine``, it is the request that the job answers, at most
+       4000 characters.
 
 **Response:** 200 with ``{"request_id": string}``, the ID of the training request. `Read a training`_ takes the key.
 
@@ -1320,8 +1443,9 @@ The action is ``train``. Python: `train <recipe-script-api.rst#train>`__.
 .. container:: errors
 
    400
-       A request that ``POST /reef/train`` refuses, such as an empty set. Or two different objectives in ``objective``
-       and ``parameters.objective``.
+       A request that ``POST /reef/train`` refuses, such as an empty set, or a ``target`` that the scenario does not
+       train. Or no objective, two different objectives in ``objective`` and ``parameters.objective``, or
+       ``parameters.harness``.
    403
        ``round_forbidden``: an objective that ``permissions.objectives`` does not list.
    409
@@ -1662,8 +1786,9 @@ that called a model:
        The agent's last reply with text. The call with which a harness titles its session does not count.
 
    ``verifier_calls`` : list
-       The first 16 model calls that the task's verifier wrote to ``/logs/verifier/judge/calls.jsonl``, each ``{"label":
-       string or null, "reply": string or null}``.
+       The first 16 `model calls that the task's verifier wrote
+       <http-api-evaluation.rst#calls-that-a-verifier-writes>`__, each ``{"label": string or null, "reply": string or
+       null}``.
 
    ``messages`` : list or null
        Only with ``messages=true``: the conversation of the agent's last answered call, oldest message first, then its
@@ -1706,7 +1831,7 @@ that called a model:
 - A harness that starts a new conversation, such as after it compacted a long one, shows the last one alone.
 - When retention or a person removed the last call, ``messages`` has the newest one that Reef still keeps.
 - Reef does not keep the output that a verifier prints. A verifier that explains its reward writes a line to
-  ``calls.jsonl``.
+  `calls.jsonl <http-api-evaluation.rst#calls-that-a-verifier-writes>`__.
 
 Read the files of an artifact
 -----------------------------
@@ -1757,9 +1882,6 @@ Each part has:
    ``holds`` : string
        What a file holds.
 
-   ``review`` : boolean
-       True when a change waits for a person's review (`Propose a candidate`_).
-
 **Errors:**
 
 .. container:: errors
@@ -1779,8 +1901,7 @@ Each part has:
 
       {"artifact_id": "artifact-1", "files": {"rules.md": "Run the tests before you answer.\n"}, "adapter": "pi",
        "parts": {"rules": {"path": "rules.md", "format": "text", "renders": "plugin/rules.md",
-                           "holds": "the instructions that Reef's extension adds to pi's system prompt in every session",
-                           "review": false},
+                           "holds": "the instructions that Reef's extension adds to pi's system prompt in every session"},
                  (the parts skill, command, extension and config)},
        "config_targets": ["agent", "mcp", "models", "primary"]}
 
@@ -1850,9 +1971,6 @@ Stores edited harness files as a new harness artifact. Only ``src`` imports, and
 An import changes neither what serves nor the training start. `Propose a candidate`_ so that a round can serve it. The
 artifacts of the other components stay. An imported artifact stays in the artifact list when the round keeps another
 one, when its attempt fails and when the run ends.
-
-An import may change a part that waits for a review, which ``src`` cannot propose. A person then reads the artifact and
-activates it with ``served`` of `Update settings <http-api-scenarios.rst#update-settings>`__.
 
 Set when the next round opens
 -----------------------------

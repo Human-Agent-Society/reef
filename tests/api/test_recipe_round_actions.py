@@ -5,12 +5,16 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 from collections.abc import Awaitable, Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
+import sqlalchemy.event
 from aiohttp.test_utils import TestClient
+from tests.support.polling import became_true
 from tests.support.records import inference, report
 from tests.support.round_scripts import TOKEN, SavingComponent, bearer
 from tests.support.runtime_stubs import RecordedJob, StubInferenceRuntime, live_objects
@@ -18,15 +22,15 @@ from tests.support.trajectory_uploads import UploadComponent, dispatcher_for, se
 
 from reef.artifact.backend import DefaultStart
 from reef.control.dispatcher import Dispatcher
-from reef.control.recipe.base import Recipe
+from reef.control.operations import recipe_sets
 from reef.control.recipe.rounds.models import fingerprint_of
 from reef.control.recipe.rounds.store import scenario_recipe_rounds, scenario_recipe_runs
 from reef.control.recipe.rounds.training import round_request_id
 from reef.core.work.training_requests import TRAINING_REQUESTS_QUEUE
-from reef.samples.context import PipelineContext
-from reef.samples.reports import ReportContext
-from reef.samples.scored_rollout import ScoredRolloutSamples
+from reef.samples.recorded import SampleAssembly, SampleAssemblySettings
+from reef.samples.report_context import ReportContext
 from reef.storage.data.queries import ItemFilter
+from reef.storage.scenario.record_items import ItemRecordStore
 
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
 ROUND = "/reef/scenarios/s/rounds/v1"
@@ -64,6 +68,12 @@ def nothing_written(dispatcher, run_id: str, key: str) -> bool:
     )
 
 
+def remove_records(dispatcher: Dispatcher, *record_ids: str) -> None:
+    """Remove the records of ``s`` from the data store, as retention does."""
+    for record_id in record_ids:
+        assert dispatcher.data.store.delete("s", f"s/{record_id}")
+
+
 def call(record_id: str, question: str):
     return inference(record_id, scenario="s", messages=[{"role": "user", "content": question}], response=REPLY)
 
@@ -74,7 +84,7 @@ def test_src_registers_records_as_a_set_trains_it_and_proposes_the_artifact(tmp_
     component = SavingComponent(batches, DefaultStart())
     component.checkpoint_root = tmp_path / "checkpoints"
     runtime = StubInferenceRuntime(shared_by_training_scenarios=True)
-    dispatcher = dispatcher_for(tmp_path, Recipe(), live=live_objects(component, runtime))
+    dispatcher = dispatcher_for(tmp_path, live=live_objects(component, runtime))
 
     async def check(client: TestClient, run_id: str, src: dict[str, str]) -> None:
         for record in (call("i1", "2+2"), report("r1", "i1", scenario="s", score=1.0), call("i2", "3+1")):
@@ -132,7 +142,7 @@ def test_src_registers_records_as_a_set_trains_it_and_proposes_the_artifact(tmp_
 
 @pytest.mark.integration
 def test_an_action_refuses_a_bad_request_and_keeps_no_result(tmp_path: Path) -> None:
-    dispatcher = dispatcher_for(tmp_path, Recipe())
+    dispatcher = dispatcher_for(tmp_path)
 
     async def check(client: TestClient, run_id: str, src: dict[str, str]) -> None:
         for path, body in (
@@ -141,7 +151,12 @@ def test_an_action_refuses_a_bad_request_and_keeps_no_result(tmp_path: Path) -> 
             ("sets", {"key": "k", "records": [{"record": "a"}]}),
             ("sets", {"key": "k", "records": [{"record": "a", "group": ""}]}),
             ("sets", {"key": "k", "records": ["a", {"record": "a", "group": "g"}]}),
-            ("train", {"key": "k", "sets": [{"name": "no-such-set"}]}),
+            ("train", {"key": "k", "objective": "sft", "sets": [{"name": "no-such-set"}]}),
+            ("train", {"key": "k", "objective": "sft", "sets": []}),
+            ("train", {"key": "k", "objective": "sft", "sets": None}),
+            # A backend would choose the algorithm of these itself, past the objectives that the recipe may train.
+            ("train", {"key": "k", "sets": [{"name": "picked"}]}),
+            ("train", {"key": "k", "objective": "sft", "parameters": {"harness": {"method": "a.b:C"}}}),
             ("train", {"key": "k", "objective": "sft", "parameters": {"objective": "opd"}}),
             ("resume", {"new_records": 0}),
             ("resume", {"new_records": 1, "at": 5}),
@@ -160,7 +175,7 @@ def test_an_action_refuses_a_bad_request_and_keeps_no_result(tmp_path: Path) -> 
 
 @pytest.mark.integration
 def test_an_action_or_objective_that_the_recipe_does_not_permit_is_refused(tmp_path: Path) -> None:
-    dispatcher = dispatcher_for(tmp_path, Recipe())
+    dispatcher = dispatcher_for(tmp_path)
 
     async def check(client: TestClient, run_id: str, src: dict[str, str]) -> None:
         dispatcher.records.accept_record(call("i1", "2+2"))
@@ -175,18 +190,18 @@ def test_an_action_or_objective_that_the_recipe_does_not_permit_is_refused(tmp_p
 
 @pytest.mark.integration
 def test_the_run_keeps_the_identity_of_a_train_request_after_its_queue_item_is_gone(tmp_path: Path) -> None:
-    dispatcher = dispatcher_for(tmp_path, Recipe())
+    dispatcher = dispatcher_for(tmp_path)
 
     async def check(client: TestClient, run_id: str, src: dict[str, str]) -> None:
         with dispatcher.lifecycle.access.locked("s") as current:
             rounds = scenario_recipe_rounds(current, run_id)
             # The key filed a request whose queue item the work retention deleted since.
-            train = {"key": "t", "sets": [{"name": "picked"}]}
+            train = {"key": "t", "sets": [{"name": "picked"}], "objective": "sft"}
             request = {
                 "session": "",
                 "artifact_id": "",
                 "sets": [{"name": "picked"}],
-                "parameters": {},
+                "parameters": {"objective": "sft"},
                 "text": f"recipe run {run_id}: t",
             }
             rounds.write_filed_request("t", fingerprint_of({"key": "t", **request}))
@@ -198,16 +213,14 @@ def test_the_run_keeps_the_identity_of_a_train_request_after_its_queue_item_is_g
         # Nothing is filed again.
         assert dispatcher.coordination.work_queue.read(TRAINING_REQUESTS_QUEUE, round_request_id(run_id, "t")) is None
 
-    in_round(dispatcher, check, actions=("train",))
+    in_round(dispatcher, check, actions=("train",), objectives=("sft",))
 
 
 @pytest.mark.integration
 def test_a_queued_request_keeps_its_key_when_the_trainer_does_not_wake(tmp_path: Path, monkeypatch) -> None:
     batches: list[RecordedJob] = []
     runtime = StubInferenceRuntime(shared_by_training_scenarios=True)
-    dispatcher = dispatcher_for(
-        tmp_path, Recipe(), live=live_objects(UploadComponent(batches, DefaultStart()), runtime)
-    )
+    dispatcher = dispatcher_for(tmp_path, live=live_objects(UploadComponent(batches, DefaultStart()), runtime))
 
     async def check(client: TestClient, run_id: str, src: dict[str, str]) -> None:
         dispatcher.records.accept_record(call("i1", "2+2"))
@@ -231,24 +244,21 @@ def test_a_queued_request_keeps_its_key_when_the_trainer_does_not_wake(tmp_path:
 
 @pytest.mark.integration
 def test_a_set_registration_is_whole_or_absent_and_its_key_keeps_its_request(tmp_path: Path, monkeypatch) -> None:
-    dispatcher = dispatcher_for(tmp_path, Recipe())
+    dispatcher = dispatcher_for(tmp_path)
 
     async def check(client: TestClient, run_id: str, src: dict[str, str]) -> None:
-        for record_id in ("i1", "i2", "i3"):
+        for record_id in ("i1", "i2", "i3", "i4", "i5"):
             dispatcher.records.accept_record(call(record_id, record_id))
         with dispatcher.lifecycle.access.locked("s") as current:
             rounds = scenario_recipe_rounds(current, run_id)
-        records = dispatcher.lifecycle.registry.require("s").records
-        kept = records.read_for_audit
 
         # A completed set answers again after retention removed its records.
         done = await (
-            await client.post(f"{ROUND}/sets", headers=src, json={"key": "k", "records": ["i1", "i2"]})
+            await client.post(f"{ROUND}/sets", headers=src, json={"key": "k", "records": ["i4", "i5"]})
         ).json()
-        monkeypatch.setattr(records, "read_for_audit", lambda s, r: None)
-        again = await client.post(f"{ROUND}/sets", headers=src, json={"key": "k", "records": ["i1", "i2"]})
+        remove_records(dispatcher, "i4", "i5")
+        again = await client.post(f"{ROUND}/sets", headers=src, json={"key": "k", "records": ["i4", "i5"]})
         assert again.status == 200 and await again.json() == done == {**done, "trajectory_count": 2, "skipped": []}
-        monkeypatch.setattr(records, "read_for_audit", kept)
 
         # A call stopped after its items, before its set: a later call makes the set without a record.
         sets = dispatcher.data.store.stored_sets
@@ -269,14 +279,13 @@ def test_a_set_registration_is_whole_or_absent_and_its_key_keeps_its_request(tmp
         # Another request may not take the key, although its set does not exist yet.
         other = await client.post(f"{ROUND}/sets", headers=src, json={"key": "k2", "records": ["i1"]})
         assert other.status == 409
-        monkeypatch.setattr(records, "read_for_audit", lambda s, r: None)
+        remove_records(dispatcher, "i3")
         # The items are written, so the key alone makes the set that the stopped call did not make.
         read = await client.get(f"{ROUND}/sets/k2", headers=src)
         assert read.status == 200 and (await read.json())["set"] == plan.set_name
         assert dispatcher.data.store.stored_sets.read("s", "trajectory_set", names=[plan.set_name])
         finished = await client.post(f"{ROUND}/sets", headers=src, json={"key": "k2", "records": ["i3"]})
         assert finished.status == 200 and (await finished.json())["set"] == plan.set_name
-        monkeypatch.setattr(records, "read_for_audit", kept)
 
         # A call stopped after its plan, before its items; retention then removed a record. The retry writes the
         # items of the records that the scenario keeps, and its plan, and its answer, say so.
@@ -286,14 +295,13 @@ def test_a_set_registration_is_whole_or_absent_and_its_key_keeps_its_request(tmp
         assert (await client.post(f"{ROUND}/sets", headers=src, json=body)).status == 500
         monkeypatch.setattr(dispatcher.data.store, "create", data_create)
         assert (await client.get(f"{ROUND}/sets/k4", headers=src)).status == 404
-        monkeypatch.setattr(records, "read_for_audit", lambda s, r: None if r == "i2" else kept(s, r))
+        remove_records(dispatcher, "i2")
         retried = await client.post(f"{ROUND}/sets", headers=src, json=body)
         assert retried.status == 200, await retried.text()
         result = await retried.json()
         assert (result["trajectory_count"], result["skipped"]) == (1, ["i2"])
         assert len(dispatcher.data.store.query("s", ItemFilter(kind="trajectory", trajectory_set=result["set"]))) == 1
         assert await (await client.post(f"{ROUND}/sets", headers=src, json=body)).json() == result
-        monkeypatch.setattr(records, "read_for_audit", kept)
 
         # A title that the set refuses writes neither a plan nor an item.
         refused = await client.post(
@@ -308,7 +316,7 @@ def test_a_set_registration_is_whole_or_absent_and_its_key_keeps_its_request(tmp
 
 @pytest.mark.integration
 def test_a_record_s_group_is_the_group_of_its_trajectories(tmp_path: Path) -> None:
-    dispatcher = dispatcher_for(tmp_path, Recipe())
+    dispatcher = dispatcher_for(tmp_path)
 
     async def check(client: TestClient, run_id: str, src: dict[str, str]) -> None:
         for number in range(3):
@@ -332,7 +340,7 @@ def test_a_record_s_group_is_the_group_of_its_trajectories(tmp_path: Path) -> No
 
 @pytest.mark.integration
 def test_a_record_s_teacher_and_weight_are_in_each_of_its_trajectories(tmp_path: Path) -> None:
-    dispatcher = dispatcher_for(tmp_path, Recipe())
+    dispatcher = dispatcher_for(tmp_path)
 
     async def check(client: TestClient, run_id: str, src: dict[str, str]) -> None:
         for number in range(2):
@@ -474,36 +482,104 @@ def test_a_record_s_teacher_and_weight_are_in_each_of_its_trajectories(tmp_path:
 
 @pytest.mark.integration
 def test_a_record_or_a_call_that_the_scenario_no_longer_keeps_is_skipped(tmp_path: Path, monkeypatch) -> None:
-    dispatcher = dispatcher_for(tmp_path, Recipe())
+    dispatcher = dispatcher_for(tmp_path)
+    read_ids: list[str] = []
+    lock_was_free: list[bool] = []
+    read_many = ItemRecordStore.read_many
+
+    def recorded_read(records, scenario, record_ids):
+        def takes_the_lock() -> bool:
+            with dispatcher.lifecycle.registry.lock_for("s", blocking=False) as acquired:
+                return acquired
+
+        read_ids.extend(record_ids)
+        with ThreadPoolExecutor(1) as pool:
+            # A worker can hold the lock for a moment. It never becomes free while the caller of this read holds it.
+            lock_was_free.append(pool.submit(became_true, takes_the_lock).result())
+        return read_many(records, scenario, record_ids)
 
     async def check(client: TestClient, run_id: str, src: dict[str, str]) -> None:
         for number in range(2):
             dispatcher.records.accept_record(call(f"i{number}", "2+2?"))
             metadata = {"teacher_context": "Answer: 4"}
             dispatcher.records.accept_record(report(f"r{number}", f"i{number}", scenario="s", metadata=metadata))
+        dispatcher.records.accept_record(call("i2", "3+3?"))
+        dispatcher.records.accept_record(report("r2", "i1", "i2", scenario="s"))
         # Retention removed the call of r1 since the script read r1.
-        records = dispatcher.lifecycle.registry.require("s").records
-        trajectory = records.trajectory
-        monkeypatch.setattr(records, "trajectory", lambda s, end: () if end == "i1" else trajectory(s, end))
+        remove_records(dispatcher, "i1")
+        monkeypatch.setattr(ItemRecordStore, "read_many", recorded_read)
         # A record that the scenario does not keep, and a report whose call is gone, give no trajectory.
-        made = await client.post(f"{ROUND}/sets", headers=src, json={"key": "k", "records": ["r0", "r1", "gone"]})
+        made = await client.post(
+            f"{ROUND}/sets", headers=src, json={"key": "k", "records": ["r0", "r1", "r2", "gone"]}
+        )
         assert made.status == 200, await made.text()
         result = await made.json()
-        assert (result["trajectory_count"], result["skipped"]) == (1, ["r1", "gone"])
+        assert (result["trajectory_count"], result["skipped"]) == (1, ["r1", "r2", "gone"])
+        # r2 gives no trajectory without i1, so its other call is not read. No read holds the scenario's lock.
+        assert "i0" in read_ids and "i2" not in read_ids
+        assert lock_was_free and all(lock_was_free)
+
+    in_round(dispatcher, check)
+
+
+@pytest.mark.integration
+def test_the_reads_of_a_set_registration_do_not_grow_with_the_depth_of_its_trajectories(
+    tmp_path: Path, monkeypatch
+) -> None:
+    dispatcher = dispatcher_for(tmp_path)
+    # The thread of each statement: other threads of the service write at the same time.
+    statements: list[int] = []
+    read_statements: list[int] = []
+    read_calls = recipe_sets.set_calls
+
+    def counted_read_calls(*args):
+        start = len(statements)
+        read = read_calls(*args)
+        read_statements.append(statements[start:].count(threading.get_ident()))
+        return read
+
+    def capture(connection, cursor, statement, parameters, context, executemany):
+        statements.append(threading.get_ident())
+
+    async def check(client: TestClient, run_id: str, src: dict[str, str]) -> None:
+        # One conversation of six calls: each call asks again after the reply of the call before it.
+        messages = [{"role": "user", "content": "q1"}]
+        for depth in range(1, 7):
+            if depth > 1:
+                messages = [*messages, {"role": "assistant", "content": "4"}, {"role": "user", "content": f"q{depth}"}]
+            dispatcher.records.accept_record(inference(f"c{depth}", scenario="s", messages=messages, response=REPLY))
+        for record_id, ended in (("short", "c2"), ("long", "c6")):
+            dispatcher.records.accept_record(report(record_id, ended, scenario="s", score=1.0))
+        monkeypatch.setattr(recipe_sets, "set_calls", counted_read_calls)
+        engine = dispatcher.data.store.engine
+        sqlalchemy.event.listen(engine, "before_cursor_execute", capture)
+        try:
+            replies = []
+            for record_id in ("short", "long"):
+                made = await client.post(f"{ROUND}/sets", headers=src, json={"key": record_id, "records": [record_id]})
+                assert made.status == 200, await made.text()
+                (item,) = dispatcher.data.store.query(
+                    "s", ItemFilter(kind="trajectory", trajectory_set=(await made.json())["set"])
+                )
+                replies.append(trained_replies(item.content))
+        finally:
+            sqlalchemy.event.remove(engine, "before_cursor_execute", capture)
+        # Each trajectory has every call, and its reads take as many statements at depth 6 as at depth 2.
+        assert [len(given) for given in replies] == [2, 6]
+        assert len(read_statements) == 2 and read_statements[0] == read_statements[1]
 
     in_round(dispatcher, check)
 
 
 @pytest.mark.integration
 def test_a_set_of_skipped_reports_is_finished_without_its_records(tmp_path: Path, monkeypatch) -> None:
-    dispatcher = dispatcher_for(tmp_path, Recipe())
+    dispatcher = dispatcher_for(tmp_path)
 
     async def check(client: TestClient, run_id: str, src: dict[str, str]) -> None:
         dispatcher.records.accept_record(call("i1", "2+2?"))
         dispatcher.records.accept_record(report("r1", "i1", scenario="s"))
         # Retention removed the call of r1: the record gives no trajectory.
-        records = dispatcher.lifecycle.registry.require("s").records
-        monkeypatch.setattr(records, "trajectory", lambda s, end: ())
+        remove_records(dispatcher, "i1")
         body = {"key": "k", "records": ["r1"]}
         sets = dispatcher.data.store.stored_sets
         create = sets.create
@@ -515,7 +591,7 @@ def test_a_set_of_skipped_reports_is_finished_without_its_records(tmp_path: Path
         monkeypatch.setattr(sets, "create", stopped)
         assert (await client.post(f"{ROUND}/sets", headers=src, json=body)).status == 500
         monkeypatch.setattr(sets, "create", create)
-        monkeypatch.setattr(records, "read_for_audit", lambda s, r: None)
+        remove_records(dispatcher, "r1")
         finished = await client.post(f"{ROUND}/sets", headers=src, json=body)
         assert finished.status == 200, await finished.text()
         result = await finished.json()
@@ -535,7 +611,7 @@ def trained_replies(trajectory) -> list[str]:
 
 @pytest.mark.integration
 def test_a_report_with_calls_gives_one_sample_of_exactly_these_calls(tmp_path: Path, monkeypatch) -> None:
-    dispatcher = dispatcher_for(tmp_path, Recipe())
+    dispatcher = dispatcher_for(tmp_path)
 
     def answered(record_id: str, text: str, *messages: dict):
         reply = {"choices": [{"message": {"role": "assistant", "content": text}, "finish_reason": "stop"}]}
@@ -568,20 +644,22 @@ def test_a_report_with_calls_gives_one_sample_of_exactly_these_calls(tmp_path: P
                 dispatcher.data.store.query("s", ItemFilter(trajectory_set=result["set"], kind="trajectory"))
             )
 
-        def made_by_class(record, calls: list[str], **config) -> dict:
-            """The trajectory that the samples class of a scored rollout makes of ``record`` with ``calls``."""
+        def assembled(record, calls: list[str], **config) -> dict:
+            """The scored rollout of ``record`` with ``calls``, as Reef's sample assembly makes it."""
             records = dispatcher.lifecycle.registry.require("s").records
             inferences = tuple(records.read("s", call) for call in calls)
-            samples = ScoredRolloutSamples.from_config(config, context=PipelineContext("s"), environ={})
-            sample = samples.make_sample(ReportContext(record, record.payload["score"], inferences))
-            return json.loads(json.dumps(sample.trajectory))
+            score = record.payload["score"]
+            assembly = SampleAssembly(SampleAssemblySettings(**config))
+            sample = assembly.build(ReportContext(record, score, inferences), score)
+            made = sample.with_training(rollout_created_at=inferences[-1].created_at)
+            return json.loads(json.dumps(made.trajectory))
 
         calls = ["a1", "a2", "b1"]
         _, (item,) = await register("all", records=[{"record": "r", "calls": calls}])
-        assert dict(item.content) == made_by_class(scored, calls, accept_multi_turn_policy_samples=True)
+        assert dict(item.content) == assembled(scored, calls, accept_multi_turn_policy_samples=True)
         assert trained_replies(item.content) == ["first", "second", "other"]
         _, (item,) = await register("one", records=[{"record": "last", "calls": ["a2"]}])
-        assert dict(item.content) == made_by_class(last, ["a2"])
+        assert dict(item.content) == assembled(last, ["a2"])
         assert trained_replies(item.content) == ["second"]
 
         # One call of a conversation trains its reply alone, with a reward, a group and a weight of the script.
@@ -594,9 +672,23 @@ def test_a_report_with_calls_gives_one_sample_of_exactly_these_calls(tmp_path: P
         assert item.metadata["group_id"] == "g"
         # A teacher describes one call: calls picks it among those of the report.
         teacher = {"messages": None}
+        records = dispatcher.lifecycle.registry.require("s").records
+        walk = records.trajectories
+        walked: list[str] = []
+
+        def recorded_walk(scenario: str, record_ids):
+            walked.extend(record_ids)
+            return walk(scenario, record_ids)
+
+        monkeypatch.setattr(records, "trajectories", recorded_walk)
         _, (item,) = await register("teacher", records=[{"record": "r", "calls": ["b1"], "teacher": teacher}])
         assert trained_replies(item.content) == ["other"]
         assert item.content["extra"]["reef"]["teacher"]["messages"] is None
+        # Without calls, the teacher scores the call that the record ends, alone.
+        _, (item,) = await register("teacher-last", records=[{"record": "last", "teacher": teacher}])
+        assert trained_replies(item.content) == ["second"]
+        # Neither request finds the ancestors of a call: the record names each call that it gives.
+        assert walked == []
 
         # Other calls are another request.
         other = {"key": "all", "records": [{"record": "r", "calls": ["a1", "a2"]}]}
@@ -613,7 +705,7 @@ def test_a_report_with_calls_gives_one_sample_of_exactly_these_calls(tmp_path: P
             ([{"record": "r", "calls": ["a1", "t1"]}], {}),
             ([{"record": "r", "calls": ["a1", "a2"], "teacher": teacher}], {}),
             ([{"record": "r", "calls": ["a1", "a2"], "teachers": [{"hint": "", "messages": None}]}], {}),
-            # The route runs no samples class.
+            # The route takes no class that makes the samples.
             (["r"], {"samples": {"class": "reef.plugins.samples:ScoredRolloutSamples"}}),
             ([{"record": "r", "calls": [f"c{number}" for number in range(10_001)]}], {}),
         ):

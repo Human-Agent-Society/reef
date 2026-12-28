@@ -18,16 +18,15 @@ from pathlib import Path
 from typing import Any
 
 from tests.support.artifact_evaluations import ArtifactRuntime
+from tests.support.harbor_tasks import DOCUMENT
 from tests.support.held_jobs import HeldComponent
 from tests.support.runtime_stubs import live_objects
 from tests.support.script_process import run_script
 from tests.support.script_stops import ScriptStops, Stop
 from tests.support.served_app import Served
-from tests.support.task_service_stubs import DOCUMENT
 from tests.support.trajectory_uploads import dispatcher_for
 
 from reef.control.api.app import assemble_evaluations, create_app
-from reef.control.recipe.base import Recipe
 from reef.control.recipe.rounds.loop import RoundLoop
 from reef.control.recipe.rounds.store import scenario_recipe_rounds, scenario_recipe_runs
 from reef.control.recipe.rounds.training import round_request_id, train_action_progress
@@ -177,7 +176,7 @@ class Rounds:
         self.script_stops = ScriptStops(self.work)
         self.component = HeldComponent(tmp_path / "checkpoints", rewards_by_name=False)
         self.runtime = ArtifactRuntime()
-        self.dispatcher = dispatcher_for(tmp_path, Recipe(), live=live_objects(self.component, self.runtime))
+        self.dispatcher = dispatcher_for(tmp_path, live=live_objects(self.component, self.runtime))
         self.dispatcher.lifecycle.round_loop.stop()
         evaluations = assemble_evaluations(self.dispatcher)
         self.dispatcher.workers.add(

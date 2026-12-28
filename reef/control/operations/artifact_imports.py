@@ -50,12 +50,14 @@ class ArtifactImports:
         uri: str,
         *,
         item: ItemIdentity | None = None,
+        item_owner: str | None = None,
     ) -> dict[str, Any]:
         """Import the files ``uri`` names into ``component`` of ``scenario``, by reference or as a copy.
 
         Return ``{scenario, component, artifact_id}``. The import's ``source`` is ``{uri,
-        version}``, and also ``item`` when the URI came from the artifact item ``item``, whose artifact ID and serving
-        profile the new artifact takes (``ArtifactChanges.import_artifact``). Before any file is
+        version}``, and also ``item`` when the URI came from the artifact item ``item`` of the owner ``item_owner``,
+        whose artifact ID and serving profile the new artifact takes (``ArtifactOperations.import_artifact``). The
+        import stops when the scenario has another owner at its commit. Before any file is
         read, raise ``ScenarioNotFoundError`` for an unknown scenario and ``ValueError`` for a component that cannot
         take the import (``Dispatcher.import_target``). The layout check then runs on the source, before anything is
         copied; otherwise raise as ``ArtifactSources.open`` and ``Dispatcher.import_artifact`` do.
@@ -74,6 +76,7 @@ class ArtifactImports:
                 source=source,
                 directory=Path(work),
                 item=item,
+                item_owner=item_owner,
             )
         return {
             "scenario": scenario,
@@ -95,7 +98,12 @@ class ArtifactImports:
             raise ScenarioNotFoundError(f"unknown scenario {scenario!r}")
         item = artifact_item_of(dispatcher, owner, item_id)
         return self.import_source(
-            dispatcher, scenario, component, source_uri_of(item), item=item_identity(dispatcher, item)
+            dispatcher,
+            scenario,
+            component,
+            source_uri_of(item),
+            item=item_identity(dispatcher, item),
+            item_owner=owner,
         )
 
     def item_start(self, dispatcher: Dispatcher, owner: str, component: str | None, item_id: str) -> ItemStart:

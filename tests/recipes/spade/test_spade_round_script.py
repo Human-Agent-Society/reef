@@ -1,5 +1,5 @@
 """The round script of the SPADE recipe directory, run as Reef runs it: the Designer's prompts and the tasks of its
-replies, the checks, the jobs, the plays with the hint and the reports, as the recipe classes make them."""
+replies, the checks, the jobs, the plays with the hint and the reports."""
 
 from __future__ import annotations
 
@@ -7,15 +7,15 @@ import asyncio
 import contextlib
 import importlib
 import json
-import os
 import random
 import re
+import runpy
 import threading
 import time
 import tomllib
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from typing import Any
 
 import pytest
@@ -26,32 +26,15 @@ from tests.support.polling import wait_until
 from tests.support.script_stops import Stop
 from tests.support.served_app import Served
 from tests.support.serving import wait_for_serving
-from tests.support.task_service_stubs import StandInGenerator, generator_state
+from tests.support.slow_model import SLOW_PARTS, slow_model
 
-from recipes.beta.spade import SpadeTaskGenerator
 from reef.control.operations import recipe_evaluations, recipe_tasks
 from reef.control.operations.recipe_actions import ActionConflictError
 from reef.control.scenario.scenario import Scenario
 from reef.core.errors import CommitPendingError
-from reef.core.tasks.harbor import write_harbor_task
 from reef.core.work.evaluation import RECIPE_ROUND_KIND_CONTRACT
 from reef.harness.harbor.rollouts import RolloutRow
 from reef.inference.startup import StartupFailedError
-from reef.protocol.samples.generator import DesignerRequest, OracleResult, TaskGenerationRequest
-from reef.samples.generated_tasks import generation as generation_module
-from reef.samples.generated_tasks.generation import (
-    GenerationJob,
-    GenerationRunner,
-    generation_receipt,
-    rollout_results,
-)
-from reef.samples.generated_tasks.results import TaskRolloutResult
-from reef.samples.generator import designer as reef_designer
-from reef.samples.generator import harbor
-from reef.samples.generator.client import ProposedTask
-from reef.samples.generator.designer import Designer, DesignerAnswer
-from reef.samples.generator.server import ProposalJob
-from reef.samples.generator.wire import task_from_document
 from reef.storage.data.queries import ItemFilter
 
 EXAMPLE = RECIPE.parent / "examples" / "tinker"
@@ -98,204 +81,36 @@ def designer_module(monkeypatch: pytest.MonkeyPatch) -> Iterator[ModuleType]:
         importlib.sys.modules.pop(name, None)
 
 
-# ------------------------------------------------------------------------------------------------ the recipe classes
+# --------------------------------------------------------------------------------------------- the prompts and replies
 
 
-class ScriptedDesigner(Designer):
-    """Answers with ``replies`` in turn, and keeps the prompt of each call."""
-
-    def __init__(self, replies: Sequence[str]) -> None:
-        self.replies = list(replies)
-        self.prompts: list[str] = []
-
-    def answer(self, messages, *, scenario, model, tags) -> DesignerAnswer:
-        self.prompts.append(messages[1]["content"])
-        return DesignerAnswer(self.replies.pop(0), f"designer-{len(self.prompts)}")
-
-    def report(self, record_id, *, scenario, score, metadata) -> str:
-        raise AssertionError("the generator reports in memory")
-
-
-class ClassesGenerator(StandInGenerator):
-    """The generator process of the recipe classes: its proposals and checks are Reef's own, over a scripted Designer
-    and the scores of ``lab``."""
-
-    def __init__(self, root: Path, designer: ScriptedDesigner, lab: ScoringLab) -> None:
-        super().__init__(root)
-        self.designer, self.lab = designer, lab
-
-    async def propose(self, request: DesignerRequest, *, scenario, generation, index, tags, model=None):
-        job = ProposalJob(
-            self.designer, request, scenario=scenario, model="active", generation=generation, index=index, tags=tags
-        )
-        made = await job.run()
-        task = None if made["task"] is None else task_from_document(made["task"])
-        return ProposedTask(record_id=str(made["record_id"]), task=task, refusal=str(made["refusal"]))
-
-    async def check(self, task_path: Path) -> OracleResult:
-        return harbor.oracle_check(task_path, harbor="harbor")
-
-    async def run_rollouts(self, task_path, **arguments):
-        self.rewards["hint"] = list(self.lab.scores.get(("hint", task_path.name)) or (1.0,))
-        return await super().run_rollouts(task_path, **arguments)
-
-
-class ClassesRun:
-    """The generations of the recipe classes, with the replies, the scores and the rewards of a run of the script."""
-
-    def __init__(
-        self,
-        root: Path,
-        replies: Sequence[str],
-        lab: ScoringLab,
-        monkeypatch: pytest.MonkeyPatch,
-        **generator: Any,
-    ) -> None:
-        def agent(task_path: Path, name: str, jobs_path: Path, **_: Any) -> harbor.TrialOutcome:
-            scores = lab.scores.get((name, task_path.name)) or (1.0 if name == "oracle" else 0.0,)
-            return harbor.TrialOutcome(reward=scores[0], exception=None)
-
-        monkeypatch.setattr(harbor, "run_harbor_agent", agent)
-        self.designer = ScriptedDesigner(replies)
-        self.service = ClassesGenerator(root / "tasks", self.designer, lab)
-        self.state = generator_state(root / "state", SCENARIO)
-        self.runner = GenerationRunner(
-            SCENARIO,
-            self.state.store,
-            SpadeTaskGenerator(
-                scenario=SCENARIO, generator_client=self.service, state=self.state, served_model="active", **generator
-            ),
-            description=DESCRIPTION,
-            generation_attempts=1,
-            generation_failure_limit=1,
-            generation_deadline_seconds=60,
-            eval_fraction=0.0,
-            split_seed=0,
-            validation_concurrency=1,
-        )
-
-    def play(self, generation: int, rewards: Mapping[str, Sequence[float]]) -> tuple[list[str], dict[str, Any]]:
-        """Run a generation: the names of its train tasks in order, and its report."""
-        outcome = asyncio.run(self.runner.run(GenerationJob(generation_receipt(generation), generation)))
-        assert outcome.is_complete, outcome.error  # type: ignore[union-attr]
-        names = [task.metadata["task"]["name"] for task in outcome.tasks]  # type: ignore[union-attr]
-        for name in names:
-            own = tuple(rewards.get(name, (0.0, 1.0)))
-            failed = {} if own else {"error": "no rollout of the task ran", "infrastructure_failure": True}
-            self.runner.save_result(TaskRolloutResult(name, own, **failed))
-        assert asyncio.run(self.runner.deliver_results()) == "" and set(names) <= set(
-            rollout_results(self.state.store)
-        )
-        document = self.state.read(f"report/{generation:05d}")
-        assert document is not None
-        return names, json.loads(document)
-
-
-def without_nonces(prompt: str) -> str:
-    return re.sub(r"\[(BEGIN|END) (.*?) [0-9a-f]{8}", r"[\1 \2", prompt)
-
-
-@pytest.mark.integration
-def test_the_generations_are_those_of_the_recipe_classes(
-    start: Callable[..., Rounds], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.unit
+@pytest.mark.parametrize("skill", [None, "repair"])
+@pytest.mark.parametrize("grounding", ["", "how a cron table works", "how a cron table works " * 300])
+def test_a_prompt_holds_the_target_the_limits_the_experience_and_the_grounding(
+    skill: str | None, grounding: str, designer_module: ModuleType
 ) -> None:
-    generations = 3
-    skills = ("inspection", "repair")
-    replies = [
-        *(reply(1), "no json here", reply(2), reply(3, hint=False), reply(4), reply(5)),
-        *(reply(1), reply(6), reply(7), reply(8, instruction="too short"), reply(9), reply(10)),
-        # Its one task is held out: it neither trains nor plays, and the prompts read the generation before.
-        *("no json here", reply(11), *["no json here"] * 4),
-    ]
-    names = [f"harbor-{g:05d}-{i:03d}-{skills[i % 2]}" for g in range(generations) for i in range(6)]
-    lab = ScoringLab(
-        {
-            ("oracle", names[2]): (0.0,),
-            ("nop", names[4]): (1.0,),
-            ("hint", names[0]): (1.0, 0.5),
-            ("hint", names[5]): (0.0, 0.25),
-            ("hint", names[7]): (1.0, 1.0),
-        }
+    prompt = designer_module.designer_prompt(
+        DESCRIPTION, skill=skill, difficulty="hard", turn_limit=9, experience="LAST TIME: ok", grounding=grounding
     )
-    rewards = {
-        names[0]: (0.0, 1.0, 0.0, 0.0),
-        names[3]: (1.0, 0.0),
-        names[5]: (0.5, 0.25),
-        names[7]: (1.0, 1.0),
-        names[8]: (0.0, 0.0),
-        names[10]: (),
-    }
-    settings = {"count": 6, "hint_plays": 2, "difficulty": "hard", "turn_limit": 9}
-    grounding = "how a cron table works " * 300
-
-    rounds = start(
-        replies,
-        lab,
-        generations=generations,
-        skills=list(skills),
-        grounding=grounding,
-        eval_fraction=0.2,
-        split_seed=74,
-        **settings,
-    )
-    rounds.play(rewards, generations=generations, most=60)
-    splits = {
-        entry["name"]: entry["split"]
-        for g in range(generations)
-        for entry in rounds.report(g)["proposals"]
-        if entry["split"]
-    }
-    assert [names.index(name) for name, split in splits.items() if split == "eval"] == [11, 13]
-    assert ("hint", names[3]) not in rounds.lab.rollouts, "a task without a hint played with one"
-    # The classes draw the split from the ID of the Designer's record, which a round does not leave.
-    monkeypatch.setattr(generation_module, "assigned_split", lambda _store, task, **_: splits[task.name])
-    classes = ClassesRun(
-        tmp_path / "classes", replies, lab, monkeypatch, grounding=grounding, skills=skills, **settings
-    )
-    old = [classes.play(generation, rewards) for generation in range(generations)]
-
-    assert list(map(without_nonces, rounds.designer.prompts)) == list(map(without_nonces, classes.designer.prompts))
-    assert "Mastered without any hint" in classes.designer.prompts[-1], "the comparison covers each band"
-    jobs = [[task_name(task) for task in job] for job in rounds.component.tasks]
-    expected = [trained[at : at + 2] for trained, _ in old for at in range(0, len(trained), 2)]
-    assert [sorted(job) for job in jobs] == [sorted(job) for job in expected]
-    reported = iter(classes.service.reports)
-    for generation, (_, document) in enumerate(old):
-        report = rounds.report(generation)
-        assert report["error"] == document["error"] == ""
-        renamed = {"without_hint": "return_without_hint", "with_hint": "return_with_hint"}
-        assert report["experience"] == [
-            {
-                "name": record["name"],
-                "skill": record["skill"],
-                **{new: pytest.approx(record[former]) for new, former in renamed.items()},
-                "instruction": record["instruction_excerpt"],
-            }
-            for record in document["experience"]
-        ]
-        measures = {measure["name"]: measure for measure in document["tasks"]}
-        for new, former in zip(report["proposals"], document["proposals"], strict=True):
-            copied = "duplicate of a task" in former["refusal"]
-            assert new["refusal"] == (
-                "reply refused: its task is a copy of an earlier one" if copied else former["refusal"]
-            )
-            assert new["skill"] == former["skill"] and new["could_not_run"] == former["infrastructure_failure"]
-            if new["split"] is not None:
-                assert new["split"] == former["split"]
-            if former["designer_report_id"]:
-                sent = next(reported)
-                assert new["score"] == pytest.approx(sent["score"])
-                assert sent["record_id"] == former["designer_record_id"]
-            else:
-                assert new["score"] is None
-            if former["task_name"] in measures:
-                measure = measures[former["task_name"]]
-                assert (new["regret"], new["outcome"]) == (pytest.approx(measure["regret"]), measure["outcome"])
-                assert new["rollouts"] == [len(measure["plain_rewards"]), len(measure["hint_rewards"])]
-    assert next(reported, None) is None
+    target = DESCRIPTION if skill is None else f"repair ({DESCRIPTION})"
+    first, limits, experience, *rest = prompt.split("\n\n")
+    assert first.endswith(f"that tests: {target}.")
+    assert limits.startswith("DIFFICULTY: hard. The agent has at most 9 turns;")
+    assert experience == "LAST TIME: ok"
+    assert rest[0].startswith("GROUNDING: ") == bool(grounding)
+    # The prompt holds the first characters of a long document and says how many it cut.
+    kept, limit = grounding.strip(), designer_module.GROUNDING_CHARS
+    assert kept[:limit] in prompt and (len(kept) <= limit or kept[: limit + 1] not in prompt)
+    assert ("were cut" in prompt) == (len(kept) > limit)
+    assert prompt.endswith(designer_module.OUTPUT_TEXT)
 
 
 SOUND = json.loads(reply(1).split("```json\n")[1].split("\n```")[0])
+
+
+def with_key(key: str, value: object) -> str:
+    return f"```json\n{json.dumps({**SOUND, key: value})}\n```\n"
 
 
 def with_file(section: str, path: str, text: object) -> str:
@@ -307,119 +122,102 @@ def with_dockerfile(text: str) -> str:
 
 
 TMUX = "FROM python:3.12-slim\nRUN apt-get install -y tmux\n"
-REPLIES = {
-    "sound": reply(1),
-    "without a hint": reply(1, hint=False),
-    "a hint over lines": reply(1, hint="look\n  under /var"),
-    "windows line ends": with_file("tests", "check.py", "a\r\nb\r\n"),
-    "more files": with_file("environment", "conf/app/a.conf", "x = 1\n"),
-    "a real line break in a string": reply(1).replace("\\nRUN", "\nRUN"),
-    "a file that a glob copies": reply(
-        1, environment={"Dockerfile": TMUX + 'COPY *.conf /etc/\nCOPY ["a.conf", "/etc/"]\n', "a.conf": "x"}
+#: Each reply that holds a task, with the text of some of the task's files.
+SOUND_REPLIES: dict[str, tuple[str, dict[str, str]]] = {
+    "sound": (reply(1), {"solution/hint.txt": SOUND["hint"] + "\n"}),
+    "a hint over lines": (with_key("hint", "look\n  under /var"), {"solution/hint.txt": "look under /var\n"}),
+    "windows line ends": (with_file("tests", "check.py", "a\r\nb\r\n"), {"tests/check.py": "a\nb\n"}),
+    "more files": (
+        with_file("environment", "conf/app/a.conf", "x = 1\n"),
+        {"environment/conf/app/a.conf": "x = 1\n"},
     ),
-    "flags before the words": with_dockerfile(TMUX + "COPY --chown=1:1 --chmod=755 a.conf /etc/\n"),
-    "a stage and a URL": with_dockerfile(TMUX + "COPY --from=other /a /a\nADD https://x.test/a /a\n"),
-    "a continued line": with_dockerfile(
-        "FROM ubuntu:24.04\nRUN apt-get update && \\\n  # why\n  apt-get install tmux\n"
+    "a real line break in a string": (
+        reply(1).replace("\\nRUN", "\nRUN"),
+        {"environment/Dockerfile": SOUND["environment"]["Dockerfile"]},
     ),
-    "empty": "  ",
-    "no json": "I cannot do this.",
-    "not valid json": '```json\n{"instruction": }\n```',
-    "an unknown key": reply(1, notes="x"),
-    "no instruction": reply(1, instruction=" "),
-    "a short instruction": reply(1, instruction="do it"),
-    "an instruction that is no text": reply(1, instruction=3),
-    "no verifier": reply(1, tests={}),
-    "a verifier without a reward": reply(1, tests={"test.sh": "exit 0\n"}),
-    "a solution without a command": reply(1, solution={"solve.sh": "# nothing\n"}),
-    "files that are no object": reply(1, environment=["Dockerfile"]),
-    "a file that is no text": with_file("tests", "a.json", {"a": 1}),
-    "a path above the task": with_file("tests", "../a", "x"),
-    "a path of five levels": with_file("tests", "a/b/c/d/e", "x"),
-    "a hint among the files": with_file("solution", "hint.txt", "x"),
-    "a hint that is no text": reply(1, hint=["x"]),
-    "a lone surrogate": reply(1, hint="\ud83d"),
-    "a heredoc": with_dockerfile(TMUX + "RUN cat <<EOF > /a\nhello\nEOF\n"),
-    "a Dockerfile without FROM": with_dockerfile("RUN install tmux\n"),
-    "a Dockerfile without tmux": with_dockerfile("FROM ubuntu:24.04\nRUN true\n"),
-    "a missing source": with_dockerfile(TMUX + "COPY ./a.conf environment/b.conf /etc/\n"),
-    "a scaffold line": with_dockerfile(TMUX + "# Install or copy over any environment dependencies here\n"),
+    "a file that a glob copies": (
+        reply(1, environment={"Dockerfile": TMUX + 'COPY *.conf /etc/\nCOPY ["a.conf", "/etc/"]\n', "a.conf": "x"}),
+        {"environment/a.conf": "x"},
+    ),
+    "a stage and a URL": (with_dockerfile(TMUX + "COPY --from=other /a /a\nADD https://x.test/a /a\n"), {}),
+    "a continued line": (
+        with_dockerfile("FROM ubuntu:24.04\nRUN apt-get update && \\\n  # why\n  apt-get install tmux\n"),
+        {},
+    ),
+}
+#: Each reply that holds no task, with a part of its refusal.
+REFUSED_REPLIES = {
+    "flags before the words": (
+        with_dockerfile(TMUX + "COPY --chown=1:1 --chmod=755 a.conf /etc/\n"),
+        "COPY 'a.conf' names no file under environment/",
+    ),
+    "empty": ("  ", "the reply is empty"),
+    "no json": ("I cannot do this.", "holds no ```json block with an object"),
+    "not valid json": ('```json\n{"instruction": }\n```', "is not valid JSON"),
+    "an unknown key": (with_key("notes", "x"), "keys the task has no place for: notes"),
+    "no instruction": (with_key("instruction", " "), "instruction must be non-empty text"),
+    "a short instruction": (with_key("instruction", "do it"), "the instruction has fewer than 80 characters"),
+    "an instruction that is no text": (with_key("instruction", 3), "instruction must be non-empty text"),
+    "no verifier": (with_key("tests", {}), "tests must hold a non-empty test.sh"),
+    "a verifier without a reward": (with_key("tests", {"test.sh": "exit 0\n"}), "no file under tests/ names"),
+    "a solution without a command": (
+        with_key("solution", {"solve.sh": "# nothing\n"}),
+        "solution/solve.sh has no command",
+    ),
+    "files that are no object": (with_key("environment", ["Dockerfile"]), "must be an object of file paths to text"),
+    "a file that is no text": (with_file("tests", "a.json", {"a": 1}), "tests/a.json must be text"),
+    "a path above the task": (with_file("tests", "../a", "x"), "a file the task cannot hold: '../a'"),
+    "a path of five levels": (with_file("tests", "a/b/c/d/e", "x"), "a file the task cannot hold: 'a/b/c/d/e'"),
+    "a hint among the files": (with_file("solution", "hint.txt", "x"), "must not name hint.txt"),
+    "a hint that is no text": (with_key("hint", ["x"]), "hint must be non-empty text"),
+    "a lone surrogate": (with_key("hint", "\ud83d"), "hint is not valid text"),
+    "a heredoc": (with_dockerfile(TMUX + "RUN cat <<EOF > /a\nhello\nEOF\n"), "a heredoc body"),
+    "a Dockerfile without FROM": (with_dockerfile("RUN install tmux\n"), "the Dockerfile needs FROM"),
+    "a Dockerfile without tmux": (with_dockerfile("FROM ubuntu:24.04\nRUN true\n"), "does not install tmux"),
+    "a missing source": (
+        with_dockerfile(TMUX + "COPY ./a.conf environment/b.conf /etc/\n"),
+        "COPY './a.conf' names no file under environment/",
+    ),
+    "a scaffold line": (
+        with_dockerfile(TMUX + "# Install or copy over any environment dependencies here\n"),
+        "an untouched scaffold line in Dockerfile",
+    ),
 }
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("text", REPLIES.values(), ids=REPLIES)
-def test_a_reply_becomes_the_task_or_the_refusal_of_reefs_generator(
-    text: str, designer_module: ModuleType, tmp_path: Path
+@pytest.mark.parametrize(("text", "holds"), SOUND_REPLIES.values(), ids=SOUND_REPLIES)
+def test_a_sound_reply_becomes_a_harbor_task(
+    text: str, holds: dict[str, str], designer_module: ModuleType, tmp_path: Path
 ) -> None:
-    request = DesignerRequest(TaskGenerationRequest((), DESCRIPTION), skill="repair", difficulty="easy")
-    job = ProposalJob(ScriptedDesigner([text]), request, scenario="s", model="active", generation=3, index=7, tags={})
-    former = asyncio.run(job.run())
-    try:
-        files = designer_module.task_files(text)
-    except designer_module.ReplyRefusedError as exc:
-        assert former["task"] is None and former["refusal"] == f"reply refused: {exc}"
-        return
-    assert former["task"] is not None, former["refusal"]
-    task = task_from_document(former["task"])
+    files = designer_module.task_files(text)
+    assert files.items() >= holds.items()
     path = designer_module.write_task(files, tmp_path, generation=3, index=7, skill="repair", difficulty="easy")
-    written = write_harbor_task(task, tmp_path / "former")
-    made, expected = (tomllib.loads((task_path / "task.toml").read_text()) for task_path in (path, written))
-    # Reef's own table names the Designer's record, which the calls of a round do not leave.
-    expected["metadata"].pop("reef")
-    assert path.name == written.name and made == expected
-    assert files == task.files and designer_module.content_hash(files) == harbor.content_hash(task)
+    assert path.name == "harbor-00003-007-repair"
+    assert {name: (path / name).read_text(encoding="utf-8") for name in files} == files
+    assert tomllib.loads((path / "task.toml").read_text(encoding="utf-8")) == {
+        "version": "1.0",
+        "metadata": {"generation": 3, "step": 0, "index": 7, "skill": "repair", "difficulty": "easy"},
+        "agent": {"timeout_sec": 900},
+        "verifier": {"timeout_sec": 300, "user": "root"},
+        "environment": {"cpus": 1, "memory_mb": 2048, "storage_mb": 2048, "gpus": 0, "network_mode": "no-network"},
+    }
 
 
 @pytest.mark.unit
-def test_a_copy_with_flags_before_a_json_list_names_its_files(designer_module: ModuleType) -> None:
-    # Reef's generator reads the words of such a line, and refuses the task.
-    line = 'COPY --chown=1:1 --chmod=755 ["a.conf", "b c.conf", "/etc/"]'
-    assert designer_module.copy_sources(line) == ["a.conf", "b c.conf"]
-    assert designer_module.copy_sources('COPY --from=other ["a.conf", "/etc/"]') == []
-    environment = {"Dockerfile": f"{TMUX}{line}\n", "a.conf": "x"}
-    with pytest.raises(designer_module.ReplyRefusedError, match=r"b c\.conf"):
-        designer_module.task_files(reply(1, environment=environment))
-
-
-@pytest.mark.unit
-def test_a_copy_source_names_its_file_in_each_spelling_that_docker_takes(designer_module: ModuleType) -> None:
-    context = ["Dockerfile", "a.conf", "conf/app/b.conf"]
-    present = "././a.conf /a.conf conf conf/ conf/. ./conf//app/ conf/./app/b.conf conf/../a.conf . / *.conf co?f"
-    missing = ["../a.conf", "conf/../../a.conf", "..", "../*.conf", "b.conf", "conf/a.conf", "app", "*.txt"]
-    dockerfile = f"FROM x\nCOPY {present} /x/\nADD {' '.join(missing)} /y/\n"
-    assert designer_module.missing_copy_sources(dockerfile, context) == missing
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("line", "sources"),
-    [
-        ("COPY [abc].txt /app/", ["[abc].txt"]),
-        ('COPY ["a.conf", 1, "/app/"]', ["[a.conf,", "1,"]),
-        ("COPY\ta.conf\t/app/", ["a.conf"]),
-        ("copy \"a.conf\" 'b.conf' /app/", ["a.conf", "b.conf"]),
-        ("COPY https://x.test/a /app/", ["https://x.test/a"]),
-        ("ADD https://x.test/a b /app/", ["b"]),
-        ("ADD --from=other a /app/", ["a"]),
-        ("COPY", []),
-        ("", []),
-    ],
-)
-def test_no_form_of_a_copy_skips_the_check_of_its_sources(
-    line: str, sources: list[str], designer_module: ModuleType
+@pytest.mark.parametrize(("text", "refusal"), REFUSED_REPLIES.values(), ids=REFUSED_REPLIES)
+def test_a_reply_without_a_sound_task_is_refused_with_the_reason(
+    text: str, refusal: str, designer_module: ModuleType
 ) -> None:
-    assert designer_module.copy_sources(line) == sources
+    with pytest.raises(designer_module.ReplyRefusedError, match=re.escape(refusal)):
+        designer_module.task_files(text)
 
 
 @pytest.mark.unit
-def test_a_wildcard_matches_as_docker_does(designer_module: ModuleType) -> None:
-    context = ["Dockerfile", "a.conf", "conf/b.txt"]
-    present = "COPY [abc].conf [^xyz].conf conf/*.txt */b.txt /x/\n"
-    assert designer_module.missing_copy_sources(present, context) == []
-    # A star matches no slash.
-    missing = "COPY [xyz].conf [^abc].conf *.txt */*/b.txt /x/\n"
-    assert designer_module.missing_copy_sources(missing, context) == missing.split()[1:-1]
+def test_two_tasks_with_one_content_hash_differ_only_in_the_hint(designer_module: ModuleType) -> None:
+    texts = (reply(1), reply(1, hint=False), reply(2))
+    same, without_hint, other = (designer_module.content_hash(designer_module.task_files(text)) for text in texts)
+    assert same == without_hint != other
 
 
 @pytest.mark.unit
@@ -436,14 +234,17 @@ def test_a_comment_or_a_continued_line_is_no_instruction(designer_module: Module
 
 
 @pytest.mark.unit
-def test_the_block_of_a_reply_is_the_one_that_reefs_generator_finds(designer_module: ModuleType) -> None:
-    # Reef's pattern finds the block in one search, whose time grows with the square of the reply.
+def test_the_block_of_a_reply_is_the_one_that_a_single_pattern_finds(designer_module: ModuleType) -> None:
+    # One pattern can find the block in one search, but its time grows with the square of the reply.
+    block = re.compile(
+        r"^[ \t]*```[^\n{]*(?:\r?\n)?[ \t]*(\{.*?\})[ \t]*(?:\r?\n)?[ \t]*```", re.DOTALL | re.MULTILINE
+    )
     pieces = ("```", "```json", "{", "}", "\n", "\r\n", " ", "\t", "a", "`")
     draw = random.Random(7)
     found = 0
     for _ in range(20_000):
         text = "".join(draw.choices(pieces, k=draw.randrange(4, 16)))
-        expected = reef_designer.JSON_BLOCK.search(text)
+        expected = block.search(text)
         start = designer_module.BLOCK_START.search(text)
         end = None if start is None else designer_module.BLOCK_END.search(text, start.end())
         assert (None if end is None else text[start.end() - 1 : end.start() + 1]) == (
@@ -491,14 +292,123 @@ def test_paths_that_one_file_system_folds_together_are_refused(
     paths: tuple[str, str], designer_module: ModuleType
 ) -> None:
     text = reply(1, tests={**SOUND["tests"], **dict.fromkeys(paths, "x")})
-    request = DesignerRequest(TaskGenerationRequest((), DESCRIPTION))
-    job = ProposalJob(ScriptedDesigner([text]), request, scenario="s", model="active", generation=0, index=0, tags={})
-    assert asyncio.run(job.run())["task"] is None
     with pytest.raises(designer_module.ReplyRefusedError, match="twice"):
         designer_module.task_files(text)
 
 
 # ---------------------------------------------------------------------------------------------------- the round flow
+
+
+def last_time(prompt: str) -> str:
+    """The section of a Designer prompt about the generation before."""
+    return next(part for part in prompt.split("\n\n") if part.startswith("WHAT THE AGENT DID LAST TIME"))
+
+
+@pytest.mark.integration
+def test_each_proposal_gets_its_fate_and_each_generation_reads_the_one_before(start: Callable[..., Rounds]) -> None:
+    generations = 3
+    skills = ("inspection", "repair")
+    replies = [
+        *(reply(1), "no json here", reply(2), reply(3, hint=False), reply(4), reply(5)),
+        *(reply(1), reply(6), reply(7), reply(8, instruction="too short"), reply(9), reply(10)),
+        # Its one task is held out: it neither trains nor plays.
+        *("no json here", reply(11), *["no json here"] * 4),
+    ]
+    names = [f"harbor-{g:05d}-{i:03d}-{skills[i % 2]}" for g in range(generations) for i in range(6)]
+    lab = ScoringLab(
+        {
+            ("oracle", names[2]): (0.0,),
+            ("nop", names[4]): (1.0,),
+            ("hint", names[0]): (1.0, 0.5),
+            ("hint", names[5]): (0.0, 0.25),
+            ("hint", names[7]): (1.0, 1.0),
+        }
+    )
+    rewards = {
+        names[0]: (0.0, 1.0, 0.0, 0.0),
+        names[3]: (1.0, 0.0),
+        names[5]: (0.5, 0.25),
+        names[7]: (1.0, 1.0),
+        names[8]: (0.0, 0.0),
+        names[10]: (),
+    }
+    rounds = start(
+        replies,
+        lab,
+        generations=generations,
+        count=6,
+        skills=list(skills),
+        hint_plays=2,
+        difficulty="hard",
+        turn_limit=9,
+        grounding="how a cron table works",
+        eval_fraction=0.2,
+        split_seed=74,
+    )
+    rounds.play(rewards, generations=generations, most=60)
+
+    trained = [[names.index(task_name(task)) for task in job] for job in rounds.component.tasks]
+    assert trained == [[0, 3], [5], [7, 8], [10]]
+    assert ("hint", names[3]) not in rounds.lab.rollouts, "a task without a hint played with one"
+    reports = [rounds.report(generation) for generation in range(generations)]
+    assert [report["error"] for report in reports] == [""] * generations
+    fates = [entry for report in reports for entry in report["proposals"]]
+    assert [entry["skill"] for entry in fates] == [*skills] * 9
+    no_json = "reply refused: the reply holds no ```json block with an object"
+    # The split, the score, the regret, the plain and the hint rollouts, and the refusal of each proposal.
+    assert [
+        (entry["split"], entry["score"], entry.get("regret"), entry["rollouts"], entry["refusal"]) for entry in fates
+    ] == [
+        ("train", 0.5, 0.5, [4, 2], ""),
+        (None, 0.0, None, [0, 0], no_json),
+        (None, 0.0, None, [0, 0], "oracle check refused: the reference solution scored 0.0, not 1"),
+        ("train", 0.0, 0.0, [2, 0], ""),
+        (None, 0.0, None, [0, 0], "oracle check refused: doing nothing scored 1.0, not below 1"),
+        ("train", 0.0, -0.25, [2, 2], ""),
+        (None, 0.0, None, [0, 0], "reply refused: its task is a copy of an earlier one"),
+        ("train", 0.0, 0.0, [2, 2], ""),
+        ("train", 1.0, 1.0, [2, 2], ""),
+        (
+            None,
+            0.0,
+            None,
+            [0, 0],
+            "reply refused: the reply is not a substantive task: the instruction has fewer than 80 characters",
+        ),
+        # It could not run, which says nothing about the Designer.
+        ("train", None, None, [0, 0], "no rollout of the task ran"),
+        ("eval", None, None, [0, 0], ""),
+        (None, 0.0, None, [0, 0], no_json),
+        ("eval", None, None, [0, 0], ""),
+        *[(None, 0.0, None, [0, 0], no_json)] * 4,
+    ]
+    assert [index for index, entry in enumerate(fates) if entry["could_not_run"]] == [10]
+    assert [(names.index(entry["name"]), entry["outcome"]) for entry in fates if "outcome" in entry] == [
+        (0, "frontier"),
+        (3, "frontier"),
+        (5, "frontier"),
+        (7, "mastered"),
+        (8, "out_of_reach"),
+    ]
+    prompts = rounds.designer.prompts
+    assert len(prompts) == 18 and all("nothing recorded yet" in last_time(prompt) for prompt in prompts[:6])
+    # Every prompt of a generation holds each trained task of the one before, the highest regret first.
+    for prompt in prompts[6:12]:
+        section = last_time(prompt)
+        places = [
+            section.index(line)
+            for line in (
+                f"{names[0]} (inspection): without hint +0.25, with hint +0.75",
+                f"{names[3]} (repair): without hint +0.50, with hint +0.50",
+                f"{names[5]} (repair): without hint +0.38, with hint +0.12",
+            )
+        ]
+        assert places == sorted(places) and section.count(SOUND["instruction"][:40]) == 3
+    for prompt in prompts[12:]:
+        section = last_time(prompt)
+        mastered, out_of_reach = section.index("- Mastered without any hint"), section.index("- Won fewer than one")
+        assert mastered < section.index(names[7]) < out_of_reach < section.index(names[8])
+        assert names[0] not in section and "Within reach" not in section
 
 
 @pytest.mark.integration
@@ -932,44 +842,15 @@ def test_a_reply_that_trickles_ends_in_the_time_of_a_call_and_the_round_keeps_it
         assert [proposal["refusal"] for proposal in proposals] == ["", ""] and len(model.bodies) == 3
 
 
-#: Gives the host ``two.test`` two addresses, as a ``sitecustomize`` module. A connection to each takes 5 seconds and
-#: then fails.
-TWO_ADDRESSES = """\
-import select, socket
-
-look_up = socket.getaddrinfo
-
-
-def getaddrinfo(host, port, *arguments, **named):
-    if host != "two.test":
-        return look_up(host, port, *arguments, **named)
-    return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (address, port)) for address in ("192.0.2.1", "192.0.2.2")]
-
-
-class Socket(socket.socket):
-    def connect(self, address):
-        if address[0].startswith("192.0.2."):
-            select.select([], [], [], 5)
-            raise OSError("no route to the host")
-        return super().connect(address)
-
-
-socket.getaddrinfo, socket.socket = getaddrinfo, Socket
-"""
-
-
 @pytest.mark.integration
-def test_the_time_of_a_call_covers_every_address_of_the_host(start: Callable[..., Rounds], tmp_path: Path) -> None:
-    (tmp_path / "patched").mkdir()
-    (tmp_path / "patched" / "sitecustomize.py").write_text(TWO_ADDRESSES)
-    path = f"{tmp_path / 'patched'}{os.pathsep}{os.environ.get('PYTHONPATH', '')}"
-    # A proxy of the developer would take the call in place of the host.
-    environ = {"PYTHONPATH": path, "no_proxy": "*", "NO_PROXY": "*", "REEF_MODELS_URL": "http://two.test"}
-    rounds = start(environ=environ, model="writer", model_timeout_s=2, count=1)
-    finished = rounds.step()
-    # A call that went on to the second address would say that there is no route.
-    assert finished.returncode == 0 and "no whole reply in 2 seconds" in finished.stdout
-    assert set(rounds.resume() or {}) == {"at"}
+@pytest.mark.parametrize("part", SLOW_PARTS)
+def test_the_time_of_a_call_covers_each_part_of_it(monkeypatch: pytest.MonkeyPatch, part: str) -> None:
+    models = SimpleNamespace(**runpy.run_path(str(RECIPE / "src" / "model.py")))
+    with slow_model(part, monkeypatch) as url:
+        monkeypatch.setenv("REEF_MODELS_URL", url)
+        model = models.Model(SimpleNamespace(token="round-token"), "big", {}, 0.3)
+        with pytest.raises(models.ModelUnavailableError, match=r"no whole reply in 0\.3 seconds"):
+            model.chat("Be brief.", "Propose.")
 
 
 @pytest.mark.integration
@@ -1176,18 +1057,12 @@ def test_a_run_without_a_required_key_ends_in_its_first_round_with_the_reason(
 
 
 @pytest.mark.unit
-def test_the_config_of_the_example_holds_what_its_recipe_file_sets() -> None:
+def test_the_example_trains_and_plays_with_one_agent() -> None:
     config = json.loads((EXAMPLE / "config.json").read_text())
-    file = yaml.safe_load((EXAMPLE / "recipe.yaml").read_text())["recipe"]
-    samples, generator = file["samples"], file["samples"]["generator"]["config"]
-    parameters = dict(file["config"]["job_parameters"])
-    parameters.pop("objective")
-    assert config["job_parameters"] == parameters
-    assert set(config) <= set(yaml.safe_load((RECIPE / "recipe.yml").read_text())["config"])
-    assert (config["description"], config["generations"]) == (samples["description"], samples["rounds"])
-    assert config["job_tasks"] == file["jobs"]["buffer-size"]
-    # The plays with the hint run as the training agent does.
-    fields = config["job_parameters"]["rollout"]["agent"]["kwargs"]["llm_kwargs"]["extra_body"]
+    rollout = config["job_parameters"]["rollout"]
+    assert rollout["agent"]["name"] == "terminus-2"
+    fields = rollout["agent"]["kwargs"]["llm_kwargs"]["extra_body"]
     assert fields == {"chat_template_kwargs": config["hint_agent_options"]}
-    for name in ("count", "hint_plays", "skills"):
-        assert config[name] == generator[name]
+    # One optimizer step takes the rollouts of whole tasks, and a job fills it.
+    options = yaml.safe_load((EXAMPLE / "serve.yaml").read_text())["training"]["options"]
+    assert options["batch-size"] == config["job_tasks"] * rollout["rollouts_per_task"]

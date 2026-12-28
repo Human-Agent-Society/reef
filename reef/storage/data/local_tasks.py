@@ -13,7 +13,7 @@ import tempfile
 import time
 import uuid
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Self
 
@@ -178,11 +178,12 @@ class TaskLimitError:
     Values: ``(code, path, message)`` is a limit error if and only if ``code`` is in ``TASK_LIMIT_CODES``, ``path``
     is a relative path in the task directory or ``""`` for the task directory itself, and ``message`` is a non-empty
     English sentence that names the path and the limit. ``file_too_large`` names a file larger than
-    ``MAX_TASK_FILE_BYTES``. ``too_many_entries`` names a directory with more than ``MAX_TASK_DIRECTORY_ENTRIES``
-    entries. ``too_many_files`` names the task directory, which holds more than ``MAX_TASK_FILES`` files.
+    ``max_file_bytes`` of the ``TaskLimitChecker``. ``too_many_entries`` names a directory with more than its
+    ``max_directory_entries`` entries. ``too_many_files`` names the task directory, which holds more than its
+    ``max_files`` files.
 
-    Purpose: ``task_limit_errors`` makes it. A client shows ``code`` and ``message`` for the task, or refuses the
-    task with them.
+    Purpose: ``TaskLimitChecker`` and ``task_limit_errors`` make it. A client shows ``code`` and ``message`` for the
+    task, or refuses the task with them.
     """
 
     code: TaskLimitCode
@@ -198,57 +199,139 @@ class TaskLimitError:
             raise ValueError("a task limit error has a message")
 
 
+@dataclass(slots=True)
+class TaskEntry:
+    """One path of a task: a file, a directory, or both when the entries of the task disagree.
+
+    Values: ``is_file`` is whether the path was given itself and its last size is not ``None``. ``children`` maps a
+    name to the entry of that name directly in this path.
+    Purpose: ``TaskLimitChecker`` keeps the paths of a task as a tree of them, so a path of ``n`` parts takes ``n``
+    entries at most.
+    """
+
+    is_file: bool = False
+    children: dict[str, TaskEntry] = field(default_factory=dict)
+
+
+class TaskLimitChecker:
+    """The limits that a task breaks, from its entries given one at a time.
+
+    Values: ``max_files``, ``max_directory_entries`` and ``max_file_bytes`` are the limits, each a positive int.
+    ``root`` is the tree of the paths given so far and their parent directories, each once, and ``file_count`` is the
+    count of its files. ``broken`` has a key ``(code, parts)`` for each limit that these entries break: ``code`` and
+    the parts of ``path`` of its ``TaskLimitError``. The value is what the limit compares, and is larger than the
+    limit: the bytes of the file, or the count of the entries or the files.
+
+    Purpose: a client that reads the archive of a task gives each entry before it unpacks it, and refuses the task at
+    the first error. One checker checks one task.
+
+    Operations:
+
+    * ``add(relative_path, size_bytes)`` gives the next entry, with the values that an entry of ``task_limit_errors``
+      has. A path given again takes its new size and does not count again. It returns the errors of the limits that the
+      entry breaks and that were not broken before, in the order of ``errors``. Raises ``ValueError``, and changes
+      nothing, for a path or a size that ``task_limit_errors`` refuses.
+    * ``errors()`` returns the errors of all broken limits, and changes nothing. It equals ``task_limit_errors`` of the
+      entries given so far, under the limits of the checker.
+
+    The checker keeps every distinct path, also after an error. A client limits this memory when it stops at the first
+    error that ``add`` returns. The limits bound the files of a task but not its directories or the length of a path.
+    So a client that reads an archive that it does not trust also limits the bytes that it reads.
+    """
+
+    def __init__(
+        self,
+        *,
+        max_files: int = MAX_TASK_FILES,
+        max_directory_entries: int = MAX_TASK_DIRECTORY_ENTRIES,
+        max_file_bytes: int = MAX_TASK_FILE_BYTES,
+    ) -> None:
+        if any(
+            isinstance(limit, bool) or not isinstance(limit, int) or limit < 1
+            for limit in (max_files, max_directory_entries, max_file_bytes)
+        ):
+            raise ValueError("a task limit is a positive integer")
+        self.max_files = max_files
+        self.max_directory_entries = max_directory_entries
+        self.max_file_bytes = max_file_bytes
+        self.root = TaskEntry()
+        self.file_count = 0
+        self.broken: dict[tuple[TaskLimitCode, tuple[str, ...]], int] = {}
+
+    def add(self, relative_path: str, size_bytes: int | None) -> list[TaskLimitError]:
+        parts = task_file_order(relative_path)
+        if size_bytes is not None and (
+            isinstance(size_bytes, bool) or not isinstance(size_bytes, int) or size_bytes < 0
+        ):
+            raise ValueError(f"the size of {relative_path} is not None or a non-negative integer")
+        exceeded: dict[tuple[TaskLimitCode, tuple[str, ...]], int] = {}
+        entry = self.root
+        for depth, name in enumerate(parts):
+            child = entry.children.get(name)
+            if child is None:
+                child = entry.children[name] = TaskEntry()
+                if len(entry.children) > self.max_directory_entries:
+                    exceeded["too_many_entries", parts[:depth]] = len(entry.children)
+            entry = child
+        is_file = size_bytes is not None
+        self.file_count += is_file - entry.is_file
+        entry.is_file = is_file
+        if size_bytes is not None and size_bytes > self.max_file_bytes:
+            exceeded["file_too_large", parts] = size_bytes
+        elif self.broken:
+            # The new size of a path that came before can end an error of its earlier size.
+            self.broken.pop(("file_too_large", parts), None)
+        if self.file_count > self.max_files:
+            exceeded["too_many_files", ()] = self.file_count
+        elif self.broken:
+            self.broken.pop(("too_many_files", ()), None)
+        if not exceeded:
+            return []
+        errors = self.limit_errors({key: amount for key, amount in exceeded.items() if key not in self.broken})
+        self.broken.update(exceeded)
+        return errors
+
+    def errors(self) -> list[TaskLimitError]:
+        return self.limit_errors(self.broken)
+
+    def limit_errors(self, broken: Mapping[tuple[TaskLimitCode, tuple[str, ...]], int]) -> list[TaskLimitError]:
+        """Return the errors of ``broken``, which has the keys and values of the field ``broken``, in the order of
+        ``task_limit_errors``."""
+        errors = []
+        for code, parts in sorted(broken, key=lambda key: (TASK_LIMIT_CODES.index(key[0]), key[1])):
+            path, amount = "/".join(parts), broken[code, parts]
+            if code == "file_too_large":
+                message = f"{path} has {amount:,} bytes. The limit is {self.max_file_bytes:,} bytes."
+            elif code == "too_many_entries":
+                directory = path or "The task directory"
+                message = f"{directory} has {amount:,} entries. The limit is {self.max_directory_entries:,}."
+            else:
+                message = f"The task has {amount:,} files. The limit is {self.max_files:,}."
+            errors.append(TaskLimitError(code, path, message))
+        return errors
+
+
 def task_limit_errors(entries: Iterable[tuple[str, int | None]]) -> list[TaskLimitError]:
     """Return the limits that a task breaks, from the list of its entries.
 
     Each entry is ``(relative_path, size_bytes)``: the path of a file or a directory relative to the task
     directory, with ``/`` between its parts, and the size of a file or ``None`` for a directory. The parent
     directories of a path count as entries also when the list does not give them, and a path given twice counts
-    once. The errors come in the order of ``TASK_LIMIT_CODES``, and in ``task_file_order`` of their paths for one
-    code: each file larger than ``MAX_TASK_FILE_BYTES``, each directory (``""`` for the task directory) with more
-    than ``MAX_TASK_DIRECTORY_ENTRIES`` entries, and the task directory if it holds more than ``MAX_TASK_FILES``
-    files. An empty list means that the task is within the limits. Raises ``ValueError`` for a path that
-    ``task_file_order`` refuses, or for a size that is not ``None`` or a non-negative integer.
+    once, with its last size. The errors come in the order of ``TASK_LIMIT_CODES``, and in ``task_file_order`` of
+    their paths for one code: each file larger than ``MAX_TASK_FILE_BYTES``, each directory (``""`` for the task
+    directory) with more than ``MAX_TASK_DIRECTORY_ENTRIES`` entries, and the task directory if it holds more than
+    ``MAX_TASK_FILES`` files. An empty list means that the task is within the limits. Raises ``ValueError`` for a
+    path that ``task_file_order`` refuses, or for a size that is not ``None`` or a non-negative integer.
+    ``TaskLimitChecker`` takes the entries one at a time instead.
     """
-    sizes: dict[tuple[str, ...], int | None] = {}
+    checker = TaskLimitChecker(
+        max_files=MAX_TASK_FILES,
+        max_directory_entries=MAX_TASK_DIRECTORY_ENTRIES,
+        max_file_bytes=MAX_TASK_FILE_BYTES,
+    )
     for relative_path, size_bytes in entries:
-        parts = task_file_order(relative_path)
-        if size_bytes is not None and (
-            isinstance(size_bytes, bool) or not isinstance(size_bytes, int) or size_bytes < 0
-        ):
-            raise ValueError(f"the size of {relative_path} is not None or a non-negative integer")
-        sizes[parts] = size_bytes
-    children: dict[tuple[str, ...], set[str]] = {}
-    for parts in sizes:
-        for depth in range(len(parts)):
-            children.setdefault(parts[:depth], set()).add(parts[depth])
-    errors = [
-        TaskLimitError(
-            "file_too_large",
-            "/".join(parts),
-            f"{'/'.join(parts)} has {size_bytes:,} bytes. The limit is {MAX_TASK_FILE_BYTES:,} bytes.",
-        )
-        for parts, size_bytes in sorted(sizes.items())
-        if size_bytes is not None and size_bytes > MAX_TASK_FILE_BYTES
-    ]
-    for parts, names in sorted(children.items()):
-        if len(names) > MAX_TASK_DIRECTORY_ENTRIES:
-            directory = "/".join(parts) or "The task directory"
-            errors.append(
-                TaskLimitError(
-                    "too_many_entries",
-                    "/".join(parts),
-                    f"{directory} has {len(names):,} entries. The limit is {MAX_TASK_DIRECTORY_ENTRIES:,}.",
-                )
-            )
-    file_count = sum(1 for size_bytes in sizes.values() if size_bytes is not None)
-    if file_count > MAX_TASK_FILES:
-        errors.append(
-            TaskLimitError(
-                "too_many_files", "", f"The task has {file_count:,} files. The limit is {MAX_TASK_FILES:,}."
-            )
-        )
-    return errors
+        checker.add(relative_path, size_bytes)
+    return checker.errors()
 
 
 class LocalTaskFileStore(TaskFileStore):
@@ -356,6 +439,7 @@ __all__ = [
     "FilesDigest",
     "LocalTaskFileStore",
     "TaskDirectoryDigest",
+    "TaskLimitChecker",
     "TaskLimitError",
     "files_digest",
     "sync_directory",

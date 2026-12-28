@@ -13,7 +13,6 @@ from datetime import UTC, datetime
 from types import MappingProxyType
 
 from reef.core.http.routes import Route, check_routes
-from reef.core.messages import read_texts
 from reef.core.work.catalog import CONTRACTS
 from reef.core.work.data import (
     ARTIFACT_COPY_KIND,
@@ -33,8 +32,7 @@ from reef.core.work.inference import (
     SERVING_QUEUE,
     STOP_SERVING_KIND,
 )
-from reef.core.work.recipe_rounds import RECIPE_ROUND_KIND, RECIPE_ROUNDS_QUEUE
-from reef.core.work.samples import GENERATE_TASKS_KIND, MAKE_SAMPLES_KIND, RECORD_SELECTION_KIND, SAMPLES_QUEUE
+from reef.core.work.recipe_rounds import ISOLATED_RECIPE_ROUND_KIND, RECIPE_ROUND_KIND, RECIPE_ROUNDS_QUEUE
 from reef.core.work.scenario import DELETE_KIND, DELETES_QUEUE
 from reef.core.work.training import CHECK_PREFIX, CHECKS_QUEUE, JOB_PREFIX, JOBS_QUEUE
 from reef.core.work.training_requests import REQUEST_KIND_PREFIX, TRAINING_REQUESTS_QUEUE
@@ -49,6 +47,8 @@ class Resource:
     resource type in a mixed response. ``input_field`` holds its typed input in a read or claim.
     ``operations`` maps public operation names to stored kinds. For an open family, ``prefix``
     instead precedes each nonempty operation name and ``selector`` names the field that selects it.
+    ``default`` is the operation of a submission or a claim that names none, or ``""``: a collection that gets a
+    second operation keeps the requests of its first one as they were, so services of two releases work together.
     """
 
     path: str
@@ -57,11 +57,17 @@ class Resource:
     operations: Mapping[str, str]
     prefix: str = ""
     selector: str = "operation"
+    default: str = ""
 
     @property
     def filter_field(self) -> str:
         """The plural form of the selector used in a claim."""
         return self.selector + "s"
+
+    @property
+    def ids_field(self) -> str:
+        """The field of a claim that names the only resources it takes, such as ``request_ids``."""
+        return self.id_field + "s"
 
     def kind(self, operation: str) -> str:
         """Resolve a public operation within this resource only."""
@@ -102,7 +108,7 @@ class Resource:
         if body.get(scope, scenario) != scenario:
             raise ValueError(f"message and resource {scope} disagree")
         body[scope] = scenario
-        if self.prefix or len(self.operations) > 1:
+        if self.prefix or (len(self.operations) > 1 and operation != self.default):
             if body.get(self.selector, operation) != operation:
                 raise ValueError(f"message and resource {self.selector} disagree")
             body[self.selector] = operation
@@ -130,12 +136,6 @@ RESOURCES = {
         "rollout",
         {"rollout": EVALUATION_ROLLOUT_KIND, "template": TASK_TEMPLATE_KIND},
     ),
-    SAMPLES_QUEUE: Resource(
-        "/samples/generations",
-        "generation_id",
-        "generation",
-        {kind: kind for kind in (RECORD_SELECTION_KIND, MAKE_SAMPLES_KIND, GENERATE_TASKS_KIND)},
-    ),
     SERVING_QUEUE: Resource(
         "/serving/requests",
         "serving_request_id",
@@ -151,7 +151,13 @@ RESOURCES = {
     ),
     DATA_SYNC_QUEUE: Resource("/data/syncs", "sync_id", "sync", {"sync": DATA_SYNC_KIND}),
     HARNESS_SYNC_QUEUE: Resource("/harness/imports", "import_id", "harness", {"import": HARNESS_SYNC_KIND}),
-    RECIPE_ROUNDS_QUEUE: Resource("/recipes/rounds", "round_id", "round", {"run": RECIPE_ROUND_KIND}),
+    RECIPE_ROUNDS_QUEUE: Resource(
+        "/recipes/rounds",
+        "round_id",
+        "round",
+        {"run": RECIPE_ROUND_KIND, "run_isolated": ISOLATED_RECIPE_ROUND_KIND},
+        default="run",
+    ),
     DELETES_QUEUE: Resource("/scenarios/deletions", "deletion_id", "deletion", {"delete": DELETE_KIND}),
 }
 
@@ -163,7 +169,7 @@ ROOT = "/internal/v1"
 RESOURCE_READS = ("read", "read-logs", "read-progress", "read-results")
 
 
-READS = ("read-batch", "changes", "search", "counts", "prefix-state-counts", "page")
+READS = ("read-batch", "changes", "search", "counts", "backlog", "prefix-state-counts", "page")
 
 
 def operations() -> Iterator[tuple[Route, str, str]]:
@@ -256,18 +262,11 @@ def data_access(role: str, name: str, action: str, body: Mapping[str, JsonValue]
     if action in (*READS, *RESOURCE_READS):
         return role in ("control", *contract.producers, *contract.consumers) or name == DELETES_QUEUE
     if action in WORKER_ACTIONS or (action == "metadata" and "claim" in body):
-        if role not in contract.consumers:
-            return False
-        if name == SAMPLES_QUEUE and action == "claims":
-            return all(
-                (kind == RECORD_SELECTION_KIND) == (role == "control") for kind in read_texts(body, "operations")
-            )
-        return True
+        return role in contract.consumers
     return (
         (action == "submit" and role in contract.producers)
         or (action == "metadata" and role == "evaluation" and name == EVALUATIONS_QUEUE)
         or (action == "cancel" and role == "evaluation" and name == SERVING_QUEUE)
         or (action in ("cancel", "retry") and role == "control" and name == SERVING_QUEUE)
         or (role == "control" and role in contract.producers and name != SERVING_QUEUE)
-        or (role == "samples" and action == "metadata" and name == SAMPLES_QUEUE)
     )

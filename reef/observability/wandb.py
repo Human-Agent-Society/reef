@@ -14,11 +14,14 @@ import math
 import re
 import sys
 import time
+import weakref
+from collections import deque
 from collections.abc import Mapping, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from numbers import Real
 from pathlib import Path
-from threading import RLock
+from threading import RLock, current_thread
 from typing import Any, Literal
 
 from reef.core.artifact_selection import ArtifactSelection
@@ -198,6 +201,37 @@ class _WandbScenarioLogger(ExperimentLogger):
         return current
 
 
+class ManagedLock:
+    """Weak-referenceable wrapper around ``threading.RLock``.
+
+    Values: ``lock`` is the underlying reentrant lock.
+    Purpose: ``WandbExperimentTracker`` stores per-run and per-scenario locks in ``WeakValueDictionary`` maps
+    so idle entries are reclaimed once no thread holds them.
+    """
+
+    def __init__(self) -> None:
+        self.lock = RLock()
+
+    def __enter__(self) -> RLock:
+        self.lock.acquire()
+        return self.lock
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        self.lock.release()
+
+
+@dataclass(frozen=True)
+class CheckpointUpload:
+    """One checkpoint upload of ``WandbExperimentTracker``: the run that logs it (``run_id``, ``run``), the read of its
+    files (``prepared``, whose result is the W&B artifact, or None when nothing is uploaded), and ``logged``, which is
+    done once its version is logged or skipped. ``submit_checkpoint_upload`` makes it, and ``log_versions`` ends it."""
+
+    run_id: str
+    run: Any
+    prepared: Future[object | None]
+    logged: Future[None]
+
+
 class WandbExperimentTracker(ExperimentTracker):
     """W&B observer for Reef's provider-neutral training commit events."""
 
@@ -216,10 +250,17 @@ class WandbExperimentTracker(ExperimentTracker):
         self._runs: dict[str, Any] = {}
         self._scenario_loggers: dict[str, _WandbScenarioLogger] = {}
         self._failed_run_ids: set[str] = set()
-        self._run_locks: dict[str, RLock] = {}
+        self._run_locks: weakref.WeakValueDictionary[str, ManagedLock] = weakref.WeakValueDictionary()
         # Per scenario, held while a run of it is picked, logged to, finished or rotated: a namespace write never
         # reopens a run that a rotation finished, and the logger of one scenario never waits on another's.
-        self.scenario_locks: dict[str, RLock] = {}
+        self.scenario_locks: weakref.WeakValueDictionary[str, ManagedLock] = weakref.WeakValueDictionary()
+        self.upload_executor: ThreadPoolExecutor | None = None
+        self.pending_uploads: dict[str, set[Future[None]]] = {}
+        # Per checkpoint artifact name, its uploads whose version is not logged yet, in the order of their commits, and
+        # the names whose versions a pool task logs now (``log_versions``).
+        self.upload_queues: dict[str, deque[CheckpointUpload]] = {}
+        self.logging_names: set[str] = set()
+        self.closed = False
         self._run_configs: dict[str, dict[str, Any]] = {}
         self._client_lock = RLock()
         # Per run, the trainers seen so far: each gets its metric axis once and its backend in the config.
@@ -228,18 +269,101 @@ class WandbExperimentTracker(ExperimentTracker):
         self.step_keys: dict[str, set[str]] = {}
         self._lock = RLock()
 
-    def _run_lock(self, run_id: str) -> RLock:
+    def _run_lock(self, run_id: str) -> ManagedLock:
         with self._lock:
             lock = self._run_locks.get(run_id)
             if lock is None:
-                lock = RLock()
+                lock = ManagedLock()
                 self._run_locks[run_id] = lock
             return lock
 
-    def scenario_lock(self, scenario: str) -> RLock:
+    def scenario_lock(self, scenario: str) -> ManagedLock:
         """The lock of ``scenario``'s run lifecycle; take it before any run lock."""
         with self._lock:
-            return self.scenario_locks.setdefault(scenario, RLock())
+            lock = self.scenario_locks.get(scenario)
+            if lock is None:
+                lock = ManagedLock()
+                self.scenario_locks[scenario] = lock
+            return lock
+
+    def submit_checkpoint_upload(self, run_id: str, run: Any, event: TrainingExperimentEvent) -> None:
+        """Upload the checkpoint of ``event`` as a version of its artifact name, without waiting.
+
+        A thread of the pool reads the files at once (``prepare_checkpoint``). The versions of one name are logged in
+        the order of their commits by one pool task at a time (``log_versions``): a version waits for the read of each
+        earlier version of its name, and a failed read logs nothing. No thread waits for a read, and the submitting
+        thread logs nothing: a pool thread that ends a read logs the ready versions of its name itself."""
+        name = checkpoint_artifact_name(event)
+        with self._lock:
+            if self.closed:
+                return
+            if self.upload_executor is None:
+                self.upload_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="reef-wandb-upload")
+            executor = self.upload_executor
+            upload = CheckpointUpload(run_id, run, executor.submit(self.prepare_checkpoint, event), Future())
+            self.upload_queues.setdefault(name, deque()).append(upload)
+            self.pending_uploads.setdefault(run_id, set()).add(upload.logged)
+
+        def cleanup(done: Future[None]) -> None:
+            with self._lock:
+                entries = self.pending_uploads.get(run_id)
+                if entries is not None:
+                    entries.discard(done)
+                    if not entries:
+                        self.pending_uploads.pop(run_id, None)
+
+        submitting_thread = current_thread()
+
+        def start_logging(_: object) -> None:
+            with self._lock:
+                queue = self.upload_queues.get(name)
+                if name in self.logging_names or not queue or not queue[0].prepared.done():
+                    return
+                self.logging_names.add(name)
+            if current_thread() is submitting_thread:
+                # The read ended before this callback was added, so the callback runs here: the pool logs.
+                executor.submit(self.log_versions, name)
+            else:
+                # The pool thread that ended the read logs at once, so no other read can delay a ready version.
+                self.log_versions(name)
+
+        upload.logged.add_done_callback(cleanup)
+        upload.prepared.add_done_callback(start_logging)
+
+    def log_versions(self, name: str) -> None:
+        """Log the versions of ``name`` whose read ended, in their order, until the next one is still being read.
+
+        The read of that one starts this task again when it ends: its future is done before its callbacks run, so
+        either this loop sees it done, or the callback finds no task of ``name`` and starts one."""
+        while True:
+            with self._lock:
+                queue = self.upload_queues.get(name)
+                if not queue or not queue[0].prepared.done():
+                    self.logging_names.discard(name)
+                    if not queue:
+                        self.upload_queues.pop(name, None)
+                    return
+                upload = queue.popleft()
+            try:
+                artifact = upload.prepared.result()
+                if artifact is not None:
+                    with self._run_lock(upload.run_id):
+                        upload.run.log_artifact(artifact)
+            except Exception as exc:
+                logger.warning("W&B checkpoint upload failed (%s); training will continue", type(exc).__name__)
+            finally:
+                upload.logged.set_result(None)
+
+    def wait_for_uploads(self, run_id: str | None = None) -> None:
+        while True:
+            with self._lock:
+                if run_id is None:
+                    pending = [future for entries in self.pending_uploads.values() for future in entries]
+                else:
+                    pending = list(self.pending_uploads.get(run_id, ()))
+            if not pending:
+                return
+            wait(pending)
 
     @property
     def operational_metrics_enabled(self) -> bool:
@@ -331,7 +455,9 @@ class WandbExperimentTracker(ExperimentTracker):
             return
         run_id = self._run_id(event.context)
         with self._run_lock(run_id):
-            self._record(event)
+            upload_run = self._record(event)
+            if upload_run is not None:
+                self.submit_checkpoint_upload(run_id, upload_run, event)
 
     def record_train_from(self, event: TrainFromExperimentEvent) -> None:
         """Finish the current curve and immediately open its next run segment."""
@@ -347,13 +473,15 @@ class WandbExperimentTracker(ExperimentTracker):
                 recipe=event.recipe,
                 run_segment=event.run_segment,
             )
-            with self._run_lock(run_id):
-                with self._lock:
-                    run = self._runs.pop(run_id, None)
-                    self._run_configs.pop(run_id, None)
-                    self.run_components.pop(run_id, None)
-                    self.step_keys.pop(run_id, None)
-                if run is not None:
+            with self._run_lock(run_id), self._lock:
+                run = self._runs.pop(run_id, None)
+                self._run_configs.pop(run_id, None)
+                self.run_components.pop(run_id, None)
+                self.step_keys.pop(run_id, None)
+            # Drain after removing run_id from _runs (no new uploads can start) and before run.finish().
+            self.wait_for_uploads(run_id)
+            if run is not None:
+                with self._run_lock(run_id):
                     try:
                         run.summary.update(
                             {
@@ -383,9 +511,9 @@ class WandbExperimentTracker(ExperimentTracker):
                     if existing is None:
                         self._initialize_run(next_run_id, next_context)
 
-    def _record(self, event: TrainingExperimentEvent) -> None:
+    def _record(self, event: TrainingExperimentEvent) -> Any | None:
         if not self.config.active:
-            return
+            return None
         run_id = self._run_id(event.context)
         component = event.context.component
         # Decided before the run opens: opening it records the component in the config.
@@ -395,7 +523,7 @@ class WandbExperimentTracker(ExperimentTracker):
         if run is None:
             run = self._initialize_run(run_id, event.context)
         if run is None:
-            return
+            return None
         if first_step:
             # A trainer's first step puts its metrics on the run's train/step axis, as train/* is. Its
             # optimizer step rows get exact definitions as they appear (_record_optimizer_steps): a
@@ -431,18 +559,26 @@ class WandbExperimentTracker(ExperimentTracker):
             run.log(values)
             run.summary.update({f"reef/{key}": value for key, value in metadata.items() if value is not None})
             if event.checkpoint is not None and self.config.upload_checkpoints:
-                self._upload_checkpoint(run, event)
+                return run
         except Exception as exc:
             logger.warning("W&B logging failed (%s); training will continue", type(exc).__name__)
+        return None
 
     def close(self) -> None:
         with self._lock:
+            self.closed = True
+            executor, self.upload_executor = self.upload_executor, None
             runs, self._runs = tuple(self._runs.values()), {}
             self._scenario_loggers = {}
             self._run_configs = {}
-            self._run_locks = {}
             self.run_components = {}
             self.step_keys = {}
+        self.wait_for_uploads()
+        if executor is not None:
+            executor.shutdown(wait=True)
+        with self._lock:
+            self._run_locks.clear()
+            self.scenario_locks.clear()
         for run in runs:
             try:
                 run.finish()
@@ -612,15 +748,13 @@ class WandbExperimentTracker(ExperimentTracker):
             "run_segment": context.run_segment,
             "source_artifact_ids": context.source_artifacts.artifact_ids,
         }
-        backend: dict[str, Any] = _safe_mapping(context.backend_config or {})
         if context.component is not None:
             with self._lock:
                 components = self.run_components.setdefault(run_id, {})
-                components[context.component] = {"backend": context.backend, "config": backend}
+                components[context.component] = {"backend": context.backend}
                 reef["backend"] = None
-                reef["components"] = {name: {"backend": entry["backend"]} for name, entry in components.items()}
-                backend = {name: entry["config"] for name, entry in components.items()}
-        return {"reef": reef, "backend": backend}
+                reef["components"] = {name: dict(entry) for name, entry in components.items()}
+        return {"reef": reef}
 
     def _update_run_config(self, run: Any, run_id: str, context: TrainingExperimentContext) -> None:
         values = self.config_values(run_id, context)
@@ -662,20 +796,28 @@ class WandbExperimentTracker(ExperimentTracker):
             "produced_artifact_ids": produced.artifact_ids,
         }
 
-    def _upload_checkpoint(self, run: Any, event: TrainingExperimentEvent) -> None:
+    def prepare_checkpoint(self, event: TrainingExperimentEvent) -> object | None:
+        """The W&B artifact of the checkpoint files of ``event``, read from the artifact store, or None without a
+        client or a checkpoint."""
         client = self._client
         if client is None or event.checkpoint is None:
-            return
+            return None
         # The committed snapshot is read from the artifact store: the process that commits holds no checkpoint file.
         component = event.context.component
         files = event.checkpoint if component is None else event.checkpoint.component(component)
         directory = files.materialize().local_path
         if directory is None:
             raise RuntimeError(f"snapshot {event.checkpoint.ref.revision} has no local files to upload")
-        identity = event.training_job_id or f"{event.context.scenario}-commit-{event.context.commit_number}"
-        artifact = client.Artifact(name=f"reef-checkpoint-{_artifact_name(identity)}", type="model")
+        artifact = client.Artifact(name=checkpoint_artifact_name(event), type="model")
         artifact.add_dir(str(directory))
-        run.log_artifact(artifact)
+        return artifact
+
+
+def checkpoint_artifact_name(event: TrainingExperimentEvent) -> str:
+    """The W&B artifact name of the checkpoint of ``event``: one name for each training job, or for each commit of
+    an event without a job."""
+    identity = event.training_job_id or f"{event.context.scenario}-commit-{event.context.commit_number}"
+    return f"reef-checkpoint-{_artifact_name(identity)}"
 
 
 def release_console_writes() -> None:

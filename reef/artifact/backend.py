@@ -302,8 +302,8 @@ class DefaultStart:
     its base model in a small file (a base root, ``reef.artifact.base_root``, or a reference,
     ``reef.artifact.sources.REFERENCE_FILE``) and holds no weight file.
 
-    Purpose: a recipe or a training backend's facts make the value from configuration (``Recipe.default_start``,
-    ``TrainingBackendFacts.default_start``). ``ScenarioFactory`` writes it as the root snapshot of a scenario that
+    Purpose: a training backend's facts make the value from configuration
+    (``TrainingBackendFacts.default_start``). ``ScenarioFactory`` writes it as the root snapshot of a scenario that
     it creates without an artifact item. The root records ``inputs`` in its ``RootSource``, so a training component
     that cannot import a snapshot (Slime) can compare them with its own configuration.
     """

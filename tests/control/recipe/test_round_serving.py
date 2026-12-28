@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import threading
 import time
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -18,7 +19,7 @@ from tests.support.trajectory_uploads import UploadComponent, dispatcher_for
 from reef.artifact.backend import DefaultStart
 from reef.control.evaluations.results import EvaluationResults
 from reef.control.operations import recipe_actions, recipe_sets
-from reef.control.recipe.base import Recipe
+from reef.control.operations.recipe_rounds import stop_recipe_run
 from reef.control.recipe.rounds.loop import RoundLoop
 from reef.control.recipe.rounds.models import RecipeRun, RoundRecord
 from reef.control.recipe.rounds.store import ScenarioRounds, scenario_recipe_rounds, scenario_recipe_runs
@@ -30,10 +31,8 @@ from reef.control.trainers.trainer_types import CommittedJob, committed_jobs
 from reef.core.evaluation.policy import PolicyEvaluation, PolicyHarness, PolicyModel
 from reef.core.evaluation.requests import ArtifactEvaluationRequest
 from reef.core.http.auth import RoundCredential
-from reef.core.plugins import PluginReference
 from reef.core.recipe_rounds.round_values import RoundCheckResult, RoundSummary
 from reef.core.work.recipe_rounds import RECIPE_ROUND_KIND, RECIPE_ROUNDS_QUEUE, RoundTrialResult
-from reef.evaluation.activation import activation_reference
 from reef.protocol.base import ReefError
 from reef.protocol.evaluation.scores import RolloutScore, RolloutScores
 from reef.storage.data.training_job import TrainingJob
@@ -72,7 +71,7 @@ class RoundRun:
         self,
         tmp_path: Path,
         manifest: bytes,
-        activation: PluginReference | None = None,
+        activation: dict[str, object] | None = None,
         *,
         keeps_history: bool = True,
     ) -> None:
@@ -80,12 +79,11 @@ class RoundRun:
         runtime = StubInferenceRuntime(shared_by_training_scenarios=True)
         self.dispatcher = dispatcher_for(
             tmp_path,
-            Recipe(activation=activation),
             live=live_objects(self.component, runtime),
             keeps_history=keeps_history,
         )
         self.dispatcher.lifecycle.round_loop.stop()
-        self.current = self.dispatcher.lifecycle.registry.get_or_create("s")
+        self.current = self.dispatcher.lifecycle.create_scenario("s", activation=activation)[0]
         self.root = self.active()
         files = {
             "recipe.yml": manifest,
@@ -105,7 +103,7 @@ class RoundRun:
         )
         with self.dispatcher.lifecycle.registry.lock_for("s"):
             self.run: RecipeRun = scenario_recipe_runs(self.current).start(
-                source_digest(data), "weights", {}, actions=("register_set", "train")
+                source_digest(data), "weights", {}, actions=("register_set", "train"), objectives=("sft",)
             )
         self.step()
 
@@ -131,7 +129,7 @@ class RoundRun:
         return str(recipe_sets.register_set(self.dispatcher, self.credential(), body)["set"])
 
     def file_training(self, key: str) -> None:
-        body = {"key": key, "sets": [{"name": self.register(key)}]}
+        body = {"key": key, "sets": [{"name": self.register(key)}], "objective": "sft"}
         recipe_actions.train(self.dispatcher, self.credential(), body)
 
     def ended_job(self, request_id: str) -> str:
@@ -288,6 +286,44 @@ def test_a_decision_that_runs_again_undoes_no_activation_and_says_whether_its_ch
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize("ending", ["stop", "deadline"])
+@pytest.mark.parametrize("stop", ["before-the-activation", "after-the-activation"])
+def test_a_run_that_ends_during_a_decision_says_whether_its_choice_went_live(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stop: str, ending: str
+) -> None:
+    run = RoundRun(tmp_path, WITH_TESTS)
+    try:
+        choice = run.trained("choice")
+        run.propose(choice)
+        stop_control(monkeypatch, stop)
+        with pytest.raises(ReefError, match="control stopped"):
+            run.end_trial(RoundCheckResult(choice, "better"))
+        if ending == "stop":
+            stop_recipe_run(run.dispatcher.lifecycle.access, "s", run.run.run_id)
+        else:
+            with run.dispatcher.lifecycle.registry.lock_for("s"):
+                scenario_recipe_runs(run.current).write(replace(run.run, deadline=time.time() - 1))
+            run.step()
+        ended = scenario_recipe_runs(run.current).read(run.run.run_id)
+        assert ended.state != "running" and ended.ended_commit == run.current.commit_number
+        # An activation after the end of the run is no result of the run.
+        run.dispatcher.serving.activate("s", run.root)
+        run.dispatcher.serving.activate("s", choice)
+        run.step()
+        summary, record = run.summary(), run.record()
+        assert record.stage == "decided" and run.active() == choice
+        if stop == "after-the-activation":
+            assert (summary.outcome, summary.served_artifact) == ("served", choice)
+            assert summary.reason == f"{ended.reason} (the round's choice {choice} went live before)"
+            assert record.attempts[-1].error is None
+        else:
+            assert (summary.outcome, summary.served_artifact, summary.reason) == ("failed", None, ended.reason)
+            assert record.attempts[-1].error == ended.reason
+    finally:
+        run.close()
+
+
+@pytest.mark.integration
 def test_a_choice_that_a_person_activated_first_stays_served_after_the_person_goes_back(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -372,7 +408,7 @@ def test_a_job_that_ends_after_its_run_stopped_serves_nothing(tmp_path: Path) ->
 
 @pytest.mark.integration
 def test_an_evaluation_activates_no_artifact_of_a_round(tmp_path: Path) -> None:
-    rule = activation_reference({"module": "evaluated", "config": {"min_mean_score": 0.5}})
+    rule = {"module": "evaluated", "config": {"min_mean_score": 0.5}}
     run = RoundRun(tmp_path, SRC_ONLY, rule)
     try:
         of_round = run.trained("job")

@@ -28,18 +28,17 @@ from reef.control.evaluations.automatic import NewArtifacts
 from reef.control.evaluations.results import EvaluationResults
 from reef.control.operations.artifact_imports import ArtifactImports
 from reef.control.operations.harness_imports import QueuedImports
-from reef.control.operations.recipe_calls import RecipeCallRunner
 from reef.control.operations.tasks import DEFAULT_MAX_TASK_ARCHIVE_BYTES
 from reef.control.scenario.live_objects import harness_adapter
 from reef.control.scenario.registry import ScenarioDirectory
-from reef.core.http.auth import normalize_tokens
+from reef.core.http.auth import RequestAuthorizer, normalize_tokens
 from reef.core.http.cors import configure_browser_access
 from reef.core.http.errors import MODEL_ROUTES, error_response, raised_answer
 from reef.core.http.web import add_public_route, service_application
 from reef.inference.api.app import deployment_replica
 from reef.inference.api.routed_chat import serve_routed_chat
 from reef.inference.api.routed_inference import InferenceRetryPolicy
-from reef.inference.api.service import KnownScenarios
+from reef.inference.api.startup_status import KnownScenarios
 from reef.inference.contracts import InferenceHandler
 from reef.inference.named_models import NamedModels
 from reef.routing.adapter import RoutingAdapter
@@ -68,16 +67,8 @@ DATA_STORE_MAINTENANCE_SECONDS = 300.0
 REQUEST_HANDLING_KEY = web.AppKey("reef_request_handling", RequestHandling)
 #: The private lifecycle application of a managed child; ``reef.routing.lifecycle_app.serve_managed`` serves it.
 CONTROL_APPLICATION = web.AppKey("reef_control_application", web.Application)
-#: The runner of the recipes' calls, in an app that makes them (``get_recipe_calls``).
-RECIPE_CALLS_KEY = web.AppKey("reef_recipe_calls", RecipeCallRunner)
 #: The only public routes of a routed deployment: chat completions, feedback, and liveness.
 ROUTED_PUBLIC_ROUTES = frozenset({("POST", "/v1/chat/completions"), ("POST", "/reef/report"), ("GET", "/healthz")})
-
-
-def get_recipe_calls(app: web.Application) -> RecipeCallRunner | None:
-    """The runner of the recipes' calls of a Reef app, or None for an app that makes none. A deployment gives it its
-    trajectory processor before the app starts (``RecipeCallRunner.use_processor``)."""
-    return app.get(RECIPE_CALLS_KEY)
 
 
 def get_dispatcher(app: web.Application) -> Dispatcher:
@@ -212,18 +203,19 @@ def create_harness_app(
     tokens: str | Iterable[str] | None = None,
     console_origins: Iterable[str] = (),
     inference_url: str | None = None,
+    authorizer: RequestAuthorizer | None = None,
 ) -> web.Application:
     """The HTTP app of the harness service: the routes that a harness client calls (RFC #1048, harness supplement).
 
     ``dispatcher`` runs the harness service and no control (``reef serve --service harness``): it loads each
     scenario on demand, without activating it, and reads its commits and artifacts. An import goes to control as a
-    ``harness_sync`` item (``QueuedImports``). ``inference_url`` is ``harness.inference_url``. The app closes the
-    dispatcher on cleanup.
+    ``harness_sync`` item (``QueuedImports``). ``inference_url`` is ``harness.inference_url``. ``authorizer``
+    replaces the default bearer-token authorizer when given. The app closes the dispatcher on cleanup.
     """
     if not dispatcher.services.runs_harness or dispatcher.services.runs_control:
         raise ValueError("the harness app runs the harness service without control")
     request_handling = RequestHandling(dispatcher, inference_url=inference_url)
-    app = service_application(tokens)
+    app = service_application(tokens, authorizer=authorizer)
     configure_browser_access(app, console_origins)
     app[REQUEST_HANDLING_KEY] = request_handling
     register_harness_routes(
@@ -343,15 +335,15 @@ def run_routing_selection(
     app.cleanup_ctx.append(run_selection)
 
 
-def open_while_app_runs(app: web.Application, runner: ArtifactEvaluations | RecipeCallRunner) -> None:
-    """Call ``runner.open()`` when ``app`` starts, and ``runner.close()`` in a worker thread when it stops."""
+def open_while_app_runs(app: web.Application, evaluations: ArtifactEvaluations) -> None:
+    """Call ``evaluations.open()`` when ``app`` starts, and ``evaluations.close()`` in a worker thread when it stops."""
 
     async def run(app: web.Application) -> AsyncIterator[None]:
-        runner.open()
+        evaluations.open()
         try:
             yield
         finally:
-            await asyncio.to_thread(runner.close)
+            await asyncio.to_thread(evaluations.close)
 
     app.cleanup_ctx.append(run)
 
@@ -466,7 +458,6 @@ def create_app(
     lifecycle: LifecycleSettings | None = None,
     preview: PreviewSettings | None = None,
     evaluations: ArtifactEvaluations | None = None,
-    recipe_calls: RecipeCallRunner | None = None,
     artifact_imports: ArtifactImports | None = None,
     harness_inference_url: str | None = None,
     max_task_archive_bytes: int = DEFAULT_MAX_TASK_ARCHIVE_BYTES,
@@ -474,13 +465,15 @@ def create_app(
     inference_timeout_s: float = 300.0,
     inference_connection_limit: int | None = None,
     named_models: NamedModels | None = None,
+    authorizer: RequestAuthorizer | None = None,
 ) -> web.Application:
     """Build the HTTP app around an existing dispatcher; close it only when requested.
 
     ``open_local_cycles_at``: the address this app answers at; once it accepts
     a connection, the dispatcher's held local cycles open (see
     ``assemble_dispatcher(hold_local_cycles=True).start()``). ``evaluation_tokens`` open the
-    evaluation routes only (see ``create_authentication_middleware``).
+    evaluation routes only (see ``create_authentication_middleware``). ``authorizer`` replaces the default
+    bearer-token authorizer when given.
     ``routing`` serves chat completions through scenario-scoped targets; its
     automatic requests are selected by the Semantic Router's routing preview
     that ``preview`` names, and the app owns that client's session. A routed
@@ -495,7 +488,6 @@ def create_app(
     and the automatic ones while the app runs; None runs the routes' evaluations
     with reef-eval's Harbor lab and evaluates no new artifact. The evaluation
     read routes share the reader that settlement uses.
-    ``recipe_calls`` makes the calls that the recipes ask control for while the app runs; None makes none.
     ``artifact_imports`` reads and holds artifact imports; None reads the
     built-in sources into the system's temporary directory.
     ``harness_inference_url`` is ``harness.inference_url``: where a client's harness layer sends its model calls.
@@ -528,7 +520,7 @@ def create_app(
         selector=selector,
         connection_limit=inference_connection_limit,
     )
-    app = service_application(accepted_tokens, evaluation_tokens=evaluation_tokens)
+    app = service_application(accepted_tokens, evaluation_tokens=evaluation_tokens, authorizer=authorizer)
     app[REQUEST_HANDLING_KEY] = request_handling
     if close_dispatcher:
 
@@ -588,9 +580,6 @@ def create_app(
     if routing is not None and selector is not None:
         run_routing_selection(app, routing, selector, managed=lifecycle is not None)
     open_while_app_runs(app, artifact_evaluations)
-    if recipe_calls is not None:
-        app[RECIPE_CALLS_KEY] = recipe_calls
-        open_while_app_runs(app, recipe_calls)
     maintain_data_store(app, dispatcher)
     if record_retention is not None:
         maintain_records(app, dispatcher, record_retention)

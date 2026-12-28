@@ -18,9 +18,19 @@ from reef.control.api.request_handling import RequestHandling
 from reef.control.api.routes.harness import register_harness_routes
 from reef.control.assembly import assemble_dispatcher
 from reef.control.operations.harness_imports import QueuedImports
-from reef.core.http.auth import EVALUATION_ROUTES, PAGE_ROUTES, ROUND_MODEL_ROUTES, ROUND_ROUTES, SIGNED_DOWNLOADS
+from reef.core.http.auth import (
+    EVALUATION_ROUTES,
+    PAGE_ROUTES,
+    REGISTERED_ROUTES,
+    ROUND_MODEL_ROUTES,
+    ROUND_ROUTES,
+    SIGNED_DOWNLOADS,
+    Caller,
+    RequestAuthorizer,
+)
 from reef.core.http.public import ROUTES
 from reef.core.http.routes import PARAMETER, PublicRoute, RouteTarget
+from reef.core.http.web import add_public_route
 from reef.core.http.wire import scenario_header
 from reef.data.app import create_data_app
 from reef.inference.api.service import INFERENCE_PATHS
@@ -181,6 +191,7 @@ def test_the_target_comes_from_the_path_or_the_scenario_header() -> None:
         ("GET", "/s/{scenario}", {"access": "use", "credentials": frozenset({"evaluation_token"})}, "POST"),
         ("POST", "/s/{name}", {"access": "use", "credentials": frozenset({"round_token"})}, "scenario"),
         ("GET", "/p", {"access": "read", "credentials": frozenset({"page_key"})}, "header"),
+        ("GET", "/p", {"access": "read", "credentials": frozenset({"client_token"})}, "scenario"),
         ("POST", "/s/{scenario}", {"access": "use", "scenario_header": True}, "path"),
         ("GET", "/reef/namespaces/{owner}/data", {"access": "read", "scenario_header": True}, "path"),
     ],
@@ -197,3 +208,75 @@ def test_a_public_route_refuses_access_values_that_do_not_hold_together(
 def test_a_route_target_names_a_scenario_and_an_owner_or_none(fields: dict) -> None:
     with pytest.raises(ValueError):
         RouteTarget(**{"scenario": None, "owner": None, **fields})
+
+
+@pytest.mark.unit
+def test_add_public_route_registers_head_only_when_enabled() -> None:
+    app = web.Application()
+
+    async def ok(request: web.Request) -> web.Response:
+        del request
+        return web.Response(text="ok")
+
+    with_head = add_public_route(app, "data.get_archive", ok, head=True)
+    without_head = add_public_route(app, "scenario_files.get_files", ok, head=False)
+    assert with_head.resource is not None and without_head.resource is not None
+    assert app[REGISTERED_ROUTES][with_head.resource] == {
+        "GET": ROUTES["data.get_archive"],
+        "HEAD": ROUTES["data.get_archive"],
+    }
+    assert app[REGISTERED_ROUTES][without_head.resource] == {
+        "GET": ROUTES["scenario_files.get_files"],
+    }
+
+
+@pytest.mark.unit
+def test_app_builders_forward_custom_authorizer(dispatcher_stack) -> None:
+    import asyncio
+
+    from aiohttp.test_utils import TestClient, TestServer
+
+    from reef.core.errors import RequestStatusError
+
+    calls: list[tuple[PublicRoute | None, RouteTarget]] = []
+
+    class DenyingAuthorizer(RequestAuthorizer):
+        async def authorize(self, request: web.Request, route: PublicRoute | None, target: RouteTarget) -> Caller:
+            calls.append((route, target))
+            raise RequestStatusError("denied by policy", code="forbidden", status=403)
+
+    control = dispatcher_stack.enter_context(
+        assemble_dispatcher(
+            InMemoryRepositoryBackend.factory(),
+            scenario_storage=SQLiteScenarioStorage(),
+            coordination=memory_coordination(),
+            components=frozenset({"control"}),
+        ).start()
+    )
+    data = dispatcher_stack.enter_context(
+        assemble_dispatcher(
+            InMemoryRepositoryBackend.factory(),
+            scenario_storage=SQLiteScenarioStorage(),
+            coordination=memory_coordination(),
+            components=frozenset({"data"}),
+        ).start()
+    )
+    authorizer = DenyingAuthorizer()
+
+    async def run() -> None:
+        async with TestClient(TestServer(create_app(control, authorizer=authorizer))) as client:
+            assert (await client.get("/healthz")).status == 200
+            response = await client.get("/reef/scenarios")
+            assert response.status == 403
+            assert (await response.json())["error"]["code"] == "forbidden"
+        async with TestClient(TestServer(create_data_app(data, authorizer=authorizer))) as client:
+            assert (await client.get("/healthz")).status == 200
+            response = await client.get("/reef/namespaces/team/data")
+            assert response.status == 403
+            assert (await response.json())["error"]["code"] == "forbidden"
+
+    asyncio.run(run())
+    assert calls == [
+        (ROUTES["scenarios.get_scenarios"], RouteTarget(None, None)),
+        (ROUTES["data.get_query"], RouteTarget(None, "team")),
+    ]

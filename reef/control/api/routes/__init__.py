@@ -15,7 +15,7 @@ from reef.control.api.routes.evaluations import register_evaluation_reads, regis
 from reef.control.api.routes.harness import register_harness_routes
 from reef.control.api.routes.recipe_rounds import register_recipe_round_routes
 from reef.control.api.routes.records import register_record_routes
-from reef.control.api.routes.samples import register_next_job_route, register_sample_reads
+from reef.control.api.routes.samples import register_sample_reads
 from reef.control.api.routes.scenario_files import register_scenario_file_routes
 from reef.control.api.routes.scenarios import register_scenario_reads, register_scenario_writes
 from reef.control.api.routes.system import register_system_routes
@@ -62,14 +62,7 @@ def register_routes(
         register_scenario_file_routes(app, request_handling=request_handling)
     register_task_routes(app, request_handling=request_handling)
     dispatcher = request_handling.dispatcher
-    register_sample_reads(
-        app,
-        records=dispatcher.records,
-        access=dispatcher.lifecycle.access,
-        queue=dispatcher.coordination.work_queue,
-        retention_seconds=dispatcher.work_retention_seconds,
-    )
-    register_next_job_route(app, access=dispatcher.lifecycle.access)
+    register_sample_reads(app, records=dispatcher.records)
     register_artifact_import_routes(app, request_handling=request_handling, imports=imports)
     register_evaluation_reads(app, evaluation_reads=evaluation_reads)
     register_evaluation_writes(app, evaluations=evaluations)

@@ -20,6 +20,19 @@ class DependencyBuild(NamedTuple):
     binary_sha256: str
 
 
+class DependencyRuntime(NamedTuple):
+    """A dependency that is a directory of files and not one executable.
+
+    ``root`` is the top directory of its archive, and ``command`` the path of its executable below ``root``. ``check``
+    is the shell command that succeeds when the sandbox has a build of its own that serves: Reef then uploads nothing,
+    so the packages that the image installed for its own build stay in reach.
+    """
+
+    root: str
+    command: str
+    check: str
+
+
 DEP_MANIFEST = "reef-deps.json"
 #: The trusted Linux archives and SHA-256 checksums by command and CPU. Only Reef chooses the source and member.
 DEP_BUILDS = {
@@ -39,11 +52,23 @@ DEP_BUILDS = {
     }
 }
 
+#: The dependencies that Reef uploads as a directory, by command. ``reef.harness.harbor.deps.runtime_archive`` gives
+#: the checked archive of each.
+DEP_RUNTIMES = {
+    "python3": DependencyRuntime(
+        root="python",
+        command="bin/python3",
+        check="python3 -I -c 'import sys; sys.exit(sys.version_info < (3, 7))'",
+    )
+}
+#: Every command that a harness can ask for.
+DEP_COMMANDS = (*DEP_BUILDS, *DEP_RUNTIMES)
+
 
 def dependency_names(value: object) -> tuple[str, ...]:
     """Validate the complete list before using any command in a sandbox path or shell."""
-    if not isinstance(value, list) or not all(isinstance(name, str) and name in DEP_BUILDS for name in value):
-        raise ValueError(f"deps must be a list of supported commands ({', '.join(DEP_BUILDS)})")
+    if not isinstance(value, list) or not all(isinstance(name, str) and name in DEP_COMMANDS for name in value):
+        raise ValueError(f"deps must be a list of supported commands ({', '.join(DEP_COMMANDS)})")
     if len(set(value)) != len(value):
         raise ValueError("deps must not repeat a command")
     return tuple(value)

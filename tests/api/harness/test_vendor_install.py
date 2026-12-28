@@ -19,9 +19,9 @@ from tests.support.harness_jobs import (
     PI_FAKE,
     build_harness_backend,
     changed_rules,
-    harness_recipe,
+    harness_jobs,
     make_pi_binary,
-    rebuilt_recipe,
+    rebuilt_live,
 )
 from tests.support.harness_service import backend_step
 
@@ -179,7 +179,7 @@ def test_a_vendor_install_that_lands_no_binary_points_at_the_manual_escape_hatch
 @pytest.mark.unit
 def test_the_git_kind_records_its_ref_and_reinstalls_when_only_the_ref_moved(tmp_path, monkeypatch) -> None:
     """``--version`` reports the package version, which a ref moves independently
-    of, so the recorded ``repository@ref`` gates the git kind too."""
+    of, so the recorded ``repository@ref`` with its extras gates the git kind too."""
     descriptor = get_adapter("hermes")
     prefix = tmp_path / "prefix"
     binary = _write_executable(prefix / descriptor.install.binary_path, "#!/bin/sh\necho 'Hermes Agent v0.21.0'\n")
@@ -199,8 +199,9 @@ def test_the_git_kind_records_its_ref_and_reinstalls_when_only_the_ref_moved(tmp
         [str(prefix / "venv/bin/python"), "-m"],
     ]
     assert prefix.joinpath(PIN_FILE).read_text(encoding="utf-8").strip() == (
-        f"{descriptor.install.repository}@{descriptor.install.ref}"
+        f"{descriptor.install.repository}@{descriptor.install.ref}[mcp]"
     )
+    assert steps[-1][-2:] == ["-e", f"{prefix / 'src'}[mcp]"]
     assert resolve_binary(descriptor, prefix=prefix) == str(binary)
     assert len(steps) == 3
 
@@ -259,8 +260,8 @@ def _backend(
     def method(workspace, services):
         return TreePatch(changed_rules("marker rules\n"))
 
-    recipe, live = rebuilt_recipe(*harness_recipe(tmp_path, method, binary=binary), **fields)
-    return build_harness_backend(recipe, live, "demo")
+    jobs, live = harness_jobs(tmp_path, method, binary=binary)
+    return build_harness_backend(jobs, rebuilt_live(live, jobs.settings, **fields), "demo")
 
 
 def _step(backend: HarnessBackend) -> TrainingCommit:
@@ -392,7 +393,7 @@ def test_an_explicit_binary_does_not_add_a_vendor_mount(monkeypatch, tmp_path) -
     sandbox = BwrapExecutor()
     explicit = str(make_pi_binary(tmp_path))
     _backend(tmp_path, explicit, executor=sandbox)
-    # The recipe binds the program as the executor does here: an explicit binary keeps the executor's own mounts.
+    # The harness component binds the program as the executor does here: an explicit binary keeps the executor's own mounts.
     assert sandbox.for_program(AdapterProgram(get_adapter("pi")), binary=explicit) == (sandbox, explicit)
     assert calls == []
 

@@ -92,7 +92,8 @@ class DataStore(ABC):
       The store copies the directory of a task into the owner's task file partition (``task_partition``). A
       ``TaskFilesReference`` that the partition does not hold is a ``TaskFilesNotFoundError``.
       It returns the stored items in the order given, without their content; ``inserted`` marks those that this
-      call stored.
+      call stored. ``create(owner, items, expected_instance_ids=...)`` stores the items only while each named
+      stored set has the expected ``instance_id``; else it raises ``SetRevisionConflictError`` and stores no item.
     * ``read(owner, item_id)`` returns the item, or None: the item of ``read_many`` with this one ID.
     * ``query(owner, item_filter, after, limit, content, before)`` returns the items of ``owner`` in ``item_filter``
       (``ItemFilter``) with ``sequence > after``, in sequence order, at most ``limit``. With ``before``, a positive
@@ -189,11 +190,26 @@ class DataStore(ABC):
     """
 
     @abstractmethod
-    def create(self, owner: str, items: Sequence[NewItem], *, generation: str | None = None) -> tuple[StoredItem, ...]:
+    def create(
+        self,
+        owner: str,
+        items: Sequence[NewItem],
+        *,
+        generation: str | None = None,
+        expected_instance_ids: Mapping[str, Mapping[str, str]] | None = None,
+    ) -> tuple[StoredItem, ...]:
         """Store each new item and give it its sequence, all or none.
 
         The store checks each ID that the owner holds: the same digest leaves the item unchanged, and another
         digest is an ``ItemConflictError``. It never replaces an item.
+
+        ``expected_instance_ids`` is None, or the ``instance_id`` that the caller read for each of some stored sets
+        of the items, by set kind and set name (RFC #2953). ``check_expected_instances`` checks its form, and that
+        each named set is a set of an item; else ``ValueError``. The store checks each named set in the transaction
+        that writes the items, under the lock of the owner's holds: a set that is absent or has another
+        ``instance_id`` is a ``SetRevisionConflictError``, and no item is stored. None checks nothing. Control
+        passes the keyword only when the caller sent a value, so a store whose ``create`` lacks it serves the other
+        calls.
         """
 
     def replace_trajectories(self, owner: str, items: Iterable[NewItem], previous_ids: Sequence[str]) -> None:
@@ -201,7 +217,9 @@ class DataStore(ABC):
 
         The new and previous IDs must be disjoint. Removing an item removes it from every set that contains it.
         A retry can reuse a new ID with the same digest or name a previous ID that was already removed.
-        If reading the input fails, the previous items stay visible.
+        If reading the input fails, the previous items stay visible. ``ItemConflictError`` when the replacement finds
+        a new item of another write in the place of a previous item that it read: nothing changes, and a retry
+        checks the new item. A write that creates an item with a previous ID after that check is not refused.
 
         SQLite and PostgreSQL support this operation. Other storage plugins can implement it alongside ``create``.
         """
@@ -342,6 +360,58 @@ class DataStore(ABC):
 
     @abstractmethod
     def record_links(self, owner: str, item_ids: Sequence[str]) -> dict[str, RecordLink]: ...
+
+    def record_trajectories(self, owner: str, item_ids: Sequence[str]) -> dict[str, tuple[tuple[str, int], ...]]:
+        """Map each stored item ID in ``item_ids`` to its oldest-first trajectory chain ``(item_id, entry_count)``.
+
+        A stored item without trajectory links maps to ``()``. A missing item ID is omitted. The default walks
+        ``record_links`` iteratively; SQL stores resolve every requested chain in one read-only snapshot.
+        """
+        check_owner(owner)
+        unique_ids = list(dict.fromkeys(item_ids))
+        if not unique_ids:
+            return {}
+        present = {item.item_id for item in self.read_many(owner, unique_ids, content=False)}
+        chains: dict[str, tuple[tuple[str, int], ...]] = {}
+        for item_id in unique_ids:
+            if item_id not in present:
+                continue
+            path: list[tuple[str, int]] = []
+            current: str | None = item_id
+            while current is not None:
+                link = self.record_links(owner, [current]).get(current)
+                if link is None:
+                    break
+                path.append((current, link.entry_count))
+                current = link.parent
+            chains[item_id] = tuple(reversed(path))
+        return chains
+
+    def benchmark_counts(self, owner: str, benchmarks: Sequence[str]) -> dict[str, int]:
+        """Map each requested benchmark to its current task count, defaulting missing benchmarks to 0."""
+        check_owner(owner)
+        found = self.benchmark_item_ids(owner, benchmarks)
+        return {benchmark: len(found[benchmark]) for benchmark in benchmarks}
+
+    def collection_task_counts(self, owner: str, collections: Mapping[str, Sequence[str]]) -> dict[str, int]:
+        """Map each collection name to the count of distinct task items across its benchmarks."""
+        check_owner(owner)
+        all_benchmarks = tuple(dict.fromkeys(benchmark for names in collections.values() for benchmark in names))
+        tasks = self.benchmark_item_ids(owner, all_benchmarks)
+        return {
+            name: len({item_id for benchmark in names for item_id in tasks.get(benchmark, ())})
+            for name, names in collections.items()
+        }
+
+    def collection_counts(self, owner: str, benchmarks: Sequence[str]) -> tuple[dict[str, int], int]:
+        """The task count of each benchmark of ``benchmarks`` (0 for a benchmark without tasks), and the number of
+        distinct tasks across them, read from one state of the store, so that the two agree."""
+        check_owner(owner)
+        found = self.benchmark_item_ids(owner, benchmarks)
+        return (
+            {benchmark: len(found[benchmark]) for benchmark in benchmarks},
+            len({item_id for item_ids in found.values() for item_id in item_ids}),
+        )
 
     def benchmark_item_ids(self, owner: str, benchmarks: Sequence[str]) -> dict[str, tuple[str, ...]]:
         """Map each requested benchmark to the IDs of its current task items, in the order of their sequences.

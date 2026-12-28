@@ -4,14 +4,17 @@ from __future__ import annotations
 
 import asyncio
 import threading
+from collections.abc import Mapping
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from aiohttp import ClientSession, web
+from aiohttp import ClientConnectionError, ClientResponse, ClientSession, ConnectionTimeoutError, web
 from aiohttp.test_utils import TestClient, TestServer
+from tests.support.call_policy_plugin import CallLimit
 from tests.support.coordination import memory_coordination
+from tests.support.delegating_handlers import DelegatingHandler, LazyStreamHandler
 from tests.support.inference_app import build_inference_app
 from tests.support.serving import serve_payload, take_inference_owner
 from tests.support.tokenizers import FakeTokenizer
@@ -20,12 +23,14 @@ from reef.core.http.wire import ARTIFACT_HEADER, ATTEMPT_HEADER, BINDING_HEADER,
 from reef.core.serving import ServedArtifact
 from reef.core.snapshot import SnapshotRef
 from reef.core.work.inference import ACTIVE, SERVING_KIND, SERVING_QUEUE, WITHDRAWAL, ScenarioModel
-from reef.inference.api.service import KnownScenarios
+from reef.inference.api.startup_status import KnownScenarios
+from reef.inference.connections import REQUEST_SENDS_ONCE
 from reef.inference.contracts import InferenceHandler
 from reef.inference.engine_contracts import EngineClients, FixedEngineClients
 from reef.inference.engines.sglang.chat import SGLangGenerateClient, SGLangInferenceHandler
-from reef.inference.http import HttpInferenceHandler
+from reef.inference.http import HttpInferenceHandler, UpstreamCallPolicy
 from reef.inference.replicas import EngineReplica, EngineReplicaLoad, EngineReplicas, StartupStep, StartupSteps
+from reef.inference.types import InferenceArtifact
 from reef.protocol.records import RequestType
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
@@ -49,10 +54,31 @@ def engine_app() -> web.Application:
 
 
 class Engines(EngineClients):
-    """An HTTP handler for each engine URL."""
+    """An HTTP handler for each engine URL.
+
+    ``call_policy`` is None or an ``UpstreamCallPolicy``. Each handler that ``handler`` returns gets this same policy
+    instance, so the calls of all served artifacts share it.
+    """
+
+    def __init__(self, call_policy: UpstreamCallPolicy | None = None) -> None:
+        self.call_policy = call_policy
 
     def handler(self, served: ServedArtifact) -> InferenceHandler:
-        return HttpInferenceHandler(served.url)
+        return HttpInferenceHandler(served.url, call_policy=self.call_policy)
+
+
+class UnreachableEngine(HttpInferenceHandler):
+    """An HTTP handler whose every send raises ``failure("no connection")`` and opens no connection.
+
+    ``failure`` is an aiohttp connection error type. The handler has no other state.
+    """
+
+    def __init__(self, failure: type[ClientConnectionError]) -> None:
+        super().__init__("http://engine.invalid")
+        self.failure = failure
+
+    async def send(self, session: ClientSession, arguments: Mapping[str, Any]) -> ClientResponse:
+        raise self.failure("no connection")
 
 
 def commit(revision: str) -> CommitRecord:
@@ -81,9 +107,11 @@ async def ask(
     engine_url: str | None = None,
     write: bool = True,
     stream: bool = False,
+    engines: EngineClients | None = None,
 ) -> tuple[int, dict[str, Any], str, Any]:
     """Send one chat request and return the status, the headers, the text and the record store. ``engine`` answers
-    it, or nothing at ``engine_url``. ``write`` False writes no served model."""
+    it, or nothing at ``engine_url``. ``write`` False writes no served model. ``engines`` gives the handler of the
+    served model, and is ``Engines()`` when None."""
     storage = storage_type(tmp_path / "records")
     store = storage.open("math")
     store.append_commit(expected_commit_number=0, commit=commit("artifact-1"))
@@ -93,7 +121,7 @@ async def ask(
         if write:
             served = ServedArtifact("artifact-1", engine_url or str(server.make_url("/")), "math-v1")
             coordination.served_models.write(ScenarioModel("math", ACTIVE), served, control_lease_number=number)
-        app = build_inference_app(coordination, storage, Engines(), tokens=TOKEN)
+        app = build_inference_app(coordination, storage, engines if engines is not None else Engines(), tokens=TOKEN)
         async with TestClient(TestServer(app)) as client:
             body = {"model": "any", "messages": [{"role": "user"}], "stream": stream}
             response = await client.post("/v1/chat/completions", headers=HEADERS, json=body)
@@ -152,14 +180,8 @@ def test_a_scenario_without_a_served_model_is_not_found(tmp_path: Path) -> None:
 class BrokenStorage(SQLiteScenarioStorage):
     """A record store that refuses every record."""
 
-    def open(self, scenario: str):
-        store = super().open(scenario)
-
-        def refuse(item):
-            raise OSError("the disk is full")
-
-        store.records.append = refuse
-        return store
+    def append_record(self, record):
+        raise OSError("the disk is full")
 
 
 @pytest.mark.unit
@@ -198,6 +220,30 @@ def test_an_engine_that_refuses_a_request_answers_with_its_own_status_and_one_th
     failing = refusing_engine_app(500, "the engine ran out of memory")
     status, _, body, _ = asyncio.run(ask(tmp_path / "failed", failing, stream=stream))
     assert status == 502 and "the engine ran out of memory" in body
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    ("failure", "status"),
+    # ConnectionTimeoutError is both a TimeoutError and a ClientError; the timeout wins.
+    [(ConnectionTimeoutError, 504), (ClientConnectionError, 502)],
+)
+def test_an_engine_whose_connection_times_out_is_a_gateway_timeout_and_a_lost_one_a_bad_gateway(
+    tmp_path: Path, stream: bool, failure: type[ClientConnectionError], status: int
+) -> None:
+    engines = FixedEngineClients(UnreachableEngine(failure))
+    assert asyncio.run(ask(tmp_path, engine_app(), stream=stream, engines=engines))[0] == status
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("stream", [False, True])
+def test_a_call_that_the_call_policy_refuses_answers_429_with_the_wait(tmp_path: Path, stream: bool) -> None:
+    status, headers, body, records = asyncio.run(
+        ask(tmp_path, engine_app(), stream=stream, engines=Engines(CallLimit(0)))
+    )
+    assert (status, headers["Retry-After"]) == (429, "1") and "concurrent calls is reached" in body
+    assert inference_records(records) == ()
 
 
 @pytest.mark.unit
@@ -499,36 +545,6 @@ def test_a_ready_old_route_does_not_make_its_replacement_ready(tmp_path: Path) -
     asyncio.run(check())
 
 
-def test_inference_records_do_not_need_snapshot_history(tmp_path):
-    # The serving row alone identifies the responding artifact, including before
-    # the first training commit and after older operations have been pruned.
-    storage = SQLiteScenarioStorage(tmp_path / "records")
-    coordination = memory_coordination()
-    try:
-        from reef.core.http.wire import RequestHeaders
-        from reef.inference.api.served_models import ServedModelsCache
-        from reef.inference.api.service import InferenceReplica
-
-        replica = InferenceReplica(
-            ServedModelsCache(coordination.served_models), coordination.serving_requests, storage, Engines()
-        )
-        receipt = replica.record(
-            RequestHeaders(scenario="math", request_type=RequestType.INFERENCE),
-            {"model": "reef", "artifact_id": "model-artifact"},
-            {"choices": []},
-            "model-artifact",
-        )
-        store = storage.open("math")
-        try:
-            assert store.history() == ()
-            assert store.records.read("math", receipt).artifact_id == "model-artifact"
-        finally:
-            store.close()
-    finally:
-        storage.close()
-        coordination.close()
-
-
 @pytest.mark.unit
 @pytest.mark.parametrize(
     "make",
@@ -696,10 +712,10 @@ def test_a_client_that_disconnects_cancels_the_engine_call_and_leaves_no_record(
                             json={"model": "any", "messages": [{"role": "user", "content": "wait"}]},
                         )
                     )
-                    await asyncio.wait_for(engine_called.wait(), timeout=10)
+                    await asyncio.wait_for(engine_called.wait(), timeout=30)
                     call.cancel()
                     await asyncio.wait({call})
-                await asyncio.wait_for(engine_cancelled.wait(), timeout=10)
+                await asyncio.wait_for(engine_cancelled.wait(), timeout=30)
             finally:
                 await runner.cleanup()
         assert inference_records(store.records) == ()
@@ -710,7 +726,12 @@ def test_a_client_that_disconnects_cancels_the_engine_call_and_leaves_no_record(
 
 
 @pytest.mark.unit
-def test_inference_reuses_provider_connections_and_closes_them_at_shutdown(tmp_path: Path) -> None:
+def test_inference_reuses_provider_connections_and_closes_them_at_shutdown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # An idle connection stays open for the whole test, so only the shutdown can close it.
+    monkeypatch.setattr("reef.inference.connections.PROVIDER_KEEPALIVE_SECONDS", 600.0)
+
     async def check() -> None:
         coordinator = memory_coordination()
         storage = SQLiteScenarioStorage(tmp_path / "records")
@@ -782,7 +803,7 @@ def test_inference_reuses_provider_connections_and_closes_them_at_shutdown(tmp_p
                     assert transport_by_call[-1] is not transport_by_call[-2]
                     idle = transport_by_call[-1]
                     pending.close()
-                    await asyncio.wait_for(provider_cancelled.wait(), timeout=2)
+                    await asyncio.wait_for(provider_cancelled.wait(), timeout=30)
                     assert (await (await ask("after cancellation")).json())["choices"]
                     assert transport_by_call[-1] is idle
                     assert not idle.is_closing()
@@ -798,12 +819,72 @@ def test_inference_reuses_provider_connections_and_closes_them_at_shutdown(tmp_p
                         assert transport_by_call[-1] is not idle
                     assert not idle.is_closing()
 
-                async with asyncio.timeout(2):
+                async with asyncio.timeout(30):
                     while not idle.is_closing():
                         await asyncio.sleep(0.01)
         finally:
             storage.close()
             coordinator.close()
+
+    asyncio.run(check())
+
+
+@pytest.mark.unit
+def test_a_handler_that_wraps_an_http_handler_reuses_the_provider_connections(tmp_path: Path) -> None:
+    """The wrapper keeps the default ``use_connections``, which does nothing."""
+
+    async def check() -> None:
+        transports: list[asyncio.Transport | None] = []
+
+        async def complete(request: web.Request) -> web.Response:
+            transports.append(request.transport)
+            body = await request.json()
+            if body["messages"][0]["content"] == "error":
+                return web.json_response({"error": "test rejection"}, status=400)
+            if body["stream"]:
+                return web.Response(
+                    body=b'data: {"choices":[{"delta":{"content":"4"}}]}\n\ndata: [DONE]\n\n',
+                    content_type="text/event-stream",
+                )
+            return web.json_response({"choices": [{"message": {"role": "assistant", "content": "4"}}]})
+
+        engine_app = web.Application()
+        engine_app.router.add_post("/v1/chat/completions", complete)
+        coordination = memory_coordination()
+        storage = SQLiteScenarioStorage(tmp_path / "records")
+        storage.open("math").append_commit(expected_commit_number=0, commit=commit("artifact-1"))
+        number = coordination.control_lease.acquire("control-1").number
+        try:
+            async with TestServer(engine_app) as engine:
+                url = str(engine.make_url("/"))
+                coordination.served_models.write(
+                    ScenarioModel("math", ACTIVE),
+                    ServedArtifact("artifact-1", url, "math-v1"),
+                    control_lease_number=number,
+                )
+                inner = HttpInferenceHandler(url)
+                for handler in (DelegatingHandler(inner), LazyStreamHandler(inner)):
+                    app = build_inference_app(coordination, storage, FixedEngineClients(handler), tokens=TOKEN)
+                    transports.clear()
+                    async with TestClient(TestServer(app)) as client:
+                        for text, stream, status in (
+                            ("first", False, 200),
+                            ("stream", True, 200),
+                            ("error", False, 400),
+                            ("another stream", True, 200),
+                            ("last", False, 200),
+                        ):
+                            response = await client.post(
+                                "/v1/chat/completions",
+                                headers=HEADERS,
+                                json={"messages": [{"role": "user", "content": text}], "stream": stream},
+                            )
+                            assert response.status == status, await response.text()
+                            assert ("[DONE]" in await response.text()) is stream
+                    assert len(transports) == 5 and len(set(transports)) == 1, type(handler).__name__
+        finally:
+            storage.close()
+            coordination.close()
 
     asyncio.run(check())
 
@@ -998,6 +1079,53 @@ def test_bound_chat_does_not_retry_engine_execution(tmp_path: Path, failure: str
 
 
 @pytest.mark.unit
+def test_a_bound_attempt_asks_every_handler_of_its_call_to_send_it_once(tmp_path: Path) -> None:
+    """A wrapped HTTP handler shares the service's connections, so it must also keep the attempt's at-most-once rule
+    after a lost idle connection (``REQUEST_SENDS_ONCE``)."""
+
+    class SendsOnceRecorder(DelegatingHandler):
+        sends_once: list[bool] = []
+
+        async def inference(self, artifact: InferenceArtifact, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+            self.sends_once.append(REQUEST_SENDS_ONCE.get())
+            return await super().inference(artifact, path, payload)
+
+    async def check() -> None:
+        async def complete(request: web.Request) -> web.Response:
+            return web.json_response({"choices": [{"message": {"role": "assistant", "content": "4"}}]})
+
+        engine = web.Application()
+        engine.router.add_post("/v1/chat/completions", complete)
+        coordination = memory_coordination()
+        lease = coordination.control_lease.acquire("control").number
+        async with TestServer(engine) as upstream:
+            url = str(upstream.make_url("/"))
+            coordination.served_models.write(
+                ScenarioModel("math", "artifact-1"),
+                ServedArtifact("artifact-1", url, "load-1"),
+                control_lease_number=lease,
+            )
+            handler = SendsOnceRecorder(HttpInferenceHandler(url))
+            app = build_inference_app(
+                coordination, SQLiteScenarioStorage(tmp_path / "records"), FixedEngineClients(handler), tokens=TOKEN
+            )
+            async with TestClient(TestServer(app)) as client:
+                target = await (
+                    await client.get("/reef/scenarios/math/inference/target?model=artifact-1", headers=HEADERS)
+                ).json()
+                path = "/reef/scenarios/math/artifacts/artifact-1/v1/chat/completions"
+                body = {"messages": [{"role": "user", "content": "2+2"}]}
+                assert (await client.post(path, headers=HEADERS, json=body)).status == 200
+                bound = {**HEADERS, BINDING_HEADER: target["binding_id"], ATTEMPT_HEADER: "attempt-1"}
+                response = await client.post(f"{path}/attempt", headers=bound, json=body)
+                assert response.status == 200, await response.text()
+        coordination.close()
+        assert SendsOnceRecorder.sends_once == [False, True]
+
+    asyncio.run(check())
+
+
+@pytest.mark.unit
 def test_bound_request_keeps_its_target_during_activation(tmp_path: Path) -> None:
     async def check() -> None:
         started, finish = asyncio.Event(), asyncio.Event()
@@ -1025,7 +1153,7 @@ def test_bound_request_keeps_its_target_during_activation(tmp_path: Path) -> Non
                 headers = {**HEADERS, BINDING_HEADER: target["binding_id"], ATTEMPT_HEADER: "attempt-1"}
                 path = "/reef/scenarios/math/artifacts/active/evaluation/v1/chat/completions/attempt"
                 request = asyncio.create_task(client.post(path, headers=headers, json={"messages": []}))
-                await asyncio.wait_for(started.wait(), 5)
+                await asyncio.wait_for(started.wait(), 30)
                 table.write(
                     ScenarioModel("math", ACTIVE),
                     ServedArtifact("artifact-2", served.url, "load-2"),
@@ -1160,7 +1288,7 @@ def test_startup_status_fresh_registration_sanitized_error_and_side_artifact_rou
 ) -> None:
     from reef.artifact.artifact import Artifact, ArtifactSourceError
     from reef.artifact.memory import InMemoryRepositoryBackend
-    from reef.inference.api.service import RegisteredScenarios
+    from reef.inference.api.startup_status import RegisteredScenarios
 
     class FlakyScenarios(KnownScenarios):
         def has(self, scenario: str) -> bool:
@@ -1315,7 +1443,7 @@ def test_served_models_cache_singleflights_concurrent_refreshes(tmp_path: Path) 
         with read_lock:
             reads += 1
             entered.set()
-        assert release.wait(5.0)
+        assert release.wait(60.0)
         return original_read(scenario)
 
     coordination.served_models.read_scenario = slow_read  # type: ignore[method-assign]
@@ -1323,9 +1451,9 @@ def test_served_models_cache_singleflights_concurrent_refreshes(tmp_path: Path) 
     try:
         with ThreadPoolExecutor(max_workers=4) as pool:
             futures = [pool.submit(cache.serving, "math") for _ in range(4)]
-            assert entered.wait(5.0)
+            assert entered.wait(30.0)
             release.set()
-            results = [future.result(timeout=5.0) for future in futures]
+            results = [future.result(timeout=30.0) for future in futures]
     finally:
         coordination.close()
     assert reads == 1

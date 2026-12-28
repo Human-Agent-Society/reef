@@ -17,8 +17,8 @@ from reef.train.slime_backend.launch import SlimeDeployment
 
 ROOT = Path(__file__).resolve().parents[2]
 SERVICE_CONFIGS = (
-    "recipes/basic/local-sglang.yaml",
-    "recipes/basic/external-provider.yaml",
+    "recipes/basic/examples/arithmetic/serve-sglang.yaml",
+    "recipes/basic/examples/arithmetic/serve.yaml",
     "recipes/openclawrl/examples/openclawrl/serve.yaml",
     "recipes/sao/examples/imo_answerbench/serve.yaml",
     "recipes/beta/autoenvscaling/examples/tmax_seeds/serve.yaml",

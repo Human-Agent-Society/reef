@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
+
 import pytest
 
 from reef.core.reasoning import ClosingTagWarning, ReasoningStreamSplitter, is_reasoning_pre_opened, split_reasoning
@@ -21,155 +23,25 @@ TEMPLATE_TAILS = {
     "Qwen3-8B": ("<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n", NEUTRAL),
     "GLM-4.5": ("[gMASK]<sop><|user|>\nhi<|assistant|>", NEUTRAL),
 }
-# The split of each reply case in a reply that starts in reasoning (True) and in one that does not (False).
-REPLY_SPLITS = {
-    "plan</think>answer": {True: ("plan", "answer"), False: ("", "plan</think>answer")},
-    "<think>plan</think>answer": {True: ("plan", "answer"), False: ("plan", "answer")},
-    "answer": {True: ("answer", ""), False: ("", "answer")},
-    "<think>plan": {True: ("plan", ""), False: ("plan", "")},
-}
-
-
-def streamed_split(reply: str, offset: int, *, pre_opened: bool) -> tuple[str, str]:
-    """The reasoning and the answer that a stream of ``reply`` in two chunks, divided at ``offset``, gives."""
-    splitter = ReasoningStreamSplitter(enabled=True, force_reasoning=pre_opened)
-    parts = splitter.feed(reply[:offset]) + splitter.feed(reply[offset:]) + splitter.finish()
-    reasoning = "".join(value for kind, value in parts if kind == "thinking").strip()
-    return reasoning, "".join(value for kind, value in parts if kind == "text")
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize(
-    ("text", "pre_opened", "split"),
-    [
-        ("plan</think>\n\nanswer", True, ("plan", "answer")),
-        ("<think>plan</think>answer", False, ("plan", "answer")),
-        ("<think><think> plan\n</think>answer", False, ("plan", "answer")),
-        # Without an opening tag or a pre-opened prompt, a closing tag is answer text, as SGLang's Qwen3 parser reads it.
-        ("plan</think>answer", False, ("", "plan</think>answer")),
-        ("plan<tool_call>{}", True, ("plan", "<tool_call>{}")),
-        ("cut off while thinking", True, ("cut off while thinking", "")),
-        ("answer", False, ("", "answer")),
-    ],
-)
-def test_the_reasoning_split_follows_sglangs_qwen3_parser(text, pre_opened, split) -> None:
-    assert split_reasoning(text, pre_opened=pre_opened) == split
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("deltas", "force_reasoning", "parts"),
-    [
-        (["<thi", "nk>a", "</th", "ink>\n\nb"], False, [("thinking", "a"), ("text", "b")]),
-        (["<think>a</think>b"], True, [("thinking", "a"), ("text", "b")]),
-        (["<think><think>a</think>b"], False, [("thinking", "a"), ("text", "b")]),
-        (["<think><thi", "nk>a", "</think>b"], True, [("thinking", "a"), ("text", "b")]),
-        (["a", "<tool_", "call>x"], True, [("thinking", "a"), ("text", "<tool_call>x")]),
-        (["still thin", "king"], True, [("thinking", "still thin"), ("thinking", "king")]),
-        (["plain ", "text"], False, [("text", "plain "), ("text", "text")]),
-    ],
-)
-def test_reasoning_stream_split_follows_sglang_qwen3_parser(deltas, force_reasoning, parts) -> None:
-    splitter = ReasoningStreamSplitter(enabled=True, force_reasoning=force_reasoning)
-    streamed = [part for delta in deltas for part in splitter.feed(delta)]
-    assert [*streamed, *splitter.finish()] == parts
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("force_reasoning", [False, True])
-@pytest.mark.parametrize(
-    ("reply", "expected"),
-    [
-        ("\n<think>work</think>answer", ("work", "answer")),
-        (" \t<think> \n<think>work</think>\n   answer", ("work", "   answer")),
-        ("\n<think></think>\nanswer", ("", "answer")),
-        ("\n<think>unfinished", ("unfinished", "")),
-        ("", ("", "")),
-        ("\n  ", None),
-        ("\n <thi", None),
-        ("\n <thing>literal", None),
-        ("\n   ordinary answer", None),
-    ],
-)
-def test_leading_whitespace_preserves_reasoning_and_literal_answer_text(reply, expected, force_reasoning) -> None:
-    if expected is None:
-        expected = (reply.strip(), "") if force_reasoning else ("", reply)
-    assert split_reasoning(reply, pre_opened=force_reasoning) == expected
-    for offset in range(len(reply) + 1):
-        assert streamed_split(reply, offset, pre_opened=force_reasoning) == expected, offset
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("pre_opened", [False, True])
-@pytest.mark.parametrize("reply", ["plan</think>answer", "\nplan </think>\n\nanswer", "plan<tool_call>{}", "answer"])
-def test_a_reply_without_an_opening_tag_splits_the_same_buffered_and_streamed(reply, pre_opened):
-    expected = split_reasoning(reply, pre_opened=pre_opened)
-    for offset in range(len(reply) + 1):
-        assert streamed_split(reply, offset, pre_opened=pre_opened) == expected, offset
-
-
-def test_a_plain_answer_streams_before_it_finishes():
-    splitter = ReasoningStreamSplitter(enabled=True, force_reasoning=False)
-    assert splitter.feed("Hello") == [("text", "Hello")]
-    assert splitter.feed(" world") == [("text", " world")]
-
-
-@pytest.mark.parametrize(
-    ("reply", "expected"),
-    [
-        ("Use <think> literally.", ("", "Use <think> literally.")),
-        ("<think>plan<tool_call>args</think>end", ("plan", "<tool_call>args</think>end")),
-        ("answer<tool_call>{}", ("", "answer<tool_call>{}")),
-    ],
-)
-def test_reasoning_boundaries_agree_for_every_chunk_split(reply, expected):
-    assert split_reasoning(reply, pre_opened=False) == expected
-    for offset in range(len(reply) + 1):
-        assert streamed_split(reply, offset, pre_opened=False) == expected, offset
-
-
-@pytest.mark.unit
-def test_an_opening_reasoning_tag_split_after_whitespace_leaks_no_answer_text() -> None:
-    splitter = ReasoningStreamSplitter(enabled=True, force_reasoning=False)
-    for fragment in ["\n "] * 32:
-        assert splitter.feed(fragment) == []
-    assert splitter.feed("<thi") == []
-    assert splitter.feed("nk>") == []
-    for fragment in ["\t"] * 32:
-        assert splitter.feed(fragment) == []
-    assert splitter.feed("<thi") == []
-    assert splitter.feed("nk>work") == [("thinking", "work")]
-    assert splitter.feed("</think>answer") == [("text", "answer")]
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("reply", list(REPLY_SPLITS))
 @pytest.mark.parametrize("model", list(TEMPLATE_TAILS))
-def test_each_template_state_splits_each_reply_the_same_buffered_and_streamed(model, reply) -> None:
+def test_the_end_of_the_prompt_decides_whether_the_reply_starts_in_reasoning(model: str) -> None:
     tail, state = TEMPLATE_TAILS[model]
-    pre_opened = is_reasoning_pre_opened(tail)
-    assert pre_opened is (state == PRE_OPENED)
-    expected = REPLY_SPLITS[reply][pre_opened]
-    assert split_reasoning(reply, pre_opened=pre_opened) == expected
-    for offset in range(len(reply) + 1):
-        assert streamed_split(reply, offset, pre_opened=pre_opened) == expected, offset
-
-
-# Prompt ends rendered with ``continue_final_message``. Qwen3's template renders an open or a plain prefill after an
-# empty think block, so the prompt's end cannot show whether the prefill left <think> open. Qwen3 moves a closed
-# prefill's reasoning out of the message, which transformers refuses; GLM-4.7 keeps it as it is.
-PREFILL_RENDERS = {
-    "<think>\nLet me check the": "assistant\n<think>\n\n</think>\n\n<think>\nLet me check the",
-    "<think>a</think>The": "<|user|>hi<|assistant|><think>a</think>The",
-    "Sure": "assistant\n<think>\n\n</think>\n\nSure",
-}
+    assert is_reasoning_pre_opened(tail) is (state == PRE_OPENED)
 
 
 @pytest.mark.unit
 @pytest.mark.parametrize(
     ("prefill", "tail", "pre_opened"),
     [
-        *[(prefill, tail, prefill.startswith("<think>\n")) for prefill, tail in PREFILL_RENDERS.items()],
+        # Qwen3's template renders an open or a plain prefill after an empty think block, so the prompt's end cannot
+        # show whether the prefill left <think> open.
+        ("<think>\nLet me check the", "assistant\n<think>\n\n</think>\n\n<think>\nLet me check the", True),
+        ("Sure", "assistant\n<think>\n\n</think>\n\nSure", False),
+        # GLM-4.7 keeps a closed prefill's reasoning as it is.
+        ("<think>a</think>The", "<|user|>hi<|assistant|><think>a</think>The", False),
         ("<think>", "assistant\n<think>", True),
         ("</think>", "assistant\n</think>", False),
         ("<think>a</think>b<think>c", "c", True),
@@ -183,27 +55,73 @@ def test_an_assistant_prefill_with_a_think_tag_decides_whether_the_reply_starts_
     assert is_reasoning_pre_opened(tail, prefill=prefill) is pre_opened
 
 
+def streamed_split(deltas: Iterable[str], *, pre_opened: bool) -> tuple[str, str]:
+    """The reasoning and the answer that a stream of ``deltas`` gives."""
+    splitter = ReasoningStreamSplitter(enabled=True, force_reasoning=pre_opened)
+    parts = [*(part for delta in deltas for part in splitter.feed(delta)), *splitter.finish()]
+    reasoning = "".join(value for kind, value in parts if kind == "thinking").strip()
+    return reasoning, "".join(value for kind, value in parts if kind == "text")
+
+
 @pytest.mark.unit
-@pytest.mark.parametrize("reply", [" x</think>answer", " x", "plan<tool_call>{}", "<think>plan</think>answer"])
-@pytest.mark.parametrize("prefill", list(PREFILL_RENDERS))
-def test_chunk_boundaries_agree_after_each_prefill(prefill, reply) -> None:
-    pre_opened = is_reasoning_pre_opened(PREFILL_RENDERS[prefill], prefill=prefill)
-    assert pre_opened is (prefill == "<think>\nLet me check the"), "only the open prefill starts in reasoning"
-    expected = split_reasoning(reply, pre_opened=pre_opened)
-    if pre_opened:
-        assert (
-            expected
-            == {
-                " x</think>answer": ("x", "answer"),
-                " x": ("x", ""),
-                "plan<tool_call>{}": ("plan", "<tool_call>{}"),
-                "<think>plan</think>answer": ("plan", "answer"),
-            }[reply]
-        )
-    elif reply != "<think>plan</think>answer":
-        assert expected == ("", reply)
+@pytest.mark.parametrize("pre_opened", [False, True])
+@pytest.mark.parametrize(
+    ("reply", "split"),
+    [
+        ("<think>plan</think>answer", ("plan", "answer")),
+        ("<think><think> plan\n</think>answer", ("plan", "answer")),
+        ("\n<think>plan</think>\n\nanswer", ("plan", "answer")),
+        (" \t<think> \n<think>plan</think>\n   answer", ("plan", "   answer")),
+        ("\n<think></think>\nanswer", ("", "answer")),
+        ("\n<think>unfinished", ("unfinished", "")),
+        ("<think>plan<tool_call>args</think>end", ("plan", "<tool_call>args</think>end")),
+        ("", ("", "")),
+        # Without an opening tag, a reply that did not start in reasoning is all answer, as SGLang's Qwen3 parser
+        # reads it. The split here is the one of a reply that started in reasoning.
+        ("plan</think>answer", ("plan", "answer")),
+        ("\nplan </think>\n\nanswer", ("plan", "answer")),
+        ("plan<tool_call>{}", ("plan", "<tool_call>{}")),
+        ("answer", ("answer", "")),
+        ("Use <think> literally.", ("Use <think> literally.", "")),
+        ("\n   ordinary answer", ("ordinary answer", "")),
+        ("\n  ", ("", "")),
+        ("\n <thi", ("<thi", "")),
+        ("\n <thing>literal", ("<thing>literal", "")),
+    ],
+)
+def test_a_reply_splits_the_same_whole_and_in_any_chunks(reply: str, split: tuple[str, str], pre_opened: bool) -> None:
+    expected = split if pre_opened or reply.lstrip().startswith("<think>") else ("", reply)
+    assert split_reasoning(reply, pre_opened=pre_opened) == expected
+    assert streamed_split(reply, pre_opened=pre_opened) == expected, "one character at a time"
     for offset in range(len(reply) + 1):
-        assert streamed_split(reply, offset, pre_opened=pre_opened) == expected, offset
+        assert streamed_split((reply[:offset], reply[offset:]), pre_opened=pre_opened) == expected, offset
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("pre_opened", "deltas"),
+    [
+        (False, [("Hello", ("text", "Hello")), (" world", ("text", " world"))]),
+        (True, [("still thin", ("thinking", "still thin")), ("king</th", ("thinking", "king"))]),
+        (True, [("a", ("thinking", "a")), ("<tool_", None), ("call>x", ("text", "<tool_call>x"))]),
+        (
+            False,
+            [
+                ("\n ", None),
+                ("<thi", None),
+                ("nk>", None),
+                ("\t<think>b", ("thinking", "b")),
+                ("</think>answer", ("text", "answer")),
+            ],
+        ),
+    ],
+)
+def test_a_piece_streams_as_soon_as_its_kind_is_known(
+    pre_opened: bool, deltas: list[tuple[str, tuple[str, str] | None]]
+) -> None:
+    splitter = ReasoningStreamSplitter(enabled=True, force_reasoning=pre_opened)
+    for delta, piece in deltas:
+        assert splitter.feed(delta) == ([] if piece is None else [piece]), delta
 
 
 @pytest.mark.unit

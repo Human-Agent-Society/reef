@@ -43,8 +43,8 @@ Build a learning method
 
 - `Write a recipe <../developer-guide/write-a-recipe.rst>`__ to decide which runs train and which version serves.
 - `Write an algorithm <../developer-guide/write-an-algorithm.rst>`__ to change how the model learns from them.
-- `Python protocols <../reference/python-protocols.rst>`__ gives the Python types of reports, samples and jobs, with
-  examples that run without a server.
+- `Python protocols <../reference/python-protocols.rst>`__ gives the Python types that an algorithm reads: a job and its
+  samples.
 
 Look things up
 --------------

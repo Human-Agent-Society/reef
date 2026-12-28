@@ -15,7 +15,7 @@ import json
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Any, ClassVar, Generic, Self, TypeVar
+from typing import ClassVar, Generic, Self, TypeVar
 
 from reef.core.messages import (
     DeclarativeMessage,
@@ -36,19 +36,14 @@ from reef.protocol.samples import SAMPLE_KINDS
 from reef.protocol.training import TrainingSource
 
 
-def job_id_for(backend: str, start: str, data_identity: object, parameters: Mapping[str, Any]) -> str:
-    """The ID of a job: a hash of its backend, start, data and parameters, so a retry gets the same ID.
+def request_job_id(backend: str, scenario: str, component: str | None, request_id: str) -> str:
+    """The ID of the one job that trains the request ``request_id`` of ``scenario`` for its component ``component``.
 
-    ``data_identity`` is a JSON value that names the data, not the job data's
-    process-local number: a reload numbers the same rows again.
+    The start, the data and the parameters are not in it: they can change between two submissions of the request, and
+    the request still has one job.
     """
-    encoded = json.dumps(
-        {"backend": backend, "start": start, "data": data_identity, "parameters": dict(parameters)},
-        allow_nan=False,
-        separators=(",", ":"),
-        sort_keys=True,
-    ).encode()
-    return hashlib.sha256(encoded).hexdigest()
+    identity = {"backend": backend, "scenario": scenario, "component": component, "request_id": request_id}
+    return hashlib.sha256(json.dumps(identity, separators=(",", ":"), sort_keys=True).encode()).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -64,7 +59,7 @@ class JobRequestSummary(Message):
       null reads as ``{}``.
 
     Purpose: control makes it in ``JobQueueComponent.submit`` from the request's item; the job listing (``job_json``)
-    shows it, and the training manager and ``cancel_request_jobs`` read its ``id``.
+    shows it, and ``cancel_request_jobs`` reads its ``id``.
     """
 
     id: str
@@ -139,9 +134,9 @@ class JobPayload(Message):
       ``"task"``, or null for data without samples). Each of these keys must be present.
     - ``parameters`` (object): the job's training parameters.
     - ``sources`` (list of object): the request's selectors (kind, name and scenario when applicable) with a
-      positive ``count`` each. Absent for automatic jobs, old jobs and requests with no samples.
+      positive ``count`` each. Absent for old jobs and requests with no samples.
     - ``request`` (object, a ``JobRequestSummary``, or null): the training request that the job trains; null for a job
-      that the training mode ``auto`` made without a request, and in a job check. Missing reads as null.
+      that an older Reef made without a request, and in a job check. Missing reads as null.
     - ``component`` (string or null): the non-empty name of the scenario component that the job trains. Missing reads
       as null.
     - ``previous_job_id`` (string or null): the non-empty ID of the last job whose end the trainer committed. Missing
@@ -342,7 +337,7 @@ class JobCheckPayload(Message):
     JSON keys:
 
     - ``check`` (string): always ``"job"``.
-    - ``job_id`` (string): the non-empty ID of the job, also in the item's ID ``job:<job ID>``.
+    - ``job_id`` (string): the non-empty ID of the job, also in the item's ID (``item_id``).
     - ``job`` (object, a ``JobPayload``): the job, whose ``request`` control leaves null.
 
     Purpose: control asks it in ``JobQueueComponent.submit`` before it adds the job; the training service's
@@ -359,6 +354,15 @@ class JobCheckPayload(Message):
             raise MessageError("job_id must be a non-empty string")
         if not isinstance(self.job, JobPayload):
             raise MessageError("job must be a JobPayload")
+
+    @property
+    def item_id(self) -> str:
+        """The ID of the check's queue item: ``job:<job ID>:<hash of the job>``. The job of a request keeps its ID when
+        its start or its parameters change before a component accepts it, and the changed job needs its own answer.
+        The hash takes the data's ``key``, which names its content, and not the place of the directory."""
+        job = {**self.job.to_json(), "data": self.job.data["key"]}
+        encoded = json.dumps(job, separators=(",", ":"), sort_keys=True).encode()
+        return f"job:{self.job_id}:{hashlib.sha256(encoded).hexdigest()}"
 
     @classmethod
     def of(cls, job: JobSource) -> JobCheckPayload:

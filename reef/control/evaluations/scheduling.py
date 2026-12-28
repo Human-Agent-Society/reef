@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 
 from reef.control.evaluation_progress import (
+    archived_attempt_metadata,
     planned_rollout,
     rollout_cancelled,
     rollout_parked,
@@ -96,7 +97,7 @@ def queue_waiting_rollouts(
             EVALUATIONS_QUEUE,
             item.id,
             keep_deferrals=rollout_parked(item),
-            metadata={RETRY_WAIT_METADATA: False},
+            metadata={RETRY_WAIT_METADATA: False, **archived_attempt_metadata(item)},
         )
     # A ready rollout that the limit holds back leaves no place, so the next settle queues it first. A
     # rollout whose template builds again keeps no place, so the ready tasks' rollouts can start.
@@ -108,13 +109,21 @@ def queue_waiting_rollouts(
         # A template that builds slowly holds one of these places only: the window moves on as the
         # rollouts of the other tasks go to the queue.
         tasks = list(dict.fromkeys(position // per_task for position in missing))
+        new_templates: list[NewWork] = []
+        new_indices: list[int] = []
         for index in tasks[:TEMPLATE_TASKS_AHEAD]:
             template = templates.get(index)
             if template is None:
                 task = planned_rollout(first, request, index, 0)
-                templates[index] = queue.append(template_work(task))
+                new_templates.append(template_work(task))
+                new_indices.append(index)
             elif rollout_cancelled(template):
                 templates[index] = queue.retry(EVALUATIONS_QUEUE, template.id) or template
+        if new_templates:
+            appended = (
+                (queue.append(new_templates[0]),) if len(new_templates) == 1 else queue.append_many(new_templates)
+            )
+            templates.update(zip(new_indices, appended, strict=True))
     batch: list[NewWork] = []
     for position in missing:
         if len(batch) >= free:
@@ -133,10 +142,13 @@ def apply_admission(
     queue: WorkQueue, admission: RolloutAdmission, template_work_items: Sequence[NewWork | WorkItem]
 ) -> None:
     """Publish prepared templates, mark blocked retries and then start ready retries under the scenario lock."""
+    new_templates = [work for work in template_work_items if isinstance(work, NewWork)]
+    if len(new_templates) == 1:
+        queue.append(new_templates[0])
+    elif new_templates:
+        queue.append_many(new_templates)
     for work in template_work_items:
-        if isinstance(work, NewWork):
-            queue.append(work)
-        else:
+        if not isinstance(work, NewWork):
             queue.retry(EVALUATIONS_QUEUE, work.id)
     for item in admission.waiting:
         # A chosen rollout starts its capacity wait from zero, even after a previous deferral.
@@ -144,4 +156,4 @@ def apply_admission(
             queue.write_metadata(EVALUATIONS_QUEUE, item.id, DEFERRED_ATTEMPTS, 0)
         queue.write_metadata(EVALUATIONS_QUEUE, item.id, RETRY_WAIT_METADATA, True)
     for item in admission.runnable:
-        queue.retry(EVALUATIONS_QUEUE, item.id)
+        queue.retry(EVALUATIONS_QUEUE, item.id, metadata=archived_attempt_metadata(item) or None)

@@ -2,8 +2,8 @@ HTTP API: evaluation
 ====================
 
 An evaluation runs Harbor tasks and scores the results. A **rollout** is one run of one task in a sandbox. What the
-scenario serves does not change while an evaluation runs. When it ends, the activation rule of the scenario can activate
-the evaluated artifact.
+scenario serves does not change while an evaluation runs. When it ends, the `activation rule
+<http-api-scenarios.rst#activation-rules>`__ of the scenario can activate the evaluated artifact.
 
 The headers, the form of an error and the common errors are in `HTTP API <http-api.rst>`__. Reads send ``Cache-Control:
 no-store``.
@@ -130,10 +130,18 @@ Starts an evaluation and returns at once. `Read an evaluation`_ gives its state 
 
    ``start_id`` : string
        An idempotency key of at most 256 characters. The same body returns the same evaluation, also after a restart.
-       IDs that start with ``recipe:`` are reserved for recipes.
+       IDs that start with ``recipe:`` are reserved for recipes. The ``labels`` are part of the body.
+
+   ``labels`` : object : {}
+       Your own names and values, such as ``{"title": "Nightly math", "team": "evals"}``. At most 16. A name has 1 to 64
+       lowercase letters, digits, ``_``, ``.`` or ``-``, with a letter or a digit first. A value is one line of 1 to 256
+       characters, not all spaces and without a control character such as a tab. Reef returns the labels and does not
+       read them. It does not check that they are true, so do not use a label to decide who may do something. They
+       cannot change after the start.
 
 ``supersede_older`` is a field of automatic evaluations only (``artifact_evaluation`` of `POST .../update
-<http-api-scenarios.rst#post-reef-scenarios-scenario-update>`__). Here, Reef refuses it with 400.
+<http-api-scenarios.rst#post-reef-scenarios-scenario-update>`__). Here, Reef refuses it with 400. An automatic
+evaluation takes no ``labels``.
 
 An evaluation without an artifact takes no ``component``, ``serving_config`` or ``stop_when_decided``. With ``oracle``
 or ``nop``, it takes no ``log_probs`` either.
@@ -169,10 +177,11 @@ or ``nop``, it takes no ``log_probs`` either.
        Why it failed.
 
    ``recipe_call`` : object or null
-       ``{trainer, call_id}`` when a recipe started it; null for a client and for an automatic evaluation. ``trainer``
-       is the key of the trainer whose recipe asked for it (``StartEvaluation``), empty for the only trainer of a
-       scenario, and ``call_id`` the ID of that decision. For a script of a recipe round, ``trainer`` is
-       ``round/<component>``. A client cannot set it.
+       ``{trainer, call_id}`` when a script of a recipe round started it; null for a client and for an automatic
+       evaluation. ``trainer`` is ``round/<component>``, and ``call_id`` the ID of the call. A client cannot set it.
+
+   ``labels`` : object
+       The labels of the request, ``{}`` without any.
 
 **Errors:**
 
@@ -207,7 +216,7 @@ or ``nop``, it takes no ``log_probs`` either.
                    "task_names": ["sum-391"], "rollouts_per_task": 2, "sandbox": "docker", "max_concurrent_rollouts": null,
                    "max_failed_fraction": null, "collection": null, "log_probs": false},
        "created_at": 1767000000.0, "finished_at": null, "policy_evaluation": null, "mean_score": null,
-       "benchmark_scores": [], "error": null, "recipe_call": null}
+       "benchmark_scores": [], "error": null, "recipe_call": null, "labels": {}}
 
 Harnesses
 ~~~~~~~~~
@@ -332,18 +341,23 @@ package, inside the ZIP:
 
 .. code:: json
 
-   {"deps": ["rg"]}
+   {"deps": ["rg", "python3"]}
 
 .. container:: config
 
    ``deps`` : list : required
-       Distinct names of supported commands. ``rg`` is the only one: ripgrep from ``@vscode/ripgrep`` 1.18.0, for Linux
-       x64 and arm64.
+       Distinct names of supported commands, for Linux x64 and arm64:
+
+       - ``rg``: ripgrep from ``@vscode/ripgrep`` 1.18.0.
+       - ``python3``: the standalone CPython 3.12 of ``python-build-standalone``. The agent gets it only when the image
+         has no ``python3`` of version 3.7 or later, so an image keeps its own Python and packages.
 
 - The file has at most 4 KiB and no other key.
 - The command is on the ``PATH`` of the agent. Services and verifiers keep their own ``PATH``.
-- The worker downloads the pinned build from ``registry.npmjs.org`` when its cache does not have it, checks the SHA-256,
-  and uploads the binary through Harbor. The sandbox needs no network access for this step.
+- The worker downloads the pinned build from ``registry.npmjs.org`` or ``github.com`` when its cache does not have it,
+  checks the SHA-256, and uploads it through Harbor. The sandbox needs no network access for this step.
+- A stdio MCP server of a task whose command is ``python3`` needs no entry here. When the image has no such Python, Reef
+  starts the server with the standalone one, which stays off the ``PATH`` of the agent.
 - An adapter can set ``deps: [rg]`` in ``adapter.yaml``. An artifact can add tools, but cannot remove those of the
   adapter. OpenCode includes ``rg`` by default.
 - For an artifact with tools of its own, ``policy_evaluation.harness.plugin`` includes ``reef-deps.json``. The adapter
@@ -679,7 +693,7 @@ In progress that an older Reef kept, ``failed_by_cause`` is null, and ``trial_en
                    "task_names": ["sum-391"], "rollouts_per_task": 2, "sandbox": "docker", "max_concurrent_rollouts": null,
                    "max_failed_fraction": null, "collection": null, "log_probs": false},
        "created_at": 1767000000.0, "finished_at": null, "policy_evaluation": null, "mean_score": null,
-       "benchmark_scores": [], "error": null, "recipe_call": null,
+       "benchmark_scores": [], "error": null, "recipe_call": null, "labels": {},
        "progress": {"total": 2, "ended": 1, "scored": 1, "failed": 0, "failed_by_cause": {}, "scored_share": 0.5,
                     "cancelled": 0, "running": 1, "trial_end_known": 1, "timed_out": 0, "truncated": 0, "mean_score": 1.0,
                     "eta_seconds": 340.0, "benchmarks": []}}
@@ -747,8 +761,16 @@ Each rollout has:
    ``attempt_count``, ``stopped_attempt_count``, ``deferred_attempt_count`` : integer
        Its attempts, those that a stop ended, and those that found no sandbox capacity.
 
-   ``started_at``, ``ended_at`` : number or null
-       Unix seconds.
+   ``attempts`` : list
+       One entry per attempt from ``1`` to ``attempt_count`` (empty before the rollout starts or after the queue no
+       longer holds it). Each entry has ``attempt``, ``outcome`` (``running``, ``finished``, ``failed``, ``deferred``,
+       ``handed_back``, ``stopped``, ``lease_expired``, ``cancelled`` or ``unknown`` for an unrecorded attempt from an
+       older Reef), ``error``, ``cause``, ``score``, ``trial_exception``, ``started_at`` and ``ended_at``. Unless
+       ``calls=false``, each entry also includes ``calls`` and ``verifier_calls`` for that attempt.
+
+   ``started_at``, ``attempt_started_at``, ``ended_at`` : number or null
+       Unix seconds. ``started_at`` is when the first non-given-back attempt started (null while only deferred or
+       stopped attempts have run); ``attempt_started_at`` is when attempt ``attempt_count`` was taken.
 
    ``score`` : number, string or null
        Null until it ends; ``"failed"`` when the scoring failed.
@@ -807,7 +829,12 @@ Each total of calls is ``{count, failed, prompt_tokens, completion_tokens}``, or
       {"scenario": "my-agent", "evaluation_id": "9f86d081884c4d659a2feaa0c55ad015",
        "rollouts": [
          {"task": "sum-391", "task_index": 0, "repeat": 0, "state": "finished", "attempt_count": 1,
-          "stopped_attempt_count": 0, "deferred_attempt_count": 0, "started_at": 1767000010.0, "ended_at": 1767000350.0,
+          "stopped_attempt_count": 0, "deferred_attempt_count": 0,
+          "attempts": [{"attempt": 1, "outcome": "finished", "error": null, "cause": null, "score": 1.0,
+                        "trial_exception": null, "started_at": 1767000010.0, "ended_at": 1767000350.0,
+                        "calls": {"count": 14, "failed": 0, "prompt_tokens": 81240, "completion_tokens": 5312},
+                        "verifier_calls": null}],
+          "started_at": 1767000010.0, "attempt_started_at": 1767000010.0, "ended_at": 1767000350.0,
           "score": 1.0, "outcome": "scored", "rewards": {"reward": 1.0}, "error": null, "cause": null,
           "trial_exception": null, "truncated_calls": 0,
           "latest_calls": {"count": 14, "failed": 0, "prompt_tokens": 81240, "completion_tokens": 5312},
@@ -932,12 +959,15 @@ List a rollout's calls
 Lists the model calls of a rollout without their bodies, by attempt and by the time they ended. An agent call appears
 when it ends, a verifier call after its attempt.
 
-**Request:** no body. Query parameter:
+**Request:** no body. Query parameters:
 
 .. container:: config
 
    ``caller`` : string : agent
-       ``agent`` or ``verifier``.
+       ``agent`` or ``verifier`` (`Calls that a verifier writes`_).
+
+   ``conversations`` : boolean : false
+       Whether each call has its ``conversation``.
 
 **Response:** 200 with ``scenario``, ``evaluation_id``, ``task_index``, ``repeat`` and ``calls``. A call has:
 
@@ -976,12 +1006,17 @@ when it ends, a verifier call after its attempt.
    ``tool_calls`` : integer or null
        The tool calls of the reply.
 
+   ``conversation`` : integer or null
+       The number of its conversation in the attempt, from 0, as in `Build a rollout's trajectories`_. Null for a call
+       that failed or that a retry replaced. Only with ``conversations=true``. The number of a call can change while
+       the rollout runs.
+
 **Errors:**
 
 .. container:: errors
 
    400
-       Another ``caller``, or a path number that is not an integer.
+       Another ``caller`` or ``conversations``, or a path number that is not an integer.
    404
        An unknown evaluation.
 
@@ -1057,6 +1092,63 @@ Reads one call with its request and its response.
        "response": {"choices": [{"message": {"role": "assistant", "content": "I run them now."},
                                  "finish_reason": "stop"}]}}
 
+Calls that a verifier writes
+----------------------------
+
+The verifier of a task can ask a model of its own, such as a judge. Reef does not see these calls. To show them with the
+rollout, the verifier writes them to ``/logs/verifier/judge/``. Both files are optional:
+
+- ``calls.jsonl`` holds one JSON object on each line, in the order in which the calls ended.
+- ``trajectory*.json`` holds one ATIF document in each file, such as the trajectory of a judge that is an agent.
+
+Reef reads the files after each attempt, also when the verifier failed. They are for people to read and never change
+the score. Reef does not find the files of a task with ``[[steps]]``: Harbor moves them to a directory of each step.
+
+A line of ``calls.jsonl`` has these keys. Reef ignores other keys:
+
+.. container:: config
+
+   ``request`` : object : required
+       The JSON body that the verifier sent.
+
+   ``response`` : object or null : null
+       The JSON body that it got, also of an error. For an answer that is no JSON object, write ``{"raw": "<text>"}``.
+
+   ``started_at`` : number : required
+       When the call started, in Unix seconds.
+
+   ``duration_s`` : number : required
+       How long it took, in seconds from 0.
+
+   ``status`` : integer : 200
+       The HTTP status of the answer, from 100.
+
+   ``path`` : string : /v1/chat/completions
+       The path of the model API. It says how Reef reads the reply and the token counts.
+
+   ``label`` : string or null : null
+       A name for the reader, of 1 to 200 characters, such as ``judge:quality``.
+
+.. container:: example
+
+   .. code:: json
+
+      {"request": {"model": "judge", "messages": [{"role": "user", "content": "Grade the answer from 1 to 5."}]},
+       "response": {"choices": [{"index": 0, "message": {"role": "assistant", "content": "4"}, "finish_reason": "stop"}]},
+       "started_at": 1767000120.5, "duration_s": 1.4, "status": 200, "label": "judge:quality"}
+
+Write each object on one line. Escape every character that is not ASCII, as ``json.dumps`` of Python does by default.
+Reef also ends a line at some other characters, such as U+2028. It cannot keep a call with a lone surrogate, such as
+``"\ud83d"``.
+
+Reef reads at most 32 MiB of these files for each attempt, ``calls.jsonl`` first and then the trajectory files by name.
+It keeps at most 2000 calls. It skips these, and logs their number:
+
+- a line that is no such call, and each call after the first 2000;
+- a file that is larger than what is left of the 32 MiB, as a whole;
+- a trajectory file that is no ATIF document;
+- a symbolic link.
+
 Build a rollout's trajectories
 ------------------------------
 
@@ -1069,16 +1161,22 @@ Build a rollout's trajectories
 Builds the ATIF trajectories of a rollout from its calls with status 200. A call continues a conversation when its
 messages start with all messages of an earlier call. A retry that replaced a call drops the replaced one.
 
-**Request:** no body. Query parameter:
+**Request:** no body. Query parameters:
 
 .. container:: config
 
    ``caller`` : string : agent
        ``agent`` or ``verifier``.
 
+   ``attempt``, ``conversation`` : integer
+       Build only this conversation of this attempt. Give both or neither. `List a rollout's calls`_ with
+       ``conversations=true`` gives the numbers. Use them for a rollout with many calls: the whole answer grows with
+       its calls.
+
 **Response:** 200 with ``scenario``, ``evaluation_id``, ``task_index``, ``repeat`` and ``trajectories``, by attempt and
-conversation. The list is empty when the queue no longer holds the rollout. With ``caller=verifier``, the trajectory
-files that the verifier of an attempt wrote come before its calls. Each trajectory has these fields in ``extra.reef``:
+conversation. The list is empty when the queue no longer holds the rollout, or when the attempt has no such
+conversation. With ``caller=verifier``, the trajectory files that the verifier of an attempt wrote come before its
+calls; a read of one conversation leaves these files out. Each trajectory has these fields in ``extra.reef``:
 
 .. container:: config
 
@@ -1118,7 +1216,8 @@ files that the verifier of an attempt wrote come before its calls. Each trajecto
 .. container:: errors
 
    400
-       Another ``caller``, or a path number that is not an integer.
+       Another ``caller``, a path number that is not an integer, or an ``attempt`` below 1, a ``conversation`` below 0
+       or one of them without the other.
    404
        An unknown evaluation.
 
@@ -1226,18 +1325,30 @@ the activation rule of the scenario applies.
        ``true`` also runs the rollouts again that scored after their agent ran out of time (``AgentTimeoutError``). The
        new attempt replaces the score.
 
-**Response:** 202 with the fields of `Start an evaluation`_; ``state`` is ``running``.
+   ``expected_attempts`` : object or null : all failed rollouts
+       Maps each rollout ID (``evaluation_rollout:<evaluation_id>:<task_index:05d>:<repeat:05d>``) to its expected
+       nonnegative integer ``attempt_count``. Only matching failed rollouts run again. A count below the stored count,
+       or equal to the count of an attempt that has not ended, replays without changing that rollout.
+
+**Response:** 202 with the fields of `Start an evaluation`_; ``state`` is ``running`` unless ``expected_attempts``
+replayed an already retried selection, in which case the evaluation keeps its current state.
 
 **Errors:**
 
 .. container:: errors
 
    400
-       Another key or value.
+       Another key or value, or an invalid ``expected_attempts`` selection.
    404
        An unknown evaluation.
    409
-       No rollout to run again, or the rollouts expired. Start a new evaluation.
+       ``evaluation_state_conflict``: no matching rollout can run again, or the whole-evaluation retention check
+       rejected an ended evaluation whose rollouts expired. That check runs before ``expected_attempts`` validation.
+       It rejects a ``finished`` evaluation missing any rollout, or an ended evaluation with no kept items or a gap
+       in the retained rollout or template layout. Start a new evaluation. ``retry_selection_conflict``: the
+       whole-evaluation check passed, but retention removed a rollout in ``expected_attempts`` (count 1 or more)
+       while a later rollout of the same run remains. Read the rollouts again and make a new selection, or start a
+       new evaluation.
 
 **Example:**
 

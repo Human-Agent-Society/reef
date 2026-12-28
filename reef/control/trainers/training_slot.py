@@ -9,6 +9,10 @@ from reef.protocol.base import ReefError
 from reef.train.component import TrainingComponent
 
 
+class TrainingBoundError(ReefError):
+    """Another scenario holds the process's training for its lifetime, so the scenario cannot train here."""
+
+
 class TrainingSlot:
     """The scenarios that train weights in one process, in the order that they bound the training.
 
@@ -27,11 +31,9 @@ class TrainingSlot:
 
     Purpose: the scenario factory makes one for each process. Each trainer's job loop binds its scenario when it
     submits a job (``JobLoop.submit``), and the scenario registry binds a scenario that loads with a job in its
-    committed state or that trains on its own. A new scenario that trains on its own binds before it is registered
-    (``register_scenario``), so a refused one leaves no registration; a creation that fails gives the training back
-    (``unbind``). A new training request is checked against it (``check``), so that a request that the binding refuses
-    fails before it queues. A scenario binds only when it trains: a process can hold
-    any number of scenarios that train nothing.
+    committed state. A new training request is checked against it (``check``), so that a request that the binding
+    refuses fails before it queues. A scenario binds only when it trains: a process can hold any number of scenarios
+    that train nothing.
     """
 
     def __init__(self, runtime: InferenceRuntime | None, backend: str | None) -> None:
@@ -75,12 +77,6 @@ class TrainingSlot:
             self._scenarios = [name for name in self._scenarios if name != scenario]
             self._lives[scenario] = self._lives.get(scenario, 0) + 1
 
-    def unbind(self, scenario: str) -> None:
-        """End the binding of ``scenario``, whose creation failed, and keep its life. The call is safe from any
-        thread."""
-        with self._lock:
-            self._scenarios = [name for name in self._scenarios if name != scenario]
-
     def refuse_other(self, scenario: str, component: TrainingComponent) -> None:
         """The check of ``bind``; the caller holds the lock."""
         shared = (
@@ -88,7 +84,7 @@ class TrainingSlot:
         )
         holder = self._scenarios[0] if self._scenarios else None
         if not shared and holder not in (None, scenario):
-            raise ReefError(
+            raise TrainingBoundError(
                 f"training is already bound to scenario {holder!r}: a reef process trains one scenario for its "
                 f"lifetime, so {scenario!r} needs its own stack (restart this one, or run a second stack on other "
                 "ports)"

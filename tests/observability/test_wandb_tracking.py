@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import dataclasses
+import threading
 import time
 from pathlib import Path
 
@@ -25,6 +26,8 @@ class _StubRun:
         self.summary: dict[str, object] = {}
         self.artifacts: list[object] = []
         self.finished = False
+        # The order of artifact logging and finishing, which a test of close reads.
+        self.calls: list[str] = []
         # An offline run has no page yet; an online run gives its page.
         self.url: str | None = None
 
@@ -37,9 +40,11 @@ class _StubRun:
         self.logged.append((dict(metrics), step))
 
     def log_artifact(self, artifact) -> None:
+        self.calls.append("log_artifact")
         self.artifacts.append(artifact)
 
     def finish(self) -> None:
+        self.calls.append("finish")
         self.finished = True
 
 
@@ -96,7 +101,6 @@ def _context(
         run_segment=run_segment,
         run_step=run_step,
         backend="ExampleTrainingBackend",
-        backend_config={"runtime": "custom", "optimizer": "adamw"},
     )
 
 
@@ -156,10 +160,95 @@ def test_upload_checkpoints_reads_the_committed_snapshot_from_the_artifact_store
     assert quiet.runs[0].artifacts == []
 
     client = _StubClient()
-    _tracker(client, upload_checkpoints=True).record(event)
+    tracker = _tracker(client, upload_checkpoints=True)
+    tracker.record(event)
+    tracker.close()
     (uploaded,) = client.runs[0].artifacts
     assert uploaded.name.startswith("reef-checkpoint-")
     assert uploaded.files == {"weights.txt": "w1"}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("count", "failing", "logged"),
+    [(2, None, ["w1", "w2"]), (3, "w2", ["w1", "w3"])],
+    ids=["later-read-first", "failed-middle-upload"],
+)
+def test_the_checkpoints_of_one_job_are_logged_in_the_order_of_their_commits(
+    tmp_path: Path, count: int, failing: str | None, logged: list[str]
+) -> None:
+    """Two upload threads read the files of the checkpoints at once, but the versions of one artifact name are logged
+    in the order of the commits: also when a later checkpoint is read first, and when an upload between them fails."""
+    checkpoints = []
+    for number in range(1, count + 1):
+        # One store for each checkpoint: a memory store keeps one snapshot.
+        backend = InMemoryRepositoryBackend("math", directory=tmp_path / f"store-{number}")
+        files = tmp_path / f"checkpoint-{number}"
+        files.mkdir()
+        (files / "weights.txt").write_text(f"w{number}")
+        checkpoints.append(Artifact(backend.register(Artifact.local(files), metadata={}), backend))
+    first_read = threading.Event()
+    last_read = threading.Event()
+
+    class GatedArtifact(_StubArtifact):
+        """Reads the files of the first checkpoint only once ``first_read`` is set, and fails for ``failing``."""
+
+        def add_dir(self, directory: str) -> None:
+            super().add_dir(directory)
+            text = self.files["weights.txt"]
+            if text == "w1":
+                assert first_read.wait(10)
+            if text == f"w{count}":
+                last_read.set()
+            if text == failing:
+                raise OSError("the checkpoint files could not be read")
+
+    client = _StubClient()
+    client.Artifact = GatedArtifact
+    tracker = _tracker(client, upload_checkpoints=True)
+    for number in range(count):
+        tracker.record(dataclasses.replace(_event(commit_number=7 + number), checkpoint=checkpoints[number]))
+    # The last checkpoint is read while the first waits; no version may be logged before the first one.
+    assert last_read.wait(10)
+    time.sleep(0.2)
+    assert client.runs[0].artifacts == []
+    first_read.set()
+    tracker.close()
+    assert [artifact.files["weights.txt"] for artifact in client.runs[0].artifacts] == logged
+    assert tracker.upload_queues == {} and tracker.logging_names == set()
+
+
+@pytest.mark.unit
+def test_a_long_run_of_checkpoints_behind_a_slow_one_is_all_logged(tmp_path: Path) -> None:
+    """Many checkpoints of one job read while the first is still read are all logged once it ends, in order, and the
+    tracker closes: the versions are logged in a loop, not in a chain of callbacks."""
+    checkpoints = []
+    for number in (1, 2):
+        backend = InMemoryRepositoryBackend("math", directory=tmp_path / f"store-{number}")
+        files = tmp_path / f"checkpoint-{number}"
+        files.mkdir()
+        (files / "weights.txt").write_text(f"w{number}")
+        checkpoints.append(Artifact(backend.register(Artifact.local(files), metadata={}), backend))
+    first_read = threading.Event()
+
+    class GatedArtifact(_StubArtifact):
+        def add_dir(self, directory: str) -> None:
+            super().add_dir(directory)
+            if self.files == {"weights.txt": "w1"}:
+                assert first_read.wait(10)
+
+    client = _StubClient()
+    client.Artifact = GatedArtifact
+    tracker = _tracker(client, upload_checkpoints=True)
+    tracker.record(dataclasses.replace(_event(commit_number=7), checkpoint=checkpoints[0]))
+    for number in range(3000):
+        tracker.record(dataclasses.replace(_event(commit_number=8 + number), checkpoint=checkpoints[1]))
+    first_read.set()
+    closing_thread = threading.Thread(target=tracker.close, daemon=True)
+    closing_thread.start()
+    closing_thread.join(60)
+    assert not closing_thread.is_alive(), "an upload never ended, so close waits for ever"
+    assert [artifact.files["weights.txt"] for artifact in client.runs[0].artifacts] == ["w1"] + ["w2"] * 3000
 
 
 @pytest.mark.unit
@@ -195,11 +284,9 @@ def test_generic_wandb_provider_records_committed_backend_event() -> None:
             "run_segment": 0,
             "source_artifact_ids": {"weights": "artifact:7"},
         },
-        "backend": {"runtime": "custom", "optimizer": "adamw"},
         "training": {"global_batch_size": 2, "lr": 1e-6},
     }
     assert client.runs[0].config["reef"]["backend"] == "ExampleTrainingBackend"
-    assert client.runs[0].config["backend"] == {"runtime": "custom", "optimizer": "adamw"}
     logged, step = client.runs[0].logged[0]
     assert step is None
     assert logged["train/step"] == 0
@@ -209,9 +296,7 @@ def test_generic_wandb_provider_records_committed_backend_event() -> None:
     assert "selection/label" not in logged
     assert logged["reef/source_artifact_ids"] == {"weights": "artifact:7"}
     assert logged["reef/produced_artifact_ids"] == {"weights": "artifact:8"}
-    assert not {"reef/source_runtime_load_id", "reef/produced_runtime_load_id"} & logged.keys()
     assert logged["reef/training_job_id"] == "job-7"
-    assert "reef/checkpoint_path" not in logged
     assert client.runs[0].artifacts == []
 
     tracker.close()
@@ -512,10 +597,9 @@ def test_a_component_trainers_metrics_keep_their_own_names() -> None:
     assert (("harness/*",), {"step_metric": "train/step"}) in run.defined
     assert run.config["reef"]["backend"] is None
     assert run.config["reef"]["components"] == {"harness": {"backend": "ExampleTrainingBackend"}}
-    assert run.config["backend"] == {"harness": {"runtime": "custom", "optimizer": "adamw"}}
     weights = dataclasses.replace(
         event,
-        context=dataclasses.replace(event.context, component="weights", backend="WeightsBackend", backend_config={}),
+        context=dataclasses.replace(event.context, component="weights", backend="WeightsBackend"),
     )
     tracker.record(weights)
     tracker.record(weights)
@@ -525,7 +609,6 @@ def test_a_component_trainers_metrics_keep_their_own_names() -> None:
         "harness": {"backend": "ExampleTrainingBackend"},
         "weights": {"backend": "WeightsBackend"},
     }
-    assert run.config["backend"] == {"harness": {"runtime": "custom", "optimizer": "adamw"}, "weights": {}}
     # Optimizer step rows keep the component too, on the component's own counter.
     stepped = dataclasses.replace(weights, metrics={**weights.metrics, "train_steps": [{"train/loss": 0.9}]})
     tracker.record(stepped)
@@ -737,3 +820,59 @@ def test_a_namespace_write_that_waits_beside_a_train_from_never_reopens_the_fini
     first, second = client.runs
     assert first.finished and [row["operations/records/unread_count"] for row, _ in first.logged] == [1]
     assert not second.finished and second.logged == []
+
+
+@pytest.mark.unit
+def test_checkpoint_upload_runs_outside_run_lock_drains_on_close_and_prunes_locks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import gc
+    import threading
+
+    backend = InMemoryRepositoryBackend("math", directory=tmp_path / "store")
+    files = tmp_path / "checkpoint"
+    files.mkdir()
+    (files / "weights.txt").write_text("w1")
+    committed = backend.register(Artifact.local(files), metadata={})
+    artifact = Artifact(committed, backend)
+
+    entered = threading.Event()
+    release = threading.Event()
+    real_materialize = artifact.materialize
+
+    def blocked_materialize():
+        entered.set()
+        assert release.wait(timeout=5.0)
+        return real_materialize()
+
+    monkeypatch.setattr(artifact, "materialize", blocked_materialize)
+    client = _StubClient()
+    tracker = _tracker(client, upload_checkpoints=True)
+    event1 = dataclasses.replace(_event(commit_number=1), checkpoint=artifact)
+    event2 = dataclasses.replace(_event(commit_number=2), checkpoint=None)
+
+    tracker.record(event1)
+    assert entered.wait(timeout=5.0)
+    # Logging another step on the same run must not block while checkpoint materialization is paused.
+    tracker.record(event2)
+    assert len(client.runs[0].logged) == 2
+    assert client.runs[0].artifacts == []
+
+    closer = threading.Thread(target=tracker.close)
+    closer.start()
+    closer.join(timeout=0.1)
+    assert closer.is_alive()
+    assert not client.runs[0].finished
+    release.set()
+    closer.join(timeout=5.0)
+    assert not closer.is_alive()
+    assert client.runs[0].finished
+    assert len(client.runs[0].artifacts) == 1
+    # close drains the upload before it finishes the run, whenever the closer thread runs.
+    assert client.runs[0].calls == ["log_artifact", "finish"]
+
+    # Idle run and scenario locks are reclaimed once unreferenced.
+    lock_ref = tracker._run_lock("ephemeral-run")
+    del lock_ref
+    gc.collect()
+    assert "ephemeral-run" not in tracker._run_locks

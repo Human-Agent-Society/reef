@@ -8,10 +8,12 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, closing
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import urlsplit
 
 import pytest
@@ -32,9 +34,10 @@ from tests.routing.routing_fakes import (
 
 from reef.config.settings import ServiceSettings
 from reef.core.errors import DeployConfigError
+from reef.core.http.auth import ClientCredential, client_token_for
 from reef.deploy import orchestrator
 from reef.deploy.routing.cli import main as routing_cli
-from reef.deploy.server.services import build_service_app
+from reef.deploy.server.services import LazyRegisteredScenarios, build_service_app
 from reef.inference.api import routed as routed_replica
 from reef.routing.managed.renderer import EXTERNAL_IMAGE_MESSAGE, MANAGEMENT_TOKEN_ENV, SELECTION_TOKEN_ENV
 from reef.routing.managed.settings import RoutingDeploymentSettings
@@ -155,6 +158,43 @@ def test_a_manifest_scenario_is_routed_and_recorded_and_others_keep_the_ordinary
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("stream", [False, True])
+def test_a_client_token_calls_a_manifest_scenario_only_when_it_is_registered(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stream: bool
+) -> None:
+    """A manifest can name a scenario that nobody registered or that was deleted. A client token's call to it reaches
+    neither the router nor a provider, and leaves no record."""
+    registered: set[str] = set()
+    monkeypatch.setattr(LazyRegisteredScenarios, "has", lambda self, scenario: scenario in registered)
+    token = client_token_for(SERVICE_TOKEN, ClientCredential("coding", int(time.time()) + 600))
+    headers = {"Authorization": f"Bearer {token}", "x-reef-scenario": "coding"}
+
+    async def run() -> None:
+        async with replica(tmp_path, monkeypatch) as (client, router):
+            await wait_for_ready_status(client, 200)
+            call = {**CHAT, "stream": stream}
+            refused = await client.post("/v1/chat/completions", headers=headers, json=call)
+            assert refused.status == 404, await refused.text()
+            assert router.selections == [] and stored_records(tmp_path) == []
+            registered.add("coding")
+            answer = await client.post("/v1/chat/completions", headers=headers, json=call)
+            assert answer.status == 200 and await answer.read()
+
+            # A deletion takes effect at the next call.
+            registered.clear()
+            assert (await client.post("/v1/chat/completions", headers=headers, json=call)).status == 404
+
+            def unreadable(self: LazyRegisteredScenarios, scenario: str) -> bool:
+                raise OSError("no store")
+
+            monkeypatch.setattr(LazyRegisteredScenarios, "has", unreadable)
+            assert (await client.post("/v1/chat/completions", headers=headers, json=call)).status == 503
+
+    asyncio.run(run())
+    assert len(stored_records(tmp_path)) == 1
+
+
+@pytest.mark.unit
 def test_readiness_follows_the_router_and_needs_no_token(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     async def run() -> None:
         async with replica(tmp_path, monkeypatch) as (client, router):
@@ -198,6 +238,31 @@ def test_stopping_the_replica_stores_the_record_of_an_open_stream(
     asyncio.run(run())
     routing = stored_records(tmp_path)[0]["metadata"]["routing"]  # type: ignore[index]
     assert routing["delivery_outcome"] == "incomplete"
+
+
+@pytest.mark.unit
+def test_verified_runtime_hash_calls_hashes_and_ready_concurrently(tmp_path: Path) -> None:
+    import threading
+
+    from reef.inference.api.routed import ReplicaRouter
+
+    barrier = threading.Barrier(2, timeout=2.0)
+
+    class ConcurrentManagement:
+        def runtime_hashes(self):
+            barrier.wait()
+            return SimpleNamespace(
+                activation_status="active",
+                active_runtime_hash=RUNTIME_HASH,
+                generated_runtime_hash=RUNTIME_HASH,
+            )
+
+        def ready(self) -> bool:
+            barrier.wait()
+            return True
+
+    router = ReplicaRouter(None, None, None, ConcurrentManagement())  # type: ignore[arg-type]
+    assert asyncio.run(router.verified_runtime_hash()) == RUNTIME_HASH
 
 
 @pytest.mark.unit

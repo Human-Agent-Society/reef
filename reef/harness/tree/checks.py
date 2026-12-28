@@ -623,8 +623,7 @@ def validate_native_loop(config: Any) -> Mapping[str, Any]:
 
     The loop is code, so admission checks what a static read can: the module
     compiles, carries no credential, and defines a top level ``run_turn``
-    taking the context. Whether it runs is the evaluation's to find out, and a
-    person activates it: the native adapter's ``native_loop`` part is always reviewed."""
+    taking the context. Whether it runs is the evaluation's to find out."""
     options = require_mapping(config)
     require_name_field(options)
     extra = sorted(set(options) - {"name", "code", "max_steps"})

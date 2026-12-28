@@ -238,13 +238,13 @@ def test_the_wire_row_is_the_policy_row_plus_the_teacher_sequence(toy_family) ->
     # A sample without a weight of its own carries 1; a recipe's weight rides along.
     assert row == [*expected, 1.0]
     assert toy_family.shape_sample_row(sample.with_training(distill_sample_weight=0))[6] == 0.0
-    data = to_slime_rollout_data(_payload(TEACHER_TOKENS), resolve_loss_family(TOY))
+    data = to_slime_rollout_data(_payload(TEACHER_TOKENS, sample_weight=0.5), resolve_loss_family(TOY))
     assert data["loss"] == "toydistill"
     assert data["tokens"] == [STUDENT_TOKENS]
     assert data["response_lengths"] == [3]
     assert data["rollout_log_probs"] == [STUDENT_LOG_PROBS]
     assert data["teacher_tokens"] == [TEACHER_TOKENS]
-    assert data["distill_sample_weights"] == [1.0]
+    assert data["distill_sample_weights"] == [0.5]
     assert toy_family.rollout_data_keys[:2] == ("teacher_tokens", "distill_sample_weights")
     assert "rollout_log_probs" not in toy_family.external_batch_keys
     assert set(toy_family.external_batch_keys) >= {

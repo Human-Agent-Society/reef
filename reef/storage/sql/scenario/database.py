@@ -12,9 +12,14 @@ from sqlalchemy import Table, delete, select, update
 from sqlalchemy.engine import Connection
 
 from reef.core.serving_config import ServingConfig
+from reef.core.trainer_stores import TrainerStores
 from reef.storage.scenario.commit_history import Closeable
 from reef.storage.scenario.store import ScenarioSettings
 from reef.storage.sql.tables import ScopedTable
+
+#: The name of the settings row that holds a scenario's ``TrainerStores``. ``ScenarioSettings`` does not hold it: a
+#: change or a rollback of the settings must not change it.
+TRAINER_STORES_SETTING = "trainer_stores"
 
 
 class SQLScenarioDatabase(Closeable):
@@ -53,7 +58,8 @@ class SQLScenarioDatabase(Closeable):
 
     @staticmethod
     def read_settings_in(connection: Connection, settings: ScopedTable) -> ScenarioSettings:
-        """Read a store's settings from the same snapshot that selected its generation."""
+        """Read a store's settings from the same snapshot that selected its generation. A row of another name, such as
+        one that an earlier Reef stored, is not read, and the next ``write_settings`` removes it."""
         table = settings.table
         rows = connection.execute(select(table.c.name, table.c.value_json).where(settings.condition()))
         values = {name: json.loads(value_json) for name, value_json in rows}
@@ -64,9 +70,27 @@ class SQLScenarioDatabase(Closeable):
             owner=values.get("owner"),
             serving_config=ServingConfig.from_json(values.get("serving_config", {})),
             serves=values.get("serves", True),
-            samples_config=values.get("samples_config", {}),
-            recipe=values.get("recipe"),
         )
+
+    def read_trainer_stores(self) -> TrainerStores | None:
+        """The scenario's ``TrainerStores``, or None when none are stored."""
+        with self._transaction(write=False) as connection:
+            return self.read_trainer_stores_in(connection, self._settings)
+
+    @staticmethod
+    def read_trainer_stores_in(connection: Connection, settings: ScopedTable) -> TrainerStores | None:
+        table = settings.table
+        value_json = connection.execute(
+            select(table.c.value_json).where(settings.condition(), table.c.name == TRAINER_STORES_SETTING)
+        ).scalar_one_or_none()
+        return None if value_json is None else TrainerStores.from_json(json.loads(value_json))
+
+    def keep_trainer_stores(self, stores: TrainerStores) -> TrainerStores:
+        """Store ``stores`` unless the scenario has some; return the stored value."""
+        row = {**self._settings.scope, "name": TRAINER_STORES_SETTING, "value_json": json.dumps(stores.to_json())}
+        with self._transaction(write=True) as connection:
+            self._write_if_absent(connection, self._settings.table, row)
+            return self.read_trainer_stores_in(connection, self._settings) or stores
 
     @staticmethod
     def advance_owner_change_in(
@@ -86,8 +110,8 @@ class SQLScenarioDatabase(Closeable):
         return changed
 
     def write_settings(self, settings: ScenarioSettings) -> None:
-        """Replace the stored settings in one transaction; a ``None`` setting, a true ``serves`` and an empty
-        ``samples_config`` are not stored."""
+        """Replace the stored settings in one transaction; a ``None`` setting and a true ``serves`` are not stored.
+        The scenario's ``TrainerStores`` stay."""
         table = self._settings.table
         values = {
             "owner_change_step": settings.owner_change_step,
@@ -98,8 +122,6 @@ class SQLScenarioDatabase(Closeable):
             "owner": settings.owner,
             "serving_config": settings.serving_config.to_json() or None,
             "serves": None if settings.serves else False,
-            "samples_config": dict(settings.samples_config) or None,
-            "recipe": None if settings.recipe is None else dict(settings.recipe),
         }
         rows = [
             {**self._settings.scope, "name": name, "value_json": json.dumps(value, ensure_ascii=False)}
@@ -107,6 +129,8 @@ class SQLScenarioDatabase(Closeable):
             if value is not None
         ]
         with self._transaction(write=True) as connection:
-            connection.execute(table.delete().where(self._settings.condition()))
+            connection.execute(
+                table.delete().where(self._settings.condition(), table.c.name != TRAINER_STORES_SETTING)
+            )
             if rows:
                 connection.execute(table.insert(), rows)

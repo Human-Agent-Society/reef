@@ -24,7 +24,6 @@ from tests.support.runtime_stubs import served_weights_live
 from tests.support.trajectory_uploads import dispatcher_for
 
 from reef.control.api.app import create_app
-from reef.control.recipe.base import Recipe
 from reef.core.work.evaluation import EVALUATION_ROLLOUT_KIND, EVALUATIONS_QUEUE, rollout_of
 from reef.core.work.inference import SERVING_QUEUE
 from reef.evaluation.activation import EvaluatedActivation
@@ -83,7 +82,7 @@ def test_oracle_and_nop_evaluate_tasks_on_a_scenario_whose_runtime_serves_no_can
     dispatcher_stack, tmp_path: Path, runtime: str
 ) -> None:
     live = served_weights_live(ArtifactRuntime(any_artifact=False)) if runtime == "current_artifact_only" else None
-    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, Recipe(), live=live))
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=live))
     # The first trial of "sort" gives no reward, with and without an error text.
     error = "the sandbox did not start" if runtime == "none" else ""
     lab = SolutionLab(tmp_path / "trials", frozenset({"sort"}), error)
@@ -135,9 +134,7 @@ def test_oracle_and_nop_evaluate_tasks_on_a_scenario_whose_runtime_serves_no_can
 
 @pytest.mark.integration
 def test_an_evaluation_without_an_artifact_takes_only_what_it_can_use(dispatcher_stack, tmp_path: Path) -> None:
-    dispatcher = dispatcher_stack.enter_context(
-        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
-    )
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
 
     async def run() -> None:
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
@@ -165,7 +162,7 @@ def test_an_evaluation_without_an_artifact_takes_only_what_it_can_use(dispatcher
 
 @pytest.mark.integration
 def test_a_cancelled_evaluation_without_a_model_resumes(dispatcher_stack, tmp_path: Path) -> None:
-    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, Recipe()))
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path))
     queue = dispatcher.coordination.work_queue
 
     async def run() -> None:
@@ -189,9 +186,7 @@ def test_a_cancelled_evaluation_without_a_model_resumes(dispatcher_stack, tmp_pa
 def test_a_named_benchmark_runs_tasks_outside_the_eval_split_and_activates_nothing(
     dispatcher_stack, tmp_path: Path
 ) -> None:
-    dispatcher = dispatcher_stack.enter_context(
-        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
-    )
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
     activated: list[str] = []
 
     async def run() -> None:
@@ -235,7 +230,7 @@ def test_a_named_benchmark_runs_tasks_outside_the_eval_split_and_activates_nothi
 
 @pytest.mark.integration
 def test_an_open_evaluation_of_a_benchmark_keeps_the_owner_of_its_scenario(dispatcher_stack, tmp_path: Path) -> None:
-    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, Recipe()))
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path))
 
     async def run() -> None:
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:

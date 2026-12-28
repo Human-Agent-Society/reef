@@ -37,7 +37,7 @@ class TrafficChoice:
     """The artifact that a traffic split gives one request.
 
     Values: ``artifact_id`` is the artifact of ``bucket`` under ``weights``, which are a split. Purpose:
-    ``InferenceReplica.route`` makes it, and ``InferenceReplica.record`` stores ``bucket`` and ``weights``.
+    ``RowSelection.route`` makes it, and ``CallRecords.record`` stores ``bucket`` and ``weights``.
     """
 
     artifact_id: str
@@ -211,9 +211,9 @@ async def read_object(request: web.Request) -> dict[str, Any]:
     try:
         payload = await request.json()
     except json.JSONDecodeError as exc:
-        raise web.HTTPBadRequest(text="request body must be valid JSON") from exc
+        raise ValueError("request body must be valid JSON") from exc
     if not isinstance(payload, dict):
-        raise web.HTTPBadRequest(text="request body must be a JSON object")
+        raise ValueError("request body must be a JSON object")
     return payload
 
 

@@ -1,9 +1,8 @@
-"""The activation part of a scenario's recipe: whether an artifact serves, decided through events (RFC #1861).
+"""The activation of a scenario: whether an artifact serves, decided through events (RFC #1861).
 
 Control gives ``ArtifactMade`` when training makes an artifact, and ``ArtifactEvaluated`` when an evaluation of an
 artifact ends. ``ScenarioActivation`` answers each with ``Activate`` or ``KeepInactive``, as the scenario's
-``ActivationRule`` decides, and control acts on the answer. So control calls no rule itself, and a recipe in another
-process answers the same events.
+``ActivationRule`` decides, and control acts on the answer. So control calls no rule itself.
 
 The rule has no say in an artifact that a recipe round trained or imported. Such an artifact serves only when the round
 is decided for it (``reef.control.recipe.rounds.loop``), or when a person activates it (RFC #2370).
@@ -11,9 +10,7 @@ is decided for it (``reef.control.recipe.rounds.loop``), or when a person activa
 
 from __future__ import annotations
 
-from reef.control.recipe.interface.decisions import Activate, KeepInactive
-from reef.control.recipe.interface.events import ArtifactEvaluated, ArtifactMade
-from reef.core.activation import ActivationRule
+from reef.core.activation import Activate, ActivationRule, ArtifactEvaluated, ArtifactMade, KeepInactive
 from reef.core.http.records import ROUND_REQUEST_PREFIX, ROUND_SOURCE_PREFIX
 from reef.evaluation.activation import EvaluatedActivation
 

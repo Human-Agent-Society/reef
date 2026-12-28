@@ -71,7 +71,7 @@ class RequestingAttempt:
             or item.state != "running"
             or item.attempt_count != self.attempt
             or item.lease_expires_at is None
-            or item.lease_expires_at < time.time()
+            or item.lease_expires_at < self.queue.current_time()
         )
 
 

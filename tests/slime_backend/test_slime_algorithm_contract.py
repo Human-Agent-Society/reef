@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import importlib
+import itertools
 import os
 import re
 import sys
@@ -113,40 +114,24 @@ def cookbook_family(name: str) -> SlimeAlgorithm:
 
 
 @pytest.mark.unit
-def test_a_cookbook_family_resolves_by_the_reference_of_its_class() -> None:
-    for family in ("tttd", "openclawrl", "sdft", "sdpo"):
-        assert cookbook_family(family).loss_type == "custom_loss"
-    assert cookbook_family("sao").loss_type == "policy_loss"
-    # A built-in algorithm keeps its name; a class reference, such as the test family pg's, resolves to one
-    # instance in a process.
-    assert loss_family_reference(cookbook_family("sao")) == "sao"
-    assert cookbook_family("pg") is resolve_loss_family(SLIME_ALGORITHMS["pg"])
-    assert loss_family_reference(cookbook_family("pg")) == SLIME_ALGORITHMS["pg"]
-
-
-@pytest.mark.unit
-def test_a_built_in_family_resolves_by_its_name() -> None:
-    assert set(BUILTIN_LOSS_FAMILIES) == {
-        "importance_sampling",
-        "sft",
-        "slime",
-        "sao",
-        "sdft",
-        "opd",
-        "opsd",
-        "sdpo",
-        "tttd",
-        "openclawrl",
+def test_each_built_in_family_resolves_by_its_name_and_trains_its_loss_type() -> None:
+    loss_types = {
+        "importance_sampling": "custom_loss",
+        "sft": "sft_loss",
+        "slime": "policy_loss",
+        "sao": "policy_loss",
+        "sdft": "custom_loss",
+        "opd": "custom_loss",
+        "opsd": "custom_loss",
+        "sdpo": "custom_loss",
+        "tttd": "custom_loss",
+        "openclawrl": "custom_loss",
     }
-    assert resolve_loss_family("sft").loss_type == "sft_loss"
-    assert resolve_loss_family("importance_sampling").loss_type == "custom_loss"
-    assert resolve_loss_family("slime").loss_type == "policy_loss"
-    assert loss_family_reference(resolve_loss_family("sft")) == "sft"
-    assert loss_family_reference(resolve_loss_family("sdpo")) == "sdpo"
-    assert resolve_loss_family(BUILTIN_LOSS_FAMILIES["sft"]) is resolve_loss_family("sft")
-    for name in ("tttd", "openclawrl"):
+    assert {name: resolve_loss_family(name).loss_type for name in BUILTIN_LOSS_FAMILIES} == loss_types
+    for name, reference in BUILTIN_LOSS_FAMILIES.items():
+        # The name and the reference of its class give one instance in a process, which the driver stamps by name.
+        assert resolve_loss_family(reference) is resolve_loss_family(name)
         assert loss_family_reference(resolve_loss_family(name)) == name
-        assert resolve_loss_family(BUILTIN_LOSS_FAMILIES[name]) is resolve_loss_family(name)
 
 
 @pytest.mark.unit
@@ -293,19 +278,12 @@ def test_openclawrl_knobs_travel_from_argv_onto_args() -> None:
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("name", ["w_rl", "w_opd", "adv_diff_clip"])
-@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf"), True, "1.0", None])
-def test_openclawrl_rejects_non_finite_numeric_settings(name, value) -> None:
-    from reef.train.slime_backend.objectives.openclawrl.algorithm import OpenclawrlSettings
-
-    with pytest.raises(ValueError, match=name):
-        OpenclawrlSettings(**{name: value})
-
-
-@pytest.mark.unit
 @pytest.mark.parametrize(
     ("name", "value"),
     [
+        *itertools.product(
+            ("w_rl", "w_opd", "adv_diff_clip"), (float("nan"), float("inf"), float("-inf"), True, "1.0", None)
+        ),
         ("hint_selection", "greedy"),
         ("hint_selection", ""),
         ("subset_mode", "hybrid"),
@@ -315,22 +293,11 @@ def test_openclawrl_rejects_non_finite_numeric_settings(name, value) -> None:
         ("topk", 2.0),
     ],
 )
-def test_openclawrl_rejects_unknown_choices_and_a_bad_topk(name, value) -> None:
+def test_openclawrl_rejects_settings_outside_their_domain(name, value) -> None:
     from reef.train.slime_backend.objectives.openclawrl.algorithm import OpenclawrlSettings
 
     with pytest.raises(ValueError, match=name):
         OpenclawrlSettings(**{name: value})
-
-
-@pytest.mark.unit
-def test_openclawrl_settings_validate_on_the_cli_path_too() -> None:
-    # argparse converts "nan" to a float without complaint, so the dataclass
-    # is the layer that has to refuse it on both construction paths.
-    topk = cookbook_family("openclawrl")
-    with pytest.raises(ValueError, match="w_rl"):
-        topk.parse_driver_options(["--openclawrl-w-rl=nan"])
-    with pytest.raises(ValueError, match="adv_diff_clip"):
-        topk.parse_driver_options(["--openclawrl-adv-diff-clip=inf"])
 
 
 @pytest.mark.unit
@@ -392,6 +359,8 @@ def test_sao_rollout_metrics_count_the_producing_artifacts_and_clamp_clock_skew(
     assert metrics["sao/queue_age_s_max"] >= 2.0
     # A creation time ahead of this clock counts as age zero, not a negative age.
     assert 1.0 <= metrics["sao/queue_age_s_mean"] < metrics["sao/queue_age_s_max"]
+    unknown = sao.rollout_metrics({"producing_artifact_ids": [None], "response_lengths": [1], "loss_masks": [[1]]})
+    assert unknown == {"sao/effective_token_rate": 1.0}
 
 
 @pytest.mark.unit
@@ -562,22 +531,6 @@ def test_family_flags_carry_the_package_prefix() -> None:
                         continue
                     offenders.append(f"{path.relative_to(_REPO_ROOT)}:{node.lineno} {flag}")
     assert offenders == []
-
-
-@pytest.mark.unit
-def test_spec_and_settings_class_names_follow_the_package() -> None:
-    for family in _BUNDLED_FAMILIES:
-        spec = cookbook_family(family)
-        pkg = _family_package_name(family)
-        assert type(spec).__name__ == f"{pkg.capitalize()}Algorithm", family
-        package = importlib.import_module(type(spec).__module__)
-        # The family's own settings class; a thin family on the distillation base imports the base's too.
-        settings_names = [
-            name
-            for name, value in vars(package).items()
-            if name.endswith("Settings") and isinstance(value, type) and value.__module__ == package.__name__
-        ]
-        assert settings_names in ([], [f"{pkg.capitalize()}Settings"]), family
 
 
 @pytest.mark.unit

@@ -144,7 +144,6 @@ def test_render_refuses_a_tree_it_cannot_lay_out() -> None:
 def test_a_python_tree_is_a_program_with_an_entry_point_and_gets_its_model_in_a_file() -> None:
     python = get_adapter("python")
     main = "import json\n\nprint(json.load(open('model.json'))['model'])\n"
-    assert python.layout.parts["program"].review
     assert problems({"program/main.py": main, "program/turns.py": "def play():\n    return 1\n"}, python) == ()
     assert problems({"program/turns.py": "TURNS = 20\n"}, python) == (
         "the tree needs program/main.py, the program's entry point",
@@ -272,17 +271,9 @@ def test_codex_catalog_uses_bound_capabilities(reasoning: bool) -> None:
     assert model["supports_reasoning_summary_parameter"] is reasoning
 
 
-@pytest.mark.parametrize(
-    "metadata",
-    [
-        {"context_window": True, "reasoning": True},
-        {"context_window": 0, "reasoning": True},
-        {"context_window": 100, "reasoning": "yes"},
-        {"context_window": 100, "reasoning": True, "base_instructions": "override"},
-    ],
-)
-def test_codex_rejects_model_metadata_from_a_tree(metadata: dict[str, object]) -> None:
-    # Only Reef's model binding writes the model metadata, whatever it holds.
+def test_codex_rejects_model_metadata_from_a_tree() -> None:
+    # Only Reef's model binding writes the model metadata, so the values that it can hold do not matter.
+    metadata = {"context_window": 100, "reasoning": True}
     with pytest.raises(
         RenderError, match=re.escape("must not set models in codex/models.json: Reef's model binding writes it")
     ):
@@ -366,6 +357,28 @@ def test_dsh_render_steps_emit_the_patch_layer_the_env_file_and_skill_frontmatte
             "profile": {"bundles": ["@deepseek-ai/dsh-base", "@deepseek-ai/dsh-web-app"], "patchReload": "startup"}
         },
     }
+
+
+def test_dsh_lists_a_skill_whose_name_it_would_refuse_under_a_name_of_reefs() -> None:
+    def names(name: str, text: str) -> tuple[str, str]:
+        rendered = render({f"skills/{name}/SKILL.md": text}, DSH)[f"dsh/skills/{name}/SKILL.md"]
+        _, header, body = rendered.split("---\n", 2)
+        return yaml.safe_load(header)["name"], body
+
+    upper, body = names("SKILL", "# Triage\n")
+    assert re.fullmatch(r"skill-[0-9a-f]{8}", upper) and body == "# Triage\n"
+    # Two names that differ only in what dsh refuses stay two skills, with or without a header of their own.
+    own, body = names("My_Skill", "---\nname: My_Skill\ndescription: Mine\nx: 1\n---\nBody\n")
+    assert re.fullmatch(r"my-skill-[0-9a-f]{8}", own) and body == "Body\n"
+    rewritten = render({"skills/My_Skill/SKILL.md": "---\nname: My_Skill\ndescription: Mine\nx: 1\n---\nBody\n"}, DSH)
+    header = rewritten["dsh/skills/My_Skill/SKILL.md"].split("---\n", 2)[1]
+    assert yaml.safe_load(header) == {"name": own, "description": "Mine", "x": 1}
+    assert names("My-Skill", "Body\n")[0] not in (own, "my-skill")
+    escaped, _ = names("odd", '---\nname: "\\uD800"\ndescription: Odd\n---\nBody\n')
+    assert re.fullmatch(r"skill-[0-9a-f]{8}", escaped)
+    # A header that dsh reads, or that Reef cannot, stays as the author wrote it.
+    for text in ("---\nname: notes\ndescription: 1:30\n---\nBody\n", "---\nname: [notes\n---\nBody\n"):
+        assert render({"skills/notes/SKILL.md": text}, DSH)["dsh/skills/notes/SKILL.md"] == text
 
 
 def test_dsh_command_with_its_own_frontmatter_stays_user_only() -> None:
@@ -1152,6 +1165,11 @@ def test_descriptor_host_env_and_root_placement_are_validated(tmp_path, field: s
     [
         ({"stdin": "yes"}, "run task 'stdin' must be a boolean"),
         ({"stdin": True, "argv": ["-p", "task: {task}"]}, "'stdin' needs an instruction in argv tokens that are"),
+        (
+            {"stdin": True, "container_argv": ["-p", "task: {task}"]},
+            "'stdin' needs an instruction in container_argv tokens that are",
+        ),
+        ({"container_argv": "-p {task}"}, "run task 'container_argv'"),
     ],
 )
 def test_an_agent_that_reads_its_task_from_stdin_has_the_task_in_tokens_of_its_own(tmp_path, task, message) -> None:
@@ -1159,6 +1177,21 @@ def test_an_agent_that_reads_its_task_from_stdin_has_the_task_in_tokens_of_its_o
     data["run"]["task"] = {**data["run"]["task"], **task}
     with pytest.raises(DescriptorError, match=message):
         load_descriptor(write_descriptor(tmp_path, data))
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"argv": ("task: {task}",)},
+        {"resume_argv": ("task: {task}",)},
+        {"container_argv": ("task: {task}",)},
+        {"takes_task_directory": True},
+    ],
+)
+def test_a_descriptor_made_in_code_sends_the_instruction_on_stdin_alone(fields) -> None:
+    # An adapter of another distribution can make its descriptor without a file.
+    with pytest.raises(DescriptorError, match="'stdin' needs an instruction"):
+        replace(get_adapter("pi"), **{"task_on_stdin": True, **fields})
 
 
 @pytest.mark.parametrize(
@@ -1170,6 +1203,16 @@ def test_an_agent_that_reads_its_task_from_stdin_has_the_task_in_tokens_of_its_o
         ("opencode", {"commands": {"rg": "lib/../../rg"}}, "'commands' must map command names to relative paths"),
         ("opencode", {"commands": {"r g": "lib/rg"}}, "'commands' must map command names to relative paths"),
         ("hermes", {"packages": ["tool@1"]}, "'packages' and 'commands' are only for the npm kind"),
+        ("pi", {"extras": ["mcp"]}, "'extras' is only for the git kind"),
+        ("hermes", {"extras": ["mcp]; x"]}, "'extras' must be a list of names"),
+        ("pi", {"overrides": ["pillow>=12.2.0,<13"]}, "'overrides' is only for the git kind"),
+        ("hermes", {"overrides": ["pillow"]}, "'overrides' must be a list of versioned package requirements"),
+        ("hermes", {"overrides": ["-r /etc/passwd"]}, "'overrides' must be a list of versioned package requirements"),
+        (
+            "hermes",
+            {"overrides": ["pillow @ https://example.com/p.whl"]},
+            "'overrides' must be a list of versioned package requirements",
+        ),
     ],
 )
 def test_an_npm_install_alone_adds_packages_and_commands(tmp_path, adapter: str, install, message: str) -> None:

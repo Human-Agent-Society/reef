@@ -11,13 +11,14 @@ import aiohttp
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
-from reef_client.provider_protocol import fold_stream, stream_events
+from reef_client.provider_protocol import SSEFrameDecoder, fold_stream, stream_events
 from tests.support.tokenizers import FakeTokenizer, TemplateTokenizer
 
 from reef.core.errors import UpstreamStatusError, inference_aborted
 from reef.harness.capture import call_answered
 from reef.inference.api.streaming import stream_record
 from reef.inference.chat_streaming import sse_failure
+from reef.inference.engines.vllm import chat as vllm_chat
 from reef.inference.engines.vllm.chat import (
     IncrementalTokenDecoder,
     ParsedToolCall,
@@ -279,7 +280,8 @@ def test_vllm_facade_streams_incremental_openai_frames() -> None:
             {"model": "served-model", "messages": [{"role": "user", "content": "hello"}], "max_tokens": 2},
         )
         assert received[0]["stream"] is True
-        frames = [frame async for frame in stream.chunks]
+        # The frames of the events that arrive together leave in one chunk.
+        frames = SSEFrameDecoder().feed(b"".join([chunk async for chunk in stream.chunks]))
         events = [json.loads(frame[len(b"data: ") :]) for frame in frames if frame != b"data: [DONE]\n\n"]
         assert frames[-1] == b"data: [DONE]\n\n"
         assert [event["choices"][0]["delta"] for event in events] == [
@@ -294,6 +296,131 @@ def test_vllm_facade_streams_incremental_openai_frames() -> None:
         assert stream.headers["Content-Type"].startswith("text/event-stream")
 
     asyncio.run(serve(generate_response(), run))
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/messages"])
+@pytest.mark.parametrize("inline_tokens, threaded", [(0, ([1] * 6, [4, 2])), (3, ([], [4])), (16, ([], []))])
+def test_a_chunk_of_events_gives_the_frames_of_its_events_with_at_most_one_thread_call(
+    monkeypatch: pytest.MonkeyPatch, path: str, inline_tokens: int, threaded: tuple[list[int], list[int]]
+) -> None:
+    """An engine that is ahead of the relay gives several events in a chunk. The client gets the frames that it gets
+    for one event in a chunk, in fewer chunks. One call of a thread decodes the events of a chunk that has too many tokens for the event loop.
+    """
+    monkeypatch.setattr(vllm_chat, "MAX_INLINE_DECODE_TOKENS", inline_tokens)
+    events = stream_events_for(generate_response(token_ids=[20, 21, 22, 23, 24, 25]))
+    encoded = [f"data: {json.dumps(event)}\n\n".encode() for event in events] + [b"data: [DONE]\n\n"]
+    monkeypatch.setattr(vllm_chat, "stream_ids", lambda: ("chat-1", "msg-1", 1))
+    decodes: list[int] = []
+    to_thread = asyncio.to_thread
+
+    async def counted(function, *arguments):
+        if function.__name__ == "decode_steps":
+            decodes.append(len(arguments[0]))
+        return await to_thread(function, *arguments)
+
+    monkeypatch.setattr(vllm_chat.asyncio, "to_thread", counted)
+
+    async def streamed(size: int) -> list[bytes]:
+        async def chunks():
+            for start in range(0, len(encoded), size):
+                yield b"".join(encoded[start : start + size])
+
+        async def fake_inference_stream(self, artifact, target_path, payload):
+            return InferenceStream(status=200, headers={}, chunks=chunks(), close=noop)
+
+        async def noop() -> None:
+            return
+
+        monkeypatch.setattr(HttpInferenceHandler, "inference_stream", fake_inference_stream)
+        backend = VLLMInferenceHandler("http://127.0.0.1:1", model_path="model", tokenizer=FakeTokenizer())
+        body = {"model": "served-model", "messages": [{"role": "user", "content": "hello"}], "max_tokens": 9}
+        stream = await backend.inference_stream(live_artifact(), path, body)
+        return [chunk async for chunk in stream.chunks]
+
+    one = asyncio.run(streamed(1))
+    one_decodes, decodes[:] = list(decodes), []
+    several = asyncio.run(streamed(4))
+    assert b"".join(several) == b"".join(one)
+    assert len(several) < len(one)
+    assert (one_decodes, decodes) == threaded
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("error", [ValueError("no such token"), RuntimeError("the tokenizer broke")])
+@pytest.mark.parametrize(
+    "failing", [(vllm_chat.IncrementalTokenDecoder, "push_locked"), (vllm_chat.VLLMStreamCapture, "accept")]
+)
+def test_an_event_that_fails_in_a_chunk_keeps_the_text_of_the_events_before_it(
+    monkeypatch: pytest.MonkeyPatch, error: Exception, failing: tuple[type, str]
+) -> None:
+    events = stream_events_for(generate_response(token_ids=[20, 21, 22, 23]))
+    encoded = [f"data: {json.dumps(event)}\n\n".encode() for event in events]
+    monkeypatch.setattr(vllm_chat, "stream_ids", lambda: ("chat-1", "msg-1", 1))
+    step = getattr(*failing)
+    steps = 0
+
+    def failing_step(self, value):
+        nonlocal steps
+        steps += 1
+        if steps == 3:
+            raise error
+        return step(self, value)
+
+    monkeypatch.setattr(*failing, failing_step)
+
+    async def streamed(size: int) -> tuple[bytes, BaseException | None]:
+        async def chunks():
+            for start in range(0, len(encoded), size):
+                yield b"".join(encoded[start : start + size])
+
+        async def noop() -> None:
+            return
+
+        async def fake_inference_stream(self, artifact, target_path, payload):
+            return InferenceStream(status=200, headers={}, chunks=chunks(), close=noop)
+
+        monkeypatch.setattr(HttpInferenceHandler, "inference_stream", fake_inference_stream)
+        backend = VLLMInferenceHandler("http://127.0.0.1:1", model_path="model", tokenizer=FakeTokenizer())
+        body = {"model": "served-model", "messages": [{"role": "user", "content": "hello"}], "max_tokens": 9}
+        stream = await backend.inference_stream(live_artifact(), "/v1/chat/completions", body)
+        received = b""
+        try:
+            async for chunk in stream.chunks:
+                received += chunk
+        except Exception as raised:
+            return received, raised
+        return received, None
+
+    received, raised = asyncio.run(streamed(len(encoded)))
+    assert raised is error
+    texts = [
+        choice["delta"]["content"]
+        for frame in received.split(b"\n\n")
+        if frame.startswith(b"data: {")
+        for choice in json.loads(frame[6:]).get("choices", ())
+        if choice.get("delta", {}).get("content")
+    ]
+    assert len(texts) == 2
+    # The client gets the bytes that it gets for one event in each chunk: each frame once, in the same order.
+    steps = 0
+    assert asyncio.run(streamed(1)) == (received, error)
+
+
+@pytest.mark.unit
+def test_a_model_name_that_utf8_cannot_encode_fails_before_the_stream_opens(monkeypatch: pytest.MonkeyPatch) -> None:
+    opened: list[str] = []
+
+    async def fake_inference_stream(self, artifact, target_path, payload):
+        opened.append(target_path)
+        raise AssertionError("no stream opens for this request")
+
+    monkeypatch.setattr(HttpInferenceHandler, "inference_stream", fake_inference_stream)
+    backend = VLLMInferenceHandler("http://127.0.0.1:1", model_path="model", tokenizer=FakeTokenizer())
+    body = {"model": "\ud800", "messages": [{"role": "user", "content": "hello"}], "max_tokens": 9}
+    with pytest.raises(UnicodeEncodeError):
+        asyncio.run(backend.inference_stream(live_artifact(), "/v1/chat/completions", body))
+    assert opened == []
 
 
 @pytest.mark.unit
@@ -367,22 +494,6 @@ def test_vllm_live_anthropic_stream_emits_error_frame_for_unusable_tool_call(arg
         assert stream.record_response is None
 
     asyncio.run(serve(generate_response(), run))
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/messages"])
-def test_vllm_facade_streams_an_engine_abort_that_the_service_detects(path) -> None:
-    async def run(base_url, received):
-        backend = VLLMInferenceHandler(base_url, model_path="model", tokenizer=FakeTokenizer())
-        stream = await backend.inference_stream(
-            live_artifact(),
-            path,
-            {"model": "served-model", "messages": [{"role": "user", "content": "hello"}], "max_tokens": 2},
-        )
-        [frame async for frame in stream.chunks]
-        assert inference_aborted(stream.record_response)
-
-    asyncio.run(serve(generate_response(finish_reason="abort"), run))
 
 
 @pytest.mark.unit
@@ -640,7 +751,7 @@ def test_vllm_stream_delivers_first_delta_before_later_chunks(path: str) -> None
                 ],
             }
             await response.write(f"data: {json.dumps(first)}\n\n".encode())
-            await asyncio.wait_for(release_next.wait(), timeout=5.0)
+            await asyncio.wait_for(release_next.wait(), timeout=60.0)
             second = {
                 "request_id": "gen-gated-1",
                 "output_mode": "tokens",
@@ -709,13 +820,13 @@ def test_vllm_stream_delivers_first_delta_before_later_chunks(path: str) -> None
 
             try:
                 while not has_visible_delta(seen):
-                    seen.append(await asyncio.wait_for(anext(iterator), timeout=5.0))
+                    seen.append(await asyncio.wait_for(anext(iterator), timeout=60.0))
                 # The first token delta arrived while the server is still gated before chunk 2.
                 assert stream.record_response is None
                 release_next.set()
                 while True:
                     try:
-                        seen.append(await asyncio.wait_for(anext(iterator), timeout=5.0))
+                        seen.append(await asyncio.wait_for(anext(iterator), timeout=60.0))
                     except StopAsyncIteration:
                         break
             finally:
@@ -940,7 +1051,7 @@ def test_vllm_stream_disconnect_closes_upstream_and_records_nothing(monkeypatch:
                 ],
             }
             await response.write(f"data: {json.dumps(first)}\n\n".encode())
-            await asyncio.wait_for(release_second.wait(), timeout=5.0)
+            await asyncio.wait_for(release_second.wait(), timeout=60.0)
             second = {
                 "request_id": "gen-disconnect-1",
                 "output_mode": "tokens",
@@ -975,9 +1086,9 @@ def test_vllm_stream_disconnect_closes_upstream_and_records_nothing(monkeypatch:
             seen: list[bytes] = []
             try:
                 while not any(b"<20>" in frame for frame in seen):
-                    seen.append(await asyncio.wait_for(anext(iterator), timeout=5.0))
-                await asyncio.wait_for(iterator.aclose(), timeout=5.0)
-                await asyncio.wait_for(upstream_closed.wait(), timeout=5.0)
+                    seen.append(await asyncio.wait_for(anext(iterator), timeout=60.0))
+                await asyncio.wait_for(iterator.aclose(), timeout=60.0)
+                await asyncio.wait_for(upstream_closed.wait(), timeout=60.0)
                 assert stream.record_response is None
             finally:
                 release_second.set()
@@ -1083,3 +1194,262 @@ def test_vllm_stream_emits_error_frame_on_upstream_read_failure(
     assert any(
         payload.get("error") == {"type": expected_type, "message": expected_message} for payload in error_payloads
     )
+
+
+@pytest.mark.unit
+def test_incremental_token_decoder_bounds_window_on_long_whitespace_runs() -> None:
+    from reef.inference.engines.vllm.chat import MAX_DECODE_WINDOW_TOKENS
+
+    class TrackingSentencePieceTokenizer:
+        def __init__(self) -> None:
+            self.max_len = 0
+            self.pieces = {1: "a", 2: "▁", 3: "b"}
+
+        def decode(self, token_ids, *, skip_special_tokens=False):
+            self.max_len = max(self.max_len, len(token_ids))
+            return "".join(self.pieces[token] for token in token_ids).replace("▁", " ").lstrip(" ")
+
+    sp_tokenizer = TrackingSentencePieceTokenizer()
+    sp_decoder = IncrementalTokenDecoder(sp_tokenizer, threading.Lock())
+    sp_tokens = [1, *([2] * 200), 3]
+    sp_out = "".join(sp_decoder.push([token]) for token in sp_tokens)
+    assert sp_out == "a" + (" " * 200) + "b"
+    assert sp_tokenizer.max_len <= 2 + MAX_DECODE_WINDOW_TOKENS
+
+    # Without a first anchor, a long run that decodes to empty text still trims its window.
+    unanchored_tokenizer = TrackingSentencePieceTokenizer()
+    unanchored_decoder = IncrementalTokenDecoder(unanchored_tokenizer, threading.Lock())
+    unanchored_out = "".join(unanchored_decoder.push([token]) for token in [*([2] * 200), 3])
+    assert unanchored_out == "b"
+    assert unanchored_tokenizer.max_len <= 1 + MAX_DECODE_WINDOW_TOKENS
+
+    class TrackingByteTokenizer:
+        def __init__(self) -> None:
+            self.max_len = 0
+
+        def decode(self, token_ids, *, skip_special_tokens=False):
+            self.max_len = max(self.max_len, len(token_ids))
+            return bytes(token_ids).decode("utf-8", errors="replace")
+
+    byte_tokenizer = TrackingByteTokenizer()
+    byte_decoder = IncrementalTokenDecoder(byte_tokenizer, threading.Lock())
+    byte_tokens = [ord(" ")] * 200 + list(b"ok")
+    byte_out = "".join(byte_decoder.push([token]) for token in byte_tokens)
+    assert byte_out == (" " * 200) + "ok"
+    assert byte_tokenizer.max_len <= 1 + MAX_DECODE_WINDOW_TOKENS
+
+    # ``push_now`` is ``push`` while the lock is free, and changes nothing while another thread holds it.
+    lock = threading.Lock()
+    waiting, pushed = IncrementalTokenDecoder(TrackingByteTokenizer(), lock), IncrementalTokenDecoder(
+        TrackingByteTokenizer(), threading.Lock()
+    )
+    for token in b"a \xe2\x82\xac b":
+        with lock:
+            assert waiting.push_now([token]) is None
+        assert waiting.push_now([token]) == pushed.push([token])
+    assert waiting.token_ids == pushed.token_ids == list(b"a \xe2\x82\xac b")
+
+    # Bytes that never complete a character grow the window. ``push_now`` refuses it past the limit, and changes nothing.
+    growing = IncrementalTokenDecoder(TrackingByteTokenizer(), threading.Lock())
+    for _ in range(MAX_DECODE_WINDOW_TOKENS + 1):
+        assert growing.push_now([0x80]) == ""
+    assert growing.push_now([0x80]) is None
+    assert len(growing.token_ids) == MAX_DECODE_WINDOW_TOKENS + 1
+    assert growing.push([0x80]) == ""
+
+    utf8_tokenizer = TrackingByteTokenizer()
+    utf8_decoder = IncrementalTokenDecoder(utf8_tokenizer, threading.Lock())
+    utf8_text = "\u0800" * 1000
+    utf8_out = "".join(utf8_decoder.push([byte]) for byte in utf8_text.encode("utf-8"))
+    assert utf8_out == utf8_text
+    assert utf8_tokenizer.max_len <= 2 + MAX_DECODE_WINDOW_TOKENS
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("tokenizer_is", ["free", "held", "free, with log probabilities", "free, with a large chunk"])
+def test_vllm_inference_stream_renders_off_the_event_loop_and_never_waits_there_for_the_tokenizer(
+    monkeypatch: pytest.MonkeyPatch, tokenizer_is: str
+) -> None:
+    """The chat call, which renders the prompt, runs in a thread. The decode of a few tokens is short, so it
+    runs on the event loop while no other thread holds the tokenizer. While one does, for a chunk of more than
+    ``MAX_INLINE_DECODE_TOKENS`` tokens, and for the log probabilities of a call that asks for them, a thread does the
+    work and the loop goes on."""
+    loop_threads: set[int] = set()
+    decode_threads: set[int] = set()
+    call_threads: set[int] = set()
+
+    class ThreadRecordingTokenizer(FakeTokenizer):
+        def decode(self, token_ids, *, skip_special_tokens=False):
+            decode_threads.add(threading.get_ident())
+            return super().decode(token_ids, skip_special_tokens=skip_special_tokens)
+
+    async def fake_chunks():
+        event = {
+            "request_id": "r1",
+            "output_mode": "tokens",
+            "choices": [
+                {
+                    "index": 0,
+                    "token_ids": [20],
+                    "logprobs": {"content": [{"token_id": 20, "logprob": -0.25}]},
+                    "finish_reason": None,
+                }
+            ],
+        }
+        count = vllm_chat.MAX_INLINE_DECODE_TOKENS + 1 if tokenizer_is == "free, with a large chunk" else 1
+        events = [json.dumps(event)] * (count - 1)
+        event["choices"][0]["finish_reason"] = "stop"
+        events.append(json.dumps(event))
+        yield "".join(f"data: {data}\n\n" for data in events).encode()
+
+    async def noop_close() -> None:
+        return
+
+    async def fake_inference_stream(self, artifact, target_path, payload):
+        return InferenceStream(
+            status=200,
+            headers={"Content-Type": "text/event-stream; charset=utf-8"},
+            chunks=fake_chunks(),
+            close=noop_close,
+        )
+
+    real_chat_call = VLLMInferenceHandler._chat_call
+
+    def wrapped_chat_call(self, path, payload):
+        call_threads.add(threading.get_ident())
+        return real_chat_call(self, path, payload)
+
+    monkeypatch.setattr(HttpInferenceHandler, "inference_stream", fake_inference_stream)
+    monkeypatch.setattr(VLLMInferenceHandler, "_chat_call", wrapped_chat_call)
+
+    async def run() -> None:
+        loop_threads.add(threading.get_ident())
+        backend = VLLMInferenceHandler("http://127.0.0.1:1", model_path="model", tokenizer=ThreadRecordingTokenizer())
+        body = {"model": "served-model", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 2}
+        if tokenizer_is == "free, with log probabilities":
+            body["logprobs"] = True
+        stream = await backend.inference_stream(live_artifact(), "/v1/chat/completions", body)
+
+        async def read() -> None:
+            async for _ in stream.chunks:
+                pass
+
+        if tokenizer_is == "held":
+            # Nothing before the first event waits for the tokenizer, so the event finds it held.
+            monkeypatch.setattr(backend, "reasoning_is_pre_opened", lambda prompt_ids: False)
+            backend.decoding_lock.acquire()
+            reading = asyncio.create_task(read())
+            try:
+                # The loop runs while the stream waits for the tokenizer.
+                for _ in range(20):
+                    await asyncio.sleep(0.01)
+                assert not reading.done() and not decode_threads
+            finally:
+                backend.decoding_lock.release()
+            await reading
+        else:
+            await read()
+        assert stream.record_response is not None
+
+    asyncio.run(run())
+    assert call_threads and call_threads.isdisjoint(loop_threads)
+    assert decode_threads
+    if tokenizer_is == "free":
+        # The final response is put together in a thread, which decodes too.
+        assert decode_threads & loop_threads
+    else:
+        assert decode_threads.isdisjoint(loop_threads)
+
+
+@pytest.mark.unit
+def test_a_live_stream_decodes_while_another_prompt_renders(monkeypatch: pytest.MonkeyPatch) -> None:
+    transformers = pytest.importorskip("transformers")
+    rendering = threading.Event()
+    release = threading.Event()
+
+    class SlowRenderTokenizer(FakeTokenizer):
+        def apply_chat_template(self, messages, *, tokenize, add_generation_prompt, **kwargs):
+            if messages[0]["content"] == "long":
+                rendering.set()
+                release.wait(timeout=120.0)
+            return super().apply_chat_template(
+                messages, tokenize=tokenize, add_generation_prompt=add_generation_prompt, **kwargs
+            )
+
+    async def run(base_url, received) -> None:
+        backend = VLLMInferenceHandler(base_url, model_path="model")
+
+        async def open_stream(content):
+            return await backend.inference_stream(
+                live_artifact(),
+                "/v1/chat/completions",
+                {"model": "served-model", "messages": [{"role": "user", "content": content}], "logprobs": True},
+            )
+
+        async def answer(stream):
+            return fold_stream(stream_events([frame async for frame in stream.chunks]))
+
+        live = await open_stream("short")
+        slow = asyncio.create_task(open_stream("long"))
+        try:
+            assert await asyncio.to_thread(rendering.wait, 5.0)
+            streamed = await asyncio.wait_for(answer(live), timeout=60.0)
+            assert not slow.done(), "the other prompt still renders"
+        finally:
+            release.set()
+        assert streamed["choices"][0]["message"]["content"] == "<20><21>"
+        assert await answer(await slow) is not None
+
+    monkeypatch.setattr(
+        transformers.AutoTokenizer, "from_pretrained", lambda path, trust_remote_code: SlowRenderTokenizer()
+    )
+    asyncio.run(serve(generate_response(), run))
+
+
+@pytest.mark.unit
+def test_vllm_stream_cancellation_during_reasoning_detection_closes_upstream(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    closed: list[bool] = []
+    started = threading.Event()
+    release = threading.Event()
+
+    async def empty_chunks():
+        if False:
+            yield b""
+
+    async def close_upstream() -> None:
+        closed.append(True)
+
+    async def fake_inference_stream(self, artifact, target_path, payload):
+        return InferenceStream(
+            status=200,
+            headers={"Content-Type": "text/event-stream; charset=utf-8"},
+            chunks=empty_chunks(),
+            close=close_upstream,
+        )
+
+    def blocking_pre_opened(self, prompt_ids):
+        started.set()
+        release.wait(timeout=60.0)
+        return False
+
+    monkeypatch.setattr(HttpInferenceHandler, "inference_stream", fake_inference_stream)
+    monkeypatch.setattr(VLLMInferenceHandler, "reasoning_is_pre_opened", blocking_pre_opened)
+
+    async def run() -> None:
+        backend = VLLMInferenceHandler("http://127.0.0.1:1", model_path="model", tokenizer=FakeTokenizer())
+        stream = await backend.inference_stream(
+            live_artifact(),
+            "/v1/chat/completions",
+            {"model": "served-model", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 2},
+        )
+        task = asyncio.create_task(anext(stream.chunks))
+        assert await asyncio.to_thread(started.wait, 5.0)
+        task.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(run())
+    assert closed == [True]

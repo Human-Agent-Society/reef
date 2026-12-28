@@ -5,16 +5,17 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import pytest
-from tests.support.harness_jobs import configured_live, rebuilt_recipe
-from tests.support.harness_service import drive_job, harness_dispatcher, report_once
+from tests.support.harness_jobs import HarnessJobs, deployed_live, rebuilt_live
+from tests.support.harness_service import create_harness_scenario, harness_dispatcher, run_step
 from tests.support.strategies import resolve_task_scorer
 
-from reef.control.recipe.loading import build_recipe
 from reef.control.scenario.live_objects import LiveObjects
 from reef.core.plugins import class_reference
+from reef.evaluation.harness.settings import EvaluationSettings
 from reef.harness.tree.tree import HarnessTree
 from reef.inference.http import InferenceProxyRuntime
 from reef.train.harness_backend.contract import HarnessAlgorithm, HarnessJob
+from reef.train.harness_backend.settings import HarnessJobSettings
 
 SEED = HarnessTree({"rules.md": "Answer carefully.\n"})
 EXTENSION = """\
@@ -34,7 +35,7 @@ class ProposeExtension(HarnessAlgorithm):
         job.workspace.write_tree(HarnessTree({**SEED.files, "extensions/agent.py": EXTENSION}))
 
 
-def test_terminus_extension_uses_shared_recipe_run_runner_and_publication(tmp_path, monkeypatch) -> None:
+def test_terminus_extension_uses_shared_run_runner_and_publication(tmp_path, monkeypatch) -> None:
     # Replace only process launch and the remote trial. Rendering, model
     # binding, Harbor's agent contract, scoring, selection and commit are real.
     pytest.importorskip("reef_eval")
@@ -84,50 +85,36 @@ def test_terminus_extension_uses_shared_recipe_run_runner_and_publication(tmp_pa
     monkeypatch.setattr("reef.execution.sandbox.config.host_sandbox", lambda: BwrapExecutor)
     monkeypatch.setattr(BwrapExecutor, "preflight", lambda self: None)
     monkeypatch.setattr(BwrapExecutor, "launch", launch)
-    SEED.write(tmp_path / "seed")
-    config = {
-        "implementation": "reef.control.recipe.harness:HarnessEvolutionRecipe",
-        "model": {"path": "served-model"},
-        "harness": {"adapter": "terminus", "state_dir": str(tmp_path / "harness")},
-        "evolution": {
-            "seed": str(tmp_path / "seed"),
-            "method": {"module": class_reference(ProposeExtension)},
-            "evaluation": {
-                "tasks": ["test/hello-world"],
-                "scorer": "reef.evaluation.harness.scoring:VerifierRewardScorer",
-                "policy": "compare",
-                "statistic": "mean",
-                "task_timeout_s": 17,
-                "forbid_residue": True,
-            },
-        },
-    }
+    settings = HarnessJobSettings(
+        method={"module": class_reference(ProposeExtension)},
+        evaluation=EvaluationSettings(
+            tasks=("test/hello-world",),
+            scorer="reef.evaluation.harness.scoring:VerifierRewardScorer",
+            policy="compare",
+            statistic="mean",
+            task_timeout_s=17,
+            forbid_residue=True,
+        ),
+    )
+    harness = {"adapter": "terminus", "state_dir": str(tmp_path / "harness")}
     run_sandbox = {
         "provider": "host",
         "egress_hosts": ["api.e2b.dev"],
         "env_from": ["REEF_TERMINUS_ENVIRONMENT", "E2B_API_KEY"],
     }
     environ = {"REEF_TERMINUS_ENVIRONMENT": "e2b", "E2B_API_KEY": "test-only"}
-    recipe = build_recipe(config["implementation"], environ, config=config)
     runtime = InferenceProxyRuntime(
         model_path="served-model", base_url="http://127.0.0.1:9", api_key="dummy", api="openai"
     )
-    recipe, live = rebuilt_recipe(
-        recipe,
-        configured_live(
-            recipe,
-            LiveObjects(runtime=runtime),
-            environ,
-            config["harness"],
-            sandbox={"harness_runs": run_sandbox},
-        ),
+    live = rebuilt_live(
+        deployed_live(settings, LiveObjects(runtime=runtime), environ, harness, sandbox={"harness_runs": run_sandbox}),
+        settings,
         scorer=resolve_task_scorer(lambda task, result: result.trajectory[0]["reward"]),
     )
-    dispatcher = harness_dispatcher(tmp_path, recipe, live, hold_local_cycles=True)
+    dispatcher = harness_dispatcher(tmp_path, live, hold_local_cycles=True)
     try:
-        scenario = dispatcher.lifecycle.registry.get_or_create("terminus")
-        report_once(scenario, "1")
-        assert drive_job(scenario).metrics["selected"] is True
+        scenario = create_harness_scenario(dispatcher, "terminus", SEED)
+        assert run_step(scenario, HarnessJobs(settings, SEED), "1").metrics["selected"] is True
         assert next((tmp_path / "repository").rglob("extensions/agent.py")).read_text() == EXTENSION
     finally:
         dispatcher.close()

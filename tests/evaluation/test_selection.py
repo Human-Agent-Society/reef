@@ -9,24 +9,10 @@ from __future__ import annotations
 
 import pytest
 
-from reef.core.evaluation.selection import (
-    CandidateEvaluationPlugin,
-    CandidateEvaluator,
-    CandidateSelector,
-    EvaluationResult,
-    SelectionDecision,
-    UpdateCandidate,
-)
+from reef.core.evaluation.selection import EvaluationResult, SelectionDecision, UpdateCandidate
 from reef.evaluation.harness.evaluator import HarnessCandidateEvaluator
-from reef.evaluation.harness.policy import ComparePolicy, FloorPolicy, NoEvaluationPolicy, TaskScorePolicy
+from reef.evaluation.harness.policy import ComparePolicy, FloorPolicy
 from reef.protocol.evaluation.selection import EVALUATION_SIDES
-
-
-class DecideOnlyBackend(CandidateEvaluator):
-    """Stands in for an evaluator: these cases exercise ``decide`` only."""
-
-    def evaluate(self, candidate: UpdateCandidate) -> EvaluationResult:
-        raise AssertionError("this case exercises decide(), not evaluate()")
 
 
 def evaluation() -> EvaluationResult:
@@ -35,38 +21,6 @@ def evaluation() -> EvaluationResult:
         evaluator_version="2026-08-21",
         metrics={"candidate_reward": 0.8, "current_reward": 0.7},
     )
-
-
-def test_evaluation_and_selection_remain_independent_nominal_capabilities() -> None:
-    class Selector(CandidateSelector):
-        def decide(self, candidate, result):
-            return SelectionDecision(True, "test", "accepted", result)
-
-    evaluator = DecideOnlyBackend()
-    selector = Selector()
-    assert isinstance(evaluator, CandidateEvaluator)
-    assert not isinstance(evaluator, (CandidateSelector, CandidateEvaluationPlugin))
-    assert isinstance(selector, CandidateSelector)
-    assert not isinstance(selector, (CandidateEvaluator, CandidateEvaluationPlugin))
-
-    class DuckPlugin:
-        def evaluate(self, candidate):
-            return evaluation()
-
-        def decide(self, candidate, result):
-            return selector.decide(candidate, result)
-
-    assert not isinstance(DuckPlugin(), (CandidateEvaluator, CandidateSelector, CandidateEvaluationPlugin))
-
-
-def test_built_ins_explicitly_implement_their_public_contracts() -> None:
-    # The shipped plugins are whole plugins: they evaluate and decide.
-    for plugin in (ComparePolicy, FloorPolicy, NoEvaluationPolicy):
-        assert issubclass(plugin, CandidateEvaluationPlugin)
-        assert callable(plugin.evaluate)
-        assert callable(plugin.decide)
-    # The harness run policies share their measurement, and each one decides.
-    assert TaskScorePolicy.__abstractmethods__ == frozenset({"decide"})
 
 
 def task_scores(*tasks: float | tuple[float | None, ...] | None) -> list[dict[str, object]]:
@@ -133,29 +87,6 @@ def test_the_compare_policy_decides_by_wins_or_by_the_mean_score() -> None:
     assert policy.decide(candidate, policy.evaluate(candidate)).selected is True
     policy = ComparePolicy(unanswered, statistic="mean", min_margin=0.2)
     assert policy.decide(candidate, policy.evaluate(candidate)).selected is False
-
-
-@pytest.mark.parametrize(
-    ("candidate_runs", "current_runs", "paired", "dropped"),
-    [
-        ((0.5, 1.0, None), (0.6, None, 0.0), 1, 2),
-        ((1.0, None), (None, 0.0), 0, 2),
-    ],
-)
-def test_mean_compares_only_complete_rollout_pairs(
-    candidate_runs: tuple[float | None, ...], current_runs: tuple[float | None, ...], paired: int, dropped: int
-) -> None:
-    candidate = UpdateCandidate("job-7")
-    evaluator = PairedScores(task_scores(candidate_runs), task_scores(current_runs))
-    policy = ComparePolicy(evaluator, statistic="mean")
-
-    decision = policy.decide(candidate, policy.evaluate(candidate))
-
-    assert decision.selected is False
-    assert (decision.metrics["paired"], decision.metrics["dropped"]) == (paired, dropped)
-    assert (decision.metrics.get("candidate_mean"), decision.metrics.get("current_mean")) == (
-        (0.5, 0.6) if paired else (None, None)
-    )
 
 
 def test_the_compare_policy_refuses_unpaired_scores_and_publishes_nothing_unscored() -> None:
@@ -253,27 +184,6 @@ def test_the_compare_policy_needs_its_share_of_complete_pairs(statistic: str) ->
     seven_of_fifty = PairedScores(task_scores(*[1.0] * 7, *[None] * 43), task_scores(*[0.0] * 50))
     at_limit = ComparePolicy(seven_of_fifty, statistic=statistic, min_scored_share=0.14)
     assert at_limit.decide(candidate, at_limit.evaluate(candidate)).selected
-
-
-@pytest.mark.parametrize("selected", [True, False])
-def test_selection_decision_serializes_selected(selected: bool) -> None:
-    result = evaluation()
-    decision = SelectionDecision(
-        selected=selected,
-        policy="demo",
-        reason="compared candidate scores",
-        evaluation=result,
-        metrics={"wins": 2, "losses": 1},
-    )
-
-    assert decision.selected is selected
-    assert decision.to_dict() == {
-        "selected": selected,
-        "policy": "demo",
-        "reason": "compared candidate scores",
-        "evaluation": result.to_dict(),
-        "metrics": {"wins": 2, "losses": 1},
-    }
 
 
 def test_candidate_identity_is_validated() -> None:

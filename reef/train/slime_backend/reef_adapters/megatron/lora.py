@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 from argparse import Namespace
-from collections.abc import Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import replace
 from typing import Any
 
@@ -104,8 +104,56 @@ def zero_megatron_lora_adapters(model: Sequence[torch.nn.Module]) -> int:
     return zeroed
 
 
+def move_backup_to_cuda(weight: Any) -> Any:
+    """Move a backup weight to CUDA asynchronously when it is a pinned tensor."""
+    if isinstance(weight, torch.Tensor):
+        return weight.cuda(non_blocking=weight.is_pinned())
+    return weight.cuda()
+
+
+class BackupAdapterTasks:
+    """Lazy view of Bridge adapter merge tasks backed by the resident CPU actor snapshot.
+
+    Values: ``tasks`` is a sequence of Bridge adapter merge tasks with ``linear_in_task`` and ``linear_out_task``;
+    ``backup_weights`` maps ``vp_stages.{stage}.{param_name}`` keys to backup tensors.
+    Purpose: ``replace_adapter_task_weights_from_backup`` returns it so only the task currently being materialized
+    copies its backup weights to CUDA.
+    """
+
+    def __init__(self, tasks: Sequence[Any], backup_weights: Mapping[str, Any]) -> None:
+        self.tasks = tasks
+        self.backup_weights = backup_weights
+
+    def __len__(self) -> int:
+        return len(self.tasks)
+
+    def replace_task(self, task: Any) -> Any:
+        if task.param_weight is None:
+            return task
+        key = f"vp_stages.{task.vp_stage}.{task.param_name}"
+        if key not in self.backup_weights:
+            raise KeyError(f"LoRA adapter weight {key!r} is missing from the actor backup")
+        return replace(task, param_weight=move_backup_to_cuda(self.backup_weights[key]))
+
+    def convert(self, adapter_task: Any) -> Any:
+        return replace(
+            adapter_task,
+            linear_in_task=self.replace_task(adapter_task.linear_in_task),
+            linear_out_task=self.replace_task(adapter_task.linear_out_task),
+        )
+
+    def __getitem__(self, index: int | slice) -> Any:
+        if isinstance(index, slice):
+            return [self.convert(task) for task in self.tasks[index]]
+        return self.convert(self.tasks[index])
+
+    def __iter__(self) -> Iterator[Any]:
+        for adapter_task in self.tasks:
+            yield self.convert(adapter_task)
+
+
 def replace_adapter_task_weights_from_backup(adapter_tasks, backup_weights):
-    """Point Bridge adapter merge tasks at Slime's resident CPU actor snapshot.
+    """Point Bridge adapter merge tasks lazily at Slime's resident CPU actor snapshot.
 
     A colocated actor is physically paused by ``torch_memory_saver`` while
     SGLang owns the GPU.  Slime already makes base-weight conversion tasks use
@@ -113,23 +161,7 @@ def replace_adapter_task_weights_from_backup(adapter_tasks, backup_weights):
     internally.  Leaving those tasks attached to the paused model allocation
     causes an illegal CUDA access during the merged HF export.
     """
-
-    def _replace_task(task):
-        if task.param_weight is None:
-            return task
-        key = f"vp_stages.{task.vp_stage}.{task.param_name}"
-        if key not in backup_weights:
-            raise KeyError(f"LoRA adapter weight {key!r} is missing from the actor backup")
-        return replace(task, param_weight=backup_weights[key].cuda())
-
-    return [
-        replace(
-            adapter_task,
-            linear_in_task=_replace_task(adapter_task.linear_in_task),
-            linear_out_task=_replace_task(adapter_task.linear_out_task),
-        )
-        for adapter_task in adapter_tasks
-    ]
+    return BackupAdapterTasks(adapter_tasks, backup_weights)
 
 
 def apply_megatron_lora(

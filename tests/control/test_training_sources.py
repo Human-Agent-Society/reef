@@ -3,9 +3,8 @@
 import pytest
 
 from reef.control.ingest import member_share, replay_selection, resolve_selection
-from reef.control.recipe.interface.plan import JobPlan, JobPlanEntry
 from reef.control.trainers.memory_store import memory_data_store
-from reef.control.trainers.pipeline_job_data import PlanBatches
+from reef.control.trainers.request_job_data import RequestBatches, RequestDataError
 from reef.core.training_request import TrainingRequest, request_parameter
 from reef.protocol.base import MessageError
 from reef.protocol.samples import TrajectorySample
@@ -42,9 +41,9 @@ def test_only_train_uses_of_this_scenario_contribute_and_memberships_can_overlap
     ]
     assert TrainingRequest.from_json(saved.to_json(), request_id="fit") == saved
     assert "sources" not in request_parameter(saved)
-    assert replay_selection(request, sets, saved) == saved
+    assert replay_selection(request, sets, saved, None) == saved
     with pytest.raises(RecordConflictError):
-        replay_selection(request, sets[:1], saved)
+        replay_selection(request, sets[:1], saved, None)
 
 
 @pytest.mark.parametrize("positions", [[0, 0], [True], [-1], [1], [], [0, 2]])
@@ -82,9 +81,9 @@ def test_repeat_is_kept_with_the_selection_and_compared_on_a_retry():
     ]
     stored = TrainingRequest.from_json(saved.to_json(), request_id="fit")
     assert stored.repeated_samples == saved.repeated_samples
-    assert replay_selection(request, sets, stored) == saved
+    assert replay_selection(request, sets, stored, None) == saved
     with pytest.raises(RecordConflictError):
-        replay_selection(request, request_sets([{"name": "short", "repeat": 4}, {"name": "long"}]), stored)
+        replay_selection(request, request_sets([{"name": "short", "repeat": 4}, {"name": "long"}]), stored, None)
 
 
 def test_a_fraction_selects_that_share_and_the_same_one_for_the_same_request():
@@ -113,7 +112,7 @@ def test_a_fraction_above_one_trains_a_share_one_time_more():
         assert stored == saved
         assert "extra_positions" not in request_parameter(saved)
         # A retry keeps the share that the first send chose.
-        assert replay_selection(request, sets, stored) == saved
+        assert replay_selection(request, sets, stored, None) == saved
 
 
 def test_a_repeat_has_no_upper_limit():
@@ -204,26 +203,37 @@ def test_sets_cannot_split_the_copies_of_a_comparison_group():
     assert resolved(2, 2).repeated_samples == {"a": 2, "b": 2}
 
 
-def test_a_group_that_the_recipe_makes_of_two_sets_needs_one_repeat():
-    samples = trajectory_samples(one="a", two="b")
-    request = TrainingRequest("fit", "", "", id="fit")
-    plan = JobPlan((JobPlanEntry("a", group="g"), JobPlanEntry("b", group="g")))
-    for second, is_refused in ((1, True), (2, False)):
-        sets = request_sets([{"name": "one", "repeat": 2}, {"name": "two", "repeat": second}])
-        resolved = resolve_selection(request, sets, samples)
-        if is_refused:
-            with pytest.raises(ValueError, match="same repeat"):
-                PlanBatches.of(samples, plan, resolved, "d")
-        else:
-            assert PlanBatches.of(samples, plan, resolved, "d").read_repeats(0) == (2, 2)
+def test_a_group_that_a_trainer_of_an_older_reef_made_needs_one_repeat():
+    samples = memory_samples("s", memory_data_store())
+    origin = {"scenario": "s", "component": "", "records": []}
+    for name in ("a", "b"):
+        metadata = {"kind": "trajectory", "scenarios": {"s": "train"}, "origin": origin, "group": "g"}
+        samples.data.create("s", [NewItem(name, TRAJECTORY, metadata)])
+    trainer_samples = samples.for_trainer("")
+    listed = trainer_samples.listed(["a", "b"])
+    with pytest.raises(ValueError, match="same repeat"):
+        RequestBatches.of(trainer_samples, listed, {"a": 2})
+    batches = RequestBatches.of(trainer_samples, listed, {"a": 2, "b": 2})
+    assert batches.read_repeats(0) == (2, 2)
+    # The rows of the group train as one comparison set.
+    assert [sample.group_id for sample in batches.read_batch(0)] == ["g", "g"]
+    # A trajectory with a group of its own trains in that one, whatever group the store holds for it.
+    samples.data.update("s", ["b"], {"group_id": "own"})
+    listed = trainer_samples.listed(["a", "b", "gone"])
+    assert [entry.training_group for entry in listed] == ["g", "own"]
+    batches = RequestBatches.of(trainer_samples, listed, {"a": 2})
+    assert [sample.group_id for sample in batches.read_batch(0)] == ["g", "own"]
+    samples.data.update("s", ["b"], {"group_id": "g"})
+    with pytest.raises(RequestDataError, match="need the same repeat"):
+        RequestBatches.of(trainer_samples, trainer_samples.listed(["a", "b"]), {"a": 2})
 
 
 def test_a_retry_of_a_request_without_sources_cannot_add_a_repeat():
     saved = TrainingRequest("fit", "", "", id="fit", samples=("a",))
     request = TrainingRequest("fit", "", "", id="fit")
-    assert replay_selection(request, request_sets([{"name": "one"}]), saved) == saved
+    assert replay_selection(request, request_sets([{"name": "one"}]), saved, None) == saved
     with pytest.raises(RecordConflictError):
-        replay_selection(request, request_sets([{"name": "one", "repeat": 2}]), saved)
+        replay_selection(request, request_sets([{"name": "one", "repeat": 2}]), saved, None)
 
 
 def test_the_group_of_an_upload_does_not_keep_its_share_together():

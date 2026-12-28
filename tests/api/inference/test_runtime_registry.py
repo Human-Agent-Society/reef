@@ -8,7 +8,6 @@ from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 from tests.api.inference.served_artifacts import ArtifactEcho
 from tests.support.coordination import memory_coordination
-from tests.support.fixed_recipe import FixedRecipe
 from tests.support.inference import wait_for_inference
 from tests.support.runtime_stubs import StubInferenceRuntime
 from tests.support.serving import wait_for_serving
@@ -18,13 +17,11 @@ from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.config.parsing import service_config_from_mapping
 from reef.control.api.app import create_app
 from reef.control.assembly import assemble_dispatcher
-from reef.control.recipe.base import Recipe
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.scenario.registration import ModelStart
 from reef.core.errors import DeployConfigError, RuntimeConfigError
 from reef.deploy.orchestrator import resolve_deployment_config
-from reef.deploy.server.startup_recipes import deployment_objects
-from reef.inference.contracts import InferenceRuntime
+from reef.deploy.server.startup_objects import deployment_objects
 from reef.inference.http import InferenceProxyRuntime
 from reef.inference.local_engine import LocalEngineRuntime
 from reef.inference.registry import RuntimeFactory, RuntimeRegistry
@@ -55,28 +52,26 @@ def test_runtime_registry_builds_the_configured_proxy_and_local_engine() -> None
 
 
 @pytest.mark.unit
-def test_runtime_repository_rejects_unknown_recipe_runtime() -> None:
+def test_runtime_registry_rejects_an_unknown_runtime_type() -> None:
     with pytest.raises(RuntimeConfigError, match="unknown runtime type 'missing'"):
         RuntimeRegistry().build({"type": "missing"}, model_path="Qwen/Qwen3.5-27B")
 
 
 @pytest.mark.unit
-def test_runtime_repository_preserves_optional_recipe_context() -> None:
-    contexts = []
+def test_runtime_registry_calls_an_injected_factory_with_the_config_the_model_and_the_environment() -> None:
+    calls = []
 
     class CaptureFactory(RuntimeFactory):
         kind = "capture"
 
-        def __call__(self, config, model_path, recipe_config, environ):
-            contexts.append(recipe_config)
+        def __call__(self, config, model_path, environ):
+            calls.append((dict(config), model_path, dict(environ)))
             return InferenceProxyRuntime(model_path=model_path, base_url="http://provider")
 
-    repository = RuntimeRegistry({"capture": CaptureFactory()})
-    repository.build({"type": "capture"}, model_path="model", environ={})
-    configured = {"data": {"temperature": 0.5}}
-    repository.build({"type": "capture"}, model_path="model", recipe_config=configured, environ={})
+    config = {"type": "capture", "replicas": 2}
+    RuntimeRegistry({"capture": CaptureFactory()}).build(config, model_path="model", environ={"KEY": "value"})
 
-    assert contexts == [{}, configured]
+    assert calls == [(config, "model", {"KEY": "value"})]
 
 
 def deployment_settings(tmp_path, runtime):
@@ -134,7 +129,6 @@ def test_the_app_answers_through_the_handler_of_the_deployments_runtime() -> Non
                 live=LiveObjects(runtime=runtime),
                 scenario_storage=SQLiteScenarioStorage(),
                 coordination=memory_coordination(),
-                recipes=FixedRecipe(Recipe(name="qwen")),
             ).start()
         ) as dispatcher:
             scenario = dispatcher.lifecycle.registry.get_or_create("math")
@@ -161,7 +155,6 @@ def test_a_deployment_without_an_inference_engine_serves_no_model() -> None:
                 live=LiveObjects(runtime=runtime),
                 scenario_storage=SQLiteScenarioStorage(),
                 coordination=memory_coordination(),
-                recipes=FixedRecipe(Recipe(name="sft")),
             ).start()
         ) as dispatcher:
             dispatcher.lifecycle.registry.get_or_create("roleplay")
@@ -182,7 +175,7 @@ def test_a_deployment_without_an_inference_engine_serves_no_model() -> None:
 
 
 @pytest.mark.unit
-def test_recipe_runtime_advertises_itself_and_proxies_provider_api() -> None:
+def test_proxy_runtime_proxies_the_provider_api(tmp_path) -> None:
     async def run() -> None:
         received = {}
 
@@ -190,6 +183,7 @@ def test_recipe_runtime_advertises_itself_and_proxies_provider_api() -> None:
             received["path"] = request.path
             received["payload"] = await request.json()
             received["version"] = request.headers["x-reef-artifact-id"]
+            received["artifact_path"] = request.headers.get("x-reef-artifact-path")
             received["authorization"] = request.headers["Authorization"]
             return web.json_response({"provider": "ok"})
 
@@ -204,7 +198,7 @@ def test_recipe_runtime_advertises_itself_and_proxies_provider_api() -> None:
         )
         try:
             response = await runtime.inference_handler.inference(
-                InferenceArtifact("version-1"),
+                InferenceArtifact("version-1", local_path=tmp_path),
                 "/v1/chat/completions",
                 {"messages": [{"role": "user", "content": "hi"}]},
             )
@@ -213,6 +207,7 @@ def test_recipe_runtime_advertises_itself_and_proxies_provider_api() -> None:
                 "path": "/v1/chat/completions",
                 "payload": {"messages": [{"role": "user", "content": "hi"}]},
                 "version": "version-1",
+                "artifact_path": str(tmp_path),
                 "authorization": "Bearer secret",
             }
 
@@ -236,7 +231,7 @@ def test_recipe_runtime_advertises_itself_and_proxies_provider_api() -> None:
 
 
 @pytest.mark.unit
-def test_recipe_runtime_proxies_anthropic_auth_and_version() -> None:
+def test_proxy_runtime_proxies_anthropic_auth_and_version() -> None:
     async def run() -> None:
         received = {}
 
@@ -274,18 +269,7 @@ def test_recipe_runtime_proxies_anthropic_auth_and_version() -> None:
 
 
 @pytest.mark.unit
-def test_inference_proxy_runtime_inherits_runtime_base() -> None:
-    runtime = InferenceProxyRuntime(
-        model_path="Qwen/Qwen3.5-27B",
-        base_url="http://provider",
-        api_key="secret",
-    )
-
-    assert isinstance(runtime, InferenceRuntime)
-    assert runtime.model_path == "Qwen/Qwen3.5-27B"
-    assert runtime.base_url == "http://provider"
-    assert runtime.inference_timeout_s == 300.0
-
+def test_an_inference_proxy_runtime_refuses_an_empty_url_and_a_bad_timeout() -> None:
     with pytest.raises(ValueError, match="base_url must be non-empty"):
         InferenceProxyRuntime(
             model_path="Qwen/Qwen3.5-27B",

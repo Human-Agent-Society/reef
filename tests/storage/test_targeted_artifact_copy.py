@@ -114,12 +114,8 @@ def test_copy_scenario_artifacts_filters_before_read_many(idle_dispatcher, monke
     assert job.copy("scen", artifact_ids=("a2",)) == 0
 
 
-def test_artifact_copy_request_normalizes_duplicates_and_http_admission_key() -> None:
+def test_artifact_copy_key_names_its_artifacts_in_an_http_request() -> None:
     from reef.data.tasks import submit_task
-
-    req = ArtifactCopyRequest(("a1", "a2", "a1"))
-    assert req.artifact_ids == ("a1", "a2")
-    assert ArtifactCopyRequest.from_json(req.to_json()) == req
 
     captured: list[tuple[str, str, str, str, dict]] = []
 

@@ -5,7 +5,7 @@ catch any domain error with one exception type. Each class name ends in
 ``Error``. :class:`ConfigError` is the base of every configuration error.
 :class:`InternalError` is the base of every failure that the caller's
 request did not cause. ``inference_aborted`` reads how a response reports
-an engine abort, for the service, the training pipeline and the training
+an engine abort, for the service, the trainers and the training
 components alike. ``UpstreamLimit`` names the provider limit that refused a
 request, for the handler that reads the provider's reply and for the evaluation
 that acts on it. ``CONTEXT_LENGTH_EXCEEDED`` starts the message of a refused
@@ -55,7 +55,7 @@ class ServiceUnavailableError(ReefError):
 
 
 #: Explicit request statuses that shared HTTP handling translates with a machine-readable code.
-REQUEST_ERROR_STATUSES = frozenset({400, 403, 409, 413, 429, 502, 503, 504})
+REQUEST_ERROR_STATUSES = frozenset({400, 401, 403, 409, 412, 413, 429, 502, 503, 504})
 #: The request statuses whose refusal is retryable unless the error says otherwise: a wait can end each of them.
 RETRYABLE_REQUEST_STATUSES = frozenset({429, 502, 503, 504})
 
@@ -145,8 +145,8 @@ class ScenarioCapacityFullError(ServiceUnavailableError):
 class ConfigError(ReefError, ValueError):
     """A configuration cannot be loaded or is invalid.
 
-    Each subclass names the configuration: a deployment, a ``runtime`` section or training component, a recipe, or
-    a plugin setting. It is a ``ValueError``, so code that reads a config value can refuse it in one way. Its code is
+    Each subclass names the configuration: a deployment, a ``runtime`` section or training component, or a
+    plugin setting. It is a ``ValueError``, so code that reads a config value can refuse it in one way. Its code is
     ``invalid_config``.
     """
 
@@ -226,7 +226,8 @@ class UpstreamStatusError(ReefError):
     502, and ``retry_after_seconds`` and ``limit`` are None. The upstream processed that request, so a caller
     that sends a refused request again does not send this one again. The constructor raises ``ValueError`` for
     another combination. ``HttpInferenceHandler.post_json`` makes both kinds, ``TokenNativeChatHandler`` makes
-    the second kind for an answer without a usable sample, and the evaluation endpoint reads the flag.
+    the second kind for an answer without a usable sample, and the evaluation endpoint reads the flag. An
+    ``UpstreamCallPolicy`` makes the first kind for a call that it refuses in the upstream's place.
 
     ``code`` is the value of ``limit``, or ``upstream_error`` without a limit. ``retryable`` is True when ``limit`` is
     ``RATE``, or when there is no limit and the upstream answered 408, 429 or a 5xx; an unusable answer is not

@@ -7,7 +7,14 @@ import logging
 
 from aiohttp import web
 
-from reef.core.errors import INFERENCE_ABORT_ERROR, ROUTED_CANCELLED_ERROR, ROUTED_DISCONNECT_ERROR, inference_aborted
+from reef.core.errors import (
+    INFERENCE_ABORT_ERROR,
+    ROUTED_CANCELLED_ERROR,
+    ROUTED_DISCONNECT_ERROR,
+    ScenarioNotFoundError,
+    inference_aborted,
+)
+from reef.core.http.auth import client_credential
 from reef.core.http.payload import read_object
 from reef.core.http.wire import ARTIFACT_HEADER, RECORD_HEADER, ROLLOUT_HEADER
 from reef.inference.api.routed_inference import RoutedAttempt, RoutedInference
@@ -41,6 +48,8 @@ async def relay_routed_stream(
 ) -> web.StreamResponse:
     """Relay an open provider SSE stream and store its attempt before sending its receipt.
 
+    A stream that fails, or ends without a terminal event, ends without a receipt, and its connection closes: the
+    client reads a transport error. A stream that the engine aborted keeps its terminal frame and a normal end.
     A stream that ends early still gets one record. Closing the stream and recording the attempt also run
     when the client disconnects or the deployment cancels this request.
     """
@@ -66,7 +75,8 @@ async def relay_routed_stream(
         # An external target has no Reef capture: its stream ends at its terminal frame, as an opaque proxy's does.
         relay = SSERelay(request.path, response, for_codex=for_codex, captured_stream=False)
         async for chunk in upstream.chunks:
-            body.extend(chunk)
+            if upstream.record_response is None:
+                body.extend(chunk)
             if await relay.feed(chunk):
                 break
         if relay.terminal is None:
@@ -128,6 +138,9 @@ async def relay_routed_stream(
                         aborted=None,
                     )
                 )
+    if error is not None and error != INFERENCE_ABORT_ERROR and request.transport is not None:
+        # Standard SDKs accept a clean HTTP EOF even without an SSE terminal event.
+        request.transport.abort()
     return response
 
 
@@ -142,6 +155,11 @@ async def serve_routed_chat(
             raise RoutingRequestError("routed deployments do not serve rollout calls", code="unsupported_rollout")
         scenario = routing.check_request(request.headers.items(), request.path)
         client_payload = await read_object(request, strict=True)
+        # A client token creates no Scenario. A manifest can name one that does not exist: neither the router nor a
+        # provider gets a client's messages for it.
+        create = client_credential(request) is None
+        if not create and not await asyncio.to_thread(routed.records.has_scenario, scenario.name):
+            raise ScenarioNotFoundError(f"unknown scenario {scenario.name!r}")
         decision = await routed.select_route(routing, scenario, client_payload)
         handler = routing.handler_for(decision)
     finally:
@@ -153,12 +171,19 @@ async def serve_routed_chat(
     payload = {**client_payload, "model": decision.target.provider_model}
     # A Scenario that this request creates serves the model of its default target.
     scenario_model = routing.snapshot.targets[scenario.default_target].provider_model
-    if payload.get("stream") is True:
-        stream, pending = await routed.start_routed_stream(
-            request.headers, payload, request.path, handler, decision=decision, scenario_model=scenario_model
+    with routed.connections.while_call_runs():
+        if payload.get("stream") is True:
+            stream, pending = await routed.start_routed_stream(
+                request.headers,
+                payload,
+                request.path,
+                handler,
+                decision=decision,
+                scenario_model=scenario_model,
+                create=create,
+            )
+            return await relay_routed_stream(request, routed, for_codex, stream, pending)
+        response, item = await routed.infer_routed(
+            request.headers, payload, request.path, decision, handler, scenario_model=scenario_model, create=create
         )
-        return await relay_routed_stream(request, routed, for_codex, stream, pending)
-    response, item = await routed.infer_routed(
-        request.headers, payload, request.path, decision, handler, scenario_model=scenario_model
-    )
     return web.json_response(response, headers={RECORD_HEADER: item.agent_record_id})

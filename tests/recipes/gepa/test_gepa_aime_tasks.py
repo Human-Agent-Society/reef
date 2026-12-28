@@ -39,7 +39,7 @@ def tasks(tmp_path_factory: pytest.TempPathFactory) -> Path:
     """The directory with the task directories of ``PROBLEMS``, from the archive that the converter writes. The tests
     only read it."""
     directory = tmp_path_factory.mktemp("aime")
-    load("aime_tasks", AIME / "rounds" / "tasks.py").write_split("train", PROBLEMS, directory / "out")
+    load("aime_tasks", AIME / "tasks.py").write_split("train", PROBLEMS, directory / "out")
     with tarfile.open(directory / "out" / "train.tar.gz") as tar:
         tar.extractall(directory / "unpacked", filter="data")
     return directory / "unpacked"
@@ -104,6 +104,43 @@ def test_a_run_whose_command_failed_scores_0(
     assert verifier.reward_of(logs, "### 42") == reward
 
 
+@pytest.mark.parametrize(
+    ("answer", "reply", "reward"),
+    [
+        ("### 072", "work\n### 72", 1),
+        ("### 72", "### 072", 1),
+        ("### 000", "### 0", 1),
+        ("### 033", "### 0335", 0),
+        ("### 42", "### 420", 0),
+        ("### 42", "The answer is 42", 0),
+        ("### 42", "### 16\nrethinking...\n### 42", 1),
+        ("### 42", "### 42\nrethinking...\n### 16", 0),
+        ("### 42", "### 42\n### done", 0),
+        ("### 42", "###\n### 42", 1),
+        ("### 42", "### 42\n###", 1),
+        ("### 42", "#### 42", 1),
+        ("### 033", "### 33### 17", 0),
+        ("### 17", "### 33### 17", 1),
+        ("### 033", "### 33 ### 17", 0),
+        ("### 17", "It is ### 17.", 1),
+        ("### 17", "**### 17**", 1),
+        ("### 17", "### 17 is the answer", 1),
+        ("### 17", "### 17.5", 0),
+        ("### 1", "### 1/20", 0),
+    ],
+)
+def test_the_verifier_compares_the_integer_after_the_last_marker(
+    verifier: ModuleType, tmp_path: Path, answer: str, reply: str, reward: int
+) -> None:
+    (tmp_path / "trajectory.json").write_text(json.dumps({"steps": [{"source": "agent", "message": reply}]}))
+    assert verifier.reward_of(tmp_path, answer) == reward
+
+
+def test_the_verifier_refuses_an_expected_answer_that_is_no_integer(verifier: ModuleType, tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="is no integer"):
+        verifier.reward_of(tmp_path, "### 1/2")
+
+
 def test_the_feedback_has_the_words_of_upstreams_evaluator(tasks: Path) -> None:
     code = """
 import json, pathlib, sys
@@ -118,7 +155,7 @@ print(json.dumps([
 ]))
 """
     read = subprocess.run(
-        [sys.executable, "-B", "-c", code, str(AIME / "rounds"), str(RECIPE_SOURCE), str(tasks)],
+        [sys.executable, "-B", "-c", code, str(AIME), str(RECIPE_SOURCE), str(tasks)],
         capture_output=True,
         text=True,
     )
@@ -138,7 +175,7 @@ print(json.dumps([
 
 
 def test_the_loader_refuses_splits_whose_content_or_size_changed(monkeypatch: pytest.MonkeyPatch) -> None:
-    loader = load("aime_tasks", AIME / "rounds" / "tasks.py")
+    loader = load("aime_tasks", AIME / "tasks.py")
     rows = {
         "AI-MO/aimo-validation-aime": [{"problem": f"p{n}", "solution": "s", "answer": n} for n in range(90)],
         "MathArena/aime_2025": [{"problem": f"t{n}", "answer": n} for n in range(30)],

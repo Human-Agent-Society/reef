@@ -10,8 +10,9 @@ Slime's built-in `sdpo` algorithm on the first complete step of reports. The ref
   test split every five steps.
 - **You need:**
   - The [Reef GPU image](../../docs/getting-started/installation.rst#build-the-gpu-image-for-weight-training),
-  started with the [command for recipe rounds](../../docs/getting-started/installation.rst#run-recipe-rounds-from-the-image), with
-    Slime.
+    started with the
+    [command for recipe rounds](../../docs/getting-started/installation.rst#run-recipe-rounds-from-the-image),
+    with Slime.
   - Docker and `uv` on the host: each round of the recipe and the example's stage run in containers.
   - Eight GPUs for the example: four train and four serve.
 

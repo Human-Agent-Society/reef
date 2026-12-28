@@ -2,11 +2,9 @@
 
 ``GET /reef/harness/artifacts/{step}/page`` renders it from the snapshots row,
 the step being the row's position oldest first with the creation row as 0. The
-chain driven here runs in ``training_mode: manual``: one published win and one
-rejected candidate answering requests posted to ``POST /reef/train``, one
-rejected automatic step from a scored report with no request, run after a switch
-to ``auto``, and one inactive extension update, again from a request in
-``manual``, whose page diffs the source file against the head's.
+chain driven here answers requests posted to ``POST /reef/train``: one published
+win, two rejected candidates, and one inactive extension update, whose page
+diffs the source file against the head's.
 """
 
 from __future__ import annotations
@@ -16,21 +14,25 @@ import html
 import inspect
 import json
 import re
-from dataclasses import replace
 from pathlib import Path
 from urllib.parse import urlencode
 
 from aiohttp.test_utils import TestClient, TestServer
-from tests.support.harness_jobs import UNCHANGED, harness_recipe
-from tests.support.harness_service import catalog, harness_dispatcher, report_records, train_request, wait_for_rows
+from tests.support.harness_jobs import UNCHANGED, HarnessJobs, harness_jobs
+from tests.support.harness_service import (
+    catalog,
+    create_harness_scenario,
+    harness_dispatcher,
+    train_request,
+    wait_for_rows,
+)
 
 from reef.control.api.app import create_app
 from reef.control.api.pages.artifact import build_artifact_page, served_step
 from reef.control.api.pages.layout import status_label
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.harness import before_artifact_id, result_of
-from reef.core.plugins import PluginReference
-from reef.evaluation.activation import AlwaysActivate
+from reef.control.scenario.scenario import Scenario
 from reef.harness.runs.run import TaskResult
 from reef.harness.tree.tree import HarnessTree, TreePatch
 
@@ -48,9 +50,10 @@ NOTES = {"skills/notes/SKILL.md": "# notes\n"}
 
 FIRST = "run the tests before you answer"
 SECOND = "answer with more care"
+THIRD = "write a skill of notes"
 FOURTH = "log a note when a < b, before the turn ends"
-# What the method answers each request with; an automatic step, with no request, writes NOTES from the failure.
-ANSWERS = {FIRST: MARKER, SECOND: PLAIN, FOURTH: TWO_MARKERS_AND_EXTENSION}
+# What the method answers each request with.
+ANSWERS = {FIRST: MARKER, SECOND: PLAIN, THIRD: NOTES, FOURTH: TWO_MARKERS_AND_EXTENSION}
 SCENARIO = "agents"
 # Hand-made catalog rows of a one-component scenario, where a row's artifact id is its snapshot's revision: the creation,
 # active until a step replaces it, and a step that made artifact rel-1 on it; a test sets ``active`` and the metrics.
@@ -79,27 +82,18 @@ def evaluate(task: str, result: TaskResult) -> float:
 
 
 def answer(workspace, services) -> TreePatch:
-    request = workspace.request()
-    return TreePatch(ANSWERS[request.text] if request is not None else NOTES)
+    return TreePatch(ANSWERS[workspace.request().text])
 
 
-def _dispatcher(tmp_path: Path) -> Dispatcher:
-    activation = PluginReference(AlwaysActivate, {"review_kinds": ["extension"]})
-    recipe, live = harness_recipe(tmp_path, answer, seed=SEED, score=evaluate, activation=activation)
-    return harness_dispatcher(tmp_path, replace(recipe, training_mode="manual"), live)
+def _dispatcher(tmp_path: Path) -> tuple[Dispatcher, Scenario, HarnessJobs]:
+    jobs, live = harness_jobs(tmp_path, answer, score=evaluate)
+    dispatcher = harness_dispatcher(tmp_path, live)
+    return dispatcher, create_harness_scenario(dispatcher, SCENARIO, SEED), jobs
 
 
 def _chain(tmp_path: Path) -> Dispatcher:
-    """Steps 1 to 4 on one scenario: published, rejected, rejected without a request, inactive extension."""
-    dispatcher = _dispatcher(tmp_path)
-    scenario = dispatcher.lifecycle.registry.get_or_create(SCENARIO)
-    assert scenario is not None
-
-    def select_mode(training_mode: str) -> None:
-        # The pipeline's own switch, as a mount of a recipe with another mode gives the new instance.
-        with dispatcher.lifecycle.registry.lock_for(SCENARIO):
-            scenario.trainer.set_training_mode(training_mode)
-        dispatcher.lifecycle.local_workers.wake(scenario)
+    """Steps 1 to 4 on one scenario, one for each request: published, rejected, rejected, inactive extension."""
+    dispatcher, scenario, jobs = _dispatcher(tmp_path)
 
     async def run() -> None:
         client = TestClient(TestServer(create_app(dispatcher)))
@@ -107,19 +101,21 @@ def _chain(tmp_path: Path) -> Dispatcher:
         headers = {"x-reef-scenario": SCENARIO}
         try:
             # One step at a time, so the rows land in the order the pages are counted by.
-            for count, body in ((2, train_request(FIRST)), (3, train_request(SECOND, session="s2"))):
+            for count, body in enumerate(
+                (
+                    train_request(FIRST, jobs),
+                    train_request(SECOND, jobs, session="s2"),
+                    train_request(THIRD, jobs, session="s3"),
+                    train_request(FOURTH, jobs, session="s4", artifact_id="rel-1"),
+                ),
+                start=2,
+            ):
+                if count == 5:
+                    # The version of the last request waits for a person.
+                    dispatcher.settings.set_evaluation_and_activation(SCENARIO, {"activation": {"module": "never"}})
                 response = await client.post("/reef/train", headers=headers, json=body)
                 assert response.status == 200, await response.text()
                 await wait_for_rows(scenario, count)
-            select_mode("auto")
-            for record in report_records(SCENARIO, "3"):
-                dispatcher.records.accept_record(record)
-            await wait_for_rows(scenario, 4)
-            select_mode("manual")
-            body = train_request(FOURTH, session="s4", artifact_id="rel-1")
-            response = await client.post("/reef/train", headers=headers, json=body)
-            assert response.status == 200, await response.text()
-            await wait_for_rows(scenario, 5)
         finally:
             await client.close()
 
@@ -127,7 +123,7 @@ def _chain(tmp_path: Path) -> Dispatcher:
     rows = list(reversed(catalog(scenario)))
     assert [result_of(row) for row in rows] == ["creation", "selected", "rejected", "rejected", "inactive"]
     assert [row["active"] for row in rows] == [False, True, False, False, False]
-    assert ["training_request" in (row.get("metrics") or {}) for row in rows] == [False, True, True, False, True]
+    assert ["training_request" in (row.get("metrics") or {}) for row in rows] == [False, True, True, True, True]
     return dispatcher
 
 
@@ -215,7 +211,7 @@ def test_the_pages_of_a_live_chain_show_each_step_and_the_active_artifact(tmp_pa
         chain = _section(page, "Chain")
         assert rows[0]["artifact_id"] in chain and rows[1]["artifact_id"] in chain
         # The inactive extension update was evaluated against this head, so it is this snapshot's child.
-        assert f">v4</a><span class=\"id\">{rows[4]['artifact_id']}</span>" in chain
+        assert f'>v4</a><span class="id">{rows[4]["artifact_id"]}</span>' in chain
         data = _data(page)
         assert data["artifact_id"] == rows[1]["artifact_id"] and data["metrics"]["training_request"]["text"] == FIRST
         assert data["metrics"]["training_request"]["requires"] == []
@@ -302,13 +298,13 @@ def test_the_pages_of_a_live_chain_show_each_step_and_the_active_artifact(tmp_pa
         chain = _section(page, "Chain")
         assert rows[2]["artifact_id"] == rows[1]["artifact_id"]
         assert (
-            f'{rows[1]["artifact_id"]} (the active selection at this step; the candidate published nothing)' in chain
+            f"{rows[1]['artifact_id']} (the active selection at this step; the candidate published nothing)" in chain
         )
         assert before_artifact_id(rows[2]) == rows[1]["artifact_id"]
 
-        # Step 3: an automatic step, which no request asked for.
+        # Step 3: a rejected candidate that adds a file.
         page = _page(dispatcher, 3)
-        assert "A failure in the job data" in _section(page, "Why")
+        assert THIRD in _section(page, "Why") and "s3" in _section(page, "Why")
         changed = _section(page, "What changed")
         assert (
             '<span class="tag operation-create">create</span><span class="node-id">skills/notes/SKILL.md</span>'
@@ -316,8 +312,11 @@ def test_the_pages_of_a_live_chain_show_each_step_and_the_active_artifact(tmp_pa
         )
         assert "<pre># notes\n</pre>" in changed
         assert '<span class="rejected">Not selected</span>' in _section(page, "Result")
-        # The trainer writes training_request on every request step's row; an automatic step has none.
-        assert "training_request" not in _data(page)["metrics"]
+        # The trainer writes training_request on every request step's row. A step that no request asked for has none.
+        metrics = {key: value for key, value in rows[3]["metrics"].items() if key != "training_request"}
+        automatic = build_artifact_page(3, [*rows[:3], {**rows[3], "metrics": metrics}, rows[4]])
+        assert "A failure in the job data" in _section(automatic, "Why")
+        assert "training_request" in _data(page)["metrics"] and "training_request" not in _data(automatic)["metrics"]
     finally:
         dispatcher.close()
 
@@ -613,15 +612,15 @@ def test_each_file_of_the_patch_reads_against_the_artifact_the_step_ran_on() -> 
 
 
 def test_an_activated_step_reads_selected_and_adds_no_row(tmp_path: Path) -> None:
-    dispatcher = _dispatcher(tmp_path)
+    dispatcher, scenario, jobs = _dispatcher(tmp_path)
     try:
-        scenario = dispatcher.lifecycle.registry.get_or_create(SCENARIO)
-        assert scenario is not None
 
         async def run() -> None:
             async with TestClient(TestServer(create_app(dispatcher))) as client:
+                # The new version waits for a person.
+                dispatcher.settings.set_evaluation_and_activation(SCENARIO, {"activation": {"module": "never"}})
                 headers = {"x-reef-scenario": SCENARIO}
-                response = await client.post("/reef/train", headers=headers, json=train_request(FOURTH))
+                response = await client.post("/reef/train", headers=headers, json=train_request(FOURTH, jobs))
                 assert response.status == 200, await response.text()
                 await wait_for_rows(scenario, 2)
 

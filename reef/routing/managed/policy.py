@@ -17,6 +17,7 @@ import http.client
 import io
 import json
 import math
+import os
 import socket
 import threading
 import time
@@ -484,14 +485,33 @@ class PolicyStateStore:
 
     def __init__(self, path: Path) -> None:
         self.path = path
+        self.cache_lock = threading.Lock()
+        self.cached_stamp: tuple[int, int, int] | None = None
+        self.cached_state: PolicyState | None = None
 
     def load(self) -> PolicyState:
-        if not self.path.exists():
+        try:
+            info = os.stat(self.path)
+        except FileNotFoundError:
+            with self.cache_lock:
+                self.cached_stamp = None
+                self.cached_state = None
             return PolicyState()
-        return PolicyState.from_json(json.loads(self.path.read_text(encoding="utf-8")))
+        stamp = (info.st_mtime_ns, info.st_size, info.st_ino)
+        with self.cache_lock:
+            if self.cached_stamp == stamp and self.cached_state is not None:
+                return self.cached_state
+        state = PolicyState.from_json(json.loads(self.path.read_text(encoding="utf-8")))
+        with self.cache_lock:
+            self.cached_stamp = stamp
+            self.cached_state = state
+        return state
 
     def write(self, state: PolicyState) -> None:
         write_json(self.path, state.to_json())
+        with self.cache_lock:
+            self.cached_stamp = None
+            self.cached_state = None
 
     def keep_source(self, manifest: Path, snapshot_version: str) -> Path:
         """Copy a committed Reef manifest where restarts can find it after its generation is gone."""

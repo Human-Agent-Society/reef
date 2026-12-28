@@ -14,13 +14,14 @@ from typing import Any, NamedTuple
 
 from sqlalchemy import BigInteger, Column, Index, MetaData, String, Table, Text, select, update
 from sqlalchemy.engine import Connection, RowMapping
+from sqlalchemy.sql.elements import ColumnElement
 
 from reef.core.trajectory.atif_calls import AtifCall, CallShape, atif_entries, atif_reply, call_shape
 from reef.core.trajectory.index import CallKey, ParentCandidate, best_parent
 from reef.core.trajectory.payloads import atif_agent
 from reef.protocol.base import ReefError, canonical_json
 from reef.storage.data.segments import SegmentLine, SegmentPartition
-from reef.storage.sql.tables import ScopedTable, batches, item_row_batches
+from reef.storage.sql.tables import ScopedTable, batches
 
 #: The columns that place a row's content in a segment, NULL for content in the row itself.
 SEGMENT_COLUMNS = ("segment_id", "segment_offset", "segment_length")
@@ -308,8 +309,7 @@ class TrajectoryNodes:
                     node.agent_record_id,
                 )
             )
-        for chunk in item_row_batches(values):
-            connection.execute(table.insert().values(chunk))
+        connection.execute(table.insert(), values)
         # A parent that is new in this call gets its children here too. Most parents have one child, so this is
         # usually one statement.
         by_count: dict[int, list[int]] = {}
@@ -323,9 +323,12 @@ class TrajectoryNodes:
                     .values(record_count=table.c.record_count + count)
                 )
 
-    def paths(self, connection: Connection, node_sequences: Iterable[int], *columns: str) -> list[RowMapping]:
+    def paths(
+        self, connection: Connection, node_sequences: Iterable[int], *columns: str | ColumnElement[Any]
+    ) -> list[RowMapping]:
         """The nodes on the paths from ``node_sequences`` to their roots, each once, with ``node_sequence``,
-        ``parent_sequence`` and ``columns``."""
+        ``parent_sequence`` and ``columns``: names of the table's columns, or labelled expressions over a node's row.
+        """
         table = self.nodes.table
         found: dict[int, RowMapping] = {}
         for batch in batches(sorted(set(node_sequences))):
@@ -340,9 +343,11 @@ class TrajectoryNodes:
                 )
             )
             rows = connection.execute(
-                select(table.c.node_sequence, table.c.parent_sequence, *(table.c[name] for name in columns)).where(
-                    self.nodes.condition(), table.c.node_sequence.in_(select(path.c.node_sequence))
-                )
+                select(
+                    table.c.node_sequence,
+                    table.c.parent_sequence,
+                    *(table.c[column] if isinstance(column, str) else column for column in columns),
+                ).where(self.nodes.condition(), table.c.node_sequence.in_(select(path.c.node_sequence)))
             ).mappings()
             found.update((int(row["node_sequence"]), row) for row in rows)
         return sorted(found.values(), key=lambda row: int(row["node_sequence"]))

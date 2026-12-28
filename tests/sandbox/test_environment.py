@@ -4,12 +4,15 @@ import asyncio
 import os
 import shlex
 import sys
+import threading
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 import pytest
 from harbor.environments.base import BaseEnvironment, ExecResult
+from tests.support.cancellation import cancel_twice
 
 from reef.execution.sandbox.e2b.executor import E2BExecutor, E2BSession
 from reef.execution.sandbox.environment import ExecutorEnvironment, run_sync
@@ -255,5 +258,90 @@ def test_program_execution_stop_reaps_a_running_local_program(tmp_path: Path) ->
         assert await asyncio.to_thread(lifecycle.wait_closed, 1)
         with pytest.raises(ProcessLookupError):
             os.killpg(pid, 0)
+
+    asyncio.run(_run())
+
+
+class HeldSession(RecordingSession):
+    """A session whose ``held`` operation waits in its thread for ``release``.
+
+    ``held`` is "preflight", "open", "launch" or "close". ``entered`` is set when that operation starts. The launch
+    raises ``launch_error`` when it is not None.
+    """
+
+    launch_error: Exception | None = None
+
+    def __init__(self, held: str) -> None:
+        super().__init__()
+        self.held = held
+        self.entered = threading.Event()
+        self.release = threading.Event()
+
+    def hold(self, operation: str) -> None:
+        if operation == self.held:
+            self.entered.set()
+            assert self.release.wait(10)
+
+    def launch(self, argv: Sequence[str], **options: Any) -> ProcessOutcome:
+        self.hold("launch")
+        if self.launch_error is not None:
+            raise self.launch_error
+        return super().launch(argv, **options)
+
+    def close(self) -> None:
+        self.hold("close")
+        super().close()
+
+
+@dataclass(frozen=True)
+class HeldExecutor(RecordingExecutor):
+    session: HeldSession = field(default_factory=lambda: HeldSession("open"))
+
+    def preflight(self) -> None:
+        self.session.hold("preflight")
+
+    def open(self) -> E2BSession:
+        self.session.hold("open")
+        return super().open()
+
+
+@pytest.mark.parametrize("held", ["preflight", "open", "launch", "close"])
+def test_a_program_that_is_cancelled_twice_still_closes_its_session(tmp_path: Path, held: str) -> None:
+    """A time limit and the end of the job can both cancel one run, and its remote sandbox must still end."""
+    from reef.execution.sandbox.environment import ProgramExecution
+
+    session = HeldSession(held)
+    environment = ExecutorEnvironment(HeldExecutor(session=session), root=tmp_path, workspace=tmp_path)
+    program = ProgramExecution(environment, ["true"])
+
+    async def _run() -> None:
+        running = asyncio.create_task(program.run_async())
+        try:
+            assert await asyncio.to_thread(session.entered.wait, 5)
+            await cancel_twice(running)
+        finally:
+            session.release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await running
+
+    asyncio.run(_run())
+    assert program.wait_closed(0)
+    # A run that is cancelled during the preflight opens no session.
+    assert session.close_calls == (0 if held == "preflight" else 1)
+
+
+def test_a_cancelled_launch_that_fails_does_not_hide_a_failed_close(tmp_path: Path) -> None:
+    session = HeldSession("launch")
+    session.launch_error, session.fail_close = OSError("the launch failed"), True
+    environment = ExecutorEnvironment(HeldExecutor(session=session), root=tmp_path, workspace=tmp_path)
+
+    async def _run() -> None:
+        await environment.start(force_build=False)
+        running = asyncio.create_task(environment.exec_argv(["true"]))
+        assert await asyncio.to_thread(session.entered.wait, 5)
+        running.cancel()
+        session.release.set()
+        with pytest.raises(ProgramLaunchError, match="provider cleanup failed"):
+            await running
 
     asyncio.run(_run())

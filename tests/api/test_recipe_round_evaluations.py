@@ -29,10 +29,10 @@ from tests.support.artifact_evaluations import (
     evaluating_server,
     imported_weights,
 )
-from tests.support.polling import wait_until
+from tests.support.harbor_tasks import packed
+from tests.support.polling import async_wait_for_value, wait_until
 from tests.support.runtime_stubs import StubTrainingComponent, live_objects, served_weights_live
 from tests.support.serving import wait_for_serving
-from tests.support.task_service_stubs import packed
 from tests.support.trajectory_uploads import dispatcher_for
 
 from reef.control.api.app import assemble_evaluations, create_app
@@ -40,7 +40,6 @@ from reef.control.dispatcher import Dispatcher
 from reef.control.evaluations import artifact_evaluations
 from reef.control.evaluations.artifact_evaluations import ArtifactEvaluations
 from reef.control.operations import recipe_evaluations
-from reef.control.recipe.base import Recipe
 from reef.control.recipe.rounds.loop import RoundLoop
 from reef.control.recipe.rounds.models import NEVER, RoundResume
 from reef.control.recipe.rounds.store import ScenarioRounds, scenario_recipe_rounds, scenario_recipe_runs
@@ -122,12 +121,11 @@ class Round:
         assert answer.status == 200, await answer.text()
 
     async def ended(self, key: str, phase: str = "src", **query: Any) -> dict[str, Any]:
-        for _ in range(400):
-            read = await self.call("GET", f"/evaluations/{key}", phase, params=query)
-            if read["state"] not in ("queued", "running"):
-                return read
-            await asyncio.sleep(0.05)
-        raise AssertionError("the evaluation did not end")
+        async def read() -> dict[str, Any] | None:
+            answer = await self.call("GET", f"/evaluations/{key}", phase, params=query)
+            return None if answer["state"] in ("queued", "running") else answer
+
+        return await async_wait_for_value(read, message="the evaluation did not end")
 
     def finish_rollout(self, score: float | None, error: str | None = None) -> None:
         """Take the next rollout as a worker would, and finish it."""
@@ -146,7 +144,7 @@ def with_round(
     runtime: ArtifactRuntime | None = None,
     live: LiveObjects | None = None,
 ) -> None:
-    dispatcher = dispatcher_for(tmp_path, Recipe(), live=live or served_weights_live(runtime or ArtifactRuntime()))
+    dispatcher = dispatcher_for(tmp_path, live=live or served_weights_live(runtime or ArtifactRuntime()))
     dispatcher.lifecycle.round_loop.stop()
 
     async def run() -> None:

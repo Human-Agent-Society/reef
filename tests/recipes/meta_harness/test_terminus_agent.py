@@ -110,7 +110,7 @@ def test_harbor_validates_the_trial_the_runner_builds(tmp_path: Path) -> None:
     files = _rendered(tmp_path / "root")
     config = TrialConfig.model_validate(
         {
-            "task": TaskConfig.model_validate({"path": Path("recipes/basic/harbor")}).model_dump(),
+            "task": TaskConfig.model_validate({"path": Path("recipes/basic/examples/arithmetic/harbor")}).model_dump(),
             "trials_dir": tmp_path / "trials",
             "agent": agent_spec(str(tmp_path / "root"), files),
             "extra_instruction_paths": instruction_paths(tmp_path / "root", files),

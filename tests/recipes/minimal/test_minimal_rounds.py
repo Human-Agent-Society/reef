@@ -26,7 +26,6 @@ from tests.support.trajectory_uploads import dispatcher_for
 
 from reef.artifact.backend import DefaultStart
 from reef.control.api.app import create_app
-from reef.control.recipe.base import Recipe
 from reef.control.recipe.rounds.loop import RoundLoop
 from reef.control.recipe.rounds.store import scenario_recipe_rounds, scenario_recipe_runs
 from reef.control.recipe.rounds.worker import RoundTrialWorker
@@ -35,6 +34,7 @@ from reef.core.recipe_rounds.manifest import read_recipe_manifest
 from reef.core.work.evaluation import RECIPE_ROUND_KIND_CONTRACT
 from reef.core.work.recipe_rounds import RECIPE_ROUND_KIND, RECIPE_ROUNDS_QUEUE
 from reef.deploy.recipe_cli import pack_recipe_directory
+from reef.execution.sandbox.round_machine import HostTrials
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 MINIMAL = REPO_ROOT / "recipes" / "minimal" / "recipe"
@@ -92,7 +92,7 @@ def test_minimal_trains_the_runs_that_passed_and_serves_the_new_version(tmp_path
     component = SavingComponent(batches, DefaultStart())
     component.checkpoint_root = tmp_path / "checkpoints"
     runtime = StubInferenceRuntime(shared_by_training_scenarios=True)
-    dispatcher = dispatcher_for(tmp_path, Recipe(), live=live_objects(component, runtime))
+    dispatcher = dispatcher_for(tmp_path, live=live_objects(component, runtime))
     # The test steps the rounds itself, with its own loop over the recipe's source.
     dispatcher.lifecycle.round_loop.stop()
     served = Served(create_app(dispatcher, tokens=TOKEN))
@@ -104,11 +104,11 @@ def test_minimal_trains_the_runs_that_passed_and_serves_the_new_version(tmp_path
         recipe_api_url=f"http://{host}:{served.port}",
         served_url=None,
         serving=dispatcher.coordination.serving_requests,
-        harbor=shutil.which("harbor") or str(Path(sys.executable).parent / "harbor"),
-        environment="docker",
+        trials=HostTrials(
+            shutil.which("harbor") or str(Path(sys.executable).parent / "harbor"), environment="docker", environ={}
+        ),
         work_directory=tmp_path / "work",
         worker_id="worker",
-        environ={},
     )
     loop = RoundLoop(dispatcher.lifecycle.registry, dispatcher.coordination.work_queue, sources, dispatcher.serving)
     try:

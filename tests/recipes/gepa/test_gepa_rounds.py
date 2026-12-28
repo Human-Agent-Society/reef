@@ -1,10 +1,9 @@
 """The round script of the GEPA recipe directory, run as Reef runs it: by the real round loop, against a Reef app whose
 evaluations run on a rollout worker, with a pi harness and a model whose answers follow from the texts alone.
 
-The first test compares every draw, score and decision of a search with ``data/built_in_search.json``. That file holds
-the same search of Reef's earlier built-in harness method ``gepa``, whose draws reproduced upstream GEPA, before its
-removal. The other tests cover what only a round has: an attempt that runs again, an evaluation that fails or goes
-away, a child that Reef refuses, and a version that does not serve.
+The first test compares every draw, score and decision of a search with ``data/expected_search.json``. The
+other tests cover an attempt that runs again, an evaluation that fails or goes away, a child that Reef refuses, and a
+version that does not serve.
 """
 
 from __future__ import annotations
@@ -16,6 +15,7 @@ import importlib.util
 import json
 import os
 import random
+import runpy
 import shutil
 import sys
 import tempfile
@@ -27,25 +27,25 @@ from collections.abc import Callable, Iterator, Mapping
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from typing import Any
 from urllib.parse import urlencode
 
 import pytest
-from tests.support.harness_jobs import IdleMethod, harness_recipe
+from tests.support.harness_jobs import IdleMethod, harness_jobs
 from tests.support.harness_service import harness_dispatcher
 from tests.support.polling import wait_until
 from tests.support.recipe_sources import tar_gz
 from tests.support.script_process import run_script
 from tests.support.served_app import Served
 from tests.support.serving import wait_for_serving
+from tests.support.slow_model import SLOW_PARTS, slow_model
 
 from reef.artifact.sources import DirectorySource
 from reef.control.api.app import assemble_evaluations, create_app
 from reef.control.evaluations.admission import ModelNotReadyError
 from reef.control.operations import recipe_evaluations
 from reef.control.operations.recipe_actions import ActionConflictError
-from reef.control.recipe.base import Recipe
 from reef.control.recipe.rounds.loop import RoundLoop
 from reef.control.recipe.rounds.models import RecipeRun, RoundRecord
 from reef.control.recipe.rounds.store import scenario_recipe_rounds, scenario_recipe_runs
@@ -58,7 +58,6 @@ from reef.core.recipe_rounds.manifest import read_recipe_manifest
 from reef.core.work.evaluation import RECIPE_ROUND_KIND_CONTRACT
 from reef.core.work.inference import ScenarioModel
 from reef.core.work.recipe_rounds import RECIPE_ROUND_KIND, RECIPE_ROUNDS_QUEUE, RoundTrialResult
-from reef.evaluation.activation import activation_reference
 from reef.evaluation.service.endpoints import LocalCandidateEndpoints
 from reef.evaluation.service.worker import EvaluationRolloutWorker
 from reef.harness.harbor.rollouts import RolloutRow, TaskLab
@@ -67,12 +66,12 @@ from reef.inference.http import InferenceProxyRuntime
 
 GEPA_DIRECTORY = Path(__file__).resolve().parents[3] / "recipes" / "gepa"
 RECIPE = GEPA_DIRECTORY / "recipe"
-AIME_ROUNDS = GEPA_DIRECTORY / "examples" / "aime" / "rounds"
+AIME = GEPA_DIRECTORY / "examples" / "aime"
 TOKEN = "service-token"
-#: What the built-in method ``gepa`` did: the search of ``test_the_rounds_walk_the_search_of_the_built_in_method``, and
-#: the draws of ``test_the_archive_draws_as_that_of_the_built_in_method``.
-BUILT_IN_SEARCH = Path(__file__).with_name("data") / "built_in_search.json"
-BUILT_IN_DRAWS = Path(__file__).with_name("data") / "built_in_draws.json"
+#: The search of ``test_the_rounds_walk_the_expected_search``, and the draws of
+#: ``test_the_archive_makes_the_expected_draws``, which are those of upstream GEPA.
+EXPECTED_SEARCH = Path(__file__).with_name("data") / "expected_search.json"
+EXPECTED_DRAWS = Path(__file__).with_name("data") / "expected_draws.json"
 #: The problems of the search, and the rules that it starts from.
 TRAIN = [{"input": f"train problem {i}", "answer": "### 1"} for i in range(45)]
 VAL = [{"input": f"validation problem {i}", "answer": "### 1"} for i in range(45)]
@@ -116,15 +115,15 @@ def loaded(name: str, path: Path) -> ModuleType:
     return module
 
 
-#: The replies of a ``SearchModel`` that never end (``SearchHandler.trickle``).
-TRICKLING_HEADERS, TRICKLING_BODY = "trickling headers", "trickling body"
+#: The reply of a ``SearchModel`` that never ends (``SearchHandler.trickle``).
+TRICKLING = "trickling"
 #: The reply of a ``SearchModel`` that ends before the length that it gave.
 BROKEN_OFF = "broken off"
 
 
 class SearchModel(ThreadingHTTPServer):
     """The one model of the scenario. It answers an agent, whose call has a system prompt, with ``output_for``. It
-    answers a reflection with the next of ``replies``, a text, a status, ``TRICKLING_HEADERS``, ``TRICKLING_BODY`` or
+    answers a reflection with the next of ``replies``, a text, a status, ``TRICKLING`` or
     ``BROKEN_OFF``; without one, a new prompt with the next of
     ``texts`` and one that it knows with the same text again; else with ``reflect``. ``prompts`` holds the prompt of
     each reflection, and ``paths`` its path."""
@@ -144,19 +143,15 @@ class SearchHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:
         pass
 
-    def trickle(self, part: str) -> None:
-        """Send a reply that never ends, in small pieces: its ``part`` is ``headers`` or ``body``."""
+    def trickle(self) -> None:
+        """Send a body that never ends, in small pieces."""
         self.send_response(200)
-        piece = b"X-Piece: 1\r\n"
-        if part == "body":
-            self.send_header("Content-Length", "1000000")
-            self.end_headers()
-            piece = b" "
+        self.send_header("Content-Length", "1000000")
         self.close_connection = True
         try:
-            self.flush_headers()
+            self.end_headers()
             for _ in range(80):
-                self.wfile.write(piece)
+                self.wfile.write(b" ")
                 time.sleep(0.25)
         except OSError:
             # The client left.
@@ -176,8 +171,8 @@ class SearchHandler(BaseHTTPRequestHandler):
             reply = (
                 self.server.replies.pop(0) if self.server.replies else self.server.known.get(prompt, reflect(prompt))
             )
-        if reply in (TRICKLING_HEADERS, TRICKLING_BODY):
-            self.trickle(str(reply).split()[-1])
+        if reply == TRICKLING:
+            self.trickle()
             return
         content = {"choices": [{"message": {"role": "assistant", "content": reply}, "finish_reason": "stop"}]}
         answer = b"refused" if isinstance(reply, int) else json.dumps(content).encode()
@@ -268,21 +263,15 @@ class GepaRounds:
         train: int = 5,
         validation: int = 4,
         held_out: tuple[str, ...] = (),
-        review: bool = False,
         slots: int = 4,
         feedback: str | None = None,
         **config: Any,
     ) -> None:
         tmp_path.mkdir()
         self.tmp_path, self.endpoint, self.lab = tmp_path, endpoint, SearchLab()
-        reference = {"module": "always", "config": {"review_kinds": ["rules"]}}
-        _, live = harness_recipe(tmp_path, IdleMethod())
+        _, live = harness_jobs(tmp_path, IdleMethod())
         runtime = InferenceProxyRuntime(model_path="qwen", base_url=f"http://127.0.0.1:{endpoint.server_port}")
-        self.dispatcher = harness_dispatcher(
-            tmp_path,
-            Recipe(activation=activation_reference(reference) if review else None),
-            replace(live, runtime=runtime),
-        )
+        self.dispatcher = harness_dispatcher(tmp_path, replace(live, runtime=runtime))
         self.queue = self.dispatcher.coordination.work_queue
         self.dispatcher.lifecycle.round_loop.stop()
         self.registry = self.dispatcher.lifecycle.registry
@@ -371,9 +360,9 @@ class GepaRounds:
             raise AssertionError(f"{method} {path}: {exc.code} {exc.read().decode()}") from exc
 
     def write_tasks(self, splits: Mapping[str, list], held_out: tuple[str, ...]) -> None:
-        """Upload each split as ``rounds/tasks.py`` of the AIME example writes it, and hold its benchmark in train, or
+        """Upload each split as ``tasks.py`` of the AIME example writes it, and hold its benchmark in train, or
         in eval for a split of ``held_out``."""
-        write_split = loaded("aime_tasks", AIME_ROUNDS / "tasks.py").write_split
+        write_split = loaded("aime_tasks", AIME / "tasks.py").write_split
         for split, examples in splits.items():
             archive = write_split(split, examples, self.tmp_path / "tasks")
             query = urlencode({"metadata": json.dumps({"benchmarks": [f"aime-{split}"]})})
@@ -523,9 +512,9 @@ def rounds(tmp_path: Path, model: SearchModel) -> Iterator[Callable[..., GepaRou
             each.close()
 
 
-def test_the_rounds_walk_the_search_of_the_built_in_method(rounds) -> None:
-    expected = json.loads(BUILT_IN_SEARCH.read_text())
-    # The run ends when it spent as much as the method did in its iterations, so after the same iterations. With this
+def test_the_rounds_walk_the_expected_search(rounds) -> None:
+    expected = json.loads(EXPECTED_SEARCH.read_text())
+    # The run ends when it spent as many metric calls as the expected search, so after the same iterations. With this
     # few validation tasks, they have every outcome below.
     run = rounds(
         train=len(TRAIN),
@@ -1075,31 +1064,6 @@ def test_a_child_that_reef_refuses_and_a_reply_without_a_text_end_the_iteration(
 
 
 @pytest.mark.integration
-def test_a_version_that_waits_for_a_person_does_not_serve_and_the_search_goes_on(rounds) -> None:
-    run = rounds(review=True)
-    # Reef refuses the base rules too: nothing is left to search.
-    assert "holds no file" in run.finished()
-    assert "does not serve" in run.output.stdout
-
-    run = rounds(review=True, base_rules="")
-    seed = run.activate({"rules.md": SEED_TEXT})
-    run.script((0.25, 0.25), better=(0.5, 0.5), special=(0.75, 0.75))
-    for _ in range(3):
-        run.passed()
-    record = run.passed()
-    assert record.candidates == () and "does not serve" in run.output.stdout
-    assert run.serving() == seed and run.state()["archive"]["served"] == 0
-    # The candidate stays in the archive, and the next child is compared with the harness that serves.
-    assert run.state()["step"]["iteration"] == 1
-    held = run.state("candidate-1")["artifact"]
-    # A person serves it: the search goes on from the candidate, without a new seed.
-    run.dispatcher.serving.activate("s", held, "harness")
-    while run.state()["step"]["iteration"] == 1:
-        run.passed()
-    assert run.state()["archive"]["served"] == 1 and len(run.candidates()) == 3
-
-
-@pytest.mark.integration
 def test_a_harness_that_a_person_serves_is_a_new_seed(rounds) -> None:
     run = rounds()
     run.script((0.25, 0.25), better=(0.5, 0.5), special=(0.75, 0.75))
@@ -1138,15 +1102,14 @@ def test_the_script_waits_for_its_model_and_skips_what_it_refuses(rounds, model:
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("trickling", [TRICKLING_HEADERS, TRICKLING_BODY])
 def test_a_reply_that_trickles_ends_in_the_time_of_a_call_and_the_round_keeps_its_progress(
-    rounds, model: SearchModel, trickling: str
+    rounds, model: SearchModel
 ) -> None:
     run = rounds(model_timeout_s=2)
     run.script((0.25, 0.25), better=(0.5, 0.5))
     run.passed()
     run.passed()
-    waits = run.passed(trickling)
+    waits = run.passed(TRICKLING)
     # The script asks once: a call that took its whole time is not repeated in the same round.
     assert "no whole reply in 2 seconds" in run.output.stdout and len(model.prompts) == 1
     assert waits.resume is not None and waits.resume.at is not None
@@ -1157,50 +1120,15 @@ def test_a_reply_that_trickles_ends_in_the_time_of_a_call_and_the_round_keeps_it
     assert run.state()["step"]["phase"] != "reflect" and len(model.prompts) == 2
 
 
-#: Gives the host ``two.test`` two addresses, as a ``sitecustomize`` module. A connection to each takes 5 seconds and
-#: then fails.
-TWO_ADDRESSES = """\
-import select, socket
-
-look_up = socket.getaddrinfo
-
-
-def getaddrinfo(host, port, *arguments, **named):
-    if host != "two.test":
-        return look_up(host, port, *arguments, **named)
-    return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (address, port)) for address in ("192.0.2.1", "192.0.2.2")]
-
-
-class Socket(socket.socket):
-    def connect(self, address):
-        if address[0].startswith("192.0.2."):
-            select.select([], [], [], 5)
-            raise OSError("no route to the host")
-        return super().connect(address)
-
-
-socket.getaddrinfo, socket.socket = getaddrinfo, Socket
-"""
-
-
 @pytest.mark.integration
-def test_the_time_of_a_call_covers_every_address_of_the_host(rounds, tmp_path: Path) -> None:
-    (tmp_path / "sitecustomize.py").write_text(TWO_ADDRESSES)
-    environ = {
-        "PYTHONPATH": f"{tmp_path}{os.pathsep}{os.environ.get('PYTHONPATH', '')}",
-        # A proxy of the developer would take the call.
-        "no_proxy": "*",
-        "NO_PROXY": "*",
-        "REEF_MODELS_URL": "http://two.test",
-    }
-    run = rounds(model="big", model_timeout_s=2)
-    run.script((0.25, 0.25), better=(0.5, 0.5))
-    run.passed()
-    run.passed()
-    waits = run.round(environ=environ)
-    # A call that went on to the second address would say that there is no route.
-    assert run.output.returncode == 0 and "no whole reply in 2 seconds" in run.output.stdout, run.output.stderr
-    assert waits is not None and waits.resume is not None and run.state()["waited"] == [2]
+@pytest.mark.parametrize("part", SLOW_PARTS)
+def test_the_time_of_a_call_covers_each_part_of_it(monkeypatch: pytest.MonkeyPatch, part: str) -> None:
+    models = SimpleNamespace(**runpy.run_path(str(RECIPE / "src" / "model.py")))
+    with slow_model(part, monkeypatch) as url:
+        monkeypatch.setenv("REEF_MODELS_URL", url)
+        model = models.Model(SimpleNamespace(token="round-token"), "big", 0.3)
+        with pytest.raises(models.ModelUnavailableError, match=r"no whole reply in 0\.3 seconds"):
+            model.chat("Reflect.")
 
 
 @pytest.mark.integration
@@ -1294,28 +1222,33 @@ def test_a_minibatch_larger_than_the_train_tasks_runs_a_task_twice(rounds) -> No
     assert "the budget of 40 metric calls is spent" in run.finished()
 
 
-@pytest.mark.integration
-@pytest.mark.parametrize(
-    ("options", "reason"),
-    [
-        ({"held_out": ("validation",)}, "must use each task of 'aime-validation' for training alone"),
-        ({"train_benchmark": "missing"}, "does not use the benchmark 'missing'"),
-        ({"validation_benchmark": ""}, "set train_benchmark and validation_benchmark"),
-        ({"minibatch_size": 0}, "minibatch_size and validation_rollouts must be at least 1"),
-        ({"minibatch_size": "three"}, "the config value minibatch_size cannot be 'three'"),
-        ({"perfect_score": None}, "the config value perfect_score cannot be None"),
-        ({"components": None}, "the config value components cannot be None"),
-        ({"seed": "x"}, "the config value seed cannot be 'x'"),
-        ({"components": ["config"]}, "components names parts of text of the pi harness: rules, skill, command"),
-        ({"base_rules": ""}, "holds no file of rules"),
-        ({"model_timeout_s": 901}, "model_timeout_s is above 0 and at most 900"),
-        ({"model_timeout_s": "soon"}, "the config value model_timeout_s cannot be 'soon'"),
-    ],
+#: Configs that GEPA cannot run with, and the reason that ends the run.
+REFUSED_CONFIGS = (
+    ({"train_benchmark": "missing"}, "does not use the benchmark 'missing'"),
+    ({"validation_benchmark": ""}, "set train_benchmark and validation_benchmark"),
+    ({"minibatch_size": 0}, "minibatch_size and validation_rollouts must be at least 1"),
+    ({"minibatch_size": "three"}, "the config value minibatch_size cannot be 'three'"),
+    ({"perfect_score": None}, "the config value perfect_score cannot be None"),
+    ({"components": None}, "the config value components cannot be None"),
+    ({"seed": "x"}, "the config value seed cannot be 'x'"),
+    ({"components": ["config"]}, "components names parts of text of the pi harness: rules, skill, command"),
+    ({"base_rules": ""}, "holds no file of rules"),
+    ({"model_timeout_s": 901}, "model_timeout_s is above 0 and at most 900"),
+    ({"model_timeout_s": "soon"}, "the config value model_timeout_s cannot be 'soon'"),
 )
-def test_a_deployment_that_cannot_run_the_method_ends_the_run_with_the_reason(rounds, options, reason) -> None:
-    run = rounds(**options)
-    assert reason in run.finished()
-    assert run.lab.runs == []
+
+
+@pytest.mark.integration
+def test_a_deployment_that_cannot_run_the_method_ends_the_run_with_the_reason(rounds) -> None:
+    held_out = rounds(held_out=("validation",))
+    assert "must use each task of 'aime-validation' for training alone" in held_out.finished()
+    # A scenario runs one recipe at a time, and a new run starts with an empty state.
+    run = rounds(**REFUSED_CONFIGS[0][0])
+    assert REFUSED_CONFIGS[0][1] in run.finished()
+    for config, reason in REFUSED_CONFIGS[1:]:
+        run.run = run.start(**config)
+        assert reason in run.finished(), config
+    assert held_out.lab.runs == run.lab.runs == []
 
 
 def test_a_failed_validation_run_is_never_above_the_score_of_another_candidate() -> None:
@@ -1353,10 +1286,10 @@ def test_a_candidate_whose_validation_gave_no_score_is_validated_again_when_a_pe
     assert run.state()["archive"]["metric_calls"] == 3 * (3 + 3 + 4) + 4 + 4
 
 
-def test_the_archive_draws_as_that_of_the_built_in_method() -> None:
+def test_the_archive_makes_the_expected_draws() -> None:
     archive_of = loaded("gepa_recipe_archive", RECIPE / "src" / "archive.py").Archive
     keys = ["commands/a.md", "rules.md", "skills/b/SKILL.md"]
-    for seed, expected in enumerate(json.loads(BUILT_IN_DRAWS.read_text())):
+    for seed, expected in enumerate(json.loads(EXPECTED_DRAWS.read_text())):
         script = random.Random(f"script {seed}")
         train, validation, minibatch = script.randint(1, 7), script.randint(1, 5), script.randint(1, 4)
         archive = archive_of(seed=seed)

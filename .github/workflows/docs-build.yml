@@ -18,7 +18,7 @@ on:
       # The data service API check imports the live queue registry and message parsers.
       - "reef/**/*.py"
       - "pyproject.toml"
-      - "recipes/basic/local-sglang.yaml"
+      - "recipes/basic/examples/arithmetic/serve-sglang.yaml"
       - "reef/deploy/**"
       - "reef/routing/**"
       - "reef/control/api/app.py"
@@ -56,7 +56,7 @@ jobs:
           docs=false
           while IFS= read -r file; do
             case "$file" in
-              *.md|*.rst|docs/*|recipes/basic/local-sglang.yaml|reef/*.py|pyproject.toml|reef/deploy/*|reef/routing/*|.github/workflows/docs-build.yml)
+              *.md|*.rst|docs/*|recipes/basic/examples/arithmetic/serve-sglang.yaml|reef/*.py|pyproject.toml|reef/deploy/*|reef/routing/*|.github/workflows/docs-build.yml)
                 docs=true ;;
             esac
           done <<< "$files"

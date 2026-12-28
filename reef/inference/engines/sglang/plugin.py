@@ -3,9 +3,8 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from functools import wraps
 from typing import Any
 
 from reef.inference.types import RuntimeLoadId
@@ -13,24 +12,37 @@ from reef.inference.types import RuntimeLoadId
 REEF_SGLANG_PLUGIN_ENV = "SGLANG_REEF_PLUGIN"
 
 
+def session_is_open(updater: object) -> bool:
+    """Whether ``updater`` has an open weight-update session.
+
+    SGLang keeps the session in ``_session`` from 0.5.21. ``_weight_update_in_progress`` is the flag of an earlier
+    form of the protocol.
+    """
+    return getattr(updater, "_session", None) is not None or bool(
+        getattr(updater, "_weight_update_in_progress", False)
+    )
+
+
 def _open_plugin_weight_update_session(updater: Any) -> None:
-    """Open one plugin-owned weight-update session if none is open on ``updater``."""
+    """Open one plugin-owned weight-update session if none is open on ``updater``, whose scheduler is paused."""
     begin = getattr(updater, "begin_weight_update", None)
     end = getattr(updater, "end_weight_update", None)
-    if begin is None or end is None or getattr(updater, "_weight_update_in_progress", False):
+    if begin is None or end is None or session_is_open(updater):
         return
     from sglang.srt.managers.io_struct import BeginWeightUpdateReqInput
 
-    begin(BeginWeightUpdateReqInput())
-    updater._reef_weight_update_session_open = True
+    # A refused begin opens nothing. A mark for it would later end a session that the caller opens.
+    if getattr(begin(BeginWeightUpdateReqInput()), "success", True):
+        updater.scheduler._reef_weight_update_session_open = True
 
 
 def _close_plugin_weight_update_session(updater: Any) -> None:
     """Close a plugin-owned weight-update session on ``updater``, if this plugin opened one."""
-    if not getattr(updater, "_reef_weight_update_session_open", False):
+    scheduler = getattr(updater, "scheduler", None)
+    if scheduler is None or not getattr(scheduler, "_reef_weight_update_session_open", False):
         return
     end = getattr(updater, "end_weight_update", None)
-    updater._reef_weight_update_session_open = False
+    scheduler._reef_weight_update_session_open = False
     if end is not None:
         from sglang.srt.managers.io_struct import EndWeightUpdateReqInput
 
@@ -44,12 +56,11 @@ def _weight_update_session(updater: Any) -> Iterator[None]:
     SGLang's RL weight path became two-phase in sglang ``6f950d95``
     (2026-07-13, before the revision this image pins):
     ``update_weights_from_distributed`` and ``update_weights_from_tensor``
-    now assert a session that ``begin_weight_update`` opens — restoring
+    now need a session that ``begin_weight_update`` opens — restoring
     in-place-packed weights to a loadable state — and ``end_weight_update``
     finalizes (quantization finalize, plus ``post_load_weights`` when the load
     bypassed it). Slime still issues the single-call form, so without this the
-    first weight sync of any training deployment dies on that assertion and
-    takes the scheduler with it.
+    first weight sync of any training deployment fails.
 
     Both ends barrier across the TP group, so every scheduler process must
     reach the same decision. They do: each rank receives the same update
@@ -57,14 +68,20 @@ def _weight_update_session(updater: Any) -> Iterator[None]:
     opens its own session keeps it, and closes it itself. While generation is
     paused, the plugin keeps one session open across all buckets until
     ``continue_generation`` or ``release_memory_occupation``.
+
+    The plugin keeps what it knows on the scheduler (``updater.scheduler``):
+    SGLang's weight updater is a dataclass with slots, which takes no
+    attribute that it does not declare. An updater without a scheduler gets
+    one session for each mutation.
     """
     begin = getattr(updater, "begin_weight_update", None)
     end = getattr(updater, "end_weight_update", None)
-    # An SGLang without the two-phase protocol, or a session someone else owns.
+    # An SGLang without the two-phase protocol.
     if begin is None or end is None:
         yield
         return
-    if getattr(updater, "_reef_generation_paused", False):
+    # ``pause_generation`` gives the scheduler its pause mode, and ``continue_generation`` takes it away.
+    if getattr(getattr(updater, "scheduler", None), "_reef_pause_mode", None) is not None:
         _open_plugin_weight_update_session(updater)
         try:
             yield
@@ -72,7 +89,8 @@ def _weight_update_session(updater: Any) -> Iterator[None]:
             _close_plugin_weight_update_session(updater)
             raise
         return
-    if getattr(updater, "_weight_update_in_progress", False):
+    # A session that someone else owns.
+    if session_is_open(updater):
         yield
         return
     from sglang.srt.managers.io_struct import BeginWeightUpdateReqInput, EndWeightUpdateReqInput
@@ -90,21 +108,18 @@ def install_runtime_load_id_updates() -> None:
     A successful update must carry a non-empty runtime load ID when it carries
     one. A delayed delta is rejected before it can overwrite a recovered full load.
 
-    The same wrappers open SGLang's weight-update session, because they are
+    The same hooks open SGLang's weight-update session, because they are
     already the one place every distributed and tensor update passes through;
     see :func:`_weight_update_session`.
+
+    The hooks are ``AROUND`` hooks of SGLang's ``HookRegistry``: each gets the method that it replaces as its first
+    argument. ``load_plugins`` of SGLang applies them after it ran this plugin. An SGLang without one of the three
+    update methods gets none of the hooks: this function raises ``AttributeError``, which ``load_plugins`` logs.
     """
     from sglang.srt.managers.io_struct import UpdateWeightFromDiskReqOutput
     from sglang.srt.managers.scheduler_components.weight_updater import SchedulerWeightUpdaterManager
+    from sglang.srt.plugins.hook_registry import HookRegistry, HookType
     from sglang.srt.runtime_context import get_serving
-
-    if getattr(SchedulerWeightUpdaterManager, "_reef_runtime_load_id_updates_installed", False):
-        return
-
-    original_disk = SchedulerWeightUpdaterManager.update_weights_from_disk
-    original_distributed = SchedulerWeightUpdaterManager.update_weights_from_distributed
-    original_tensor = SchedulerWeightUpdaterManager.update_weights_from_tensor
-    original_release_memory = getattr(SchedulerWeightUpdaterManager, "release_memory_occupation", None)
 
     def commit_version(recv_req: Any, result: Any) -> Any:
         # Weight-update requests use SGLang's field name "weight_version" for
@@ -116,8 +131,7 @@ def install_runtime_load_id_updates() -> None:
             result.message = "weight_version must be a non-empty string"
         return result
 
-    @wraps(original_disk)
-    def update_weights_from_disk(self: Any, recv_req: Any):
+    def update_weights_from_disk(original: Callable[..., object], self: Any, recv_req: Any):
         if getattr(recv_req, "load_format", None) == "delta" and getattr(recv_req, "weight_version", None) is not None:
             try:
                 incoming = RuntimeLoadId.parse(recv_req.weight_version)
@@ -134,30 +148,34 @@ def install_runtime_load_id_updates() -> None:
                     message=f"refusing stale delta runtime load ID {incoming}; current serving version is {current}",
                     num_paused_requests=0,
                 )
-        return commit_version(recv_req, original_disk(self, recv_req))
+        return commit_version(recv_req, original(self, recv_req))
 
-    @wraps(original_distributed)
-    def update_weights_from_distributed(self: Any, recv_req: Any):
+    def update_weights_in_a_session(original: Callable[..., object], self: Any, recv_req: Any):
         with _weight_update_session(self):
-            return commit_version(recv_req, original_distributed(self, recv_req))
+            return commit_version(recv_req, original(self, recv_req))
 
-    @wraps(original_tensor)
-    def update_weights_from_tensor(self: Any, recv_req: Any):
-        with _weight_update_session(self):
-            return commit_version(recv_req, original_tensor(self, recv_req))
+    def release_memory_occupation(original: Callable[..., object], self: Any, recv_req: Any):
+        _close_plugin_weight_update_session(self)
+        return original(self, recv_req)
 
-    SchedulerWeightUpdaterManager.update_weights_from_disk = update_weights_from_disk
-    SchedulerWeightUpdaterManager.update_weights_from_distributed = update_weights_from_distributed
-    SchedulerWeightUpdaterManager.update_weights_from_tensor = update_weights_from_tensor
-    if original_release_memory is not None:
-
-        @wraps(original_release_memory)
-        def release_memory_occupation(self: Any, recv_req: Any):
-            _close_plugin_weight_update_session(self)
-            return original_release_memory(self, recv_req)
-
-        SchedulerWeightUpdaterManager.release_memory_occupation = release_memory_occupation
-    SchedulerWeightUpdaterManager._reef_runtime_load_id_updates_installed = True
+    hooks = {
+        "update_weights_from_disk": update_weights_from_disk,
+        "update_weights_from_distributed": update_weights_in_a_session,
+        "update_weights_from_tensor": update_weights_in_a_session,
+    }
+    methods = dir(SchedulerWeightUpdaterManager)
+    # SGLang applies each hook alone, and its releases before required hooks only log one that it cannot apply.
+    # These hooks work together, so an SGLang without one of the methods gets none of them: this function raises,
+    # as the assignments did.
+    missing = sorted(hooks.keys() - set(methods))
+    if missing:
+        raise AttributeError(f"SchedulerWeightUpdaterManager of this SGLang has no {', '.join(missing)}")
+    # An SGLang without this method keeps no memory occupation to release.
+    if "release_memory_occupation" in methods:
+        hooks["release_memory_occupation"] = release_memory_occupation
+    updater = "sglang.srt.managers.scheduler_components.weight_updater.SchedulerWeightUpdaterManager"
+    for name, hook in hooks.items():
+        HookRegistry.register(f"{updater}.{name}", hook, HookType.AROUND)
 
 
 def install_colocated_retract_offload() -> None:
@@ -177,57 +195,52 @@ def install_colocated_retract_offload() -> None:
     GPU work with SGLang's original predicate. Its grammar-cache reset clears
     compiled cache entries, not queued requests or their compilation futures.
     On resume, those requests continue through normal grammar polling and prefill.
+
+    The hooks are ``AROUND`` hooks of SGLang's ``HookRegistry``, as in ``install_runtime_load_id_updates``.
     """
     from sglang.srt.managers.scheduler import Scheduler
+    from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
-    if getattr(Scheduler, "_reef_colocated_retract_offload_installed", False):
-        return
-
-    original_is_fully_idle = Scheduler.is_fully_idle
-    original_pause_generation = Scheduler.pause_generation
-    original_continue_generation = Scheduler.continue_generation
-
-    @wraps(original_pause_generation)
-    def pause_generation_with_mode(self: Any, recv_req: Any):
-        result = original_pause_generation(self, recv_req)
+    def pause_generation_with_mode(original: Callable[..., object], self: Any, recv_req: Any):
+        result = original(self, recv_req)
         self._reef_pause_mode = getattr(recv_req, "mode", None)
-        weight_updater = getattr(self, "weight_updater", None)
-        if weight_updater is not None:
-            weight_updater._reef_generation_paused = True
         return result
 
-    @wraps(original_continue_generation)
-    def continue_generation_with_mode(self: Any, recv_req: Any):
+    def continue_generation_with_mode(original: Callable[..., object], self: Any, recv_req: Any):
         weight_updater = getattr(self, "weight_updater", None)
         try:
             if weight_updater is not None:
                 _close_plugin_weight_update_session(weight_updater)
-            return original_continue_generation(self, recv_req)
+            return original(self, recv_req)
         finally:
-            if weight_updater is not None:
-                weight_updater._reef_generation_paused = False
             self._reef_pause_mode = None
 
-    @wraps(original_is_fully_idle)
     def is_offload_idle_with_suspended_requests(
-        self: Any, for_health_check: bool = False, ignore_waiting: bool = False
+        original: Callable[..., bool], self: Any, for_health_check: bool = False, ignore_waiting: bool = False
     ) -> bool:
         if for_health_check or getattr(self, "_reef_pause_mode", None) != "retract":
-            return original_is_fully_idle(self, for_health_check=for_health_check, ignore_waiting=ignore_waiting)
+            return original(self, for_health_check=for_health_check, ignore_waiting=ignore_waiting)
         # Scheduler control messages run serially on this process. Temporarily
         # hide the CPU-only grammar queue and use the pinned SGLang API to
         # ignore waiting requests. All GPU idle checks remain active.
         grammar_queue = self.grammar_manager.grammar_queue
         self.grammar_manager.grammar_queue = []
         try:
-            return original_is_fully_idle(self, for_health_check=False, ignore_waiting=True)
+            return original(self, for_health_check=False, ignore_waiting=True)
         finally:
             self.grammar_manager.grammar_queue = grammar_queue
 
-    Scheduler.pause_generation = pause_generation_with_mode
-    Scheduler.continue_generation = continue_generation_with_mode
-    Scheduler.is_fully_idle = is_offload_idle_with_suspended_requests
-    Scheduler._reef_colocated_retract_offload_installed = True
+    hooks = {
+        "pause_generation": pause_generation_with_mode,
+        "continue_generation": continue_generation_with_mode,
+        "is_fully_idle": is_offload_idle_with_suspended_requests,
+    }
+    # All of them or none, as in ``install_runtime_load_id_updates``: a pause without its resume keeps the mode.
+    missing = sorted(hooks.keys() - set(dir(Scheduler)))
+    if missing:
+        raise AttributeError(f"Scheduler of this SGLang has no {', '.join(missing)}")
+    for name, hook in hooks.items():
+        HookRegistry.register(f"sglang.srt.managers.scheduler.Scheduler.{name}", hook, HookType.AROUND)
 
 
 def install_sglang_plugin() -> None:

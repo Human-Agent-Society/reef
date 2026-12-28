@@ -1118,7 +1118,7 @@ Routed deployments
 
 With ``reef.routing-manifest`` (`Scenario routing <configuration-routing.rst>`__), Reef sends
 ``POST /v1/chat/completions`` to external targets. Such a deployment trains nothing and has a service token. Its
-scenarios mount no recipe: they keep their records.
+scenarios run no recipe: they keep their records.
 
 - When ``reef serve`` runs the router, Reef serves only that route, ``POST /reef/report`` and ``GET /healthz``; other
   routes return 404. A `managed deployment <configuration-routing.rst#managed-routing-lifecycle>`__ returns 503 to

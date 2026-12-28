@@ -15,7 +15,7 @@ from urllib.parse import unquote
 
 from reef_client.provider_protocol import SSE_DONE, frame_data
 
-from reef.inference.chat_streaming import sse_failure
+from reef.inference.chat_streaming import sse_failure, sse_frame
 
 #: What a text shows in place of the key.
 HIDDEN_KEY = "***"
@@ -109,12 +109,11 @@ class KeyRedaction:
         except (ValueError, RecursionError):
             value = {"error": {"message": LEFT_OUT}}
         else:
-            if sse_failure(frame) is None:
+            if sse_failure(frame, payload=value) is None:
                 return frame
         lines = frame.decode(errors="replace").splitlines()
         named = [line for line in lines if line.startswith("event:")]
-        name = "".join(f"event: {self.text(line[6:].strip())}\n" for line in named[-1:])
-        return f"{name}data: {json.dumps(self.value(value), ensure_ascii=False)}\n\n".encode()
+        return sse_frame(self.value(value), event=self.text(named[-1][6:].strip()) if named else None)
 
 
 __all__ = ["HIDDEN_KEY", "LEFT_OUT", "KeyRedaction"]

@@ -2,7 +2,7 @@ HTTP API: harness
 =================
 
 A harness client reads the scenario's **harness tree** (the files of its harness), runs it, and sends back the files
-that a person changed. Reef's two HTML pages show a step of harness evolution or a training request in a browser.
+that a person changed. Reef's two HTML pages show a harness training step or a training request in a browser.
 
 Every route needs the scenario in ``x-reef-scenario``, except `GET /reef/harness/adapters
 <#get-reef-harness-adapters>`__. The two pages also take it in the query. No read creates a scenario.
@@ -269,7 +269,6 @@ scenario with ``{"served": {"<artifact_id>": 100}}``.
       {"scenario": "code-repair", "artifacts": [
         {"commit_number": 0, "checkpoint": true, "restorable": true, "recorded_at": null, "operation": "creation",
          "active": true, "activated": true,
-         "record_progress": {"high_water_sequence": 0, "high_water_offset": 0},
          "source": {"kind": "default", "inputs": {"seed": "bdb09ff5"}},
          "artifact_id": "artifact:a1", "parent_artifact_id": null, "component": "harness",
          "page_path": "/reef/harness/artifacts/0/page?scenario=code-repair&key=4f0a"}]}

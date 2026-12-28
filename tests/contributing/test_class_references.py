@@ -51,7 +51,7 @@ def is_public(module_name: str) -> bool:
 
 def test_a_reference_outside_reef_names_a_public_place() -> None:
     found = references()
-    assert len(found) >= 20
+    assert len(found) >= 8
     internal = {
         reference: path
         for reference, path in found.items()

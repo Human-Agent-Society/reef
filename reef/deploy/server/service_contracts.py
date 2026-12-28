@@ -1,16 +1,13 @@
 """The service contracts of Reef: every service, every work queue between them, and what a recipe adds to each.
 
-A deployment runs seven services (``reef.execution.workers.SERVICE_NAMES``). ``reef serve`` runs all of them in one
+A deployment runs six services (``reef.execution.workers.SERVICE_NAMES``). ``reef serve`` runs all of them in one
 process. ``reef serve --service NAME`` runs one (``reef.deploy.server.services``). Services exchange work through
 shared queues. Split services can send queue operations to Data over HTTP instead of using the local SQL queue.
-With ``data.url``, the recipe code that control runs reads a scenario's task stores through the data
-service's routes, so those reads load the data service, not control. ``SERVICES`` says
-what each service does, which HTTP routes it answers, which stores it uses and what a recipe adds to it. ``QUEUES``
+``SERVICES`` says what each service does, which HTTP routes it answers, which stores it uses and what a recipe adds to it. ``QUEUES``
 comes from ``reef.core.work.catalog``. It lists what each queue carries, who adds items and who runs them.
 
-``reef serve`` also starts processes that are not services (``reef.deploy``): a local inference engine, the
-processes of a training backend, and the generator. The generator uses no store and no queue; the recipe's task
-generator calls its HTTP API (``reef.samples.generator``). So it has no contract here.
+``reef serve`` also starts processes that are not services (``reef.deploy``): a local inference engine and
+the processes of a training backend. They have no contract here.
 
 The services reference of the documentation, ``docs/reference/services.rst``, is generated from this module
 (``.github/scripts/check_service_reference.py``), and ``tests/contributing/test_service_reference.py`` checks that
@@ -75,9 +72,9 @@ SERVICES: tuple[ServiceContract, ...] = (
     ServiceContract(
         name="control",
         summary=(
-            "Owns the scenarios: it accepts records and reports, runs the trainers, commits new versions, decides "
-            "which version serves, and queues work for the other services. Each trainer reads the new records, "
-            "groups them into record sets, and turns the samples of the sets into training jobs."
+            "Owns the scenarios: it accepts records and reports, opens and decides the rounds of recipe runs, "
+            "answers the round routes that their scripts call, turns training requests into jobs, commits new "
+            "versions, and queues work for the other services."
         ),
         http=(
             "The Reef API: scenarios, records and reports, training requests, artifacts, evaluations and status "
@@ -85,20 +82,14 @@ SERVICES: tuple[ServiceContract, ...] = (
             "their routes."
         ),
         stores=(
-            "scenario storage: records, commits and settings",
-            (
-                "task stores: writes a generated-task trainer's results; its recipe code reads them through the data "
-                "service when the deployment sets data.url"
-            ),
+            "scenario storage: records, commits, settings and recipe runs",
             "data store: samples and training job data",
             "artifact repository: commits and activation",
             "coordination store: served models, the control lease and the work queues",
         ),
         recipe=(
-            "The report type (``Recipe.report``), the samples class's choices of which records form a set "
-            "(``Recipe.samples``), when a generated-task recipe runs a task generation round, and the class "
-            "that makes the data of a job (``Recipe.jobs``). The scenario's activation rule, from its recipe, "
-            "decides whether a new version serves."
+            "The manifest ``recipe.yml``: what the scripts may do, the schema of the reports, and the component that "
+            "the recipe trains. The round's scripts choose the training data and the version that serves."
         ),
         lease="Needs the control lease. Standbys wait for it; an instance that loses it stops.",
         scaling=(
@@ -121,34 +112,11 @@ SERVICES: tuple[ServiceContract, ...] = (
             "scenario storage: appends records, and reads whether the round of a recipe script's model call is open",
             "artifact repository: stages snapshots in ``storage.artifact-cache-dir``",
         ),
-        recipe="The artifact components (``reef.control.scenario.live_objects.scenario_components``): what a version holds and how to load it.",
+        recipe="Nothing. The script ``src`` of a round can call the served model and the models of ``inference.models``.",
         lease="No control lease. One replica holds the ``inference-owner`` item and starts the engines.",
         scaling=(
             "Any number of replicas answer requests. One of them owns the engines; when it stops, another replica "
             "takes the ``inference-owner`` item and starts the engines of each scenario again."
-        ),
-    ),
-    ServiceContract(
-        name="samples",
-        summary=(
-            "Makes the samples of the record sets that control formed, with the samples class that control names, "
-            "and runs the task generation rounds of a generated-task trainer. It keeps nothing between items. In a "
-            "process that also runs control, control makes the samples of a class that calls no model itself."
-        ),
-        http="None besides ``GET /healthz``.",
-        stores=(
-            "scenario storage: reads the records and the task stores of each item's scenario",
-            "task store: a round writes the candidates and publishes the tasks that it generated",
-            "data store: reads the records that a scenario uses from other scenarios",
-        ),
-        recipe=(
-            "The samples class (``Recipe.samples``): its ``make_samples``, a judge that it calls there, and the task "
-            "generator of a generated-task recipe. The class and the generator must be importable in the process."
-        ),
-        lease="No control lease.",
-        scaling=(
-            "Any number of replicas. They share the ``make_samples`` and ``generate_tasks`` items; the "
-            "``generate_tasks`` items of one trainer run one at a time."
         ),
     ),
     ServiceContract(
@@ -161,9 +129,8 @@ SERVICES: tuple[ServiceContract, ...] = (
             "artifact repository: reads the start snapshot and writes checkpoint files",
         ),
         recipe=(
-            "The algorithm that trains each job (``WeightTrainingRecipe.algorithm``), or, for harness evolution, the "
-            "method (``HarnessEvolutionRecipe.algorithm``), the publication policy "
-            "(``HarnessEvolutionRecipe.evaluation``), the task scorer and the task collector."
+            "The ``objective`` and the parameters of each job. The objective names a built-in algorithm, which "
+            "``permissions.objectives`` of ``recipe.yml`` must list."
         ),
         lease="No control lease.",
         scaling=(
@@ -174,8 +141,8 @@ SERVICES: tuple[ServiceContract, ...] = (
     ServiceContract(
         name="evaluation",
         summary=(
-            "Runs the evaluation rollouts of candidate versions in sandboxes and scores them. It asks inference to "
-            "serve each candidate."
+            "Runs the scripts of recipe rounds and the evaluation rollouts of versions in sandboxes, and scores the "
+            "rollouts. It asks inference to serve each version that it evaluates."
         ),
         http="None besides ``GET /healthz``.",
         stores=(
@@ -183,7 +150,10 @@ SERVICES: tuple[ServiceContract, ...] = (
             "data store: writes evaluation calls and trajectories",
             "artifact repository: reads task files",
         ),
-        recipe="Nothing. The deployment selects the trial observer and the task template builder.",
+        recipe=(
+            "The image and the scripts of each round. The deployment selects the trial observer and the task template "
+            "builder."
+        ),
         lease="No control lease.",
         scaling=(
             "``evaluation.max-sandboxes`` rollouts at once in each process. ``evaluation.on-stop`` says whether a stopping "
@@ -197,8 +167,8 @@ SERVICES: tuple[ServiceContract, ...] = (
             "answers the read routes of each scenario."
         ),
         http=(
-            "The data routes ``/reef/namespaces/{owner}/*`` (Data API), artifact files, the scenario read routes "
-            "and the recipe snapshot and command queue. Split services use the optional REST APIs under ``/internal/v1``."
+            "The data routes ``/reef/namespaces/{owner}/*`` (Data API), artifact files and the scenario "
+            "read routes. Split services use the optional REST APIs under ``/internal/v1``."
         ),
         stores=(
             "data store: items, sets and collections",
@@ -206,10 +176,7 @@ SERVICES: tuple[ServiceContract, ...] = (
             "artifact repository: reads artifact files",
         ),
         recipe="Nothing.",
-        lease=(
-            "No control lease. Queuing a recipe command does not wait for Control. "
-            "Data writes that sync a scenario wait up to 30 seconds for Control."
-        ),
+        lease="No control lease. Data writes that sync a scenario wait up to 30 seconds for Control.",
         scaling="Any number of replicas.",
     ),
     ServiceContract(
@@ -218,8 +185,8 @@ SERVICES: tuple[ServiceContract, ...] = (
         http="The harness routes ``/reef/harness*`` (Harness API).",
         stores=("scenario storage and artifact repository: reads commits and artifacts",),
         recipe=(
-            "Whether the scenario's recipe trains a harness: the service answers a scenario whose recipe trains "
-            "none with 404. The deployment's ``harness`` section selects the adapter."
+            "Nothing. The deployment's ``harness`` section selects the adapter. A scenario without a harness "
+            "answers 404."
         ),
         lease="No control lease. An import waits up to 30 seconds for control to commit it.",
         scaling="Any number of replicas.",

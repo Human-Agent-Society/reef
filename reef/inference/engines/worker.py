@@ -108,8 +108,10 @@ class EngineWorker(ABC):
     def load_adapter_from_disk(self, lora_name: str, lora_path: str, runtime_load_id: str | None = None) -> None:
         """Load one adapter directory into every engine and serve it as ``runtime_load_id``.
 
-        The engines read the directory themselves. Generation is already paused by the caller, so no request
-        observes an engine mid-load. ``RuntimeError`` when an engine refuses the adapter.
+        The engines read the directory themselves. The caller lets no request name the adapter before this call
+        returns, so no request observes an engine mid-load; requests of other adapters can run meanwhile. The
+        ``runtime_load_id`` belongs to the engine, so such a request can report it too. ``RuntimeError`` when an
+        engine refuses the adapter.
         """
         engines = self.live_engines("load an adapter")
         results = gathered(

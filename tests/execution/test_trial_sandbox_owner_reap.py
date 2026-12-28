@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from types import SimpleNamespace
 from typing import Any
 
@@ -30,11 +31,14 @@ class _FakeSandboxClient(TrialSandboxClient):
         self.fail_ids = fail_ids
         self.missing_ids = missing_ids
         self.killed: list[str] = []
+        self.stopping: threading.Barrier | None = None
 
     def list_by_owner(self, owner: str) -> list[Any]:
         return list(self.sandboxes)
 
     def kill(self, sandbox_id: str) -> bool:
+        if self.stopping is not None:
+            self.stopping.wait(timeout=10)
         if sandbox_id in self.fail_ids:
             raise RuntimeError("transient error")
         if sandbox_id in self.missing_ids:
@@ -91,6 +95,29 @@ def test_reap_trial_sandboxes_filters_owner_and_continues_after_error() -> None:
         fail_ids={"sbx-2"},
         missing_ids={"sbx-missing"},
     )
+    # The four stops of this owner's trials wait for each other: they run at the same time.
+    client.stopping = threading.Barrier(4)
     stopped = reap_trial_sandboxes("svc-a", client=client)
-    assert client.killed == ["sbx-1", "sbx-3"]
+    assert sorted(client.killed) == ["sbx-1", "sbx-3"]
     assert stopped == 2
+
+
+def test_reap_trial_sandboxes_stops_what_it_found_when_a_later_page_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    e2b = pytest.importorskip("e2b")
+    trial_meta = {TRIAL_ROLE_METADATA_KEY: TRIAL_ROLE_METADATA_VALUE, TRIAL_OWNER_METADATA_KEY: "svc-a"}
+    killed: list[str] = []
+
+    class Pages:
+        has_next, read = True, 0
+
+        def next_items(self) -> list[SimpleNamespace]:
+            self.read += 1
+            if self.read == 2:
+                raise RuntimeError("the second page failed")
+            return [SimpleNamespace(sandbox_id="sbx-1", metadata=trial_meta)]
+
+    monkeypatch.setattr(e2b.Sandbox, "list", staticmethod(lambda query=None, **options: Pages()))
+    monkeypatch.setattr(e2b.Sandbox, "kill", staticmethod(lambda sandbox_id, **options: killed.append(sandbox_id)))
+    with pytest.raises(RuntimeError, match="the second page failed"):
+        reap_trial_sandboxes("svc-a")
+    assert killed == ["sbx-1"]

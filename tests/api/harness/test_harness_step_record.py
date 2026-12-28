@@ -22,10 +22,10 @@ from tests.support.harness_jobs import (
     build_harness_backend,
     changed_rules,
     harness_backend,
-    harness_recipe,
+    harness_jobs,
     head_of,
     make_pi_binary,
-    rebuilt_recipe,
+    rebuilt_live,
 )
 from tests.support.harness_service import backend_step
 from tests.support.strategies import resolve_task_scorer
@@ -109,7 +109,7 @@ def native_backend(
     **fields,
 ) -> tuple[HarnessBackend, TreeArtifacts]:
     """The native backend over the fake native binary, and its in-memory history whose base is the native seed."""
-    recipe, live = harness_recipe(
+    jobs, live = harness_jobs(
         tmp_path,
         method,
         seed=NATIVE_SEED,
@@ -118,13 +118,13 @@ def native_backend(
         binary=binary or str(make_native_binary(tmp_path)),
         **fields,
     )
-    recipe, live = rebuilt_recipe(recipe, live, worker_executor=ExecutorSettings(workers=workers))
-    artifacts = TreeArtifacts(recipe.seed)
-    return build_harness_backend(recipe, live, "demo", artifacts), artifacts
+    live = rebuilt_live(live, jobs.settings, worker_executor=ExecutorSettings(workers=workers))
+    artifacts = TreeArtifacts(jobs.seed)
+    return build_harness_backend(jobs, live, "demo", artifacts), artifacts
 
 
 def steps_dir(tmp_path: Path) -> Path:
-    """Where ``harness_recipe`` keeps the step records of the ``demo`` scenario."""
+    """Where the harness component of ``harness_jobs`` keeps the step records of the ``demo`` scenario."""
     return (tmp_path / "harness" / "demo" / COMPONENT / "steps").resolve()
 
 
@@ -220,7 +220,7 @@ def test_the_record_keeps_every_model_call_through_the_binding_seam(tmp_path: Pa
     assert list((record / "output").iterdir()) == []
 
 
-def test_the_record_keeps_a_failed_call_and_the_calls_before_a_budget_stop(tmp_path: Path, served_model) -> None:
+def test_the_record_keeps_a_failed_call_and_the_calls_before_the_method_raised(tmp_path: Path, served_model) -> None:
     served_model["replies"] = [RuntimeError("endpoint down")]
 
     def method(workspace, services):
@@ -238,16 +238,16 @@ def test_the_record_keeps_a_failed_call_and_the_calls_before_a_budget_stop(tmp_p
 
     served_model["replies"] = ["ok"]
 
-    def greedy(workspace, services):
-        while True:
+    def raising(workspace, services):
+        for _ in range(2):
             services.models.served.chat([{"role": "user", "content": "more"}])
+        raise RuntimeError("the method broke")
 
-    (tmp_path / "greedy").mkdir()
-    backend, _ = harness_backend(tmp_path / "greedy", greedy, max_model_calls_per_step=2)
-    with pytest.raises(RuntimeError, match="model call budget of 2"):
+    (tmp_path / "raising").mkdir()
+    backend, _ = harness_backend(tmp_path / "raising", raising)
+    with pytest.raises(RuntimeError, match="the method broke"):
         step(backend)
-    # The stop raised out of the method, and the two calls before it are on file.
-    record = steps_dir(tmp_path / "greedy") / "1"
+    record = steps_dir(tmp_path / "raising") / "1"
     assert [call["params"] for call in read_json(record / "calls.json")] == [{}, {}]
     assert list((record / "output").iterdir()) == []
 
@@ -438,17 +438,15 @@ def test_the_record_redacts_credential_shaped_text_from_the_model_calls(tmp_path
     assert key not in written and written.count("[redacted credential]") == 5
 
 
-def test_a_methods_complete_call_shares_the_budget_and_the_record(tmp_path: Path, served_model) -> None:
+def test_a_methods_complete_call_lands_in_the_record(tmp_path: Path, served_model) -> None:
     served_model["replies"] = ["echo"]
     served_model["usage"] = {"prompt_tokens": 40, "completion_tokens": 6}
 
     def method(workspace, services):
         services.models.served.complete({"messages": [{"role": "user", "content": "one"}]}, timeout_s=3.0)
-        with pytest.raises(RuntimeError, match="budget"):
-            services.models.served.complete({"messages": [{"role": "user", "content": "two"}]})
         return MARKER
 
-    backend, _ = harness_backend(tmp_path, method, max_model_calls_per_step=1)
+    backend, _ = harness_backend(tmp_path, method)
     result = step(backend)
     assert result.metrics["model_calls"] == 1
     calls = read_json(steps_dir(tmp_path) / "1" / "calls.json")

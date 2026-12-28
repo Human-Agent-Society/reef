@@ -414,22 +414,9 @@ def compare_trees(search: Search, settings: Settings) -> bool:
     if candidate.selected and reef.round.serving_artifact == step["serving"]:
         search.proposed = {"round": reef.round.round, "artifact": candidate.artifact, "head": step["serving"]}
         search.save()
-        return propose(search)
+        reef.propose(candidate.artifact)
+        return False
     return True
-
-
-def propose(search: Search) -> bool:
-    """Propose the tree of ``search.proposed`` and end the round, so that it serves. When a person must review its
-    change, it stays in the artifact list, and the search goes on from the harness that serves."""
-    try:
-        reef.propose(search.proposed["artifact"])
-    except ReefClientError as exc:
-        if exc.status != 400:
-            raise
-        print(f"the new tree does not serve: {exc.message}")
-        search.proposed = None
-        return True
-    return False
 
 
 def main() -> None:
@@ -443,7 +430,8 @@ def main() -> None:
         if search.proposed["head"] != reef.round.serving_artifact:
             print("the new tree is not proposed: another harness serves than the one that it was compared with")
             search.proposed = None
-        elif not propose(search):
+        else:
+            reef.propose(search.proposed["artifact"])
             return
     goes_on = True
     while goes_on:

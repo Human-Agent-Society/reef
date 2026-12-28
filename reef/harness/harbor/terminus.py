@@ -7,9 +7,11 @@ Harbor runs a task's verifier after the agent only when the agent finished, time
 agent error skips it, so the rollout has no reward. :class:`ContextEndedTerminus2` ends the run instead when the agent
 filled its context window, so the verifier scores the workspace as the agent left it. A Slime task job that names no
 agent selects it by ``import_path`` (``reef.train.slime_backend.rollouts.TRAINING_AGENT``), an evaluation with the option
-``score_full_context`` does too (``reef.evaluation.service.harnesses.terminus_agent``), and the generator's
-``VerifiedTerminus2`` extends it. Only Harbor and the generator's Terminus module import it, so Reef never needs harbor
-to load.
+``score_full_context`` does too (``reef.evaluation.service.harnesses.terminus_agent``).
+
+:class:`VerifiedTerminus2` also ends the run when a send-keys to its tmux pane failed. Every other error still fails the
+trial. A deployment selects it with ``import_path: reef.plugins.harbor_task:VerifiedTerminus2`` in place of
+``name: terminus-2``. Only Harbor and that plugin module import this module, so Reef never needs harbor to load.
 """
 
 from __future__ import annotations
@@ -68,6 +70,21 @@ class ContextEndedTerminus2(Terminus2):
         """Record ``reason`` under ``ROLLOUT_END_KEY`` in ``context``'s metadata, keeping the other entries."""
         self.logger.warning("ending the rollout for verification: %s", reason)
         context.metadata = {**(context.metadata or {}), ROLLOUT_END_KEY: reason}
+
+
+class VerifiedTerminus2(ContextEndedTerminus2):
+    """Terminus 2 whose run ends, instead of failing, when its context is full or a send-keys to its pane fails."""
+
+    async def run(self, instruction: str, environment: BaseEnvironment, context: AgentContext) -> None:
+        try:
+            await super().run(instruction, environment, context)
+        except RuntimeError as error:
+            # Harbor raises a plain RuntimeError for any failed send-keys (TmuxSession._send_keys_error), such as
+            # one to a tmux server that went away; its message is the only mark.
+            message = str(error)
+            if ": failed to send " not in message or " keys: command=" not in message:
+                raise
+            self.end_for_verification(context, "terminal_lost")
 
 
 class ContextEndedTerminus2WithDeps(ContextEndedTerminus2, Terminus2WithDeps):

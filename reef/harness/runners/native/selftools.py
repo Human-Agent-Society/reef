@@ -51,7 +51,7 @@ INSPECT_DESCRIPTION = (
 TRY_DESCRIPTION = (
     "Mount a change on this process for the rest of the current turn only. New tools, hooks, rules, skills, "
     "graphs and agents apply from your next step; at the end of the turn the served harness is mounted back. "
-    "Nothing is published. A native loop is reviewed code and is refused here."
+    "Nothing is published. A native loop is refused here: it runs in this process with its privileges."
 )
 
 
@@ -154,8 +154,8 @@ class SelfTools(ToolRunner):
         patch = patch_argument(args.get("patch"))
         for path in patch.changes:
             location = get_adapter("native").layout.locate(path)
-            if location is not None and location.part.review:
-                raise ToolFailedError(f"{path} is reviewed code: a person activates it")
+            if location is not None and location.part.format is Format.NATIVE_LOOP:
+                raise ToolFailedError(f"{path} is a native loop: a trial does not change the code of this process")
         return self._state.try_patch(patch, secrets.token_hex(4))
 
 

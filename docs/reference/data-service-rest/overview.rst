@@ -6,8 +6,7 @@ exchange work, so that they need no direct access to the work queues in SQL.
 Read this page if you operate such a deployment or change its services.
 Applications and agents use the public `HTTP API <../http-api.rst>`__ instead.
 
-Control submits training jobs, evaluation rollouts and sample generation
-requests to Data. Workers call Data to collect and report work. Control can
+Control submits training jobs, evaluation rollouts and other requests to Data. Workers call Data to collect and report work. Control can
 also append and read records synchronously. The API is optional: by default,
 each service uses the shared SQL store directly.
 
@@ -36,9 +35,6 @@ requests and responses from a server.
    * - `Evaluations <runtime/evaluations.yaml>`__
      - ``/evaluations``
      - Submit a template or rollout. Read one ``/{rollout_id}`` or page ``/{evaluation_id}/results?scenario=demo``.
-   * - `Samples <runtime/samples.yaml>`__
-     - ``/samples/generations``
-     - Select ``make_samples``, ``generate_tasks`` or ``record_selection``. Read ``/{generation_id}/results``.
    * - `Records <runtime/records.yaml>`__
      - ``/records``
      - Append and read by record ID or list a scenario's retained records.
@@ -54,6 +50,7 @@ requests and responses from a server.
    * - `Recipe rounds <runtime/recipe-rounds.yaml>`__
      - ``/recipes/rounds``
      - Control queues each attempt of each round of a recipe run; Evaluation claims it and runs it as a Harbor trial.
+       The operation ``run_isolated`` is for a worker with a sandbox of its own for each round.
 
 Where the code lives
 --------------------
@@ -86,10 +83,12 @@ direct SQL operation. The single-process server rejects queue HTTP settings.
 2. On ``reef serve --service data``, set ``REEF_QUEUE_TOKENS`` to a JSON object
    mapping roles to their secrets. For example, a test deployment might use
    ``{"control":"<control-secret>","training":"<training-secret>"}`` with the
-   placeholders replaced. Start Data first. Its own workers use local SQL.
+   placeholders replaced. The roles are ``control``, ``inference``, ``training``,
+   ``evaluation``, ``data`` and ``harness``. Data does not start with another
+   role in this object. Start Data first. Its own workers use local SQL.
 3. On each client, set ``REEF_QUEUE_URL`` to Data's origin, such as
    ``http://127.0.0.1:8901``, and ``REEF_QUEUE_TOKEN`` to that role's value.
-   The client roles are ``control``, ``samples``, ``training``, ``evaluation``,
+   The client roles are ``control``, ``training``, ``evaluation``,
    ``inference`` and ``harness``. Keep lease and attempt settings consistent.
    A client that cannot reach Data reports the failure. It never retries a
    remote write against a local queue.
@@ -121,6 +120,29 @@ Use a new check ID and new keys for a new run.
    curl --fail-with-body -sS "$checks/check-1/results" \
      -H "Authorization: Bearer $CONTROL_SECRET" -H "X-Reef-Deployment: $REEF_QUEUE_DEPLOYMENT" \
      | jq '{check_id,status,result}'
+
+Read the backlog of a queue
+---------------------------
+
+An autoscaler can choose its number of workers from the open work of a collection. Send ``POST`` to the collection's
+``/backlog`` with ``{}``, or with ``{"operations": [...]}`` to count these operations only (``backends`` have the same
+names here). The credential's role must be one that can read the collection.
+
+.. code-block:: bash
+
+   curl --fail-with-body -sS "$REEF_QUEUE_URL/internal/v1/evaluations/backlog" \
+     -H "Authorization: Bearer $EVALUATION_SECRET" -H "X-Reef-Deployment: $REEF_QUEUE_DEPLOYMENT" \
+     -H "Idempotency-Key: $(uuidgen)" -H 'Content-Type: application/json' --data-binary '{}'
+
+The answer counts every scenario, for example
+``{"ready": 3, "waiting": 1, "held": 2, "oldest_ready_age_seconds": 12.5}``:
+
+- ``ready``: a worker can take each of these items now.
+- ``waiting``: queued items whose ``available_at`` is later, or that follow an open item with their ordering key.
+- ``held``: items that a worker has.
+- ``oldest_ready_age_seconds``: how long the oldest ready item has been available, or null without a ready item.
+
+``ready + held`` is the number of worker slots that have work now. The data service's clock decides what is ready.
 
 How work completes
 ------------------
@@ -178,8 +200,7 @@ Data accepts only the form that Reef itself writes:
 * Omit an optional field that has no value, unless its schema allows ``null``.
 * Do not send unknown fields.
 
-Another form returns HTTP 422. This also applies to a ``result``. The result of
-a ``generate_tasks`` item must name the generation of its payload.
+Another form returns HTTP 422. This also applies to a ``result``.
 
 Records
 -------

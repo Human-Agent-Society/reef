@@ -33,6 +33,7 @@ from tests.support.rollout_worker import (
     OwnedEndpoints,
     OwnerBuilder,
     RecordedBuilder,
+    RecordingPreparer,
     ServedWorker,
     ServingRefusedWorker,
     TemplateBuilds,
@@ -130,6 +131,7 @@ def test_a_later_answer_clears_a_rate_limit_that_reached_the_agent(tmp_path, mon
     else:
         assert (item.state, item.attempt_count, item.result) == ("failed", 1, None)
         assert RATE_LIMITED_ERROR.fullmatch(item.error) is not None
+        assert item.metadata[FAILURE_CAUSE_METADATA] == {"attempt": 1, "cause": "provider_throttled"}
 
 
 @pytest.mark.unit
@@ -288,6 +290,88 @@ def test_rollout_calls_name_a_service_failure_that_took_the_last_call_or_much_of
         calls.call_captured(timed_turn(status, 1000.0 + started_at, duration_s))
     calls.close()
     assert calls.service_failure() == failure
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("late_status", [200, 429, 502])
+def test_a_call_that_ends_after_its_trial_ended_changes_no_count_of_the_trial(late_status: int) -> None:
+    # A stream that the end of the rollout cut lands in the capture after the worker closed the calls.
+    calls = RolloutCalls(UnreachableEndpoints(), rollout(), 1, PendingCalls())
+    calls.call_captured(timed_turn(200, 1000.0, 10.0))
+    calls.close()
+    calls.call_captured(timed_turn(late_status, 1011.0, 1.0))
+    counts = (calls.next_index, calls.submitted, calls.answered, calls.service_failure(), calls.refusal(True))
+    assert counts == (1, 1, 1, None, None)
+
+
+@pytest.mark.unit
+def test_the_close_of_the_calls_waits_for_a_call_that_is_being_counted(monkeypatch) -> None:
+    endpoints = UnreachableEndpoints()
+    calls = RolloutCalls(endpoints, rollout(), 1, PendingCalls())
+    submit = calls.writer.submit
+    in_submit, release = threading.Event(), threading.Event()
+    errors: list[BaseException] = []
+
+    def held_submit(*args):
+        in_submit.set()
+        assert release.wait(5)
+        return submit(*args)
+
+    def capture() -> None:
+        try:
+            calls.call_captured(timed_turn(200, 1000.0, 1.0))
+        except BaseException as error:
+            errors.append(error)
+
+    monkeypatch.setattr(calls.writer, "submit", held_submit)
+    capturing = threading.Thread(target=capture)
+    capturing.start()
+    assert in_submit.wait(5)
+    submitted_at_close: list[int] = []
+    close_called = threading.Event()
+
+    def close() -> None:
+        close_called.set()
+        calls.close()
+        submitted_at_close.append(calls.submitted)
+
+    closing = threading.Thread(target=close)
+    closing.start()
+    assert close_called.wait(5)
+    closing.join(0.2)
+    close_waited = closing.is_alive()
+    release.set()
+    closing.join(5)
+    capturing.join(5)
+    calls.writer.shutdown(wait=True)
+    assert (close_waited, submitted_at_close, errors) == (True, [1], [])
+    assert [call.summary.index for call in endpoints.calls] == [0]
+
+
+@pytest.mark.unit
+def test_a_call_whose_writer_thread_does_not_start_is_kept_once_with_its_own_index(monkeypatch) -> None:
+    endpoints = UnreachableEndpoints()
+    pending = PendingCalls()
+    calls = RolloutCalls(endpoints, rollout(), 1, pending)
+    queued: list[tuple] = []
+
+    def queued_without_thread(*args):
+        # The executor queues the call, and then the start of its thread fails.
+        queued.append(args)
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(calls.writer, "submit", queued_without_thread)
+    calls.call_captured(timed_turn(200, 1000.0, 1.0))
+    assert ([call.summary.index for call in endpoints.calls], pending.count) == ([0], 0)
+    # A thread that starts later runs the queued call, which is already kept.
+    [(keep, *arguments)] = queued
+    keep(*arguments)
+    monkeypatch.undo()
+    calls.call_captured(timed_turn(200, 1002.0, 1.0))
+    calls.close()
+    calls.writer.shutdown(wait=True)
+    assert [call.summary.index for call in endpoints.calls] == [0, 1]
+    assert (calls.submitted, pending.count) == (2, 0)
 
 
 @pytest.mark.unit
@@ -472,6 +556,17 @@ def test_the_verifier_output_keeps_valid_calls_and_trajectories_and_skips_the_re
     assert skipped == 7
     assert verifier_output(None, rollout(), 1) == ([], [], 0)
     assert verifier_output(tmp_path / "missing", rollout(), 1) == ([], [], 0)
+
+
+@pytest.mark.unit
+def test_the_verifier_output_skips_json_that_python_cannot_read_or_convert(tmp_path):
+    judge = tmp_path / "verifier" / "judge"
+    judge.mkdir(parents=True)
+    nested = "[" * 100_000
+    (judge / "calls.jsonl").write_text("\n".join([nested, judge_call(started_at=10**400), judge_call()]))
+    (judge / "trajectory.json").write_text(nested)
+    calls, trajectories, skipped = verifier_output(tmp_path, rollout(), 1)
+    assert (len(calls), trajectories, skipped) == (1, [], 3)
 
 
 @pytest.mark.unit
@@ -773,9 +868,144 @@ def test_a_rollout_that_requires_prepared_templates_runs_no_trial_without_them(t
     queue.append(NewWork(EVALUATIONS_QUEUE, value.item_id(), "s", EVALUATION_ROLLOUT_KIND, value.to_json()))
     # No candidate is served and the lab runs no trial, which would write under ``trials``.
     lab = NoSandboxLab(tmp_path / "trials")
-    worker = ServingRefusedWorker(queue, UnreachableEndpoints(), worker_id="evaluation-1", lab=lab)
+    preparer = RecordingPreparer()
+    worker = ServingRefusedWorker(
+        queue, UnreachableEndpoints(), worker_id="evaluation-1", lab=lab, rollout_preparer=preparer
+    )
     assert worker.run_once() is True
     failed = queue.read(EVALUATIONS_QUEUE, value.item_id())
     assert (failed.state, failed.attempt_count) == ("failed", 1)
     assert failed.error == f"the templates of task 'add' were not prepared: {reason}"
     assert not (tmp_path / "trials").exists()
+    assert preparer.events == [], "an attempt that cannot run opens no preparation"
+
+
+@pytest.mark.unit
+def test_rollout_attempt_message_validates_invariants_and_round_trips() -> None:
+    from reef.core.evaluation.scores import OTHER_FAILURE_CAUSE
+    from reef.core.work.evaluation import (
+        MAX_ATTEMPT_ERROR_LENGTH,
+        RolloutAttempt,
+        compact_attempt_error,
+        parse_rollout_attempts,
+    )
+    from reef.protocol.base import MessageError
+    from reef.protocol.evaluation.scores import RolloutScore
+
+    finished_attempt = RolloutAttempt(
+        "finished", score=RolloutScore(0.75), trial_exception="AgentTimeoutError", started_at=10.0, ended_at=12.5
+    )
+    assert RolloutAttempt.from_json(finished_attempt.to_json()) == finished_attempt
+    failed_attempt_record = RolloutAttempt(
+        "failed",
+        error="sandbox failed",
+        cause="sandbox_start_failed",
+        score=RolloutScore.failed(),
+        started_at=15.0,
+        ended_at=20.0,
+    )
+    assert RolloutAttempt.from_json(failed_attempt_record.to_json()) == failed_attempt_record
+    deferred_attempt = RolloutAttempt(
+        "deferred", error="waiting for sandbox capacity: full", started_at=28.0, ended_at=30.0
+    )
+    assert RolloutAttempt.from_json(deferred_attempt.to_json()) == deferred_attempt
+    # Unknown future failure causes normalize to OTHER_FAILURE_CAUSE on read.
+    future_cause = RolloutAttempt.from_json({"outcome": "failed", "cause": "future_cause_name"})
+    assert future_cause.cause == OTHER_FAILURE_CAUSE
+
+    for bad in (
+        {"outcome": "finished"},
+        {"outcome": "finished", "score": 1.0, "error": "unexpected"},
+        {"outcome": "finished", "score": "failed"},
+        {"outcome": "failed", "score": 0.5},
+        {"outcome": "deferred", "cause": "sandbox_start_failed"},
+        {"outcome": "deferred", "score": 1.0},
+        {"outcome": "stopped", "trial_exception": "AgentTimeoutError"},
+        {"outcome": "deferred", "started_at": "bad"},
+        {"outcome": "deferred", "started_at": True},
+        {"outcome": "bogus"},
+    ):
+        with pytest.raises(MessageError):
+            RolloutAttempt.from_json(bad)
+
+    assert compact_attempt_error("  \n ") is None
+    long_error = compact_attempt_error("x" * (MAX_ATTEMPT_ERROR_LENGTH + 50))
+    assert long_error is not None and len(long_error) == MAX_ATTEMPT_ERROR_LENGTH and long_error.endswith("...")
+
+    parsed = parse_rollout_attempts({"1": deferred_attempt.to_json(), "2": finished_attempt.to_json()}, max_attempt=2)
+    assert parsed == {1: deferred_attempt, 2: finished_attempt}
+    with pytest.raises(ValueError, match="existing attempt"):
+        parse_rollout_attempts({"3": deferred_attempt.to_json()}, max_attempt=2)
+    with pytest.raises(ValueError, match="canonical decimal"):
+        parse_rollout_attempts({"01": deferred_attempt.to_json()}, max_attempt=2)
+
+
+@pytest.mark.unit
+def test_rollout_worker_records_attempt_outcomes_in_metadata(tmp_path: Path) -> None:
+    from tests.support.rollout_worker import SandboxErrorLab
+
+    from reef.core.work.evaluation import (
+        ATTEMPTS_METADATA,
+        CAPACITY_WAIT_ERROR,
+        RETRY_WAIT_METADATA,
+        rollout_attempts,
+        sandbox_requeue_metadata,
+    )
+
+    queue = memory_coordination().work_queue
+    value = rollout()
+    queue.append(NewWork(EVALUATIONS_QUEUE, value.item_id(), "s", EVALUATION_ROLLOUT_KIND, value.to_json()))
+
+    # 1. Capacity deferral keeps the detailed capacity reason in ATTEMPTS_METADATA while item.error stays CAPACITY_WAIT_ERROR.
+    capacity_lab = SandboxErrorLab(tmp_path / "t1", "SandboxCapacityError", "no node has 12 vCPUs free")
+    worker = ServedWorker(queue, OpenEndpoints(tmp_path / "tasks"), worker_id="w1", lab=capacity_lab)
+    assert worker.run_once()
+    parked = queue.read(EVALUATIONS_QUEUE, value.item_id())
+    assert parked is not None and parked.error == CAPACITY_WAIT_ERROR
+    assert parked.started_at is None and parked.attempt_started_at is not None
+    recorded = rollout_attempts(parked)
+    assert list(recorded) == [1]
+    assert recorded[1].outcome == "deferred"
+    assert recorded[1].error == "waiting for sandbox capacity: no node has 12 vCPUs free"
+    assert recorded[1].started_at == parked.attempt_started_at and recorded[1].ended_at is not None
+
+    # 2. Retryable failure records error and cause alongside attempt 1.
+    queue.retry(EVALUATIONS_QUEUE, value.item_id(), keep_deferrals=True, metadata={RETRY_WAIT_METADATA: False})
+    timeout_lab = SandboxErrorLab(tmp_path / "t2", "EnvironmentStartTimeoutError", "container start timed out")
+    worker2 = ServedWorker(queue, OpenEndpoints(tmp_path / "tasks"), worker_id="w2", lab=timeout_lab)
+    assert worker2.run_once()
+    failed = queue.read(EVALUATIONS_QUEUE, value.item_id())
+    assert failed is not None
+    recorded = rollout_attempts(failed)
+    assert list(recorded) == [1, 2]
+    assert (recorded[2].outcome, recorded[2].cause) == ("failed", "sandbox_start_failed")
+    assert "container start timed out" in (recorded[2].error or "")
+
+    # 3. Worker stop records stopped outcome.
+    held = queue.take(EVALUATIONS_QUEUE, "w3", [EVALUATION_ROLLOUT_KIND])
+    assert held is not None and held.attempt_count == 3
+    worker3 = ServedWorker(queue, OpenEndpoints(tmp_path / "tasks"), worker_id="w3")
+    worker3.give_back_stopped(held)
+    stopped = queue.read(EVALUATIONS_QUEUE, value.item_id())
+    assert stopped is not None
+    recorded = rollout_attempts(stopped)
+    assert (recorded[3].outcome, recorded[3].error) == ("stopped", "the worker stopped")
+
+    # 4. Sandbox handoff records handed_back outcome with the handoff reason.
+    held4 = queue.take(EVALUATIONS_QUEUE, "w4", [EVALUATION_ROLLOUT_KIND])
+    assert held4 is not None and held4.attempt_count == 4
+    worker4 = ServedWorker(queue, OpenEndpoints(tmp_path / "tasks"), worker_id="w4")
+    worker4.give_back_handed_back(
+        held4, "the sandbox service moved the sandboxes of the attempt", sandbox_requeue_metadata(held4)
+    )
+    handed = queue.read(EVALUATIONS_QUEUE, value.item_id())
+    assert handed is not None and ATTEMPTS_METADATA in handed.metadata
+    recorded = rollout_attempts(handed)
+    assert [(num, rec.outcome) for num, rec in recorded.items()] == [
+        (1, "deferred"),
+        (2, "failed"),
+        (3, "stopped"),
+        (4, "handed_back"),
+    ]
+    assert recorded[4].error == "the sandbox service moved the sandboxes of the attempt"
+    assert all(rec.started_at is not None and rec.ended_at is not None for rec in recorded.values())

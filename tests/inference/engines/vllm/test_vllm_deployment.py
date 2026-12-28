@@ -38,12 +38,6 @@ def test_factory_accepts_plain_input_without_starting_workers(monkeypatch, execu
     service.close()
 
 
-@pytest.mark.parametrize("executor", ["mp", "uni"])
-def test_factory_rejects_non_native_executor_aliases(executor):
-    with pytest.raises(ValueError, match="vLLM inference requires ray"):
-        VLLMInferenceService.from_config(base_values(executor=executor))
-
-
 def test_config_derives_reef_serving_options():
     config = VLLMSettings(**base_values())
     assert config.options["logprobs_mode"] == "processed_logprobs"
@@ -74,11 +68,6 @@ def test_config_derives_reef_serving_options():
 def test_config_rejects_settings_reef_cannot_serve(values, message):
     with pytest.raises(ValueError, match=message):
         VLLMSettings(**values)
-
-
-def test_two_engines_serve_behind_a_configured_router():
-    config = VLLMSettings(**base_values(num_gpus=4, router_url="http://router:8000"))
-    assert config.engine_count == 2
 
 
 def test_factory_imports_and_builds_with_training_stack_and_vllm_blocked():

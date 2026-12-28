@@ -35,7 +35,7 @@ class TinkerJobDefaults:
 
     Purpose: ``of`` reads them from a deployment's ``TinkerServiceSettings``, and ``parameters`` is the mapping
     with which the Tinker and the Spindle facts answer ``job_defaults``
-    (``reef.train.component.TrainingBackendFacts``). Control merges that mapping under the recipe's parameters,
+    (``reef.train.component.TrainingBackendFacts``). Control merges that mapping under the request's parameters,
     and ``TinkerJobParameters.from_parameters`` applies the same values to a job whose parameters still name none.
     """
 
@@ -99,7 +99,7 @@ class TinkerJobParameters:
         if parameters.get("algorithm_options"):
             raise ValueError(
                 "Tinker and Spindle jobs take no algorithm_options: they apply no options of an algorithm, so "
-                "remove recipe.algorithm (only Slime takes it) and the request's algorithm_options"
+                "remove them from the job's parameters (only Slime takes them)"
             )
         unknown = set(parameters) - set(cls.__dataclass_fields__) - {"algorithm_options"}
         if unknown:

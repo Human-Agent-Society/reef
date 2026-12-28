@@ -6,7 +6,7 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from tests.support.task_service_stubs import task_for
+from tests.support.harbor_tasks import task_for
 from tests.support.task_split import write_split_manifest
 
 from reef.config.layout import translate_layout
@@ -44,7 +44,7 @@ def test_the_deployment_imports_its_tasks_into_each_scenario(tmp_path: Path) -> 
     dispatcher = build_dispatcher(settings)
     try:
         samples = dispatcher.storage.sample_store("math", dispatcher.lifecycle.registry.get_or_create("math").store)
-        assert [(task.sample_id, task.split) for task in samples.imported_tasks()] == [("a-task", "eval")]
+        assert [(task.sample_id, task.split) for task in samples.listed_imported_tasks()] == [("a-task", "eval")]
     finally:
         dispatcher.close()
 

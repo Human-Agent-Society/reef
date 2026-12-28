@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import threading
+from concurrent.futures import ThreadPoolExecutor, wait
 
 import pytest
 
@@ -62,3 +63,49 @@ def test_a_restart_waits_its_interval_after_the_first_round() -> None:
     finally:
         worker.stop()
     assert worker.rounds == 2
+
+
+class BlockedWorker(IntervalWorker):
+    """Each round sets ``running`` and then waits for ``release``."""
+
+    def __init__(self) -> None:
+        super().__init__(thread_name="test-blocked", interval_seconds=60.0, round_error="the round failed")
+        self.running = threading.Event()
+        self.release = threading.Event()
+
+    def run_round(self) -> None:
+        self.running.set()
+        self.release.wait(10.0)
+
+
+def test_a_drain_waits_a_limited_time_for_the_round_and_can_repeat() -> None:
+    worker = BlockedWorker()
+    assert worker.drain(0) is True  # It never started, so no round runs.
+    worker.start()
+    try:
+        assert worker.running.wait(5.0)
+        assert worker.drain(0) is False
+        assert worker.drain(0.02) is False
+        worker.release.set()
+        assert worker.drain(5.0) is True
+        assert worker.thread is None
+        assert worker.drain(0) is True
+    finally:
+        worker.release.set()
+        worker.stop()
+
+
+def test_a_stop_during_a_drain_on_another_thread_waits_for_the_round() -> None:
+    worker = BlockedWorker()
+    worker.start()
+    assert worker.running.wait(5.0)
+    with ThreadPoolExecutor(2) as threads:
+        drain = threads.submit(worker.drain, 10.0)
+        stop = threads.submit(worker.stop)
+        try:
+            assert wait([drain, stop], timeout=0.1).done == set()
+        finally:
+            worker.release.set()
+        assert drain.result(timeout=5.0) is True
+        stop.result(timeout=5.0)
+    assert worker.thread is None

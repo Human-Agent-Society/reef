@@ -223,13 +223,11 @@ def plan(search: Search, serving: str) -> bool:
             )
         files = {**tree.files, RULES_FILE: settings.base_rules}
         artifact = import_files("base-rules", files, serving)
-        search.adds_base_rules, search.proposed = False, {
-            "round": reef.round.round,
-            "artifact": artifact,
-            "head": serving,
-        }
+        search.adds_base_rules = False
+        search.proposed = {"round": reef.round.round, "artifact": artifact, "head": serving}
         search.save()
-        return propose(search)
+        reef.propose(artifact)
+        return False
     if archive.served is None or archive.candidates[archive.served].artifact != serving:
         known = [number for number, candidate in enumerate(archive.candidates) if candidate.artifact == serving]
         if known:
@@ -422,7 +420,8 @@ def validate(search: Search, serving: str) -> bool:
         artifact = archive.candidates[step["candidate"]].artifact
         search.proposed = {"round": reef.round.round, "artifact": artifact, "head": head}
         search.save()
-        return propose(search)
+        reef.propose(artifact)
+        return False
     return True
 
 
@@ -434,20 +433,6 @@ def paired_means(child: list, served: list) -> tuple[float, float] | None:
     if not scored:
         return None
     return sum(mine for mine, _ in scored) / len(scored), sum(theirs for _, theirs in scored) / len(scored)
-
-
-def propose(search: Search) -> bool:
-    """Propose the version of ``search.proposed`` and end the round, so that it serves. When a person must review its
-    change, it stays in the artifact list, and the search goes on from the harness that serves."""
-    try:
-        reef.propose(search.proposed["artifact"])
-    except ReefClientError as exc:
-        if exc.status != 400:
-            raise
-        print(f"the new version does not serve: {exc}")
-        search.proposed = None
-        return True
-    return False
 
 
 PHASES = {"reflect": reflect, "compare": compare, "validate": validate}
@@ -468,7 +453,8 @@ def main() -> None:
         if search.proposed["head"] != serving:
             print("the new version is not proposed: another harness serves than the one that it was compared with")
             search.proposed = None
-        elif not propose(search):
+        else:
+            reef.propose(search.proposed["artifact"])
             return
     goes_on = True
     while goes_on:

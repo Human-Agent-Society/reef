@@ -10,13 +10,14 @@ import time
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
+from dataclasses import replace
 from pathlib import Path
 
 from reef.artifact.artifact import Artifact
 from reef.artifact.backend import ArtifactBackend
 from reef.artifact.repository import Repository
 from reef.control.scenario.binding import activate_snapshot
-from reef.control.scenario.live_objects import LiveObjects, RuntimeLifecycle, scenario_components
+from reef.control.scenario.live_objects import LiveObjects, scenario_components
 from reef.core.messages import EmptyMessage
 from reef.core.serving import ServedArtifact
 from reef.core.work.evaluation import EVALUATIONS_QUEUE, PREPARATION_PREFIX, candidate_rollout
@@ -41,6 +42,7 @@ from reef.core.work.inference import (
 from reef.core.work.queue import WorkItem
 from reef.execution.workers import ItemFailedError, QueueWorker, WorkerStoppedError
 from reef.inference.contracts import InferenceRuntime
+from reef.inference.lifecycle import RuntimeLifecycle
 from reef.inference.startup import (
     STARTUP_FAILED_PREFIX,
     RequestingAttempt,
@@ -55,7 +57,8 @@ from reef.inference.startup import (
 from reef.inference.types import InferenceOwnerLostError
 from reef.protocol.base import JsonValue
 from reef.storage.coordination.store import Coordination
-from reef.storage.coordination.work_queue import LeaseExtender, WorkLeaseLostError, WorkQueue
+from reef.storage.coordination.work_leases import LeaseExtender
+from reef.storage.coordination.work_queue import WorkLeaseLostError, WorkQueue
 
 logger = logging.getLogger(__name__)
 #: How often held serving work looks whether a newer request replaced it.
@@ -178,8 +181,10 @@ class QueueStartupReporter(StartupReporter):
         self.lock = threading.Lock()
 
     def add(self, report: StartupReport) -> None:
+        """Store ``report`` with the queue's time, because the startup status compares it with the item's times."""
         with self.lock:
             try:
+                report = replace(report, at=self.queue.current_time())
                 if self.number is None:
                     current = self.queue.read(self.item.queue, self.item.id)
                     if (
@@ -259,7 +264,7 @@ class ServingWorker(QueueWorker):
         self.activated: dict[str, str] = {}
         # The last start of each candidate, by scenario and serve_artifact payload: when it began, and its result.
         # Other serving work clears it, because a later start can give another endpoint.
-        self.candidate_starts: dict[tuple[str, str], tuple[float, ServeArtifactResult]] = {}
+        self.candidate_starts: dict[tuple[str, str], tuple[int, ServeArtifactResult]] = {}
         # Retirement waits for serving work to commit its routes.
         self.serving_work_changed = threading.Condition()
         self.starting_items: set[int] = set()
@@ -319,7 +324,7 @@ class ServingWorker(QueueWorker):
                 len(kept),
                 len(previous),
             )
-        due_stops = self.routes.due_stops(time.time())
+        due_stops = self.routes.due_stops(self.queue.current_time())
         if due_stops:
             candidates = [
                 (f"stop:{hashlib.sha256(json.dumps(stop.to_json(), sort_keys=True).encode()).hexdigest()}", stop)
@@ -338,14 +343,22 @@ class ServingWorker(QueueWorker):
             ]
             if new_stops:
                 self.queue.append_many(new_stops)
-        # With one serving slot, each work ran to its end in this thread, so none runs now.
+        # Release only when no serving work is in flight, so every completed route is committed first.
         if (
             self.release_due
             and self.owner.lifecycle.running(self.owner.item.changed_sequence)
-            and self.owner.lifecycle.runtime.serving_slots == 1
+            and not self.has_running_work()
         ):
             self.release_unreferenced(self.owner.lifecycle.runtime)
         return super().run_once()
+
+    def has_running_work(self) -> bool:
+        """Whether any multi-slot item thread is still running or committing its result."""
+        if self.slots == 1:
+            return False
+        with self._item_threads_lock:
+            self.item_threads = [thread for thread in self.item_threads if thread.is_alive()]
+            return bool(self.item_threads)
 
     def release_unreferenced(self, runtime: InferenceRuntime) -> None:
         """Make the owner's runtime release what a serving work loaded and did not publish, because the work failed
@@ -444,7 +457,9 @@ class ServingWorker(QueueWorker):
             # The payload is parsed before the comparison, so that a stop_after of another type fails the item.
             asked = STOP_SERVING_KIND_CONTRACT.payload_of(item)
             served = asked.served
-            due = any(stop == asked for stop in self.routes.due_stops(time.time()))
+            # Its item exists because the stop was due. The queue's time can go back a little since, and an item that
+            # ends without a stop deletes the schedule, so only whether the same stop is still scheduled counts here.
+            due = any(stop == asked for stop in self.routes.due_stops(float("inf")))
             refreshed = (served.url, served.model_name) in self.endpoints_served_during_retirement
             if due and not refreshed and not self.routes.is_referenced(served):
                 # A scenario that this endpoint served must activate the same artifact again to serve it again.
@@ -470,9 +485,10 @@ class ServingWorker(QueueWorker):
                 else (item.scenario, json.dumps(candidate.to_json(), sort_keys=True))
             )
             start = self.candidate_starts.get(key) if key is not None else None
-            if start is not None and item.created_at < start[0]:
+            if start is not None and item.created_sequence < start[0]:
                 return start[1].to_json()
-            began = time.time()
+            # The claim of this item came before the start. The queue numbers both changes, so no clock decides.
+            began = item.changed_sequence
             try:
                 with serving_work(
                     lease_lost,

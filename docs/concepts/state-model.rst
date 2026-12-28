@@ -23,8 +23,8 @@ A scenario's state is its records, its artifacts, the commits that changed them,
    * - Part
      - What it is
    * - Record
-     - One stored model call or report (`Record <../reference/glossary.rst#record>`__). Each trainer keeps the IDs
-       of the records it consumed. Consuming does not delete a record.
+     - One stored model call or report (`Record <../reference/glossary.rst#record>`__). Training on a record does not
+       delete it.
    * - Artifact
      - An immutable component output, with an opaque ``artifact_id``.
    * - Selection
@@ -36,8 +36,8 @@ A scenario's state is its records, its artifacts, the commits that changed them,
      - One numbered entry in the scenario's commit history. It holds one operation, such as a training step, an
        activation or an import.
    * - Recipe run
-     - One run of a `recipe directory <../user-guide/recipes/recipe-directory.rst>`__: its config, its rounds and the
-       state that its scripts keep. After a restart, a running run goes on.
+     - One run of a `recipe directory <../user-guide/recipes/recipe-directory.rst>`__: its config, its rounds, the
+       results of its keyed actions, and the state that its scripts keep.
 
 Two things are separate from the active selection:
 
@@ -53,7 +53,7 @@ The transaction of the scenario store is the commit point. It appends the commit
 the samples together. A commit with a new artifact runs in this order:
 
 #. Publish the content and bind the artifact IDs.
-#. Append the commit, with the activation decision.
+#. Append the commit. It says whether the artifact becomes active.
 #. Install the committed selections and move the repository pointer.
 #. Apply the trainer's prepared state.
 
@@ -64,14 +64,16 @@ What you can rely on
 - A failed pointer move does not undo the commit. Later commits wait for the pointer.
 - Recovery reconciles the history with the checkpoints, repairs repository pointers, and can adopt a checkpoint
   ahead of the history.
-- On recovery, each trainer restores its state and its consumed IDs. It then reads the retained records again from
-  the start, and skips those IDs. The stored high-water mark is not a recovery cursor.
+- After a restart, a running recipe run goes on from its stored round. A round whose script failed runs again as a new
+  attempt, up to three attempts. An action that its script repeats with the same key finds the first result
+  (`Keys <../reference/recipe-script-api.rst#keys>`__).
+- Reef does not mark a record as used. A script that must train on each record once keeps its position in `state
+  <../reference/recipe-script-api.rst#state>`__.
 - Training runs outside the transaction. A retried job reuses its result or reconciles its progress. Unsaved
   optimizer work can run again (`checkpoint cadence <../user-guide/operate.rst#set-the-checkpoint-cadence>`__).
 - Prepare-and-commit cycles run one at a time. External effects must still be idempotent or recoverable.
 - One control process at a time may write a scenario's commits. The expected commit number finds a conflict, but it
   is no lease.
-- A scenario that trains several components needs a store that survives a restart.
 
 Where the contracts are
 -----------------------
@@ -83,3 +85,4 @@ The docstrings state each contract:
 - Training commits in `TrainingCommits <../../reef/control/scenario/training_commits.py>`__.
 - Activation and restore in `ArtifactChanges <../../reef/control/scenario/artifact_changes.py>`__.
 - Retention in the `record store <../../reef/storage/scenario/records.py>`__.
+- Recipe runs and their rounds in the `round store <../../reef/control/recipe/rounds/store.py>`__.

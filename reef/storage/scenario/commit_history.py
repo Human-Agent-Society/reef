@@ -17,12 +17,12 @@ from contextlib import AbstractContextManager, contextmanager
 from threading import RLock
 
 from reef.protocol.base import ReefError
-from reef.storage.data.tasks import TaskStorage
 from reef.storage.scenario.commits import CommitRecord, CommitSnapshots
 from reef.storage.scenario.evaluations import EvaluationStore
 from reef.storage.scenario.observer import CommitObserver, notify_committed
 from reef.storage.scenario.records import RecordStore
 from reef.storage.scenario.samples import TrainingState
+from reef.storage.scenario.state_documents import StateStorage
 from reef.storage.scenario.store import ScenarioStore, ScenarioStoreConflictError
 
 
@@ -36,9 +36,7 @@ def commit_at(records: tuple[CommitRecord, ...], number: int) -> CommitRecord | 
 
 def same_commit(left: CommitRecord, right: CommitRecord) -> bool:
     """Whether two commits are identical apart from ``recorded_at``, the identical-retry rule."""
-    return {key: value for key, value in left.to_dict().items() if key != "recorded_at"} == {
-        key: value for key, value in right.to_dict().items() if key != "recorded_at"
-    }
+    return left.same_fields(right, include_recorded_at=False)
 
 
 class CommitHistory(ABC):
@@ -111,7 +109,7 @@ class Closeable(ABC):
 
 
 class CommitHistoryScenarioStore(ScenarioStore):
-    """One open session of a scenario: its records, task stores, training state, evaluations and commits.
+    """One open session of a scenario: its records, state documents, training state, evaluations and commits.
 
     Values: ``scenario`` is a non-empty name. ``records``, ``tasks``,
     ``training_state``, ``evaluations`` and ``commit_history`` hold that
@@ -134,7 +132,7 @@ class CommitHistoryScenarioStore(ScenarioStore):
         records: RecordStore,
         commit_history: CommitHistory,
         *,
-        tasks: TaskStorage,
+        states: StateStorage,
         training_state: TrainingState,
         evaluations: EvaluationStore,
         database: Closeable | None = None,
@@ -152,7 +150,7 @@ class CommitHistoryScenarioStore(ScenarioStore):
         self._scenario = scenario
         self._records = records
         self._database = database
-        self._tasks = tasks
+        self._states = states
         self._training_state = training_state
         self._evaluations = evaluations
         self._commit_history = commit_history
@@ -175,10 +173,10 @@ class CommitHistoryScenarioStore(ScenarioStore):
         return self._commit_history.durable
 
     @property
-    def tasks(self) -> TaskStorage:
+    def states(self) -> StateStorage:
         with self._lock:
             self._ensure_open()
-            return self._tasks
+            return self._states
 
     @property
     def training_state(self) -> TrainingState:
@@ -329,7 +327,13 @@ class CommitHistoryScenarioStore(ScenarioStore):
                     f"commit history {self._commit_history.label} holds records for {record.scenario!r}, "
                     f"not {self._scenario!r}"
                 )
-        located = records if self._snapshots is None else self._snapshots.locate(records)
+        if self._snapshots is None:
+            located = records
+        elif appended and len(self._cached_history) == len(previous):
+            # Preserve already-located prefix entries so appends only locate the new suffix.
+            located = self._snapshots.locate((*self._cached_history, *records[len(previous) :]))
+        else:
+            located = self._snapshots.locate(records)
         self._read_history = records
         self._cached_history = located
         return located

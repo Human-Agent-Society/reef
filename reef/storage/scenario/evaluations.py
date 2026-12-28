@@ -17,7 +17,8 @@ import math
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from contextlib import AbstractContextManager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import Literal
 
 from reef.core.errors import ResourceConflictError
@@ -98,12 +99,10 @@ def check_evaluation_start_id(start_id: object) -> str:
 class EvaluationRecipeCall:
     """The call of a recipe that started an evaluation.
 
-    Values: ``trainer`` is the key of the trainer whose recipe asked for the evaluation: a component name, or ``""``
-    for the only trainer of a scenario. ``call_id`` is the non-empty ``call_id`` of the recipe's ``StartEvaluation``.
-
-    A script of a recipe round (RFC #2370) makes a call too (``of_round``). Its ``trainer`` is ``ROUND_TRAINER_PREFIX``
-    and the component that the recipe trains. No component name has a ``/``, so no trainer's own call looks like it,
-    whatever ``call_id`` its recipe chose.
+    Values: a script of a recipe round (RFC #2370) makes the call (``of_round``). ``trainer`` is then
+    ``ROUND_TRAINER_PREFIX`` and the component that the recipe trains, and ``call_id`` names the run, the script and its
+    key. A stored call of an earlier Reef has another ``trainer``: a component name, or ``""`` for the only trainer of
+    a scenario. No component name has a ``/``, so no such call looks like one of a round. ``call_id`` is non-empty.
 
     Purpose: control gives it to the store when it starts an evaluation for a recipe, and the evaluation routes give it
     as ``recipe_call``, so a reader tells a recipe's evaluation from a client's.
@@ -153,7 +152,10 @@ class StoredEvaluation:
     ``served_artifact_id`` is the artifact whose weights the scenario served at
     the start, for an evaluation that calls the served model; None for every
     other one, for a model without weights in the scenario, such as a
-    provider's, and for an evaluation that an older Reef stored.
+    provider's, and for an evaluation that an older Reef stored. ``labels``
+    maps strings to strings, sorted by name: what the caller of the start gave,
+    empty when it gave nothing. They never change. Reef stores and returns them
+    and reads no name or value. Nobody checked that a label is true.
 
     Purpose: an ``EvaluationStore`` makes it; the evaluation service reads it
     and answers the evaluation routes with ``to_json``.
@@ -170,8 +172,14 @@ class StoredEvaluation:
     recipe_call: EvaluationRecipeCall | None = None
     stop_reason: str | None = None
     served_artifact_id: str | None = None
+    labels: Mapping[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
+        if not isinstance(self.labels, Mapping) or not all(
+            isinstance(name, str) and isinstance(value, str) for name, value in self.labels.items()
+        ):
+            raise TypeError("a stored evaluation's labels map strings to strings")
+        object.__setattr__(self, "labels", MappingProxyType(dict(sorted(self.labels.items()))))
         if not isinstance(self.evaluation_id, str) or not self.evaluation_id:
             raise ValueError("a stored evaluation needs a non-empty evaluation_id")
         if not isinstance(self.owner, str) or not self.owner:
@@ -253,6 +261,7 @@ class StoredEvaluation:
             ),
             "error": self.error,
             "recipe_call": None if self.recipe_call is None else self.recipe_call.to_json(),
+            "labels": dict(self.labels),
         }
 
 
@@ -285,9 +294,11 @@ class EvaluationStore(ABC):
         state: Literal["queued", "running"] = "running",
         recipe_call: EvaluationRecipeCall | None = None,
         served_artifact_id: str | None = None,
+        labels: Mapping[str, str] | None = None,
     ) -> StoredEvaluation:
         """Save a new evaluation in ``state``, started by ``recipe_call`` or by a client (None), and return it.
-        ``served_artifact_id`` is as in ``StoredEvaluation``.
+        ``served_artifact_id`` is as in ``StoredEvaluation``. ``labels`` are labels that ``check_labels``
+        returned, or None for no label; they are saved in the same transaction.
         Raise ValueError for a duplicate evaluation ID."""
 
     @abstractmethod
@@ -407,10 +418,12 @@ class KeyedEvaluationStore(EvaluationStore):
         state: Literal["queued", "running"] = "running",
         recipe_call: EvaluationRecipeCall | None = None,
         served_artifact_id: str | None = None,
+        labels: Mapping[str, str] | None = None,
         start: EvaluationStart | None = None,
     ) -> StoredEvaluation:
         """Save a new evaluation in ``state``, started by ``recipe_call`` or by a client (None), and return it.
-        ``served_artifact_id`` is as in ``StoredEvaluation``.
+        ``served_artifact_id`` is as in ``StoredEvaluation``. ``labels`` are labels that ``check_labels``
+        returned, or None for no label; they are saved in the same transaction.
 
         With ``start``, reserve its ID and save the first work item in the same transaction.
         Raise ``ValueError`` when the store holds ``evaluation_id``.

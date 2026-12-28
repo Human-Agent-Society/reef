@@ -28,10 +28,9 @@ from tests.support.script_stops import ScriptStops, Stop
 from tests.support.served_app import Served
 from tests.support.trajectory_uploads import dispatcher_for
 
-from recipes.beta.continual_envs.generation_service import GenerationRefusedError, GenerationRun
 from recipes.beta.continual_envs.recipe.src.progress import ProgressStore
+from recipes.beta.continual_envs.recipe.src.service import RefusedError, Run
 from reef.control.api.app import assemble_evaluations, create_app
-from reef.control.recipe.base import Recipe
 from reef.control.recipe.rounds.loop import RoundLoop
 from reef.control.recipe.rounds.store import ScenarioRounds, scenario_recipe_rounds, scenario_recipe_runs
 from reef.control.recipe.rounds.training import train_action_progress
@@ -130,7 +129,7 @@ class Platform:
     async def start(self, body: dict[str, Any]) -> web.Response:
         try:
             run = await self.service.start(**{"targets": {}, **body})
-        except GenerationRefusedError as exc:
+        except RefusedError as exc:
             return web.Response(status=exc.status, text=str(exc))
         if self.answers.pop("lost start", None):
             return web.Response(status=503)
@@ -146,7 +145,7 @@ class Platform:
         return web.Response(body=buffer.getvalue())
 
 
-def run_json(run: GenerationRun) -> dict[str, Any]:
+def run_json(run: Run) -> dict[str, Any]:
     stages = [{"name": "tasks", "kept": run.progress}]
     return {"id": run.run_id, "state": run.state, "error": run.error or None, "created_at": 1.0, "stages": stages}
 
@@ -190,7 +189,7 @@ class Rounds:
         self.work = tmp_path
         self.script_stops = ScriptStops(self.work)
         self.component = HeldComponent(tmp_path / "checkpoints", rewards_by_name=True)
-        self.dispatcher = dispatcher_for(tmp_path, Recipe(), live=live_objects(self.component, ArtifactRuntime()))
+        self.dispatcher = dispatcher_for(tmp_path, live=live_objects(self.component, ArtifactRuntime()))
         self.dispatcher.lifecycle.round_loop.stop()
         evaluations = assemble_evaluations(self.dispatcher)
         self.dispatcher.workers.add(

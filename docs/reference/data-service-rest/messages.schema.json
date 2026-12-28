@@ -52,37 +52,6 @@
       ]
     },
     {
-      "queue": "samples",
-      "producers": [
-        "control",
-        "samples"
-      ],
-      "consumers": [
-        "control",
-        "samples"
-      ],
-      "kinds": [
-        {
-          "kind": "record_selection",
-          "payload": "RecordSelection",
-          "result": "ProducedSamples",
-          "progress": "EmptyMessage"
-        },
-        {
-          "kind": "make_samples",
-          "payload": "SampleWork",
-          "result": "MadeSamples",
-          "progress": "EmptyMessage"
-        },
-        {
-          "kind": "generate_tasks",
-          "payload": "TaskWork",
-          "result": "GeneratedTasks",
-          "progress": "EmptyMessage"
-        }
-      ]
-    },
-    {
       "queue": "training_requests",
       "producers": [
         "control"
@@ -231,6 +200,12 @@
       "kinds": [
         {
           "kind": "recipe_round",
+          "payload": "RoundWork",
+          "result": "RoundTrialResult",
+          "progress": "EmptyMessage"
+        },
+        {
+          "kind": "recipe_round_isolated",
           "payload": "RoundWork",
           "result": "RoundTrialResult",
           "progress": "EmptyMessage"
@@ -566,640 +541,6 @@
       "additionalProperties": false,
       "x-source": "reef/core/work/inference.py"
     },
-    "RecordSelection": {
-      "type": "object",
-      "properties": {
-        "scenario": {
-          "type": "string",
-          "minLength": 1
-        },
-        "component": {
-          "type": "string",
-          "minLength": 1
-        }
-      },
-      "required": [
-        "scenario",
-        "component"
-      ],
-      "additionalProperties": false,
-      "description": "The payload scenario is retained, but readers use the enclosing task scenario.",
-      "x-source": "reef/core/work/samples.py"
-    },
-    "SelectionProgress": {
-      "type": "object",
-      "properties": {
-        "attempt": {
-          "type": "integer",
-          "minimum": 1
-        },
-        "records_read": {
-          "type": "integer",
-          "minimum": 0
-        },
-        "samples_created": {
-          "type": "integer",
-          "minimum": 0
-        },
-        "at": {
-          "type": "number"
-        }
-      },
-      "required": [
-        "attempt",
-        "records_read",
-        "samples_created",
-        "at"
-      ],
-      "additionalProperties": false,
-      "description": "metadata[\"progress\"] of record_selection, NOT its registered progress-entry type. Counts belong to this attempt.",
-      "examples": [
-        {
-          "attempt": 1,
-          "records_read": 10,
-          "samples_created": 2,
-          "at": 1735689600
-        }
-      ]
-    },
-    "ProducedSamples": {
-      "type": "object",
-      "properties": {
-        "changed": {
-          "type": "boolean"
-        },
-        "background": {
-          "type": "boolean"
-        },
-        "records_read": {
-          "anyOf": [
-            {
-              "type": "integer",
-              "minimum": 0
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "samples_created": {
-          "anyOf": [
-            {
-              "type": "integer",
-              "minimum": 0
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "due_in_seconds": {
-          "anyOf": [
-            {
-              "type": "number",
-              "minimum": 0
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "record_sequences": {
-          "anyOf": [
-            {
-              "type": "array",
-              "prefixItems": [
-                {
-                  "type": "integer",
-                  "minimum": 1
-                },
-                {
-                  "type": "integer",
-                  "minimum": 1
-                }
-              ],
-              "minItems": 2,
-              "maxItems": 2
-            },
-            {
-              "type": "null"
-            }
-          ]
-        }
-      },
-      "required": [
-        "changed",
-        "background",
-        "records_read",
-        "samples_created",
-        "due_in_seconds",
-        "record_sequences"
-      ],
-      "additionalProperties": false,
-      "allOf": [
-        {
-          "if": {
-            "properties": {
-              "samples_created": {
-                "type": "integer",
-                "minimum": 1
-              }
-            }
-          },
-          "then": {
-            "properties": {
-              "changed": {
-                "const": true
-              }
-            }
-          }
-        }
-      ],
-      "description": "Final counts for this attempt. If record_sequences is nonnull its first value must not exceed its last.",
-      "x-source": "reef/core/work/samples.py"
-    },
-    "SetToMake": {
-      "type": "object",
-      "properties": {
-        "set_id": {
-          "type": "string",
-          "minLength": 1
-        },
-        "kind": {
-          "enum": [
-            "record",
-            "report",
-            "trajectory"
-          ]
-        },
-        "record_ids": {
-          "type": "array",
-          "items": {
-            "type": "string",
-            "minLength": 1
-          },
-          "minItems": 1,
-          "uniqueItems": true
-        },
-        "next_record_id": {
-          "anyOf": [
-            {
-              "type": "string",
-              "minLength": 1
-            },
-            {
-              "type": "null"
-            }
-          ]
-        }
-      },
-      "required": [
-        "set_id",
-        "kind",
-        "record_ids",
-        "next_record_id"
-      ],
-      "additionalProperties": false,
-      "allOf": [
-        {
-          "if": {
-            "properties": {
-              "kind": {
-                "const": "record"
-              }
-            }
-          },
-          "then": {
-            "properties": {
-              "record_ids": {
-                "maxItems": 1
-              }
-            }
-          }
-        },
-        {
-          "if": {
-            "properties": {
-              "kind": {
-                "not": {
-                  "const": "trajectory"
-                }
-              }
-            }
-          },
-          "then": {
-            "properties": {
-              "next_record_id": {
-                "type": "null"
-              }
-            }
-          }
-        }
-      ],
-      "description": "set_id equals the last record_id. A nonnull next_record_id is not in record_ids. These relational checks remain required."
-    },
-    "SampleWork": {
-      "type": "object",
-      "properties": {
-        "component": {
-          "type": "string",
-          "minLength": 1
-        },
-        "trainer": {
-          "type": "string"
-        },
-        "samples": {
-          "type": "string",
-          "minLength": 1
-        },
-        "samples_config": {
-          "$ref": "#/$defs/JsonObject"
-        },
-        "report_type": {
-          "anyOf": [
-            {
-              "type": "string",
-              "minLength": 1
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "sets": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/SetToMake"
-          },
-          "minItems": 1
-        },
-        "source": {
-          "type": "string",
-          "minLength": 1
-        }
-      },
-      "required": [
-        "component",
-        "trainer",
-        "samples",
-        "samples_config",
-        "report_type",
-        "sets"
-      ],
-      "additionalProperties": false,
-      "description": "trainer is empty or equals component. Set IDs are distinct. source is omitted when unset; it names uploaded recipe source. samples and report_type name package.module:ClassName. The producer pages sets in groups of 32; the message class imposes no maximum.",
-      "x-source": "reef/core/work/samples.py"
-    },
-    "TaskFiles": {
-      "type": "object",
-      "properties": {
-        "partition": {
-          "type": "string",
-          "minLength": 1
-        },
-        "digest": {
-          "type": "string",
-          "minLength": 1
-        }
-      },
-      "required": [
-        "partition",
-        "digest"
-      ],
-      "additionalProperties": false
-    },
-    "TrajectoryDocument": {
-      "type": "object",
-      "properties": {
-        "schema_version": {
-          "type": "string",
-          "pattern": "^ATIF-v"
-        },
-        "agent": {
-          "$ref": "#/$defs/JsonObject"
-        },
-        "steps": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/JsonValue"
-          },
-          "minItems": 1
-        }
-      },
-      "required": [
-        "schema_version",
-        "agent",
-        "steps"
-      ],
-      "additionalProperties": {
-        "$ref": "#/$defs/JsonValue"
-      },
-      "description": "Minimal TrajectorySample structure. The consumer validates full ATIF and algorithm-specific fields."
-    },
-    "Sample": {
-      "oneOf": [
-        {
-          "type": "object",
-          "properties": {
-            "kind": {
-              "const": "trajectory"
-            },
-            "trajectory": {
-              "$ref": "#/$defs/TrajectoryDocument"
-            },
-            "group_id": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ]
-            },
-            "source_agent_record_ids": {
-              "type": "array",
-              "items": {
-                "type": "string",
-                "minLength": 1
-              }
-            }
-          },
-          "required": [
-            "kind",
-            "trajectory",
-            "group_id",
-            "source_agent_record_ids"
-          ],
-          "additionalProperties": false
-        },
-        {
-          "type": "object",
-          "properties": {
-            "kind": {
-              "const": "task"
-            },
-            "task_path": {
-              "type": "string",
-              "minLength": 1
-            },
-            "source_agent_record_ids": {
-              "type": "array",
-              "items": {
-                "type": "string",
-                "minLength": 1
-              }
-            },
-            "metadata": {
-              "$ref": "#/$defs/JsonObject"
-            },
-            "files": {
-              "anyOf": [
-                {
-                  "$ref": "#/$defs/TaskFiles"
-                },
-                {
-                  "type": "null"
-                }
-              ]
-            }
-          },
-          "required": [
-            "kind",
-            "task_path",
-            "source_agent_record_ids",
-            "metadata",
-            "files"
-          ],
-          "additionalProperties": false
-        }
-      ],
-      "description": "Exact sample_to_dict fields. Task files are a store reference; task_path is resolved in the consumer environment."
-    },
-    "MadeSet": {
-      "type": "object",
-      "properties": {
-        "set_id": {
-          "type": "string",
-          "minLength": 1
-        },
-        "status": {
-          "enum": [
-            "ready",
-            "skipped",
-            "missing"
-          ]
-        },
-        "samples": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/Sample"
-          }
-        }
-      },
-      "required": [
-        "set_id",
-        "status",
-        "samples"
-      ],
-      "additionalProperties": false,
-      "allOf": [
-        {
-          "if": {
-            "properties": {
-              "status": {
-                "const": "ready"
-              }
-            }
-          },
-          "then": {
-            "properties": {
-              "samples": {
-                "minItems": 1
-              }
-            }
-          },
-          "else": {
-            "properties": {
-              "samples": {
-                "maxItems": 0
-              }
-            }
-          }
-        }
-      ]
-    },
-    "MadeSamples": {
-      "type": "object",
-      "properties": {
-        "sets": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/MadeSet"
-          }
-        }
-      },
-      "required": [
-        "sets"
-      ],
-      "additionalProperties": false,
-      "description": "One MadeSet per requested set, in request order. Compare against the original SampleWork at completion.",
-      "x-source": "reef/core/work/samples.py"
-    },
-    "TaskWork": {
-      "type": "object",
-      "properties": {
-        "component": {
-          "type": "string",
-          "minLength": 1
-        },
-        "trainer": {
-          "type": "string"
-        },
-        "samples": {
-          "type": "string",
-          "minLength": 1
-        },
-        "samples_config": {
-          "$ref": "#/$defs/JsonObject"
-        },
-        "report_type": {
-          "anyOf": [
-            {
-              "type": "string",
-              "minLength": 1
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "generation": {
-          "anyOf": [
-            {
-              "type": "integer",
-              "minimum": 0
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "source_record_ids": {
-          "type": "array",
-          "items": {
-            "type": "string",
-            "minLength": 1
-          },
-          "uniqueItems": true
-        },
-        "generation_settings": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/JsonObject"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        }
-      },
-      "required": [
-        "component",
-        "trainer",
-        "samples",
-        "samples_config",
-        "report_type",
-        "generation",
-        "source_record_ids",
-        "generation_settings"
-      ],
-      "additionalProperties": false,
-      "allOf": [
-        {
-          "if": {
-            "properties": {
-              "generation": {
-                "type": "null"
-              }
-            }
-          },
-          "then": {
-            "properties": {
-              "source_record_ids": {
-                "maxItems": 0
-              }
-            }
-          }
-        }
-      ],
-      "description": "trainer is empty or equals component. A null generation sends outstanding results only. GenerationSettings is a recipe-owned JSON object.",
-      "x-source": "reef/core/work/samples.py"
-    },
-    "GeneratedTasks": {
-      "type": "object",
-      "properties": {
-        "generation": {
-          "anyOf": [
-            {
-              "type": "integer",
-              "minimum": 0
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "is_complete": {
-          "type": "boolean"
-        },
-        "error": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "generation",
-        "is_complete",
-        "error"
-      ],
-      "additionalProperties": false,
-      "allOf": [
-        {
-          "if": {
-            "properties": {
-              "generation": {
-                "type": "null"
-              }
-            }
-          },
-          "then": {
-            "properties": {
-              "is_complete": {
-                "const": true
-              }
-            }
-          }
-        },
-        {
-          "if": {
-            "properties": {
-              "is_complete": {
-                "const": false
-              }
-            }
-          },
-          "then": {
-            "properties": {
-              "error": {
-                "minLength": 1
-              }
-            }
-          }
-        }
-      ],
-      "description": "Completed tasks are in the task store, not this result. error can be nonempty even when is_complete is true. The server refuses a result whose generation differs from the generation of its TaskWork with 422, also when only one of them is null. This schema cannot check that.",
-      "x-source": "reef/core/work/samples.py"
-    },
     "Requirement": {
       "type": "object",
       "properties": {
@@ -1422,6 +763,10 @@
           "uniqueItems": true
         },
         "train_from": {
+          "type": "string",
+          "minLength": 1
+        },
+        "component": {
           "type": "string",
           "minLength": 1
         },
@@ -2318,6 +1663,27 @@
           "additionalProperties": {
             "$ref": "#/$defs/JsonValue"
           }
+        },
+        "set_instances": {
+          "type": "object",
+          "minProperties": 1,
+          "propertyNames": {
+            "enum": [
+              "benchmark",
+              "trajectory_set"
+            ]
+          },
+          "additionalProperties": {
+            "type": "object",
+            "minProperties": 1,
+            "propertyNames": {
+              "minLength": 1
+            },
+            "additionalProperties": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]+$"
+            }
+          }
         }
       },
       "required": [
@@ -2760,66 +2126,6 @@
           "x-message-type": "EmptyMessage"
         },
         {
-          "title": "record_selection",
-          "type": "object",
-          "properties": {
-            "kind": {
-              "enum": [
-                "record_selection"
-              ]
-            },
-            "payload": {
-              "$ref": "#/$defs/RecordSelection"
-            }
-          },
-          "required": [
-            "kind",
-            "payload"
-          ],
-          "x-queue": "samples",
-          "x-message-type": "RecordSelection"
-        },
-        {
-          "title": "make_samples",
-          "type": "object",
-          "properties": {
-            "kind": {
-              "enum": [
-                "make_samples"
-              ]
-            },
-            "payload": {
-              "$ref": "#/$defs/SampleWork"
-            }
-          },
-          "required": [
-            "kind",
-            "payload"
-          ],
-          "x-queue": "samples",
-          "x-message-type": "SampleWork"
-        },
-        {
-          "title": "generate_tasks",
-          "type": "object",
-          "properties": {
-            "kind": {
-              "enum": [
-                "generate_tasks"
-              ]
-            },
-            "payload": {
-              "$ref": "#/$defs/TaskWork"
-            }
-          },
-          "required": [
-            "kind",
-            "payload"
-          ],
-          "x-queue": "samples",
-          "x-message-type": "TaskWork"
-        },
-        {
           "title": "training_request:{scenario}",
           "type": "object",
           "properties": {
@@ -3048,6 +2354,26 @@
           "x-message-type": "RoundWork"
         },
         {
+          "title": "recipe_round_isolated",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "enum": [
+                "recipe_round_isolated"
+              ]
+            },
+            "payload": {
+              "$ref": "#/$defs/RoundWork"
+            }
+          },
+          "required": [
+            "kind",
+            "payload"
+          ],
+          "x-queue": "recipe_rounds",
+          "x-message-type": "RoundWork"
+        },
+        {
           "title": "scenario_delete",
           "type": "object",
           "properties": {
@@ -3104,46 +2430,6 @@
         {
           "kind": "inference-owner",
           "payload": {}
-        },
-        {
-          "kind": "record_selection",
-          "payload": {
-            "scenario": "demo",
-            "component": "weights"
-          }
-        },
-        {
-          "kind": "make_samples",
-          "payload": {
-            "component": "weights",
-            "trainer": "",
-            "samples": "reef.plugins.samples:InferenceSamples",
-            "samples_config": {},
-            "report_type": null,
-            "sets": [
-              {
-                "set_id": "record-1",
-                "kind": "trajectory",
-                "record_ids": [
-                  "record-1"
-                ],
-                "next_record_id": null
-              }
-            ]
-          }
-        },
-        {
-          "kind": "generate_tasks",
-          "payload": {
-            "component": "weights",
-            "trainer": "",
-            "samples": "reef.plugins.samples:GeneratedTaskSamples",
-            "samples_config": {},
-            "report_type": null,
-            "generation": 0,
-            "source_record_ids": [],
-            "generation_settings": null
-          }
         },
         {
           "kind": "training_request:demo",
@@ -3325,6 +2611,39 @@
           }
         },
         {
+          "kind": "recipe_round_isolated",
+          "payload": {
+            "run_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "round": 1,
+            "attempt": 1,
+            "source": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "config": {
+              "lr": 1e-05
+            },
+            "start_artifact": "M0",
+            "serving_artifact": "M0",
+            "history": [
+              {
+                "round": 0,
+                "outcome": "kept",
+                "candidates": [
+                  "M1"
+                ],
+                "served_artifact": null,
+                "feedback": {
+                  "hint": "lower the learning rate"
+                },
+                "metrics": {
+                  "score": 0.4
+                },
+                "reason": "not better on the held-out tasks"
+              }
+            ],
+            "carry": null,
+            "expires_at": 2000000000
+          }
+        },
+        {
           "kind": "scenario_delete",
           "payload": {}
         },
@@ -3345,19 +2664,6 @@
           "kind": "training_check:tinker",
           "payload": {
             "check": "archive"
-          }
-        },
-        {
-          "kind": "generate_tasks",
-          "payload": {
-            "component": "weights",
-            "trainer": "",
-            "samples": "reef.plugins.samples:GeneratedTaskSamples",
-            "samples_config": {},
-            "report_type": null,
-            "generation": null,
-            "source_record_ids": [],
-            "generation_settings": null
           }
         },
         {
@@ -3596,66 +2902,6 @@
           "x-message-type": "EmptyMessage"
         },
         {
-          "title": "record_selection",
-          "type": "object",
-          "properties": {
-            "kind": {
-              "enum": [
-                "record_selection"
-              ]
-            },
-            "result": {
-              "$ref": "#/$defs/ProducedSamples"
-            }
-          },
-          "required": [
-            "kind",
-            "result"
-          ],
-          "x-queue": "samples",
-          "x-message-type": "ProducedSamples"
-        },
-        {
-          "title": "make_samples",
-          "type": "object",
-          "properties": {
-            "kind": {
-              "enum": [
-                "make_samples"
-              ]
-            },
-            "result": {
-              "$ref": "#/$defs/MadeSamples"
-            }
-          },
-          "required": [
-            "kind",
-            "result"
-          ],
-          "x-queue": "samples",
-          "x-message-type": "MadeSamples"
-        },
-        {
-          "title": "generate_tasks",
-          "type": "object",
-          "properties": {
-            "kind": {
-              "enum": [
-                "generate_tasks"
-              ]
-            },
-            "result": {
-              "$ref": "#/$defs/GeneratedTasks"
-            }
-          },
-          "required": [
-            "kind",
-            "result"
-          ],
-          "x-queue": "samples",
-          "x-message-type": "GeneratedTasks"
-        },
-        {
           "title": "training_request:{scenario}",
           "type": "object",
           "properties": {
@@ -3873,6 +3119,26 @@
           "x-message-type": "RoundTrialResult"
         },
         {
+          "title": "recipe_round_isolated",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "enum": [
+                "recipe_round_isolated"
+              ]
+            },
+            "result": {
+              "$ref": "#/$defs/RoundTrialResult"
+            }
+          },
+          "required": [
+            "kind",
+            "result"
+          ],
+          "x-queue": "recipe_rounds",
+          "x-message-type": "RoundTrialResult"
+        },
+        {
           "title": "scenario_delete",
           "type": "object",
           "properties": {
@@ -3921,66 +3187,6 @@
         {
           "kind": "inference-owner",
           "result": {}
-        },
-        {
-          "kind": "record_selection",
-          "result": {
-            "changed": true,
-            "background": false,
-            "records_read": 1,
-            "samples_created": 1,
-            "due_in_seconds": null,
-            "record_sequences": [
-              1,
-              1
-            ]
-          }
-        },
-        {
-          "kind": "make_samples",
-          "result": {
-            "sets": [
-              {
-                "set_id": "record-1",
-                "status": "ready",
-                "samples": [
-                  {
-                    "kind": "trajectory",
-                    "trajectory": {
-                      "schema_version": "ATIF-v1.7",
-                      "agent": {
-                        "name": "example-agent"
-                      },
-                      "steps": [
-                        {
-                          "step_id": 1,
-                          "source": "user",
-                          "message": "What is 2 + 2?"
-                        },
-                        {
-                          "step_id": 2,
-                          "source": "agent",
-                          "message": "4."
-                        }
-                      ]
-                    },
-                    "group_id": null,
-                    "source_agent_record_ids": [
-                      "record-1"
-                    ]
-                  }
-                ]
-              }
-            ]
-          }
-        },
-        {
-          "kind": "generate_tasks",
-          "result": {
-            "generation": 0,
-            "is_complete": true,
-            "error": ""
-          }
         },
         {
           "kind": "training_request:demo",
@@ -4083,7 +3289,38 @@
               },
               "feedback": {}
             },
-            "carry": null
+            "carry": null,
+            "output": {
+              "src": {
+                "text": "job 1 trained M2\n",
+                "truncated": false
+              },
+              "tests": null
+            }
+          }
+        },
+        {
+          "kind": "recipe_round_isolated",
+          "result": {
+            "error": null,
+            "check": {
+              "activate": "M2",
+              "reason": "better on the held-out tasks",
+              "error": null,
+              "reward": 0.7,
+              "metrics": {
+                "score": 0.7
+              },
+              "feedback": {}
+            },
+            "carry": null,
+            "output": {
+              "src": {
+                "text": "job 1 trained M2\n",
+                "truncated": false
+              },
+              "tests": null
+            }
           }
         },
         {
@@ -4116,18 +3353,6 @@
           "result": {}
         },
         {
-          "kind": "make_samples",
-          "result": {
-            "sets": [
-              {
-                "set_id": "record-1",
-                "status": "missing",
-                "samples": []
-              }
-            ]
-          }
-        },
-        {
           "kind": "harness_sync",
           "result": {
             "refused": {
@@ -4140,14 +3365,6 @@
           "kind": "scenario_delete",
           "result": {
             "deleted": false
-          }
-        },
-        {
-          "kind": "generate_tasks",
-          "result": {
-            "generation": null,
-            "is_complete": true,
-            "error": ""
           }
         },
         {
@@ -4241,66 +3458,6 @@
             "progress"
           ],
           "x-queue": "inference-owner",
-          "x-message-type": "EmptyMessage"
-        },
-        {
-          "title": "record_selection",
-          "type": "object",
-          "properties": {
-            "kind": {
-              "enum": [
-                "record_selection"
-              ]
-            },
-            "progress": {
-              "$ref": "#/$defs/EmptyMessage"
-            }
-          },
-          "required": [
-            "kind",
-            "progress"
-          ],
-          "x-queue": "samples",
-          "x-message-type": "EmptyMessage"
-        },
-        {
-          "title": "make_samples",
-          "type": "object",
-          "properties": {
-            "kind": {
-              "enum": [
-                "make_samples"
-              ]
-            },
-            "progress": {
-              "$ref": "#/$defs/EmptyMessage"
-            }
-          },
-          "required": [
-            "kind",
-            "progress"
-          ],
-          "x-queue": "samples",
-          "x-message-type": "EmptyMessage"
-        },
-        {
-          "title": "generate_tasks",
-          "type": "object",
-          "properties": {
-            "kind": {
-              "enum": [
-                "generate_tasks"
-              ]
-            },
-            "progress": {
-              "$ref": "#/$defs/EmptyMessage"
-            }
-          },
-          "required": [
-            "kind",
-            "progress"
-          ],
-          "x-queue": "samples",
           "x-message-type": "EmptyMessage"
         },
         {
@@ -4521,6 +3678,26 @@
           "x-message-type": "EmptyMessage"
         },
         {
+          "title": "recipe_round_isolated",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "enum": [
+                "recipe_round_isolated"
+              ]
+            },
+            "progress": {
+              "$ref": "#/$defs/EmptyMessage"
+            }
+          },
+          "required": [
+            "kind",
+            "progress"
+          ],
+          "x-queue": "recipe_rounds",
+          "x-message-type": "EmptyMessage"
+        },
+        {
           "title": "scenario_delete",
           "type": "object",
           "properties": {
@@ -4564,18 +3741,6 @@
         },
         {
           "kind": "inference-owner",
-          "progress": {}
-        },
-        {
-          "kind": "record_selection",
-          "progress": {}
-        },
-        {
-          "kind": "make_samples",
-          "progress": {}
-        },
-        {
-          "kind": "generate_tasks",
           "progress": {}
         },
         {
@@ -4875,6 +4040,9 @@
               "type": "null"
             }
           ]
+        },
+        "output": {
+          "$ref": "#/$defs/RoundOutput"
         }
       },
       "required": [
@@ -4883,7 +4051,58 @@
         "carry"
       ],
       "additionalProperties": false,
-      "description": "What a round's Harbor trial left: an error, the decision of the tests, and the carried files.",
+      "description": "What a round's Harbor trial left: an error, the decision of the tests, the carried files, and what the scripts printed.",
+      "x-source": "reef/core/work/recipe_rounds.py"
+    },
+    "RoundOutput": {
+      "type": "object",
+      "properties": {
+        "src": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ScriptOutput"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "tests": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ScriptOutput"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "src",
+        "tests"
+      ],
+      "additionalProperties": false,
+      "description": "What the two scripts of one attempt of a round printed. A script that left no output is null.",
+      "x-source": "reef/core/work/recipe_rounds.py"
+    },
+    "ScriptOutput": {
+      "type": "object",
+      "properties": {
+        "text": {
+          "type": "string",
+          "maxLength": 65536
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "text",
+        "truncated"
+      ],
+      "additionalProperties": false,
+      "description": "The end of what one script of a round printed, at most 65,536 bytes of UTF-8.",
       "x-source": "reef/core/work/recipe_rounds.py"
     }
   },

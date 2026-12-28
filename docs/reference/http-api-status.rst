@@ -97,8 +97,8 @@ Read deployment status
 
    **Served by:** `control <services.rst#control>`__
 
-Reads the state of the deployment and of each loaded scenario that trains. Use it to see whether samples wait and jobs
-run, and why they do not.
+Reads the state of the deployment and of each loaded scenario that trains. Use it to see whether training requests
+wait and jobs run, and why they do not.
 
 **Request:** no parameters and no body.
 
@@ -135,17 +135,12 @@ Each value of ``scenarios``:
    ``artifacts`` : object
        Each component's ``active`` artifact and ``training_start``, the artifact that the next job starts from.
 
-   ``training_mode`` : string
-       ``auto`` or ``manual``.
-
    ``job_data_ready`` : boolean
-       Whether a job has the data to start.
+       Whether a training request waits for its job, or the data of a job waits for its submission.
 
    ``pipeline`` : object
-       The state of sample processing. ``ready_samples`` counts the samples that wait. ``job_samples`` is the number
-       that starts a job, and ``buffer_size`` how many a job takes; both can be null. ``pending_requests`` counts the
-       training requests that wait. After retention removed records that no job had read, ``evicted_record_count``
-       counts them.
+       The state of the trainer. ``pending_requests`` counts the training requests that wait. After retention removed
+       records, ``evicted_record_count`` counts them.
 
    ``training_jobs`` : list
        The jobs that run, each with ``job_id`` and ``backend``. Only for a scenario whose trainer runs jobs.
@@ -167,8 +162,8 @@ Each value of ``scenarios``:
        The load ID of the scenario's adapter in the runtime. Only for a runtime with one adapter per scenario.
 
    ``components`` : object
-       Only for a scenario with several trainers: each component's ``training_mode``, ``job_data_ready``,
-       ``pipeline`` and ``last_training_commit``.
+       Only for a scenario with several trainers: each component's ``job_data_ready``, ``pipeline`` and
+       ``last_training_commit``.
 
 **Example:**
 
@@ -184,8 +179,8 @@ Each value of ``scenarios``:
        "scenarios": {"hello-reef": {
          "commit_number": 1, "served_artifact_id": "artifact:a1",
          "artifacts": {"weights": {"active": "artifact:a1", "training_start": "artifact:a1"}},
-         "training_mode": "manual", "job_data_ready": false,
-         "pipeline": {"ready_samples": 0, "buffer_size": null, "job_samples": null, "pending_requests": 0},
+         "job_data_ready": false,
+         "pipeline": {"pending_requests": 0},
          "training_jobs": [], "finished_jobs": 0, "last_training_commit": null,
          "artifact_head_sync": {"state": "synchronized", "error": null},
          "inference_admission": {"open": true, "active": 0}}}}

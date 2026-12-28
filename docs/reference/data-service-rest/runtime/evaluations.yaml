@@ -379,6 +379,24 @@ paths:
         content:
           application/json:
             schema: {$ref: common.yaml#/components/schemas/CountsRequest}
+  /internal/v1/evaluations/backlog:
+    post:
+      operationId: runtimeEvaluationsBacklog
+      summary: Backlog
+      responses:
+        '200':
+          description: Successful operation.
+          content:
+            application/json:
+              schema: {$ref: common.yaml#/components/schemas/Backlog}
+        default: {$ref: common.yaml#/components/responses/Error}
+      parameters:
+      - {$ref: common.yaml#/components/parameters/IdempotencyKey}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: common.yaml#/components/schemas/BacklogRequest}
   /internal/v1/evaluations/prefix-state-counts:
     post:
       operationId: runtimeEvaluationsPrefixStateCounts
@@ -840,6 +858,7 @@ components:
       properties:
         after_sequence: {type: integer, minimum: 0}
         limit: {type: integer, minimum: 1, maximum: 1000, default: 1000}
+        payload: {type: boolean, default: true}
       required: [after_sequence]
       additionalProperties: false
     BatchRequest:

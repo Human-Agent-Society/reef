@@ -7,10 +7,14 @@ import base64
 import importlib
 import json
 import logging
+import os
 import runpy
 import subprocess
 import sys
 import threading
+import urllib.error
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
@@ -18,7 +22,6 @@ import httpx
 import openai
 import pytest
 import yaml
-
 from tests.support.example_entrypoints import EXAMPLE_DIRS, load_harness
 
 EXAMPLE_DIR = EXAMPLE_DIRS["ceobench"]
@@ -35,6 +38,12 @@ def load_modules(monkeypatch):
         tools=importlib.import_module(f"{PACKAGE}.tools"),
         harbor_agent=importlib.import_module(f"{PACKAGE}.harbor_agent"),
     )
+
+
+def provide_harness(monkeypatch):
+    """Make ``harness.report`` importable, as run.sh installs it for run.py."""
+    monkeypatch.setitem(sys.modules, "harness", ModuleType("harness"))
+    monkeypatch.setitem(sys.modules, "harness.report", load_modules(monkeypatch).report)
 
 
 def load_score_module():
@@ -304,6 +313,7 @@ def create_harness(monkeypatch, modules, tmp_path, *, env=None):
     for key, value in {"CEOBENCH_CREDIT_WEEKS": "1", **(env or {})}.items():
         monkeypatch.setenv(key, value)
     monkeypatch.setenv("REEF_SERVICE_URL", "http://10.0.0.7:28900")
+    monkeypatch.setenv("REEF_TOKEN", "test-token")
     monkeypatch.setenv("REEF_SCENARIO", "ceobench-host-test")
     monkeypatch.setenv("CEOBENCH_LLM_TIMEOUT_S", "30")
     monkeypatch.setenv("CEOBENCH_BASH_TIMEOUT_S", "60")
@@ -326,9 +336,11 @@ def play(monkeypatch, modules, harness, task, tools, responses):
     server = SimpleNamespace(server_address=("127.0.0.1", 29123), stopped=False)
     server.shutdown = lambda: setattr(server, "stopped", True)
 
-    def start_proxy():
+    @contextmanager
+    def start_proxy(proxy_key):
         harness.capture = capture
-        return server
+        server.key = proxy_key
+        yield server
 
     downloads = []
 
@@ -336,10 +348,16 @@ def play(monkeypatch, modules, harness, task, tools, responses):
         async def download_dir(self, source, target):
             downloads.append((source, Path(target)))
 
+    def openai_client(**kwargs):
+        assert kwargs["api_key"] == server.key
+        assert server.key != harness.token
+        kwargs["http_client"].close()
+        return model
+
     monkeypatch.setattr(harness, "start_proxy", start_proxy)
     monkeypatch.setattr(modules.harbor_agent, "TaskContainer", lambda environment, loop: task)
     monkeypatch.setattr(modules.harbor_agent, "ContainerTools", lambda environment, loop, **kwargs: tools)
-    monkeypatch.setattr(modules.harbor_agent.openai, "OpenAI", lambda **kwargs: model)
+    monkeypatch.setattr(modules.harbor_agent.openai, "OpenAI", openai_client)
     context = SimpleNamespace(metadata={}, n_input_tokens=0, n_output_tokens=0)
     asyncio.run(harness.run("play", Environment(), context))
     assert server.stopped and task.stopped and tools.installed
@@ -690,6 +708,8 @@ def test_task_container_starts_the_engine_and_reads_it_over_http(monkeypatch) ->
                     stderr="",
                     return_code=0,
                 )
+            if "ceobench-engine.py commit" in command:
+                return SimpleNamespace(stdout='{"committed_through_week": 1}\n', stderr="", return_code=0)
             encoded = command.split("printf %s ", 1)[1].split(" |", 1)[0]
             request = json.loads(base64.b64decode(encoded))
             if "days" in request:
@@ -714,20 +734,21 @@ def test_task_container_starts_the_engine_and_reads_it_over_http(monkeypatch) ->
         environ = {"SAAS_BENCH_SOCIAL_POST_LLM_PROVIDER": "openai", "OPENAI_API_KEY": "local", "HOME": "/home/x"}
         task = modules.harbor_agent.TaskContainer(Environment(), loop, environ=environ)
         session = task.start_engine(
-            seed=7, days=14, cash=1e6, model="reef", reasoning_effort="none", tool_user="agent"
+            seed=7, days=14, cash=1e6, model="reef", reasoning_effort="none", tool_user="custom-agent"
         )
         assert session.port == 4242 and session.total_days == 14
         assert task.contract(14, "reef").system_prompt == "P14"
         assert task.query("SELECT 1") == [{"mrr": 42.0}]
         assert task.dashboard() == "=== Week 0 Dashboard (Day 0) ==="
         assert task.status() == {"day": 0, "cash": 0, "subscribers": 0, "timed_out": False}  # the benchmark's fallback
+        task.commit_weeks(7)
     finally:
         loop.call_soon_threadsafe(loop.stop)
 
     command, cwd, env, timeout = calls[0]
     assert command == (
         "/opt/ceobench/.venv/bin/python /opt/ceobench-engine.py start --runs-dir /workspace/ceobench-runs"
-        " --seed 7 --days 14 --cash 1000000.0 --model reef --reasoning-effort none --tool-user agent"
+        " --seed 7 --days 14 --cash 1000000.0 --model reef --reasoning-effort none --tool-user custom-agent"
     )
     assert cwd == "/opt/ceobench" and timeout == 600
     assert env == {"SAAS_BENCH_SOCIAL_POST_LLM_PROVIDER": "openai", "OPENAI_API_KEY": "local"}
@@ -737,6 +758,35 @@ def test_task_container_starts_the_engine_and_reads_it_over_http(monkeypatch) ->
     assert calls[2][0].endswith(
         "| python3 -c " + modules.harbor_agent.shlex.quote(modules.harbor_agent.ENGINE_READ_SCRIPT)
     )
+    assert calls[-1][0] == (
+        "/opt/ceobench/.venv/bin/python /opt/ceobench-engine.py commit --run-dir /runs/run_1"
+        " --day 7 --tool-user custom-agent"
+    )
+
+
+@pytest.mark.unit
+def test_engine_weekly_snapshot_drops_privileges_for_every_git_command(tmp_path, monkeypatch, capsys) -> None:
+    run_dir = tmp_path / "run_1"
+    (run_dir / "agent_workspace" / ".git").mkdir(parents=True)
+    monkeypatch.setattr(
+        sys, "argv", ["engine.py", "commit", "--run-dir", str(run_dir), "--day", "7", "--tool-user", "snapshot-agent"]
+    )
+    monkeypatch.setattr("pwd.getpwnam", lambda name: SimpleNamespace(pw_uid=1001, pw_gid=1002, pw_dir="/home/" + name))
+    calls = []
+
+    def run(command, **kwargs):
+        calls.append(command[1])
+        assert kwargs["user"] == 1001
+        assert kwargs["group"] == 1002
+        assert kwargs["extra_groups"] == []
+        assert kwargs["env"] == {"HOME": "/home/snapshot-agent", "PATH": os.defpath}
+        return subprocess.CompletedProcess(command, 0, stdout="")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    runpy.run_path(str(ENGINE_PATH), run_name="__main__")
+
+    assert calls == ["log", "add", "status", "commit"]
+    assert json.loads(capsys.readouterr().out) == {"committed_through_week": 1}
 
 
 @pytest.mark.unit
@@ -826,9 +876,9 @@ def test_week_records_close_weeks_over_the_credit_window(monkeypatch) -> None:
         pytest.approx(((value_1 - 1e6) + 0.5 * (value_2 - value_1)) / 1e6),
     )
     assert records.turns == [
-        {"receipt": "r-1", "tokens": 13, "week": 0, "decision": None},
-        {"receipt": "r-2", "tokens": 25, "week": 0, "decision": "next_week"},
-        {"receipt": "r-3", "tokens": 37, "week": 1, "decision": "next_week"},
+        {"receipt": "r-1", "tokens": 13, "week": 0, "decision": None, "finish_reason": None},
+        {"receipt": "r-2", "tokens": 25, "week": 0, "decision": "next_week", "finish_reason": None},
+        {"receipt": "r-3", "tokens": 37, "week": 1, "decision": "next_week", "finish_reason": None},
     ]
     # The last weeks close with the rollout's final cash, valued as cash alone.
     closed = {week: (cash_end, value_end) for week, cash_end, value_end, _credit in records.finished_weeks(970_000.0)}
@@ -892,12 +942,105 @@ def test_training_pacer_forgives_a_batch_the_trainer_never_commits(monkeypatch) 
         8, 30.0, Steps([0]), SimpleNamespace(warning=lambda msg, *a: warnings.append(msg % a))
     )
     pacer.wait(3, 16)
-    assert warnings == ["week 3: trainer committed 0 of 2 expected steps after 30s; going on"]
+    assert warnings == ["week 3: 0 of 2 expected training steps serve after 30s; going on"]
     assert pacer.expected_steps(16) == 0  # the forgiven batches are not waited for again
+
+
+@pytest.mark.unit
+def test_training_pacer_waits_for_the_engines_before_it_takes_its_base(monkeypatch) -> None:
+    report = load_modules(monkeypatch).report
+    sleeps = []
+    monkeypatch.setattr(report.time, "sleep", sleeps.append)
+    pacer = report.TrainingPacer(8, 60.0, Steps([None, 3, None, 3, 4]), SimpleNamespace(warning=lambda *a: None))
+    pacer.wait(1, 8)
+    # Two answers without a count, and one with the count of the base.
+    assert (pacer.base, len(sleeps)) == (3, 3)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("status", "count"),
+    [
+        ({"state": "ready", "artifact_id": "a2"}, 2),
+        ({"state": "loading", "artifact_id": "a2"}, None),
+        ({"state": "ready", "artifact_id": "a1"}, None),
+    ],
+)
+def test_scenario_status_counts_the_trained_versions_that_served(monkeypatch, status, count) -> None:
+    report = load_modules(monkeypatch).report
+    rows = [
+        {"artifact_id": name, "operation": operation, "active": active, "activated": activated}
+        for name, operation, active, activated in [
+            ("a3", "training", False, False),  # trained, and waits for the next round
+            ("a2", "training", True, True),
+            ("a1", "training", False, True),
+            ("a0", "creation", False, True),
+        ]
+    ]
+    answers = {"artifacts": {"artifacts": rows}, "inference/status": status}
+    steps = report.ScenarioStatus("http://reef", "week one", "token")
+    monkeypatch.setattr(steps, "read", answers.__getitem__)
+    assert steps.url == "http://reef/reef/scenarios/week%20one"
+    assert steps.training_steps() == count
 
 
 # ---------------------------------------------------------------------------
 # One rollout through the Harbor agent (harness/harbor_agent.py)
+
+
+@pytest.mark.unit
+def test_trial_proxy_authorizes_model_calls_and_keeps_receipts(monkeypatch, tmp_path) -> None:
+    modules = load_modules(monkeypatch)
+    harness = create_harness(monkeypatch, modules, tmp_path)
+    received = []
+    completion = {"id": "test-completion", "choices": []}
+
+    class Upstream(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            received.append((self.path, self.headers.get_all("Authorization"), self.headers["x-reef-scenario"], body))
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("x-reef-agent-record-id", "receipt-1")
+            self.end_headers()
+            self.wfile.write(json.dumps(completion).encode())
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Upstream) as upstream:
+        thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+        thread.start()
+        harness.service_url = f"http://127.0.0.1:{upstream.server_port}"
+        key = "test-trial-key"
+        try:
+            with harness.start_proxy(key) as proxy:
+                url = f"http://127.0.0.1:{proxy.server_port}"
+                auth = {"Authorization": f"Bearer {key}"}
+                path = "/v1/chat/completions"
+                try:
+                    with httpx.Client(base_url=url, trust_env=False) as caller:
+                        assert caller.post(path, json={}).status_code == 401
+                        assert (
+                            caller.post(path, headers={"Authorization": "Bearer another-trial"}, json={}).status_code
+                            == 401
+                        )
+                        assert caller.get(path, headers=auth).status_code == 404
+                        assert caller.get("/_captures", headers=auth).status_code == 404
+                        assert caller.post(path + "?extra=1", headers=auth, json={}).status_code == 404
+                    assert not received
+                    assert not harness.capture.snapshot()
+
+                    with openai.OpenAI(base_url=url + "/v1", api_key=key) as client:
+                        assert client.chat.completions.create(model="reef", messages=[]).id == "test-completion"
+                    ((forwarded_path, authorization, scenario, body),) = received
+                    assert forwarded_path == path
+                    assert authorization == ["Bearer test-token"]
+                    assert scenario == harness.scenario
+                    assert body == {"model": "reef", "messages": []}
+                    assert [turn["receipt"] for turn in harness.capture.snapshot()] == ["receipt-1"]
+                finally:
+                    proxy.shutdown()
+        finally:
+            upstream.shutdown()
+            thread.join()
 
 
 @pytest.mark.unit
@@ -1043,6 +1186,33 @@ def test_gate_reads_the_engine_books_for_a_new_week_and_holds_for_training(monke
     assert harness.pacer.expected_steps(1) == 1
 
 
+@pytest.mark.unit
+def test_a_turn_at_the_token_limit_is_not_reported_and_the_pacer_does_not_count_it(monkeypatch, tmp_path) -> None:
+    modules = load_modules(monkeypatch)
+    harness = create_harness(monkeypatch, modules, tmp_path)
+    counted = []
+    harness.pacer = SimpleNamespace(wait=lambda week, posted: counted.append(posted) or 0.0)
+    task = Task(Simulation())
+    harness.enter_week(task, 0, 0)
+    cut = turn("r-1", 10, 3)
+    cut["response"]["choices"][0]["finish_reason"] = "length"
+    harness.records.add_turns(0, [cut, turn("r-2", 10, 3)])
+    harness.enter_week(task, 1, 7)
+    assert [payload["references"] for _s, payload in harness.client.calls] == [["r-2"]]
+    assert counted == [0, 1]
+
+
+@pytest.mark.unit
+def test_a_lost_connection_gives_no_step_count(monkeypatch) -> None:
+    steps = load_modules(monkeypatch).report.ScenarioStatus("http://reef", "s", "token")
+
+    def read(_path: str) -> dict:
+        raise ConnectionResetError
+
+    monkeypatch.setattr(steps, "read", read)
+    assert steps.training_steps() is None
+
+
 # ---------------------------------------------------------------------------
 # The task and the entry point
 
@@ -1070,6 +1240,7 @@ def test_scorer_locates_the_single_run_and_prefers_the_checkpointed_database(tmp
 
 @pytest.mark.unit
 def test_entrypoint_runs_one_rollout_and_drains_training(monkeypatch, capsys) -> None:
+    provide_harness(monkeypatch)
     calls = []
 
     class Lab:
@@ -1086,7 +1257,7 @@ def test_entrypoint_runs_one_rollout_and_drains_training(monkeypatch, capsys) ->
     for key, value in {
         "REEF_SERVICE_URL": "http://127.0.0.1:1/",  # nothing listens: the drain skips
         "REEF_SCENARIO": "ceobench-host-test",
-        "REEF_TOKEN": "reef-local",
+        "REEF_TOKEN": "test-token",
         "CEOBENCH_SEED": "43",
         "CEOBENCH_DAYS": "14",
     }.items():
@@ -1106,7 +1277,65 @@ def test_entrypoint_runs_one_rollout_and_drains_training(monkeypatch, capsys) ->
 
 
 @pytest.mark.unit
+def test_the_drain_reads_again_after_an_error_that_passes(monkeypatch) -> None:
+    provide_harness(monkeypatch)
+
+    class Lab:
+        def __init__(self, _path):
+            pass
+
+        async def run(self, _task, _agent, tags=None):
+            return SimpleNamespace(rewards={}, tags={}, uri="file:///trial")
+
+    reef_eval = ModuleType("reef_eval")
+    reef_eval.Lab = Lab
+    monkeypatch.setitem(sys.modules, "reef_eval", reef_eval)
+    monkeypatch.setenv("REEF_SERVICE_URL", "http://127.0.0.1:1/")
+    monkeypatch.setenv("REEF_TOKEN", "test-token")
+    monkeypatch.setenv("CEOBENCH_REPORTS", "0")
+    driver = runpy.run_path(str(EXAMPLE_DIR / "run.py"))
+
+    def count(error: Exception | None) -> int | None:
+        def served_steps() -> int:
+            if error is not None:
+                raise error
+            return 2
+
+        return driver["training_step_count"](SimpleNamespace(served_steps=served_steps))
+
+    assert count(None) == 2
+    for error in (urllib.error.HTTPError("u", 502, "bad gateway", {}, None), ConnectionResetError()):
+        assert count(error) is None
+    for error in (urllib.error.HTTPError("u", 401, "no", {}, None), urllib.error.URLError(ConnectionRefusedError())):
+        assert count(error) == driver["SERVICE_GONE"]
+
+    # The read at the end of the quiet time fails, and the next one shows another step.
+    clock = [0.0]
+    monkeypatch.setitem(
+        driver["wait_for_training"].__globals__,
+        "time",
+        SimpleNamespace(time=lambda: clock[0], sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds)),
+    )
+
+    def read(_steps: object) -> int | None:
+        if clock[0] < 890:
+            return 2
+        return None if clock[0] < 1000 else 3
+
+    monkeypatch.setitem(driver["wait_for_training"].__globals__, "training_step_count", read)
+    assert driver["wait_for_training"]() == 3
+    assert clock[0] >= 1900
+    # Without any answer the wait ends at its deadline.
+    clock[0] = 0.0
+    monkeypatch.setitem(driver["wait_for_training"].__globals__, "training_step_count", lambda _steps: None)
+    driver["wait_for_training"]()
+    assert clock[0] == driver["TRAIN_DRAIN_TIMEOUT_S"]
+
+
+@pytest.mark.unit
 def test_entrypoint_fails_when_harbor_reports_an_error(monkeypatch) -> None:
+    provide_harness(monkeypatch)
+
     class Lab:
         def __init__(self, _path):
             pass
@@ -1118,6 +1347,7 @@ def test_entrypoint_fails_when_harbor_reports_an_error(monkeypatch) -> None:
     reef_eval.Lab = Lab
     monkeypatch.setitem(sys.modules, "reef_eval", reef_eval)
     monkeypatch.setenv("REEF_SERVICE_URL", "http://127.0.0.1:1/")
+    monkeypatch.setenv("REEF_TOKEN", "test-token")
 
     with pytest.raises(RuntimeError, match="Harbor trial failed: environment failed"):
         runpy.run_path(str(EXAMPLE_DIR / "run.py"))
@@ -1137,16 +1367,20 @@ def test_task_pins_the_upstream_commit_and_ships_no_credentials() -> None:
             assert "sk-ant-" not in text and "AKIA" not in text, path
     serve = (EXAMPLE_DIR / "serve.yaml").read_text(encoding="utf-8")
     deployment = yaml.safe_load(serve)
-    # The recipe is in the recipe file that run.sh mounts on the rollout's scenario; a job is one optimizer step.
-    recipe = yaml.safe_load((EXAMPLE_DIR / "recipe.yaml").read_text(encoding="utf-8"))["recipe"]
-    assert recipe["implementation"] == "reef.plugins.samples:WeightTrainingRecipe"
-    assert recipe["config"]["job-parameters"]["objective"] == "sao"
-    # About a week of decision turns per step.
-    options = recipe["config"]["job-parameters"]["options"]
-    assert (
-        recipe["jobs"]["job-samples"] == int(options["global-batch-size"]) == int(options["rollout-batch-size"]) == 8
-    )
-    assert not options.keys() & deployment["training"]["options"].keys()
+    # The training hyperparameters are options of each job, which the deployment does not set.
+    config = json.loads((EXAMPLE_DIR / "config.json").read_text(encoding="utf-8"))
+    assert not config["job_parameters"]["options"].keys() & deployment["training"]["options"].keys()
+
+
+@pytest.mark.unit
+def test_the_stack_gives_the_rounds_docker_the_run_directory_at_its_host_path() -> None:
+    stack = yaml.safe_load((EXAMPLE_DIR / "docker-compose.yaml").read_text(encoding="utf-8"))["services"]["reef"]
+    assert {"${RUN_DIR}:${RUN_DIR}", "/var/run/docker.sock:/var/run/docker.sock"} <= set(stack["volumes"])
+    deployment = yaml.safe_load((EXAMPLE_DIR / "serve.yaml").read_text(encoding="utf-8"))
+    # Reef writes the files of each round below the artifact work directory.
+    assert deployment["storage"]["artifact-work-dir"].startswith("${RUN_DIR}/")
+    assert deployment["reef"]["recipe-api-url"] == "${REEF_SERVICE_URL:?}"
+    assert {"RUN_DIR", "REEF_SERVICE_URL", "REEF_TOKEN"} <= stack["environment"].keys()
 
 
 @pytest.mark.unit

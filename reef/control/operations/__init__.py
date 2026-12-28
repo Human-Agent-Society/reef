@@ -3,7 +3,6 @@
 An operation reads and changes scenarios through the dispatcher and the stores. A route in ``reef.control.api.routes``
 reads the request, calls one operation, and writes the response.
 
-- ``recipe_snapshot`` reads committed procedures and command receipts without loading a trainer.
 - ``data`` creates, reads, queries, updates and deletes the data items of one owner, with the item helpers and
   scenario-use checks that ``data_sets`` and ``data_tasks`` share. ``data_sets`` manages stored sets and recovers
   deleted items; ``data_tasks`` creates and replaces task items and validates their directories. ``collections``
@@ -18,13 +17,9 @@ reads the request, calls one operation, and writes the response.
   reads the tasks that a script reaches. ``recipe_artifacts`` gives the scripts the files of an artifact, imports
   edited files as a new one, and adds an artifact to the candidates of a round. ``recipe_evaluations`` starts the
   evaluations of a round's scripts, and reads them.
-- ``recipe_calls`` makes the calls that a recipe asks control for outside the trainer's lock: an evaluation start
-  and a training request.
-- ``scored_rollouts`` is Reef's own trajectory processor: it writes the scored rollouts of an evaluation into a
-  trajectory set.
 - ``artifact_imports`` imports an artifact into a scenario.
 - ``scenario_files`` reads a scenario's artifact files.
-- ``samples`` and ``sample_processing`` read a scenario's training samples and the work that makes them.
+- ``samples`` reads a scenario's training samples.
 - ``harness`` holds the harness operations: the tree that a client pulls, the sync of a person's files, and the
   steps of a scenario. ``harness_imports`` commits a sync in control, for control's app and for the harness service.
 

@@ -203,10 +203,7 @@ def publish(files: Mapping[str, str], bank: Sequence[MemoryItem]) -> str | None:
         return refused(exc)
     # The bank is stored before the artifact can serve.
     reef.state.set(bank_key(artifact_id), bank_rows(bank))
-    try:
-        reef.propose(artifact_id)
-    except ReefClientError as exc:
-        return refused(exc)
+    reef.propose(artifact_id)
     progress["banks"] = [*(key for key in progress["banks"] if key != bank_key(artifact_id)), bank_key(artifact_id)]
     return None
 

@@ -134,7 +134,8 @@ class AutomaticEvaluations:
         Return None when the scenario has no settings, or when the artifact catalog lists ``new`` at an earlier
         snapshot: the commit carried that component, and it was evaluated when it was made.
         """
-        stored = self.access.registry.storage.read_settings(new.scenario).artifact_evaluation
+        registry = self.access.registry
+        stored = registry.storage.read_settings(new.scenario).artifact_evaluation
         if stored is None:
             return None
         with self.access.locked(new.scenario) as current:

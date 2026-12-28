@@ -5,8 +5,8 @@ a job.
 (``reef.train.tinker_backend.objectives.tttd``) both call ``comparison_set_advantages`` once for each job, with the
 job's complete data. This module names no training backend and imports no torch.
 
-The advantage of a rollout is relative to the other rollouts of its comparison set, the group that the recipe's
-jobs class made (``reef.protocol.training.job_data.trajectory_groups``):
+The advantage of a rollout is relative to the other rollouts of its comparison set, the group that its
+``group_id`` names (``reef.protocol.training.job_data.trajectory_groups``):
 
 1. The weight of a rollout with reward ``r`` is ``exp(beta * r)``: a higher reward weighs more, and a larger
    ``beta`` moves more of the weight to the best rollouts.
@@ -145,8 +145,7 @@ def comparison_set_advantages(data: JobData) -> tuple[tuple[float, ...], dict[st
         advantages.extend(group_advantages)
         betas.append(beta)
     normalized = tuple(advantages)
-    # The jobs class leaves out constant-reward groups but keeps one when every group is constant; flag
-    # that job's data (its advantages carry no signal).
+    # Flag the data whose groups all have a constant reward: its advantages carry no signal.
     constant_groups = all(len({trajectory_reward(sample) for sample in group}) == 1 for group in comparison_sets)
     return normalized, {
         "advantages": normalized,

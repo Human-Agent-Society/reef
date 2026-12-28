@@ -18,7 +18,8 @@ declares four things and, optionally, the checks of the agent's config files:
   model endpoint (``model_binding``).
 - ``run``: ``task``, the headless invocation (``{task}`` substituted
   per run), the variables beside the relocation ones, and optionally
-  ``container_env``, the variables that a run in a task's container adds,
+  ``container_argv``, the invocation in a task's container in place of
+  ``argv``, ``container_env``, the variables that a run there adds,
   ``stdin``, true when the agent reads the task from stdin once its
   ``{task}`` arguments are left out (``task_on_stdin``), ``skills``, the directory under the root where the agent reads the skills
   that a Harbor task gives it, and ``mcp``, how the agent reads the MCP
@@ -260,6 +261,12 @@ INSTALL_KINDS = ("npm", "git", "uv")
 _INSTALL_PACKAGE_PATTERN = re.compile(r"^[@A-Za-z0-9._/-]+$")
 _INSTALL_VERSION_PATTERN = re.compile(r"^[A-Za-z0-9._-]+$")
 _INSTALL_REPOSITORY_PATTERN = re.compile(r"^https://[A-Za-z0-9._/-]+$")
+#: An optional dependency group of a git install's Python package.
+_INSTALL_EXTRA_PATTERN = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$")
+#: A PEP 440 version override for a git install (``uv pip install --override``), such as ``pillow>=12.2.0,<13``.
+INSTALL_OVERRIDE_PATTERN = re.compile(
+    r"^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?(?:===|==|!=|<=|>=|~=|<|>)[A-Za-z0-9._*+-]+(?:,(?:===|==|!=|<=|>=|~=|<|>)[A-Za-z0-9._*+-]+)*$"
+)
 #: One more npm package of an npm install, as ``name@version``.
 _INSTALL_PACKAGE_SPEC_PATTERN = re.compile(r"^@?[A-Za-z0-9._/-]+@[A-Za-z0-9._-]+$")
 #: An npm install's command name, and the path of its file under the npm prefix once ``{cpu}`` is filled in.
@@ -276,7 +283,11 @@ class InstallSpec:
     pinned ``version`` (what ``--version`` must report), and where the
     installed binary lands relative to the install prefix (``binary_path``).
     The ``git`` kind adds the ``repository`` to clone and the ``ref`` to
-    check out. The ``npm`` kind can add ``packages``, more npm packages as
+    check out, and can add ``extras``, the optional dependency groups of the
+    Python package to install with it, and ``overrides``, PEP 440 dependency
+    overrides passed to ``uv pip install --override`` when building a container
+    bundle (for example to allow a wheel-bearing version on older ``manylinux``
+    platforms). The ``npm`` kind can add ``packages``, more npm packages as
     ``name@version`` that the agent's npm bundle for a task container holds,
     such as pi's MCP SDK. ``commands`` maps a command name to
     a file under the bundle's npm prefix, where ``{cpu}`` is the container's
@@ -293,6 +304,13 @@ class InstallSpec:
     ref: str = ""
     packages: tuple[str, ...] = ()
     commands: Mapping[str, str] = field(default_factory=dict)
+    extras: tuple[str, ...] = ()
+    overrides: tuple[str, ...] = ()
+
+
+def with_extras(requirement: str, extras: Sequence[str]) -> str:
+    """``requirement``, a path or a URL of a Python package, with ``extras`` as pip and uv read them."""
+    return f"{requirement}[{','.join(extras)}]" if extras else requirement
 
 
 @dataclass(frozen=True)
@@ -401,6 +419,9 @@ class AdapterDescriptor:
     #: The arguments of a headless run that continues the agent's last session in the same run root, with the same
     #: slots as ``argv``; empty when the agent cannot continue a session.
     resume_argv: tuple[str, ...] = ()
+    #: The arguments of a headless run in a Harbor task's container, with the same slots as ``argv``; empty when the
+    #: run there takes ``argv``. For an agent that sets its own sandbox by an argument (see ``container_env``).
+    container_argv: tuple[str, ...] = ()
     #: The directory under the run root where the agent reads the skills that a Harbor task gives it
     #: (``environment.skills_dir``), each as ``<name>/SKILL.md``; ``None`` when the agent reads no such directory.
     task_skills_path: str | None = None
@@ -433,6 +454,18 @@ class AdapterDescriptor:
     layer: AdapterLayer | None = None
     #: Commands the agent needs on its PATH in a Harbor trial, regardless of how the agent installs.
     deps: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        # The instruction goes on stdin or in the arguments, never in both.
+        if self.task_on_stdin and self.takes_task_directory:
+            raise DescriptorError(f"adapter {self.name!r} run task 'stdin' needs an instruction, not a task directory")
+        commands = {"argv": self.argv, "resume_argv": self.resume_argv, "container_argv": self.container_argv}
+        for name, arguments in commands.items():
+            if self.task_on_stdin and any("{task}" in token and token != "{task}" for token in arguments):
+                raise DescriptorError(
+                    f"adapter {self.name!r} run task 'stdin' needs an instruction in {name} tokens that are "
+                    "'{task}' alone"
+                )
 
     def tree_facts(self) -> dict[str, Any]:
         """What code that edits a tree of the adapter needs to know, as JSON: ``adapter``, the adapter's name;

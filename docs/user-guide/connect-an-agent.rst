@@ -57,8 +57,8 @@ With `Ollama <https://ollama.com>`__, run ``reef serve --provider ollama``; it n
 in the foreground: run the commands of this page in another terminal, with ``REEF_URL`` and ``REEF_TOKEN`` set.
 
 ``--provider openai`` sets ``inference.upstream-url``, and takes the key from ``REEF_UPSTREAM_API_KEY``. A deployment
-file sets the same keys (`recipes/basic/external-provider.yaml <../../recipes/basic/external-provider.yaml>`__). Each
-scenario names its model when it is created (`The model <recipes/recipe-file.rst#the-model>`__).
+file sets the same keys (`serve.yaml of the basic recipe <../../recipes/basic/examples/arithmetic/serve.yaml>`__). Each
+scenario names its model when it is created, as below.
 ``inference.upstream-api`` says which API Reef speaks when it calls the model itself: ``openai`` (the default),
 ``responses`` or ``anthropic``. For a provider that answers several, set the list ``inference.upstream-apis``. The
 default is then ``openai`` when the list has it, and else the first entry.
@@ -200,12 +200,10 @@ You get back the ID of the stored report:
 
    {"agent_record_id": "0c1f6f0e7d5b4a2e9a3b8c7d6e5f4a3b", "scenario": "demo", "request_type": "report"}
 
-A recipe class can declare the keys of its report (`Write a recipe
-<../developer-guide/write-a-recipe.rst#the-report>`__). Reef then answers 400 for a report that does not fit, with the
-name of the field. A recipe directory can name a JSON Schema of its reports, and Reef checks each report against it in
-the same way while the recipe runs (`The reports that a recipe takes
-<recipes/recipe-directory.rst#the-reports-that-a-recipe-takes>`__). Without one, Reef stores every report, and the
-recipe's script reads it.
+A recipe can say what a report must hold, in a JSON Schema (`The reports that a recipe takes
+<recipes/recipe-manifest.rst#the-reports-that-a-recipe-takes>`__). While the recipe runs, Reef answers 400 for a report
+that does not fit, with the name of the field. Without a schema, Reef stores every report, and the recipe's script
+reads it.
 
 When your client knows which call a call follows, it can say so: send the earlier call's receipt in the header
 ``x-reef-parent`` of the later call. Reef then links the two exactly, instead of choosing among calls with the same
@@ -233,6 +231,8 @@ You make one ``ReefClient`` with the address and the token:
      - What it does
    * - ``inference_with_record(scenario, path, body)``
      - Sends a model call, and returns the response body and the receipt
+   * - ``inference_stream(scenario, path, body)``
+     - Sends a model call as a stream, and gives its events, then the whole response and the receipt
    * - ``report(scenario, body, references=[...])``
      - Sends a report
    * - ``post``, ``get``
@@ -256,8 +256,14 @@ This is the client of ``minimal``'s example
 
 ``ask`` keeps the receipt of each call, and ``report`` sends your check's score for the run that ends with it. An
 answer with status 400 or more raises ``ReefClientError``, with its ``status``, its ``code`` or None, and its
-``message``. ``ReefClient`` reads the whole response, so use the provider's client for a stream. `Use Reef
-<use-reef.rst>`__ runs this client through the whole loop.
+``message``. `Use Reef <use-reef.rst>`__ runs this client through the whole loop.
+
+For a stream, use ``inference_stream``, from reef-client 0.20.0, in a ``with`` block. Loop over what it returns for the
+events: each is the JSON object that the route sends, as it arrives. After the loop, its ``completion`` is the response
+that the same call returns without a stream, and its ``agent_record_id`` is the receipt for the report.
+
+An event that says the stream failed raises ``ReefClientError`` in the loop. The ``with`` block closes the connection,
+also when the loop ends early.
 
 A coding agent
 --------------
@@ -271,8 +277,7 @@ You need three things:
 - A deployment with a ``harness`` section, whose ``harness.adapter`` names the agent (the default is ``pi``). The
   ``--provider`` server of `How a client talks to Reef`_ has none, so ``connect`` answers that the scenario serves no
   files.
-- A scenario that runs a harness recipe: it mounts a recipe file, or runs a recipe directory. The model behind Reef
-  must answer the agent's API (`The adapters`_).
+- A scenario that runs a harness recipe. The model behind Reef must answer the agent's API (`The adapters`_).
 - A machine with Linux or macOS, Python 3.10 or later, and Node.js: ``connect`` installs a missing agent with npm.
 
 `ReasoningBank <../../recipes/reasoning_bank/README.md>`__ gives the agent a memory that it builds from its own work,
@@ -461,7 +466,7 @@ The smallest built-in adapter is ``python`` (`adapter.yaml <../../reef/harness/a
      package: uv
      version: "0.13.4"
      binary_path: "venv/bin/uv"
-   # What Reef may evolve: the program's modules. A program is code, so a change always waits for a person.
+   # What Reef may evolve: the program's modules.
    evolve:
      program: program/{name}.py
    dirs:
@@ -500,7 +505,8 @@ These are the main keys. The loader refuses a key that it does not know:
    * - ``run.task``
      - How to run one task headless. ``{task}`` is the text of the task, and ``{root}`` the directory of the run. The
        optional ``resume_argv`` gives the arguments of a run that continues the agent's last session in the same
-       directory
+       directory. The optional ``container_argv`` and ``container_env`` give the arguments and the added variables of a
+       run in a task's container, for an agent whose own sandbox does not work there
    * - ``model``
      - For each provider API, how to point the agent at the model, with ``{base_url}``, ``{api_key}`` and ``{model}``
    * - ``sessions``
@@ -514,10 +520,10 @@ These are the main keys. The loader refuses a key that it does not know:
    * - ``run.layer``, optional
      - What ``harness connect`` needs on a person's machine
 
-In ``python``, Reef may change only the program's modules, and each change waits for a person because it is code. The
-model reaches the program through ``program/model.json``, which Reef writes at each run. Each config file is the
-``defaults``, then the tree's ``config/<target>.json``, then the ``model`` binding; Reef writes it as TOML, YAML,
-``.env`` or JSON, by the suffix of the path.
+In ``python``, Reef may change only the program's modules. The model reaches the program through
+``program/model.json``, which Reef writes at each run. Each config file is the ``defaults``, then the tree's
+``config/<target>.json``, then the ``model`` binding; Reef writes it as TOML, YAML, ``.env`` or JSON, by the suffix of
+the path.
 
 The kind of file in ``evolve`` fixes its path in the tree and how Reef merges a person's change
 (`parts.py <../../reef/harness/adapters/parts.py>`__). ``rules``, ``skill``, ``command`` and ``memory`` merge by line.
@@ -529,7 +535,7 @@ because other processes can read a command line.
 
 To use the adapter, ship ``adapter.yaml`` as package data, and register an entry point of the group
 ``reef.harness_adapters`` that names an ``AdapterDescriptor``, or a function without arguments that returns one
-(`reef_terminus <../../recipes/meta_harness/terminus/reef_terminus/__init__.py>`__):
+(`reef_terminus <../../recipes/meta_harness/examples/terminus/reef_terminus/__init__.py>`__):
 
 .. code:: toml
 
@@ -545,7 +551,9 @@ adapter meets. The docstring of `descriptor.py <../../reef/harness/adapters/desc
 Limits
 ------
 
-- Every token opens every route except the round routes. For per-user permissions, put a gateway in front of Reef.
+- A service token opens every route except the round routes. Give an agent a client token, which opens one scenario
+  (`Give a client a token <production.rst#give-a-client-a-token>`__). ``reef-client harness connect`` still needs the
+  service token. For per-user permissions, put a gateway in front of Reef.
 - Reef serves HTTP. Put a proxy that ends TLS in front of it.
 - A stream that fails after its first event gives no receipt, so its run cannot be reported.
 - In a split deployment, the model calls go to the inference service and the reports to control

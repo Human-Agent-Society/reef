@@ -16,7 +16,6 @@ from reef.execution.sandbox.process import (
     SandboxExecutor,
     SandboxUnavailableError,
     inherited_environment,
-    run_process,
 )
 
 #: What every jail unshares and mounts before its binds; the run jail and the nesting probe share it.
@@ -77,6 +76,7 @@ class BwrapExecutor(SandboxExecutor):
     """
 
     kind: ClassVar[str] = "bwrap"
+    host_programs: ClassVar[tuple[str, ...]] = ("bwrap", "pasta")
     #: Base directories bound read-only so the binary and its runtime resolve.
     base_paths: tuple[str, ...] = ("/usr", "/bin", "/lib", "/lib64", "/etc/alternatives", "/etc/ssl", "/opt")
 
@@ -215,7 +215,6 @@ class BwrapExecutor(SandboxExecutor):
         writable_paths: Sequence[Path] = (),
         readonly_paths: Sequence[Path] = (),
     ) -> ProcessOutcome:
-        self.preflight()
         full = self.bwrap_argv(
             argv,
             root=root,
@@ -224,10 +223,4 @@ class BwrapExecutor(SandboxExecutor):
             writable_paths=writable_paths,
             readonly_paths=readonly_paths,
         )
-        return run_process(
-            full,
-            cwd=workspace,
-            env={"PATH": os.environ.get("PATH", "")},
-            timeout=timeout,
-            limits=self.limits,
-        )
+        return self.run_sandboxed(full, cwd=workspace, env={"PATH": os.environ.get("PATH", "")}, timeout=timeout)

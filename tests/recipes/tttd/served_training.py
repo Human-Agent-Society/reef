@@ -12,8 +12,6 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-import pytest
-
 from tests.support.local_rounds import run_rounds
 from tests.support.polling import wait_for_value, wait_until
 from tests.support.records import inference, report
@@ -26,7 +24,6 @@ from recipes.tttd.examples.start_recipe import running_run, wait_for_first_round
 from reef.artifact.backend import DefaultStart
 from reef.artifact.base_root import MODEL_INPUT
 from reef.control.api.app import create_app
-from reef.control.recipe.base import Recipe
 from reef.control.recipe.sources import DirectorySources
 from reef.core.training_jobs import JobStatus
 from reef.deploy.recipe_cli import ReefServer
@@ -71,7 +68,7 @@ class ServedTraining:
     """The app on a port of this host, at ``url``. ``component`` holds the training jobs. ``start_recipe``
     runs the recipe directory, whose rounds run as processes on this host."""
 
-    def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def __init__(self, tmp_path: Path) -> None:
         self.component = HeldComponent([], DefaultStart(inputs={MODEL_INPUT: MODEL}))
         self.component.checkpoint_root = tmp_path / "checkpoints"
         runtime = StubInferenceRuntime(shared_by_training_scenarios=True)
@@ -79,10 +76,10 @@ class ServedTraining:
         sources = DirectorySources(tmp_path / "recipe-sources")
         # A run starts only with an address of Reef for its rounds. ``run_rounds`` gives them the real one.
         live = replace(live, recipe_sources=sources, recipe_api_url="http://reef.test")
-        self.dispatcher = dispatcher_for(tmp_path, Recipe(), live=live)
+        self.dispatcher = dispatcher_for(tmp_path, live=live)
         self.served = Served(create_app(self.dispatcher, tokens=TOKEN))
         self.url = f"http://127.0.0.1:{self.served.port}"
-        run_rounds(self.dispatcher, self.url, tmp_path / "rounds", monkeypatch)
+        run_rounds(self.dispatcher, self.url, tmp_path / "rounds")
 
     def start_recipe(self) -> None:
         """Run the recipe as ``run.sh`` of the examples does, with the grid ``GRID``, and return once the scenario

@@ -79,7 +79,7 @@ Set the W&B credentials in the environment of the Reef server, such as ``WANDB_A
 
 - Open ``experiment.url`` in the job response to see the training metrics.
 - W&B records ``operations/*`` metrics every ten seconds for each loaded scenario.
-  ``operations/pipeline/ready_samples`` shows how many samples are ready for training.
+  ``operations/pipeline/queued_requests`` shows how many training requests wait.
 - A restart resumes the same run. These start a new run: another recipe, training from another artifact, and a change
   to the project, the entity, the group prefix or the name prefix.
 - For an offline run, set ``mode: offline`` and ``entity``. Run ``wandb sync`` to upload the files; the run URL opens

@@ -3,6 +3,7 @@ and control's cancel of a job and the contract's capabilities."""
 
 from __future__ import annotations
 
+import asyncio
 import gzip
 import io
 import json
@@ -13,17 +14,18 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from aiohttp.test_utils import TestClient
+from aiohttp import web
+from aiohttp.test_utils import TestClient, TestServer
+from tests.support.harbor_tasks import task_for
 from tests.support.job_data import job_data_ref
 from tests.support.polling import async_wait_for_value
-from tests.support.task_service_stubs import task_for
 from tests.support.trajectory_uploads import (
     TOKEN,
-    UploadRecipe,
     atif,
     dispatcher_for,
     served,
     trajectory_lines,
+    upload_live,
     upload_trajectories,
 )
 
@@ -32,7 +34,11 @@ from reef.artifact.base_root import BASE_FILE, BaseRoot
 from reef.artifact.files import DirectoryFiles
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.artifact.sources import ArtifactSources
+from reef.control.api.app import create_app
 from reef.control.operations import data_transfer
+from reef.core.errors import RequestStatusError
+from reef.core.http.auth import Caller, RequestAuthorizer
+from reef.core.http.routes import PublicRoute, RouteTarget
 from reef.core.snapshot import SnapshotRef
 from reef.core.tasks.harbor import write_harbor_task
 from reef.core.work.data import DATA_IMPORT_KIND, DATA_QUEUE, ItemCount
@@ -43,6 +49,7 @@ from reef.core.work.training_requests import REQUEST_CANCELLED_ERROR
 from reef.data.worker import DataImport
 from reef.protocol.training.job_data import JobData
 from reef.storage.data.training_job import TrainingJob
+from reef.train.service.job_queue import job_json
 
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
 DATA = "/reef/namespaces/acme/data"
@@ -79,7 +86,7 @@ def test_an_import_from_a_uri_stores_tasks_and_trajectories_and_an_export_writes
     (trajectories / "t3.json").write_text(json.dumps(atif("t3")))
     exported = tmp_path / "out" / "export.tar.gz"
     exported.parent.mkdir()
-    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
 
     async def check(client: TestClient) -> None:
         started = []
@@ -132,6 +139,40 @@ def test_an_import_from_a_uri_stores_tasks_and_trajectories_and_an_export_writes
     served(dispatcher, check)
 
 
+def test_an_import_stores_its_items_only_while_each_expected_set_instance_is_current(tmp_path: Path) -> None:
+    tasks = tmp_path / "source-tasks"
+    for name in ("task-a", "task-b"):
+        write_harbor_task(task_for(name, "record-1", 9000), tasks)
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
+
+    async def check(client: TestClient) -> None:
+        made = await client.post(f"{DATA}/sets/benchmark", headers=AUTH, json={"name": "math"})
+        math = (await made.json())["instance_id"]
+        metadata = {"kind": "task", "benchmarks": ["math"]}
+        stale = {"uri": tasks.as_uri(), "metadata": metadata, "set_instances": {"benchmark": {"math": "other"}}}
+        started = await client.post(f"{DATA}/imports", headers=AUTH, json=stale)
+        assert started.status == 202, await started.text()
+        assert (await started.json())["request"] == stale
+        failed = await finished(client, f"{DATA}/imports/{(await started.json())['id']}")
+        assert failed["state"] == "failed" and "SetRevisionConflictError" in failed["error"], failed
+        assert dispatcher.coordination.work_queue.read(DATA_QUEUE, failed["id"]).attempt_count == 1
+        listing = await (await client.get(DATA, params={"kind": "task"}, headers=AUTH)).json()
+        assert listing["items"] == []
+
+        current = {**stale, "set_instances": {"benchmark": {"math": math}}}
+        started = await client.post(f"{DATA}/imports", headers=AUTH, json=current)
+        status = await finished(client, f"{DATA}/imports/{(await started.json())['id']}")
+        assert status["state"] == "finished" and status["result"] == {"items": 2}, status
+        # A set that the metadata does not name, or a value of another form, is refused before the import is queued.
+        for set_instances in ({"benchmark": {"lite": math}}, {"benchmark": {"math": "a b"}}, {}):
+            refused = await client.post(
+                f"{DATA}/imports", headers=AUTH, json={**stale, "set_instances": set_instances}
+            )
+            assert refused.status == 400, set_instances
+
+    served(dispatcher, check)
+
+
 def test_an_export_by_set_writes_only_the_owners_benchmark_or_trajectory_set_items(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -149,7 +190,7 @@ def test_an_export_by_set_writes_only_the_owners_benchmark_or_trajectory_set_ite
     traj_export = tmp_path / "out" / "traj.tar.gz"
     empty_export = tmp_path / "out" / "empty.tar.gz"
     bench_export.parent.mkdir()
-    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
 
     async def check(client: TestClient) -> None:
         other = "/reef/namespaces/globex/data"
@@ -254,7 +295,7 @@ def test_a_trajectory_import_checks_every_line_then_stores_and_reports_one_batch
     (sources["empty"] / "a.jsonl").write_bytes(trajectory_lines("y1"))
     (sources["empty"] / "b.jsonl.gz").write_bytes(b"")
     (sources["conflict"] / "a.jsonl").write_bytes(trajectory_lines("x1", "x2", "x3"))
-    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
 
     async def check(client: TestClient) -> None:
         other_x3 = json.dumps({**atif("x3"), "agent": {"name": "other"}}) + "\n"
@@ -300,7 +341,7 @@ def test_a_retried_trajectory_import_stores_and_reports_nothing_twice(
     source = tmp_path / "source"
     source.mkdir()
     (source / "a.jsonl").write_bytes(trajectory_lines("t1", "t2", "t3", "t4", "t5"))
-    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
     job = DataImport(dispatcher.data, ArtifactSources.from_setting(()))
     payload = {"owner": "acme", "uri": source.as_uri(), "metadata": {"kind": "trajectory"}}
     try:
@@ -342,12 +383,12 @@ def test_an_item_archive_downloads_with_the_token_or_with_a_signed_url_alone(
         now += 61
         assert (await client.get(signed["url"])).status == 401
 
-    served(dispatcher_for(tmp_path, UploadRecipe()), check)
+    served(dispatcher_for(tmp_path, live=upload_live()), check)
 
 
 def test_an_artifacts_files_list_and_download_and_the_jobs_of_a_scenario_read_from_the_queue(tmp_path: Path) -> None:
     # The root snapshot that each scenario starts with holds one file.
-    dispatcher = dispatcher_for(tmp_path, UploadRecipe(start=DefaultStart(files={"model.txt": "w0"})))
+    dispatcher = dispatcher_for(tmp_path, live=upload_live(start=DefaultStart(files={"model.txt": "w0"})))
     dispatcher.coordination.work_queue.append(queued_job("job-1", "s"))
 
     async def check(client: TestClient) -> None:
@@ -390,7 +431,7 @@ def test_an_artifacts_files_list_and_download_and_the_jobs_of_a_scenario_read_fr
 
 def test_a_base_root_lists_and_downloads_its_base_file(tmp_path: Path) -> None:
     base = BaseRoot({"model": "/models/qwen", "lora_rank": "8"})
-    dispatcher = dispatcher_for(tmp_path, UploadRecipe(start=DefaultStart(files={BASE_FILE: base.to_text()})))
+    dispatcher = dispatcher_for(tmp_path, live=upload_live(start=DefaultStart(files={BASE_FILE: base.to_text()})))
 
     async def check(client: TestClient) -> None:
         assert (await client.post("/reef/scenarios", headers=AUTH, json={"name": "s"})).status == 201
@@ -410,9 +451,12 @@ def test_a_base_root_lists_and_downloads_its_base_file(tmp_path: Path) -> None:
 class SigningBackend(InMemoryRepositoryBackend):
     """An in-memory repository that signs a URL for each file of a snapshot, as an object store does."""
 
+    #: Seconds that pass between the call and the signature, as with a slow object store.
+    signing_delay_seconds = 0
+
     def file_downloads(self, ref: SnapshotRef, expires_in_seconds: int) -> tuple[FileDownload, ...]:
         files = DirectoryFiles(self.materialize(ref).local_path)
-        expires_at = int(time.time()) + expires_in_seconds
+        expires_at = int(time.time()) + self.signing_delay_seconds + expires_in_seconds
         return tuple(
             FileDownload(path, files.file(path).stat().st_size, f"https://store.example/{path}", expires_at)
             for path in files.paths()
@@ -423,7 +467,9 @@ def test_an_artifacts_file_list_gives_the_repositorys_urls_without_materializing
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     factory = SigningBackend.factory(directory=tmp_path / "repository")
-    dispatcher = dispatcher_for(tmp_path, UploadRecipe(start=DefaultStart(files={"model.txt": "w0"})), factory)
+    dispatcher = dispatcher_for(
+        tmp_path, live=upload_live(start=DefaultStart(files={"model.txt": "w0"})), factory=factory
+    )
 
     def materialized(*args: object) -> None:
         raise AssertionError("the file list materialized the artifact")
@@ -444,8 +490,81 @@ def test_an_artifacts_file_list_gives_the_repositorys_urls_without_materializing
     served(dispatcher, check)
 
 
+def test_non_admin_custom_caller_gets_artifact_file_metadata_without_backend_urls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class RoleAuthorizer(RequestAuthorizer):
+        async def authorize(self, request: web.Request, route: PublicRoute | None, target: RouteTarget) -> Caller:
+            del route, target
+            user = request.headers.get("x-user", "")
+            if user in ("download", "reader", "root"):
+                return Caller(principal=user, admin=user == "root")
+            raise RequestStatusError("login required", code="unauthenticated", status=401)
+
+    factory = SigningBackend.factory(directory=tmp_path / "repository")
+    dispatcher = dispatcher_for(
+        tmp_path, live=upload_live(start=DefaultStart(files={"model.txt": "w0"})), factory=factory
+    )
+
+    async def run() -> None:
+        app = create_app(dispatcher, tokens=TOKEN, authorizer=RoleAuthorizer())
+        async with TestClient(TestServer(app)) as client:
+            assert (await client.post("/reef/scenarios", headers={"x-user": "root"}, json={"name": "s"})).status == 201
+            artifacts = await (await client.get("/reef/scenarios/s/artifacts", headers={"x-user": "root"})).json()
+            files_route = f"/reef/scenarios/s/artifacts/{artifacts['artifacts'][0]['artifact_id']}/files"
+            before = int(time.time())
+            admin_response = await client.get(f"{files_route}?expires_in=600", headers={"x-user": "root"})
+            assert admin_response.status == 200
+            assert admin_response.headers["Cache-Control"] == "no-store"
+            admin_listing = await admin_response.json()
+            assert [(entry["path"], entry["bytes"], entry["url"]) for entry in admin_listing["files"]] == [
+                ("model.txt", 2, "https://store.example/model.txt")
+            ]
+            assert before + 600 <= admin_listing["files"][0]["url_expires_at"] <= int(time.time()) + 600
+
+            # An admin-issued signed listing URL keeps backend-signed file URLs for its recipient.
+            issued = await client.get(f"{files_route}?expires_in=600&signed=1", headers={"x-user": "root"})
+            assert issued.status == 200
+            issued_answer = await issued.json()
+            signed_url, signed_until = issued_answer["url"], issued_answer["expires_at"]
+            signed_response = await client.get(signed_url)
+            assert signed_response.status == 200
+            assert signed_response.headers["Cache-Control"] == "no-store"
+            signed_listing = await signed_response.json()
+            assert [(entry["path"], entry["bytes"], entry["url"]) for entry in signed_listing["files"]] == [
+                ("model.txt", 2, "https://store.example/model.txt")
+            ]
+            # The backend URLs end when the signed link ends, also when the holder appends an unsigned expires_in.
+            assert signed_until - 1 <= signed_listing["files"][0]["url_expires_at"] <= signed_until
+            stretched = await (await client.get(f"{signed_url}&expires_in=86400")).json()
+            assert signed_until - 1 <= stretched["files"][0]["url_expires_at"] <= signed_until
+            # A backend whose clock passes one second boundary before it signs still gives the URL.
+            monkeypatch.setattr(SigningBackend, "signing_delay_seconds", 1)
+            crossed = await (await client.get(signed_url)).json()
+            assert crossed["files"][0]["url"] == "https://store.example/model.txt"
+            # A URL that the backend signs too late to end with the signed link is withheld.
+            monkeypatch.setattr(SigningBackend, "signing_delay_seconds", 5)
+            late = await (await client.get(signed_url)).json()
+            assert late["files"] == [{"path": "model.txt", "bytes": 2, "url": None, "url_expires_at": None}]
+            monkeypatch.setattr(SigningBackend, "signing_delay_seconds", 0)
+
+            for user in ("reader", "download"):
+                reader_response = await client.get(f"{files_route}?expires_in=600", headers={"x-user": user})
+                assert reader_response.status == 200
+                assert reader_response.headers["Cache-Control"] == "no-store"
+                reader_listing = await reader_response.json()
+                assert reader_listing["files"] == [
+                    {"path": "model.txt", "bytes": 2, "url": None, "url_expires_at": None}
+                ]
+
+    try:
+        asyncio.run(run())
+    finally:
+        dispatcher.close()
+
+
 def test_a_client_cancels_a_training_job_of_its_scenario_and_an_ended_job_stays_as_it_is(tmp_path: Path) -> None:
-    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
     dispatcher.coordination.work_queue.append(queued_job("job-1", "s"))
     dispatcher.coordination.work_queue.append(queued_job("job-t", "t"))
 
@@ -468,5 +587,33 @@ def test_a_client_cancels_a_training_job_of_its_scenario_and_an_ended_job_stays_
         assert (await client.post("/reef/scenarios/s/jobs/missing/cancel", headers=AUTH)).status == 404
         assert (await client.post("/reef/scenarios/nothing/jobs/job-1/cancel", headers=AUTH)).status == 404
         assert dispatcher.coordination.work_queue.read(JOBS_QUEUE, "job-t").state == "queued"
+
+    served(dispatcher, check)
+
+
+def test_a_client_reads_a_single_training_job_of_its_scenario(tmp_path: Path) -> None:
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
+    dispatcher.coordination.work_queue.append(queued_job("job-1", "s"))
+    dispatcher.coordination.work_queue.append(queued_job("job-t", "t"))
+
+    async def check(client: TestClient) -> None:
+        for name in ("s", "t"):
+            assert (await client.post("/reef/scenarios", headers=AUTH, json={"name": name})).status == 201
+        response = await client.get("/reef/scenarios/s/jobs/job-1", headers=AUTH)
+        assert response.status == 200
+        assert response.headers["Cache-Control"] == "no-store"
+        expected = job_json(dispatcher.coordination.work_queue.read(JOBS_QUEUE, "job-1"))
+        assert await response.json() == expected
+        for path, code in (
+            ("/reef/scenarios/nothing/jobs/job-1", "scenario_not_found"),
+            ("/reef/scenarios/s/jobs/missing", "not_found"),
+            ("/reef/scenarios/s/jobs/job-t", "not_found"),
+        ):
+            missing = await client.get(path, headers=AUTH)
+            assert missing.status == 404, path
+            body = await missing.json()
+            assert body["error"]["code"] == code
+            assert body["error"]["retryable"] is False
+            assert body["request_id"]
 
     served(dispatcher, check)

@@ -119,7 +119,7 @@ def test_http_error_carries_status_body_and_content_type() -> None:
 @pytest.mark.unit
 def test_report_serializes_typed_reports_through_to_dict() -> None:
     class _Signal:
-        """Duck-typed stand-in for a recipe's reef.core.reports.Report dataclass."""
+        """A caller's own report type: the client asks only for its ``to_dict``."""
 
         def to_dict(self, *, references=()):
             return {"score": 1.0, "references": list(references)}

@@ -392,6 +392,24 @@ paths:
         content:
           application/json:
             schema: {$ref: common.yaml#/components/schemas/CountsRequest}
+  /internal/v1/data/transfers/backlog:
+    post:
+      operationId: runtimeDataTransfersBacklog
+      summary: Backlog
+      responses:
+        '200':
+          description: Successful operation.
+          content:
+            application/json:
+              schema: {$ref: common.yaml#/components/schemas/Backlog}
+        default: {$ref: common.yaml#/components/responses/Error}
+      parameters:
+      - {$ref: common.yaml#/components/parameters/IdempotencyKey}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: common.yaml#/components/schemas/BacklogRequest}
   /internal/v1/data/transfers/prefix-state-counts:
     post:
       operationId: runtimeDataTransfersPrefixStateCounts
@@ -446,6 +464,7 @@ components:
           owner: {$ref: ../messages.schema.json#/$defs/DataImportRequest/properties/owner}
           uri: {$ref: ../messages.schema.json#/$defs/DataImportRequest/properties/uri}
           metadata: {$ref: ../messages.schema.json#/$defs/DataImportRequest/properties/metadata}
+          set_instances: {$ref: ../messages.schema.json#/$defs/DataImportRequest/properties/set_instances}
           transfer_id: {$ref: common.yaml#/components/schemas/Identifier}
           ordering_key: {$ref: common.yaml#/components/schemas/Identifier}
           available_at: {$ref: common.yaml#/components/schemas/UtcTime}
@@ -759,6 +778,7 @@ components:
       properties:
         after_sequence: {type: integer, minimum: 0}
         limit: {type: integer, minimum: 1, maximum: 1000, default: 1000}
+        payload: {type: boolean, default: true}
       required: [after_sequence]
       additionalProperties: false
     BatchRequest:

@@ -147,6 +147,13 @@
     "credentials": []
   },
   {
+    "operation": "data.delete_stored_set",
+    "method": "DELETE",
+    "path": "/reef/namespaces/{owner}/data/sets/{kind}/{name}",
+    "access": "manage",
+    "credentials": []
+  },
+  {
     "operation": "data.get_archive",
     "method": "GET",
     "path": "/reef/namespaces/{owner}/data/{item_id}/archive",
@@ -429,6 +436,13 @@
     "credentials": []
   },
   {
+    "operation": "recipe_runs.get_output",
+    "method": "GET",
+    "path": "/reef/scenarios/{scenario}/recipe-runs/{run_id}/rounds/{round}/output",
+    "access": "read",
+    "credentials": []
+  },
+  {
     "operation": "recipe_runs.post_stop",
     "method": "POST",
     "path": "/reef/scenarios/{scenario}/recipe-runs/{run_id}/stop",
@@ -652,7 +666,9 @@
     "method": "POST",
     "path": "/reef/report",
     "access": "use",
-    "credentials": []
+    "credentials": [
+      "client_token"
+    ]
   },
   {
     "operation": "records.post_train",
@@ -669,34 +685,6 @@
     "credentials": []
   },
   {
-    "operation": "samples.get_processing",
-    "method": "GET",
-    "path": "/reef/scenarios/{scenario}/sample-processing",
-    "access": "read",
-    "credentials": []
-  },
-  {
-    "operation": "samples.get_processing_detail",
-    "method": "GET",
-    "path": "/reef/scenarios/{scenario}/sample-processing/{task_id}",
-    "access": "read",
-    "credentials": []
-  },
-  {
-    "operation": "samples.get_processing_log",
-    "method": "GET",
-    "path": "/reef/scenarios/{scenario}/sample-processing/{task_id}/logs",
-    "access": "read",
-    "credentials": []
-  },
-  {
-    "operation": "samples.get_next_job",
-    "method": "GET",
-    "path": "/reef/scenarios/{scenario}/next-job",
-    "access": "read",
-    "credentials": []
-  },
-  {
     "operation": "scenario_files.get_files",
     "method": "GET",
     "path": "/reef/scenarios/{scenario}/artifacts/{artifact_id}/files",
@@ -709,6 +697,13 @@
     "operation": "scenario_files.get_jobs",
     "method": "GET",
     "path": "/reef/scenarios/{scenario}/jobs",
+    "access": "read",
+    "credentials": []
+  },
+  {
+    "operation": "scenario_files.get_job",
+    "method": "GET",
+    "path": "/reef/scenarios/{scenario}/jobs/{job_id}",
     "access": "read",
     "credentials": []
   },
@@ -738,42 +733,54 @@
     "method": "GET",
     "path": "/reef/scenarios/{scenario}/contract",
     "access": "read",
-    "credentials": []
+    "credentials": [
+      "client_token"
+    ]
   },
   {
     "operation": "scenarios.get_record_list",
     "method": "GET",
     "path": "/reef/scenarios/{scenario}/records",
     "access": "read",
-    "credentials": []
+    "credentials": [
+      "client_token"
+    ]
   },
   {
     "operation": "scenarios.get_commit_list",
     "method": "GET",
     "path": "/reef/scenarios/{scenario}/commits",
     "access": "read",
-    "credentials": []
+    "credentials": [
+      "client_token"
+    ]
   },
   {
     "operation": "scenarios.get_operation_list",
     "method": "GET",
     "path": "/reef/scenarios/{scenario}/operations",
     "access": "read",
-    "credentials": []
+    "credentials": [
+      "client_token"
+    ]
   },
   {
     "operation": "scenarios.get_record_detail",
     "method": "GET",
     "path": "/reef/scenarios/{scenario}/records/{record_id}",
     "access": "read",
-    "credentials": []
+    "credentials": [
+      "client_token"
+    ]
   },
   {
     "operation": "scenarios.get_artifacts",
     "method": "GET",
     "path": "/reef/scenarios/{scenario}/artifacts",
     "access": "read",
-    "credentials": []
+    "credentials": [
+      "client_token"
+    ]
   },
   {
     "operation": "scenarios.put_recipe_source",
@@ -892,67 +899,49 @@
     "credentials": []
   },
   {
-    "operation": "tasks.get_record_reads",
-    "method": "GET",
-    "path": "/reef/scenarios/{scenario}/record-reads",
-    "access": "read",
-    "credentials": []
-  },
-  {
-    "operation": "tasks.get_task_store",
-    "method": "GET",
-    "path": "/reef/scenarios/{scenario}/task-store",
-    "access": "read",
-    "credentials": []
-  },
-  {
-    "operation": "tasks.get_store_documents",
-    "method": "GET",
-    "path": "/reef/scenarios/{scenario}/task-store/documents",
-    "access": "read",
-    "credentials": []
-  },
-  {
-    "operation": "tasks.get_state_documents",
-    "method": "GET",
-    "path": "/reef/scenarios/{scenario}/task-store/state-documents",
-    "access": "read",
-    "credentials": []
-  },
-  {
     "operation": "inference.post_chat_completions",
     "method": "POST",
     "path": "/v1/chat/completions",
     "access": "use",
-    "credentials": []
+    "credentials": [
+      "client_token"
+    ]
   },
   {
     "operation": "inference.post_responses",
     "method": "POST",
     "path": "/v1/responses",
     "access": "use",
-    "credentials": []
+    "credentials": [
+      "client_token"
+    ]
   },
   {
     "operation": "inference.post_messages",
     "method": "POST",
     "path": "/v1/messages",
     "access": "use",
-    "credentials": []
+    "credentials": [
+      "client_token"
+    ]
   },
   {
     "operation": "inference.post_count_tokens",
     "method": "POST",
     "path": "/v1/messages/count_tokens",
     "access": "use",
-    "credentials": []
+    "credentials": [
+      "client_token"
+    ]
   },
   {
     "operation": "inference.get_startup_status",
     "method": "GET",
     "path": "/reef/scenarios/{scenario}/inference/status",
     "access": "read",
-    "credentials": []
+    "credentials": [
+      "client_token"
+    ]
   },
   {
     "operation": "inference.get_target",
@@ -966,7 +955,9 @@
     "method": "POST",
     "path": "/reef/scenarios/{scenario}/v1/{route}",
     "access": "use",
-    "credentials": []
+    "credentials": [
+      "client_token"
+    ]
   },
   {
     "operation": "inference.post_evaluation",
@@ -1017,7 +1008,9 @@
     "method": "POST",
     "path": "/reef/scenarios/{scenario}/artifacts/{artifact_id}/v1/{route}",
     "access": "use",
-    "credentials": []
+    "credentials": [
+      "client_token"
+    ]
   },
   {
     "operation": "inference.post_artifact_evaluation",

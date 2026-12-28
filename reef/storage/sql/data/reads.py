@@ -5,13 +5,14 @@ from __future__ import annotations
 from collections.abc import Sequence
 
 from sqlalchemy import Column, FromClause, Table, and_, exists, func, select
+from sqlalchemy.engine import Connection, RowMapping
 from sqlalchemy.sql.elements import ColumnElement
 
 from reef.core.trajectory.index import RecordLink
 from reef.core.work.data import MAX_QUERY_LIMIT, ItemKind, check_owner
 from reef.storage.data.items import ItemGroup, StoredItem
 from reef.storage.data.queries import ItemFilter, check_groups, check_page
-from reef.storage.sql.data.database import SQLDataDatabase
+from reef.storage.sql.data.database import SQLDataDatabase, stored_items
 from reef.storage.sql.tables import batches
 
 
@@ -62,11 +63,13 @@ class ItemReads:
         unique_ids = list(dict.fromkeys(item_ids))
         if not unique_ids:
             return ()
-        with self.database.transaction(read_only=True, segment_access="read" if content else None) as connection:
+
+        def requested_rows(connection: Connection) -> list[RowMapping]:
             # One query for the rows, and one segment read for the content of all of them.
             rows = self.database.rows(connection, owner, unique_ids, content=content)
-            found = [rows[item_id] for item_id in unique_ids if item_id in rows]
-            return self.database.stored_items(connection, owner, found, content=content)
+            return [rows[item_id] for item_id in unique_ids if item_id in rows]
+
+        return stored_items(*self.database.read_rows(owner, requested_rows, content=content))
 
     def query(
         self,
@@ -98,9 +101,12 @@ class ItemReads:
         order = ordered if before is None else ordered.desc()
         if before is not None:
             statement = statement.where(sequence < before)
-        with self.database.transaction(read_only=True, segment_access="read" if content else None) as connection:
-            found = connection.execute(statement.order_by(order).limit(limit)).mappings().all()
-            return self.database.stored_items(connection, owner, found, content=content)
+        page = statement.order_by(order).limit(limit)
+        return stored_items(
+            *self.database.read_rows(
+                owner, lambda connection: connection.execute(page).mappings().all(), content=content
+            )
+        )
 
     def count(self, owner: str, item_filter: ItemFilter, *, after: int = 0) -> int:
         check_page(owner, after, MAX_QUERY_LIMIT)
@@ -202,9 +208,14 @@ class ItemReads:
         with self.database.transaction(read_only=True) as connection:
             linked: dict[int, str] = {}
             for batch in batches(dict.fromkeys(item_ids)):
-                for item_id, row in self.database.rows(connection, owner, batch).items():
+                rows = connection.execute(
+                    select(items.c.sequence, items.c.item_id, items.c.kind, items.c.message_field).where(
+                        items.c.owner == owner, items.c.item_id.in_(batch)
+                    )
+                ).mappings()
+                for row in rows:
                     if row["kind"] == "record" and row["message_field"] is not None:
-                        linked[int(row["sequence"])] = item_id
+                        linked[int(row["sequence"])] = str(row["item_id"])
             nodes = {
                 int(row["node_sequence"]): row
                 for row in self.database.trajectory_nodes(owner).paths(
@@ -228,3 +239,58 @@ class ItemReads:
             parent_id = None if parent is None else nodes[int(parent)]["agent_record_id"]
             links[item_id] = RecordLink(parent_id, int(nodes[sequence]["entry_count"]))
         return links
+
+    def record_trajectories(self, owner: str, item_ids: Sequence[str]) -> dict[str, tuple[tuple[str, int], ...]]:
+        """Resolve oldest-first trajectory chains for all stored items in ``item_ids`` in one read-only snapshot."""
+        check_owner(owner)
+        unique_ids = list(dict.fromkeys(item_ids))
+        if not unique_ids:
+            return {}
+        items = self.database.items_table
+        present: list[str] = []
+        linked: dict[int, str] = {}
+        linked_by_item: dict[str, int] = {}
+        with self.database.transaction(read_only=True) as connection:
+            for batch in batches(unique_ids):
+                rows = connection.execute(
+                    select(items.c.sequence, items.c.item_id, items.c.kind, items.c.message_field).where(
+                        items.c.owner == owner, items.c.item_id.in_(batch)
+                    )
+                ).mappings()
+                for row in rows:
+                    item_id = str(row["item_id"])
+                    present.append(item_id)
+                    if row["kind"] == "record" and row["message_field"] is not None:
+                        sequence = int(row["sequence"])
+                        linked[sequence] = item_id
+                        linked_by_item[item_id] = sequence
+            nodes: dict[int, RowMapping] = {}
+            if linked:
+                trajectory_nodes = self.database.trajectory_nodes(owner)
+                # The path query also tells which nodes have a stored item, so the number of queries does not grow
+                # with the length of a trajectory.
+                is_stored = exists().where(
+                    items.c.owner == owner, items.c.sequence == trajectory_nodes.nodes.table.c.node_sequence
+                )
+                nodes = {
+                    int(row["node_sequence"]): row
+                    for row in trajectory_nodes.paths(
+                        connection, linked, "agent_record_id", "entry_count", is_stored.label("is_stored")
+                    )
+                }
+        chains: dict[str, tuple[tuple[str, int], ...]] = {}
+        for item_id in present:
+            start = linked_by_item.get(item_id)
+            if start is None:
+                chains[item_id] = ()
+                continue
+            path: list[tuple[str, int]] = []
+            current: int | None = start
+            while current is not None:
+                node = nodes[current]
+                if node["is_stored"]:
+                    path.append((str(node["agent_record_id"]), int(node["entry_count"])))
+                parent = node["parent_sequence"]
+                current = None if parent is None else int(parent)
+            chains[item_id] = tuple(reversed(path))
+        return chains

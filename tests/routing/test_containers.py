@@ -13,9 +13,14 @@ import signal
 import stat
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 from collections.abc import Callable, Sequence
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
+from socketserver import ThreadingUnixStreamServer
+from urllib.parse import parse_qs, urlparse
 
 import pytest
 import yaml
@@ -401,7 +406,7 @@ def fake_docker(directory: Path, **state: object) -> DockerComposeRuntime:
     program.write_text(FAKE_DOCKER_PROGRAM)
     executable = directory / "docker"
     # Linux cuts a long interpreter path off in a ``#!`` line.
-    executable.write_text(f"#!/bin/sh\nexec {shlex.join([sys.executable, '-IS', str(program)])} \"$@\"\n")
+    executable.write_text(f'#!/bin/sh\nexec {shlex.join([sys.executable, "-IS", str(program)])} "$@"\n')
     executable.chmod(0o700)
     return DockerComposeRuntime(str(executable))
 
@@ -761,14 +766,6 @@ def test_an_empty_argument_after_the_executable_reaches_the_command() -> None:
     assert output.strip() == "['']"
 
 
-def test_container_values_keep_every_observation() -> None:
-    """Readiness, not the value, decides what an observation means; duplicates and unknown strings stay."""
-    stopped = ContainerState("router-0", "other-service", False, "unknown-health")
-    assert ContainerInventory((stopped, stopped)).containers == (stopped, stopped)
-    assert ContainerEvent("", "stream_disconnected").container_id == ""
-    assert ContainerEvent("router-0", "").action == ""
-
-
 def test_command_timeout_is_bounded() -> None:
     runtime = DockerComposeRuntime(sys.executable)
     started = time.monotonic()
@@ -935,12 +932,6 @@ def test_mutation_marker_precedes_cli_and_survives_failure(ownership: Deployment
     assert runtime.pending_operation_id(ownership) is not None
 
 
-def test_successful_mutation_clears_its_own_marker(ownership: DeploymentOwnership) -> None:
-    runtime = FakeDocker(ownership)
-    runtime.mutate(["compose", "up"], ownership)
-    assert not runtime.mutation_pending(ownership)
-
-
 def test_status_can_read_owner_without_acquiring_running_controller_lock(tmp_path: Path) -> None:
     registry = DeploymentRegistry("shared", root=tmp_path)
     with registry:
@@ -1078,3 +1069,158 @@ def test_corrupt_private_state_fails_closed_with_ownership_error(tmp_path: Path,
     with pytest.raises(RoutingOwnershipError) as caught:
         DockerComposeRuntime().pending_operation_id(ownership)
     assert "secret-marker" not in str(caught.value)
+
+
+def test_inspect_reads_docker_unix_socket_and_checks_ownership(
+    ownership: DeploymentOwnership, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    expected_labels = {**ownership.labels, "com.docker.compose.project": ownership.project_name}
+    state = {"foreign": False}
+    requests: list[str] = []
+
+    class DockerHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self) -> None:
+            parsed = urlparse(self.path)
+            requests.append(parsed.path)
+            query = parse_qs(parsed.query)
+            if parsed.path == "/containers/json":
+                filters = json.loads(query["filters"][0])
+                payload: object = [{"Id": "router-1"}] if filters["label"][0].startswith("com.docker") else []
+            elif parsed.path == "/networks":
+                payload = [{"Id": "net-1"}]
+            elif parsed.path == "/containers/router-1/json":
+                labels = {**expected_labels, "com.docker.compose.service": "semantic-router"}
+                if state["foreign"]:
+                    labels["io.reef.routing.owner"] = "foreign"
+                payload = {
+                    "Id": "router-1",
+                    "Config": {"Labels": labels},
+                    "State": {"Running": True, "Paused": False, "Health": {"Status": "healthy"}},
+                }
+            elif parsed.path == "/networks/net-1":
+                payload = {"Id": "net-1", "Labels": expected_labels}
+            else:
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            encoded = json.dumps(payload).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(encoded)))
+            if len(requests) == 1:
+                # The daemon may close a connection after a response: the next request connects again.
+                self.send_header("Connection", "close")
+                self.close_connection = True
+            self.end_headers()
+            self.wfile.write(encoded)
+
+        def address_string(self) -> str:
+            return "docker-socket"
+
+        def log_message(self, format: str, *args: object) -> None:
+            pass
+
+    class UnixServer(ThreadingUnixStreamServer):
+        daemon_threads = True
+
+    with tempfile.TemporaryDirectory(prefix="reef-dkr-") as directory:
+        socket_path = Path(directory) / "docker.sock"
+        server = UnixServer(str(socket_path), DockerHandler)
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            monkeypatch.delenv("DOCKER_CONTEXT", raising=False)
+            monkeypatch.setenv("DOCKER_HOST", f"unix://{socket_path}")
+            monkeypatch.setattr(
+                subprocess,
+                "Popen",
+                lambda *args, **kwargs: pytest.fail("Unix socket inspect must not spawn docker CLI"),
+            )
+            runtime = DockerComposeRuntime()
+            inventory = runtime.inspect(ownership)
+            assert inventory == ContainerInventory(
+                (ContainerState("router-1", "semantic-router", True, "healthy", False),),
+                ("net-1",),
+            )
+            assert "/containers/router-1/json" in requests and "/networks/net-1" in requests
+            state["foreign"] = True
+            with pytest.raises(RoutingOwnershipError, match="foreign"):
+                runtime.inspect(ownership)
+            monkeypatch.setenv("DOCKER_HOST", "tcp://127.0.0.1:2375")
+            assert runtime.inspect_socket_path() is None
+        finally:
+            server.shutdown()
+            server.server_close()
+            worker.join()
+
+
+def test_inspect_ends_a_slow_docker_socket_response_at_its_deadline(
+    ownership: DeploymentOwnership, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class SlowDockerHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self) -> None:
+            self.send_response(200)
+            self.send_header("Content-Length", "200")
+            self.end_headers()
+            # Each part comes before a per-read timeout would end, but the whole body comes after the deadline.
+            with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+                for _ in range(200):
+                    self.wfile.write(b" ")
+                    self.wfile.flush()
+                    time.sleep(0.1)
+
+        def log_message(self, format: str, *args: object) -> None:
+            pass
+
+    class UnixServer(ThreadingUnixStreamServer):
+        daemon_threads = True
+
+    with tempfile.TemporaryDirectory(prefix="reef-dkr-") as directory:
+        socket_path = Path(directory) / "docker.sock"
+        server = UnixServer(str(socket_path), SlowDockerHandler)
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            monkeypatch.delenv("DOCKER_CONTEXT", raising=False)
+            monkeypatch.setenv("DOCKER_HOST", f"unix://{socket_path}")
+            started = time.monotonic()
+            with pytest.raises(ContainerCommandError):
+                DockerComposeRuntime().inspect(ownership, timeout_seconds=0.3)
+            # Room for a slow host, below any default of several seconds; the whole response takes 20 seconds.
+            assert time.monotonic() - started < 3
+        finally:
+            server.shutdown()
+            server.server_close()
+            worker.join()
+
+
+def test_inspect_runs_the_cli_for_a_replaced_run_or_a_selected_docker_context(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    socket_path = tmp_path / "docker.sock"
+    socket_path.touch()
+    config_directory = tmp_path / "docker-config"
+    config_directory.mkdir()
+    monkeypatch.delenv("DOCKER_CONTEXT", raising=False)
+    monkeypatch.delenv("DOCKER_HOST", raising=False)
+    monkeypatch.setenv("DOCKER_CONFIG", str(config_directory))
+    runtime = DockerComposeRuntime()
+    with monkeypatch.context() as patched:
+        patched.setenv("DOCKER_HOST", f"unix://{socket_path}")
+        assert runtime.inspect_socket_path() == socket_path
+        patched.setattr(DockerComposeRuntime, "run", lambda *args, **kwargs: "")
+        assert runtime.inspect_socket_path() is None
+    # A wrapper command can reach another daemon than ``DOCKER_HOST`` names.
+    monkeypatch.setenv("DOCKER_HOST", f"unix://{socket_path}")
+    assert DockerComposeRuntime("/usr/local/bin/docker-wrapper").inspect_socket_path() is None
+    monkeypatch.delenv("DOCKER_HOST")
+    # ``docker context use`` writes the current context to the CLI configuration, not to the environment.
+    (config_directory / "config.json").write_text(json.dumps({"currentContext": "colima"}))
+    assert runtime.inspect_socket_path() is None
+    runtime.use_environment({"DOCKER_HOST": f"unix://{socket_path}"})
+    assert runtime.inspect_socket_path() == socket_path

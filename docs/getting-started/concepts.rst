@@ -34,12 +34,7 @@ recipe names it. A scenario without a recipe keeps its records and trains nothin
 
 You write a recipe as a **recipe directory**: a manifest, ``recipe.yml``, an image and a script. You start it on a
 scenario with ``reef recipe run``, while Reef runs. Reef then runs the script in **rounds**. A round reads the new
-reports, starts a training job when enough of them can train, and proposes a trained version to serve. `The recipe
-directory <../user-guide/recipes/recipe-directory.rst>`__ defines the format.
-
-An older form is the **recipe file**, ``recipe.yaml``. It names Python classes that Reef loads, and a scenario *mounts*
-it with ``reef scenario mount``. A few recipes, such as Reefine, have this form (`The recipe file
-<../user-guide/recipes/recipe-file.rst>`__).
+reports, starts a training job when enough of them can train, and proposes a trained version to serve. `The recipe format <../user-guide/recipes/recipe-directory.rst>`__ defines the format.
 
 4. Records and reports
 ~~~~~~~~~~~~~~~~~~~~~~
@@ -55,9 +50,9 @@ When a recipe has enough reports, Reef trains a new **version** of the model wei
 stores each version as an **artifact**, and keeps every one. **Activation** makes a version serve the next calls. Each
 response names the version that answered, in the header ``x-reef-artifact-id``.
 
-- With a recipe directory, each round decides. The recipe can have tests, a second script that evaluates the proposed
-  versions and picks one, or none. Without tests, the last proposed version serves.
-- With a recipe file, the **activation rule** decides: at once, after an evaluation, or when you choose the version.
+Each round of the recipe decides what serves. The recipe can have tests, a second script that evaluates the proposed
+versions and picks one, or none. Without tests, the last proposed version serves. You can also choose the version
+yourself at any time.
 
 Reef writes each change of a scenario's versions as a **commit**: one numbered entry in the scenario's history, such
 as a training step or an activation. The commit of a training step names the version that the step made, and says
@@ -85,38 +80,32 @@ The deployment file, ``serve.yaml`` (`The deployment file <../reference/configur
      - ``harness`` (`The harness section <../reference/configuration-harness.rst>`__)
    * - The address, the tokens, the storage
      - ``reef``, ``storage``
-   * - What recipe directories need
+   * - What the rounds of recipes need
      - ``reef.tokens``, from which Reef makes the token of each round, ``reef.recipe-sources``, where Reef keeps the
        uploaded directories, and ``reef.recipe-api-url``, where their rounds reach Reef
 
-The recipe, in one of its two forms:
+The recipe, a directory (`The recipe format <../user-guide/recipes/recipe-directory.rst>`__):
 
 .. list-table::
    :header-rows: 1
-   :widths: 24 38 38
+   :widths: 40 60
 
    * - You want to set
-     - Recipe directory
-     - Recipe file
+     - Where
    * - The model of a new scenario
      - ``--model`` of ``reef recipe run``
-     - ``model`` (`The model <../user-guide/recipes/recipe-file.rst#the-model>`__)
    * - Which reports train, and how many make one job
      - The script of the rounds, with the values of ``config`` in ``recipe.yml``
-     - ``recipe.samples``, ``recipe.jobs``
+   * - What a report must hold
+     - The JSON Schema that ``report`` in ``recipe.yml`` names
    * - The training algorithm
      - ``objective`` of the script's ``train`` call. ``permissions.objectives`` lists the ones that it may use.
-     - ``recipe.config.job-parameters.objective`` for weights, ``recipe.config.evolution.method`` for a harness, or
-       the recipe class
    * - The options of the training algorithm
      - ``parameters`` of the script's ``train`` call. ``minimal`` reads them from ``config.job_parameters``.
-     - ``algorithm_options`` beside ``objective``, ``recipe.algorithm``, or ``recipe.config.evolution.method.config``
+   * - When a job starts
+     - The script
    * - When a new version serves
      - The script, and the tests when the recipe has them
-     - ``activation``
-   * - Whether jobs start on their own or by request
-     - The script
-     - ``recipe.config.training-mode``
 
 Your code and the HTTP API, while Reef runs:
 
@@ -130,8 +119,9 @@ Your code and the HTTP API, while Reef runs:
      - The report (`POST /reef/report <../reference/http-api-records.rst#post-reef-report>`__)
    * - Which version serves now
      - ``served`` in `POST .../update <../reference/http-api-scenarios.rst#post-reef-scenarios-scenario-update>`__
-   * - Another activation rule than the one of the recipe file
-     - ``activation`` in the same request
+   * - When the version of a job that you request yourself serves
+     - The activation rule, ``activation`` in the same request
+       (`Hold new versions back <../user-guide/operate.rst#hold-new-versions-back>`__)
 
 The smallest complete example
 -----------------------------

@@ -21,7 +21,7 @@ from reef.control.recipe.sources import (
     check_source_digest,
     unpack_source,
 )
-from reef.core.recipe_rounds.manifest import RecipeManifest, RecipeManifestError, read_recipe_manifest
+from reef.core.recipe_rounds.manifest import NO_TARGET, RecipeManifest, RecipeManifestError, read_recipe_manifest
 from reef.core.recipe_rounds.report_schema import read_report_schema
 from reef.core.values import deep_merge
 from reef.protocol.base import JsonValue, object_copy
@@ -39,11 +39,25 @@ class RecipeDirectory:
     report_schema: dict[str, JsonValue] | None
 
 
+def check_isolated(directory: Path, manifest: RecipeManifest) -> None:
+    """Raise ``RecipeConfigError`` when the recipe in ``directory`` cannot run where each round has a sandbox of its own
+    (``reef.execution.sandbox.round_machine.MachineTrials``): such a round gets no secrets, and has one environment."""
+    reason = None
+    if manifest.src.secrets:
+        reason = f"gets no secrets, and src.secrets names {sorted(manifest.src.secrets)}"
+    elif (directory / "environment" / "docker-compose.yaml").exists():
+        reason = "builds environment/Dockerfile only: remove environment/docker-compose.yaml"
+    if reason is not None:
+        raise RecipeConfigError(f"sandbox.recipe-rounds runs each round in a sandbox of its own, which {reason}")
+
+
 def read_recipe_directory(
     source: object,
     config: object,
     sources: RecipeSources,
     components: Mapping[str, frozenset[str] | None],
+    *,
+    isolated: bool = False,
 ) -> RecipeDirectory:
     """The checked recipe directory in the recipe source ``source``, with ``config`` merged into its manifest's config.
 
@@ -52,10 +66,10 @@ def read_recipe_directory(
     ``recipe.yml`` at its top (``read_recipe_manifest``) and a report schema that Reef can check
     (``read_report_schema``); the manifest's ``config`` has each top-level key of ``config``
     (``check_config_keys``); ``components``, the components that the deployment declares, holds the manifest's
-    ``target``; and each objective of ``permissions.objectives`` is a built-in name of the
-    backend that trains the target: ``components`` maps each component to its backend's names
+    ``target``, or the recipe changes none (``NO_TARGET``); and each objective of ``permissions.objectives`` is a
+    built-in name of the backend that trains the target: ``components`` maps each component to its backend's names
     (``TrainingBackendFacts.builtin_algorithms``), or to None for a backend that checks each job's objective itself.
-    Raise ``RecipeConfigError`` for a failed check.
+    With ``isolated``, each round runs in a sandbox of its own, and the recipe can run there (``check_isolated``). Raise ``RecipeConfigError`` for a failed check.
     """
     if not isinstance(config, Mapping):
         raise RecipeConfigError("the config of a recipe run is an object")
@@ -74,15 +88,18 @@ def read_recipe_directory(
             unpack_source(data, Path(directory))
             manifest = read_recipe_manifest(Path(directory))
             report_schema = read_report_schema(Path(directory), manifest)
+            if isolated:
+                check_isolated(Path(directory), manifest)
         except (RecipeSourceError, RecipeManifestError) as exc:
             raise RecipeConfigError(f"recipe source {digest}: {exc}") from exc
     check_config_keys(manifest, config)
-    if manifest.target not in components:
+    # A recipe that changes no component runs on every deployment.
+    if manifest.target != NO_TARGET and manifest.target not in components:
         raise RecipeConfigError(
             f"the recipe trains the {manifest.target} component, which the deployment does not declare: it declares "
             f"{sorted(components)}"
         )
-    builtin_objectives = components[manifest.target]
+    builtin_objectives = components.get(manifest.target)
     if builtin_objectives is not None:
         missing = sorted(set(manifest.permissions.objectives) - builtin_objectives)
         if missing:

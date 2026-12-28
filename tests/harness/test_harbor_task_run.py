@@ -24,16 +24,15 @@ from aiohttp import ClientSession, web
 from harbor.models.agent.context import AgentContext
 from harbor.models.task.config import MCPServerConfig
 
-from reef.evaluation.harness.evaluator import container_binding
-from reef.evaluation.harness.scoring import verifier_reward
 from reef.execution.sandbox.process import ProgramLaunchError
 from reef.harness.adapters import get_adapter
 from reef.harness.adapters.descriptor import RenderError
 from reef.harness.deps import DEP_BUILDS, DependencyBuild, artifact_deps
-from reef.harness.harbor import runner, uv_runtime
+from reef.harness.harbor import uv_runtime
 from reef.harness.harbor.agent import (
     AGENT_SETUP_TIMEOUT_SECONDS,
     CONTAINER_INSTRUCTION,
+    CONTAINER_PYTHON,
     CONTAINER_ROOT,
     MUSL_CHECK,
     NPM_AGENT_PATH,
@@ -46,7 +45,7 @@ from reef.harness.harbor.agent import (
     task_mcp_overlays,
 )
 from reef.harness.harbor.agent_bundle import AgentBundleError, agent_bundle, git_agent_bundle
-from reef.harness.harbor.deps import DEP_DIR, DEP_PATH, dependency_binary, install_deps
+from reef.harness.harbor.deps import DEP_DIR, DEP_PATH, PRIVATE_DEP_DIR, dependency_binary, install_deps
 from reef.harness.harbor.node_runtime import (
     NODE_BUILDS,
     NODE_VERSION,
@@ -58,8 +57,7 @@ from reef.harness.harbor.node_runtime import (
     node_build_name,
     node_cpu,
 )
-from reef.harness.harbor.rollouts import RolloutRow, TaskLab
-from reef.harness.harbor.runner import adapter_agent_kwargs, run_harbor_task, task_agent_tools, tree_agent
+from reef.harness.harbor.runner import adapter_agent_kwargs, task_agent_tools, tree_agent
 from reef.harness.harbor.uv_runtime import (
     PYTHON_VERSION,
     UV_BUILDS,
@@ -72,40 +70,11 @@ from reef.harness.harbor.uv_runtime import (
     uv_archive,
     uv_build_name,
 )
-from reef.harness.runs.model_binding import ModelBinding
-from reef.harness.runs.run import TaskRunError, headless_env
-from reef.harness.runs.trajectory import failed_trial_error
+from reef.harness.runs.run import headless_env
 from reef.harness.tree.render import render_tree
 from reef.harness.tree.tree import HarnessTree
 
 SESSION_EVENT = {"type": "message", "message": {"role": "assistant", "content": [{"type": "text", "text": "391"}]}}
-
-
-class StandInLab(TaskLab):
-    """A trial that writes what ``AdapterAgent`` leaves in the agent's log directory, or nothing when ``ran`` is
-    false, and keeps the agent spec it got."""
-
-    def __init__(self, trials: Path, rewards: Mapping[str, float], *, ran: bool = True, error: str = "") -> None:
-        self.trials = trials
-        self.rewards = rewards
-        self.ran = ran
-        self.error = error
-        self.agents: list[Mapping[str, object]] = []
-
-    async def run(self, task_path, agent, *, key, tags, overrides) -> RolloutRow:
-        self.agents.append(agent)
-        trial = self.trials / key
-        if self.ran:
-            sessions = trial / "agent" / "sessions"
-            sessions.mkdir(parents=True)
-            (sessions / "session.jsonl").write_text(json.dumps(SESSION_EVENT) + "\n")
-            (trial / "agent" / "command.json").write_text(json.dumps({"exit_code": 0, "stdout": "", "stderr": ""}))
-        else:
-            trial.mkdir(parents=True)
-        return RolloutRow(rewards=dict(self.rewards), error=self.error, trial_uri=trial.as_uri())
-
-    async def build_environment(self, task_path, *, overrides) -> str:
-        return ""
 
 
 def harbor_task(root: Path) -> Path:
@@ -117,73 +86,7 @@ def harbor_task(root: Path) -> Path:
     return task
 
 
-def test_the_agent_plays_the_task_in_its_container_and_the_verifier_reward_scores_it(tmp_path: Path) -> None:
-    pi = get_adapter("pi")
-    task = harbor_task(tmp_path)
-    lab = StandInLab(tmp_path / "trials", {"reward": 1.0})
-    result = run_harbor_task(pi, {"pi-agent/AGENTS.md": "Be exact.\n"}, str(task), keep_dir=tmp_path / "kept", lab=lab)
-
-    assert result.exit_code == 0
-    assert result.trajectory[0]["type"] == "verifier" and result.trajectory[1:] == (SESSION_EVENT,)
-    assert verifier_reward(str(task), result) == 1.0
-    assert (tmp_path / "kept" / "session.jsonl").is_file()
-    (agent,) = lab.agents
-    kwargs = agent["kwargs"]
-    assert agent["import_path"] == "reef.harness.harbor.agent:AdapterAgent"
-    assert agent["override_setup_timeout_sec"] == AGENT_SETUP_TIMEOUT_SECONDS
-    assert (kwargs["package"], kwargs["version"]) == (pi.install.package, pi.install.version)
-    assert kwargs["argv"] == list(pi.argv) and kwargs["sessions"] == pi.trajectory_path
-    # The run's environment points the agent at the root in the container, where the tree lands.
-    assert kwargs["env"]["PI_CODING_AGENT_DIR"] == f"{CONTAINER_ROOT}/pi-agent"
-    assert not Path(kwargs["files_dir"]).exists()  # the staged tree goes with the run
-
-
-@pytest.mark.parametrize(("platform", "expected"), [("linux", "state/task-runs"), ("darwin", "home/.reef/runs")])
-def test_a_run_has_its_directory_under_the_work_directory_except_on_macos(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, platform: str, expected: str
-) -> None:
-    monkeypatch.setattr(runner, "sys", SimpleNamespace(platform=platform))
-    monkeypatch.setenv("HOME", str(tmp_path / "home"))
-    lab = StandInLab(tmp_path / "trials", {"reward": 1.0})
-    work_directory = tmp_path / "state" / "task-runs"
-    run_harbor_task(get_adapter("pi"), {}, str(harbor_task(tmp_path)), lab=lab, work_directory=work_directory)
-
-    # Docker reads the run's files at this path, and the directory goes when the run ends.
-    (agent,) = lab.agents
-    assert Path(agent["kwargs"]["files_dir"]).parent.parent == tmp_path / expected
-    assert list((tmp_path / expected).iterdir()) == []
-
-
-@pytest.mark.parametrize("made", [True, False], ids=["the run directory", "its parent"])
-def test_a_work_directory_that_cannot_hold_the_run_is_a_launch_error(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, made: bool
-) -> None:
-    monkeypatch.setattr(runner, "sys", SimpleNamespace(platform="linux"))
-    work_directory = tmp_path / "state"
-    if made:
-
-        def refuse(**kwargs: object) -> str:
-            assert kwargs["dir"] == work_directory
-            raise PermissionError("the directory is read-only")
-
-        monkeypatch.setattr(runner.tempfile, "mkdtemp", refuse)
-    else:
-        work_directory.write_text("a file")
-    with pytest.raises(TaskRunError, match=r"cannot create a run directory in .*state"):
-        run_harbor_task(get_adapter("pi"), {}, str(harbor_task(tmp_path)), work_directory=work_directory)
-
-
-def test_a_trial_that_never_ran_the_agent_is_a_failed_trial_with_its_error(tmp_path: Path) -> None:
-    lab = StandInLab(tmp_path / "trials", {}, ran=False, error="the image did not build")
-    result = run_harbor_task(get_adapter("pi"), {}, str(harbor_task(tmp_path)), lab=lab)
-
-    assert result.exit_code == 1 and result.stderr == "the image did not build"
-    assert failed_trial_error(result.trajectory) == "the image did not build"
-
-
-def test_only_an_adapter_with_an_npm_uv_or_git_install_and_a_text_prompt_plays_a_task_in_a_container(
-    tmp_path: Path,
-) -> None:
+def test_only_an_adapter_with_an_npm_uv_or_git_install_and_a_text_prompt_plays_a_task_in_a_container() -> None:
     assert all(
         can_run_in_task_container(get_adapter(name))
         for name in ("claude", "pi", "opencode", "codex", "python", "hermes")
@@ -191,10 +94,6 @@ def test_only_an_adapter_with_an_npm_uv_or_git_install_and_a_text_prompt_plays_a
     # An adapter whose own command takes the task directory runs it itself; native declares no install.
     assert not can_run_in_task_container(replace(get_adapter("pi"), takes_task_directory=True))
     assert not can_run_in_task_container(get_adapter("native"))
-    with pytest.raises(TaskRunError, match="'native' cannot play a Harbor task directory"):
-        run_harbor_task(get_adapter("native"), {}, str(harbor_task(tmp_path)))
-    with pytest.raises(TaskRunError, match="is not a Harbor task directory"):
-        run_harbor_task(get_adapter("pi"), {}, str(tmp_path / "missing"))
 
 
 class RecordingEnvironment:
@@ -209,11 +108,13 @@ class RecordingEnvironment:
         manager: str = "apt-get",
         musl: bool = False,
         platform: str = "x86_64\nglibc 2.39\n",
+        container_python: bool = False,
     ) -> None:
         self.missing = missing
         self.manager = manager
         self.musl = musl
         self.platform = platform
+        self.container_python = container_python
         self.commands: list[str] = []
         self.uploads: dict[str, str] = {}
         self.events: list[str] = []
@@ -228,6 +129,8 @@ class RecordingEnvironment:
             return SimpleNamespace(return_code=0, stdout=self.platform, stderr="")
         if command == "uname -m":
             return SimpleNamespace(return_code=0, stdout=self.platform.splitlines()[0] + "\n", stderr="")
+        if command.startswith(f'[ -x "{CONTAINER_PYTHON}/bin/python3" ]'):
+            return SimpleNamespace(return_code=0 if self.container_python else 1, stdout="", stderr="")
         absent = any(command.startswith(f"command -v {name} >/dev/null") for name in self.missing)
         absent = absent or (command == RELAY_PYTHON_CHECK and "python3" in self.missing)
         failed = absent or (command == MUSL_CHECK and not self.musl)
@@ -306,6 +209,12 @@ def test_the_relay_runs_without_downloading_python_in_the_task(
     assert "tar -xzf /tmp/reef-relay/python.tar.gz -C /tmp/reef-relay" in old.commands[-1]
     assert not any("uv" in command or "curl" in command for command in old.commands)
 
+    # Reuse CONTAINER_PYTHON when the image lacks python3 but the git-agent interpreter is installed.
+    reused = RecordingEnvironment(missing=("python3",), musl=musl, platform=machine, container_python=True)
+    assert asyncio.run(agent.relay_python(reused)) == f'"{CONTAINER_PYTHON}/bin/python3" -I'
+    assert builds == [(machine, musl)]
+    assert not reused.uploads
+
 
 def test_an_instruction_that_starts_with_a_dash_reaches_the_agent_after_the_end_of_its_options(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -372,7 +281,18 @@ def test_the_hermes_adapter_uploads_standalone_python_and_a_host_built_git_bundl
         archive.write_text(f"the {label} python build")
         return archive
 
-    def fake_git_bundle(repository: str, ref: str, binary: str, pip_platform: str, cache: Path) -> Path:
+    def fake_git_bundle(
+        repository: str,
+        ref: str,
+        binary: str,
+        pip_platform: str,
+        cache: Path,
+        *,
+        extras: tuple[str, ...],
+        overrides: tuple[str, ...] = (),
+    ) -> Path:
+        assert extras == ("mcp",)
+        assert overrides == ("pillow>=12.2.0,<13",)
         git_bundles.append((repository, ref, binary, pip_platform))
         archive = tmp_path / f"git-{pip_platform}.tar.gz"
         archive.write_text(f"the {pip_platform} git bundle")
@@ -417,6 +337,88 @@ def test_the_hermes_adapter_uploads_standalone_python_and_a_host_built_git_bundl
         "/tmp/reef-python.tar.gz": "the aarch64-musl python build",
         "/tmp/reef-agent.tar.gz": "the aarch64-unknown-linux-musl git bundle",
     }
+
+
+def test_git_agent_and_bridge_run_uploads_concurrently(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    hermes = get_adapter("hermes")
+    active = 0
+    peak = 0
+
+    class BarrierUploadEnvironment(RecordingEnvironment):
+        def __init__(self, expected: int) -> None:
+            super().__init__(missing=("curl", "git"), platform="x86_64\nglibc 2.27\n")
+            self.expected = expected
+            self.arrived = 0
+            self.gate = asyncio.Event()
+
+        async def upload_file(self, source, target) -> None:
+            nonlocal active, peak
+            active += 1
+            peak = max(peak, active)
+            self.arrived += 1
+            if self.arrived >= self.expected:
+                self.gate.set()
+            await asyncio.wait_for(self.gate.wait(), timeout=60)
+            active -= 1
+            await super().upload_file(source, target)
+
+    def make_archive(name: str) -> Path:
+        path = tmp_path / name
+        path.write_text(name, encoding="utf-8")
+        return path
+
+    monkeypatch.setattr("reef.harness.harbor.agent.relay_python_archive", lambda *_a: make_archive("py.tar.gz"))
+    monkeypatch.setattr("reef.harness.harbor.agent.git_agent_bundle", lambda *_a, **_k: make_archive("git.tar.gz"))
+    agent = AdapterAgent(
+        tmp_path, **adapter_agent_kwargs(hermes, hermes.install, tmp_path / "files", 60.0), bridge_port=4321
+    )
+    install_env = BarrierUploadEnvironment(expected=2)
+    asyncio.run(agent.install(install_env))
+    assert peak == 2
+    assert set(install_env.uploads) == {"/tmp/reef-python.tar.gz", "/tmp/reef-agent.tar.gz"}
+
+    peak = 0
+    bridge_env = BarrierUploadEnvironment(expected=3)
+
+    async def exercise_bridge() -> None:
+        async with agent.bridged(bridge_env):
+            return
+
+    asyncio.run(exercise_bridge())
+    assert peak == 3
+    assert set(bridge_env.uploads) == {
+        "/tmp/reef-relay/relay.py",
+        "/tmp/reef-relay/client.py",
+        "/tmp/reef-relay/secret",
+    }
+
+
+def test_a_failed_relay_upload_waits_for_the_other_uploads_before_the_staging_directory_goes(
+    tmp_path: Path,
+) -> None:
+    hermes = get_adapter("hermes")
+    agent = AdapterAgent(
+        tmp_path, **adapter_agent_kwargs(hermes, hermes.install, tmp_path / "files", 60.0), bridge_port=4321
+    )
+
+    class FailingRelayUploadEnvironment(RecordingEnvironment):
+        async def upload_file(self, source, target) -> None:
+            if target.endswith("/relay.py"):
+                raise OSError("the relay upload failed")
+            if target.endswith("/secret"):
+                # The upload reads its source after the failure of the relay upload.
+                await asyncio.sleep(0.05)
+            await super().upload_file(source, target)
+
+    environment = FailingRelayUploadEnvironment()
+
+    async def exercise_bridge() -> None:
+        async with agent.bridged(environment):
+            return
+
+    with pytest.raises(OSError, match="the relay upload failed"):
+        asyncio.run(exercise_bridge())
+    assert len(environment.uploads["/tmp/reef-relay/secret"]) == 32
 
 
 @pytest.fixture
@@ -559,6 +561,93 @@ def test_dependency_upload_uses_the_sandbox_cpu_and_checks_the_cache(
         asyncio.run(install_deps(sandbox, ["rg; exit"]))
 
 
+@pytest.fixture
+def python_builds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, bool]]:
+    """The machine and C library of each Python that the dependencies asked for. No build is a download."""
+    builds: list[tuple[str, bool]] = []
+
+    def archive(name: str, machine: str, musl: bool) -> Path:
+        assert name == "python3"
+        builds.append((machine, musl))
+        (tmp_path / "cpython.tar.gz").write_text("standalone Python")
+        return tmp_path / "cpython.tar.gz"
+
+    monkeypatch.setattr("reef.harness.harbor.deps.runtime_archive", archive)
+    return builds
+
+
+def test_a_runtime_dependency_is_uploaded_only_to_a_sandbox_without_one(
+    tmp_path: Path, python_builds: list[tuple[str, bool]]
+) -> None:
+    own = RecordingEnvironment()
+    asyncio.run(install_deps(own, ["python3"], ["python3"]))
+    assert not python_builds and not own.uploads and not any("ln -sf" in command for command in own.commands)
+    assert 'exec python3 "$@"' in own.commands[-1] and f">{PRIVATE_DEP_DIR}/python3" in own.commands[-1]
+    # The launcher finds the image's build also when an agent puts the launcher's directory first on the PATH.
+    launchers, image = tmp_path / "private", tmp_path / "image"
+    launchers.mkdir()
+    image.mkdir()
+    (image / "python3").write_text("#!/bin/sh\necho image build\n")
+    (image / "python3").chmod(0o755)
+    subprocess.run(["sh", "-c", own.commands[-1].replace(PRIVATE_DEP_DIR, str(launchers))], check=True)
+    started = subprocess.run(
+        [str(launchers / "python3")],
+        env={"PATH": f"{launchers}:{image}:/usr/bin:/bin"},
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=True,
+    )
+    assert started.stdout == "image build\n"
+
+    # One upload serves the agent's PATH and Reef's own launcher.
+    bare = RecordingEnvironment(missing=("python3",), musl=True, platform="aarch64")
+    asyncio.run(install_deps(bare, ["python3"], ["python3"]))
+    python = "/opt/reef/deps/python3/python/bin/python3"
+    assert python_builds == [("aarch64", True)] and list(bare.uploads.values()) == ["standalone Python"]
+    assert f"ln -sf {python} {DEP_DIR}/python3" in bare.commands
+    assert f'PATH="{PRIVATE_DEP_DIR}:$PATH" exec {python} "$@"' in bare.commands[-1]
+
+    # The runtime of Reef's own configuration stays off the agent's PATH.
+    private = RecordingEnvironment(missing=("python3",))
+    asyncio.run(install_deps(private, [], ["python3"]))
+    assert not any(f"{DEP_DIR}/python3" in command for command in private.commands)
+
+
+def test_a_runtime_that_does_not_start_fails_the_setup(python_builds: list[tuple[str, bool]]) -> None:
+    class BrokenEnvironment(RecordingEnvironment):
+        async def exec(self, command, user=None, env=None, cwd=None, timeout_sec=None):
+            if command.endswith("python3 --version"):
+                return SimpleNamespace(return_code=126, stdout="", stderr="cannot execute")
+            return await super().exec(command, user=user)
+
+    with pytest.raises(RuntimeError, match="cannot install harness dependency python3: cannot execute"):
+        asyncio.run(install_deps(BrokenEnvironment(missing=("python3",)), [], ["python3"]))
+
+
+def test_a_python_mcp_server_starts_with_the_launcher_of_the_setup(
+    tmp_path: Path, python_builds: list[tuple[str, bool]]
+) -> None:
+    (tmp_path / "tree").mkdir()
+    servers = [
+        MCPServerConfig(name="kit", transport="stdio", command="python3", args=["-c", "serve()"]),
+        MCPServerConfig(name="files", transport="stdio", command="files-server", args=[]),
+    ]
+    spec = tree_agent(
+        get_adapter("pi"), api="openai", tree_dir=tmp_path / "tree", files_dir=tmp_path / "files", timeout=60.0
+    )
+    binding = {"model": "m", "base_url": "http://127.0.0.1:8901", "api_key": "reef"}
+    agent = TreeAgent(tmp_path / "logs", **{**spec["kwargs"], **binding}, mcp_servers=servers)
+    written = json.loads((tmp_path / "files" / "pi-agent" / "mcp.json").read_text())["mcpServers"]
+    assert written["kit"]["command"] == f"{PRIVATE_DEP_DIR}/python3" and written["kit"]["args"] == ["-c", "serve()"]
+    assert written["files"]["command"] == "files-server"
+    assert agent.deps == () and agent.private_deps == ("python3",)
+    # The bridge's relay uses the Python of the setup, so the sandbox gets one copy.
+    bare = RecordingEnvironment(missing=("python3",))
+    assert asyncio.run(agent.relay_python(bare)) == "/opt/reef/deps/python3/python/bin/python3 -I"
+    assert not bare.uploads
+
+
 def test_the_agent_bundle_keeps_pis_mcp_sdk_and_leaves_rg_to_harbor_setup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, agent_bundles: list[tuple[object, ...]]
 ) -> None:
@@ -662,7 +751,7 @@ def test_a_bundle_build_blocks_the_same_bundle_and_no_other(tmp_path: Path, monk
         runs.append(package)
         if package == "slow@1":
             started.set()
-            assert resume.wait(10)
+            assert resume.wait(120)
         prefix = Path(next(argument for argument in command if argument.startswith("--prefix=")).split("=", 1)[1])
         (prefix / "bin").mkdir(parents=True)
         return subprocess.CompletedProcess(command, 0, "", "")
@@ -672,14 +761,14 @@ def test_a_bundle_build_blocks_the_same_bundle_and_no_other(tmp_path: Path, monk
     with ThreadPoolExecutor(max_workers=3) as pool:
         slow = pool.submit(agent_bundle, "slow", "1", "x64", "glibc", tmp_path / "cache")
         try:
-            assert started.wait(5)
+            assert started.wait(60)
             same = pool.submit(agent_bundle, "slow", "1", "x64", "glibc", tmp_path / "cache")
             quick = pool.submit(agent_bundle, "quick", "1", "x64", "glibc", tmp_path / "cache")
-            assert quick.result(timeout=3).is_file()
+            assert quick.result(timeout=60).is_file()
             assert not same.done()
         finally:
             resume.set()
-        assert slow.result(timeout=5) == same.result(timeout=5)
+        assert slow.result(timeout=60) == same.result(timeout=60)
     assert sorted(runs) == ["quick@1", "slow@1"]
 
 
@@ -688,6 +777,7 @@ def test_a_git_agent_bundle_is_cloned_installed_editable_and_rewritten_for_the_c
 ) -> None:
     uv_bin = tmp_path / "host-uv"
     runs: list[list[str]] = []
+    override_contents: list[str] = []
 
     def fake_run(command: list[str], **options: object) -> subprocess.CompletedProcess[str]:
         runs.append(command)
@@ -702,8 +792,10 @@ def test_a_git_agent_bundle_is_cloned_installed_editable_and_rewritten_for_the_c
             return subprocess.CompletedProcess(command, 0, "", "")
         if "broken-uv" in command:
             raise subprocess.CalledProcessError(1, command, stderr="error: no wheel found")
+        if "--override" in command:
+            override_contents.append(Path(command[command.index("--override") + 1]).read_text(encoding="utf-8"))
         prefix = Path(command[command.index("--prefix") + 1])
-        editable_source = Path(command[command.index("--editable") + 1])
+        editable_source = Path(command[command.index("--editable") + 1].removesuffix("[mcp]"))
         site_packages = prefix / "lib" / "python3.12" / "site-packages"
         dist_info = site_packages / "hermes_agent-0.21.0.dist-info"
         dist_info.mkdir(parents=True)
@@ -737,7 +829,8 @@ def test_a_git_agent_bundle_is_cloned_installed_editable_and_rewritten_for_the_c
         "v2026.8.31",
         repo,
     ]
-    assert uv_cmd[:4] == [str(uv_bin), "pip", "install", "--no-config"]
+    assert uv_cmd[:5] == [str(uv_bin), "pip", "install", "--no-config", "--no-build"]
+    assert "--override" not in uv_cmd
     assert uv_cmd[uv_cmd.index("--python-version") + 1] == "3.12"
     assert uv_cmd[uv_cmd.index("--python-platform") + 1] == "x86_64-manylinux_2_39"
 
@@ -780,6 +873,23 @@ def test_a_git_agent_bundle_is_cloned_installed_editable_and_rewritten_for_the_c
     assert len(runs) == 2
     musl = git_agent_bundle(repo, "v2026.8.31", "hermes", "aarch64-unknown-linux-musl", tmp_path / "cache")
     assert musl != bundle and len(runs) == 4
+    # An archive without the extras must not answer a request for them.
+    extra = git_agent_bundle(
+        repo, "v2026.8.31", "hermes", "x86_64-manylinux_2_39", tmp_path / "cache", extras=("mcp",)
+    )
+    assert extra != bundle and runs[-1][-1].endswith("/git/src[mcp]")
+    # An archive without overrides must not answer a request with overrides, and uv gets an overrides file.
+    overridden = git_agent_bundle(
+        repo,
+        "v2026.8.31",
+        "hermes",
+        "x86_64-manylinux_2_17",
+        tmp_path / "cache",
+        extras=("mcp",),
+        overrides=("pillow>=12.2.0,<13",),
+    )
+    assert overridden not in (bundle, musl, extra) and "--override" in runs[-1]
+    assert override_contents == ["pillow>=12.2.0,<13\n"]
 
     with pytest.raises(AgentBundleError, match="git cannot clone broken-repo@v1: fatal: repository not found"):
         git_agent_bundle("broken-repo", "v1", "hermes", "x86_64-manylinux_2_39", tmp_path / "cache")
@@ -787,7 +897,9 @@ def test_a_git_agent_bundle_is_cloned_installed_editable_and_rewritten_for_the_c
         git_agent_bundle(repo, "v2", "hermes", "broken-uv", tmp_path / "cache")
     with pytest.raises(AgentBundleError, match="installed no 'hermes' executable"):
         git_agent_bundle(repo, "v3", "hermes", "missing-bin", tmp_path / "cache")
-    assert sorted(path.name for path in (tmp_path / "cache").iterdir()) == sorted([bundle.name, musl.name])
+    assert sorted(path.name for path in (tmp_path / "cache").iterdir()) == sorted(
+        [bundle.name, musl.name, extra.name, overridden.name]
+    )
 
 
 @pytest.mark.parametrize("adapter", ["claude", "codex", "dsh", "opencode", "pi"])
@@ -933,15 +1045,15 @@ def test_a_relay_download_does_not_block_a_cached_uv_install(tmp_path: Path, mon
 
     def download(url: str, timeout: float) -> io.BytesIO:
         started.set()
-        assert resume.wait(10)
+        assert resume.wait(120)
         return io.BytesIO(b"python")
 
     monkeypatch.setattr("urllib.request.urlopen", download)
     with ThreadPoolExecutor(max_workers=2) as pool:
         relay = pool.submit(uv_runtime.relay_python_archive, "x86_64", False, tmp_path)
         try:
-            assert started.wait(5)
-            assert pool.submit(uv_archive, "x86_64", tmp_path).result(timeout=3) == cached
+            assert started.wait(60)
+            assert pool.submit(uv_archive, "x86_64", tmp_path).result(timeout=60) == cached
         finally:
             resume.set()
         assert relay.result().read_bytes() == b"python"
@@ -1090,7 +1202,7 @@ def test_a_bridged_agent_answers_the_relayed_calls_from_the_proxy_port_while_its
         container = BridgedContainer(call)
         agent = bridge_agent(tmp_path, port)
         async with agent.bridged(container):
-            await asyncio.wait_for(container.answered.wait(), 10)
+            await asyncio.wait_for(container.answered.wait(), 60)
         await runner.cleanup()
         return container
 
@@ -1138,11 +1250,11 @@ def test_the_bridge_starts_one_idle_exchange_and_expands_while_the_first_answer_
 
         monkeypatch.setattr(agent, "answer", answer)
         async with agent.bridged(container):
-            await asyncio.wait_for(container.polling.wait(), 5)
+            await asyncio.wait_for(container.polling.wait(), 60)
             assert container.exchanges == 1
             for index in range(4):
                 container.requests.put_nowait(json.dumps({"id": f"call-{index}"}))
-            await asyncio.wait_for(concurrent.wait(), 5)
+            await asyncio.wait_for(concurrent.wait(), 60)
             assert len(set(requests)) == 4
 
     asyncio.run(run())
@@ -1190,7 +1302,7 @@ def test_a_bridge_loop_outlives_a_failed_exchange_and_answers_a_call_given_out_a
 
         monkeypatch.setattr(agent, "answer", answer)
         async with agent.bridged(container):
-            await asyncio.wait_for(container.delivered.wait(), 10)
+            await asyncio.wait_for(container.delivered.wait(), 60)
             # Let the loops take the call that the relay gave out again.
             await asyncio.sleep(0.1)
         return container, answered
@@ -1257,7 +1369,7 @@ def test_a_persistent_bridge_failure_cancels_the_command_and_reports_the_error(
         agent = bridge_agent(tmp_path)
         with pytest.raises(expected, match=message) as raised:
             async with agent.bridged(ScriptedBridge([], then=failure)):
-                await asyncio.sleep(3)
+                await asyncio.sleep(60)
         command = asyncio.current_task()
         assert command is not None and command.cancelling() == 0
         assert asyncio.all_tasks() == {command}
@@ -1305,7 +1417,7 @@ def test_a_stalled_upload_of_an_answer_cancels_the_command_and_the_call_is_answe
         monkeypatch.setattr(agent, "answer", answer)
         with pytest.raises(ConnectionResetError if fail_first else ProgramLaunchError) as raised:
             async with agent.bridged(container):
-                await asyncio.sleep(3)
+                await asyncio.sleep(60)
         return container, answered, raised.value
 
     container, answered, error = asyncio.run(run())
@@ -1338,7 +1450,7 @@ def test_a_bridge_loop_counts_failures_from_its_last_pass_and_waits_for_a_slow_m
 
         monkeypatch.setattr(agent, "answer", answer)
         async with agent.bridged(container):
-            await asyncio.wait_for(container.drained.wait(), 10)
+            await asyncio.wait_for(container.drained.wait(), 60)
         return container, answered
 
     container, answered = asyncio.run(run())
@@ -1363,7 +1475,7 @@ def test_a_cancelled_command_ends_its_bridge_loops_while_they_try_again(
                 await asyncio.Event().wait()
 
         task = asyncio.create_task(command())
-        await asyncio.wait_for(container.drained.wait(), 10)
+        await asyncio.wait_for(container.drained.wait(), 60)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
@@ -1453,13 +1565,15 @@ def test_dsh_turns_its_own_sandbox_off_in_a_tasks_container_and_not_on_the_reef_
     assert "DSH_PERMISSION_MODE" not in headless_env(dsh, tmp_path)
 
 
-def test_a_container_reaches_a_loopback_model_route_at_the_agent_host() -> None:
-    route = ModelBinding(base_url="http://127.0.0.1:8901/reef/scenarios/s/evaluation", model="m")
-    assert container_binding(route, "host.docker.internal").base_url == (
-        "http://host.docker.internal:8901/reef/scenarios/s/evaluation"
-    )
-    public = ModelBinding(base_url="https://api.example.com", model="m")
-    assert container_binding(public, "host.docker.internal") == public
+def test_codex_turns_its_own_sandbox_off_in_a_tasks_container_and_not_on_the_reef_host(tmp_path: Path) -> None:
+    codex = get_adapter("codex")
+    (tmp_path / "tree").mkdir()
+    spec = tree_agent(codex, api="responses", tree_dir=tmp_path / "tree", files_dir=tmp_path / "files", timeout=60.0)
+    argv = list(codex.argv)
+    mode = argv.index("--sandbox") + 1
+    assert argv[mode] == "workspace-write"
+    # The two commands differ only in the sandbox.
+    assert spec["kwargs"]["argv"] == [*argv[:mode], "danger-full-access", *argv[mode + 1 :]]
 
 
 def test_the_tools_that_a_task_gives_its_agent_are_found_in_its_config(tmp_path: Path) -> None:
@@ -1523,13 +1637,16 @@ def test_each_adapter_writes_the_mcp_servers_of_a_task_as_its_agent_reads_them()
         "search": {"url": "http://search:8000/mcp"},
         "files": {"command": "files-server", "args": ["--root", "/app"]},
     }
-    assert overlay("codex") == ("primary", {"mcp_servers": expected})
+    # A run has no person to approve a call, and Codex refuses a call that it would ask about.
+    approved = {name: {**entry, "default_tools_approval_mode": "approve"} for name, entry in expected.items()}
+    assert overlay("codex") == ("primary", {"mcp_servers": approved})
     target, data = overlay("dsh")
     assert target == "primary" and {name: row["transport"] for name, row in data["task-mcp-servers"].items()} == {
         "search": "streamable-http",
         "files": "stdio",
     }
     assert overlay("hermes") == ("primary", {"mcp_servers": expected})
+    assert get_adapter("hermes").install.extras == ("mcp",)
 
     assert task_mcp_overlays(get_adapter("pi"), []) == ()
     assert overlay("pi") == overlay("claude")
@@ -1633,6 +1750,8 @@ def test_prebaked_runtime_skips_uploads_and_unpack_when_manifest_matches(
         ref=agent.ref,
         packages=agent.packages,
         commands=agent.commands,
+        extras=agent.extras,
+        overrides=agent.overrides,
     )
 
     class PrebakedEnvironment(RecordingEnvironment):

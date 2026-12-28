@@ -120,13 +120,19 @@ class RoutedRecords(ABC):
     """Where routed requests read their Scenario and store their records.
 
     Control supplies its dispatcher-backed implementation. ``ReplicaRecords`` serves the inference service, which
-    has no dispatcher. Both operations can block, so ``RoutedInference`` calls them on a worker thread.
+    has no dispatcher. Each operation can block, so ``RoutedInference`` calls them on a worker thread.
     """
 
     @abstractmethod
-    def open_scenario(self, name: str, model: str) -> RoutedScenario:
+    def open_scenario(self, name: str, model: str, *, create: bool) -> RoutedScenario:
         """The Scenario ``name``. ``model`` is the provider model of the Scenario's default target, which a Scenario
-        that this call creates serves. Raise ``ScenarioNotFoundError`` when the deployment cannot serve it."""
+        that this call creates serves. When ``create`` is false, the call creates none. Raise
+        ``ScenarioNotFoundError`` when the deployment cannot serve the Scenario."""
+
+    @abstractmethod
+    def has_scenario(self, name: str) -> bool:
+        """Whether the Scenario ``name`` exists. The read creates nothing. Raise ``ServiceUnavailableError`` when it
+        cannot tell."""
 
     @abstractmethod
     def accept_record(self, item: AgentRecord) -> AgentRecord:
@@ -175,14 +181,16 @@ class RoutedInference:
         return await self.selector.select(routing, scenario, payload)
 
     async def scenario(
-        self, headers: Mapping[str, str], decision: RoutingDecision, model: str
+        self, headers: Mapping[str, str], decision: RoutingDecision, model: str, *, create: bool
     ) -> tuple[RequestHeaders, RoutedScenario]:
-        """Resolve the request's Scenario before its first provider call, creating it with ``model``, the model of its
-        default target. Track implicit creation as a write."""
+        """Resolve the request's Scenario before its first provider call, creating it, when ``create`` is
+        true, with ``model``, the model of its default target. Track implicit creation as a write."""
         parsed = parse_request_headers(headers, RequestType.INFERENCE)
         if parsed.scenario != decision.scenario:
             raise ValueError("a routed request's headers name another Scenario than its routing decision")
-        return parsed, await self.persist(asyncio.to_thread(self.records.open_scenario, parsed.scenario, model))
+        return parsed, await self.persist(
+            asyncio.to_thread(self.records.open_scenario, parsed.scenario, model, create=create)
+        )
 
     @staticmethod
     def attempt(
@@ -228,11 +236,13 @@ class RoutedInference:
         handler: HttpInferenceHandler,
         *,
         scenario_model: str,
+        create: bool,
     ) -> tuple[dict[str, Any], AgentRecord]:
         """Serve a buffered call. Only a provider abort retries; each retry records its preceding attempts.
-        ``scenario_model`` is the model of the Scenario's default target (``scenario``)."""
+        ``scenario_model`` is the model of the Scenario's default target, and ``create`` lets the
+        request create a missing Scenario (``scenario``)."""
         handler.use_connections(self.connections)
-        parsed, scenario = await self.scenario(headers, decision, scenario_model)
+        parsed, scenario = await self.scenario(headers, decision, scenario_model, create=create)
         measurement = scenario.operations.start("serve/request")
         succeeded = False
         deadline = time.monotonic() + self.retry.timeout_s
@@ -278,11 +288,13 @@ class RoutedInference:
         *,
         decision: RoutingDecision,
         scenario_model: str,
+        create: bool,
     ) -> tuple[InferenceStream, RoutedAttempt]:
         """Open one SSE stream and transfer its lifetime and request measurement to the relay. ``scenario_model`` is
-        the model of the Scenario's default target (``scenario``)."""
+        the model of the Scenario's default target, and ``create`` lets the
+        request create a missing Scenario (``scenario``)."""
         handler.use_connections(self.connections)
-        parsed, scenario = await self.scenario(headers, decision, scenario_model)
+        parsed, scenario = await self.scenario(headers, decision, scenario_model, create=create)
         measurement = scenario.operations.start("serve/request")
         try:
             sent = handler.request_payload(payload, serving_config=scenario.serving_config)

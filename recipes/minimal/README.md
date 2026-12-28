@@ -101,8 +101,11 @@ its reports do not train again: the next round reads the reports after them.
 
 - As the starting point of a new recipe directory.
 - To train on the runs that pass a check of your own, such as a test suite (rejection-sampling fine-tuning).
+- To train on target responses that you write. While the recipe runs, import each one as an exchange whose reply is the
+  target, then a report with the score 1 that references it
+  ([Store a record](../../docs/reference/http-api-records.rst#post-reef-records)).
 
-To train on target responses that you write, use [SFT](../../docs/user-guide/recipes/sft.rst).
+To train the model on its own answers, with your demonstrations for the teacher, use [SDFT](../sdft/README.md).
 
 ## Configuration
 
@@ -167,6 +170,8 @@ The tests are in [`tests/recipes/minimal/`](../../tests/recipes/minimal/):
   serves. It runs only with `REEF_HARBOR_E2E=1`.
 - [`test_minimal_recipe.py`](../../tests/recipes/minimal/test_minimal_recipe.py): the checks of the directory and its
   examples, and of the guides that quote them.
-- [`test_evaluation.py`](../../tests/recipes/minimal/test_evaluation.py) and
-  [`test_algorithm.py`](../../tests/recipes/minimal/test_algorithm.py): templates for a test of an evaluation class
-  and of an algorithm.
+- [`test_minimal_round_script.py`](../../tests/recipes/minimal/test_minimal_round_script.py): runs the script against a
+  Reef server in the test, for a large job and for a round with too few reports.
+- [`test_min_eval_score.py`](../../tests/recipes/minimal/test_min_eval_score.py): tests an example `tests` script,
+  [`min_eval_score.py`](../../tests/recipes/minimal/min_eval_score.py), which
+  [decides which version serves](../../docs/developer-guide/write-a-recipe.rst#with-a-tests-script).

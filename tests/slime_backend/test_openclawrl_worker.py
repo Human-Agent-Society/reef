@@ -1,11 +1,9 @@
-"""OpenClaw-RL's loss on CPU torch: the steps that the built-in ``openclawrl`` algorithm writes out against the loss as
-one function.
+"""OpenClaw-RL's loss on CPU torch, against the method written out over the whole vocabulary.
 
-``reef/train/slime_backend/objectives/openclawrl/worker.py`` writes the loss as steps, and ``distillation.py`` holds
-the distillation term. For every option of the algorithm they must give what the one-function loss gave
-(``tests/slime_backend/openclawrl_topk_loss_reference.py``): the same loss, metrics and gradient, bit for bit. The
-tests run both on one micro-batch of three samples, with the Megatron and Slime batch functions replaced by plain
-ones (``tests/support/distill_cpu.py``).
+``expected_loss`` computes the reward term, the choice of the teacher candidate and the distillation term token by
+token from the student's log-probabilities. It calls no code of ``reef/train``. ``openclawrl_loss`` must give the
+same loss, metrics and gradient for every option of the algorithm. The tests run on one micro-batch of three
+samples, with the Megatron and Slime batch functions replaced by plain ones (``tests/support/distill_cpu.py``).
 """
 
 from __future__ import annotations
@@ -20,7 +18,6 @@ import pytest
 torch = pytest.importorskip("torch")
 pytest.importorskip("slime.utils.ppo_utils")
 
-from tests.slime_backend.openclawrl_topk_loss_reference import reference_loss
 from tests.support.distill_cpu import install_cpu_batch_adapters
 
 from reef.train.slime_backend.objectives.openclawrl.algorithm import (
@@ -139,90 +136,182 @@ def loss_inputs(
     return args, batch
 
 
-def loss_and_gradient(loss_function, args: Namespace, batch: dict, seed: int) -> tuple:
-    """The loss, the metrics and the gradient on the student's logits of one loss function."""
+def chosen_candidates(settings: OpenclawrlSettings, batch: dict, sample: int) -> tuple[list[int], list[int]]:
+    """The teacher candidate of each token of one sample, and the ids that it shares with the student's top-K.
+
+    The first candidate is the shortest hint, and it wins a tie. The two optimal rules compare the shared ids for
+    each token, or summed over each step of the reply (the whole reply without steps).
+    """
+    length = batch["response_lengths"][sample]
+    if settings.subset_mode == "teacher" or settings.hint_selection == "shortest":
+        return [0] * length, [0] * length
+    own_ids = batch["prm_teacher_native_topk_indices_cand"][sample].tolist()
+    student_ids = batch["topk_indices"][sample].tolist()
+    shared = [[len(set(row) & set(ids)) for row, ids in zip(rows, student_ids, strict=True)] for rows in own_ids]
+    if settings.hint_selection == "token_optimal":
+        spans = [[token, token + 1] for token in range(length)]
+    else:
+        spans = batch.get("step_wise_step_token_spans", {sample: [[0, length]]})[sample]
+    chosen = [0] * length
+    for start, end in spans:
+        totals = [sum(counts[start:end]) for counts in shared]
+        chosen[start:end] = [totals.index(max(totals))] * (end - start)
+    return chosen, [shared[candidate][token] for token, candidate in enumerate(chosen)]
+
+
+def expected_loss(
+    settings: OpenclawrlSettings, args: Namespace, batch: dict, logits: torch.Tensor
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    """The loss of one micro-batch, and its metrics by their names in ``openclawrl_loss``.
+
+    A step starts from the weights that it trains, so the ratio of the distillation term is 1: only its gradient
+    is that of a policy-gradient loss, and its clip fraction is 0.
+    """
+    totals: dict[str, torch.Tensor] = {}
+    log_rows = torch.log_softmax(logits, dim=-1).split(batch["response_lengths"])
+    for sample, rows in enumerate(log_rows):
+        mask = batch["loss_masks"][sample]
+        sampled = batch["unconcat_tokens"][sample][1:]
+        chosen, shared_counts = chosen_candidates(settings, batch, sample)
+        suffix = "" if settings.subset_mode == "teacher" else "_cand"
+        teacher_ids = batch[f"prm_teacher_topk_indices{suffix}"][sample]
+        teacher_log_probs = batch[f"prm_teacher_topk_log_probs{suffix}"][sample]
+        for token, row in enumerate(rows):
+            log_prob = row[sampled[token]]
+            old, advantage = batch["log_probs"][sample][token], batch["advantages"][sample][token]
+            ratio = (log_prob - old).exp()
+            clipped = ratio.clamp(1 - args.eps_clip, 1 + args.eps_clip_high)
+            log_ratio = log_prob - batch["ref_log_probs"][sample][token]
+            values = {
+                "grpo_pg_loss": torch.maximum(-ratio * advantage, -clipped * advantage),
+                "grpo_pg_clipfrac": (-clipped * advantage > -ratio * advantage).float(),
+                "ppo_kl_sampled": old - log_prob,
+                "entropy_loss": -(row.exp() * row).sum(),
+                "kl_loss": (-log_ratio).exp() - 1 + log_ratio,
+            }
+            if "rollout_log_probs" in batch:
+                values["train_rollout_logprob_abs_diff"] = (log_prob - batch["rollout_log_probs"][sample][token]).abs()
+            position = (token,) if settings.subset_mode == "teacher" else (chosen[token], token)
+            teacher = dict(zip(teacher_ids[position].tolist(), teacher_log_probs[position].tolist(), strict=True))
+            student_ids = batch["topk_indices"][sample][token].tolist()
+            ids = [index for index in student_ids if index in teacher]
+            if ids:
+                current = row[ids]
+                weights = torch.softmax(current.detach(), dim=-1)
+                gap = torch.tensor([teacher[index] for index in ids]) - current.detach()
+                if settings.adv_diff_clip > 0:
+                    gap = gap.clamp(-settings.adv_diff_clip, settings.adv_diff_clip)
+                recorded = dict(zip(student_ids, batch["topk_log_probs"][sample][token].tolist(), strict=True))
+                drift = torch.tensor([recorded[index] for index in ids]) - current.detach()
+                values |= {
+                    "opd_loss": -(gap * weights * (current - current.detach()).exp()).sum(),
+                    "opd_teacher_student_logp_topk_abs_mean": (gap.abs() * weights).sum(),
+                    "opd_capture_vs_actor_logp_abs_mean": (drift.abs() * weights).sum(),
+                    "opd_subset_size": torch.tensor(float(len(ids))),
+                    "sel_overlap_at_k_star": torch.tensor(float(shared_counts[token])),
+                    "sel_k_star_mean": torch.tensor(float(chosen[token])),
+                }
+            for name, value in values.items():
+                totals[name] = totals.get(name, 0.0) + value * mask[token] / mask.sum()
+    loss = settings.w_rl * totals["grpo_pg_loss"] + settings.w_opd * totals["opd_loss"]
+    loss = loss - args.entropy_coef * totals["entropy_loss"] + args.kl_loss_coef * totals["kl_loss"]
+    return loss, totals
+
+
+def assert_expected_loss(
+    worker: ModuleType, settings: OpenclawrlSettings, args: Namespace, batch: dict, seed: int
+) -> dict[str, torch.Tensor]:
+    """Compare ``openclawrl_loss`` with ``expected_loss``; return the metrics of the worker's loss."""
     from slime.backends.megatron_utils.cp_utils import get_sum_of_sample_mean
 
+    expected_logits = student_logits(seed).requires_grad_(True)
+    expected, expected_metrics = expected_loss(settings, args, batch, expected_logits)
+    expected.backward()
     logits = student_logits(seed).requires_grad_(True)
     reduce = get_sum_of_sample_mean(
-        batch["total_lengths"], batch["response_lengths"], batch["loss_masks"], None, args.calculate_per_token_loss
+        batch["total_lengths"], batch["response_lengths"], batch["loss_masks"], None, False
     )
-    loss, metrics = loss_function(args, batch, logits, reduce)
-    gradient = None
+    loss, metrics = worker.openclawrl_loss(args, batch, logits, reduce)
+    torch.testing.assert_close(loss, expected, rtol=1e-5, atol=1e-5)
     if loss.requires_grad:
         loss.backward()
-        gradient = logits.grad
-    return loss.detach(), metrics, gradient
+        torch.testing.assert_close(logits.grad, expected_logits.grad, rtol=1e-4, atol=1e-6)
+    else:
+        assert not expected_logits.grad.any()
+    torch.testing.assert_close(metrics["loss"], expected.detach(), rtol=1e-5, atol=1e-5)
+    # A term that the options turn off reports 0, or does not report its metrics.
+    off = {"grpo_pg_loss", "grpo_pg_clipfrac", "ppo_kl_sampled"} if settings.w_rl == 0 else set()
+    off |= {"opd_loss"} if settings.w_opd == 0 else set()
+    off |= {"entropy_loss"} if args.entropy_coef == 0 else set()
+    # The metrics that every step reports, whatever terms are on.
+    always = {"grpo_pg_loss", "grpo_pg_clipfrac", "ppo_kl_sampled", "opd_loss", "entropy_loss"}
+    assert always <= metrics.keys()
+    assert (metrics["w_rl"].item(), metrics["w_opd"].item()) == pytest.approx((settings.w_rl, settings.w_opd))
+    for name in metrics.keys() & expected_metrics.keys():
+        value = torch.zeros(()) if name in off else expected_metrics[name].detach()
+        torch.testing.assert_close(metrics[name], value, rtol=1e-4, atol=1e-5, msg=lambda text, name=name: name + text)
+    assert metrics["opd_pg_clipfrac"].item() == 0.0
+    return metrics
 
 
-def assert_same_result(result: tuple, expected: tuple) -> None:
-    loss, metrics, gradient = result
-    expected_loss, expected_metrics, expected_gradient = expected
-    torch.testing.assert_close(loss, expected_loss, rtol=1e-5, atol=1e-6)
-    assert list(metrics) == list(expected_metrics)
-    for name, value in metrics.items():
-        if value.dtype.is_floating_point:
-            torch.testing.assert_close(value, expected_metrics[name], rtol=1e-5, atol=1e-6)
-        else:
-            assert torch.equal(value, expected_metrics[name]), name
-    assert (gradient is None) == (expected_gradient is None)
-    if gradient is not None:
-        torch.testing.assert_close(gradient, expected_gradient, rtol=1e-5, atol=1e-6)
+DISTILLATION_METRICS = {
+    "opd_teacher_student_logp_topk_abs_mean",
+    "opd_capture_vs_actor_logp_abs_mean",
+    "opd_subset_size",
+    "sel_overlap_at_k_star",
+    "sel_k_star_mean",
+}
 
 
 @pytest.mark.unit
 @pytest.mark.parametrize("subset_mode", SUBSET_MODES)
 @pytest.mark.parametrize("hint_selection", HINT_SELECTIONS)
-@pytest.mark.parametrize(("w_rl", "w_opd"), [(1.0, 1.0), (0.0, 1.0), (1.0, 0.0), (0.5, 2.0)])
 @pytest.mark.parametrize("adv_diff_clip", [1.0, 0.0])
 @pytest.mark.parametrize("step_spans", [False, True])
-def test_the_written_out_loss_is_the_one_function_loss(
-    worker: ModuleType,
-    subset_mode: str,
-    hint_selection: str,
-    w_rl: float,
-    w_opd: float,
-    adv_diff_clip: float,
-    step_spans: bool,
+def test_the_loss_distils_the_chosen_candidate_on_the_shared_ids(
+    worker: ModuleType, subset_mode: str, hint_selection: str, adv_diff_clip: float, step_spans: bool
 ) -> None:
     settings = OpenclawrlSettings(
-        w_rl=w_rl,
-        w_opd=w_opd,
+        w_rl=0.5,
+        w_opd=2.0,
         adv_diff_clip=adv_diff_clip,
         hint_selection=hint_selection,
         subset_mode=subset_mode,
         topk=TOP_K,
     )
     args, batch = loss_inputs(settings, seed=7, step_spans=step_spans)
-    expected = loss_and_gradient(reference_loss, args, batch, seed=7)
 
-    result = loss_and_gradient(worker.openclawrl_loss, args, batch, seed=7)
+    metrics = assert_expected_loss(worker, settings, args, batch, seed=7)
 
-    assert_same_result(result, expected)
-    loss, metrics, gradient = result
-    assert torch.isfinite(loss)
-    assert ("sel_k_star_mean" in metrics) == (w_opd != 0.0)
-    assert gradient is not None and gradient.abs().sum() > 0
+    assert metrics.keys() >= DISTILLATION_METRICS
+    assert metrics["hint_selection_mode_id"].item() == ("shortest", "token_optimal", "sequence_optimal").index(
+        hint_selection
+    )
+    assert metrics["distill_subset_mode_id"].item() == ("student", "overlap", "teacher").index(subset_mode)
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize(("w_rl", "w_opd"), [(1.0, 1.0), (0.0, 0.0)])
-@pytest.mark.parametrize("entropy_coef", [0.0, 0.01])
-@pytest.mark.parametrize("kl_loss_coef", [0.0, 0.2])
-@pytest.mark.parametrize("rollout_log_probs", [False, True])
-def test_the_written_out_loss_keeps_the_entropy_and_kl_terms(
+@pytest.mark.parametrize(
+    ("w_rl", "w_opd", "entropy_coef", "kl_loss_coef", "rollout_log_probs"),
+    [
+        (1.0, 1.0, 0.01, 0.2, True),
+        (1.0, 0.0, 0.0, 0.0, False),
+        (0.0, 1.0, 0.01, 0.0, False),
+        (0.0, 0.0, 0.0, 0.2, True),
+        (0.0, 0.0, 0.0, 0.0, False),
+    ],
+)
+def test_the_loss_adds_only_the_terms_that_the_options_turn_on(
     worker: ModuleType, w_rl: float, w_opd: float, entropy_coef: float, kl_loss_coef: float, rollout_log_probs: bool
 ) -> None:
     settings = OpenclawrlSettings(w_rl=w_rl, w_opd=w_opd, topk=TOP_K)
     args, batch = loss_inputs(
         settings, seed=11, entropy_coef=entropy_coef, kl_loss_coef=kl_loss_coef, rollout_log_probs=rollout_log_probs
     )
-    expected = loss_and_gradient(reference_loss, args, batch, seed=11)
 
-    result = loss_and_gradient(worker.openclawrl_loss, args, batch, seed=11)
+    metrics = assert_expected_loss(worker, settings, args, batch, seed=11)
 
-    assert_same_result(result, expected)
-    metrics = result[1]
+    assert bool(metrics.keys() & DISTILLATION_METRICS) == (w_opd != 0.0)
     assert ("kl_loss" in metrics) == (kl_loss_coef != 0.0)
     assert ("train_rollout_logprob_abs_diff" in metrics) == rollout_log_probs
 
@@ -237,16 +326,15 @@ def test_the_written_out_loss_keeps_the_entropy_and_kl_terms(
         ("student", "token_optimal", "prm_teacher_native_topk_indices_cand", "per-candidate selection signal"),
     ],
 )
-def test_the_written_out_loss_refuses_a_batch_without_the_top_k_tensors(
+def test_the_loss_refuses_a_batch_without_the_top_k_tensors(
     worker: ModuleType, subset_mode: str, hint_selection: str, missing_key: str, message: str
 ) -> None:
     settings = OpenclawrlSettings(subset_mode=subset_mode, hint_selection=hint_selection, topk=TOP_K)
     args, batch = loss_inputs(settings, seed=3)
     batch.pop(missing_key)
 
-    for loss_function in (reference_loss, worker.openclawrl_loss):
-        with pytest.raises(RuntimeError, match=message):
-            loss_and_gradient(loss_function, args, batch, seed=3)
+    with pytest.raises(RuntimeError, match=message):
+        worker.openclawrl_loss(args, batch, student_logits(3), torch.sum)
 
 
 @pytest.mark.unit
@@ -282,7 +370,7 @@ def test_openclawrl_loss_shares_one_global_lse_without_entropy(
         return original_equal(left, right)
 
     monkeypatch.setattr(torch, "equal", counting_equal)
-    loss_and_gradient(worker.openclawrl_loss, args, batch, seed=7)
+    worker.openclawrl_loss(args, batch, student_logits(7), torch.sum)
     assert lse_calls == 1
     assert equal_calls == 0
 

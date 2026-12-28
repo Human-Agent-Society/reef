@@ -28,8 +28,8 @@ This deployment file (``serve.yaml``) routes requests by a version 2 `routing ma
 - The manifest names the model of each target. A routed scenario's first request creates it, with the model of its
   default target.
 - ``inference.upstream_url`` is the provider of a scenario that the manifest does not route. Such a scenario names
-  its model (`The model <../user-guide/recipes/recipe-file.rst#the-model>`__).
-- The routed scenarios mount no recipe: they keep their records and train nothing.
+  its model (`The model of a scenario <http-api-scenarios.rst#the-model-of-a-scenario>`__).
+- The routed scenarios run no recipe: they keep their records and train nothing.
 - Start each model endpoint before you start Reef.
 
 The `settings reference <configuration-settings.rst#server>`__ lists the keys of ``reef.routing-deployment``. The

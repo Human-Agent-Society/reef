@@ -13,6 +13,7 @@ bodies that model clients read.
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 import logging
 import re
@@ -20,7 +21,9 @@ import re
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
-from tests.support.trajectory_uploads import TOKEN, UploadRecipe, dispatcher_for, served
+from tests.support.coordination import memory_coordination
+from tests.support.inference_app import build_inference_app
+from tests.support.trajectory_uploads import TOKEN, dispatcher_for, served, upload_live
 
 from reef.artifact.artifact import (
     ArtifactConflictError,
@@ -28,6 +31,8 @@ from reef.artifact.artifact import (
     ArtifactSourceError,
     SnapshotNotRestorableError,
 )
+from reef.control.api.request_handling import RequestHandling
+from reef.control.api.routes.scenarios import register_recipe_source_routes
 from reef.control.data_access import DataStoreUnavailableError
 from reef.core.errors import (
     CommitPendingError,
@@ -54,13 +59,16 @@ from reef.core.http.web import service_application
 from reef.data.routes import problem
 from reef.evaluation.service.artifact_endpoint import refusal_limit
 from reef.inference.api.routed_inference import InferenceRetryTimeoutError
+from reef.inference.engine_contracts import FixedEngineClients
+from reef.inference.http import HttpInferenceHandler
 from reef.protocol.base import ERROR_CODE_PATTERN, MessageError, ReefError
 from reef.storage.data.items import ItemConflictError, ItemNotFoundError
-from reef.storage.data.sets import SetNotFoundError
+from reef.storage.data.sets import SetInUseError, SetNotFoundError, SetRevisionConflictError
 from reef.storage.data.task_collections import CollectionNotFoundError
-from reef.storage.data.tasks import TaskConflictError, TaskFilesNotFoundError
+from reef.storage.data.tasks import TaskFilesNotFoundError
 from reef.storage.scenario.evaluations import EvaluationStartConflictError, EvaluationStateConflictError
 from reef.storage.scenario.records import RecordConflictError
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 
 @pytest.mark.unit
@@ -75,6 +83,8 @@ from reef.storage.scenario.records import RecordConflictError
         (ScenarioNotFoundError("no such scenario"), 404),
         (ItemNotFoundError("no such item"), 404),
         (SetNotFoundError("no such set"), 404),
+        (SetInUseError("set is in use"), 409),
+        (SetRevisionConflictError("stale revision"), 412),
         (CollectionNotFoundError("no such collection"), 404),
         (TaskFilesNotFoundError("no task files"), 404),
         (ItemConflictError("item id already used"), 409),
@@ -90,7 +100,6 @@ from reef.storage.scenario.records import RecordConflictError
         (EvaluationStateConflictError("evaluation already ended"), 409),
         (InferenceRetryTimeoutError("inference deadline exceeded"), 503),
         (InferenceUnavailableError("this deployment serves no inference requests"), 503),
-        (TaskConflictError("task is already published"), 400),
         (ReefError("generic reef failure"), 400),
         (ValueError("bad field"), 400),
     ],
@@ -135,6 +144,8 @@ def error_body(answer: web.Response) -> dict:
         (ArtifactSourceError("source unreachable"), "artifact_source_unavailable", True),
         (CommitPendingError("a training result waits for its commit"), "commit_pending", True),
         (InferenceUnavailableError("no inference"), "inference_unavailable", False),
+        (SetInUseError("set is in use"), "set_in_use", False),
+        (SetRevisionConflictError("stale revision"), "precondition_failed", False),
         (RequestStatusError("slow down", code="busy", status=429), "busy", True),
         (RequestStatusError("refused", code="refused", status=400), "refused", False),
         (UpstreamStatusError("refused", status=400), "upstream_error", False),
@@ -497,7 +508,7 @@ def test_every_error_of_a_control_or_data_route_is_the_json_error_body(tmp_path)
 
     The model routes are left out: they answer as a model provider does.
     """
-    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
     checked: list[str] = []
 
     async def check(client: TestClient) -> None:
@@ -551,3 +562,147 @@ def test_a_queue_route_refusal_is_the_json_error_body() -> None:
         "details": {},
     }
     assert error_body(problem(503, "unavailable", "queue storage is unavailable"))["error"]["retryable"] is True
+
+
+@pytest.mark.integration
+def test_control_route_domain_errors_return_json_envelopes(tmp_path) -> None:
+    """One control route per converted status returns the JSON error envelope with its code."""
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
+
+    async def assert_envelope(response, status: int, code: str) -> None:
+        assert response.status == status
+        answer = web.Response(
+            status=response.status,
+            text=await response.text(),
+            content_type=response.content_type,
+            headers={name: response.headers[name] for name in ("X-Request-ID", "Cache-Control")},
+        )
+        error = error_body(answer)["error"]
+        assert (error["code"], error["retryable"]) == (code, False)
+
+    async def check(client: TestClient) -> None:
+        credential = {"Authorization": f"Bearer {TOKEN}"}
+        created = await client.post("/reef/scenarios", headers=credential, json={"name": "math"})
+        assert created.status == 201, await created.text()
+        await assert_envelope(
+            await client.post("/reef/scenarios/math/artifacts", headers=credential, json={"uri": "file:///x"}),
+            400,
+            "invalid_request",
+        )
+        await assert_envelope(
+            await client.get("/reef/scenarios/math/evaluations/missing", headers=credential),
+            404,
+            "not_found",
+        )
+        await assert_envelope(
+            await client.post("/reef/scenarios", headers=credential, json={"name": "math", "model": "provider/large"}),
+            409,
+            "conflict",
+        )
+        await assert_envelope(
+            await client.get(f"/reef/recipe-sources/{'a' * 64}", headers=credential),
+            501,
+            "not_implemented",
+        )
+        # Without auth middleware setting SERVICE_CREDENTIAL, holds_service_token returns False and raises 403.
+        no_service_app = web.Application(middlewares=[translate_errors])
+        register_recipe_source_routes(no_service_app, request_handling=RequestHandling(dispatcher))
+        async with TestClient(TestServer(no_service_app)) as no_service_client:
+            await assert_envelope(
+                await no_service_client.get(f"/reef/recipe-sources/{'a' * 64}"),
+                403,
+                "forbidden",
+            )
+
+    served(dispatcher, check)
+
+
+@pytest.mark.unit
+def test_inference_domain_errors_match_non_model_and_model_contracts(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Non-model inference routes return JSON envelopes; model routes keep plain-text bodies."""
+    coordination = memory_coordination()
+    storage = SQLiteScenarioStorage(tmp_path / "records")
+    app = build_inference_app(
+        coordination,
+        storage,
+        FixedEngineClients(HttpInferenceHandler("http://engine.invalid")),
+        tokens=TOKEN,
+    )
+    credential = {"Authorization": f"Bearer {TOKEN}"}
+
+    async def assert_envelope(response, status: int, code: str, message: str, *, retryable: bool) -> None:
+        assert response.status == status
+        answer = web.Response(
+            status=response.status,
+            text=await response.text(),
+            content_type=response.content_type,
+            headers={name: response.headers[name] for name in ("X-Request-ID", "Cache-Control")},
+        )
+        error = error_body(answer)["error"]
+        assert (error["code"], error["message"], error["retryable"]) == (code, message, retryable)
+
+    async def run() -> None:
+        async with TestClient(TestServer(app)) as client:
+            await assert_envelope(
+                await client.get("/reef/scenarios/math/inference/target?model=", headers=credential),
+                400,
+                "invalid_request",
+                "model must contain 1 to 256 characters.",
+                retryable=False,
+            )
+            await assert_envelope(
+                await client.get("/reef/scenarios/math/inference/target?model=missing", headers=credential),
+                404,
+                "not_found",
+                "The requested model has no serving route.",
+                retryable=False,
+            )
+
+            sequences = itertools.count(1)
+            monkeypatch.setattr(coordination.served_models, "changed_sequence", lambda: next(sequences))
+            await assert_envelope(
+                await client.get("/reef/scenarios/math/inference/target?model=active", headers=credential),
+                503,
+                "unavailable",
+                "The serving state changed during target resolution.",
+                retryable=True,
+            )
+
+            unknown = await client.post("/reef/scenarios/math/artifacts/a/v1/unknown", headers=credential, json={})
+            assert unknown.status == 404
+            assert unknown.content_type == "text/plain"
+            assert await unknown.text() == "/v1/unknown is not an inference route"
+            assert "X-Request-ID" not in unknown.headers
+
+            bad_json = await client.post(
+                "/v1/chat/completions",
+                headers={**credential, "x-reef-scenario": "math", "Content-Type": "application/json"},
+                data=b"{bad",
+            )
+            assert bad_json.status == 400
+            assert bad_json.content_type == "text/plain"
+            assert await bad_json.text() == "request body must be valid JSON"
+            assert "X-Request-ID" not in bad_json.headers
+
+            # The answer repeats the client's scenario name; the log does not.
+            caplog.clear()
+            with caplog.at_level(logging.WARNING, logger="reef.core.http.errors"):
+                unserved = await client.post(
+                    "/v1/chat/completions",
+                    headers={**credential, "x-reef-scenario": "client-text"},
+                    json={"messages": []},
+                )
+            messages = [record.getMessage() for record in caplog.records if record.name == "reef.core.http.errors"]
+            assert (unserved.status, messages) == (
+                404,
+                ["POST '/v1/chat/completions' failed with MissingResourceError (HTTP 404)"],
+            )
+            assert "client-text" in await unserved.text()
+
+    try:
+        asyncio.run(run())
+    finally:
+        storage.close()
+        coordination.close()

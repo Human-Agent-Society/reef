@@ -56,6 +56,10 @@ class ScenarioAdmission(ConfiguredPlugin, ABC):
         ``scenario``. To refuse the scenario, raise ``ScenarioLimitReachedError``.
         """
 
+    def needs_registered_count(self) -> bool:
+        """Whether ``check_creation`` uses ``registered_count``. Returning False lets Reef skip listing scenarios."""
+        return True
+
     @abstractmethod
     def admit_load(self, scenario: str, *, loaded: tuple[LoadedScenario, ...]) -> LoadAdmission:
         """Tell what Reef must unload before it loads ``scenario``.
@@ -80,6 +84,11 @@ class ScenarioLimits(ScenarioAdmission):
                 raise ValueError(f"reef.{setting} must be positive, got {value}")
         self.max_loaded_scenarios = max_loaded_scenarios
         self.max_scenarios = max_scenarios
+
+    def needs_registered_count(self) -> bool:
+        if type(self).check_creation is not ScenarioLimits.check_creation:
+            return True
+        return self.max_scenarios is not None
 
     def check_creation(self, scenario: str, *, registered_count: int) -> None:
         if self.max_scenarios is not None and registered_count >= self.max_scenarios:

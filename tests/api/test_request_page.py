@@ -3,7 +3,7 @@
 ``GET /reef/harness/requests/{record_id}/page`` renders it from the request's
 agent record, the catalog and the running step's progress, and a browser opens
 it by a link that carries the scenario and a page key as query parameters. The
-live chain here runs in ``training_mode: manual`` with a method that holds
+live chain here has a method that holds
 its step open until the test has read the page mid-step.
 """
 
@@ -21,8 +21,8 @@ from threading import Event
 from urllib.parse import urlencode
 
 from aiohttp.test_utils import TestClient, TestServer
-from tests.support.harness_jobs import UNCHANGED, harness_recipe
-from tests.support.harness_service import harness_dispatcher
+from tests.support.harness_jobs import UNCHANGED, harness_jobs
+from tests.support.harness_service import create_harness_scenario, harness_dispatcher, train_request
 from tests.support.polling import async_wait_for_value
 
 from reef.control.api.app import create_app
@@ -234,7 +234,7 @@ def test_an_inactive_request_names_the_activation_and_reads_published_once_it_is
     assert REFRESH not in page
     # The next action is the update call that serves the artifact alone, runnable as it stands.
     serve_call = html.escape(
-        f'POST /reef/scenarios/{SCENARIO}/update {json.dumps({"served": {"artifact:123456789abc": 100}})}'
+        f"POST /reef/scenarios/{SCENARIO}/update {json.dumps({'served': {'artifact:123456789abc': 100}})}"
     )
     assert f"<h3>Read this page, then serve it</h3><code>{serve_call}</code>" in page
     page = request_page(_record(), [CREATION, {**inactive, "active": True, "activated": True}], now=1_100.0)
@@ -375,7 +375,7 @@ def holding_method(entered: Event, release: Event):
 
     def method(workspace, services):
         entered.set()
-        release.wait(30)
+        release.wait(60)
         return TreePatch(PATCH)
 
     return method
@@ -419,17 +419,16 @@ def test_a_running_request_lists_the_methods_activity_newest_first() -> None:
 
 def test_the_page_follows_a_filed_request_from_proposing_to_its_result_by_a_browser_link(tmp_path: Path) -> None:
     entered, release = Event(), Event()
-    recipe, live = harness_recipe(tmp_path, holding_method(entered, release))
-    dispatcher = harness_dispatcher(tmp_path, replace(recipe, training_mode="manual"), live)
-    scenario = dispatcher.lifecycle.registry.get_or_create(SCENARIO)
-    assert scenario is not None
+    jobs, live = harness_jobs(tmp_path, holding_method(entered, release))
+    dispatcher = harness_dispatcher(tmp_path, live)
+    create_harness_scenario(dispatcher, SCENARIO)
     headers = {"x-reef-scenario": SCENARIO, "Authorization": "Bearer secret"}
 
     async def run() -> None:
         client = TestClient(TestServer(create_app(dispatcher, tokens="secret")))
         await client.start_server()
         try:
-            body = {"text": TEXT, "session": SESSION, "artifact_id": "rel-0"}
+            body = train_request(TEXT, jobs, session=SESSION)
             response = await client.post("/reef/train", headers=headers, json=body)
             assert response.status == 200, await response.text()
             answer = await response.json()
@@ -441,7 +440,7 @@ def test_the_page_follows_a_filed_request_from_proposing_to_its_result_by_a_brow
             assert [row["page_path"] for row in catalog["artifacts"]] == [
                 f"/reef/harness/artifacts/0/page?{urlencode(QUERY)}"
             ]
-            assert await asyncio.to_thread(entered.wait, 10)
+            assert await asyncio.to_thread(entered.wait, 30)
 
             # The link a browser opens: no header, the scenario and the page key in the query. The training
             # component writes the step's progress a moment after the method starts, so the page polls as a

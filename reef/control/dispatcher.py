@@ -13,16 +13,15 @@ from reef.artifact.backend import ArtifactBackend
 from reef.control.artifacts import ArtifactOperations
 from reef.control.data_access import DataAccess
 from reef.control.dispatcher_lifecycle import DispatcherLifecycle
-from reef.control.dispatcher_manager import DispatcherManager
 from reef.control.dispatcher_records import DispatcherRecords
 from reef.control.dispatcher_settings import DispatcherSettings
 from reef.control.evaluation_reads import EvaluationReads
 from reef.control.operational_metrics import OperationalMetrics
-from reef.control.recipe.host import HostedSampleWorkers
 from reef.control.scenario.live_objects import LiveObjects, close_runtimes
 from reef.control.scenario.registry import ScenarioDirectory
 from reef.control.serving import ScenarioServing
 from reef.control.status import TrainingStatus
+from reef.core.closing import CloseErrors
 from reef.execution.workers import ServiceSet, ServiceWorkers
 from reef.observability.base import ExperimentTracker
 from reef.storage.coordination.store import Coordination
@@ -54,7 +53,7 @@ class Dispatcher:
 
     Assembly supplies the services, workers, stores, backend and live resources for one process.
     The lifecycle owns the scenario registry, access and local workers shared by all operations.
-    Hosted sample workers are present only when configured. Local training waits for control startup.
+    Local training waits for control startup.
     When hold_local_cycles is true, it also waits for the service to call open_local_cycles.
     Retention is in seconds. The idle timeout is positive or None to keep scenarios loaded.
     Start transitions an idle dispatcher to running. Close is terminal, including after a failed start.
@@ -76,9 +75,7 @@ class Dispatcher:
     serving: ScenarioServing
     records: DispatcherRecords
     artifacts: ArtifactOperations
-    manager: DispatcherManager
     settings: DispatcherSettings
-    sample_workers: HostedSampleWorkers | None
     hold_local_cycles: bool
     work_retention_seconds: float
     scenario_idle_unload_seconds: float | None
@@ -208,7 +205,7 @@ class Dispatcher:
 
         1. Stop the command worker and the local cycles, stop following commits, and join the preload, idle-unload
            and local worker threads.
-        2. Stop the service workers and the hosted sample workers. They stop after the local cycles, so that the
+        2. Stop the service workers. They stop after the local cycles, so that the
            publisher releases the control lease only when no cycle of this instance can commit any more.
         3. Join the metrics thread and record the last metrics.
         4. Close the replaced and the loaded scenarios.
@@ -216,17 +213,10 @@ class Dispatcher:
            runtimes, the experiment reports and tracker, and the coordination store.
 
         An error of step 1 is raised at once. Each error of steps 2 to 5 is kept, the remaining steps run, and then
-        the first error is raised. An error of the experiment tracker is only logged. ``close_done`` is set at the
-        end, also after an error.
+        the first error is raised and the others are logged. An error of the experiment tracker is only logged.
+        ``close_done`` is set at the end, also after an error.
         """
-        errors: list[BaseException] = []
-
-        def _keep_error(step: Callable[[], object]) -> None:
-            try:
-                step()
-            except BaseException as exc:
-                errors.append(exc)
-
+        errors = CloseErrors()
         try:
             if self.lifecycle.local_workers.closed.is_set():
                 return
@@ -236,35 +226,32 @@ class Dispatcher:
             join_started(self.background_threads.idle_unload_thread)
             for worker in local_workers:
                 join_started(worker.thread)
-            _keep_error(self.workers.stop)
-            if self.sample_workers is not None:
-                _keep_error(self.sample_workers.close)
+            errors.attempt(self.workers.stop)
             if join_started(self.background_threads.metrics_thread):
-                self.operational_metrics.record()
+                errors.attempt(self.operational_metrics.record)
             replaced = self.lifecycle.local_workers.take_replaced()
             for scenario in (*replaced, *self.lifecycle.registry.loaded_scenarios()):
                 # Use scenario.close(), not records.close(). The stages must
                 # stop before the store closes, or a stage's worker in flight
                 # finds a closed store.
-                _keep_error(scenario.close)
+                errors.attempt(scenario.close)
             # Close the deployment's data store (or the in-memory job directory store) before the scenario storage,
             # which closes the task file store that they can share. A job directory store borrowed from the scenario
             # storage follows the scenario storage's own close policy.
             if self.job_directory_store is not self.storage.data_store or self.data.store is self.job_directory_store:
-                _keep_error(self.job_directory_store.close)
-            _keep_error(self.storage.close)
+                errors.attempt(self.job_directory_store.close)
+            errors.attempt(self.storage.close)
             errors.extend(
                 close_runtimes(() if self.services.runs_training else self.job_components, self.live.runtime_lifecycle)
             )
             # Send the experiment events that are still queued before the tracker closes.
-            self.lifecycle.registry.experiment_reports.close()
+            errors.attempt(self.lifecycle.registry.experiment_reports.close)
             try:
                 self.experiment_tracker.close()
             except Exception:
                 logger.exception("experiment tracker failed to close")
-            _keep_error(self.coordination.close)
-            if errors:
-                raise errors[0]
+            errors.attempt(self.coordination.close)
+            errors.raise_first()
         finally:
             self.close_done.set()
 
