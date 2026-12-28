@@ -183,8 +183,10 @@ Set ``--hf-checkpoint`` and ``--load`` to the exported actor. You can set ``--re
 If Slime selects a different checkpoint, the job refuses the startup schedule.
 A fresh start from weights resets Adam and random generator state. Use a full checkpoint to keep optimizer state.
 
-Older local checkpoints can still use a planned sample count when no exact count exists. They cannot export
-exact progress. Start a new input plan at zero if the original progress cannot be verified.
+With ``--override-opt-param-scheduler``, a local optimizer resume uses the new schedule settings at the saved
+sample count. If an older checkpoint lacks that count, an optimizer resume keeps the position Megatron loads.
+A weights-only resume from such a checkpoint estimates the count from the rollout size. These older checkpoints
+cannot export exact progress. Start a new input plan at zero if you cannot verify the original progress.
 
 What a job of trajectories trains
 ---------------------------------
